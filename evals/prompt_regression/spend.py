@@ -355,8 +355,10 @@ FLAG = "--max-budget-usd"
 
 
 def spends_nothing(args: list[str]) -> bool:
-    """The calls that reach no model: exactly the version or help question, and ``auth status``."""
-    return args in (["--version"], ["-v"], ["--help"], ["-h"]) or args[:2] == ["auth", "status"]
+    """The calls that reach no model: exactly a version or help question, and ``auth status``. A server asks
+    ``--version``, ``auth --help`` and ``auth status`` as it starts."""
+    return (args in (["--version"], ["-v"], ["--help"], ["-h"], ["auth", "--help"])
+            or args[:2] == ["auth", "status"])
 
 
 def split_budget(args: list[str]) -> tuple[list[str], float | None, str | None]:

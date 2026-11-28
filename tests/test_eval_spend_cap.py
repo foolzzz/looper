@@ -150,13 +150,13 @@ def test_a_calls_own_larger_cap_is_cut_to_what_is_left_and_unmodelled_calls_pay_
 def test_version_and_help_spend_nothing_and_only_exactly(world):
     ledger = open_ledger(world.root / "ledger.jsonl", 0.01)  # no room for any model call
     script, _ = wrapper(world, ledger)
-    for args in (["--version"], ["--help"], ["auth", "status"]):
+    for args in (["--version"], ["--help"], ["auth", "--help"], ["auth", "status", "--json"]):  # the server's own
         assert subprocess.run([str(script), *args], input="", capture_output=True, timeout=60).returncode == 0
         assert "--max-budget-usd" not in launches(world)[-1]["args"]
     for args in (["--version", "--print"], ["--print", "--help"]):
         assert subprocess.run([str(script), *args], input="", capture_output=True,
                               timeout=60).returncode == spending.REFUSED_EXIT
-    assert len(launches(world)) == 3
+    assert len(launches(world)) == 4
 
 
 def test_the_sum_of_a_cases_session_processes_never_exceeds_what_is_left(world, monkeypatch):
