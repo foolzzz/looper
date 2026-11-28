@@ -491,10 +491,10 @@ def _read_config(common: str) -> bytes | None:
 
 async def _ref_storage(work_dir: str | Path, config: bytes) -> tuple[int, str]:
     """``extensions.refStorage`` as git parses the bytes ``config``: the exit code and stdout. Includes are not
-    followed, as git follows none when it reads a repository's format."""
+    followed, as git follows none when it reads a repository's format; ``git config`` would, even from stdin."""
     try:
-        process = await git_safe.spawn(work_dir, "config", "--file", "-", "--get", "extensions.refstorage",
-                                       extra_env=_LOCKLESS, stdin=asyncio.subprocess.PIPE,
+        process = await git_safe.spawn(work_dir, "config", "--no-includes", "--file", "-", "--get",
+                                       "extensions.refstorage", extra_env=_LOCKLESS, stdin=asyncio.subprocess.PIPE,
                                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     except git_safe.RepositoryRefused as exc:
         raise _refused(exc) from None

@@ -1716,6 +1716,32 @@ def test_a_files_repository_keeps_its_commands(repo):
     assert report.changes and all(c.restore and c.not_restorable is None for c in report.changes)
 
 
+def _include(path: Path, text: str, *, relative: bool = False) -> None:
+    included = path / ".git" / "included-config"
+    included.write_text(text)
+    git(path, "config", "include.path", included.name if relative else str(included))
+
+
+@pytest.mark.parametrize("backend, included, commands", [
+    ("reftable", "[extensions]\n\trefStorage = files\n", False),
+    ("files", "[alias]\n\tst = status\n", True),
+    ("files", "[extensions]\n\trefStorage = reftable\n", True),
+    ("files", None, True),
+], ids=["reftable-include-says-files", "files-relative-include", "files-include-says-reftable", "files-plain"])
+def test_the_backend_is_read_without_includes_as_git_reads_it(tmp_path, repo, backend, included, commands):
+    path = repo if backend == "files" else _reftable_repository(tmp_path / "table")
+    if included is not None:
+        git(path, "config", "core.repositoryformatversion", "1")
+        _include(path, included, relative="refStorage" not in included)
+    assert git(path, "rev-parse", "--show-ref-format") == backend  # git's own decision
+    report = run(path, lambda: _ordinary_changes(path), active=_both_active)
+    assert [c.ref for c in report.changes] == ["refs/heads/fresh", "refs/heads/other", "refs/tags/v1"]
+    if commands:
+        assert all(c.restore and c.not_restorable is None for c in report.changes)
+    else:
+        _informational_only(report)
+
+
 def _through_a_worktree_ref(repo: Path, worktree: Path) -> None:
     """Task two's branch reads a per-worktree ref: an unrelated branch here, ``a`` in ``worktree``."""
     _point(worktree, "refs/worktree/x", "refs/heads/a")
