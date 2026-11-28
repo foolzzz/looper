@@ -17,9 +17,9 @@ from typing import Any, Literal, Protocol
 
 from ...db import activity, agent_sessions, projects, tasks
 from .. import operator_mcp, outbound_hook, step_workspaces, task_budget, task_conversations_settings
-from .. import (task_manager_alerts, task_manager_denials, task_manager_dirs, task_manager_network,
-                task_manager_readback, task_manager_refs, task_manager_safety, task_manager_sandbox,
-                task_manager_settings)
+from .. import (task_manager_alerts, task_manager_denials, task_manager_dirs, task_manager_edit,
+                task_manager_network, task_manager_project_instructions, task_manager_readback, task_manager_refs,
+                task_manager_safety, task_manager_sandbox, task_manager_settings, task_manager_tmpdir)
 from .. import task_workspaces
 from ..agent_settings import Access, Launch
 from ..claude_cli import ClaudeRunRecorder, ResidentClaude
@@ -31,6 +31,7 @@ from ..runtimes.cancel import TurnCancel
 from ..system_prompt import SystemPrompt
 from ..task_manager_brief import brief, instructions
 from ..task_commands import history_for_model
+from ..supervisor import RECANCEL_SEC, cancel_tasks
 from ..untrusted import Source, fence
 
 logger = logging.getLogger(__name__)
@@ -92,6 +93,7 @@ class RefuseReason(str, Enum):
     WORKTREE_UNSUPPORTED = "worktree_unsupported"
     HEAD_MOVED = "head_moved"
     HEAD_DETACHED = "head_detached"
+    PRIVATE_TMPDIR_UNUSABLE = "private_tmpdir_unusable"
 
 
 def _off_text(reason: RefuseReason) -> str:
@@ -163,6 +165,9 @@ class _TaskResident(ResidentClaude):
             lock, self.owner.dir_lock = self.owner.dir_lock, None
             if lock is not None:
                 lock.release()
+            tmp, self.owner.tmpdir = self.owner.tmpdir, None
+            if tmp is not None:
+                await asyncio.shield(asyncio.to_thread(tmp.remove))
 
 
 @dataclass(frozen=True)
@@ -296,6 +301,49 @@ class TaskManagerAgent:
         self.started_for_turn: Literal["launch", "resume"] | None = None  # what the turn's ``prepare`` started
         self.work_dir = ""
         self.dir_lock: task_manager_dirs.DirectoryLock | None = None
+        # The running direct launch's private temporary directory: the one source of ``CLAUDE_CODE_TMPDIR`` for the
+        # process environment and for the readback's expected write set.
+        self.tmpdir: task_manager_tmpdir.PrivateTmpdir | None = None
+        # The project instruction files the last direct launch could not read, and the set last reported to the user.
+        self.instructions_skipped: tuple[task_manager_project_instructions.Skipped, ...] = ()
+        self.instructions_notified: frozenset[tuple[str, str]] = frozenset()
+
+    def _cli_environment(self, launch: Launch) -> dict[str, str]:
+        """The CLI's environment, with the running direct launch's temporary directory once it has one."""
+        env = launch.runtime.environment(launch)
+        if self.tmpdir is not None:
+            env[task_manager_tmpdir.ENV_NAME] = self.tmpdir.path
+        return env
+
+    def _writes_allowed(self, env: Mapping[str, str]) -> frozenset[str]:
+        return task_manager_readback.writes_allowed(
+            env.get("HOME") or str(Path.home()), os.getuid(), env.get(task_manager_tmpdir.ENV_NAME), self.read_deny)
+
+    def _process_environment(self, launch: Launch, work_dir: str) -> dict[str, str]:
+        direct = self.mode == "direct"
+        env = task_manager_safety.environment(
+            launch, self.task_id, drop=task_manager_sandbox.dropped_env(launch) if direct else (),
+            edit_dir=self._edit_dir(launch, work_dir) if direct else None)
+        if direct and self.tmpdir is not None:
+            env[task_manager_tmpdir.ENV_NAME] = self.tmpdir.path
+        return env
+
+    def _edit_dir(self, launch: Launch, work_dir: str) -> Path:
+        """The private looper-edit directory for a direct launch; never where the sandbox writes or cannot read."""
+        cli = self._cli_environment(launch)
+        # The sandbox's write set: ``.`` is the task directory, the device files are no directories.
+        writable = sorted(self._writes_allowed(cli) - {".", *task_manager_sandbox.DEVICE_WRITE_PATHS})
+        return task_manager_edit.edit_bin(cli, forbidden=(work_dir, *writable, *self.read_deny))
+
+    async def _notice_skipped(self, sink: TurnSink, message_id: str) -> None:
+        """Tell the user which project instruction files were not read, when that set changes; never in a model's input."""
+        current = frozenset((item.name, item.reason.value) for item in self.instructions_skipped)
+        if current and current != self.instructions_notified:
+            await sink.event(TaskManagerEvent.SANDBOX_NOTICE, {
+                "notice": task_manager_project_instructions.SKIPPED_NOTICE,
+                "detail": "; ".join(f"{name}: {reason}" for name, reason in sorted(current)),
+                "message_id": message_id})
+        self.instructions_notified = current
 
     def _mcp_cwd(self) -> Path:
         return self.pool.runtime_root / "task-managers" / self.task_id / "mcp-cwd"
@@ -393,15 +441,7 @@ class TaskManagerAgent:
             else:
                 self.mcp_fingerprints = {}
             return run
-        # Query newest summaries directly, so a long-lived task never gets its oldest activity as its brief.
-        from ...db.connection import get_pool
-        # Denial records are for the operator: the model's brief is unchanged by them.
-        recent = await get_pool().fetch("SELECT summary FROM activity WHERE task_id=$1 AND kind <> 'sandbox_denial' "
-                                        "ORDER BY seq DESC LIMIT 20", self.task_id)
-        prompt = SystemPrompt(instructions(self.mode) + "\n\n" + brief(task, recent_activity=list(reversed(recent)),
-                                                                    reopened=reopened))
-        root = self.pool.runtime_root / "task-managers" / self.task_id
-        prompt_file = prompt.write_file(root)
+        # Direct mode: the directory admission runs before any file of that directory is read.
         launch = await configure()
 
         def live_direct() -> list[tuple[str, str]]:
@@ -417,6 +457,21 @@ class TaskManagerAgent:
                 task_manager_safety.record_refusal(task_manager_safety.Reason(problem.reason.value), phase)
                 raise Refused(RefuseReason(problem.reason.value), problem.text, problem.kind)
             self.work_dir = reopened.work_dir
+        # Query newest summaries directly, so a long-lived task never gets its oldest activity as its brief.
+        from ...db.connection import get_pool
+        # Denial records are for the operator: the model's brief is unchanged by them.
+        recent = await get_pool().fetch("SELECT summary FROM activity WHERE task_id=$1 AND kind <> 'sandbox_denial' "
+                                        "ORDER BY seq DESC LIMIT 20", self.task_id)
+        # Direct mode reads the project's instruction files every turn; the orchestrated prompt stays as it was.
+        loaded, skipped = task_manager_project_instructions.read(reopened.work_dir) if direct else ([], [])
+        self.instructions_skipped = tuple(skipped)
+        conventions = task_manager_project_instructions.section(loaded) if direct else ""
+        prompt = SystemPrompt(instructions(self.mode) + "\n\n" + brief(task, recent_activity=list(reversed(recent)),
+                                                                    reopened=reopened)
+                              + (f"\n\n{conventions}" if conventions else ""))
+        root = self.pool.runtime_root / "task-managers" / self.task_id
+        prompt_file = prompt.write_file(root)
+
         executable = launch.executable(self.pool.claude_bin)
 
         def command_for(launch: Launch) -> list[str]:
@@ -431,8 +486,8 @@ class TaskManagerAgent:
                                                                    prompt_file=prompt_file, launch=launch))
 
         command = command_for(launch)
-        env = task_manager_safety.environment(launch, self.task_id,
-                                              drop=task_manager_sandbox.dropped_env(launch) if direct else ())
+        # Fails a bad edit directory before any running process is replaced.
+        env = self._process_environment(launch, reopened.work_dir)
         # The file's name is the SHA-256 of its content, so the signature covers the pinned values, the network
         # allowlist and the read deny list: a change in any of them restarts the session.
         settings_file = command[command.index("--settings") + 1] if "--settings" in command else ""
@@ -459,13 +514,19 @@ class TaskManagerAgent:
                     await asyncio.to_thread(operator_mcp.reset_cwd, self._mcp_cwd())
                 launch = await configure()
                 command = command_for(launch)
-                env = task_manager_safety.environment(launch, self.task_id,
-                                                      drop=task_manager_sandbox.dropped_env(launch) if direct else ())
+                if direct:  # removed by ``_TaskResident.stop``, which every way a session ends goes through
+                    try:
+                        self.tmpdir = task_manager_tmpdir.create()
+                    except task_manager_tmpdir.Unusable as exc:
+                        task_manager_safety.record_refusal(task_manager_safety.Reason.PRIVATE_TMPDIR_UNUSABLE, phase)
+                        await self.resident.stop(kill=True)
+                        raise Refused(RefuseReason.PRIVATE_TMPDIR_UNUSABLE, str(exc)) from exc
+                env = self._process_environment(launch, reopened.work_dir)
                 if direct and (warning := task_manager_sandbox.credential_warning(env)):
                     logger.warning("task Manager %s: %s", self.task_id, warning)
                 settings_file = command[command.index("--settings") + 1] if "--settings" in command else ""
                 if direct:
-                    problem = await task_manager_safety.gate(executable, cwd=reopened.work_dir, environment=launch.runtime.environment(launch),
+                    problem = await task_manager_safety.gate(executable, cwd=reopened.work_dir, environment=self._cli_environment(launch),
                         phase=phase, settings_file=Path(settings_file), review_hook=False)
                     if problem is not None:
                         await self.resident.stop(kill=True)
@@ -498,15 +559,19 @@ class TaskManagerAgent:
         if self.mode != "direct":
             return
         phase = self.started_for_turn or "turn"
-        env = launch.runtime.environment(launch)
+        env = self._cli_environment(launch)
+        if self.tmpdir is None:  # a direct process is only ever started with one
+            raise RuntimeError("the direct session has no private temporary directory")
         work_dir = Path(reopened.work_dir)
+        shared = task_manager_sandbox.shared_write_roots(env)
         private_dir = (self.pool.runtime_root / "task-managers" / self.task_id / "mcp-cwd").resolve()  # as launch wrapped it
         expected = task_manager_readback.Expected(
             private_dir=private_dir,
-            pins=task_manager_sandbox.pins(work_dir, allowed_domains=self.allowed_domains, read_deny=self.read_deny),
+            pins=task_manager_sandbox.pins(work_dir, allowed_domains=self.allowed_domains, read_deny=self.read_deny,
+                                           write_deny=shared),
             fs_allow_write=frozenset(),
-            writes_allowed=task_manager_readback.writes_allowed(
-                env.get("HOME") or str(Path.home()), os.getuid(), env.get("CLAUDE_CODE_TMPDIR"), self.read_deny),
+            writes_allowed=self._writes_allowed(env),
+            temp_root=self.tmpdir.write_root, shared_writes=frozenset(shared), uid=os.getuid(),
             mcp=task_manager_readback.expected_mcp(library_mcp_servers(launch.library), private_dir),
             known_tools=task_manager_readback.KNOWN_BUILTIN_TOOLS[task_manager_safety.VERIFIED_CLI_VERSION])
         self.init_tools = None
@@ -534,6 +599,20 @@ class TaskManagerAgent:
         raise Refused(RefuseReason(reason.value),
                       task_manager_readback.notice(mismatches, task_manager_safety.VERIFIED_CLI_VERSION))
 
+    async def _prepare_turn(self) -> tuple[Mapping[str, Any], Any, Launch, SystemPrompt]:
+        """``prepare`` for a turn. A direct session of a worktree task is refused here too, after the directory check
+        (``task_manager_dirs.check``) that refuses it before any launch: the turn's ref guard and end-of-turn commit
+        were not reviewed for that combination."""
+        prepared = await self.prepare()
+        if self.mode == "direct" and prepared[0].get("workspace_mode") == "worktree":
+            task_manager_safety.record_refusal(task_manager_safety.Reason.WORKTREE_UNSUPPORTED, "turn")
+            await self.resident.stop(kill=True)
+            raise Refused(RefuseReason.WORKTREE_UNSUPPORTED,
+                          "The task Manager's direct mode does not run a task that works in its own worktree. Use the "
+                          "background (orchestrated) mode for it, or open the task in place on a repository.",
+                          task_manager_dirs.Kind.WORKSPACE_MODE)
+        return prepared
+
     async def turn(self, request: _Request) -> None:
         try:
             gate = await task_budget.gate(self.task_id)
@@ -547,14 +626,18 @@ class TaskManagerAgent:
         if gate is not None and gate.unknown_models:
             await activity.insert_activity(task_id=self.task_id, kind="error",
                 summary="Warning: task Manager cost is unknown for " + ", ".join(gate.unknown_models))
-        task, reopened, launch, prompt = await self.prepare()
+        task, reopened, launch, prompt = await self._prepare_turn()
         await self._verify(launch, reopened)
+        # A worktree task never gets here in direct mode (``_prepare_turn``), so the worktree conditions below are
+        # unreachable in v1.
         # An in-place direct session writes the real checkout: record its branches and tags and settle the task branch
         # (a detached or moved HEAD refuses here, before the message is admitted).
         refs_before, task_branch = ((await task_manager_refs.begin_turn(task, reopened.work_dir, sink=request.sink, phase="turn"))
                                     if self.mode == "direct" and task.get("workspace_mode") != "worktree" else (None, ""))
         if not request.admitted.done():
             request.admitted.set_result(Submitted("started"))
+        # After the readback and every gate that can refuse the turn: a refused turn does not use up the notice.
+        await self._notice_skipped(request.sink, request.message_id)
         rotating = self.context_rotation_pending
         if rotating:
             await request.sink.event(TaskManagerEvent.SESSION_FRESH,
@@ -665,8 +748,9 @@ class TaskManagerAgent:
                         await request.sink.event(TaskManagerEvent.SESSION_FRESH,
                                                 {"reason": "resume_failed", "detail": str(exc)})
                         # Re-run all configuration and review gates before the one fresh attempt.
-                        task, reopened, launch, prompt = await self.prepare()
+                        task, reopened, launch, prompt = await self._prepare_turn()
                         await self._verify(launch, reopened)
+                        await self._notice_skipped(request.sink, request.message_id)
                         continue
                     text = str((result.result_event or {}).get("result") or "".join(pieces))
                     outcome = ("stopped" if result.stopped else "success"
@@ -924,11 +1008,13 @@ class TaskManagerPool:
             self._available.notify_all()
         for request in queued:
             await self._refuse(request, RefuseReason.SHUTTING_DOWN, "The task Manager is shutting down.")
-        self._ticker.cancel()
-        await asyncio.gather(self._ticker, return_exceptions=True)
-        for task in running:
-            task.cancel()
-        await asyncio.gather(*(a.resident.stop(kill=True) for a in list(self.agents.values())))
-        await asyncio.gather(*running, *closing, return_exceptions=True)
+        await cancel_tasks([self._ticker])
+        # The runs are cancelled in the gather. A cancel here as well would land while that turn's cleanup runs.
+        await asyncio.gather(
+            cancel_tasks(running, again_after=RECANCEL_SEC),
+            *(a.resident.stop(kill=True) for a in list(self.agents.values())),
+        )
+        if closing:
+            await asyncio.gather(*closing, return_exceptions=True)
         if _pool is self:
             _pool = None

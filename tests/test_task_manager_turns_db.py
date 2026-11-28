@@ -22,6 +22,12 @@ async def stop(pool, task_id, message_id):
     return await result if inspect.isawaitable(result) else result
 
 
+def _allow_direct_worktree(monkeypatch):
+    """Lift both refusals of a direct worktree session: the directory check's and the turn's own."""
+    monkeypatch.setattr("looper.agents.task_manager_dirs.check", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tm.TaskManagerAgent, "_prepare_turn", tm.TaskManagerAgent.prepare)
+
+
 @pytest.fixture
 def native(monkeypatch, tmp_path):
     return NativeTaskManager(monkeypatch, tmp_path)
@@ -320,9 +326,9 @@ def test_turn_commits_only_owned_worktree(monkeypatch, tmp_path, native, workspa
         git("add", "README.md")
         git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--no-gpg-sign", "-m", "Initial")
         head = git("rev-parse", "HEAD")
-        # v1 refuses a direct worktree session. This case still covers the commit rules past that check.
+        # v1 refuses a direct worktree session. This case still covers the commit rules past those checks.
         if workspace_mode == "worktree":
-            monkeypatch.setattr("looper.agents.task_manager_dirs.check", lambda *args, **kwargs: None)
+            _allow_direct_worktree(monkeypatch)
         task_id, _, _ = await native.create(db, workspace_mode=workspace_mode, path=directory)
         pool = tm.TaskManagerPool(tmp_path / "runtime", native.executable, max_resident=lambda: 2)
         try:
@@ -364,8 +370,8 @@ def _run_scoped_turn(monkeypatch, tmp_path, native, message, *, dirty=(), status
 
     async def check(db):
         repository, _ = _scoped_repository(tmp_path)
-        # v1 refuses a direct worktree session. These tests still cover the commit rules past that check.
-        monkeypatch.setattr("looper.agents.task_manager_dirs.check", lambda *args, **kwargs: None)
+        # v1 refuses a direct worktree session. These tests still cover the commit rules past those checks.
+        _allow_direct_worktree(monkeypatch)
         task_id, _, _ = await native.create(db, status=status, workspace_mode="worktree", path=repository)
         pool = tm.TaskManagerPool(tmp_path / "runtime", native.executable, max_resident=lambda: 2)
         try:
