@@ -1,0 +1,46 @@
+{
+  "argv": [
+    "env",
+    "CURSOR_CONFIG_DIR=<root>/cursor-agent/<fresh>/config",
+    "CURSOR_DATA_DIR=<root>/cursor-agent/<fresh>/data",
+    "TMPDIR=/tmp/<fresh>",
+    "bin",
+    "-p",
+    "--output-format",
+    "stream-json",
+    "--force",
+    "--trust",
+    "--sandbox",
+    "disabled",
+    "--disable-auto-update",
+    "--model",
+    "gpt-5.5",
+    "--plugin-dir",
+    "<root>/cursor-agent/<fresh>/looper-plugin"
+  ],
+  "configured_mcp_servers": [
+    "inventory_desktop_probe"
+  ],
+  "default_mcp_servers": [],
+  "desktop_tools_absent": "FAIL",
+  "effective_tools": [],
+  "env": [
+    "CURSOR_CONFIG_DIR=<root>/cursor-agent/<fresh>/config",
+    "CURSOR_DATA_DIR=<root>/cursor-agent/<fresh>/data",
+    "TMPDIR=/tmp/<fresh>"
+  ],
+  "home_private": false,
+  "known_issue": "Cursor keeps the operator HOME, so a user-level MCP server is not excluded from the launch.",
+  "launch_desktop_names": [],
+  "listable_offline": false,
+  "listable_reason": "not listable offline",
+  "loads_operator_config": true,
+  "looper_standin_loaded": true,
+  "looper_standin_skipped": false,
+  "named_tools": [],
+  "platform_tools": [],
+  "runtime": "cursor-agent",
+  "status": "FAIL",
+  "user_level_standin_loaded": false,
+  "user_mcp_excluded": false
+}

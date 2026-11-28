@@ -1,0 +1,25 @@
+{
+  "argv": [
+    "<operator-command>",
+    "list-tools"
+  ],
+  "configured_mcp_servers": [],
+  "default_mcp_servers": [],
+  "desktop_tools_absent": "not listable offline",
+  "effective_tools": [],
+  "env": [],
+  "home_private": false,
+  "known_issue": null,
+  "launch_desktop_names": [],
+  "listable_offline": false,
+  "listable_reason": "not listable offline",
+  "loads_operator_config": false,
+  "looper_standin_loaded": false,
+  "looper_standin_skipped": false,
+  "named_tools": [],
+  "platform_tools": [],
+  "runtime": "acp",
+  "status": "pass",
+  "user_level_standin_loaded": false,
+  "user_mcp_excluded": false
+}

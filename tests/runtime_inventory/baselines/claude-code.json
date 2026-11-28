@@ -1,0 +1,54 @@
+{
+  "argv": [
+    "bin",
+    "--print",
+    "--verbose",
+    "--output-format",
+    "stream-json",
+    "--include-partial-messages",
+    "--input-format",
+    "stream-json",
+    "--replay-user-messages",
+    "--setting-sources",
+    "project",
+    "--strict-mcp-config",
+    "--settings",
+    "{\"autoMemoryEnabled\":false,\"claudeMdExcludes\":[\"<root>/CLAUDE.md\",\"<root>/.claude/CLAUDE.md\",\"<root>/.claude/rules/**\",\"<root>/AGENTS.md\",\"<root>/.claude/AGENTS.md\",\"<root>/operator-home/.claude/CLAUDE.md\",\"<root>/operator-home/.claude/rules/**\",\"<root>/operator-home/.claude/AGENTS.md\"],\"crossSessionInbound\":\"refuse\"}",
+    "--append-system-prompt-file",
+    "<root>/prompts/inventory.md",
+    "--system-prompt-snapshot",
+    "off",
+    "--dangerously-skip-permissions",
+    "--disallowedTools",
+    "ListAgents",
+    "--model",
+    "opus",
+    "--teammate-mode",
+    "in-process"
+  ],
+  "configured_mcp_servers": [
+    "inventory_desktop_probe"
+  ],
+  "default_mcp_servers": [],
+  "desktop_tools_absent": "not listable offline",
+  "effective_tools": [
+    "ListAgents"
+  ],
+  "env": [],
+  "home_private": false,
+  "known_issue": null,
+  "launch_desktop_names": [],
+  "listable_offline": false,
+  "listable_reason": "not listable offline",
+  "loads_operator_config": false,
+  "looper_standin_loaded": true,
+  "looper_standin_skipped": false,
+  "named_tools": [
+    "ListAgents"
+  ],
+  "platform_tools": [],
+  "runtime": "claude-code",
+  "status": "pass",
+  "user_level_standin_loaded": false,
+  "user_mcp_excluded": true
+}

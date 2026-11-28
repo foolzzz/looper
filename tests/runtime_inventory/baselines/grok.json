@@ -1,0 +1,43 @@
+{
+  "argv": [
+    "env",
+    "GROK_HOME=<root>/grok/<fresh>",
+    "HOME=<root>/grok/<fresh>",
+    "bin",
+    "--prompt-file",
+    "/dev/stdin",
+    "--output-format",
+    "streaming-messages-json",
+    "--always-approve",
+    "--trust",
+    "--no-auto-update",
+    "-m",
+    "gpt-5.5",
+    "--effort",
+    "low"
+  ],
+  "configured_mcp_servers": [
+    "inventory_desktop_probe"
+  ],
+  "default_mcp_servers": [],
+  "desktop_tools_absent": "not listable offline",
+  "effective_tools": [],
+  "env": [
+    "GROK_HOME=<root>/grok/<fresh>",
+    "HOME=<root>/grok/<fresh>"
+  ],
+  "home_private": true,
+  "known_issue": null,
+  "launch_desktop_names": [],
+  "listable_offline": false,
+  "listable_reason": "not listable offline",
+  "loads_operator_config": false,
+  "looper_standin_loaded": true,
+  "looper_standin_skipped": false,
+  "named_tools": [],
+  "platform_tools": [],
+  "runtime": "grok",
+  "status": "pass",
+  "user_level_standin_loaded": false,
+  "user_mcp_excluded": true
+}
