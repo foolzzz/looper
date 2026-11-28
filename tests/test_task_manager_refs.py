@@ -927,6 +927,180 @@ def test_moving_the_commit_in_another_tasks_link_alone_does_not_need_you(repo):
     assert {(c.restore, c.not_restorable) for c in report.info} == {(None, refs.NotRestorable.OTHER_TASK_BRANCH)}
 
 
+# --- Another unfinished task's branch hand-made a symbolic ref: no command may move what it resolves to
+
+STEP = "refs/heads/looper/task-two/step"
+END, MID, ASIDE = "refs/heads/end", "refs/heads/mid", "refs/heads/aside"  # ``aside`` is read by no other task
+
+
+def _point(repo: Path, name: str, target: str) -> None:
+    git(repo, "symbolic-ref", name, target)
+
+
+def _set(repo: Path, name: str, rev: str) -> None:
+    git(repo, "update-ref", name, git(repo, "rev-parse", rev))
+
+
+def _chain_of_step(repo: Path, *names: str) -> None:
+    for outer, inner in zip((STEP, *names), names):
+        _point(repo, outer, inner)
+
+
+# Before the turn, then the turn. ``first`` and ``second`` are two commits.
+OTHER_TASK_CHAINS = {
+    "end moved": (lambda r: (_set(r, END, "first"), _chain_of_step(r, END)),
+                  lambda r: _set(r, END, "second")),
+    "end moved behind a link": (lambda r: (_set(r, END, "first"), _chain_of_step(r, MID, END)),
+                                lambda r: _set(r, END, "second")),
+    "end moved behind a hop that is not compared": (
+        lambda r: (_set(r, END, "first"), _chain_of_step(r, "refs/remotes/o/h", END)),
+        lambda r: _set(r, END, "second")),
+    "middle link pointed elsewhere": (
+        lambda r: (_set(r, END, "first"), _set(r, "refs/heads/else", "second"), _chain_of_step(r, MID, END)),
+        lambda r: _point(r, MID, "refs/heads/else")),
+    "dangling end created": (lambda r: _chain_of_step(r, END), lambda r: _set(r, END, "second")),
+    "end deleted": (lambda r: (_set(r, END, "first"), _chain_of_step(r, END)),
+                    lambda r: git(r, "update-ref", "-d", END)),
+    "link made in the turn": (lambda r: _set(r, END, "first"),
+                              lambda r: (_chain_of_step(r, END), _set(r, END, "second"))),
+    # Where the disk ignores case, this target opens the end's file.
+    "end spelled in another case": (lambda r: (_set(r, END, "first"), _chain_of_step(r, "refs/heads/END")),
+                                    lambda r: _set(r, END, "second")),
+    # A command for the other link would put back the hop that is not compared, which both read.
+    "shared hop that is not compared pointed elsewhere": (
+        lambda r: (_set(r, END, "first"), _set(r, "refs/heads/else", "second"),
+                   _chain_of_step(r, "refs/remotes/o/h", END), _point(r, MID, "refs/remotes/o/h")),
+        lambda r: _point(r, "refs/remotes/o/h", "refs/heads/else")),
+    "link removed in the turn": (
+        lambda r: (_set(r, END, "first"), _chain_of_step(r, END)),
+        lambda r: (git(r, "symbolic-ref", "-d", STEP), _set(r, END, "second"))),
+}
+
+
+def _resolves(repo: Path, name: str) -> str:
+    found = subprocess.run(["git", "-C", str(repo), "rev-parse", "-q", "--verify", name], env=_shell_env(),
+                           capture_output=True, text=True, timeout=30)
+    return found.stdout.strip()
+
+
+def _two_commits(repo: Path) -> None:
+    git(repo, "branch", "first", "main")
+    commit(repo, "second.txt")
+    git(repo, "branch", "second", "main")
+
+
+def _report_with_task_two(repo: Path, turn, *, branch: str = "main") -> refs.Report:
+    async def active(task_id: str) -> bool:
+        return task_id == "task-two"
+
+    return run(repo, turn, active=active, branch=branch)
+
+
+def _follow_every_command(repo: Path, report: refs.Report) -> None:
+    """Every command the report gives, run with git: none changes what the other task's branch resolves to."""
+    left = _resolves(repo, STEP)
+    for command in dict.fromkeys(c.restore for c in (*report.changes, *report.info) if c.restore):
+        _run(repo, command)
+        assert _resolves(repo, STEP) == left, command
+
+
+@pytest.mark.parametrize("direct_targets", [True, False])
+@pytest.mark.parametrize("scenario", OTHER_TASK_CHAINS)
+def test_no_command_moves_what_another_tasks_symbolic_branch_resolves_to(repo, monkeypatch, scenario, direct_targets):
+    _two_commits(repo)
+    _set(repo, ASIDE, "first")
+    setup, turn = OTHER_TASK_CHAINS[scenario]
+    setup(repo)
+    if not direct_targets:
+        _without_direct_targets(monkeypatch, "git_too_old")
+    report = _report_with_task_two(repo, lambda: (turn(repo), _set(repo, ASIDE, "second")))
+    _follow_every_command(repo, report)
+    # The control: a branch the other task does not read through keeps its command, and it works.
+    assert by_ref(report)[ASIDE].restore is not None and _resolves(repo, ASIDE) == _resolves(repo, "first")
+    # What has no command stays a change that needs the operator, with the reason.
+    ordinary = [c for c in report.changes if c.ref != ASIDE]
+    assert all(c.restore is None and c.not_restorable is not None for c in ordinary)
+    assert report.needs_you
+    if direct_targets:
+        assert {c.not_restorable for c in ordinary} <= {refs.NotRestorable.OVERLAPPING_TURN}
+
+
+def test_a_branch_no_other_task_reads_keeps_its_command_beside_a_symbolic_task_branch(repo):
+    _two_commits(repo)
+    _set(repo, END, "first")
+    _set(repo, ASIDE, "first")
+    _chain_of_step(repo, END)
+    report = _report_with_task_two(repo, lambda: _set(repo, ASIDE, "second"))
+    change, = report.changes
+    assert change.ref == ASIDE and _run(repo, change.restore).returncode == 0
+    assert _resolves(repo, ASIDE) == _resolves(repo, "first") == _resolves(repo, STEP)
+
+
+def test_a_branch_only_a_finished_tasks_symbolic_branch_reads_keeps_its_command(repo):
+    _two_commits(repo)
+    _set(repo, END, "first")
+    _chain_of_step(repo, END)
+    report = run(repo, lambda: _set(repo, END, "second"))  # no task is active
+    assert by_ref(report)[END].restore is not None
+
+
+def _hard_link_step(repo: Path, tmp_path) -> None:
+    os.link(repo / ".git" / STEP, tmp_path / "second-name")
+
+
+def _link_step_directory(repo: Path, tmp_path) -> None:
+    folder = (repo / ".git" / STEP).parent
+    shutil.move(folder, tmp_path / "moved")
+    folder.symlink_to(tmp_path / "moved")
+
+
+def _link_looper_directory(repo: Path, tmp_path) -> None:
+    folder = repo / ".git" / "refs" / "heads" / "looper"
+    shutil.move(folder, tmp_path / "moved")
+    folder.symlink_to(tmp_path / "moved")
+
+
+@pytest.mark.parametrize("when", ["before the turn", "in the turn"])
+@pytest.mark.parametrize("refuse", [_hard_link_step, _link_step_directory, _link_looper_directory])
+def test_a_refused_branch_of_another_task_leaves_no_command(repo, tmp_path, refuse, when):
+    """What a branch Looper does not read can reach is unknown, so nothing is safe to write."""
+    _two_commits(repo)
+    _set(repo, END, "first")
+    _set(repo, ASIDE, "first")
+    _chain_of_step(repo, END)
+    if when == "before the turn":
+        refuse(repo, tmp_path)
+
+    def turn():
+        if when == "in the turn":
+            refuse(repo, tmp_path)
+        _set(repo, END, "second")
+        _set(repo, ASIDE, "second")
+
+    report = _report_with_task_two(repo, turn)
+    _follow_every_command(repo, report)
+    assert [c.restore for c in (*report.changes, *report.info)] == [None] * (len(report.changes) + len(report.info))
+    assert by_ref(report)[END].not_restorable is refs.NotRestorable.OVERLAPPING_TURN and report.needs_you
+
+
+@pytest.mark.parametrize("hop", ["HEAD", "refs/hidden/h"])
+def test_another_tasks_chain_that_cannot_be_followed_to_its_end_leaves_no_command(repo, monkeypatch, hop):
+    """Past ``HEAD``, or a hop git cannot read, the middle links of the chain are unknown."""
+    _two_commits(repo)
+    for name in (END, "refs/heads/else"):
+        _set(repo, name, "first" if name == END else "second")
+    _point(repo, MID, END)
+    _point(repo, STEP, hop)
+    _point(repo, hop, MID)
+    if hop != "HEAD":
+        _git_cannot_read(monkeypatch, hop)
+    report = _report_with_task_two(repo, lambda: _point(repo, MID, "refs/heads/else"),
+                                   branch="mid" if hop == "HEAD" else "main")
+    _follow_every_command(repo, report)
+    change, = report.changes
+    assert change.ref == MID and change.restore is None
+
+
 def test_the_snapshot_records_every_hop_of_a_chain_dangling_ones_and_those_outside_included(repo):
     git(repo, "symbolic-ref", "refs/heads/inner", "refs/heads/other")
     git(repo, "symbolic-ref", "refs/heads/outer", "refs/heads/inner")

@@ -23,8 +23,11 @@ changed, or changes nothing. When the chains cannot be known, the report says so
 change is still listed, told apart by what Looper's own read of the ref files shows (``Snapshot.spelled``).
 
 Snapshots cannot tell which of two turns on one repository changed a ref, so a turn whose time overlapped another
-task's turn there gets no command at all (``open_turn``, ``close_turn``). Nor does any ref that shares a command with a
-change to another unfinished task's branch: following a command Looper gives never writes that branch.
+task's turn there gets no command at all (``open_turn``, ``close_turn``). Nor is a command given that would write
+another unfinished task's branch, or any name that branch reads through before or after the turn when it is a symbolic
+ref (``_reads``), nor one that shares a command with a change to that branch. When such a branch cannot be followed (a
+refused ref file or directory, a chain through ``HEAD``, a hop outside branches and tags that git cannot read), the
+report has no command at all.
 """
 from __future__ import annotations
 
@@ -106,7 +109,8 @@ class NotRestorable(str, Enum):
     CHAIN_OUTSIDE_REFS = "chain_outside_refs"  # a hop outside ``refs/``, such as ``HEAD``: Looper never writes those
     CHAIN_UNREADABLE = "chain_unreadable"  # git could not read a hop of the chain
     REF_FILE_UNREADABLE = "ref_file_unreadable"  # Looper refused a ref file or directory the ref is read from
-    # It may be another task's work: its turn on this repository ran meanwhile, or the command would write its branch.
+    # It may be another task's work: its turn on this repository ran meanwhile, or the command would or might write its
+    # branch or what that branch reads through.
     OVERLAPPING_TURN = "overlapping_turn"
     OTHER_TASK_BRANCH = "other_task_branch"  # information only: another unfinished task's branch, a command would undo it
 
@@ -223,6 +227,33 @@ def _chain(snap: Snapshot, name: str) -> list[str]:
     return chain
 
 
+def _key(name: str) -> str:
+    """``name`` as a disk that ignores case and Unicode normalization sees it: two such spellings can open one file."""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _reads(snap: Snapshot, ref: str) -> tuple[set[str], bool]:
+    """The keys of every name ``ref`` is or reads through in ``snap``, by any target git or a ref file gives (without
+    direct targets that includes the recorded end of the chain), and whether those are all of them: nothing is known
+    past a name outside ``refs/`` (``HEAD``) or a hop git could not read."""
+    edges: dict[str, set[str]] = {}
+    for links in (snap.hops, snap.symrefs, snap.spelled):
+        for name, target in links.items():
+            edges.setdefault(_key(name), set()).add(target)
+    found: set[str] = set()
+    queue, complete = [ref], True
+    while queue:
+        name = queue.pop()
+        if _key(name) in found:
+            continue
+        found.add(_key(name))
+        unread = (snap.gap is None and not name.startswith(COMPARED)
+                  and name not in snap.hops and name not in snap.outside)
+        complete = complete and name.startswith("refs/") and not unread
+        queue.extend(edges.get(_key(name), ()))
+    return found, complete
+
+
 def _spelled_retarget(before: Snapshot, after: Snapshot, name: str) -> bool:
     """Whether the ref files show another direct target for ``name``, or for a ref outside branches and tags that it
     reads through (such a hop has no entry of its own). Without direct targets from git, only this shows a retarget
@@ -277,11 +308,13 @@ def _direct_command(ref: str, old: str | None, new: str | None) -> str:
     return f"git update-ref --no-deref {name} {old} {new}"
 
 
-def _transaction(before: Snapshot, after: Snapshot, names: Iterable[str], kept: Mapping[str, Value]) -> str:
+def _transaction(before: Snapshot, after: Snapshot, names: Iterable[str],
+                 kept: Mapping[str, Value]) -> tuple[str, frozenset[str]]:
     """One ``git update-ref`` transaction over ``names``: each is put back to its value before the turn (``kept`` says
     otherwise for the task branch), and each one that stays is checked to still hold its value after the turn. git
-    applies all of it or none, so no order between commands matters."""
-    guards, lines = [], []
+    applies all of it or none, so no order between commands matters. The answer: the command and the names it
+    writes."""
+    guards, lines, written = [], [], set()
     for name in sorted(names):
         # A name only the end-of-turn chains read has no recorded earlier value: it is checked, never written.
         known = name.startswith(COMPARED) or name in before.hops or name in before.outside
@@ -290,6 +323,8 @@ def _transaction(before: Snapshot, after: Snapshot, names: Iterable[str], kept: 
         if now is None or now[0] == "oid":
             # git checks a value through a symbolic ref, so that the name still is none is the shell's to check.
             guards.append(f"! git symbolic-ref -q --no-recurse {_quote(name)} >/dev/null")
+        if want != now:
+            written.add(name)
         if want == now:
             if now is None:
                 lines.append(("verify", name))
@@ -313,13 +348,15 @@ def _transaction(before: Snapshot, after: Snapshot, names: Iterable[str], kept: 
             current = _resolved(after, name)
             lines.append(("update", name, want[1], *([current] if current else [])))
     words = " ".join(_quote(" ".join(line)) for line in lines)
-    return " && ".join([*guards, f"printf '%s\\n' {words} | git update-ref --no-deref --stdin"])
+    command = " && ".join([*guards, f"printf '%s\\n' {words} | git update-ref --no-deref --stdin"])
+    return command, frozenset(written)
 
 
 def _commands(before: Snapshot, after: Snapshot, scopes: list[set[str]],
-              kept: Mapping[str, Value]) -> list[tuple[str | None, NotRestorable | None]]:
+              kept: Mapping[str, Value]) -> list[tuple[str | None, NotRestorable | None, frozenset[str]]]:
     """For each reported entry (``scopes``: its ref and every ref it reads through before and after the turn), its
-    restore command or why there is none. Entries whose scopes meet share one command."""
+    restore command or why there is none, and the names the command writes. Entries whose scopes meet share one
+    command."""
     root: dict[str, str] = {}
 
     def find(name: str) -> str:
@@ -335,16 +372,17 @@ def _commands(before: Snapshot, after: Snapshot, scopes: list[set[str]],
     for scope in scopes:
         for name in scope:
             groups.setdefault(find(name), set()).add(name)
-    made: dict[str, tuple[str | None, NotRestorable | None]] = {}
+    made: dict[str, tuple[str | None, NotRestorable | None, frozenset[str]]] = {}
     for key, names in groups.items():
         if (why := _gap(before, after, names)) is not None:
-            made[key] = None, why
+            made[key] = None, why, frozenset()
         elif any(name in before.symrefs or name in before.hops or name in after.symrefs or name in after.hops
                  for name in names):
-            made[key] = _transaction(before, after, names, kept), None
+            command, written = _transaction(before, after, names, kept)
+            made[key] = command, None, written
         else:  # direct refs only, and so a single one
             name, = names
-            made[key] = _direct_command(name, before.refs.get(name), after.refs.get(name)), None
+            made[key] = _direct_command(name, before.refs.get(name), after.refs.get(name)), None, frozenset(names)
     return [made[find(next(iter(scope)))] for scope in scopes]
 
 
@@ -865,6 +903,13 @@ async def compare(work_dir: str | Path, before: Snapshot, after: Snapshot, *, ta
     entries: list[tuple[RefChange, set[str], bool]] = []
     task_ref, own_commits, needs_you = HEADS + task_branch, 0, False
     kept: dict[str, Value] = {}  # the task branch, where a command leaves other than its value before the turn
+    owned: set[str] = set()  # the keys of every name another unfinished task's branch is or reads through
+    # Whether such a branch may reach names that are not known. A refused directory that holds branches counts.
+    unfollowed = bool(refused & {HEADS.rstrip("/"), LOOPER.rstrip("/")})
+    for name in refused:
+        if name.startswith(LOOPER) and name != task_ref:
+            owner = name.removeprefix(LOOPER).split("/", 1)[0]
+            unfollowed = unfollowed or (owner != task_id and await active_task(owner))
     names = {name for snap in (before, after) for name in (*snap.refs, *snap.symrefs, *snap.hops, *snap.unreadable)
              if name.startswith(COMPARED) or name in _ROOTS}
     for ref in sorted(names, key=lambda name: (name != task_ref, name)):  # the task branch first
@@ -873,6 +918,11 @@ async def compare(work_dir: str | Path, before: Snapshot, after: Snapshot, *, ta
         owner = ref.removeprefix(LOOPER).split("/", 1) if ref.startswith(LOOPER) else None
         informs = bool(ref != task_ref and owner and len(owner) == 2 and owner[0] != task_id
                        and await active_task(owner[0]))
+        if informs:  # changed or not, and with or without an entry
+            for snap in (before, after):
+                read, complete = _reads(snap, ref)
+                owned |= read
+                unfollowed = unfollowed or not complete
         if _within(ref, refused):  # whether it changed cannot be known: said in every report, never skipped
             needs_you = needs_you or (ref != task_ref and not informs)
             entries.append((RefChange(display(ref), Change.UNREADABLE, old, new, None), {ref}, informs))
@@ -912,11 +962,13 @@ async def compare(work_dir: str | Path, before: Snapshot, after: Snapshot, *, ta
     commands = _commands(before, after, [scope for _, scope, _ in entries], kept)
     if before.window is not None and before.window.overlapped:
         # Any of these changes may be the other turn's: a command would undo it.
-        commands = [(None, why or NotRestorable.OVERLAPPING_TURN) for _, why in commands]
-    # A command that would write another unfinished task's branch is offered to nothing that shares it.
-    theirs = {command for (command, _), (_, _, informs) in zip(commands, entries) if informs and command}
+        commands = [(None, why or NotRestorable.OVERLAPPING_TURN, frozenset()) for _, why, _ in commands]
+    # A command that would, or might, write what another unfinished task's branch is or reads through is offered to
+    # nothing that shares it.
+    theirs = {command for (command, _, written), (_, _, informs) in zip(commands, entries)
+              if command and (informs or unfollowed or owned & {_key(name) for name in written})}
     changes, info = [], []
-    for (entry, _, informs), (command, why) in zip(entries, commands):
+    for (entry, _, informs), (command, why, _) in zip(entries, commands):
         if command in theirs:
             command, why = None, NotRestorable.OTHER_TASK_BRANCH if informs else NotRestorable.OVERLAPPING_TURN
         (info if informs else changes).append(replace(entry, restore=command, not_restorable=why))
