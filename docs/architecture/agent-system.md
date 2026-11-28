@@ -1126,10 +1126,12 @@ them.
   through before or after the turn (without direct targets, the recorded end of its chain), whether or not the branch
   itself changed; names are matched ignoring case and Unicode normalization. A command that would write one, or that
   covers a change to the branch itself, is withheld from every entry it is listed under: those in `changes` stay
-  there and count for "needs you", with `overlapping_turn` (unless another reason applies). When what the branch reads
-  through cannot be known (its ref file, a directory holding it, or a ref it reads through is refused; its chain is
-  seen to go through `HEAD` or another name outside `refs/`; git cannot read one of its hops outside branches and
-  tags), the report has no command at all, and so do later turns' reports while that lasts. Not covered: a link
+  there and count for "needs you", with `overlapping_turn` (unless another reason applies). What the branch reads
+  through is known only when every target in its chain, before and after the turn, is an existing branch under
+  `refs/heads/` that is no symbolic ref. Otherwise (a further link; another namespace, per-worktree ones such as
+  `refs/worktree/` included; a root ref or another name outside `refs/`; a missing, refused or unreadable ref), or
+  when its own ref file or a directory holding it is refused,
+  the report has no command at all, and so do later turns' reports while that lasts. Not covered: a link
   swapped and swapped back between two reads, a branch linked after the report was made, and in a reftable repository
   a dangling link, which is not listed. The
   task branch is recorded once, at the first enablement (`task_manager_branches`, with a
