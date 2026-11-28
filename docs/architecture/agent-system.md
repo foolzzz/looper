@@ -1121,10 +1121,17 @@ them.
   `task_manager_ref_reports` and listed in the needs-you section `task_manager_refs` until the
   operator resolves it (`tasks.task_manager_ref_report_resolve`, which changes nothing in git); a change
   under `refs/heads/looper/<other task>/` while that task exists and is unfinished is `info` only, with no
-  command (`other_task_branch`, unless another reason applies): it would undo that task's work. When chains tie
-  it to a change, so that one command would write both, nothing on that chain gets a command: the changes are
-  listed with `overlapping_turn` (unless another reason applies), so following the commands Looper gives never
-  writes that task's branch. The
+  command (`other_task_branch`, unless another reason applies): it would undo that task's work. Such a branch may
+  have been made a symbolic ref by hand, so no command is given that would write the branch or any name it reads
+  through before or after the turn (without direct targets, the recorded end of its chain), whether or not the branch
+  itself changed; names are matched ignoring case and Unicode normalization. A command that would write one, or that
+  covers a change to the branch itself, is withheld from every entry it is listed under: those in `changes` stay
+  there and count for "needs you", with `overlapping_turn` (unless another reason applies). When what the branch reads
+  through cannot be known (its ref file, a directory holding it, or a ref it reads through is refused; its chain is
+  seen to go through `HEAD` or another name outside `refs/`; git cannot read one of its hops outside branches and
+  tags), the report has no command at all, and so do later turns' reports while that lasts. Not covered: a link
+  swapped and swapped back between two reads, a branch linked after the report was made, and in a reftable repository
+  a dangling link, which is not listed. The
   task branch is recorded once, at the first enablement (`task_manager_branches`, with a
   `sandbox_notice` event that the real checkout is edited directly); a detached `HEAD` then refuses the
   first turn (`head_detached`), and every later turn refuses while `HEAD` is not on that branch
