@@ -28,7 +28,7 @@ def test_session_text_is_the_marked_subset_and_resident_text_is_unchanged(tmp_pa
     _vault(tmp_path, monkeypatch, NOTE)
     assert asyncio.run(operator_profile.resident_text()) == (
         "Name: Ada Example\nCommunication:\n- Lead with the conclusion\n"
-        "Standing rules:\n- Builds the Beacon service at Example Corp")
+        "About:\n- Builds the Beacon service at Example Corp")
     assert asyncio.run(operator_profile.session_text()) == "Communication:\n- Lead with the conclusion"
 
 

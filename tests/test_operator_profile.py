@@ -512,7 +512,7 @@ def test_only_inline_entries_marked_for_the_hook_are_shared(tmp_path: Path) -> N
         "Communication:\n"
         "- Pairs on reviews every Friday\n"
         "- Lead with the conclusion\n"
-        "Standing rules:\n"
+        "About:\n"
         "- UTC+2; read times as local")
     for hidden in ("Ada Example", "Atlas", "Beacon", "21:00", "Gamma", "Mystery", "[share::"):
         assert hidden not in shared.text + repr(shared.payload())

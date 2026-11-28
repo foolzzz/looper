@@ -218,7 +218,8 @@ def test_real_server_profile_show_and_installed_hook_share_only_marked_entries(t
     def command(*parts):
         return subprocess.run(
             [sys.executable, "-m", "looper.cli", *parts, "--runtime-root", str(runtime)],
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=5, env=env,
+            stdin=subprocess.DEVNULL, capture_output=True, env=env,
+            timeout=30,  # hang guard only: `status` runs the profile reader, the Claude CLI and two requests
         )
 
     with fresh_database_without_recording(DSN) as (database_url, _):
@@ -231,7 +232,9 @@ def test_real_server_profile_show_and_installed_hook_share_only_marked_entries(t
             assert original.returncode == 0 and original.stderr == b""
             assert original.stdout == "Standing rules:\n- No proactive messages from 22:00 to 08:00".encode()
             resident = api.post("/api/v1/profile/get", {})["result"]["text"]
-            assert resident.startswith("Name: Ada Example\n") and "Atlas" in resident and "22:00" in resident
+            manager_text = ("Name: Ada Example\nStanding rules:\n- No proactive messages from 22:00 to 08:00\n"
+                            "About:\n- Working on Atlas and Beacon")
+            assert resident == manager_text
             hook = command("claude-code", "profile", "--hook")
             assert hook.returncode == 0 and hook.stderr == b""
             expected = {"hookSpecificOutput": {
@@ -254,6 +257,24 @@ def test_real_server_profile_show_and_installed_hook_share_only_marked_entries(t
             status = command("claude-code", "status")
             assert status.returncode == 0, status.stdout + status.stderr
             assert b"profile hook: installed" in status.stdout
+            # An installation whose note marks no entry, as right after an upgrade.
+            note = vault / "记忆" / "画像.md"
+            note.write_text(note.read_text(encoding="utf-8").replace(" [share:: hook]", ""), encoding="utf-8")
+            for silent in (command("profile", "show"), command("claude-code", "profile", "--hook")):
+                assert (silent.returncode, silent.stdout, silent.stderr) == (0, b"", b"")
+            shell = subprocess.run(
+                ["sh", "-c", installed_command], cwd=tmp_path,
+                env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
+                capture_output=True, timeout=5,
+            )
+            assert (shell.returncode, shell.stdout, shell.stderr) == (0, b"", b"")
+            unanswered = command("claude-code", "status")
+            reason = ("profile unavailable or empty (check knowledge_vault.profile_source, database settings "
+                      "and that entries carry [share:: hook])")
+            assert unanswered.returncode == 1, unanswered.stdout + unanswered.stderr
+            assert f"Looper: not answering ({reason})\n  profile: {reason}\n".encode() in unanswered.stdout
+            # Positive control: the same note still compiles for the Manager, byte for byte.
+            assert api.post("/api/v1/profile/get", {})["result"]["text"] == manager_text
             removed = command("claude-code", "uninstall", "hook", "--yes")
             assert removed.returncode == 0, removed.stdout + removed.stderr
             assert json.loads(settings.read_text()) == {"autoMemoryEnabled": False}
