@@ -1,12 +1,15 @@
 """Whether a ``git_safe`` command runs under the macOS jail (``git_jail``). It does when
 
 * ``tasks.conversations.manager_answers`` is on; or
-* the record of direct sessions has not been read in this process (the answer is unknown); or
-* something was recorded and the command's directory is, or cannot be told apart from, a recorded one: inside it
-  or around it, a linked worktree or submodule of its repository, a checkout Looper made in a workspace place, or no
-  repository at all.
+* something was recorded and the command's directory is a recorded one: inside it or around it, a linked worktree or
+  submodule of its repository, or a checkout Looper made in a workspace place; or
+* inside ``looper serve`` only, the answer is unknown: the record has not been read, or something was recorded and
+  which repository the command's directory belongs to cannot be told (no directory, no repository there, unreadable
+  pointers).
 
-Otherwise (nothing recorded, the switch off) git runs as without the jail.
+Otherwise git runs as without the jail. A command other than ``looper serve`` whose git may reach a project reads the
+switch and the record first (``load_for_command``); the eval runners, which run git only in a directory they have just
+made, read neither.
 
 The record is the ``task_manager_direct_roots`` table: ``looper serve`` writes a direct session's repository there
 before the session's process starts, and nothing removes it. Only Looper writes it; a direct session has no database
@@ -21,9 +24,10 @@ import os
 import threading
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 from .. import child_env
-from ..db import git_confinement as store
+from ..db import git_confinement as store, system_settings
 from . import git_jail, task_conversations_settings
 
 logger = logging.getLogger(__name__)
@@ -32,18 +36,38 @@ Root = tuple[str, int | None, int | None]  # path, device, inode
 
 _lock = threading.Lock()
 _roots: tuple[Root, ...] | None = None  # None: not read
+_serving = False  # this process is ``looper serve``
+
+
+def serving() -> None:
+    """This process is ``looper serve``: from here on an unknown answer confines."""
+    global _serving
+    _serving = True
 
 
 def set_roots(roots: Iterable[Root] | None) -> None:
-    """Replace what this process knows; None forgets it (every command is confined again)."""
+    """Replace what this process knows of the record; None forgets it."""
     global _roots
     with _lock:
         _roots = None if roots is None else tuple((os.path.realpath(path), device, inode)
                                                   for path, device, inode in roots)
 
 
-async def load() -> None:
-    set_roots(await store.roots())
+async def load(pool: Any = None) -> None:
+    set_roots(await store.roots(pool=pool))
+
+
+async def load_for_command(ops: Any, db: Any) -> None:
+    """For a command other than ``looper serve``, before it runs git on what may be a project: the switch and the
+    record, read from its database (``db``) as serve reads them, and the same denied paths. A failed read is raised,
+    so the caller runs no git without the answer."""
+    git_jail.configure(ops.runtime_root, ops.path, ops.projects_root)
+    key = task_conversations_settings.MANAGER_ANSWERS_KEY
+    stored = await system_settings.get_settings([key], pool=db) if await store.has_table("system_settings", db) else {}
+    task_conversations_settings.set_manager_answers(stored.get(key) == "true")
+    await load(db)
+    if task_conversations_settings.manager_answers() or _roots:
+        await load_profile_denies(ops.runtime_root, ops.path, pool=db)
 
 
 def _identity(path: str) -> tuple[int, int] | None:
@@ -63,12 +87,12 @@ async def record_direct(work_dir: str | Path, project_id: str, task_id: str) -> 
     await load()
 
 
-async def load_profile_denies(runtime_root: Path, config_file: Path | None = None) -> None:
+async def load_profile_denies(runtime_root: Path, config_file: Path | None = None, *, pool: Any = None) -> None:
     """Deny Looper's git what a direct session would be denied under any Agent Profile's or settings layer's
-    environment, before the first session of this process."""
+    environment, before this process runs git for a project."""
     from . import task_manager_sandbox
 
-    for entries in await store.environments():
+    for entries in await store.environments(pool=pool):
         added = {entry["key"]: entry["value"] for entry in entries if isinstance(entry.get("value"), str)}
         if not added:
             continue
@@ -118,18 +142,26 @@ def _recorded(directory: str | Path, roots: tuple[Root, ...]) -> bool:
     here = os.path.realpath(directory)
     if any(_under(here, area) for area in git_jail.workspace_areas()):
         return True
-    found = _repository(here)
-    if found is None:
-        return True
-    top, places = found
     paths = {path for path, *_ in roots}
-    # A recorded directory inside this work tree (a nested repository or submodule).
-    if any(_under(path, inner) for path in paths for inner in (here, top)):
-        return True
     identities = {(device, inode) for _, device, inode in roots if inode is not None}
     identities.update(filter(None, map(_identity, paths)))
-    return any(candidate in paths or _identity(candidate) in identities
-               for place in (here, top, *places) for candidate in (place, *map(str, Path(place).parents)))
+
+    def around(inner: str) -> bool:
+        """A recorded directory inside ``inner`` (a nested repository or submodule)."""
+        return any(_under(path, inner) for path in paths)
+
+    def within(*places: str) -> bool:
+        return any(candidate in paths or _identity(candidate) in identities
+                   for place in places for candidate in (place, *map(str, Path(place).parents)))
+
+    # By its path first: what is inside or around a recorded directory needs no readable layout to be known.
+    if around(here) or within(here):
+        return True
+    found = _repository(here)
+    if found is None:
+        return _serving
+    top, places = found
+    return around(top) or within(top, *places)
 
 
 def required(directory: str | Path | None) -> bool:
@@ -138,10 +170,12 @@ def required(directory: str | Path | None) -> bool:
         return True
     roots = _roots
     if roots is None:
-        return True
+        return _serving
     if not roots:
         return False
+    if directory is None:
+        return _serving
     try:
-        return directory is None or _recorded(directory, roots)
+        return _recorded(directory, roots)
     except (OSError, ValueError):
-        return True
+        return _serving

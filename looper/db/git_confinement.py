@@ -31,8 +31,16 @@ async def record(work_dir: str, project_id: str, task_id: str, device: int | Non
         "inode = EXCLUDED.inode", work_dir, project_id, task_id, device, inode)
 
 
-async def roots(*, pool: asyncpg.Pool | None = None) -> list[tuple[str, int | None, int | None]]:
-    rows = await (pool or get_pool()).fetch(_ROOTS)
+async def has_table(name: str, pool: asyncpg.Pool | asyncpg.Connection) -> bool:
+    return await pool.fetchval("SELECT to_regclass($1) IS NOT NULL", name)
+
+
+async def roots(*, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> list[tuple[str, int | None, int | None]]:
+    """None on a database ``looper serve`` has not given the table yet: nothing was recorded there."""
+    db = pool or get_pool()
+    if not await has_table("task_manager_direct_roots", db):
+        return []
+    rows = await db.fetch(_ROOTS)
     return [(row["path"], row["device"], row["inode"]) for row in rows if row["path"]]
 
 

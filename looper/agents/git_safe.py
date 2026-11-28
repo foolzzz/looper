@@ -53,6 +53,7 @@ import os
 import re
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
@@ -541,9 +542,9 @@ def _overrides(output: str) -> tuple[str, ...]:
     return tuple(sorted(settings))
 
 
-def _refuse_optional_filters(directory: str | Path, output: str) -> None:
-    """Refuse when the operator's or the system's configuration defines a filter program without ``required``: a
-    confined filter the jail stops would leave git to carry on with unfiltered content."""
+def _optional_filters(output: str) -> list[str]:
+    """The filters the operator's or the system's configuration (a config probe's ``output``) defines a program for
+    without ``required``."""
     fields = output.split("\0")
     programs: dict[str, dict[str, str]] = {}
     required: dict[str, bool] = {}
@@ -559,11 +560,34 @@ def _refuse_optional_filters(directory: str | Path, output: str) -> None:
             required[name] = not newline or value.strip().lower() in ("true", "yes", "on", "1")
         elif variable in _PROGRAMS["filter"]:
             programs.setdefault(name, {})[variable] = value
-    if any(any(found.values()) and not required.get(name) for name, found in programs.items()):
-        raise RepositoryRefused("optional_filter", directory,
-                                "your git configuration defines a filter that is not required, which the sandbox "
-                                "could stop and git would then skip (set filter.<name>.required to true, or remove "
-                                "the filter)")
+    return sorted(name for name, found in programs.items() if any(found.values()) and not required.get(name))
+
+
+_OPTIONAL_FILTER = ("your git configuration defines a filter that is not required{names}, which the sandbox could "
+                    "stop and git would then skip (set filter.<name>.required to true, or remove the filter)")
+
+
+def _refuse_optional_filters(directory: str | Path, output: str) -> None:
+    """Refuse a confined command when there is such a filter: one the jail stops would leave git to carry on with
+    unfiltered content."""
+    if _optional_filters(output):
+        raise RepositoryRefused("optional_filter", directory, _OPTIONAL_FILTER.format(names=""))
+
+
+def operator_filter_problem() -> str | None:
+    """Why every confined command would be refused on this machine, whatever the repository, or None: for the platform
+    self-check. Reads the operator's and the system's configuration outside any repository, unconfined. Blocking."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="looper-filter-check-") as directory:
+            done = subprocess.run(_config_probe(directory), capture_output=True, text=True, errors="surrogateescape",
+                                  timeout=PREFLIGHT_TIMEOUT_SEC, env=_probe_environment(), stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"your git configuration could not be read ({type(error).__name__})"
+    if done.returncode not in (0, 1):  # 1: nothing matched
+        return f"your git configuration could not be read (git config exit {done.returncode})"
+    if names := _optional_filters(done.stdout):
+        return _OPTIONAL_FILTER.format(names=f" ({', '.join(names)})")
+    return None
 
 
 def _probe_environment() -> dict[str, str]:

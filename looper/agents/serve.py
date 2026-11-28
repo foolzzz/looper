@@ -789,7 +789,7 @@ async def _run_agent_system_watched(
     from ..db import init_pool, ensure_schema, close_pool
 
     from . import chat_settings, links, operator_notes, persona, projects, scheduler_settings, waits
-    from . import git_jail
+    from . import git_confinement, git_jail
     from .runtimes import instructions
     host, port = ops.host, ops.port
     dashboard_url = links.dashboard_url(host=host, port=port, public_url=ops.public_url)
@@ -797,6 +797,7 @@ async def _run_agent_system_watched(
     projects.configure_root(ops.projects_root)
     instructions.configure_runtime_root(runtime_root)
     git_jail.configure(runtime_root, ops.path, ops.projects_root)
+    git_confinement.serving()
     from .. import _PROCESS_STARTED_AT
     startup = _StartupSteps(_PROCESS_STARTED_AT)
     if ops.projects_root:
@@ -865,7 +866,6 @@ async def _run_agent_system_watched(
                 await session_tools_settings.load()
                 from . import task_conversations_settings
                 await task_conversations_settings.load()
-                from . import git_confinement
                 await git_confinement.load()
                 await git_confinement.load_profile_denies(runtime_root, ops.path)
                 await admission.initialize()

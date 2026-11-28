@@ -41,7 +41,8 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(git_jail, "_projects_root", None)
     monkeypatch.setattr(git_jail, "_workspace_roots", set())
     monkeypatch.setattr(git_jail, "_session_denies", set())
-    monkeypatch.setattr(git_confinement, "_roots", None)  # not read: every command is confined
+    monkeypatch.setattr(git_confinement, "_serving", True)  # as in ``looper serve``, where
+    monkeypatch.setattr(git_confinement, "_roots", None)  # a record not read confines every command
     git_safe._memo.clear()
     yield base
     git_safe._memo.clear()
