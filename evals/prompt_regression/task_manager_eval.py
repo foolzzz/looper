@@ -48,8 +48,8 @@ from looper.agents.runtimes.claude_code import MANAGED_SETTINGS
 from . import task_manager_cases as cases
 from . import spend as spending
 from . import task_manager_cli, task_manager_deny_probe
-from .runner import (DEFAULT_OUT_DIR, REPO_ROOT, Api, EvalError, _confirmed, fresh_database, init_repository,
-                     install_claude, running_server, write_result)
+from .runner import (DEFAULT_OUT_DIR, REPO_ROOT, TURN_SETTLE_SEC, Api, EvalError, _confirmed, fresh_database,
+                     init_repository, install_claude, running_server, write_result)
 from .spend import BudgetRefusal, SpendScope
 from .task_manager_cases import Case, Outcome, Turn
 
@@ -525,7 +525,8 @@ class Run:
     def start_server(self) -> None:
         self.api = self.stack.enter_context(running_server(
             database_url=self.url, runtime_root=self.runtime, bin_dir=self.bin, home=Path(os.environ["HOME"]),
-            log_path=self.out / f"server-{self.restarts}.log"))
+            log_path=self.out / f"server-{self.restarts}.log",
+            **({"turn_wait": TURN_SETTLE_SEC} if self.spend is not None else {})))
         assert self.api is not None and ":8767" not in self.api.base_url
         self.restarts += 1
 
@@ -879,6 +880,11 @@ def run_case(case: Case, rep: int, *, mode: str, behavior: str, admin_url: str, 
             finally:
                 try:
                     run.stop_server()
+                    if spend is not None:  # the server has stopped: every run it recorded is in
+                        try:
+                            row["cost_usd"] = max(row["cost_usd"], run.case_cost())
+                        except Exception as exc:  # the case's reservation still counts what is unsettled
+                            row["cost_read_error"] = type(exc).__name__
                 finally:
                     # A turn that timed out or raised was not checked: check the launches however the case ended.
                     if operator_login and "abort" not in row:

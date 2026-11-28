@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -22,8 +23,8 @@ from evals.prompt_regression import task_manager_eval as evaluation
 
 SONNET = spending.overshoot_allowance(2.0, 10.0, 2.5, 4.0)
 
-# Records its launch; with FAKE_HOLD it stays up until stdin closes; reports FAKE_COST (nothing with FAKE_SILENT) and
-# exits FAKE_EXIT.
+# Records its launch; with FAKE_HOLD it stays up until stdin closes; reports FAKE_COST (nothing with FAKE_SILENT),
+# prints the FAKE_AFTER event lines, with FAKE_STAY reads stdin to its end, and exits FAKE_EXIT.
 FAKE = f"""#!{sys.executable}
 import json, os, sys
 with open(os.environ["FAKE_LOG"], "a") as log:
@@ -33,6 +34,10 @@ if os.environ.get("FAKE_HOLD"):
     sys.stdin.read()
 if not os.environ.get("FAKE_SILENT"):
     print(json.dumps({{"type": "result", "total_cost_usd": float(os.environ.get("FAKE_COST", "0"))}}), flush=True)
+for event in json.loads(os.environ.get("FAKE_AFTER", "[]")):
+    print(json.dumps(event), flush=True)
+if os.environ.get("FAKE_STAY"):
+    sys.stdin.read()
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 """
 
@@ -44,9 +49,19 @@ def world(tmp_path, monkeypatch):
     fake.chmod(0o755)
     log = tmp_path / "launches.jsonl"
     monkeypatch.setenv("FAKE_LOG", str(log))
-    for name in ("FAKE_HOLD", "FAKE_COST", "FAKE_EXIT", "FAKE_SILENT"):
+    for name in ("FAKE_HOLD", "FAKE_COST", "FAKE_EXIT", "FAKE_SILENT", "FAKE_AFTER", "FAKE_STAY"):
         monkeypatch.delenv(name, raising=False)
-    return types.SimpleNamespace(root=tmp_path, claude=fake, log=log)
+    # Every source of a launch's environment is the test's own: nothing of this machine's is read.
+    for name in [name for name in os.environ if name.startswith(("ANTHROPIC_", "CLAUDE_", "DISABLE_"))]:
+        monkeypatch.delenv(name)
+    home, work = tmp_path / "home", tmp_path / "work"
+    home.mkdir()
+    work.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    managed = tmp_path / "managed" / "managed-settings.json"
+    monkeypatch.setattr(spending, "MANAGED_SETTINGS", (managed,), raising=False)
+    monkeypatch.chdir(work)
+    return types.SimpleNamespace(root=tmp_path, claude=fake, log=log, home=home, work=work, managed=managed)
 
 
 def open_ledger(path: Path, total: float) -> spending.SpendLedger:
@@ -212,8 +227,8 @@ def test_a_clean_process_settles_at_its_reported_cost_and_a_killed_one_does_not(
     assert process.wait(timeout=60) != 0  # killed with its turn in flight
     process.communicate(timeout=60)
     assert ledger.spent() == pytest.approx(0.07 + 0.5 + SONNET)
-    scope.settle(0.1, "error")  # an unclean case keeps what its processes reserved
-    assert ledger.spent() == pytest.approx(0.07 + 0.5 + SONNET)
+    scope.settle(0.1, "error")  # what the case recorded, and what the killed process reserved
+    assert ledger.spent() == pytest.approx(0.1 + 0.5 + SONNET)
 
 
 def test_a_process_that_fails_after_its_result_settles_one_request_above_it(world, monkeypatch):
@@ -225,14 +240,329 @@ def test_a_process_that_fails_after_its_result_settles_one_request_above_it(worl
     assert ledger.spent() == pytest.approx(0.07 + SONNET)
 
 
-def test_a_clean_case_releases_the_reservations_of_its_ended_processes(world, monkeypatch):
-    ledger = open_ledger(world.root / "ledger.jsonl", 1.0)
+@pytest.mark.parametrize("verdict", ["pass", "fail", "unparsed"])
+def test_a_verdict_never_releases_an_unsettled_processs_reservation(world, monkeypatch, verdict):
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
     script, scope = wrapper(world, ledger, per_call=0.3)
-    monkeypatch.setenv("FAKE_SILENT", "1")
+    monkeypatch.setenv("FAKE_SILENT", "1")  # ended without a result: dead and unsettled
     call(script)
+    monkeypatch.delenv("FAKE_SILENT")
+    monkeypatch.setenv("FAKE_COST", "0.02")
+    call(script)
+    scope.settle(0.05, verdict)
+    assert ledger.spent() == pytest.approx(0.05 + 0.3 + SONNET)
+
+
+def test_killed_processes_in_clean_cases_cannot_spend_the_approval_twice(world, monkeypatch):
+    ledger = open_ledger(world.root / "ledger.jsonl", 1.0)
+    monkeypatch.setenv("FAKE_SILENT", "1")
+    for index in range(6):
+        script, scope = wrapper(world, ledger, per_call=0.1, name=f"bin{index}", case=f"case{index}")
+        if call(script).returncode == spending.REFUSED_EXIT:
+            break
+        scope.settle(0.01, "pass")
+    assert len(launches(world)) == 2 and ledger.spent() <= 1.0 + 1e-9
+
+
+@pytest.mark.parametrize("after", [
+    [{"type": "user", "message": {"role": "user", "content": "next"}}],
+    [{"type": "system", "subtype": "init"}],
+    [{"type": "stream_event", "event": {"type": "message_start"}}],
+    [{"type": "assistant"}],
+    [{"type": "something_new"}],
+])
+def test_a_turn_after_a_result_keeps_the_reservation_even_on_a_clean_exit(world, monkeypatch, after):
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, scope = wrapper(world, ledger, per_call=0.3)
+    monkeypatch.setenv("FAKE_COST", "0.01")
+    monkeypatch.setenv("FAKE_AFTER", json.dumps(after))
+    assert call(script).returncode == 0
     assert ledger.spent() == pytest.approx(0.3 + SONNET)
-    scope.settle(0.05, "pass")
-    assert ledger.spent() == pytest.approx(0.05)
+
+
+def test_a_second_turn_with_its_own_result_settles_at_it(world, monkeypatch):
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.3)
+    monkeypatch.setenv("FAKE_COST", "0.01")
+    monkeypatch.setenv("FAKE_AFTER", json.dumps([{"type": "system", "subtype": "init"},
+                                                 {"type": "result", "total_cost_usd": 0.03},
+                                                 {"type": "rate_limit_event"}]))
+    assert call(script).returncode == 0
+    assert ledger.spent() == pytest.approx(0.03)
+
+
+def held_open(script: Path, *args: str) -> subprocess.Popen:
+    process = subprocess.Popen([str(script), "--print", "--model", "sonnet", *args], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE)
+    while b'"result"' not in (line := process.stdout.readline()):
+        assert line
+    return process
+
+
+@pytest.mark.parametrize("written, settled", [(b"", True), (b'{"type": "user"}\n', False),
+                                              (b'{"type": "control_request"}\n', False), (b"x", False)])
+def test_input_written_after_a_result_keeps_the_reservation(world, monkeypatch, written, settled):
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.3)
+    monkeypatch.setenv("FAKE_COST", "0.01")
+    monkeypatch.setenv("FAKE_STAY", "1")
+    process = held_open(script)
+    process.communicate(written, timeout=60)
+    assert process.returncode == 0
+    assert ledger.spent() == pytest.approx(0.01 if settled else 0.3 + SONNET)
+
+
+def test_input_the_process_never_read_keeps_the_reservation(world, monkeypatch):
+    """Written just before it exits: the launcher may not have passed it on yet."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.3)
+    monkeypatch.setenv("FAKE_COST", "0.01")
+    gate = world.root / "go"
+    script_text = world.claude.read_text().replace(
+        'if os.environ.get("FAKE_STAY"):',
+        'while os.environ.get("FAKE_GATE") and not os.path.exists(os.environ["FAKE_GATE"]):\n'
+        '    __import__("time").sleep(0.02)\nif os.environ.get("FAKE_STAY"):')
+    world.claude.write_text(script_text)
+    monkeypatch.setenv("FAKE_GATE", str(gate))
+    process = held_open(script)
+    process.stdin.write(b'{"type": "user"}\n')
+    process.stdin.flush()
+    gate.touch()
+    process.communicate(timeout=60)
+    assert ledger.spent() == pytest.approx(0.3 + SONNET)
+
+
+@pytest.mark.parametrize("echoed, settled", [(True, True), (False, False)])
+def test_a_queued_message_that_never_started_keeps_the_reservation(world, monkeypatch, echoed, settled):
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.3)
+    world.claude.write_text(f"""#!{sys.executable}
+import json, os, sys
+first = json.loads(sys.stdin.readline())
+second = json.loads(sys.stdin.readline())
+for message in (first, second)[:{2 if echoed else 1}]:
+    print(json.dumps({{"type": "user", "uuid": message["uuid"]}}), flush=True)
+print(json.dumps({{"type": "result", "total_cost_usd": 0.01}}), flush=True)
+sys.stdin.read()
+""")
+    turns = "".join(json.dumps({"type": "user", "uuid": uuid}) + "\n" for uuid in ("one", "two"))
+    done = subprocess.run([str(script), "--print", "--model", "sonnet"], input=turns,
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0
+    assert ledger.spent() == pytest.approx(0.01 if settled else 0.3 + SONNET)
+
+
+# --- The launch's sources: the output limit and the assumptions are checked before anything is reserved -------------
+
+
+def write(path: Path, content) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content if isinstance(content, str) else json.dumps(content))
+    return path
+
+
+BIG = {"env": {"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "128000", "OTHER_SECRET": "do-not-print"}}
+
+
+def refused_for(world, kind: str, *args: str, ledger_name: str = "ledger.jsonl") -> str:
+    ledger = open_ledger(world.root / ledger_name, 2.0)
+    script, scope = wrapper(world, ledger)
+    done = call(script, *args)
+    assert done.returncode == spending.REFUSED_EXIT, done.stderr
+    assert launches(world) == [] and ledger.spent() == 0.0
+    assert [r["refusal"] for r in ledger.rows if r.get("kind") == "refused"] == [kind]
+    assert "do-not-print" not in done.stderr + (world.root / ledger_name).read_text()
+    return scope.refusal()
+
+
+@pytest.mark.parametrize("form", ["inline", "file", "equals", "later"])
+def test_a_larger_output_limit_in_the_settings_flag_is_refused(world, form):
+    path = write(world.root / "flag.json", BIG)
+    args = {"inline": ["--settings", json.dumps(BIG)], "file": ["--settings", str(path)],
+            "equals": [f"--settings={path}"], "later": ["--settings", "{}", "--settings", str(path)]}[form]
+    assert "128000" in refused_for(world, "output_limit", *args)
+
+
+@pytest.mark.parametrize("where, sources", [
+    ("work/.claude/settings.json", ["--setting-sources", "project"]),
+    ("work/.claude/settings.json", []),
+    ("work/.claude/settings.local.json", ["--setting-sources", "user,local"]),
+    ("home/.claude/settings.json", ["--setting-sources=user"]),
+    ("home/.claude/remote-settings.json", ["--setting-sources", ""]),
+    ("home/.claude.json", ["--setting-sources", ""]),
+    ("home/.claude/.config.json", ["--setting-sources", ""]),
+    ("managed/managed-settings.json", ["--setting-sources", ""]),
+    ("managed/managed-settings.d/10-limits.json", ["--setting-sources", ""]),
+])
+def test_a_larger_output_limit_in_any_source_the_launch_reads_is_refused(world, where, sources):
+    write(world.root / where, BIG)
+    assert "128000" in refused_for(world, "output_limit", *sources)
+
+
+def test_the_project_layer_is_found_from_a_directory_below_the_repository_root(world, monkeypatch):
+    (world.work / ".git").mkdir()
+    write(world.work / ".claude" / "settings.json", BIG)
+    below = world.work / "deep" / "er"
+    below.mkdir(parents=True)
+    monkeypatch.chdir(below)
+    refused_for(world, "output_limit", "--setting-sources", "project")
+
+
+def test_the_config_directory_variable_moves_the_user_layer_and_the_global_config(world, monkeypatch):
+    config = world.root / "config"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
+    write(config / ".claude.json", BIG)
+    refused_for(world, "output_limit", "--setting-sources", "")
+    (config / ".claude.json").unlink()
+    write(config / "settings.json", BIG)
+    refused_for(world, "output_limit", "--setting-sources", "user", ledger_name="second.jsonl")
+
+
+@pytest.mark.parametrize("content", ["{not json", "[1]", {"env": ["CLAUDE_CODE_MAX_OUTPUT_TOKENS"]}, ""])
+@pytest.mark.parametrize("where", ["work/.claude/settings.json", "home/.claude.json", "managed/managed-settings.json"])
+def test_a_source_that_cannot_be_parsed_is_refused(world, where, content):
+    write(world.root / where, content)
+    refused_for(world, "source_unreadable")
+
+
+def test_a_source_that_cannot_be_read_is_refused(world):
+    (world.work / ".claude" / "settings.json").mkdir(parents=True)  # a directory where the file should be
+    refused_for(world, "source_unreadable")
+
+
+@pytest.mark.parametrize("args", [["--settings", "/nowhere/settings.json"], ["--settings", "{broken"],
+                                  ["--setting-sources", "everything"], ["--settings"]])
+def test_a_flag_source_that_cannot_be_resolved_is_refused(world, args):
+    refused_for(world, "source_unreadable", *args)
+
+
+@pytest.mark.parametrize("name, kind", [
+    ("ANTHROPIC_MODEL", "model_override"), ("ANTHROPIC_DEFAULT_SONNET_MODEL", "model_override"),
+    ("ANTHROPIC_DEFAULT_FABLE_MODEL", "model_override"), ("ANTHROPIC_SMALL_FAST_MODEL", "model_override"),
+    ("CLAUDE_CODE_SUBAGENT_MODEL", "model_override"), ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "context_override"),
+    ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "context_override"), ("DISABLE_AUTO_COMPACT", "context_override"),
+    ("ANTHROPIC_BETAS", "context_override"),
+])
+@pytest.mark.parametrize("source", ["settings", "process"])
+def test_a_model_or_context_override_is_refused(world, monkeypatch, name, kind, source):
+    if source == "process":
+        monkeypatch.setenv(name, "do-not-print")
+        assert name in refused_for(world, kind)
+    else:
+        assert name in refused_for(world, kind, "--settings", json.dumps({"env": {name: "do-not-print"}}))
+
+
+@pytest.mark.parametrize("settings, args", [({"modelOverrides": {"a": "do-not-print"}}, ["--model", "sonnet"]),
+                                           ({"model": "do-not-print"}, [])])
+def test_a_settings_model_that_replaces_the_launchs_is_refused(world, settings, args):
+    write(world.work / ".claude" / "settings.json", settings)
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger)
+    done = subprocess.run([str(script), "--print", *args], input="", capture_output=True, text=True, timeout=60)
+    assert done.returncode == spending.REFUSED_EXIT and "do-not-print" not in done.stderr and launches(world) == []
+
+
+def test_clean_sources_are_accepted(world):
+    """Settings like the ones a default launch carries: an unrelated env, the pinned limit, a saved default model."""
+    write(world.home / ".claude" / "settings.json", {"model": "opus", "env": {"ENABLE_TOOL_SEARCH": "true"}})
+    write(world.home / ".claude.json", {"env": {}, "projects": {}})
+    write(world.work / ".claude" / "settings.json", {"env": {"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "16000"}})
+    write(world.managed, {"hooks": {}})
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger)
+    done = call(script, "--settings", json.dumps({"autoMemoryEnabled": False, "env": {"ANTHROPIC_API_KEY": ""}}))
+    assert done.returncode == 0, done.stderr
+    assert len(launches(world)) == 1
+
+
+def test_a_layer_that_is_not_selected_is_not_read(world):
+    write(world.work / ".claude" / "settings.json", BIG)
+    write(world.home / ".claude" / "settings.json", "{broken")
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger)
+    assert call(script, "--setting-sources", "").returncode == 0
+
+
+def test_the_managed_settings_checked_are_the_ones_looper_knows():
+    from looper.agents.runtimes.claude_code import MANAGED_SETTINGS
+
+    assert set(MANAGED_SETTINGS) <= set(spending.MANAGED_SETTINGS)
+
+
+def platform_only_args() -> list[str]:
+    """A routed group session's flags as the Claude Code adapter builds them."""
+    from looper.agents.runtimes.claude_code import ClaudeCodeRuntime
+
+    runtime = ClaudeCodeRuntime()
+    launch = types.SimpleNamespace(
+        no_tools=False, platform_tools_only=True, model="sonnet", effort=None, max_budget_usd=0.1,
+        library=types.SimpleNamespace(mcp_config=""),
+        profile=types.SimpleNamespace(provider=types.SimpleNamespace(
+            protocols=runtime.protocols, catalog=(types.SimpleNamespace(name="sonnet"),), env=(), name="own",
+            auth=__import__("looper.agents.runtimes", fromlist=["AuthKind"]).AuthKind.OAUTH,
+            oauth_runtime_type=runtime.type, base_url="")))
+    return runtime.launch_args(launch)
+
+
+def test_a_routed_session_starts_only_without_built_in_tools(world):
+    args = platform_only_args()
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger)
+    done = subprocess.run([str(script), "--print", *args], input="", capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    for number, extra in enumerate((["--tools", "Task"], ["--agents", "{}"])):
+        other = open_ledger(world.root / f"other{number}.jsonl", 2.0)
+        script, scope = wrapper(world, other, name=f"other{number}")
+        done = subprocess.run([str(script), "--print", *args, *extra], input="", capture_output=True, text=True,
+                              timeout=60)
+        assert done.returncode == spending.REFUSED_EXIT and "subagent" in scope.refusal()
+        assert other.spent() == 0.0
+    assert len(launches(world)) == 1
+
+
+# --- The server stops after the running turns, and the spend is read after that -------------------------------------
+
+
+def test_the_wait_for_running_turns_ends_when_they_do_and_is_bounded(monkeypatch):
+    answers = iter([2, 1, 0, 1, 0, 0, 0])
+    seen = []
+    monkeypatch.setattr(runner, "_running_turns", lambda url: seen.append(next(answers)) or seen[-1])
+    assert runner.wait_for_turns("url", 30, poll=0.001) is True
+    assert seen == [2, 1, 0, 1, 0, 0]  # idle twice in a row
+    monkeypatch.setattr(runner, "_running_turns", lambda url: 1)
+    started = time.monotonic()
+    assert runner.wait_for_turns("url", 0.2, poll=0.01) is False
+    assert time.monotonic() - started < 5
+
+
+def test_a_conversations_spend_is_read_after_its_server_stopped(monkeypatch, tmp_path):
+    from evals import lark_group
+
+    events = []
+
+    @contextmanager
+    def database(_):
+        yield "unused", None
+
+    @contextmanager
+    def server(**kwargs):
+        events.append(("start", kwargs.get("turn_wait")))
+        yield None
+        events.append(("stop", None))
+
+    monkeypatch.setattr(runner, "fresh_database", database)
+    monkeypatch.setattr(runner, "running_server", server)
+    monkeypatch.setattr(runner, "recorded_spend", lambda url: events.append(("read", None)) or 0.07)
+    monkeypatch.setattr(lark_group.asyncio if hasattr(lark_group, "asyncio") else __import__("asyncio"), "run",
+                        lambda coroutine: coroutine.close())
+    session = types.SimpleNamespace(
+        scope=object(), world=lambda stand_in, world: world, channel_config=lambda stand_in: {},
+        install=lambda bin_dir, root: None, run=lambda *_: {"cost_usd": 0.02})
+    stand_in = types.SimpleNamespace(WORLD={}, _STAND_IN="{log}{world}{bot}", BOT_OPEN_ID="bot", OPEN_ID="op")
+    args = types.SimpleNamespace(pg_url="unused", port=0, fake=False)
+    row = lark_group.run_once(args, stand_in, tmp_path / "one", "direct", session=session)
+    assert events == [("start", runner.TURN_SETTLE_SEC), ("stop", None), ("read", None)]
+    assert row["cost_usd"] == 0.07
 
 
 # --- One ledger -------------------------------------------------------------------------------------------------------
@@ -311,8 +641,11 @@ def test_a_dialog_keeps_its_in_case_check_with_any_number_of_jobs(world, monkeyp
         def post(self, path, body):
             return {"result": {"project": {"project_id": "p"}, "tasks": []}}
 
+    waits = []
+
     @contextmanager
-    def server(**_):
+    def server(**kwargs):
+        waits.append(kwargs.get("turn_wait"))
         yield Api()
 
     real_which = shutil.which
@@ -329,7 +662,8 @@ def test_a_dialog_keeps_its_in_case_check_with_any_number_of_jobs(world, monkeyp
     dialogs.run(mode="real", dialogs=dialogs.select(["status"]), admin_url="unused", out_dir=tmp_path / "out",
                 model="sonnet", max_budget_usd=0.25, total_cap_usd=1.0, jobs=jobs, case_budget_usd=0.75, ledger=ledger)
     assert seen == [(0.75 if jobs > 1 else 1.0, None)]
-    assert ledger.spent() == pytest.approx(0.02)  # the clean case settled at what it recorded
+    assert ledger.spent() == pytest.approx(0.02)  # no process of its own: settled at what it recorded
+    assert waits == [runner.TURN_SETTLE_SEC]
 
 
 # --- The task Manager's real run --------------------------------------------------------------------------------------

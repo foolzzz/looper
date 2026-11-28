@@ -53,8 +53,11 @@ def test_real_mode_installs_no_claude_stand_in_when_no_agent_runs_it(tmp_path):
     assert installed == tmp_path / "real" / "claude" and "/bin/claude" in installed.read_text()
 
 
-def test_the_real_claude_wrapper_adds_the_eval_cap_only_to_a_call_without_its_own(tmp_path):
+def test_the_real_claude_wrapper_adds_the_eval_cap_only_to_a_call_without_its_own(tmp_path, monkeypatch):
     import subprocess
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))  # the gate reads the launch's settings files
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
 
     echo = tmp_path / "echo-args"
     echo.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')

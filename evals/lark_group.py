@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import importlib.util
 import json
 import os
@@ -317,11 +318,20 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
                 return now["event"]["ended"]
             return notice or not now["has_events"] or time.monotonic() - ended > NO_EVENT_SECONDS
 
-        with runner.running_server(database_url=database_url, runtime_root=runtime, bin_dir=bin_dir,
-                                   log_path=root / "serve.log",
-                                   **({"home": root / "home"} if session is not None and args.fake else {})) as api:
-            if session is not None:
-                return session.run(api, database_url, world_file, log, world, work)
+        on_ledger = (getattr(session, "scope", None) if session is not None
+                     else getattr(args, "spend_ledger", None)) is not None
+        server = functools.partial(
+            runner.running_server, database_url=database_url, runtime_root=runtime, bin_dir=bin_dir,
+            log_path=root / "serve.log",
+            **({"home": root / "home"} if session is not None and args.fake else {}),
+            **({"turn_wait": runner.TURN_SETTLE_SEC} if on_ledger else {}))
+        if session is not None:
+            with server() as api:
+                row = session.run(api, database_url, world_file, log, world, work)
+            if on_ledger:  # the server has stopped: every run it recorded is in
+                row["cost_usd"] = max(row["cost_usd"], runner.recorded_spend(database_url))
+            return row
+        with server() as api:
             runner.select_agent(api, agent=None, model=args.model)
             if args.manager_model:
                 from evals.prompt_regression.dialogs import _manager_profile

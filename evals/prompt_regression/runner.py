@@ -41,7 +41,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -464,11 +464,13 @@ def running_server(*, database_url: str, runtime_root: Path, bin_dir: Path, log_
                    startup_timeout: float = 90.0, env: dict[str, str] | None = None,
                    pi_runtime: str = "cli", dsh_runtime: str = "cli",
                    keeper_mode: str = "off", port: int | None = None,
-                   reminder_now: datetime | None = None) -> Iterator[Api]:
+                   reminder_now: datetime | None = None, turn_wait: float = 0.0) -> Iterator[Api]:
     """``looper serve`` on ``port`` (default: a free one), with an ops file of its own in ``runtime_root`` naming
     ``database_url``; stopped with SIGINT, as the operator would. ``notes_root`` stands in for the operator's ``~/.claude/projects``
     (the operator's notes). ``env``: variables the server gets on top of this process's (a key read for it alone).
-    ``reminder_now`` freezes only the reminder tools and delivery clock for a fake reminder dialog."""
+    ``reminder_now`` freezes only the reminder tools and delivery clock for a fake reminder dialog. With
+    ``turn_wait`` (a run on a spend ledger) the server is stopped only once no turn is running, or after that many
+    seconds: a process stopped mid-turn keeps its spending reservation."""
     if port == RESERVED_PORT:
         raise EvalError(f"port {RESERVED_PORT} is the operator's own server")
     install_gh(bin_dir, diffs=gh_diffs, views=gh_views)
@@ -520,6 +522,8 @@ def running_server(*, database_url: str, runtime_root: Path, bin_dir: Path, log_
                     raise EvalError(f"the server did not answer within {startup_timeout:g} s") from None
                 time.sleep(0.25)
         yield api
+        if turn_wait and process.poll() is None:
+            wait_for_turns(database_url, turn_wait)
     finally:
         if process.poll() is None:
             process.send_signal(signal.SIGINT)
@@ -529,6 +533,64 @@ def running_server(*, database_url: str, runtime_root: Path, bin_dir: Path, log_
                 process.kill()
                 process.wait()
         log.close()
+
+
+TURN_SETTLE_SEC = 120.0  # how long a real run waits for its running turns before it stops the server
+
+
+def _query_value(database_url: str, sql: str) -> Any:
+    import asyncpg
+
+    async def read() -> Any:
+        conn = await asyncpg.connect(database_url, timeout=10, command_timeout=30)
+        try:
+            return await conn.fetchval(sql)
+        finally:
+            await conn.close()
+
+    return asyncio.run(read())
+
+
+def _running_turns(database_url: str) -> int:
+    # A dialog's seeded record of a Worker that does not exist never finishes.
+    return _query_value(database_url, "SELECT count(*) FROM llm_records WHERE finished_at IS NULL "
+                                      "AND agent_id <> 'worker-eval-running'")
+
+
+def wait_for_turns(database_url: str, timeout: float, *, poll: float = 1.0) -> bool:
+    """Wait until two reads in a row find no running turn (a queued follow-up starts in between), at most
+    ``timeout`` seconds; whether they did. A database that cannot be read ends the wait."""
+    deadline = time.monotonic() + timeout
+    idle = 0
+    while True:
+        try:
+            idle = 0 if _running_turns(database_url) else idle + 1
+        except Exception as exc:
+            print(f"could not read the running turns: {type(exc).__name__}", file=sys.stderr)
+            return False
+        if idle >= 2:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(poll)
+
+
+def recorded_spend(database_url: str) -> float:
+    """What a server's runs recorded; read it once the server has stopped, so every run is in."""
+    return float(_query_value(database_url, "SELECT COALESCE(sum(cost_usd), 0) FROM llm_records"))
+
+
+@contextmanager
+def _read_spend_after(database_url: str, into: list[float]) -> Iterator[None]:
+    """Entered around a server: once it has stopped, add what its runs recorded to ``into``. A read that fails leaves
+    the case's reservation to count what is unsettled."""
+    try:
+        yield
+    finally:
+        try:
+            into.append(recorded_spend(database_url))
+        except Exception as exc:
+            print(f"could not read the recorded spend: {type(exc).__name__}", file=sys.stderr)
 
 
 # --- Working directories ------------------------------------------------------------------------------
@@ -1341,6 +1403,7 @@ def run(
     chosen: dict[str, Any] = {}
     worker: dict[str, Any] = {}
     scope: SpendScope | None = None
+    recorded: list[float] = []
     try:
         if ledger is not None and real_claude:
             scope = SpendScope.open(ledger, "tasks", 1, model or "default")
@@ -1372,11 +1435,14 @@ def run(
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8")
             init_repository(vault_dir)
-        with fresh_database(admin_url) as (database_url, clock_offset), running_server(
+        with fresh_database(admin_url) as (database_url, clock_offset), (
+            _read_spend_after(database_url, recorded) if scope is not None else nullcontext()
+        ), running_server(
             database_url=database_url, runtime_root=root / "runtime", bin_dir=root / "bin", log_path=log_path,
             home=home, notes_root=notes_root, pi_runtime=pi_runtime, dsh_runtime=dsh_runtime,
             gh_diffs={pr: diff for task in tasks for pr, diff in task.gh_pr_diffs.items()},
             gh_views={pr: view for task in tasks for pr, view in task.gh_pr_views.items()},
+            **({"turn_wait": TURN_SETTLE_SEC} if scope is not None else {}),
         ) as api:
             if any(task.gh_pr_fix_files or task.gh_pr_views for task in tasks):
                 api.post("/api/v1/wait_settings/update", {"min_check_seconds": 10})
@@ -1461,7 +1527,8 @@ def run(
         if scope is not None:  # the server has stopped: a clean run settles at what it recorded
             clean = not aborted and not stopped and results and all(
                 not (r.get("error_class") or r.get("stopped_by_cap") or r.get("timed_out")) for r in results)
-            scope.settle(sum(float(r.get("cost_usd") or 0.0) for r in results), "pass" if clean else "error")
+            spent = sum(float(r.get("cost_usd") or 0.0) for r in results)
+            scope.settle(max([spent, *recorded]), "pass" if clean else "error")
         path = out_dir / f"{stamp}-{mode}.json"
         run_result = write_result({
             "schema": SCHEMA,

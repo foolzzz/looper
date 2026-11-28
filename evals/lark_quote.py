@@ -187,7 +187,9 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path) -> dict[str, A
             runner.free_port = lambda: args.port
         started = time.monotonic()
         with runner.running_server(database_url=database_url, runtime_root=runtime, bin_dir=bin_dir,
-                                   log_path=root / "serve.log", home=root / "home" if args.mode == "fake" else None) as api:
+                                   log_path=root / "serve.log", home=root / "home" if args.mode == "fake" else None,
+                                   **({"turn_wait": runner.TURN_SETTLE_SEC}
+                                      if getattr(args, "spend_ledger", None) is not None else {})) as api:
             if args.mode == "real":
                 agent = runner.register_agent(api, args.spec)["name"] if args.spec else args.agent
                 chosen = runner.select_agent(api, agent=agent, model=args.model)

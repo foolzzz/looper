@@ -96,7 +96,7 @@ from .spend import SpendLedger, SpendScope
 from .runner import (
     INTERRUPTED, Api, ErrorClass, EvalError, Outcome, _git, aborted_reason, check_case_budget, error_row,
     planned_runtime_types, require_claude,
-    _all_events, fresh_database, install_claude, model_name, register_agent, run_suite, running_server, select_agent, write_result,
+    TURN_SETTLE_SEC, _all_events, fresh_database, install_claude, model_name, register_agent, run_suite, running_server, select_agent, write_result,
 )
 
 # v2: every row has rep, outcome (with error_class and error when it is an error) and models; the run has reps,
@@ -4579,7 +4579,8 @@ def run(
                                     projects_root=projects_root,
                                     pi_runtime=pi_runtime, dsh_runtime=dsh_runtime,
                                     reminder_now=reminder_now,
-                                    env=server_env) as api:
+                                    env=server_env,
+                                    **({"turn_wait": TURN_SETTLE_SEC} if scope is not None else {})) as api:
                     named = register_agent(api, register)["name"] if register is not None else agent
                     picked = select_agent(api, agent=named, model=model)
                     require_claude(mode, real_claude, [picked.get("runtime_type")])
