@@ -716,6 +716,7 @@ draft、init ──删除──→ （删除）
 | 工作目录是一个 git 仓库的根（不是仓库的子目录，不是裸仓库）；在子目录里 `.git` 在沙箱可写范围之外，`git add`、`git commit` 预计会失败（推测，需要验证），也没有 ref 检查 | `workspace_not_repo_root`，`details.kind` 为 `subdirectory`、`bare` 或 `not_git` |
 | 不是操作者的 `HOME` | `workspace_is_home` |
 | 不是任何用户级配置目录（Claude 配置目录、`~/.config` 等）或 Looper 自己的运行时、配置、租约目录的上级目录：这些是整个设计的信任根，写范围不能把它们包进去 | `workspace_contains_trusted_config` |
+| 不是、也不包含同一用户各 Claude Code 会话共享的临时根（`/tmp/claude-<uid>`）或各次启动私有临时目录的父目录（`/tmp/lpr-<uid>`）：任务目录整个可写 | `workspace_contains_trusted_config` |
 | 不是 linked worktree（`.git` 是文件，指向共享的仓库）：沙箱会自动放行共享 `.git`（第 25.12 节） | `worktree_unsupported`，`details.kind = linked_worktree` |
 | 不在系统目录下 | `workspace_in_system_dir` |
 | 不包含、也不被包含于另一个正在运行的任务管家会话的工作目录 | `workspace_overlaps_session` |
