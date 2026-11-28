@@ -594,6 +594,9 @@ def test_an_alert_handed_over_after_the_due_rows_were_read_is_not_sent_after_its
         await env.scheduler._notifier.retry_due(env.clock.now)
         await env.scheduler._notifier.retry_due(env.clock.now)
         assert [text[:2] for text in channel.got] == ["恢复"], await _rows(env, "overlap")
+        [record] = await env.pool.fetch(
+            "SELECT status, text FROM schedule_notifications WHERE schedule_id = $1 AND kind = 'overlap_alert'", sid)
+        assert (record["status"], record["text"]) == ("dashboard", "告警：overlap")
 
     run_scheduled(test, monkeypatch, tmp_path)
 

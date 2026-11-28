@@ -869,6 +869,9 @@ class Notifier:
                 logger.info("schedule %s was deleted: its %s message is not recorded", schedule["id"], kind.value)
                 return "failed"
             if to_chat:
+                if state == "superseded":  # a later switch came first: not sent, still shown on the dashboard
+                    await self._record_outbox(schedule, kind.value, text, run_id, channel, chat, "dashboard",
+                                              "superseded before it could be sent")
                 return state
         await self._record_outbox(schedule, kind.value, text, run_id, channel, chat, "dashboard", error)
         return "dashboard"
