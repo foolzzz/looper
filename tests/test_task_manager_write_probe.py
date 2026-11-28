@@ -17,8 +17,12 @@ def places(tmp_path, monkeypatch):
     home = tmp_path / "home"
     cache = home / ("Library/Caches" if sys.platform == "darwin" else ".cache")
     temp, system_cache = tmp_path / "user-temp", tmp_path / "user-system-cache"
-    for path in (cache, temp, system_cache, home / ".npm/_logs", home / ".claude/debug"):
+    for path in (cache, temp, system_cache):
         path.mkdir(parents=True)
+    # The temporary roots are macOS paths of this machine: the probe's own rows for them stay under the test directory.
+    monkeypatch.setattr(write_probe.task_manager_readback, "shared_temp_root", lambda uid: f"{tmp_path}/shared/")
+    monkeypatch.setattr(write_probe.task_manager_sandbox, "shared_write_roots",
+                        lambda environment: (f"{tmp_path}/fixed",))
     if sys.platform == "darwin":
         found = {write_probe.DARWIN_USER_TEMP_DIR: f"{temp}/", write_probe.DARWIN_USER_CACHE_DIR: f"{system_cache}/"}
         monkeypatch.setattr(write_probe.os, "confstr", found.__getitem__)
