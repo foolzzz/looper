@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import os
+import subprocess
+import threading
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, Awaitable, Protocol
 from enum import Enum
@@ -75,7 +79,134 @@ def _batch_items(batch: asyncio.Future[dict[str, Any]], message_id: str) -> list
     return items
 
 
-async def _stop_consumer(process: asyncio.subprocess.Process) -> None:
+class _Child(Protocol):
+    stdin: Any
+    returncode: int | None
+
+    def terminate(self) -> None: ...
+    def kill(self) -> None: ...
+    async def wait(self) -> int: ...
+
+
+class _Stdin:
+    """The write end of a consumer's stdin, closed once so lark-cli sees EOF."""
+
+    def __init__(self, popen: subprocess.Popen[bytes]) -> None:
+        self._popen = popen
+        self._closed = False
+
+    def is_closing(self) -> bool:
+        pipe = self._popen.stdin
+        return self._closed or pipe is None or pipe.closed
+
+    def close(self) -> None:
+        self._closed = True
+        pipe = self._popen.stdin
+        if pipe is not None and not pipe.closed:
+            pipe.close()
+
+
+class _OffLoopProcess:
+    """A ``Popen`` started off the loop, with stdout and stderr the consumer can iterate.
+
+    The pipes stay in ``Popen`` (detaching them makes its cleanup touch a dead wrapper). The loop only
+    ``os.read``s the non-blocking descriptors into ``StreamReader``s; it never calls ``communicate``.
+    """
+
+    def __init__(self, popen: subprocess.Popen[bytes]) -> None:
+        self._popen = popen
+        self._loop = asyncio.get_running_loop()
+        self.stdin = _Stdin(popen)
+        self.stdout = asyncio.StreamReader()
+        self.stderr = asyncio.StreamReader()
+        self._pipes: list[tuple[int, asyncio.StreamReader]] = []
+        for pipe, reader in ((popen.stdout, self.stdout), (popen.stderr, self.stderr)):
+            if pipe is None:
+                continue
+            fd = pipe.fileno()
+            os.set_blocking(fd, False)
+            self._loop.add_reader(fd, self._on_readable, fd, reader)
+            self._pipes.append((fd, reader))
+
+    def _on_readable(self, fd: int, reader: asyncio.StreamReader) -> None:
+        try:
+            chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            chunk = b""
+        if not chunk:
+            if not reader.at_eof():
+                reader.feed_eof()
+            self._loop.remove_reader(fd)
+            return
+        reader.feed_data(chunk)
+
+    @property
+    def returncode(self) -> int | None:
+        return self._popen.poll()
+
+    def terminate(self) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            self._popen.terminate()
+
+    def kill(self) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            self._popen.kill()
+
+    async def wait(self) -> int:
+        """Wait until the child exits. Cancellation stops this wait; it does not kill the child."""
+        cancel = threading.Event()
+
+        def poll_until() -> int | None:
+            while True:
+                code = self._popen.poll()
+                if code is not None or cancel.is_set():
+                    return code
+                cancel.wait(0.05)
+
+        try:
+            code = await asyncio.to_thread(poll_until)
+        except asyncio.CancelledError:
+            cancel.set()
+            raise
+        if code is None:
+            raise asyncio.CancelledError
+        return code
+
+    def close_pipes(self) -> None:
+        """Drain what the child already wrote, then close the parent's pipe ends."""
+        for fd, reader in self._pipes:
+            while True:
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    break
+                reader.feed_data(chunk)
+            if not reader.at_eof():
+                reader.feed_eof()
+            with contextlib.suppress(Exception):
+                self._loop.remove_reader(fd)
+        for pipe in (self._popen.stdout, self._popen.stderr, self._popen.stdin):
+            if pipe is None:
+                continue
+            with contextlib.suppress(OSError):
+                pipe.close()
+        self._pipes.clear()
+
+
+async def _spawn_consumer(argv: list[str], env: Mapping[str, str]) -> _OffLoopProcess:
+    """Start ``lark-cli event consume`` off the loop thread (see ``lark_cli._spawn``)."""
+    popen = await lark_cli._spawn(
+        *argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return _OffLoopProcess(popen)
+
+
+async def _stop_consumer(process: _Child) -> None:
     """Stop ``lark-cli event consume`` the way it asks: close its stdin, then SIGTERM; SIGKILL only if both fail
     (it skips lark-cli's cleanup of the server-side subscription)."""
     if process.returncode is not None:
@@ -308,12 +439,7 @@ class CliTransport:
     async def events(self) -> AsyncIterator[dict[str, Any]]:
         """Keep stdin open until cancellation, then let lark-cli end its subscription."""
         self.consumer_started.clear()
-        process = await asyncio.create_subprocess_exec(
-            *lark_cli.consume_command(self._profile), env=lark_cli.environment(),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        process = await _spawn_consumer(lark_cli.consume_command(self._profile), lark_cli.environment())
         assert process.stdout is not None and process.stderr is not None
         stderr_tail: deque[str] = deque(maxlen=_CONSUMER_STDERR_LINES)
 
@@ -350,6 +476,9 @@ class CliTransport:
         finally:
             self.consumer_started.clear()
             await _stop_consumer(process)
+            close_pipes = getattr(process, "close_pipes", None)
+            if close_pipes is not None:
+                close_pipes()
             stderr_task.cancel()
             try:
                 await stderr_task

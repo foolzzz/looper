@@ -22,6 +22,8 @@ import json
 import math
 import os
 import re
+import subprocess
+import threading
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -36,6 +38,9 @@ from .markdown_images import neutralize_images
 RECEIVE_EVENT = "im.message.receive_v1"
 PROFILE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}")
 CALL_TIMEOUT_SECONDS = 20.0
+# How often a call in another thread looks for cancellation. Short enough that stop() reaps lark-cli promptly,
+# long enough that the wait is not a busy loop.
+_POLL_SECONDS = 0.05
 IDENTITY_TTL_SECONDS = 30.0
 NAMES_TTL_SECONDS = 300.0
 SEARCH_MAX = 10
@@ -291,27 +296,119 @@ def environment() -> dict[str, str]:
     return {**child_env.inherited(), **{k: v for k, v in os.environ.items() if k.startswith("LARK_")}}
 
 
+def _kill_and_reap(process: subprocess.Popen[bytes]) -> None:
+    """SIGKILL ``process`` and wait for it. One thread owns the ``Popen``; this runs on that thread."""
+    with contextlib.suppress(OSError):
+        process.kill()
+    with contextlib.suppress(OSError):
+        process.communicate()
+
+
+async def _spawn(program: str, *args: str, env: Mapping[str, str], cwd: Path | None = None,
+                 stdin: int = subprocess.DEVNULL, stdout: int = subprocess.PIPE,
+                 stderr: int = subprocess.PIPE) -> subprocess.Popen[bytes]:
+    """Start ``program`` off the event-loop thread.
+
+    ``asyncio.create_subprocess_exec`` still calls ``Popen`` on the loop thread, and that fork (closing the
+    parent's other descriptors) stalls the loop for the whole spawn.
+    """
+    box: list[subprocess.Popen[bytes] | BaseException] = []
+    started = threading.Event()
+
+    def start() -> None:
+        try:
+            box.append(subprocess.Popen(
+                (program, *args), env=dict(env), cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr))
+        except Exception as exc:
+            box.append(exc)
+        finally:
+            started.set()
+
+    def reap_if_started() -> None:
+        started.wait()
+        if box and isinstance(box[0], subprocess.Popen):
+            _kill_and_reap(box[0])
+
+    try:
+        await asyncio.to_thread(start)
+    except asyncio.CancelledError:
+        await asyncio.to_thread(reap_if_started)
+        raise
+    except GeneratorExit:
+        # The caller may be an async generator (the event consumer). Awaiting here would make it yield out of
+        # GeneratorExit. A daemon thread reaps the child if the fork already happened.
+        threading.Thread(target=reap_if_started, name="lark-cli-reap", daemon=True).start()
+        raise
+    outcome = box[0]
+    if isinstance(outcome, BaseException):
+        raise outcome
+    return outcome
+
+
+def _take(process: subprocess.Popen[bytes], timeout: float, cancelled: threading.Event) -> tuple[str, bytes, bytes]:
+    """Read ``process`` until it ends, ``timeout`` passes, or ``cancelled`` is set. The process is reaped either way."""
+    if cancelled.is_set():
+        _kill_and_reap(process)
+        return "cancelled", b"", b""
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _kill_and_reap(process)
+            return "timeout", b"", b""
+        try:
+            stdout, stderr = process.communicate(timeout=min(_POLL_SECONDS, remaining))
+        except subprocess.TimeoutExpired:
+            if cancelled.is_set():
+                _kill_and_reap(process)
+                return "cancelled", b"", b""
+            continue
+        return "done", stdout or b"", stderr or b""
+
+
+async def _joined(process: subprocess.Popen[bytes], timeout: float) -> tuple[bytes, bytes]:
+    """``process``'s stdout and stderr, read off the loop.
+
+    ``asyncio.TimeoutError`` when it outlives ``timeout`` (the process is already killed and reaped). A
+    cancellation kills and reaps it before the error propagates, so no lark-cli call is left behind. The same
+    thread owns every ``Popen`` call: ``kill`` from the loop while this thread is in ``communicate`` is not safe.
+    """
+    cancelled = threading.Event()
+    finished = threading.Event()
+    box: list[tuple[str, bytes, bytes]] = []
+
+    def wait() -> None:
+        try:
+            box.append(_take(process, timeout, cancelled))
+        finally:
+            finished.set()
+
+    try:
+        await asyncio.to_thread(wait)
+    except asyncio.CancelledError:
+        cancelled.set()
+        await asyncio.to_thread(finished.wait)
+        raise
+    kind, stdout, stderr = box[0]
+    if kind == "timeout":
+        raise asyncio.TimeoutError
+    if kind == "cancelled":
+        raise asyncio.CancelledError
+    return stdout, stderr
+
+
 async def run(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS, cwd: Path | None = None) -> bytes:
     """Run a lark-cli call; its stdout, or ``LarkCliError`` with lark-cli's reason."""
     try:
-        process = await asyncio.create_subprocess_exec(
-            *argv, env=environment(), cwd=cwd, stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
+        process = await _spawn(
+            *argv, env=environment(), cwd=cwd, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as exc:
         raise LarkCliError(f"lark-cli could not start: {exc}", not_sent=True) from None
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
+        stdout, stderr = await _joined(process, timeout)
     except asyncio.TimeoutError:
-        process.kill()
-        await process.wait()
         raise LarkCliError(f"lark-cli did not answer within {timeout:g} s", error_type=TIMEOUT) from None
-    except asyncio.CancelledError:
-        # The channel is stopping: leave no lark-cli call behind.
-        with contextlib.suppress(ProcessLookupError):
-            process.kill()
-        await process.wait()
-        raise
     if process.returncode != 0:
         try:
             error_type = _error_type(json.loads(stderr or b"{}").get("error", {}))

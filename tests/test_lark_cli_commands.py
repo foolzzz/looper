@@ -507,26 +507,20 @@ def test_a_cancelled_call_leaves_no_lark_cli_behind(tmp_path: Path) -> None:
 def test_a_stop_arriving_as_a_send_finishes_ends_and_records_the_delivery_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lark_cli_stand_in: Path,
 ) -> None:
-    real_start = asyncio.create_subprocess_exec
+    joined = lark_cli._joined
 
     async def main() -> None:
         sent, release = asyncio.Event(), asyncio.Event()
 
-        async def start(*argv: str, **kwargs: Any) -> asyncio.subprocess.Process:
-            process = await real_start(*argv, **kwargs)
-            if "+messages-send" in argv:
-                communicate = process.communicate
+        async def held(process: Any, timeout: float) -> tuple[bytes, bytes]:
+            # Pause on this task, after the process has finished, so stop() and the delivery record share a turn.
+            result = await joined(process, timeout)
+            if "+messages-send" in getattr(process, "args", ()):
+                sent.set()
+                await release.wait()
+            return result
 
-                async def held() -> tuple[bytes, bytes]:
-                    result = await communicate()
-                    sent.set()
-                    await release.wait()
-                    return result
-
-                monkeypatch.setattr(process, "communicate", held)
-            return process
-
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+        monkeypatch.setattr(lark_cli, "_joined", held)
         bus = MessageBus(runtime_root=tmp_path)
         adapter = _adapter(tmp_path)
         recorded: list[bool] = []
@@ -552,8 +546,9 @@ def test_a_stop_arriving_as_a_send_finishes_ends_and_records_the_delivery_once(
             assert bus.journal.undelivered() == []  # a restart does not send it again
             delivered = (tmp_path / ".local" / "agent-bus" / "delivered.txt").read_text().splitlines()
             assert delivered == [envelope.message_id]
-            if sys.version_info < (3, 12):  # the first cancellation was lost, so the injection did happen
-                assert outbound.cancelling() == 2
+            if sys.version_info < (3, 12):
+                # The send is awaited directly, not through wait_for, so nothing swallows this cancellation.
+                assert outbound.cancelling() == 1
         finally:
             for task in (stopping, outbound):
                 if task is not None and not task.done():
@@ -694,36 +689,36 @@ def test_attachment_failures_are_reported_and_still_reach_manager(
         bus = MessageBus(runtime_root=tmp_path)
         adapter = _adapter(tmp_path)
         adapter._bus = bus
+        jumper: asyncio.Task[None] | None = None
         if case == "timeout":
             from looper.agents.channels import lark
 
-            # Trigger expiry only after the subprocess starts: interpreter startup
-            # can exceed a short wall-clock budget before the stand-in logs its call.
+            # Move the deadline only after the subprocess has started. The stand-in writes a file, then sleeps;
+            # a sibling task moves the clock. The loop does not read the child's stdout.
+            ready = tmp_path / "download-ready"
             script = tmp_path / "bin" / "lark-cli.py"
             script.write_text(script.read_text().replace(
-                "time.sleep(3)", 'print("download-ready", flush=True)\n        time.sleep(30)'))
+                "time.sleep(3)", f"open({str(ready)!r}, 'w').close()\n        time.sleep(30)"))
             clock = [0.0]
             deadline: asyncio.Timeout | None = None
             monkeypatch.setattr(lark, "monotonic", lambda: clock[0])
-            spawn = asyncio.create_subprocess_exec
 
-            async def spawn_with_ready(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
-                process = await spawn(*args, **kwargs)
-                if "+messages-resources-download" in args:
-                    communicate = process.communicate
-
-                    async def communicate_after_ready(input: bytes | None = None) -> tuple[bytes, bytes]:
-                        assert process.stdout is not None
-                        assert await process.stdout.readline() == b"download-ready\n"
-                        clock[0] = lark._DOWNLOAD_MESSAGE_SECONDS + 1
-                        assert deadline is not None
+            async def jump_when_started() -> None:
+                nonlocal deadline
+                for _ in range(250):
+                    if ready.exists():
+                        break
+                    await asyncio.sleep(0.02)
+                else:
+                    return
+                clock[0] = lark._DOWNLOAD_MESSAGE_SECONDS + 1
+                for _ in range(50):
+                    if deadline is not None:
                         deadline.reschedule(asyncio.get_running_loop().time())
-                        return await communicate(input)
+                        return
+                    await asyncio.sleep(0.02)
 
-                    monkeypatch.setattr(process, "communicate", communicate_after_ready)
-                return process
-
-            monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn_with_ready)
+            jumper = asyncio.create_task(jump_when_started())
             download = adapter._transport.download
 
             async def expired_download(*args: Any, **kwargs: Any) -> None:
@@ -762,6 +757,9 @@ def test_attachment_failures_are_reported_and_still_reach_manager(
             if case != "over_limit":
                 assert not list(directory.iterdir())
         finally:
+            if jumper is not None and not jumper.done():
+                jumper.cancel()
+                await asyncio.gather(jumper, return_exceptions=True)
             await adapter.stop()
             await bus.shutdown()
 
