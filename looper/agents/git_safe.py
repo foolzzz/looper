@@ -26,15 +26,18 @@ Every git command Looper runs in a task, step or worktree directory goes through
 * ``check_repository`` refuses, with ``RepositoryRefused``, a directory whose ``.git`` points somewhere that does
   not point back (another repository, a ``core.worktree`` elsewhere, a ``gitdir:`` link that is not a linked
   worktree's or a submodule's), so the checks above are made on the repository the directory claims to be.
-* A repository (or a checked-out submodule) whose git directory holds a symbolic link or a hard link where git reads
-  refs or its own files, or a symbolic ref that points outside ``refs`` (and the root refs), is refused
-  (``ref_links``): git would read, write and delete through it, outside the repository. This part is
+* A repository (or a checked-out submodule) is refused (``ref_links``) when its git directory holds, at one of the
+  places listed there, a symbolic link or a hard link, or a symbolic ref Looper does not accept (a ``HEAD`` or a ref
+  under ``refs/heads`` that names no branch; any other that points outside ``refs`` and the root refs): git would
+  read, write and delete through such a link or ref, outside the repository. This is an early warning for the places
+  listed, not confinement: it does not keep a git process inside the repository. This part is
   never remembered, inside ``cached()`` either. Before every command ``run`` and ``spawn`` start, a fixed check
   (``ref_links.check``) looks at the git directory and the common directory; a command that writes refs
   (``_WRITING``) also has the reflogs it writes checked. ``check_repository`` without ``args`` walks everything
   (``ref_links.find`` besides the fixed check): at the start and end of a direct task Manager turn and of a Worker
-  step, for a command that reads reflogs, and when this process first judges a repository (and again after a walk
-  that refused it, until it is repaired).
+  step, for a command that reads reflogs or names another worktree's ref (an argument containing ``worktrees/`` that
+  is not an absolute path), and when this process first judges a repository (and again after a walk that refused it,
+  until a walk that no refusal overlapped passes).
 * ``environment`` points ``GIT_GRAFT_FILE`` at ``/dev/null``: a graft file changes no history Looper reads.
 
 **Known race limits.** A check and the command it precedes are not atomic: a process writing the repository at the same
@@ -45,9 +48,9 @@ still reach Looper's records (a failed command's output does not, ``GitFailure``
 The check before a command is not the full walk: what is placed deeper under ``logs``, or among another worktree's own
 refs and root pseudo-refs, between two full walks is found at the next full walk, or at the next command that writes
 that reflog; another worktree's ``HEAD`` is read for its target only before a command that reads other worktrees
-(``_reads_worktree_heads``). Reading commands in between do not go through these (a command given a reflog walks
-everything; revisions passed on standard input are not looked at for that), and no command Looper runs reads another
-worktree's root pseudo-refs (``ORIG_HEAD``, ...).
+(``_reads_worktree_heads``). Reading commands in between do not go through these (a command given a reflog or another
+worktree's ref walks everything; revisions passed on standard input are not looked at for that), and no command Looper
+runs reads another worktree's root pseudo-refs (``ORIG_HEAD``, ...).
 The drivers are found before the command runs, so an agent that writes a definition in between is not stopped
 (the fixed overrides, which do not depend on the repository, are). ``cached`` reuses one check for a directory
 inside a block, for an operation that runs many commands and has no agent running meanwhile.
@@ -129,9 +132,10 @@ class RepositoryRefused(subprocess.SubprocessError):
     ``reason`` is ``attributes_driver`` (``info/attributes`` assigns a driver), ``git_dir_mismatch`` (the ``.git``
     does not belong to this directory), ``outside_worktree`` (the directory is not inside the work tree git
     reports), ``object_alternates`` (``objects/info/alternates`` or ``http-alternates`` is not empty),
-    ``ref_symlink`` or ``ref_hardlink`` (the git directory holds a symbolic or a hard link where git reads refs or
-    its own files), ``ref_symref_target`` (a symbolic ref there points outside ``refs`` and the root refs) or
-    ``ref_unchecked`` (such a place could not be looked at).
+    ``ref_symlink`` or ``ref_hardlink`` (the git directory holds a symbolic or a hard link at a place
+    ``ref_links`` checks), ``ref_symref_target`` (a ``HEAD`` or a ref under ``refs/heads`` there names something else
+    than a branch, or another symbolic ref points outside ``refs`` and the root refs) or ``ref_unchecked`` (such a
+    place could not be looked at).
     For the ``ref_`` reasons, ``path`` names the place (``.git/refs/heads/x``), never what a link or a symbolic ref
     points at.
     """
@@ -306,6 +310,9 @@ def _signature(directory: str | Path, top: str | None, git_dir: str, common: str
 _MISS = object()
 # The common directories this process has walked in full and found no link in, oldest first.
 _walked: dict[str, None] = {}
+# How many times ``_refuse_ref_links`` has refused: a walk that a refusal overlapped marks nothing in ``_walked``.
+# Both are read and changed under ``_memo_lock``.
+_refusals = 0
 
 
 def _remembered(key: tuple[str, bool], directory: str | Path) -> Any:
@@ -472,7 +479,9 @@ _REF_DETAILS = {
     ref_links.Kind.SYMLINK: "is a symbolic link, which git would follow out of the repository (replace it with a real "
                             "file or directory)",
     ref_links.Kind.HARD_LINK: "has another hard link: it is also a file elsewhere (replace it with a copy of its own)",
-    ref_links.Kind.SYMREF_TARGET: "is a symbolic ref that points outside refs/ (point it at a branch, or remove it)",
+    ref_links.Kind.SYMREF_TARGET: "is a symbolic ref Looper does not accept: HEAD and the refs under refs/heads/ may "
+                                  "only name a branch (refs/heads/), any other only a name under refs/ or a root ref "
+                                  "(point it at a branch, or remove it)",
     ref_links.Kind.UNCHECKED: "could not be checked for links",
 }
 
@@ -485,17 +494,26 @@ def _raise_for(directory: str | Path, finding: ref_links.Finding | None) -> None
 
 def _reads_worktree_heads(args: Sequence[str]) -> bool:
     """Whether the command can read other worktrees' ``HEAD``: one that writes refs (git asks which branches are
-    checked out), any ``worktree`` command, ``--all``, or an argument naming a worktree's ref."""
+    checked out), any ``worktree`` command, or ``--all``."""
     command = _subcommand(args)[0]
-    return (command in _WRITING or command == "worktree"
-            or any(arg == "--all" or "worktrees/" in arg for arg in args))
+    return command in _WRITING or command == "worktree" or "--all" in args
+
+
+def _names_worktree_ref(args: Sequence[str]) -> bool:
+    """Whether an argument can name another worktree's own ref (``worktrees/<name>/<ref>``): everything is walked
+    before the command. An absolute path is no ref name."""
+    return any("worktrees/" in arg and not arg.startswith("/") for arg in args)
 
 
 def _refuse_ref_links(directory: str | Path, found: Inspection, args: Sequence[str] | None) -> None:
     """Refuse when a git directory holds a link or a symbolic ref ``ref_links`` refuses, or such a place cannot be
     checked: the fixed check for the command ``args``, and the full walk without ``args``, for a command that reads
-    reflogs and for a repository this process has not walked in full. Reads the file system every time."""
-    full = args is None or _reads_reflogs(args) or found.common not in _walked
+    reflogs or names another worktree's ref, and for a repository this process has not walked in full. Reads the file
+    system every time."""
+    global _refusals
+    with _memo_lock:
+        refusals, walked = _refusals, found.common in _walked
+    full = args is None or not walked or _reads_reflogs(args) or _names_worktree_ref(args)
     writes = None if full or args is None else _written_reflogs(found, args)
     heads = not full and args is not None and _reads_worktree_heads(args)  # the full walk reads them itself
     try:
@@ -512,10 +530,14 @@ def _refuse_ref_links(directory: str | Path, found: Inspection, args: Sequence[s
             for place, label in _ref_directories(directory, found):
                 _raise_for(directory, ref_links.find(place, label))
     except RepositoryRefused:
-        _walked.pop(found.common, None)  # walked in full again, until a walk passes
+        with _memo_lock:
+            _refusals += 1
+            _walked.pop(found.common, None)  # walked in full again, until a walk passes
         raise
     if full:
         with _memo_lock:
+            if _refusals != refusals:
+                return  # what this walk passed may have changed: the next command walks again
             _walked[found.common] = None
             while len(_walked) > MEMO_LIMIT:
                 _walked.pop(next(iter(_walked)))

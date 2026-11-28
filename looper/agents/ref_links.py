@@ -5,7 +5,11 @@ git follows a symbolic link placed at the top of a git directory (``HEAD``, ``pa
 ``shallow``, ...), in ``info``, or anywhere under ``refs`` or ``logs``, and a hard link there is the same file as one
 elsewhere. A symbolic ref (``ref: <target>``) makes git open the target as a path in the git directory, wherever the
 links on that path lead; so a target must be a valid name under ``refs`` (walked here) or a root ref (an entry at the
-top, looked at here). Two looks at one git directory:
+top, looked at here). A root ref and some namespaces (``refs/worktree``, ``refs/bisect``, ``refs/rewritten``) are
+resolved inside the git directory of the worktree whose ref is being read, also for another worktree's ``HEAD``, whose
+directory the check before a command does not walk. So a ``HEAD``, and a symbolic ref under ``refs/heads`` (which a
+``HEAD`` can go through), may only name a branch (``refs/heads/``): git's own commands write no other symbolic
+``HEAD``. Two looks at one git directory:
 
 * ``check``, made before every git command (``git_safe``): every entry at the top and in ``info`` (``objects`` and
   ``hooks`` as entries only, not walked), the whole ``refs`` and ``reftable`` trees, for each linked worktree under
@@ -197,24 +201,32 @@ def _allowed_target(target: str) -> bool:
     return all(part and not part.startswith(".") and not part.endswith(".lock") for part in target.split("/"))
 
 
-def _ref_file(name: str, parent: int, path: str) -> None:
+def _ref_file(name: str, parent: int, path: str, *, branch_only: bool = False) -> None:
     """Refuse the file git may read as a ref when it is linked, or is a symbolic ref git must not follow: one whose
-    target is not allowed, or too long to be read whole."""
+    target is not allowed, or too long to be read whole. A ``HEAD`` at the top of a git directory, and with
+    ``branch_only`` any file, may only name a branch."""
     data = _read(name, parent, path)
     if data is None or (target := _target(data)) is None:
         return
-    if len(data) > _REF_LIMIT or not _allowed_target(target):
+    allowed = _allowed_target(target) and (not branch_only or target.startswith("refs/heads/"))
+    if len(data) > _REF_LIMIT or not allowed:
         raise _Found(path, Kind.SYMREF_TARGET)
 
 
-def _tree(directory: int, path: str, depth: int, *, refs: bool) -> None:
-    """Refuse a link anywhere below ``directory``; with ``refs`` every file is read as a ref."""
+def _top_ref_file(name: str, parent: int, path: str) -> None:
+    """``_ref_file`` for a root ref at the top of a git directory (``HEAD`` in any case: git may open it as that)."""
+    _ref_file(name, parent, path, branch_only=name.casefold() == "head")
+
+
+def _tree(directory: int, path: str, depth: int, *, refs: bool, branches: bool = False) -> None:
+    """Refuse a link anywhere below ``directory``; with ``refs`` every file is read as a ref, and with ``branches``
+    (below ``refs/heads``) as one that may only name a branch."""
     links, directories, files = _entries(directory, path)
     if links:
         raise _Found(f"{path}/{min(links)}")
     for entry in files:
         if refs:
-            _ref_file(entry.name, directory, f"{path}/{entry.name}")
+            _ref_file(entry.name, directory, f"{path}/{entry.name}", branch_only=branches)
         else:
             _refuse_hard_link(entry.name, directory, f"{path}/{entry.name}")
     for name in directories:
@@ -225,7 +237,8 @@ def _tree(directory: int, path: str, depth: int, *, refs: bool) -> None:
         if child is None:
             continue
         try:
-            _tree(child, below, depth + 1, refs=refs)
+            heads = branches or (refs and depth == 1 and name.casefold() == "heads")
+            _tree(child, below, depth + 1, refs=refs, branches=heads)
         finally:
             os.close(child)
 
@@ -241,7 +254,7 @@ def _git_directory(directory: int, path: str, *, worktrees: bool) -> None:
             raise _Found(f"{path}/{name}")
     for entry in files:
         if _ROOT_REF.fullmatch(entry.name.casefold()):
-            _ref_file(entry.name, directory, f"{path}/{entry.name}")
+            _top_ref_file(entry.name, directory, f"{path}/{entry.name}")
     for name in ("packed-refs", "gitdir", "commondir"):
         _refuse_hard_link(name, directory, f"{path}/{name}")
     for name in (*_TREES, "worktrees") if worktrees else _TREES:
@@ -334,7 +347,7 @@ def _reflog(logs: int, name: str, path: str) -> None:
 def _fixed(directory: int, path: str, log_tree: bool, reflogs: Collection[str], worktree_heads: bool) -> None:
     for entry in _refuse_links(directory, path)[1]:
         if _ROOT_REF.fullmatch(entry.name.casefold()):
-            _ref_file(entry.name, directory, f"{path}/{entry.name}")
+            _top_ref_file(entry.name, directory, f"{path}/{entry.name}")
     with _below("info", directory, f"{path}/info") as info:
         if info is not None:
             _refuse_links(info, f"{path}/info")
@@ -352,7 +365,7 @@ def _fixed(directory: int, path: str, log_tree: bool, reflogs: Collection[str], 
                     continue
                 with _below(entry, worktrees, f"{path}/worktrees/{entry}") as linked:
                     if linked is not None:
-                        _ref_file("HEAD", linked, f"{path}/worktrees/{entry}/HEAD")
+                        _top_ref_file("HEAD", linked, f"{path}/worktrees/{entry}/HEAD")
     with _below("logs", directory, f"{path}/logs") as logs:
         if logs is None:
             return

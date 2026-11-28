@@ -8,9 +8,9 @@ the operator's checkout is the operator's. A change to a branch or tag other tha
 you"; it is not an invariant violation and raises no alert (RFC 21, 25.10).
 
 The task branch is recorded once, at the first enablement. A turn refuses to start while ``HEAD`` is not on it.
-A turn is also refused, before and after it runs, while ``git_safe``'s full walk finds a symbolic link where git reads
-refs or its own files in the git directory; the refusal goes to "needs you" with the path inside the repository, never
-what a link points at.
+A turn is also refused, before and after it runs, while ``git_safe``'s full walk finds, at one of the places it looks
+at in the git directory, a link or a symbolic ref it does not accept (a ``HEAD`` that names no branch among them); the
+refusal goes to "needs you" with the path inside the repository, never what a link or a symbolic ref points at.
 Every git call goes through ``git_safe`` (no repository code runs); ``refs/remotes`` is never read.
 """
 from __future__ import annotations
@@ -166,7 +166,8 @@ async def _refuse_ref_storage(task_id: str, exc: git_safe.RepositoryRefused, *, 
         problem = f"任务目录仓库的 git 目录里有硬链接文件：{exc.path}。"
         fix = "把它换成独立的副本（或删掉）后再发消息。"
     elif exc.reason == "ref_symref_target":
-        problem = f"任务目录仓库的 git 目录里有指向 refs/ 之外的符号引用：{exc.path}。"
+        problem = ("任务目录仓库的 git 目录里有不被接受的符号引用（HEAD 和 refs/heads/ 只能指向分支，"
+                   f"其他只能指向 refs/ 之内或 root ref）：{exc.path}。")
         fix = "让它指向一个分支（或删掉）后再发消息。"
     else:
         problem = f"任务目录仓库的 git 目录无法完整检查：{exc.path}。"

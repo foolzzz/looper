@@ -344,7 +344,7 @@ def _git_head(work_dir: str | Path) -> str | None:
 _REF_PROBLEMS = {
     "ref_symlink": ("holds a symbolic link at", "Replace it with a real file or directory"),
     "ref_hardlink": ("holds a hard-linked file at", "Replace it with a copy of its own"),
-    "ref_symref_target": ("holds a symbolic ref pointing outside refs/ at", "Point it at a branch or remove it"),
+    "ref_symref_target": ("holds a symbolic ref Looper does not accept at", "Point it at a branch or remove it"),
     "ref_unchecked": ("could not be checked at", "Replace it with a real file or directory"),
 }
 
