@@ -33,7 +33,7 @@ Frozen at `d7b909b6a` (the merge of [#1931](https://github.com/foolzzz/looper/pu
 
 ### Fixed
 
-- **Stops cancel a dropped cancellation again and wait** ([#1914](https://github.com/foolzzz/looper/pull/1914)): every 1 s, or 5 s where processes are ended, without cancelling into a cleanup that is already running.
+- **Stops cancel a dropped cancellation again and wait** ([#1914](https://github.com/foolzzz/looper/pull/1914)): every 1 s, or 5 s where processes are ended. A task already being cancelled first gets that interval and is cancelled again if it is still cleaning up after it, so a longer cleanup is still interrupted.
 
 ### Internal
 
