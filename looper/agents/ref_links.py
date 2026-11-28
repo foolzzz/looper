@@ -1,5 +1,6 @@
-"""Find what would make git leave a git directory while it reads refs or its own files: a symbolic link, a hard
-link, or a symbolic ref that points outside ``refs``.
+"""Find, at the places listed below, what would make git leave a git directory while it reads refs or its own
+files: a symbolic link, a hard link, or a symbolic ref Looper does not accept. An early warning for those places,
+not confinement.
 
 git follows a symbolic link placed at the top of a git directory (``HEAD``, ``packed-refs``, ``config``, ``index``,
 ``shallow``, ...), in ``info``, or anywhere under ``refs`` or ``logs``, and a hard link there is the same file as one
@@ -16,7 +17,8 @@ directory the check before a command does not walk. So a ``HEAD``, and a symboli
   ``worktrees`` the entry itself and its ``HEAD``, ``refs``, ``logs``, ``gitdir`` and ``commondir``, and ``logs``,
   ``logs/HEAD`` and ``logs/refs`` as entries. For a command that writes refs it also walks ``logs``, or looks at
   every component of the reflogs of the refs named. The root refs at the top and every file under ``refs`` are read
-  for a symbolic ref's target; with ``worktree_heads``, each linked worktree's ``HEAD`` too.
+  for a symbolic ref's target; with ``worktree_heads``, each linked worktree's ``HEAD`` too, and its ``reftable``
+  entry and the files in it (where a reftable repository keeps that worktree's real ``HEAD``) are looked at.
 * ``find``, the full walk: ``HEAD``, the root refs (``ORIG_HEAD``, ``MERGE_HEAD``, ...), ``packed-refs``, the whole
   ``refs``, ``logs`` and ``reftable`` trees, and the same places of each linked worktree under ``worktrees``, with the
   root refs and the files under ``refs`` read for their targets.
@@ -74,7 +76,7 @@ class Kind(StrEnum):
 
     SYMLINK = "ref_symlink"
     HARD_LINK = "ref_hardlink"
-    SYMREF_TARGET = "ref_symref_target"  # a symbolic ref pointing outside ``refs`` and the root refs
+    SYMREF_TARGET = "ref_symref_target"  # a symbolic ref Looper does not accept (see the module)
     UNCHECKED = "ref_unchecked"
 
 
@@ -364,8 +366,15 @@ def _fixed(directory: int, path: str, log_tree: bool, reflogs: Collection[str], 
                 if not worktree_heads:
                     continue
                 with _below(entry, worktrees, f"{path}/worktrees/{entry}") as linked:
-                    if linked is not None:
-                        _top_ref_file("HEAD", linked, f"{path}/worktrees/{entry}/HEAD")
+                    if linked is None:
+                        continue
+                    _top_ref_file("HEAD", linked, f"{path}/worktrees/{entry}/HEAD")
+                    # In a reftable repository the file is a stub: the HEAD git reads is in this flat directory.
+                    below = f"{path}/worktrees/{entry}/reftable"
+                    _refuse_hard_link("reftable", linked, below)
+                    with _below("reftable", linked, below) as tables:
+                        if tables is not None:
+                            _refuse_links(tables, below)
     with _below("logs", directory, f"{path}/logs") as logs:
         if logs is None:
             return
@@ -382,7 +391,8 @@ def check(git_dir: str | Path, label: str, *, log_tree: bool = False, reflogs: C
           worktree_heads: bool = False) -> Finding | None:
     """The fixed check of the resolved git directory ``git_dir`` (see the module), named below ``label``; with
     ``log_tree`` the whole ``logs`` tree too, else every component of each of ``reflogs`` (paths below ``logs``);
-    with ``worktree_heads``, each linked worktree's ``HEAD`` is read as a ref too.
+    with ``worktree_heads``, each linked worktree's ``HEAD`` is read as a ref too, and its ``reftable`` entry and
+    the files in it are checked.
     None when nothing is found, also when there is no such directory."""
     try:
         with _below(str(git_dir), None, label) as directory:

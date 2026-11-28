@@ -35,9 +35,9 @@ Every git command Looper runs in a task, step or worktree directory goes through
   (``ref_links.check``) looks at the git directory and the common directory; a command that writes refs
   (``_WRITING``) also has the reflogs it writes checked. ``check_repository`` without ``args`` walks everything
   (``ref_links.find`` besides the fixed check): at the start and end of a direct task Manager turn and of a Worker
-  step, for a command that reads reflogs or names another worktree's ref (an argument containing ``worktrees/`` that
-  is not an absolute path), and when this process first judges a repository (and again after a walk that refused it,
-  until a walk that no refusal overlapped passes).
+  step, for a command that reads reflogs or names another worktree's ref (an argument containing ``worktrees/``, in
+  any case, that is not an absolute path), and when this process first judges a repository (and again after a walk
+  that refused it, until a walk that no refusal overlapped passes).
 * ``environment`` points ``GIT_GRAFT_FILE`` at ``/dev/null``: a graft file changes no history Looper reads.
 
 **Known race limits.** A check and the command it precedes are not atomic: a process writing the repository at the same
@@ -47,10 +47,10 @@ sandboxed and can already read and write such files itself, but what a git comma
 still reach Looper's records (a failed command's output does not, ``GitFailure``).
 The check before a command is not the full walk: what is placed deeper under ``logs``, or among another worktree's own
 refs and root pseudo-refs, between two full walks is found at the next full walk, or at the next command that writes
-that reflog; another worktree's ``HEAD`` is read for its target only before a command that reads other worktrees
-(``_reads_worktree_heads``). Reading commands in between do not go through these (a command given a reflog or another
-worktree's ref walks everything; revisions passed on standard input are not looked at for that), and no command Looper
-runs reads another worktree's root pseudo-refs (``ORIG_HEAD``, ...).
+that reflog; another worktree's ``HEAD`` is read for its target, and its ``reftable`` storage checked, only before a
+command that reads other worktrees (``_reads_worktree_heads``). Reading commands in between do not go through these
+(a command given a reflog or another worktree's ref walks everything; revisions passed on standard input are not
+looked at for that), and no command Looper runs reads another worktree's root pseudo-refs (``ORIG_HEAD``, ...).
 The drivers are found before the command runs, so an agent that writes a definition in between is not stopped
 (the fixed overrides, which do not depend on the repository, are). ``cached`` reuses one check for a directory
 inside a block, for an operation that runs many commands and has no agent running meanwhile.
@@ -500,9 +500,9 @@ def _reads_worktree_heads(args: Sequence[str]) -> bool:
 
 
 def _names_worktree_ref(args: Sequence[str]) -> bool:
-    """Whether an argument can name another worktree's own ref (``worktrees/<name>/<ref>``): everything is walked
-    before the command. An absolute path is no ref name."""
-    return any("worktrees/" in arg and not arg.startswith("/") for arg in args)
+    """Whether an argument can name another worktree's own ref (``worktrees/<name>/<ref>``, in any case: a file
+    system may ignore it): everything is walked before the command. An absolute path is no ref name."""
+    return any("worktrees/" in arg.casefold() and not arg.startswith("/") for arg in args)
 
 
 def _refuse_ref_links(directory: str | Path, found: Inspection, args: Sequence[str] | None) -> None:
