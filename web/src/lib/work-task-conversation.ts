@@ -49,7 +49,7 @@ const SANDBOX_CATEGORIES = ["network", "write", "other"] as const;
 const SANDBOX_CASES = ["not_allowed", "unsupported_client", "unknown", "not_allowable"] as const;
 const SANDBOX_CLIENTS = ["go_tls"] as const;
 const REF_CHANGES = ["created", "deleted", "moved", "non_fast_forward", "fast_forward_unverified", "unreadable"] as const;
-const NOT_RESTORABLE = ["too_many_symrefs", "git_too_old", "chain_outside_refs", "chain_unreadable", "ref_file_unreadable", "overlapping_turn", "other_task_branch"] as const;
+const NOT_RESTORABLE = ["too_many_symrefs", "git_too_old", "chain_outside_refs", "chain_unreadable", "ref_file_unreadable", "overlapping_turn", "other_task_branch", "ref_backend_unsupported"] as const;
 const SANDBOX_NOTICES = ["first_enable_in_place", "refs_unreadable", "project_instructions_skipped"] as const;
 const REFUSED = ["work_mode_off", "runtime_unsupported", "budget", "outbound_review_unavailable", "workspace", "shutting_down", "review_hook_disabled", "cli_unverified", "manager_answers_off", "mcp_unresolved", "sandbox_unavailable", "readback_unavailable", "launch_setting_mismatch", "mcp_set_mismatch", "mcp_launcher_unsafe", "network_policy_invalid", "workspace_not_repo_root", "workspace_is_home", "workspace_contains_trusted_config", "workspace_in_system_dir", "workspace_overlaps_session", "workspace_unavailable", "worktree_unsupported", "head_moved", "head_detached"] as const;
 
@@ -236,6 +236,7 @@ const NOT_RESTORABLE_TEXT: Record<(typeof NOT_RESTORABLE)[number], string> = {
   ref_file_unreadable: "它要读的引用文件或目录是指向别处的链接、不是独立的普通文件、过大或读取失败，Looper 没有读它",
   overlapping_turn: "可能涉及另一个任务的改动（它的管家回合和本轮时间重叠，或恢复命令会改到、可能改到它仍在用的分支及该分支指向的引用），恢复可能撤掉那个任务的改动",
   other_task_branch: "它是另一个仍未结束的任务的分支，恢复可能撤掉那个任务的改动",
+  ref_backend_unsupported: "这个仓库的引用不是用 files 格式存储（例如 reftable），或无法确定存储格式，这份报告只供参考，请自己检查",
 };
 const SKIP_REASONS: Record<string, string> = {
   outside: "解析到任务目录之外", other_repository: "在任务目录内的另一个仓库里", not_an_instruction_file: "链接指向的不是说明文件",

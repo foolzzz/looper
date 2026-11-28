@@ -401,6 +401,19 @@ describe("task conversation", () => {
     expect(shown.querySelectorAll("code")).toHaveLength(0);
   });
 
+  it("says a report is informational only where the ref storage gets no restore command", async () => {
+    const event = { kind: "ref_report", message_id: "turn-1", report_id: 10, own_commits: 0, needs_you: true,
+      head: null, info: [], changes: [{ ref: "refs/heads/a", change: "moved", old: null, new: null, restore: null,
+        not_restorable: "ref_backend_unsupported" }] };
+    api.fetchChatHistory.mockResolvedValue(idle([row("b0", "event", JSON.stringify(event), "2026-11-25T00:00:00Z")]));
+    await show(<TaskWorkConversation taskId="t1" task={taskOf("t1")} />);
+    await flush();
+    const shown = container.querySelector('[data-feed-key="task-event:b0"]')!;
+    expect(shown.textContent).toContain("不能给出恢复命令：这个仓库的引用不是用 files 格式存储");
+    expect(shown.textContent).toContain("这份报告只供参考");
+    expect(shown.querySelectorAll("code")).toHaveLength(0);
+  });
+
   it("keeps repeated identical sandbox notices of different turns apart, and folds one turn's copy", async () => {
     const notice = (messageId: string) => ({ kind: "sandbox_notice", notice: "refs_unreadable", detail: "d", message_id: messageId });
     api.fetchChatHistory.mockResolvedValue(idle([

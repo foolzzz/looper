@@ -1672,6 +1672,200 @@ def test_a_reftable_repository_is_still_read(tmp_path):
     assert [(c.ref, c.change) for c in report.changes] == [("refs/heads/fresh", Change.CREATED)]
 
 
+# --- Ref storage: commands only where the repository is known to keep its refs in files
+
+
+def _reftable_repository(path: Path) -> Path:
+    made = subprocess.run(["git", "init", "-q", "-b", "main", "--ref-format=reftable", str(path)],
+                          capture_output=True, timeout=30)
+    if made.returncode:
+        pytest.skip("this git cannot make a reftable repository")
+    commit(path, "a.txt")
+    git(path, "branch", "other")
+    git(path, "tag", "v1")
+    return path
+
+
+def _ordinary_changes(path: Path) -> None:
+    commit(path, "b.txt")
+    git(path, "update-ref", "refs/heads/other", git(path, "rev-parse", "HEAD"))
+    git(path, "tag", "-d", "v1")
+    git(path, "branch", "fresh")
+    git(path, "branch", "looper/task-two/step")
+
+
+def _informational_only(report) -> None:
+    listed = (*report.changes, *report.info)
+    assert listed
+    assert {(c.restore, c.not_restorable) for c in listed} == {(None, refs.NotRestorable.REF_BACKEND_UNSUPPORTED)}
+
+
+def test_a_reftable_report_lists_every_change_and_gives_no_command(tmp_path):
+    path = _reftable_repository(tmp_path / "table")
+    report = run(path, lambda: _ordinary_changes(path), active=_both_active)
+    assert [(c.ref, c.change) for c in report.changes] == [
+        ("refs/heads/fresh", Change.CREATED), ("refs/heads/other", Change.MOVED), ("refs/tags/v1", Change.DELETED)]
+    assert [c.ref for c in report.info] == [STEP]
+    assert report.needs_you and report.own_commits == 1
+    _informational_only(report)
+    assert report.changes[0].to_json()["not_restorable"] == "ref_backend_unsupported"
+
+
+def test_a_files_repository_keeps_its_commands(repo):
+    report = run(repo, lambda: _ordinary_changes(repo))
+    assert report.changes and all(c.restore and c.not_restorable is None for c in report.changes)
+
+
+def _through_a_worktree_ref(repo: Path, worktree: Path) -> None:
+    """Task two's branch reads a per-worktree ref: an unrelated branch here, ``a`` in ``worktree``."""
+    _point(worktree, "refs/worktree/x", "refs/heads/a")
+    _point(repo, "refs/worktree/x", "refs/heads/h")
+    _point(repo, STEP, "refs/worktree/x")
+
+
+def _through_head(repo: Path, worktree: Path) -> None:
+    _point(worktree, "HEAD", "refs/heads/a")
+    _point(repo, STEP, "HEAD")
+
+
+def _two_views(repo: Path, tmp_path: Path) -> Path:
+    first = git(repo, "rev-parse", "HEAD")
+    commit(repo, "second.txt")
+    for name in ("a", "h", "z"):
+        git(repo, "update-ref", f"refs/heads/{name}", first)
+    worktree = tmp_path / "second-view"
+    git(repo, "worktree", "add", "-q", "--detach", str(worktree), first)
+    return worktree
+
+
+def _many_links(repo: Path) -> None:
+    subprocess.run(["git", "-C", str(repo), "update-ref", "--stdin", "--no-deref"], check=True, text=True, timeout=30,
+                   input="".join(f"symref-create refs/heads/l{i} refs/heads/main\n"
+                                 for i in range(refs.SYMREF_LIMIT + 1)))
+
+
+def _move_a_and_z(repo: Path) -> None:
+    for name in ("a", "z"):
+        git(repo, "update-ref", f"refs/heads/{name}", git(repo, "rev-parse", "main"))
+
+
+@pytest.mark.parametrize("over_limit", [False, True])
+@pytest.mark.parametrize("through", [_through_a_worktree_ref, _through_head])
+@pytest.mark.parametrize("backend", ["files", "reftable"])
+def test_another_tasks_hop_that_reads_differently_in_another_worktree_leaves_no_command(tmp_path, repo, backend,
+                                                                                       through, over_limit):
+    path = repo if backend == "files" else _reftable_repository(tmp_path / "table")
+    through(path, _two_views(path, tmp_path))
+    if over_limit:
+        _many_links(path)
+    report = run(path, lambda: _move_a_and_z(path), active=_both_active)
+    assert {"refs/heads/a", "refs/heads/z"} <= {c.ref for c in report.changes}
+    assert [c.restore for c in (*report.changes, *report.info) if c.restore] == []
+    if backend == "reftable":
+        _informational_only(report)
+
+
+@pytest.mark.parametrize("through", [_through_a_worktree_ref, _through_head])
+def test_another_tasks_link_neither_a_target_nor_a_file_shows_leaves_no_command(tmp_path, repo, monkeypatch, through):
+    """git lists a link that was made after Looper read the ref files, and is not asked for its direct target."""
+    worktree = _two_views(repo, tmp_path)
+    monkeypatch.setattr(refs, "SYMREF_LIMIT", 0)
+    real, made = refs._git, []
+
+    async def late(work_dir, *args):
+        if args[0] == "for-each-ref" and not made:
+            made.append(True)
+            through(repo, worktree)
+        return await real(work_dir, *args)
+
+    monkeypatch.setattr(refs, "_git", late)
+
+    def turn() -> None:
+        git(repo, "symbolic-ref", "--delete", STEP)
+        _set(repo, STEP, "main")
+        _move_a_and_z(repo)
+
+    report = run(repo, turn, active=_both_active)
+    assert made and {"refs/heads/a", "refs/heads/z"} <= {c.ref for c in report.changes}
+    assert [c.restore for c in (*report.changes, *report.info) if c.restore] == []
+    assert by_ref(report)["refs/heads/z"].not_restorable is refs.NotRestorable.OVERLAPPING_TURN
+
+
+def _config_linked(repo: Path, tmp_path: Path) -> None:
+    shutil.move(repo / ".git" / "config", tmp_path / "moved-config")
+    (repo / ".git" / "config").symlink_to(tmp_path / "moved-config")
+
+
+def _config_hard_linked(repo: Path, tmp_path: Path) -> None:
+    os.link(repo / ".git" / "config", tmp_path / "second-name")
+
+
+def _config_too_large(repo: Path, tmp_path: Path) -> None:
+    with open(repo / ".git" / "config", "a") as config:
+        config.write("# padding\n" * (refs.CONFIG_LIMIT // 10 + 1))
+
+
+UNDETERMINED_BACKENDS = (_config_linked, _config_hard_linked, _config_too_large)
+
+
+@pytest.mark.parametrize("spoil", UNDETERMINED_BACKENDS)
+def test_a_backend_that_cannot_be_determined_gives_no_command(repo, tmp_path, spoil):
+    spoil(repo, tmp_path)
+    report = run(repo, lambda: _ordinary_changes(repo))
+    assert [c.ref for c in report.changes] == ["refs/heads/fresh", "refs/heads/looper/task-two/step",
+                                               "refs/heads/other", "refs/tags/v1"]
+    _informational_only(report)
+
+
+@pytest.mark.parametrize("code", [2, 128])
+def test_a_config_git_cannot_answer_about_gives_no_command(repo, monkeypatch, code):
+    async def failing(work_dir, data):
+        return code, ""
+
+    monkeypatch.setattr(refs, "_ref_storage", failing)
+    _informational_only(run(repo, lambda: _ordinary_changes(repo)))
+
+
+@pytest.mark.parametrize("value, commands", [("files", True), ("reftable", False), ("Files", False), ("", False),
+                                             ("files:///elsewhere", False)])
+def test_only_the_files_backend_by_name_keeps_commands(repo, monkeypatch, value, commands):
+    async def answer(work_dir, data):
+        return 0, value + "\n"
+
+    monkeypatch.setattr(refs, "_ref_storage", answer)
+    report = run(repo, lambda: _ordinary_changes(repo))
+    assert [bool(c.restore) for c in report.changes] == [commands] * 4
+
+
+@pytest.mark.parametrize("when", ["only before the turn", "only after the turn", "only while git reads"])
+def test_a_backend_undetermined_at_any_read_gives_no_command(repo, tmp_path, monkeypatch, when):
+    config = repo / ".git" / "config"
+    kept = tmp_path / "kept-name"
+    real = refs._git
+    listings: list[bool] = []
+
+    async def spoiling(work_dir, *args):
+        if args[0] == "for-each-ref":
+            listings.append(True)
+            if when == "only while git reads" and len(listings) == 1:
+                os.link(config, kept)
+        return await real(work_dir, *args)
+
+    monkeypatch.setattr(refs, "_git", spoiling)
+    if when == "only before the turn":
+        os.link(config, kept)
+
+    def turn() -> None:
+        if when == "only after the turn":
+            _ordinary_changes(repo)
+            os.link(config, kept)
+        else:
+            kept.unlink()
+            _ordinary_changes(repo)
+
+    _informational_only(run(repo, turn))
+
+
 # --- Chains Looper cannot know: the report says why instead of offering a command
 
 

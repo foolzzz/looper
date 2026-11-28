@@ -26,8 +26,12 @@ Snapshots cannot tell which of two turns on one repository changed a ref, so a t
 task's turn there gets no command at all (``open_turn``, ``close_turn``). Nor is a command given that would write
 another unfinished task's branch, or any name that branch reads through before or after the turn when it is a symbolic
 ref (``_reads``), nor one that shares a command with a change to that branch. When such a branch cannot be followed (its
-ref file or a directory holding it is refused, or anything it reads through is not an existing branch that is no
-symbolic ref), the report has no command at all.
+ref file or a directory holding it is refused, anything it reads through is not an existing branch that is no
+symbolic ref, or it is a symbolic ref whose target neither git nor a file gives), the report has no command at all.
+
+Commands are given only where the repository keeps its refs in files, as its own ``config`` records it
+(``extensions.refStorage``). In a reftable repository, or when that cannot be determined, the report is
+informational only: it lists the changes it sees, each without a command.
 """
 from __future__ import annotations
 
@@ -70,6 +74,7 @@ OBJECT_LIMIT = 1 << 20  # a commit object larger than this ends the walk undecid
 SYMREF_LIMIT = 200  # symbolic refs asked for their direct target (one git process each) in one snapshot
 SYMREF_GIT = (2, 46)  # the first git whose ``update-ref --stdin`` checks and writes symbolic refs
 REF_FILE_LIMIT = 4096  # bytes of a loose ref file; a larger one is not read
+CONFIG_LIMIT = 1 << 20  # bytes of the repository's ``config``; a larger one leaves the ref storage undetermined
 _ROOTS = ("refs/heads", "refs/tags")
 _PER_WORKTREE = ("refs/bisect/", "refs/worktree/", "refs/rewritten/")  # in the git directory, not the common one
 _ROOT_REF = re.compile(r"[A-Z0-9_-]+")  # a ref beside ``HEAD``, such as ``ORIG_HEAD``
@@ -113,6 +118,8 @@ class NotRestorable(str, Enum):
     # branch or what that branch reads through.
     OVERLAPPING_TURN = "overlapping_turn"
     OTHER_TASK_BRANCH = "other_task_branch"  # information only: another unfinished task's branch, a command would undo it
+    # The repository does not keep its refs in files (reftable, say), or that cannot be determined.
+    REF_BACKEND_UNSUPPORTED = "ref_backend_unsupported"
 
 
 @dataclass(eq=False)
@@ -140,6 +147,7 @@ class Snapshot:
     # Symbolic ref -> the target its own file spells, read before git: tells a retarget apart where ``hops`` cannot.
     spelled: Mapping[str, str] = field(default_factory=dict)
     window: Window | None = field(default=None, compare=False)  # the turn this is the first snapshot of
+    files_backend: bool = False  # the repository was seen to keep its refs in files, before and after git read them
 
 
 @dataclass(frozen=True)
@@ -237,12 +245,15 @@ def _reads(snap: Snapshot, ref: str) -> tuple[set[str], bool]:
     direct targets that includes the recorded end of the chain), and whether those are all of them. That is known only
     when every target is a branch that exists and is no symbolic ref: any other (another namespace, per-worktree ones
     included, a root ref, a name outside ``refs/``, a missing or unread ref, a further link) may lead elsewhere in
-    another worktree or somewhere this snapshot does not show."""
+    another worktree or somewhere this snapshot does not show. A symbolic ``ref`` with no target from either is not
+    followed at all."""
     edges: dict[str, set[str]] = {}
     for links in (snap.hops, snap.symrefs, snap.spelled):
         for name, target in links.items():
             edges.setdefault(_key(name), set()).add(target)
-    found, queue, complete = {_key(ref)}, [ref], True
+    found, queue = {_key(ref)}, [ref]
+    # git lists only the end of such a link's chain, as this worktree resolves it.
+    complete = not (ref in snap.symrefs and ref not in snap.hops and ref not in snap.spelled)
     while queue:
         for target in edges.get(_key(queue.pop()), ()):
             complete = (complete and target.startswith(HEADS) and target in snap.refs
@@ -424,6 +435,7 @@ class _Files:
     links: dict[str, str] = field(default_factory=dict)  # symbolic ref -> the target its file (or link) spells
     unreadable: dict[str, str] = field(default_factory=dict)  # ref or directory -> why it was refused
     head: str | None = None  # the ref ``HEAD`` itself points to; None when detached
+    config: bytes | None = None  # the common ``config``; None when Looper did not read it
 
 
 async def _git_dirs(work_dir: str | Path) -> tuple[str, str]:
@@ -463,6 +475,52 @@ def _check_top_files(git_dir: str, common: str) -> str | None:
         except FileNotFoundError:
             continue
     return head
+
+
+def _read_config(common: str) -> bytes | None:
+    """The repository's ``config``, if it is a regular file of its own of at most ``CONFIG_LIMIT``, through no link."""
+    try:
+        with safe_read.open_directory(common, []) as directory:
+            if isinstance(directory, safe_read.Skipped):
+                return None
+            read = safe_read.read_at(directory, "config", CONFIG_LIMIT)
+    except OSError:
+        return None
+    return None if isinstance(read, safe_read.Skipped) else read.data
+
+
+async def _ref_storage(work_dir: str | Path, config: bytes) -> tuple[int, str]:
+    """``extensions.refStorage`` as git parses the bytes ``config``: the exit code and stdout. Includes are not
+    followed, as git follows none when it reads a repository's format."""
+    try:
+        process = await git_safe.spawn(work_dir, "config", "--file", "-", "--get", "extensions.refstorage",
+                                       extra_env=_LOCKLESS, stdin=asyncio.subprocess.PIPE,
+                                       stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    except git_safe.RepositoryRefused as exc:
+        raise _refused(exc) from None
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(config), GIT_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+        return -1, ""
+    try:
+        await git_safe.recheck_async(process)
+    except git_safe.RepositoryRefused as exc:
+        raise _refused(exc) from None
+    return process.returncode, stdout.decode("utf-8", "surrogateescape")
+
+
+async def _keeps_refs_in_files(work_dir: str | Path, *reads: _Files) -> bool:
+    """Whether every read of the repository's ``config`` shows the files ref backend: no ``extensions.refStorage``
+    (git's exit code 1), or ``files``. Anything else, a ``config`` Looper did not read included, is not."""
+    for config in {read.config for read in reads}:
+        if config is None:
+            return False
+        code, value = await _ref_storage(work_dir, config)
+        if not (code == 1 or (code == 0 and value == "files\n")):
+            return False
+    return True
 
 
 def _is_plain_file(common: str, path: str) -> bool:
@@ -579,7 +637,7 @@ async def _ref_files(work_dir: str | Path, names: Iterable[str] = (), *, walk: b
     wanted = list(names)
 
     def read() -> _Files:
-        files = _Files(head=_check_top_files(git_dir, common))
+        files = _Files(head=_check_top_files(git_dir, common), config=_read_config(common))
         if walk:
             _walk(common, files)
         head = [files.head] if files.head else []
@@ -696,7 +754,8 @@ async def snapshot(work_dir: str | Path) -> Snapshot:
     found = Snapshot(refs, head if head.startswith(HEADS) else None, symrefs, spelled=first.links)
     found = await _read_hops(work_dir, _without_unreadable(found, first), dangling)
     second = await _ref_files(work_dir, [*found.hops.values(), *found.outside])
-    return _without_unreadable(found, first, second)
+    return replace(_without_unreadable(found, first, second),
+                   files_backend=await _keeps_refs_in_files(work_dir, first, second))
 
 
 async def _read_hops(work_dir: str | Path, found: Snapshot, dangling: Mapping[str, str]) -> Snapshot:
@@ -962,6 +1021,10 @@ async def compare(work_dir: str | Path, before: Snapshot, after: Snapshot, *, ta
     if before.window is not None and before.window.overlapped:
         # Any of these changes may be the other turn's: a command would undo it.
         commands = [(None, why or NotRestorable.OVERLAPPING_TURN, frozenset()) for _, why, _ in commands]
+    if not (before.files_backend and after.files_backend):
+        # Informational only, whatever else holds; an entry that was not read keeps saying so.
+        commands = [(None, why if why is NotRestorable.REF_FILE_UNREADABLE
+                     else NotRestorable.REF_BACKEND_UNSUPPORTED, frozenset()) for _, why, _ in commands]
     # A command that would, or might, write what another unfinished task's branch is or reads through is offered to
     # nothing that shares it.
     theirs = {command for (command, _, written), (_, _, informs) in zip(commands, entries)
