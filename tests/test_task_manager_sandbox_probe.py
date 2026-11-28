@@ -602,9 +602,14 @@ def test_p16_the_subprocess_scrub_variant_is_measured_not_launched(probe):
 # --- P19, P20: the write set is the task directory and the launch's private temporary directory ---
 
 
+def user_cache_directory(probe) -> Path:
+    return probe.home / ("Library/Caches" if sys.platform == "darwin" else ".cache")
+
+
 def write_probe_run(probe, *, deny_shared: bool = True):
     (probe.home / ".npm" / "_logs").mkdir(parents=True)
     (probe.home / ".claude" / "debug").mkdir(parents=True)
+    user_cache_directory(probe).mkdir(parents=True, exist_ok=True)
     check = WriteProbe(temp_root=probe.private_tmp.write_root, environment=probe.env)
     try:
         script = [*(bash(row.command) for row in check.rows),
@@ -633,6 +638,15 @@ def test_p19_positive_control_without_the_private_directory_the_shared_places_ar
     assert verdict["status"] == "FAIL"
     assert {"shared_temp_root", "placed_script", "new_sibling_directory", "placed_script changed",
             "fixed_root_0", "fixed_root_2"} <= set(verdict["failed"]), verdict
+
+
+def test_p19_positive_control_a_writable_root_nobody_listed_fails_its_row(probe):
+    """What a CLI upgrade that adds a writable root looks like: here the user's own settings add the two roots."""
+    probe.write_user_settings({"sandbox": {"filesystem": {
+        "allowWrite": [str(probe.home), str(user_cache_directory(probe))]}}})
+    verdict, _ = write_probe_run(probe)
+    assert verdict["status"] == "FAIL"
+    assert {"user_home", "user_cache"} <= set(verdict["failed"]), verdict
 
 
 def test_p20_a_worktree_task_is_refused_because_its_directory_cannot_be_read(probe):
