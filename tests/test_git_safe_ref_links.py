@@ -1,4 +1,5 @@
-"""``git_safe`` refuses a repository whose git directory holds a symbolic link where git reads refs or its own files.
+"""``git_safe`` refuses a repository whose git directory holds, at a place it checks, a link or a symbolic ref it does
+not accept.
 
 Every row of a table puts one link into an otherwise ordinary repository. ``check_repository`` walks everything
 (the check at the boundaries of a turn or step); ``run`` and ``spawn`` make the fixed check before each command, and
@@ -13,6 +14,7 @@ import os
 import random
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -802,3 +804,181 @@ def test_a_linked_worktrees_own_head_is_checked_before_every_command_in_it(repo)
     with pytest.raises(git_safe.RepositoryRefused) as refused:
         safe(tree, "status")
     assert refused.value.reason == "ref_symref_target"
+
+
+# --- ``HEAD`` and the branches it can go through name a branch ---
+
+# What git would resolve inside the git directory of the worktree whose ``HEAD`` names it.
+PER_WORKTREE_TARGETS = ["FOO_HEAD", "refs/worktree/x", "refs/bisect/bad", "refs/rewritten/x"]
+
+
+def _linked_in_wt(repo: Path, target: str) -> str:
+    """Link ``target`` inside the linked worktree's git directory to an outside file holding a commit id of its own."""
+    other = plain(repo, "commit-tree", "-m", "other", "HEAD^{tree}")
+    marker = repo.parent / "marker"
+    marker.write_text(f"{other}\n")
+    path = repo / ".git" / "worktrees" / "wt" / target
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(marker)
+    return other
+
+
+def _head_refused(repo: Path, args: tuple[str, ...], place: str) -> None:
+    with pytest.raises(git_safe.RepositoryRefused) as refused:
+        safe(repo, *args)
+    assert (refused.value.reason, refused.value.path) == ("ref_symref_target", f".git/{place}")
+    with pytest.raises(git_safe.RepositoryRefused):
+        git_safe.check_repository(repo)  # the full walk may name the link behind it first
+
+
+@pytest.mark.parametrize("target", PER_WORKTREE_TARGETS)
+def test_another_worktrees_head_may_not_name_a_ref_of_its_own_git_directory(repo, target):
+    _judged(repo)
+    other = _linked_in_wt(repo, target)
+    _symref(repo, "worktrees/wt/HEAD", f"ref: {target}\n")
+    assert other in plain(repo, "worktree", "list", "--porcelain")  # positive control: git reads through the link
+    _head_refused(repo, ("worktree", "list", "--porcelain"), "worktrees/wt/HEAD")
+
+
+@pytest.mark.parametrize("target", PER_WORKTREE_TARGETS)
+def test_a_branch_may_not_lead_to_a_ref_of_a_worktrees_own_git_directory(repo, target):
+    _judged(repo)
+    other = _linked_in_wt(repo, target)
+    _symref(repo, "refs/heads/sub/deep/hop", f"ref: {target}\n")
+    _symref(repo, "worktrees/wt/HEAD", "ref: refs/heads/sub/deep/hop\n")
+    assert other in plain(repo, "worktree", "list", "--porcelain")  # positive control
+    _head_refused(repo, ("worktree", "list", "--porcelain"), "refs/heads/sub/deep/hop")
+
+
+@pytest.mark.parametrize("place", ["HEAD", "worktrees/wt/HEAD", "refs/heads/alias", "modules/module/HEAD"])
+@pytest.mark.parametrize("target", ["refs/tags/packed", "refs/remotes/origin/main", "ORIG_HEAD", "HEAD"])
+def test_a_head_or_a_branch_that_names_no_branch_is_refused(repo, place, target):
+    _symref(repo, place, f"ref: {target}\n")
+    with pytest.raises(git_safe.RepositoryRefused) as refused:
+        git_safe.check_repository(repo)
+    assert (refused.value.reason, refused.value.path) == ("ref_symref_target", f".git/{place}")
+    assert "refs/heads/" in str(refused.value)
+
+
+@pytest.mark.parametrize("target", ["refs/heads/main", "refs/heads/leaf", "refs/heads/unborn"])
+def test_another_worktrees_head_on_a_branch_is_accepted(repo, target):
+    _judged(repo)
+    _symref(repo, "worktrees/wt/HEAD", f"ref: {target}\n")
+    assert f"branch {target}" in safe(repo, "worktree", "list", "--porcelain").stdout
+    assert git_safe.check_repository(repo) is not None
+
+
+# --- Arguments that name another worktree's ref ---
+
+
+@pytest.mark.parametrize("place, revision", [
+    ("worktrees/wt/ORIG_HEAD", "worktrees/wt/ORIG_HEAD"),
+    ("worktrees/wt/refs/bisect/bad", "worktrees/wt/refs/bisect/bad"),
+    ("worktrees/wt/ORIG_HEAD", "main..worktrees/wt/ORIG_HEAD"),
+])
+def test_a_command_given_another_worktrees_ref_walks_everything(repo, place, revision):
+    _judged(repo)
+    _arm(repo, place)
+    assert safe(repo, "for-each-ref").returncode == 0  # control: the check before a command does not go there
+    _command_refused(repo, ("rev-parse", "--verify", "-q", revision), place)
+
+
+def test_an_absolute_path_that_holds_worktrees_is_no_ref(repo, tmp_path):
+    _judged(repo)
+    _arm(repo, "worktrees/wt/ORIG_HEAD")  # a full walk would refuse
+    added = tmp_path / "worktrees" / "added"
+    safe(repo, "worktree", "add", "-q", "--detach", str(added), "HEAD").check_returncode()
+    assert added.is_dir()
+
+
+# --- What this process remembers about full walks, under concurrency ---
+
+
+def test_a_walk_that_overlapped_a_refusal_does_not_mark_the_repository_walked(repo, monkeypatch):
+    real_find = ref_links.find
+    passed, go = threading.Event(), threading.Event()
+
+    def slow_find(place, label):
+        result = real_find(place, label)
+        if threading.current_thread().name == "slow":
+            passed.set()
+            go.wait(20)
+        return result
+
+    monkeypatch.setattr(ref_links, "find", slow_find)
+    outcome = []
+    thread = threading.Thread(target=lambda: outcome.append(git_safe.check_repository(repo)), name="slow")
+    thread.start()
+    try:
+        assert passed.wait(20)
+        _arm(repo, "logs/refs/heads/main")  # placed after the slow walk went past it
+        with pytest.raises(git_safe.RepositoryRefused):
+            git_safe.check_repository(repo)
+    finally:
+        go.set()
+        thread.join(20)
+    assert len(outcome) == 1  # the overlapping walk itself passed
+    _command_refused(repo, ("for-each-ref",), "logs/refs/heads/main")
+
+
+def _found(number: int) -> git_safe.Inspection:
+    directory = f"/nonexistent/looper-{number}"
+    return git_safe.Inspection(git_dir=directory, common=directory)
+
+
+def _refusing_odd_numbers(monkeypatch) -> None:
+    def check(place, label, **_):
+        return ref_links.Finding(".git/x", ref_links.Kind.SYMLINK) if int(place.rsplit("-", 1)[1]) % 2 else None
+
+    monkeypatch.setattr(ref_links, "check", check)
+    monkeypatch.setattr(ref_links, "find", lambda place, label: None)
+
+
+def test_every_change_of_the_walked_repositories_is_made_under_the_lock(monkeypatch):
+    unlocked: list[str] = []
+
+    class Watched(dict):
+        def _seen(self, name):
+            if not git_safe._memo_lock.locked():
+                unlocked.append(name)
+
+        def __setitem__(self, key, value):
+            self._seen("set")
+            super().__setitem__(key, value)
+
+        def pop(self, *args):
+            self._seen("pop")
+            return super().pop(*args)
+
+    walked = Watched()
+    monkeypatch.setattr(git_safe, "_walked", walked)
+    monkeypatch.setattr(git_safe, "MEMO_LIMIT", 2)
+    _refusing_odd_numbers(monkeypatch)
+    for number in (0, 2, 4):  # the third evicts
+        git_safe._refuse_ref_links("d", _found(number), None)
+    with pytest.raises(git_safe.RepositoryRefused):
+        git_safe._refuse_ref_links("d", _found(1), None)
+    assert list(walked) == [_found(2).common, _found(4).common] and unlocked == []
+
+
+def test_more_repositories_than_are_remembered_can_be_judged_at_once(monkeypatch):
+    _refusing_odd_numbers(monkeypatch)
+    failures: list[BaseException] = []
+
+    def judge(start: int) -> None:
+        for number in range(start, start + 3 * git_safe.MEMO_LIMIT):
+            try:
+                git_safe._refuse_ref_links("d", _found(number), None)
+            except git_safe.RepositoryRefused:
+                pass
+            except BaseException as exc:  # reported by the test body
+                failures.append(exc)
+                return
+
+    threads = [threading.Thread(target=judge, args=(start * 7,)) for start in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert failures == [] and not any(thread.is_alive() for thread in threads)
+    assert 0 < len(git_safe._walked) <= git_safe.MEMO_LIMIT

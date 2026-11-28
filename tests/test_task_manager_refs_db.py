@@ -369,8 +369,10 @@ def test_a_head_on_a_look_alike_name_or_a_non_branch_ref_is_not_the_task_branch(
         with pytest.raises(tm.Refused) as refused:
             await refs.begin_turn({"id": task_id}, directory, sink=sink)
         assert refused.value.reason is tm.RefuseReason.HEAD_MOVED
-        git(directory, "symbolic-ref", "HEAD", "refs/tags/v1")  # not a branch: the same as a detached HEAD
-        assert (await refs.snapshot(directory)).head is None
+        git(directory, "symbolic-ref", "HEAD", "refs/tags/v1")  # not a branch: Looper runs no git there
+        with pytest.raises(tm.Refused) as unread:
+            await refs.snapshot(directory)
+        assert unread.value.reason is tm.RefuseReason.WORKSPACE and ".git/HEAD" in str(unread.value)
     run_db(check, monkeypatch, timeout=60)
 
 
