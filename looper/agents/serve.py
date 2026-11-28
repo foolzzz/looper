@@ -76,7 +76,7 @@ from .log_redaction import log_to_stderr
 from .scheduler import Scheduler
 from .message import MessageEnvelope, MessageType, TASK_ROUTER_ADDRESS, planner_address
 from .runtimes.runner.supervisor import RunnerSupervisor
-from .supervisor import AgentSupervisor
+from .supervisor import AgentSupervisor, cancel_tasks
 from .tiers import triage_background
 from .tiers.manager import ManagerConfig
 from .tiers.task import TaskRouter
@@ -689,6 +689,16 @@ async def shut_down_within(shutdown: Awaitable[None], *, deadline: float = SHUTD
     stopping.result()
 
 
+async def stop_recording_and_channel_checks(*tasks: asyncio.Task[Any] | None) -> None:
+    """Stop the recording-proxy and channel-health loops. They end before the shutdown budget starts."""
+    await cancel_tasks(tasks)
+
+
+async def stop_advisory_checks(task: asyncio.Task[Any] | None) -> None:
+    """Stop the advisory check loop. A failure other than cancellation still surfaces."""
+    await cancel_tasks([task], raise_errors=True)
+
+
 def _local_url(host: str, port: int) -> str:
     """This server's address for a client on the same machine: loopback when it listens on every address."""
     if host in ("", "0.0.0.0"):
@@ -779,10 +789,12 @@ async def _run_agent_system_watched(
     from ..db import init_pool, ensure_schema, close_pool
 
     from . import chat_settings, links, operator_notes, persona, projects, scheduler_settings, waits
+    from .runtimes import instructions
     host, port = ops.host, ops.port
     dashboard_url = links.dashboard_url(host=host, port=port, public_url=ops.public_url)
     operator_notes.configure_root(ops.operator_notes_root)
     projects.configure_root(ops.projects_root)
+    instructions.configure_runtime_root(runtime_root)
     from .. import _PROCESS_STARTED_AT
     startup = _StartupSteps(_PROCESS_STARTED_AT)
     if ops.projects_root:
@@ -940,6 +952,21 @@ async def _run_agent_system_watched(
             except Exception:
                 logger.exception("could not sweep the task worktrees")
 
+        from . import task_conversations_settings, task_manager_settings
+        from . import operator_mcp
+        from .tiers.task_manager import TaskManagerPool
+        await task_manager_settings.seed_defaults(pool=pool)
+        try:
+            if swept := await asyncio.to_thread(operator_mcp.sweep_orphans, runtime_root):
+                logger.info("removed %d task Manager MCP configuration(s) a crashed server left", swept)
+        except Exception:
+            logger.exception("could not sweep the task Manager MCP configurations")
+        task_managers = TaskManagerPool(runtime_root, claude_bin,
+                                        max_resident=task_conversations_settings.max_resident,
+                                        config_file=ops.path)
+        if ownership is not None:
+            ownership.push_async_callback(task_managers.shutdown)
+
         # A Codex, Grok or coco login that forked in a run the previous server did not see end (before the session
         # directories it may be in are reclaimed).
         from .runtimes import coco_login, codex_login, grok_login
@@ -1012,8 +1039,9 @@ async def _run_agent_system_watched(
             await cost_guard.initialize(day_start=scheduler.day_start, pool=pool)
             bus.subscribe_topic(MessageType.USER_MESSAGE, scheduler.observe_user)
             # The advisor's alerts go to the operator's chat through the same channels.
-            from . import advisor_alerts, outbound_hook, usage_windows
+            from . import advisor_alerts, chat_scope_alerts, outbound_hook, usage_windows
             advisor_alerts.configure(registry.notify)
+            chat_scope_alerts.configure(registry.notify)
             from . import admission_notices
             admission_notices.configure(registry.notify)
             # So does the daily note that skill proposals wait for the operator (names and reasons, never content).
@@ -1134,6 +1162,9 @@ async def _run_agent_system_watched(
             from .ops.clients import ClientOps
             client_ops = ClientOps(platform)
             planner_ops = PlannerOps(platform, url=_local_url(host, port), dashboard_url=dashboard_url)
+            from .ops.task_manager import TaskManagerOps
+            task_manager_ops = TaskManagerOps(platform, url=_local_url(host, port))
+            task_managers.ops = task_manager_ops
             task_router.planner_ops = planner_ops
             # Each task's agent room: its Planner's tools (with its token) and its runs' (each with a token of its own).
             from .ops.room import RoomOps
@@ -1189,6 +1220,7 @@ async def _run_agent_system_watched(
                 manager_ops=manager_ops,
                 managers=fleet,
                 planner_ops=planner_ops,
+                task_manager_ops=task_manager_ops,
                 room_ops=room_ops,
                 client_ops=client_ops,
                 ops_config=ops,
@@ -1297,16 +1329,13 @@ async def _run_agent_system_watched(
         try:
             await stop_event.wait()
         finally:
-            proxy_checks.cancel()
-            channel_checks.cancel()
-            await asyncio.gather(proxy_checks, channel_checks, return_exceptions=True)
+            await stop_recording_and_channel_checks(proxy_checks, channel_checks)
 
         # --- Shutdown ---
 
         async def shut_down() -> None:
-            advisory_checks.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await advisory_checks
+            await task_managers.shutdown()
+            await stop_advisory_checks(advisory_checks)
             if mode is ShutdownMode.DETACH_KEPT:
                 await worker_pool.detach_kept(epoch=lease.epoch)
                 await explorers.stop(epoch=lease.epoch)
@@ -1370,9 +1399,7 @@ async def _run_agent_system_watched(
             except Exception:
                 logger.warning("request recording proxy shutdown failed", exc_info=True)
         if advisory_checks is not None:
-            advisory_checks.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await advisory_checks
+            await stop_advisory_checks(advisory_checks)
         try:
             if recognition_service is not None:
                 await recognition_service.stop()
@@ -1492,6 +1519,12 @@ def serve_agent(
         logger.warning("%s", warning)
 
     resolved_work_dir = work_dir or Path.cwd()
+
+    # Eagerly import the API domain modules while no event loop runs: their first import is slow (some pull
+    # in heavy dependencies) and would otherwise block the loop for seconds inside the http startup step.
+    from .api_v1 import preload_domains
+
+    preload_domains()
 
     try:
         asyncio.run(

@@ -516,6 +516,9 @@ async def delete_task(task_id: str, runtime_root: Path | None, *,
         raise RequestError(HTTP_404, "task not found")
     if task.get("status", "") in db_tasks.ACTIVE_STATUSES:
         raise _TaskActive()
+    from .tiers.task_manager import current_pool
+    if manager_pool := current_pool():
+        await manager_pool.forget(task_id)
     async with db_connection.transaction() as conn:
         # Serialize cleanup with start_ready_task's UPDATE, using this connection throughout
         # so cleanup cannot wait for another connection while holding the row lock.
@@ -978,8 +981,24 @@ async def task_detail(task_id: str, *, compact: bool = False) -> dict[str, Any]:
     if failure_holds is not None:
         from .v1_domains.task_failures import hold_view
         failure_holds = [hold_view(row) for row in failure_holds]
+    from ..db import network_pauses
+    from . import network_pause_settings
+    status = raw.get("status", "pending")
+    phase = raw.get("phase", "pending")
+    network_pause = None
+    if (await network_pause_settings.load()).enabled:
+        # One statement: the pause can land while this request still holds the pre-start task row.
+        current = await network_pauses.get_with_task(task_id)
+        if current is not None and current["pause"] is not None:
+            network_pause = current["pause"]
+            status = current["status"]
+            phase = current["phase"]
+            if status in db_tasks.ACTIVE_STATUSES:
+                # The pause is durable before the TaskRouter consumes the Planner's status message.
+                phase = "waiting" if network_pause["state"] == network_pauses.State.PAUSED else "waiting_user"
     return {
         **({"holds": failure_holds} if failure_holds is not None else {}),
+        **({"network_pause": network_pauses.view(network_pause)} if network_pause is not None else {}),
         "task_id": raw.get("id", ""),
         "requirement": raw.get("requirement", ""),
         "name": raw.get("name", ""),
@@ -1003,9 +1022,9 @@ async def task_detail(task_id: str, *, compact: bool = False) -> dict[str, Any]:
         "goal_id": raw.get("goal_id", ""),
         "project_id": raw.get("project_id", ""),
         "project_name": raw.get("project_name", ""),
-        "status": raw.get("status", "pending"),
-        "group": db_tasks.task_group(raw.get("status")).value,
-        "phase": raw.get("phase", "pending"),
+        "status": status,
+        "group": db_tasks.task_group(status).value,
+        "phase": phase,
         "planner_id": raw.get("planner_id"),
         "correlation_id": raw.get("correlation_id", ""),
         "work_dir": raw.get("work_dir", ""),
@@ -1223,9 +1242,15 @@ async def move_task(task_id: str, data: dict[str, Any], task_router: TaskRouter)
 async def start_ready_task(task_id: str, bus: MessageBus, source: AgentAddress, *, pool: Any = None) -> dict[str, Any]:
     """Have the TaskRouter start a ready task (created, never started; ``TASK_START``), from the dashboard or the
     Manager: 404 for an unknown task, 400 for one that is not ready. It runs at once."""
+    from .tiers.task_manager import current_pool
+    if (manager_pool := current_pool()) and manager_pool.in_turn(task_id):
+        raise RequestError(HTTP_409, "the task Manager is working in this task: stop its turn first")
     task = await db_tasks.get_task(task_id, **({"pool": pool} if pool is not None else {}))
     if task is None:
         raise RequestError(HTTP_404, "task not found")
+    from .tiers.task_manager import current_pool
+    if (managers := current_pool()) is not None and managers.in_turn(task_id):
+        raise RequestError(HTTP_409, "the task Manager is working in this task: stop its turn first")
     if task["status"] not in (db_tasks.READY, db_tasks.DRAFT):
         raise RequestError(HTTP_400, f"the task is {task['status']}, not ready: only a task that was created and "
                                      "never started can be started")

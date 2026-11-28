@@ -35,6 +35,8 @@ from .managers_api import DEFAULT_MANAGER_ID
 from .message import MessageEnvelope, MessageType, channel_thread_id, manager_address, parse_channel_id
 from .operator_identity import DmTarget, operator_dm_target
 from .reminders import target as notify_target
+from .session_routing import MAIN_KEY
+from .supervisor import cancel_tasks
 from .turn_metrics import ProactiveSource
 
 logger = logging.getLogger(__name__)
@@ -241,6 +243,7 @@ RULES: dict[str, SectionRule | None] = {
     "failure_holds": None,  # failure handling owns source notices and timed reminders
     "reminders": None,  # terminal reminder failures surface only in /todo and the morning brief
     "vault_commits": None,  # git recovery stays in the operator summary, outside model-visible idle context
+    "task_manager_refs": None,  # ref reports stay in the task conversation and the operator summary, not model-visible
 }
 
 
@@ -458,7 +461,7 @@ async def _remember(check: Mapping[str, Any], text: str, *, failure: str | None 
         await db_chat.save_channel_message(
             session_id=channel_thread_id(check["channel_id"], check["chat"], "manager", "manager"),
             message_id=f"idle-{check['id']}", role="assistant", content=text, channel=parsed.channel_type,
-            manager_id=MANAGER_ID, delivery_failure=failure)
+            manager_id=MANAGER_ID, manager_session=MAIN_KEY.text, delivery_failure=failure)
     except Exception:
         logger.warning("could not store idle check %s's message in the chat", check["id"], exc_info=True)
 
@@ -589,8 +592,8 @@ class IdleCheckService:
         if task is None:
             return
         self._stopping.set()
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        # A check still running after one second is cancelled again: shutdown does not wait out the tick.
+        await cancel_tasks([task])
 
     async def _loop(self) -> None:
         while not self._stopping.is_set():

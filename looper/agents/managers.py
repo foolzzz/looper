@@ -25,12 +25,13 @@ from .drain import DrainState
 from .managers_api import DEFAULT_MANAGER_ID, MAX_ENABLED_MANAGERS, ManagerDefinition
 from .message import MANAGER_ADDRESS, MessageEnvelope, MessageType, manager_address
 from .ops.service import ManagerOps, Platform, scope_for
-from .supervisor import AgentSupervisor
+from .supervisor import RECANCEL_SEC, AgentSupervisor, cancel_tasks
 from .tiers.manager import (
     STOP_DONE_REPLY, STOP_IDLE_REPLY, STOP_UNSUPPORTED_REPLY, TURNED_OFF_REPLY, ManagerAgent, ManagerConfig,
     ReplyOutcome, StopResult, default_definition, reply_envelope, stopped_reply,
 )
 from .tiers.turn_token import TurnToken
+from .tiers.manager_session import MAIN_SESSION
 
 logger = logging.getLogger(__name__)
 
@@ -213,12 +214,13 @@ class ManagerFleet:
     async def stop(self) -> None:
         """The service shuts down: no retry goes on."""
         idle, self._idle_task = self._idle_task, None
-        if idle is not None:
-            idle.cancel()
-            await asyncio.gather(idle, return_exceptions=True)
-        for task in list(self._retries.values()):
-            task.cancel()
-        await asyncio.gather(*self._retries.values(), return_exceptions=True)
+        retries = list(self._retries.values())
+        # The idle close can take longer than a second and may be reaping a session, so it uses the process-class
+        # interval. Retries are ordinary service tasks. They run at the same time, so the two waits overlap.
+        await asyncio.gather(
+            cancel_tasks([idle], again_after=RECANCEL_SEC),
+            cancel_tasks(retries),
+        )
         self._retries.clear()
 
     # --- Lookup ---
@@ -277,14 +279,16 @@ class ManagerFleet:
         return None
 
     async def stop_chat(self, channel_id: str, chat_id: str, *, via: str,
-                        sender_id: str | None = None) -> ChatStopSummary:
+                        sender_id: str | None = None, exclude_operator_sessions: bool = False) -> ChatStopSummary:
         """Stop this bot/chat's live turns, including queued turns, in every owning Manager."""
         if not chat_settings.stop_enabled():
             boundary_log(logger, "chat_stop", channel_id=channel_id, chat_id=chat_id, owners=[],
                          stopped=0, cannot_interrupt=0, failed=0, action="stop", outcome="disabled")
             return ChatStopSummary(state="disabled")
         # Snapshot every owner and its tokens before the first await: a turn may settle or the fleet change.
-        snapshot = [(agent, agent.live_for_chat(channel_id, chat_id, sender_id=sender_id)) for agent in self.agents()]
+        snapshot = [(agent, agent.live_for_chat(channel_id, chat_id, sender_id=sender_id,
+                     **({"exclude_operator_sessions": True} if exclude_operator_sessions else {})))
+                    for agent in self.agents()]
         summary = ChatStopSummary(matched=sum(len(tokens) for _, tokens in snapshot),
                                   managers=sum(bool(tokens) for _, tokens in snapshot))
         for agent, tokens in snapshot:
@@ -508,7 +512,9 @@ class ManagerFleet:
             else:
                 # The stopped turn's final reply first: the chat waits for it, and settling alone ends no stream.
                 await bus.publish(reply_envelope(envelope, stopped_reply(partial, []), manager_address(manager_id),
-                                                 outcome=ReplyOutcome.STOPPED))
+                                                 outcome=ReplyOutcome.STOPPED,
+                                                 manager_session=agent.stopped_in_flight_sessions.get(
+                                                     envelope.message_id, MAIN_SESSION)))
                 bus.settle(envelope.message_id)  # a user message's token ended as stopped
         await self._deal_with(manager_id, taken)
         self._retiring.discard(manager_id)
@@ -518,7 +524,9 @@ class ManagerFleet:
         source = manager_address(manager_id)
         for envelope in taken:
             if envelope.message_type == MessageType.USER_MESSAGE:
-                await self._bus.publish(reply_envelope(envelope, TURNED_OFF_REPLY, source))
+                # No session has taken this queued message: the fleet answers on main.
+                await self._bus.publish(reply_envelope(envelope, TURNED_OFF_REPLY, source,
+                                                       manager_session=MAIN_SESSION))
                 self._bus.settle(envelope.message_id)
             elif envelope.message_type in _TASK_REPORTS:
                 await self._hand_over(envelope, manager_id)

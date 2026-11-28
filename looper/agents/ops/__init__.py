@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from ..message import AgentAddress, MessageEnvelope, manager_address
 
 if TYPE_CHECKING:
+    from ..chat_scopes import Principal
     from ..turn_context import SpeakerKind
     from ..delivery_guard import DeliveryDebt
     from .service import OpsScope
@@ -63,11 +64,17 @@ class ErrorCode(str, Enum):
     INTERNAL = "internal"  # a stored exchange cannot be reconstructed completely
     NOT_FOUND = "not_found"
     INVALID = "invalid"
+    INVALID_CURSOR = "invalid_cursor"
+    CURSOR_SESSION_MISMATCH = "cursor_session_mismatch"
     NEEDS_USER_TURN = "needs_user_turn"  # a change outside a turn that answers the user
     FORBIDDEN = "forbidden"
     UNAUTHORIZED = "unauthorized"  # /api/v1 without a valid client token (the Manager never sees it)
     CONFLICT = "conflict"  # the target's state does not allow it (an ended task, a task not started)
     REQUIREMENT_CHANGED = "requirement_changed"  # a conditional requirement edit has an obsolete version
+    TASK_MANAGER_OFF = "task_manager_off"  # tasks.conversations.manager_answers is off: no message goes to a task Manager
+    TASK_MANAGER_BUSY = "task_manager_busy"  # stop the task Manager's active turn before changing its profile
+    TASK_MANAGER_RUNTIME_UNSUPPORTED = "task_manager_runtime_unsupported"  # v0 requires Claude Code
+    NETWORK_POLICY_INVALID = "network_policy_invalid"  # a task Manager sandbox allowlist entry validation refused
     EXPIRED = "expired"  # a confirmation past its time or its turn
     STOPPED = "stopped"  # the user stopped the turn the call came in
     NOT_THIS_TURN = "not_this_turn"  # a write call no tool_use of the running turn's stream matches
@@ -82,6 +89,8 @@ class ErrorDetails(TypedDict, total=False):
     state: str
     phase: str | None
     method: str | None
+    requested_runtime: str
+    supported: str
 
 
 class OpError(Exception):
@@ -163,9 +172,14 @@ class Turn:
     channel_id: str | None = None  # the bot the message came through (``channel-telegram-2``)
     # Why the turn runs; by default a user's when it answers a message, else Claude's own.
     origin: TurnOrigin | None = None
-    # Set only with per-turn context enabled; None preserves the existing authorization behavior.
+    # Who sent a user turn, set for every user turn (``manager_turn_context.identify``); None only for a background
+    # turn or a path that did not classify it, which a bot channel's authorization refuses.
     speaker: SpeakerKind | None = None
+    principal: Principal | None = None
     operator_id_missing: bool = False
+    # The audience class recorded on the audit rows of its calls, when ``speaker`` is not the source: a card press
+    # takes the asker's when the presser is the asker (``service.sender_kind``).
+    recorded_kind: str | None = None
     # Initialized explicitly by delivery-guard wiring; absent when disabled.
     debt: DeliveryDebt | None = None
     # The outside content its calls brought in (source, text), as the outbound review reads it: the leads it found.

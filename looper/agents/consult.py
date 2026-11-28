@@ -56,7 +56,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .run_usage import CostStatus, cost_status
-from .. import child_env
+from .supervisor import RECANCEL_SEC, cancel_tasks
+from . import git_safe
 from .llmrec import control as llmrec
 from ..db import llm_records as db_llm_records, projects as db_projects, room as db_room, steps as db_steps
 from ..db import tasks as db_tasks
@@ -589,10 +590,8 @@ class ConsultService:
 
     async def stop(self) -> None:
         self._stopping = True
-        for task in list(self._running):
-            task.cancel()
-        if self._running:
-            await asyncio.wait(list(self._running))
+        # A consult still ending its process after the reap grace is cancelled again.
+        await cancel_tasks(list(self._running), again_after=RECANCEL_SEC)
 
 
 # The reasons a consult gives up before its run started (its questions went to the Planner without one).
@@ -614,8 +613,10 @@ async def _run_cost(task_id: str, run_id: str) -> float | None:
 
 
 def _git(work_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", str(work_dir), *args], capture_output=True,
-                          text=True, timeout=GIT_TIMEOUT_SEC, check=False, env=child_env.inherited())
+    try:
+        return git_safe.run(work_dir, *args, capture_output=True, text=True, timeout=GIT_TIMEOUT_SEC, check=False)
+    except git_safe.RepositoryRefused as error:  # a failed git: no snapshot, nothing to remove
+        return subprocess.CompletedProcess(args, 128, "", str(error))
 
 
 def _snapshot(work_dir: Path, target: Path) -> tuple[Path, Path, Path] | None:

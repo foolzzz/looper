@@ -42,12 +42,13 @@ from .channels.web import WebChannelAdapter
 from .channels.chat_routing import log_refusal
 from .channels.registry import ChannelRegistry
 from .scheduler import Scheduler
-from .supervisor import AgentSupervisor
+from .supervisor import AgentSupervisor, cancel_tasks
 from .task_roles import record_role
 from .ops import Call, ErrorCode, OpError, PublicOpError, Risk, Tool, check_arguments
 from .ops.clients import DEFAULT_SESSION, ClientOps
 from .ops.planner import PlannerOps
 from .ops.room import GrantState, RoomOps
+from .ops.task_manager import TaskManagerOps
 from .managers import ManagerFleet
 from .ops.service import ManagerOps
 from .tiers.manager import ManagerAgent
@@ -152,6 +153,16 @@ SIGN_IN_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; manifest-src 'self'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
 }
 
+# Dashboard pages and assets load only from their own origin, so text an agent wrote cannot make the browser fetch
+# a remote URL. Same-origin referrer for the reason above; connect-src 'self' also covers same-origin SSE.
+DASHBOARD_HEADERS = {
+    "Referrer-Policy": "same-origin",
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; "
+        "connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; "
+        "frame-ancestors 'none'; form-action 'self'"),
+}
+
 V1_HEADERS = {"Cache-Control": "no-store"}
 
 # The Manager's tools (``ops.service``).
@@ -184,6 +195,7 @@ def _json_response(status: str, body: Any, *, headers: Mapping[str, str] | None 
     head = (
         f"HTTP/1.1 {status}\r\n"
         f"Content-Type: application/json; charset=utf-8\r\n"
+        f"X-Content-Type-Options: nosniff\r\n"
         f"Content-Length: {len(payload)}\r\n"
         + _header_block(headers)
         + "\r\n"
@@ -201,6 +213,21 @@ def _with_run_role(record: dict[str, Any]) -> dict[str, Any]:
     Planner defined; a built-in role's run is as it was."""
     role = record_role(record)
     return {**record, "task_role": role} if role else record
+
+
+class _TaskMessageClaim:
+    """The one in-flight acceptance of a task message id, and the text it kept."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.stored_text: str | None = None
+        self.future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+
+
+def _retrieve_future_exception(future: asyncio.Future[Any]) -> None:
+    """Mark a published failure as retrieved when no waiter is left to do it."""
+    if not future.cancelled():
+        future.exception()
 
 
 class AgentHTTPServer:
@@ -227,6 +254,7 @@ class AgentHTTPServer:
         manager_ops: ManagerOps | None = None,
         managers: ManagerFleet | None = None,
         planner_ops: PlannerOps | None = None,
+        task_manager_ops: TaskManagerOps | None = None,
         room_ops: RoomOps | None = None,
         client_ops: ClientOps | None = None,
         ops_config: OpsConfig | None = None,
@@ -286,6 +314,7 @@ class AgentHTTPServer:
         self._client_ops = client_ops
         self._managers = managers
         self._planner_ops = planner_ops
+        self._task_manager_ops = task_manager_ops
         # The agent room's tools of the steps' runs, each with a token of its own (``run.``).
         self._room_ops = room_ops
         # Configuration files uploaded for import, waiting to be applied (under the runtime root).
@@ -294,6 +323,9 @@ class AgentHTTPServer:
         self._handlers: dict[asyncio.Task, asyncio.StreamWriter] = {}
         self._address_publication: Publication | None = None
         self._components: components.Manifest | None = None
+        # One accepted task message per (task_id, message_id). A retry waits for that turn instead of starting another.
+        self._task_message_claims: dict[tuple[str, str], _TaskMessageClaim] = {}
+        self._task_message_claim_lock = asyncio.Lock()
 
     async def start(self) -> None:
         from .. import components
@@ -378,8 +410,7 @@ class AgentHTTPServer:
     async def stop(self) -> None:
         attention.use_status_checks(None, owner=self._checks_now)
         if self._summary_task is not None:
-            self._summary_task.cancel()
-            await asyncio.gather(self._summary_task, return_exceptions=True)
+            await cancel_tasks([self._summary_task])
             self._summary_task = None
         if self._server:
             self._server.close()
@@ -398,6 +429,9 @@ class AgentHTTPServer:
                     for task in pending:
                         task.cancel()
         if self._server:
+            # The snapshot above misses a connection whose callback has not registered.
+            # Python 3.12.1+ then waits for that connection inside wait_closed.
+            await self._abort_late_arrivals(handlers)
             # Python 3.12.1+ waits for active connections as well as the listener.
             await self._server.wait_closed()
             self._server = None
@@ -407,6 +441,88 @@ class AgentHTTPServer:
             self._address_publication = None
         if self._config_imports:
             self._config_imports.clear()
+
+    def _orphan_transports(self) -> list[asyncio.BaseTransport]:
+        """Accepted connections whose handlers are not registered yet."""
+        transports = getattr(asyncio.get_running_loop(), "_transports", None)
+        if not transports or self._server is None:
+            return []
+        tracked = {writer.transport for writer in self._handlers.values()}
+        return [
+            transport for transport in list(transports.values())
+            if getattr(transport, "_server", None) is self._server
+            and transport not in tracked and not transport.is_closing()
+        ]
+
+    def _abort_visible_late_arrivals(self, seen: dict[asyncio.Task, asyncio.StreamWriter]) -> None:
+        late = {task: writer for task, writer in self._handlers.items() if task not in seen}
+        orphans = self._orphan_transports()
+        if late:
+            logger.warning("HTTP shutdown grace expired; aborting %d HTTP connection(s)", len(late))
+            for task, writer in late.items():
+                transport = writer.transport
+                if transport is not None and not transport.is_closing():
+                    transport.abort()
+                task.cancel()
+            seen.update(late)
+        if orphans:
+            logger.warning("HTTP shutdown grace expired; aborting %d HTTP connection(s)", len(orphans))
+            for transport in orphans:
+                transport.abort()
+
+    def _active_connection_count(self) -> int:
+        """Connections the listening server still has open.
+
+        CPython 3.12 and earlier keep an integer ``Server._active_count``.
+        CPython 3.13 and later keep the transports in ``Server._clients``.
+        Shutdown must not fail when this interpreter has neither: the handlers
+        already tracked here are the fallback, and a count that cannot be read
+        is treated as zero only after that fallback fails too.
+        """
+        try:
+            server = self._server
+            if server is None:
+                return 0
+            count = getattr(server, "_active_count", None)
+            if count is not None:
+                return int(count)
+            clients = getattr(server, "_clients", None)
+            if clients is not None:
+                return len(clients)
+        except Exception:
+            pass
+        try:
+            return sum(1 for task in self._handlers if not task.done())
+        except Exception:
+            return 0
+
+    async def _abort_late_arrivals(self, seen: dict[asyncio.Task, asyncio.StreamWriter]) -> None:
+        """Abort connections that attached after ``seen`` was snapshotted.
+
+        ``wait_closed`` waits while the listener still has connections
+        (``_active_count`` through 3.12, ``_clients`` after that). Yielding
+        lets an accept that already left the listening socket attach, and
+        lets ``abort`` drop the count, before that wait.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + HTTP_SHUTDOWN_CLEANUP_SECONDS
+        quiet = 0
+        while quiet < 2 and loop.time() < deadline:
+            await asyncio.sleep(0)
+            self._abort_visible_late_arrivals(seen)
+            active = self._active_connection_count()
+            if active:
+                quiet = 0
+            else:
+                quiet += 1
+        active = self._active_connection_count()
+        if active:
+            self._abort_visible_late_arrivals(seen)
+            pending = [task for task in self._handlers if not task.done()]
+            if pending:
+                logger.warning("HTTP shutdown cleanup expired; cancelling %d handler(s)", len(pending))
+                for task in pending:
+                    task.cancel()
 
     async def _handle_connection(
         self,
@@ -673,7 +789,7 @@ class AgentHTTPServer:
                 try:
                     first = await anext(chunks)  # pre-header failures still get a typed JSON refusal
                     writer.write((f"HTTP/1.1 {HTTP_200}\r\nContent-Type: application/json; charset=utf-8\r\n"
-                                  "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+                                  "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
                                   '{"status":"ok","result":{"document":').encode() + first.encode("utf-8"))
                     json_started = True
                     await writer.drain()
@@ -772,7 +888,8 @@ class AgentHTTPServer:
             (name == "cost_guard.update" and data.get("mode") == "enforce")
             or (name == "cost_holds.decide" and data.get("new_limit_usd") is not None))
         requires_consent = cost_consent or principal.kind == "client" or name in (
-            "manager_chat_bindings.put", "managers.update", "memory.settings_put", "memory_lessons.settings_put",
+            "manager_chat_bindings.put", "chat_scope_overrides.put", "chat_scope_overrides.delete",
+            "managers.update", "memory.settings_put", "memory_lessons.settings_put",
             "tasks.hold_release", "engine_settings.update")
         return await self._client_ops.call(principal, session, name, data,
                                           require_confirmation=requires_consent, **kwargs)
@@ -1019,7 +1136,7 @@ class AgentHTTPServer:
         try:
             writer.write((
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
-                "X-Accel-Buffering: no\r\nConnection: close\r\n\r\n").encode("utf-8"))
+                "X-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n").encode("utf-8"))
             writer.write(frame("accepted", {
                 "conversation_id": conversation_id, "message_id": message_id, "manager_id": target.agent_id}))
             await writer.drain()
@@ -1196,6 +1313,9 @@ class AgentHTTPServer:
         if self._room_ops is not None and self._room_ops.claims(headers.get("authorization")):
             await self._handle_room_api(method, path, headers, body, writer)
             return
+        if self._task_manager_ops is not None and self._task_manager_ops.claims(headers.get("authorization")):
+            await self._handle_task_manager_api(method, path, headers, body, writer)
+            return
         authorization = headers.get("authorization")
         ops = self._managers.ops_for(authorization) if self._managers is not None else self._manager_ops
         if ops is None or not ops.authorized(authorization):
@@ -1226,6 +1346,29 @@ class AgentHTTPServer:
             writer.write(_json_response(HTTP_200, await ops.call(
                 m.group(1), arguments, binding=headers.get("x-looper-turn"), call_id=headers.get("x-looper-call"),
                 session_key=ops.session_for(authorization))))
+        else:
+            writer.write(_json_response(HTTP_404, {"error": f"no {method} {path}"}))
+        await writer.drain()
+
+    async def _handle_task_manager_api(
+        self, method: str, path: str, headers: dict[str, str], body: bytes, writer: asyncio.StreamWriter,
+    ) -> None:
+        """Task-bound tools and outbound checks share the resident's credential."""
+        ops, header = self._task_manager_ops, headers.get("authorization")
+        assert ops is not None
+        if not ops.authorized(header) or not await ops.task_exists(header):
+            writer.write(_json_response(HTTP_401, {"error": "this task Manager's token no longer works"}))
+        elif path == f"{AGENT_API}tools" and method == "GET":
+            writer.write(_json_response(HTTP_200, {"tools": await ops.listing(header)}))
+        elif method == "POST" and (path == f"{AGENT_API}outbound/check" or _RE_AGENT_OP.match(path)):
+            try:
+                payload = json.loads(body.decode("utf-8")) if body.strip() else {}
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                payload = None
+            answer = (await ops.check_outbound(header, payload) if path == f"{AGENT_API}outbound/check" else
+                      await ops.call(header, _RE_AGENT_OP.match(path).group(1), payload,
+                                     call_id=headers.get("x-looper-call")))
+            writer.write(_json_response(HTTP_200, answer))
         else:
             writer.write(_json_response(HTTP_404, {"error": f"no {method} {path}"}))
         await writer.drain()
@@ -1536,11 +1679,181 @@ class AgentHTTPServer:
                 **({"client": client} if client is not None else {}),
             )
 
+        if target.agent_type == "task_manager":
+            return await self._deliver_task_chat(text=text, target=target, session_id=session_id,
+                                                 message_id=message_id)
         if target.agent_type == "planner":
             return await projects.add_task_supplement(
                 target.agent_id.removeprefix("planner-"), text, via=projects.VIA_CHAT,
                 wake=deliver, best_effort=True, from_operator=client is None)  # the dashboard's, not a client's
         return await deliver(None)
+
+    async def _deliver_task_chat(self, *, text: str, target: AgentAddress, session_id: str | None,
+                                 message_id: str | None) -> dict[str, Any]:
+        """Save a task message and stream the task Manager's answer, a code command, or a status reply.
+
+        ``text`` is the operator's original string. Command matching uses a trimmed copy. The same
+        ``(task, message_id)`` is claimed once before any turn: a retry of the same text reuses that turn, and a
+        different text is a conflict.
+        """
+        from ..db.chat import task_thread
+        from ..db.tasks import get_task
+        from . import task_commands
+        from .tiers.task_manager import current_pool
+
+        task_id = target.agent_id.removeprefix("task-manager-")
+        thread = task_thread(task_id)
+        if session_id not in (None, thread):
+            raise OpError(ErrorCode.INVALID, "a task's conversation is its own thread")
+        if not message_id:
+            raise OpError(ErrorCode.INVALID, "a task message needs a message_id")
+        adapter = self._web_adapter
+        if adapter is None or getattr(adapter, "_bus", None) is None:
+            raise OpError(ErrorCode.UNAVAILABLE, "the web channel is not running")
+        task = await get_task(task_id)
+        if task is None:
+            raise OpError(ErrorCode.INVALID, f"no task {task_id}")
+        command = task_commands.parse(text)
+        route = None if command is not None else task_commands.delivery_route(task.get("status"))
+        pool = current_pool()
+        if command is None and route == task_commands.DIRECT and pool is None:
+            raise OpError(ErrorCode.UNAVAILABLE, "the task Manager is not running")
+        manager_id = str(task.get("manager_id") or "manager")
+
+        async def accept() -> dict[str, Any]:
+            return await self._accept_task_message(
+                task_id=task_id, thread=thread, message_id=message_id, text=text, command=command,
+                route=route, status=str(task.get("status") or ""), pool=pool, adapter=adapter,
+                manager_id=manager_id)
+
+        return await self._one_task_message(task_id, message_id, text, accept)
+
+    async def _one_task_message(self, task_id: str, message_id: str, text: str,
+                                accept: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+        """Run ``accept`` once for this message id. The same text waits for that result; a different text conflicts."""
+        from .task_commands import MESSAGE_TEXT_CONFLICT
+
+        key = (task_id, message_id)
+        async with self._task_message_claim_lock:
+            claim = self._task_message_claims.get(key)
+            if claim is None:
+                claim = _TaskMessageClaim(text)
+                self._task_message_claims[key] = claim
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            if claim.text != text:
+                raise OpError(ErrorCode.CONFLICT, MESSAGE_TEXT_CONFLICT)
+            return await asyncio.shield(claim.future)
+        try:
+            result = await accept()
+        except asyncio.CancelledError:
+            self._fail_task_claim(key, claim, OpError(ErrorCode.UNAVAILABLE, "the task message was cancelled"))
+            raise
+        except Exception as exc:
+            self._fail_task_claim(key, claim, exc)
+            raise
+        else:
+            if not claim.future.done():
+                claim.future.set_result(result)
+            return result
+
+    def _fail_task_claim(self, key: tuple[str, str], claim: _TaskMessageClaim, exc: BaseException) -> None:
+        """Publish ``exc`` to waiters. A claim that did not keep this text can be retried."""
+        if not claim.future.done():
+            claim.future.set_exception(exc)
+            claim.future.add_done_callback(_retrieve_future_exception)
+        # A row that already holds this text must not be submitted again. Anything else can be retried.
+        if self._task_message_claims.get(key) is claim and claim.stored_text != claim.text:
+            self._task_message_claims.pop(key, None)
+
+    async def _accept_task_message(self, *, task_id: str, thread: str, message_id: str, text: str,
+                                   command: Any, route: str | None, status: str, pool: Any,
+                                   adapter: Any, manager_id: str) -> dict[str, Any]:
+        """Claim the thread and the row, then answer. A repeat of the stored text does not start another turn."""
+        from ..db import task_chat as db_task_chat
+        from ..db.chat import claim_thread
+        from .channels.web import reply_message_id
+        from .channels.web_task_sink import WebTaskSink
+        from .task_commands import (
+            DIRECT, ENTRY_COMMAND, ENTRY_MESSAGE, MESSAGE_TEXT_CONFLICT, ORCHESTRATED, ORCHESTRATED_REPLY,
+            STARTING, STARTING_REPLY,
+        )
+
+        await claim_thread(thread, manager_id)
+        outcome = await db_task_chat.claim_user_message(
+            thread, message_id, text, channel="web",
+            entry_kind=ENTRY_COMMAND if command is not None else ENTRY_MESSAGE)
+        claim = self._task_message_claims.get((task_id, message_id))
+        if claim is not None and outcome != "conflict":
+            claim.stored_text = text
+        if outcome == "conflict":
+            raise OpError(ErrorCode.CONFLICT, MESSAGE_TEXT_CONFLICT)
+        if outcome == "same":
+            correlation_id = await adapter.begin_reply(thread, message_id)
+            sink = WebTaskSink(adapter._bus, adapter._address, correlation_id, task_id, thread, message_id)
+            existing = await db_task_chat.message_content(thread, reply_message_id(message_id))
+            await sink.event("accepted", {"reason": "duplicate"})
+            await sink.final(existing or "", "duplicate")
+            return {"correlation_id": correlation_id}
+        correlation_id = await adapter.begin_reply(thread, message_id)
+        sink = WebTaskSink(adapter._bus, adapter._address, correlation_id, task_id, thread, message_id)
+        if command is not None:
+            await self._answer_task_command(task_id, command, sink)
+        elif route == STARTING:
+            await sink.event("starting", {"status": status})
+            await sink.final(STARTING_REPLY, "starting")
+        elif route == ORCHESTRATED:
+            await sink.event("refused", {"reason": "orchestrated", "status": status})
+            await sink.final(ORCHESTRATED_REPLY, "refused")
+        elif route == DIRECT:
+            await pool.submit(task_id, text, message_id=message_id, sink=sink,
+                              history=await db_task_chat.recent(task_id, 20))
+        else:
+            raise OpError(ErrorCode.UNAVAILABLE, "the task message has no route")
+        return {"correlation_id": correlation_id}
+
+    async def _answer_task_command(self, task_id: str, command: Any, sink: Any) -> None:
+        """Answer a fixed command in the task thread. The model is not called.
+
+        ``/stop`` and ``/done`` read live state. ``/start`` reads the task status and does not start it.
+        Every other member has its own sentence in ``fixed_command_reply``; a member with no sentence raises.
+        """
+        from ..db.tasks import get_task
+        from .task_commands import START_FALLBACK, TaskCommand, fixed_command_reply, start_reply
+        from .tiers.task_manager import current_pool
+
+        if command is TaskCommand.STOP:
+            pool = current_pool()
+            stopped = pool is not None and await pool.stop_current(task_id)
+            text = "已停止这一轮" if stopped else "现在没有在进行的回合"
+        elif command is TaskCommand.DONE:
+            try:
+                done = await self._task_router.complete_direct(task_id)
+            except projects.RequestError as exc:
+                text = str(exc)
+            else:
+                text = "任务已完成" if done.changed else "任务已经是完成状态"
+                if done.warning:
+                    text = f"{text}\n{done.warning}"
+        elif command is TaskCommand.START:
+            try:
+                task = await get_task(task_id)
+            except Exception as exc:
+                logger.warning("task /start reply could not read status task_id=%s error=%s",
+                               task_id, type(exc).__name__)
+                text = START_FALLBACK
+            else:
+                status = task.get("status") if task is not None else None
+                text = start_reply(status if isinstance(status, str) else None)
+                if text == START_FALLBACK:
+                    logger.warning("task /start reply has no control for status task_id=%s status=%s",
+                                   task_id, status)
+        else:
+            text = fixed_command_reply(command)
+        await sink.event("command", {"command": command.value})
+        await sink.final(text, "command")
 
     async def _foreign_thread_error(self, owner: str) -> OpError:
         from ..db import managers as db_managers
@@ -1806,19 +2119,21 @@ class AgentHTTPServer:
         page = path in ("/", "/index.html")
         file_path = self._static_dir / ("index.html" if path == "/" else path.lstrip("/"))
 
-        if not file_path.is_file():
-            index_path = self._static_dir / "index.html"
-            if index_path.is_file():
-                file_path = index_path
-                page = True
-            else:
-                writer.write(_json_response(HTTP_404, {"error": "not found"}))
-                await writer.drain()
-                return
-
         try:
+            # is_file() reports an embedded NUL as missing and raises only for an
+            # overlong name, so resolve before the dashboard-page fallback.
             resolved = file_path.resolve()
             static_resolved = self._static_dir.resolve()
+            if not file_path.is_file():
+                index_path = self._static_dir / "index.html"
+                if index_path.is_file():
+                    file_path = index_path
+                    resolved = index_path.resolve()
+                    page = True
+                else:
+                    writer.write(_json_response(HTTP_404, {"error": "not found"}))
+                    await writer.drain()
+                    return
             if not resolved.is_relative_to(static_resolved):
                 writer.write(_json_response(HTTP_404, {"error": "not found"}))
                 await writer.drain()
@@ -1844,7 +2159,7 @@ class AgentHTTPServer:
         cookie = ""
         if page and self._operator_token and operator_auth.signs_in(headers or {}, peer_host=peer_host):
             cookie = f"Set-Cookie: {operator_auth.set_cookie(self._operator_token, port=self._port)}\r\n"
-        policy = "Referrer-Policy: same-origin\r\n" if page else ""  # the Sign out form POST needs a real Origin
+        policy = "".join(f"{key}: {value}\r\n" for key, value in DASHBOARD_HEADERS.items())
         response_headers = (
             f"HTTP/1.1 {HTTP_200}\r\n"
             f"Content-Type: {content_type}\r\n"

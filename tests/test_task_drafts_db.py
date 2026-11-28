@@ -61,7 +61,7 @@ def test_create_draft(monkeypatch, tmp_path):
             status, body = await call("tasks.create_draft", {"project_id": owner["id"]})
             assert status == 200, body
             made = body["result"]
-            assert set(made) == {"task_id", "status", "created_at", "project_id", "workspace"}
+            assert set(made) == {"task_id", "status", "created_at", "project_id", "workspace", "task_manager_profile"}
             assert made["status"] == "draft" and made["project_id"] == owner["id"]
             row = await tasks.get_task(made["task_id"])
             assert row["requirement"] == "" and row["title"] is None
@@ -332,7 +332,18 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
     ids = {item["operationId"] for methods in api_v1.document()["paths"].values() for item in methods.values()}
     old = set(frozen["operation_ids"])
     assert ids - old == {
-        "tasks.create_draft", "task_conversations.get", "task_conversations.update", "tasks.done"}
+        "tasks.create_draft", "task_conversations.get", "task_conversations.update", "tasks.done",
+        "tasks.task_manager_profile_get", "tasks.task_manager_profile_set",
+        "tasks.task_manager_branch_set", "tasks.task_manager_ref_report_resolve",  # operator-only, no Manager tool
+        "projects.task_manager_sandbox_get", "projects.task_manager_sandbox_update",  # operator-only, no Manager tool
+        "network_pause.get", "network_pause.update",
+        # worker.interrupted_hint.enabled (default off; these only read and store it)
+        "worker_interrupted_hint.get", "worker_interrupted_hint.update",
+        # Chat-scope members, all operator-only with no Manager tool; they read or write settings that only act
+        # once scoped routing is on (operations member: capability_sets.*, chat_scope_overrides.*; resident-cap
+        # member: resident_limits.*).
+        "capability_sets.get", "capability_sets.list", "chat_scope_overrides.delete", "chat_scope_overrides.list",
+        "chat_scope_overrides.put", "resident_limits.get", "resident_limits.update"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

@@ -41,6 +41,7 @@ from ..message import (
     manager_address,
     parse_channel_id,
 )
+from ..supervisor import cancel_tasks
 from ..task_notice import Notice, NotifyTarget, TargetKind, split_message
 from .. import task_notice_delivery
 from ..ops.leads import for_group
@@ -170,11 +171,12 @@ class TelegramChannelAdapter(ChannelAdapter):
             Application,
             CallbackQueryHandler,
             CommandHandler,
+            Defaults,
             MessageHandler,
             TypeHandler,
             filters,
         )
-        from telegram import Update
+        from telegram import LinkPreviewOptions, Update
         from telegram.request import HTTPXRequest
         from .telegram_request import GatedRequest, TelegramOutboxTransport
 
@@ -184,6 +186,8 @@ class TelegramChannelAdapter(ChannelAdapter):
         add_secret(self._bot_token)  # python-telegram-bot puts it in every request URL and in the Bot's repr
         try:
             builder = Application.builder().token(self._bot_token)
+            # Agent text can carry data an agent read; a link preview makes Telegram's servers fetch its URLs.
+            builder.defaults(Defaults(link_preview_options=LinkPreviewOptions(is_disabled=True)))
             # update_id is unique within a bot, not across bots assigned to the same
             # channel row. Rotating one bot's token keeps its numeric identity.
             identity = self._bot_token.partition(":")[0]
@@ -288,8 +292,9 @@ class TelegramChannelAdapter(ChannelAdapter):
 
         if self._outbound_task:
             task = self._outbound_task
-            task.cancel()
-            await cleanup("outbound", lambda: task)
+            await cancel_tasks([task])
+            if not task.cancelled() and (error := task.exception()) is not None:
+                logger.warning("%s: telegram outbound cleanup failed", self._channel_id, exc_info=error)
         if self._app:
             updater = self._app.updater
             if updater is not None and updater.running:
@@ -880,7 +885,8 @@ class TelegramChannelAdapter(ChannelAdapter):
 
         context: dict[str, Any] = {"chat_id": chat_id}
         if not status:
-            context.update(user_id=update.effective_user.id, username=update.effective_user.username or "")
+            context.update(user_id=update.effective_user.id, username=update.effective_user.username or "",
+                           sender_kind="bot" if getattr(update.effective_user, "is_bot", False) is True else "person")
             if update.message is not None:  # None for an edited /new
                 context["message_id"] = str(update.message.message_id)
                 # Keep provenance without copying the original sender's identity or quoted content.

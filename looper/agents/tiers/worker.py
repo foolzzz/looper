@@ -54,15 +54,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..acp_guards import AcpFallbackError
+from ..supervisor import RECANCEL_SEC, cancel_tasks
 from ..agent_settings import AgentSettings, AgentType, Launch, fallback_settings, load_agent_settings, load_task_limit
 from ..bus import MessageBus
 from ..claude_cli import ClaudeRunRecorder, RecordNotResumable, TurnBlocked, budget_error, ended_by, prompt_block
 from .. import admission, attempts, cost_guard, cost_dispatch, failures, outbound_hook, proc_tree, reported_files, vault
+from .. import git_safe
 from ...db import tasks as db_tasks
 from ...db import memory_lesson_injection as db_lesson_injection
 from .. import memory_lesson_injection as lesson_injection
 from ..memory_model import format_id
 from .. import keeper, kept_dirs
+from .. import worker_interruption
 from ..keeper.client import KeeperGone
 from ..keeper.protocol import ErrorCode, KeeperError
 from ..kept_run import (AdoptFailure, AdoptOutcome, AdoptResult, AttachError, DetachKind, DetachOutcome,
@@ -113,6 +116,7 @@ from ...db import activity as db_activity
 from ...db import llm_records as db_llm_records
 from ...db import role_configs as db_role_configs
 from ...db import projects as db_projects
+from ...db import step_attempts as db_step_attempts
 
 logger = logging.getLogger(__name__)
 
@@ -332,10 +336,9 @@ def _severity_verdict(verdict: dict[str, Any]) -> dict[str, Any]:
 
 def _git_head(work_dir: str | Path) -> str | None:
     try:
-        result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=work_dir,
-                                capture_output=True, text=True, timeout=10)
+        result = git_safe.run(work_dir, "rev-parse", "HEAD", capture_output=True, text=True, timeout=10)
         return result.stdout.strip() if result.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.SubprocessError):  # including a repository git_safe refuses
         return None
 
 
@@ -740,21 +743,22 @@ class RunContext:
     lesson_delivered: bool = False
 
 
+@git_safe.cached_operation
 def _verification_paths(work_dir: str) -> tuple[Path, list[str]]:
-    root = subprocess.run(["git", "-C", work_dir, "rev-parse", "--show-toplevel"],
-                          capture_output=True, check=True, timeout=5).stdout.decode().strip()
-    paths = subprocess.run(["git", "-C", root, "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-                           capture_output=True, check=True, timeout=5).stdout
+    root = git_safe.run(work_dir, "rev-parse", "--show-toplevel",
+                        capture_output=True, check=True, timeout=5).stdout.decode().strip()
+    paths = git_safe.run(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z",
+                         capture_output=True, check=True, timeout=5).stdout
     return Path(root), sorted(set(os.fsdecode(p) for p in paths.split(b"\0") if p))
 
 
 def _verification_gitlinks(root: Path) -> dict[str, bytes]:
-    entries = subprocess.run(["git", "-C", str(root), "ls-files", "--stage", "-z"],
-                             capture_output=True, check=True, timeout=5).stdout
+    entries = git_safe.run(root, "ls-files", "--stage", "-z", capture_output=True, check=True, timeout=5).stdout
     return {os.fsdecode(name): metadata.split()[1] for entry in entries.split(b"\0") if entry
             for metadata, name in [entry.split(b"\t", 1)] if metadata.startswith(b"160000 ")}
 
 
+@git_safe.cached_operation
 def _verification_write_paths(work_dir: str) -> tuple[Path, list[str]]:
     root, paths = _verification_paths(work_dir)
     gitlinks = _verification_gitlinks(root)
@@ -770,9 +774,10 @@ def _verification_write_paths(work_dir: str) -> tuple[Path, list[str]]:
     return root, watched
 
 
+@git_safe.cached_operation
 def _verification_snapshot(work_dir: str) -> dict[str, Any]:
     def git(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", work_dir, *args], capture_output=True, timeout=5)
+        return git_safe.run(work_dir, *args, capture_output=True, timeout=5)
 
     try:
         if git("rev-parse", "--is-inside-work-tree").stdout.strip() != b"true":
@@ -815,6 +820,7 @@ def _verification_snapshot(work_dir: str) -> dict[str, Any]:
         return {"git": False, "head": None, "status_sha256": None, "error": "git_snapshot_unavailable"}
 
 
+@git_safe.cached_operation
 def _verification_baseline(work_dir: str, backup: Path) -> dict[str, Any]:
     """Keep the run's baseline on disk, including uncommitted work and the index."""
     manifest = backup / "baseline.json"
@@ -841,12 +847,11 @@ def _verification_baseline(work_dir: str, backup: Path) -> dict[str, Any]:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target, follow_symlinks=False)
             saved.append(name)
-    index = Path(subprocess.run(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-path", "index"],
-                               check=True, capture_output=True, timeout=5).stdout.decode().strip())
+    index = Path(git_safe.run(root, "rev-parse", "--path-format=absolute", "--git-path", "index",
+                              check=True, capture_output=True, timeout=5).stdout.decode().strip())
     if index.exists():
         shutil.copy2(index, backup / "index")
-    ref = subprocess.run(["git", "-C", str(root), "symbolic-ref", "-q", "HEAD"],
-                         capture_output=True, timeout=5).stdout.decode().strip()
+    ref = git_safe.run(root, "symbolic-ref", "-q", "HEAD", capture_output=True, timeout=5).stdout.decode().strip()
     if _verification_snapshot(work_dir) != current:
         return {**current, "error": "verification_baseline_changed"}
     manifest.write_text(json.dumps({"snapshot": current, "paths": saved, "ref": ref,
@@ -855,6 +860,7 @@ def _verification_baseline(work_dir: str, backup: Path) -> dict[str, Any]:
     return current
 
 
+@git_safe.cached_operation
 def _restore_verification(work_dir: str, backup: Path, *, detached: bool = False) -> bool:
     """Undo only the verifier's changes; preserve the developer's dirty files and staging."""
     try:
@@ -882,8 +888,7 @@ def _restore_verification(work_dir: str, backup: Path, *, detached: bool = False
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(backup / "files" / name, target, follow_symlinks=False)
         def git(*args: str) -> bytes:
-            return subprocess.run(["git", "-C", str(root), *args], check=True,
-                                  capture_output=True, timeout=5).stdout
+            return git_safe.run(root, *args, check=True, capture_output=True, timeout=5).stdout
         ref, head = "" if detached else before["ref"], before["snapshot"]["head"]
         if ref:
             git("symbolic-ref", "HEAD", ref)
@@ -905,6 +910,7 @@ def _restore_verification(work_dir: str, backup: Path, *, detached: bool = False
         return False
 
 
+@git_safe.cached_operation
 def _verification_checkout(work_dir: str, backup: Path, runtime_paths: Collection[str] = ()) -> str:
     """Seed a private Git checkout with the source's staged, unstaged and untracked files.
 
@@ -922,11 +928,10 @@ def _verification_checkout(work_dir: str, backup: Path, runtime_paths: Collectio
 
         def clone(source: Path, target: Path, saved: Path) -> None:
             # Copy even uncommitted index objects, without hardlinks or inherited alternates.
-            subprocess.run(["git", "clone", "--no-hardlinks", "--dissociate", "--no-checkout", "--",
-                            str(source), str(target)],
-                           check=True, capture_output=True, timeout=30)
-            subprocess.run(["git", "-C", str(target), "remote", "remove", "origin"],
-                           check=True, capture_output=True, timeout=5)
+            git_safe.check_repository(source)  # the clone reads the source: refuse a layout that could run its code
+            git_safe.run(None, "clone", "--no-hardlinks", "--dissociate", "--no-checkout", "--",
+                         str(source), str(target), check=True, capture_output=True, timeout=30)
+            git_safe.run(target, "remote", "remove", "origin", check=True, capture_output=True, timeout=5)
             manifest = json.loads((saved / "baseline.json").read_text())
             for name in manifest.get("submodules", []):
                 clone(source / name, target / name, saved / "submodules" / name)
@@ -968,8 +973,8 @@ def _verification_repository_relocations(repository_roots: tuple[Path, Path]) ->
     replacements = {str(root): str(checkout)}
     # A task worktree often links the main worktree's environment. Its editable
     # install names that main worktree, rather than the task directory.
-    worktrees = subprocess.run(["git", "-C", str(root), "worktree", "list", "--porcelain", "-z"],
-                              check=True, capture_output=True, text=True, timeout=5)
+    worktrees = git_safe.run(root, "worktree", "list", "--porcelain", "-z",
+                             check=True, capture_output=True, text=True, timeout=5)
     for field in worktrees.stdout.split("\0"):
         if field.startswith("worktree "):
             path = field.removeprefix("worktree ")
@@ -1175,27 +1180,15 @@ class WorkerPool:
 
     async def stop(self) -> None:
         if self._expiry_task is not None:
-            self._expiry_task.cancel()
-            await asyncio.gather(self._expiry_task, return_exceptions=True)
+            await cancel_tasks([self._expiry_task])
         for run_id in self._candidate_locks:
             await self.kill(run_id)
         self._running = False
         if self._listener_task:
-            self._listener_task.cancel()
-            try:
-                await self._listener_task
-            except asyncio.CancelledError:
-                pass
+            await cancel_tasks([self._listener_task], raise_errors=True)
 
-        deliveries = list(self._input_deliveries)
-        for task in deliveries:
-            task.cancel()
-        await asyncio.gather(*deliveries, return_exceptions=True)
-
-        for task in list(self._tasks.values()):
-            task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+        await cancel_tasks(list(self._input_deliveries))
+        await cancel_tasks(list(self._tasks.values()), again_after=RECANCEL_SEC)
         self._tasks.clear()
 
         await asyncio.gather(*(wp.handle.end() for wp in self._active.values() if wp.handle is not None))
@@ -1668,11 +1661,7 @@ class WorkerPool:
         if task is None or task.done():
             return False
         self._inputs.pop(worker_id, None)
-        task.cancel()
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            pass
+        await cancel_tasks([task], again_after=RECANCEL_SEC)
         logger.info("worker %s killed", worker_id)
         return True
 
@@ -2167,14 +2156,20 @@ class WorkerPool:
     async def _record_run(self, worker_id: str, recorder: ClaudeRunRecorder) -> AsyncIterator[None]:
         self._recorders[worker_id] = recorder
         try:
+            from .. import network_pause
+            if recorder.task_id:
+                await network_pause.existing(recorder.task_id)
             async with recorder:
                 yield
         finally:
             self._recorders.pop(worker_id, None)
+            from .. import network_pause_settings
+            if (await network_pause_settings.load()).enabled and recorder.network_unavailable():
+                self._engine_runs[worker_id] = {'network_unavailable': {'endpoint': recorder.network_endpoint()}}
             if await failures.typing_mode() is failures.FailureTyping.ACT:
                 signal = recorder.execution_signal()
                 if signal is not None:
-                    self._engine_runs[worker_id] = signal
+                    self._engine_runs[worker_id] = {**self._engine_runs.get(worker_id, {}), **signal}
 
     @staticmethod
     async def _control_failure(result: dict[str, Any], found: failures.Failure, *,
@@ -2238,20 +2233,22 @@ class WorkerPool:
                 return {"status": "failed", "failure": "verification_changed_code", "error": error,
                         "summary": error, "verification": {"restored": restored}}
             try:
-                source = await asyncio.to_thread(_verification_snapshot, work_dir)
-                if source.get("error"):
-                    raise OSError(source["error"])
-                if source["git"]:
-                    # New attempts get current source; only this run's profile fallback reuses its checkout.
-                    execution = ProjectExecution.from_row(project)
-                    backup = self._verification_backup(parent_task_id, worker_id, work_dir)
-                    work_dir = await asyncio.to_thread(_verification_checkout, work_dir,
-                        backup, (*execution.link_paths, *(execution.verification_paths or ())))
-                    copied = json.loads((backup / "runtime-paths.json").read_text())
-                    await self._activity(parent_task_id, worker_id, "phase",
-                        "Verification runtime inputs copied read-only: " + (", ".join(copied) or "none"))
-                verification = await asyncio.to_thread(_verification_baseline, work_dir,
-                    self._verification_backup(parent_task_id, payload.get("task_id"), work_dir))
+                # Before the agent starts nothing writes these directories: each is checked once.
+                with git_safe.cached(), git_safe.running_for(parent_task_id, payload.get("task_id")):
+                    source = await asyncio.to_thread(_verification_snapshot, work_dir)
+                    if source.get("error"):
+                        raise OSError(source["error"])
+                    if source["git"]:
+                        # New attempts get current source; only this run's profile fallback reuses its checkout.
+                        execution = ProjectExecution.from_row(project)
+                        backup = self._verification_backup(parent_task_id, worker_id, work_dir)
+                        work_dir = await asyncio.to_thread(_verification_checkout, work_dir,
+                            backup, (*execution.link_paths, *(execution.verification_paths or ())))
+                        copied = json.loads((backup / "runtime-paths.json").read_text())
+                        await self._activity(parent_task_id, worker_id, "phase",
+                            "Verification runtime inputs copied read-only: " + (", ".join(copied) or "none"))
+                    verification = await asyncio.to_thread(_verification_baseline, work_dir,
+                        self._verification_backup(parent_task_id, payload.get("task_id"), work_dir))
             except (OSError, ValueError, subprocess.SubprocessError):
                 verification = {"git": True, "error": "git_snapshot_unavailable"}
             if verification.get("error"):
@@ -2268,6 +2265,13 @@ class WorkerPool:
             prompt = self._build_verify_prompt(payload)
         else:
             prompt = self._build_work_prompt(payload)
+            if type(attempt_id := payload.get("attempt_id")) is int and await worker_interruption.enabled():
+                previous = await db_step_attempts.previous_worker_run(
+                    attempt_id, parent_task_id, payload.get("task_id") or "")
+                if previous is not None and previous["status"] == db_llm_records.RecordStatus.INTERRUPTED:
+                    line = worker_interruption.instruction(worker_interruption.reason_for(previous))
+                    opening, separator, rest = prompt.partition("\n")
+                    prompt = opening + "\n" + line + separator + rest
 
         agent = AgentType.REVIEWER if is_verify else AgentType.WORKER
         # The role its task's Planner defined that the run runs as, when its dispatch names one.
@@ -2650,6 +2654,8 @@ class WorkerPool:
                     ctx.verification_writes.close()
             if timeout is None and result.get("failure") in ("verification_changed_code", "verification_unavailable"):
                 break
+            if self._engine_runs.get(ctx.worker_id, {}).get('network_unavailable') is not None:
+                break  # Network recovery must run before any profile fallback can spend another model call.
             if ctx.fallback_reason is None:
                 if timeout is not None:
                     if not fallbacks:
@@ -3335,6 +3341,14 @@ class WorkerPool:
             )
             if waiting is not None:
                 error += f"; the Worker ended while waiting for: {waiting.waiting_for[:200]}"
+            if not is_verify and isinstance(exc, asyncio.CancelledError):
+                # Detached runs returned above; guidance metadata must not prevent record closure.
+                with contextlib.suppress(Exception):
+                    if await worker_interruption.enabled():
+                        reason = (worker_interruption.InterruptionReason.DEPLOY_DRAIN
+                                  if self._drain is not None and self._drain.draining
+                                  else worker_interruption.InterruptionReason.RUN_STOPPED)
+                        await recorder.annotate({"interruption_reason": reason.value})
             await recorder.finish(output_text=None, result_event=result_event, error=error,
                                   outcome=RunOutcome.RUN_FAILED.value, status=ended_by(exc),
                                   failure=failures.TIMED_OUT if timed_out else None)

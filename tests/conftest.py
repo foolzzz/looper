@@ -42,6 +42,7 @@ import worker_database  # noqa: E402
 
 _TEST_SHARD = pytest.StashKey[tuple[int, int]]()
 _SHARD_DURATIONS = pytest.StashKey[dict[str, float]]()
+_SHARD_TEST_DURATIONS = pytest.StashKey[dict[str, dict[str, float]]]()
 _STAGED_DASHBOARD_DIR = REPO_ROOT / "looper" / "web" / "dashboard"
 
 
@@ -142,12 +143,23 @@ def _staged_dashboard_environment():
         yield
 
 
+def _require_staged_dashboard(directory: Path) -> Path:
+    if not (directory / "index.html").is_file():
+        if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+            # A skip would leave the job green even though no browser/serve test ran.
+            pytest.fail(
+                "staged dashboard missing at "
+                f"{directory / 'index.html'}; the 'Build the dashboard' step "
+                "(scripts/stage-dashboard.sh) must produce it before pytest"
+            )
+        pytest.skip("UNTESTED: staged dashboard missing; run scripts/stage-dashboard.sh")
+    return directory
+
+
 @pytest.fixture(scope="session")
 def staged_dashboard_dir() -> Path:
     """Use the wheel's dashboard, built once before pytest, never rebuild it in workers."""
-    directory = _STAGED_DASHBOARD_DIR
-    assert (directory / "index.html").is_file(), "Run scripts/stage-dashboard.sh before browser tests"
-    return directory
+    return _require_staged_dashboard(_STAGED_DASHBOARD_DIR)
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:
@@ -163,6 +175,8 @@ def pytest_configure(config: pytest.Config) -> None:
             raise pytest.UsageError("LOOPER_TEST_SHARD must be N/TOTAL with 1 <= N <= TOTAL")
         config.stash[_TEST_SHARD] = (int(match[1]), int(match[2]))
         config.stash[_SHARD_DURATIONS] = _load_shard_durations(REPO_ROOT / "tests/shard_durations.json")
+        config.stash[_SHARD_TEST_DURATIONS] = _load_shard_test_durations(
+            REPO_ROOT / "tests/shard_test_durations.json")
     # Before any test module is imported (several read the URL at import): an xdist worker gets a database of its own.
     worker_database.start(getattr(config, "workerinput", {}).get("workerid"))
 
@@ -182,19 +196,200 @@ def _load_shard_durations(path: Path) -> dict[str, float]:
         raise pytest.UsageError(f"Cannot load shard durations from {path}: {exc}") from exc
 
 
-def _assign_test_shards(counts: dict[str, int], durations: dict[str, float], total: int) -> dict[str, int]:
-    rates = [durations[path] / count for path, count in counts.items() if path in durations]
+def _load_shard_test_durations(path: Path) -> dict[str, dict[str, float]]:
+    """Per-test seconds for files that are split. Missing file means every test weighs the same."""
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("expected a mapping of test file paths to per-test seconds")
+        parsed: dict[str, dict[str, float]] = {}
+        for name, tests in payload.items():
+            if (not isinstance(name, str) or not name.startswith("tests/") or not name.endswith(".py")
+                    or not isinstance(tests, dict)):
+                raise ValueError("expected a mapping of test file paths to per-test seconds")
+            parsed[name] = {}
+            for nodeid, seconds in tests.items():
+                if (not isinstance(nodeid, str) or not nodeid.startswith(f"{name}::")
+                        or isinstance(seconds, bool) or not isinstance(seconds, (int, float))
+                        or not math.isfinite(float(seconds)) or seconds < 0):
+                    raise ValueError(f"invalid per-test duration for {name}")
+                parsed[name][nodeid] = float(seconds)
+        return parsed
+    except (OSError, ValueError) as exc:
+        raise pytest.UsageError(f"Cannot load per-test shard durations from {path}: {exc}") from exc
+
+
+# A file heavier than this is split into consecutive chunks so one file cannot
+# fill a shard. 300s sits above every other file in the duration table. The
+# shard replay clears its headroom bars at the smallest shard count with this
+# split; leaving the heavy file in only two chunks does not. A file at or under
+# this weight stays one unit.
+HEAVY_FILE_SPLIT_SECONDS = 300.0
+
+
+def _item_weights(counts: dict[str, int], durations: dict[str, float]) -> dict[str, float]:
+    rates = [durations[path] / count for path, count in counts.items() if path in durations and count]
     # A selection containing only new files has no measured item counts; estimate one item per recorded file.
     seconds_per_item = median(rates) if rates else median(durations.values())
-    weights = {path: durations.get(path, count * seconds_per_item) for path, count in counts.items()}
+    return {path: durations.get(path, count * seconds_per_item) for path, count in counts.items()}
+
+
+def _chunk_count(weight: float, count: int, threshold: float) -> int:
+    """How many consecutive chunks a file becomes. One, when it is at or under the threshold."""
+    if count <= 1 or weight <= threshold:
+        return 1
+    return min(count, math.ceil(weight / threshold))
+
+
+def _chunk_spans(count: int, chunks: int) -> list[tuple[int, int]]:
+    """Half-open item indexes in collection order. Chunks differ in length by at most one."""
+    return [(index * count // chunks, (index + 1) * count // chunks) for index in range(chunks)]
+
+
+def _uniform(weights: list[float]) -> bool:
+    return all(math.isclose(weight, weights[0], rel_tol=0.0, abs_tol=1e-9) for weight in weights)
+
+
+def _per_test_seconds(
+    path: str, nodeids: list[str], test_durations: dict[str, dict[str, float]] | None,
+) -> list[float] | None:
+    """Seconds for each collected node, or None when this file has no per-test map.
+
+    A node missing from the map (a test added since the last refresh) weighs the
+    median of the recorded tests in the same file.
+    """
+    recorded = (test_durations or {}).get(path)
+    if not recorded:
+        return None
+    fallback = float(median(recorded.values()))
+    return [float(recorded[nodeid]) if nodeid in recorded else fallback for nodeid in nodeids]
+
+
+def _ordered_seconds(
+    path: str, count: int, nodes: dict[str, list[str]] | None,
+    test_durations: dict[str, dict[str, float]] | None,
+) -> list[float] | None:
+    if not nodes or path not in nodes:
+        return None
+    nodeids = nodes[path]
+    if len(nodeids) != count:
+        raise ValueError(f"{path} collected {count} tests but {len(nodeids)} node ids were given")
+    return _per_test_seconds(path, nodeids, test_durations)
+
+
+def _time_spans(weights: list[float], chunks: int) -> list[tuple[int, int]]:
+    """Contiguous chunks whose seconds stay near an equal share of the file.
+
+    Equal weights use the historical item split, so the same inputs keep the
+    same node ids. Otherwise each cut is the boundary closest to the cumulative
+    target, and a tie takes the earlier item. Every chunk stays non-empty.
+    """
+    count = len(weights)
+    chunks = max(1, min(chunks, count))
+    if chunks == 1 or count == 0:
+        return [(0, count)]
+    if _uniform(weights):
+        return _chunk_spans(count, chunks)
+    prefix = [0.0]
+    for weight in weights:
+        prefix.append(prefix[-1] + float(weight))
+    total = prefix[-1]
+    if total <= 0:
+        return _chunk_spans(count, chunks)
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for index in range(chunks - 1):
+        target = total * (index + 1) / chunks
+        # One item must remain for each chunk that is still empty.
+        limit = count - (chunks - index - 1)
+        end = start + 1
+        while end < limit and prefix[end] < target:
+            end += 1
+        if prefix[end] >= target and end > start + 1:
+            if abs(target - prefix[end - 1]) <= abs(prefix[end] - target):
+                end -= 1
+        end = min(max(end, start + 1), limit)
+        spans.append((start, end))
+        start = end
+    spans.append((start, count))
+    return spans
+
+
+def _chunk_plan(
+    path: str, count: int, file_weight: float, threshold: float,
+    nodes: dict[str, list[str]] | None, test_durations: dict[str, dict[str, float]] | None,
+) -> list[tuple[int, int, float]]:
+    """Half-open spans and the scheduling weight of each chunk. One chunk when the file is light."""
+    chunks = _chunk_count(file_weight, count, threshold)
+    if chunks == 1:
+        return [(0, count, file_weight)]
+    seconds = _ordered_seconds(path, count, nodes, test_durations)
+    spans = _chunk_spans(count, chunks) if seconds is None else _time_spans(seconds, chunks)
+    # Uniform (or unknown) tests keep the historical item share, so scheduling ties do not move.
+    if seconds is None or _uniform(seconds) or sum(seconds) <= 0:
+        parts = [file_weight * (end - start) / count for start, end in spans]
+    else:
+        total = sum(seconds)
+        parts = [file_weight * sum(seconds[start:end]) / total for start, end in spans]
+    return [(start, end, part) for (start, end), part in zip(spans, parts, strict=True)]
+
+
+def _file_spans(
+    counts: dict[str, int], durations: dict[str, float], threshold: float = HEAVY_FILE_SPLIT_SECONDS,
+    *, nodes: dict[str, list[str]] | None = None,
+    test_durations: dict[str, dict[str, float]] | None = None,
+) -> dict[str, list[tuple[int, int]]]:
+    weights = _item_weights(counts, durations)
+    return {
+        path: [(start, end) for start, end, _part in _chunk_plan(
+            path, count, weights[path], threshold, nodes, test_durations)]
+        for path, count in counts.items()
+    }
+
+
+def _assign_shard_units(
+    counts: dict[str, int],
+    durations: dict[str, float],
+    total: int,
+    threshold: float = HEAVY_FILE_SPLIT_SECONDS,
+    *,
+    nodes: dict[str, list[str]] | None = None,
+    test_durations: dict[str, dict[str, float]] | None = None,
+) -> dict[tuple[str, int], int]:
+    """Map ``(path, chunk index)`` to a 1-based shard.
+
+    A file heavier than ``threshold`` becomes ``ceil(weight / threshold)`` consecutive
+    chunks of its collected items (never more chunks than items). Chunk edges follow
+    recorded per-test seconds when that file has them; each chunk then weighs the file
+    weight times its share of those seconds. A test missing from the map weighs the
+    file's median per-test time. Without a map, chunks keep an equal item share.
+    Every other file is one chunk. Largest chunks are placed first. Equal weights
+    break ties by path, then chunk index, then the lower shard index, so every
+    worker selects the same node ids.
+    """
+    weights = _item_weights(counts, durations)
+    units: list[tuple[tuple[str, int], float]] = []
+    for path, count in counts.items():
+        for index, (_start, _end, part) in enumerate(_chunk_plan(
+            path, count, weights[path], threshold, nodes, test_durations,
+        )):
+            units.append(((path, index), part))
     loads = [0.0] * total
-    assigned = {}
-    # Largest files first, with stable ties so every xdist worker collects the same node IDs.
-    for path in sorted(weights, key=lambda path: (-weights[path], path)):
+    assigned: dict[tuple[str, int], int] = {}
+    # Largest chunks first. The key (path, chunk index) makes ties identical on every worker.
+    for key, weight in sorted(units, key=lambda item: (-item[1], item[0])):
         group = min(range(total), key=loads.__getitem__)
-        assigned[path] = group + 1
-        loads[group] += weights[path]
+        assigned[key] = group + 1
+        loads[group] += weight
     return assigned
+
+
+def _assign_test_shards(counts: dict[str, int], durations: dict[str, float], total: int) -> dict[str, int]:
+    """Whole-file assignment, for callers that pass only files at or under the split threshold."""
+    assigned = _assign_shard_units(counts, durations, total, threshold=math.inf)
+    return {path: shard for (path, _index), shard in assigned.items()}
 
 
 @pytest.hookimpl(trylast=True)
@@ -202,12 +397,22 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     if _TEST_SHARD not in config.stash:
         return
     shard, total = config.stash[_TEST_SHARD]
-    counts = Counter(item.path.relative_to(config.rootpath).as_posix() for item in items)
-    assigned = _assign_test_shards(counts, config.stash[_SHARD_DURATIONS], total)
+    paths = [item.path.relative_to(config.rootpath).as_posix() for item in items]
+    counts = Counter(paths)
+    durations = config.stash[_SHARD_DURATIONS]
+    test_durations = config.stash[_SHARD_TEST_DURATIONS]
+    nodes: dict[str, list[str]] = {}
+    for item, path in zip(items, paths):
+        nodes.setdefault(path, []).append(item.nodeid)
+    assigned = _assign_shard_units(counts, durations, total, nodes=nodes, test_durations=test_durations)
+    spans = _file_spans(counts, durations, nodes=nodes, test_durations=test_durations)
+    seen: Counter[str] = Counter()
     selected, deselected = [], []
-    for item in items:
-        path = item.path.relative_to(config.rootpath).as_posix()
-        (selected if assigned[path] == shard else deselected).append(item)
+    for item, path in zip(items, paths):
+        index = seen[path]
+        seen[path] += 1
+        chunk = next(number for number, (start, end) in enumerate(spans[path]) if start <= index < end)
+        (selected if assigned[(path, chunk)] == shard else deselected).append(item)
     items[:] = selected
     config.hook.pytest_deselected(items=deselected)
 
@@ -587,6 +792,29 @@ def _gate_command_state(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_cost_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The process-wide cost guard is created lazily from the cached settings; a test that enforces a budget must not
+    leave that guard behind for later tests in the same worker."""
+    cost_guard = sys.modules.get("looper.agents.cost_guard")
+    if cost_guard is None:
+        return
+
+    monkeypatch.setattr(cost_guard, "_guard", None)
+
+
+@pytest.fixture(autouse=True)
+def _own_task_end_listeners(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Task-end listeners live in a module-level list that the server fills once at startup. A test that starts the
+    server in-process and does not reach its shutdown leaves a listener bound to a closed loop and pool; every task end
+    in a later test of the same worker then logged "a task-end listener failed". Each test gets its own empty list."""
+    task_rows = sys.modules.get("looper.db.tasks")
+    if task_rows is None:
+        return
+
+    monkeypatch.setattr(task_rows, "task_ended_listeners", [])
+
+
+@pytest.fixture(autouse=True)
 def _no_live_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     """The runs going on now and their token windows belong to one test, not to earlier recorders in this worker."""
     live_runs = sys.modules.get("looper.agents.live_runs")
@@ -597,6 +825,23 @@ def _no_live_runs(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(live_runs, "_live", weakref.WeakSet())
     monkeypatch.setattr(live_runs, "_ended", [])
+
+
+def own_resident_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the process-wide resident pool a new, empty one (the autouse fixture below, and the test that checks it)."""
+    manager_routing = sys.modules.get("looper.agents.tiers.manager_routing")
+    if manager_routing is None:
+        return
+
+    monkeypatch.setattr(manager_routing, "pool", manager_routing.ResidentPool())
+
+
+@pytest.fixture(autouse=True)
+def _own_resident_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The resident pool lists the routers of the Managers alive in this process. A Manager an earlier test built with
+    a stand-in session stays in the process-wide pool until the garbage collector frees it, and the metrics API's
+    resident count then failed on the stand-in (503) in whichever test ran next in that worker. Each test gets its own."""
+    own_resident_pool(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -691,8 +936,12 @@ AUTONOMOUS = json.loads({autonomous!r})
 DENIED = json.loads({denied!r})
 WRITES = json.loads({writes!r})
 def log(name, value):
-    with open(os.path.join(STATE, name), 'a') as f:
-        f.write(json.dumps(value) + '\\n')
+    # One write of the whole line, so a reader never sees a record without its newline except mid-write.
+    fd = os.open(os.path.join(STATE, name), os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+    try:
+        os.write(fd, (json.dumps(value) + '\\n').encode())
+    finally:
+        os.close(fd)
 log('argv.jsonl', sys.argv[1:])
 log('pids.jsonl', os.getpid())
 # Like Claude resuming a session it no longer has: an error result without an init event.
@@ -814,7 +1063,8 @@ class FakePlannerClaude:
 
     def _log(self, name: str) -> list[Any]:
         path = self.state / name
-        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        # Only newline-terminated records are committed; a half-written tail is read on the next poll.
+        return [json.loads(line) for line in path.read_text().split("\n")[:-1]] if path.exists() else []
 
     def argvs(self) -> list[list[str]]:
         return self._log("argv.jsonl")

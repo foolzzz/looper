@@ -21,13 +21,15 @@ import pytest
 
 from looper.agents import chat_settings, completion_events
 from looper.agents.claude_cli import ResidentTurn
+from looper.agents.channels.base import DeliveryReceipt
+from looper.agents.channels.chat_history import record_reply
 from looper.agents.message import (MANAGER_ADDRESS, TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType,
                                    channel_address)
 from looper.agents.ops import Turn, TurnOrigin
 from looper.agents.run_usage import Usage
 from looper.agents.tiers.turn_token import TurnStopped
 from looper.agents.task_notice import Notice, NotifyChannel, NotifyTarget, TargetKind, web_end_text
-from looper.db import projects, tasks
+from looper.db import chat as db_chat, projects, tasks
 from tests.api_manager_support import USAGE, _manager
 from tests.db_support import DSN, run_db, until
 from tests.fake_model_api import ResponseScript, call_events, completed, call_item, text_events
@@ -71,6 +73,14 @@ def _goal_status(status: str = "completed", *, thread: str | None = THREAD, noti
         correlation_id="c1",
         metadata={"task_title": "calc", **({"origin_thread": thread} if thread else {}),
                   **({"origin_channel_id": "channel-web"} if thread else {}), **metadata})
+
+
+async def _operator_is_the_lark_person(pool: Any) -> None:
+    """The bot names the person as its operator: only an operator's direct chat gets a main-session reply."""
+    await pool.execute(
+        "INSERT INTO channel_configs (channel_id, channel_type, enabled, config) VALUES ('channel-lark', 'lark', "
+        "TRUE, $1::jsonb) ON CONFLICT (channel_id) DO UPDATE SET config = EXCLUDED.config",
+        json.dumps({"operator_sender_id": OPEN_ID}))
 
 
 def _dm_notice() -> Notice:
@@ -154,6 +164,7 @@ def test_the_dashboard_chat_gets_the_managers_message_and_the_tasks_link_instead
 def test_a_lark_direct_chat_gets_the_managers_message_as_the_notice_would_go(monkeypatch, tmp_path, turns_on):
     async def run(pool):
         async with _manager(pool, tmp_path, monkeypatch, [_text(REPLY)]) as chat:
+            await _operator_is_the_lark_person(pool)
             await _task(pool, tmp_path)
             await _end_and_tell(chat, _goal_status(thread=None, notice=_dm_notice(),
                                                    reply_route={"chat_id": DM_CHAT},
@@ -163,6 +174,15 @@ def test_a_lark_direct_chat_gets_the_managers_message_as_the_notice_would_go(mon
             assert sent.payload == {**_dm_notice().payload(), "text": f"{REPLY}\n\n[/#tasks/t1](/#tasks/t1)"}
             record = sent.metadata["chat_record"]
             assert record["session_id"] == f"lark:{DM_CHAT}" and record["message_id"].startswith("completion-")
+            await record_reply("lark", sent, DeliveryReceipt(channel="lark", success=True))
+            stored = await pool.fetchrow("SELECT manager_session, sender_kind, sender_name FROM chat_messages")
+            own = await db_chat.activity_since(record["session_id"], after_id=0, exclude_session="main",
+                                               exclude_message_id=None, limit=10, pool=pool)
+            other = await db_chat.activity_since(record["session_id"], after_id=0, exclude_session="other",
+                                                 exclude_message_id=None, limit=10, pool=pool)
+            assert own.rows == [] and own.hidden == 0
+            assert [row["content"] for row in other.rows] == [sent.payload["text"]]
+            assert tuple(stored) == ("main", None, None)
             (row,) = await _events(pool)
             assert (row["target_kind"], row["state"]) == ("dm", "delivered")
             assert "Channel: a Lark direct message" in _input(chat.model.requests[0])
@@ -516,7 +536,7 @@ def test_a_turn_past_its_deadline_on_a_runtime_without_interrupt_does_not_hold_t
     from looper.agents.runtimes.claude_code import ClaudeCodeRuntime
     from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
 
-    monkeypatch.setattr(completion_events, "TURN_SECONDS", 0.5)
+    monkeypatch.setattr(completion_events, "TURN_SECONDS", 5.0)
     monkeypatch.setattr(completion_events, "END_SECONDS", 0.3, raising=False)
     hung, fresh = _Hung(swallow=swallow), _Hung()
     monkeypatch.setattr(ClaudeCodeRuntime, "resident_session", lambda self, label: fresh)
@@ -539,6 +559,7 @@ def test_a_turn_past_its_deadline_on_a_runtime_without_interrupt_does_not_hold_t
         assert notice.payload["text"] == web_end_text("completed", "calc", "## Done\nadd and sub pass")
         (row,) = await _events(pool)
         assert (row["state"], row["reason"]) == ("fallback", "turn_timeout")
+        assert any(text.startswith("[COMPLETION]") for text in hung.texts)
         assert not manager.busy and hung.stops >= 1  # the late turn's runtime is stopped
         await asyncio.wait_for(manager._handle(MessageEnvelope.create(
             source=channel_address("web"), target=MANAGER_ADDRESS, message_type=MessageType.USER_MESSAGE,
@@ -560,7 +581,7 @@ def test_a_turn_let_go_of_that_exits_late_touches_nothing_of_the_turn_after_it(m
     from looper.agents.runtimes.claude_code import ClaudeCodeRuntime
     from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
 
-    monkeypatch.setattr(completion_events, "TURN_SECONDS", 0.5)
+    monkeypatch.setattr(completion_events, "TURN_SECONDS", 5.0)
     monkeypatch.setattr(completion_events, "END_SECONDS", 0.3)
     hold = asyncio.Event()
     late, fresh = _Hung(swallow=True), _Hung(hold=hold)
@@ -617,6 +638,7 @@ def test_a_lark_direct_chat_the_task_did_not_record_is_resolved_or_told_by_its_n
 
     async def run(pool):
         async with _manager(pool, tmp_path, monkeypatch, [script]) as chat:
+            await _operator_is_the_lark_person(pool)
             await _task(pool, tmp_path)  # recorded no reply route
             if known:  # the same person's earlier task with this bot recorded their direct chat
                 project = await pool.fetchval("SELECT project_id FROM tasks WHERE id = 't1'")

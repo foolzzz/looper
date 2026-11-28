@@ -12,7 +12,7 @@ import re
 import tempfile
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -139,6 +139,29 @@ def clear_private_settings(runtime_root: Path) -> int:
     return removed
 
 
+def _private_settings_file(settings_dir: Path, content: str) -> Path:
+    """Atomically write content-addressed launch settings, readable only by their owner."""
+    settings_dir = settings_dir.absolute()
+    settings_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = settings_dir / f"{hashlib.sha256(content.encode('utf-8')).hexdigest()}.json"
+    fd, temporary = tempfile.mkstemp(prefix=".settings-", dir=settings_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(content)
+        os.replace(temporary, target)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return target
+
+
+def operator_settings_args(settings_dir: Path, content: Mapping[str, Any]) -> list[str]:
+    """The ``--settings`` file of a task Manager's direct session: ``content`` (``task_manager_sandbox``) as private,
+    content-addressed JSON, so the file's name changes when any pinned value does."""
+    return ["--settings", str(_private_settings_file(
+        settings_dir, json.dumps(content, ensure_ascii=False, separators=(",", ":"))))]
+
+
 def isolation_args(cwd: str | os.PathLike[str], *, env: dict[str, str] | None = None,
                    settings_dir: Path | None = None, sealed: bool = False,
                    hooks: dict[str, Any] | None = None) -> list[str]:
@@ -174,19 +197,7 @@ def isolation_args(cwd: str | os.PathLike[str], *, env: dict[str, str] | None = 
     if env is not None:
         if settings_dir is None:
             raise ValueError("runtime settings with environment values require a private settings directory")
-        settings_dir = settings_dir.absolute()
-        settings_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        target = settings_dir / f"{hashlib.sha256(content.encode('utf-8')).hexdigest()}.json"
-        # Atomic replacement keeps concurrent launches from reading partial settings and repairs damaged files.
-        fd, temporary = tempfile.mkstemp(prefix=".settings-", dir=settings_dir)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                os.fchmod(handle.fileno(), 0o600)
-                handle.write(content)
-            os.replace(temporary, target)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
-        content = str(target)
+        content = str(_private_settings_file(settings_dir, content))
     return [
         "--setting-sources", "" if sealed or hooks is not None else "project",
         "--strict-mcp-config",
@@ -543,6 +554,11 @@ def write_control(stdin: asyncio.StreamWriter, request: dict[str, Any]) -> str:
 INTERRUPT_GRACE_SEC = 5.0
 # Stay below the Manager's 60-second preparation settlement deadline.
 RESERVED_INPUT_WAIT_SEC = 30.0
+# How long a control request between turns may take to be answered, and how long the first one after the process
+# started may (it queues behind the CLI's own startup).
+CONTROL_TIMEOUT_SEC = 5.0
+CONTROL_STARTUP_SEC = 30.0
+_CONTROL_POLL_SEC = 0.25  # how often a waiting control request checks that its process still runs
 # How long a stopping resident Claude may take to exit after its stdin closes before it is ended.
 STOP_GRACE_SEC = 5.0
 # How long the rest of an exited Claude's output may take to be read.
@@ -1014,6 +1030,15 @@ class _Output:
         self._between.clear()
 
 
+class ControlUnavailable(Exception):
+    """A control request got no usable answer (no process, closing stdin, a timeout or an error response)."""
+
+    def __init__(self, subtype: str, detail: str) -> None:
+        super().__init__(f"{subtype}: {detail}")
+        self.subtype = subtype
+        self.detail = detail
+
+
 class ResidentClaude:
     """One long-lived ``claude --input-format stream-json`` process, fed one user turn at a time.
 
@@ -1055,6 +1080,8 @@ class ResidentClaude:
         self._cwd = ""
         self._controls: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._withdrawals: dict[str, asyncio.Task[bool]] = {}
+        self._stderr_tail = b""
+        self._stderr_reader: asyncio.Task[None] | None = None
 
     @property
     def label(self) -> str:
@@ -1071,6 +1098,12 @@ class ResidentClaude:
     @property
     def started(self) -> bool:
         return self._process is not None
+
+    @property
+    def running(self) -> bool:
+        """True while the process runs and its output has not ended."""
+        process = self._process
+        return process is not None and process.returncode is None and not (self._output is not None and self._output.ended)
 
     @property
     def command(self) -> list[str]:
@@ -1102,6 +1135,7 @@ class ResidentClaude:
     async def start(
         self, command: list[str], *, cwd: str, signature: Any, env: dict[str, str] | None = None,
         totals: Usage | None = None, autonomous: AutonomousHandler | None = None, price: Price | None = None,
+        capture_stderr: bool = False,
     ) -> None:
         """Start the process (with ``env``, else the server's environment); raises ``OSError`` when it cannot run.
 
@@ -1118,8 +1152,10 @@ class ResidentClaude:
             env=env,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE if capture_stderr else asyncio.subprocess.DEVNULL,
         )
+        self._stderr_tail = b""
+        self._stderr_reader = asyncio.create_task(self._read_stderr(process.stderr)) if process.stderr else None
         assert process.stdout is not None
         self._process, self._command, self._signature = process, command, signature
         self._cwd = cwd
@@ -1128,6 +1164,17 @@ class ResidentClaude:
         self._tree = proc_tree.track(process, label=self._label)
         self._tree.start_ticker()
         logger.info("%s started Claude Code (pid=%s)", self._label, process.pid)
+
+    async def _read_stderr(self, stream: asyncio.StreamReader) -> None:
+        while chunk := await stream.read(4096):
+            self._stderr_tail = (self._stderr_tail + chunk)[-8192:]
+
+    async def stderr_tail(self) -> str:
+        """Bounded diagnostics for opt-in owners; existing residents still discard stderr."""
+        if self._stderr_reader and self._process and self._process.returncode is not None:
+            await self._stderr_reader
+        lines = self._stderr_tail.decode("utf-8", "replace").strip().splitlines()
+        return lines[-1][-1024:] if lines else ""
 
     async def run_turn(
         self,
@@ -1446,6 +1493,49 @@ class ResidentClaude:
             pending = asyncio.create_task(self._request_cancel_input(uuid))
             self._withdrawals[uuid] = pending
         return await asyncio.shield(pending)
+
+    async def control(self, request: dict[str, Any], *, timeout: float = CONTROL_TIMEOUT_SEC) -> dict[str, Any]:
+        """Send one control request and return the body of its success response.
+
+        Raises ``ControlUnavailable`` when no process runs, its stdin is closing, no answer comes within
+        ``timeout`` or the answer is an error. Only for use between turns."""
+        subtype = str(request.get("subtype", ""))
+        assert self._user_turn is None, "control() must not be called while a user turn runs"
+        process = self._process
+        if (process is None or process.stdin is None or process.returncode is not None
+                or process.stdin.is_closing()):
+            raise ControlUnavailable(subtype, "no running process")
+        if self._output is not None:
+            self._output.read()  # the answer is read from the process's output, which a turn would otherwise start
+        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[dict[str, Any]] = loop.create_future()
+        request_id = ""
+        deadline = loop.time() + timeout
+        try:
+            try:
+                request_id = write_control(process.stdin, request)
+                self._controls[request_id] = waiter
+                async with asyncio.timeout(timeout):
+                    await process.stdin.drain()
+                while not waiter.done():
+                    # A process that exits answers nothing: stop waiting for it as soon as it is gone.
+                    if process.returncode is not None or (self._output is not None and self._output.ended):
+                        raise ControlUnavailable(subtype, "the process exited")
+                    if (left := deadline - loop.time()) <= 0:
+                        raise TimeoutError
+                    await asyncio.wait({waiter}, timeout=min(left, _CONTROL_POLL_SEC))
+                response = waiter.result()
+            except TimeoutError:
+                raise ControlUnavailable(subtype, f"no answer within {timeout:g} s") from None
+            except OSError as exc:
+                raise ControlUnavailable(subtype, f"stdin failed: {type(exc).__name__}") from None
+        finally:
+            self._controls.pop(request_id, None)
+        body = response.get("response")
+        if response.get("subtype") != "success" or not isinstance(body, dict):
+            error = response.get("error")
+            raise ControlUnavailable(subtype, f"error response: {str(error)[:200]}" if error else "error response")
+        return body
 
     async def _request_cancel_input(self, uuid: str) -> bool:
         """Claude Code's stream-json per-UUID withdrawal (2.1.331), bounded by the control grace."""
@@ -2308,6 +2398,15 @@ class ClaudeRunRecorder:
         """
         result, outcome, given = self._failure_basis or (self._result, None, None)
         return failures.classify(self._runtime(), result, self._evidence, outcome=outcome, given=given)
+
+    def network_unavailable(self) -> bool:
+        """Structured model-transport evidence, independently of failure typing."""
+        result, _, given = self._failure_basis or (self._result, None, None)
+        return failures.network_unavailable(self._runtime(), result, self._evidence, given=given)
+
+    def network_endpoint(self) -> dict | None:
+        from .network_pause import endpoint
+        return endpoint(self._launch) if self._launch is not None else None
 
     def execution_signal(self) -> dict[str, Any] | None:
         """The finished execution's typed facts; callers must first check act mode.

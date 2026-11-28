@@ -38,6 +38,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from . import git_safe
 from ..db.tasks import TaskFilter
 from . import step_workspaces as ws
 from .operator_notes import notes_key, notes_view
@@ -197,19 +198,19 @@ async def _repository(workspace: str) -> _Repository | None:
             if where.stderr.startswith((b"fatal: not a git repository (or any of the parent directories):",
                                         b"fatal: this operation must be run in a work tree")):
                 return None
-            raise ws.GitError(where.stderr.decode("utf-8", "replace").strip()[:500] or
-                              f"git repository inspection failed: exit {where.returncode}")
+            raise ws.GitError("git repository inspection failed: "
+                              f"{git_safe.GitFailure.of(('rev-parse',), where.returncode)}")
         lines = where.stdout.decode("utf-8", "surrogateescape").split("\n")
         toplevel, subdir = lines[0], (lines[1] if len(lines) > 1 else "").rstrip("/")
         head = await ws._git(toplevel, "rev-parse", "--verify", "-q", "HEAD^{commit}", check=False)
         if head.returncode != 0:
-            raise ws.GitError(head.stderr.decode("utf-8", "replace").strip()[:500] or
-                              "git HEAD inspection failed: the repository has no readable commit")
+            raise ws.GitError("git HEAD inspection failed: the repository has no readable commit "
+                              f"({git_safe.GitFailure.of(('rev-parse',), head.returncode)})")
         branch = await ws._git(toplevel, "symbolic-ref", "-q", "HEAD", check=False)
         if branch.returncode != 0 and not (branch.returncode == 1 and not branch.stdout and not branch.stderr):
             # symbolic-ref -q exits 1 without output for a detached HEAD.
-            raise ws.GitError(branch.stderr.decode("utf-8", "replace").strip()[:500] or
-                              f"git branch inspection failed: exit {branch.returncode}")
+            raise ws.GitError("git branch inspection failed: "
+                              f"{git_safe.GitFailure.of(('symbolic-ref',), branch.returncode)}")
     except (ws.GitError, OSError, asyncio.TimeoutError) as exc:
         raise TaskWorkspaceError(f"cannot inspect the workspace {workspace}: {exc}") from None
     return _Repository(toplevel, subdir, head.text, branch.text if branch.returncode == 0 else "")
@@ -268,6 +269,7 @@ def overwrites(mode: TaskWorkspaces | str, shared: Sequence[Mapping[str, Any]]) 
         task.get("mode") == TaskWorkspaces.IN_PLACE.value for task in shared)
 
 
+@git_safe.attributed
 async def check(workspace: str, *, mode: TaskWorkspaces, base: str = "", besides: str | None = None,
                 asked: bool = True, visible_to: str | None = None, task_filter: TaskFilter | None = None,
                 pool: Any = None) -> dict[str, Any]:
@@ -341,6 +343,7 @@ def _link(worktree: TaskWorktree, relative: str) -> str:
                         missing="the workspace has none")
 
 
+@git_safe.attributed
 async def prepare(task: Mapping[str, Any], *, runtime_root: Path, links: Sequence[str], note: Note,
                   create_branch: bool = True) -> str:
     """Where the task runs from now on (its ``work_dir``): for a worktree task its worktree, made now the first time
@@ -435,6 +438,7 @@ async def _restore(worktree: TaskWorktree) -> None:
         _link(worktree, relative)
 
 
+@git_safe.attributed
 async def finish(task_id: str, *, completed: bool = False, deleted: bool = False,
                  pool: Any = None) -> TaskWorktree | None:
     """At the task's end: when it completed or is deleted, commit what it left uncommitted on its branch and remove
@@ -545,6 +549,7 @@ async def _refused_checkout(repo: str, branch: str) -> str | None:
     return None
 
 
+@git_safe.attributed
 async def reopen(task: Mapping[str, Any], *, runtime_root: Path, links: Sequence[str], note: Note) -> Reopened:
     """The directory the task Manager works in. Never changes ``tasks.status``.
 

@@ -13,11 +13,19 @@ notes) checks ``group_isolation`` and stays off in group turns until it reports 
 The global settings are kept in memory: ``load`` reads them at startup (from ``chat_settings.load``) and an update
 applies them at once. Scenario definitions are applied at startup and by the fleet's change listener.
 Until loaded, routing is off.
+
+An API client's messages are the exception: they never share ``main``, switch or no switch. The default Manager gives
+each client a session of its own (``client_key``) that holds only that client's chats, with an explicit short list of
+task-control tools (``session_visibility.CLIENT_ALLOWLIST``). Its resident process counts toward ``max_resident`` like
+a routed session's and stops when idle: with the switch off right after its turns, on when another session needs the
+slot.
 """
 
 from __future__ import annotations
 
 import hashlib
+import logging
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -28,13 +36,22 @@ from .operator_identity import is_operator
 
 ROUTING_KEY = "manager.session_routing.enabled"
 DEFAULT_ROUTING_ENABLED = False
+CLIENT_CHANNEL = "api"  # the channel part of a client session's key: client:api:<client id>
 MAX_RESIDENT_KEY = "manager.sessions.max_resident"
 DEFAULT_MAX_RESIDENT = 2  # RFC 4.2: a resident session costs about 240-310 MB; resuming on demand is 1-2 s slower
 MAX_RESIDENT_RANGE = (1, 16)
+MAX_RESIDENT_TOTAL_KEY = "manager.sessions.max_resident_total"
+DEFAULT_MAX_RESIDENT_TOTAL = 6
+MAX_RESIDENT_TOTAL_RANGE = (1, 32)
+IDLE_RECLAIM_KEY = "manager.sessions.idle_reclaim_seconds"
+DEFAULT_IDLE_RECLAIM_SECONDS = 1800
 
 _routing_enabled = DEFAULT_ROUTING_ENABLED
 _max_resident = DEFAULT_MAX_RESIDENT
+_max_resident_total = DEFAULT_MAX_RESIDENT_TOTAL
+_idle_reclaim_seconds = DEFAULT_IDLE_RECLAIM_SECONDS
 _scenario_routing: dict[str, str] = {}
+logger = logging.getLogger(__name__)
 
 
 class GroupIsolation(str, Enum):
@@ -46,7 +63,8 @@ class GroupIsolation(str, Enum):
 
 
 class SessionKind(str, Enum):
-    MAIN = "main"  # the dashboard chat, API clients and the operator's own direct chats
+    MAIN = "main"  # the dashboard chat and the operator's own direct chats
+    CLIENT = "client"  # one API client's chats with the default Manager (``client_key``)
     GROUP = "group"  # one Lark or Telegram group chat (its topics included)
     DM = "dm"  # the direct chat of another allowed sender
 
@@ -58,27 +76,47 @@ class SessionKey:
     kind: SessionKind
     channel_id: str | None = None
     chat: str | None = None
+    scope_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
         if (self.kind is SessionKind.MAIN) != (self.channel_id is None and self.chat is None) \
                 or (self.kind is not SessionKind.MAIN and not (self.channel_id and self.chat)):
             raise ValueError(f"a {self.kind.value} session key needs {'no' if self.kind is SessionKind.MAIN else 'a'}"
                              " channel and chat")
+        if self.kind is SessionKind.CLIENT and self.channel_id != CLIENT_CHANNEL:
+            raise ValueError(f"a client session key names the {CLIENT_CHANNEL!r} channel")
+        if self.scope_fingerprint is not None and (self.kind is not SessionKind.GROUP
+                or not isinstance(self.scope_fingerprint, str)
+                or re.fullmatch(r"[0-9a-f]{16}", self.scope_fingerprint) is None):
+            raise ValueError("a scope fingerprint needs a group key and 16 lowercase hexadecimal characters")
 
     @property
     def text(self) -> str:
-        return SessionKind.MAIN.value if self.kind is SessionKind.MAIN else f"{self.kind.value}:{self.channel_id}:{self.chat}"
+        text = SessionKind.MAIN.value if self.kind is SessionKind.MAIN else f"{self.kind.value}:{self.channel_id}:{self.chat}"
+        return text if self.scope_fingerprint is None else f"{text}~{self.scope_fingerprint}"
 
 
 MAIN_KEY = SessionKey(SessionKind.MAIN)
 
 
+def client_key(client_id: str) -> SessionKey:
+    """The default Manager's session of the API client ``client_id``."""
+    return SessionKey(SessionKind.CLIENT, CLIENT_CHANNEL, client_id)
+
+
+def always_routed(key: SessionKey) -> bool:
+    """Whether ``key``'s session runs apart from main whatever the routing switch says: an API client's does."""
+    return key.kind is SessionKind.CLIENT
+
+
 def session_key_for(origin: Mapping[str, Any], *, client_id: str | None, operator_id: str | None) -> SessionKey:
     """The session a message from ``origin`` (``tiers.manager._message_origin``: its channel, bot, chat, sender and
-    whether the chat is a group) runs in. The dashboard chat (with or without an API client) and the operator's own
-    direct chats are ``main``; so is any direct chat of a bot with no ``operator_id``, which cannot tell the operator
-    apart (RFC 5.3.1). A group is ``group``; another sender's direct chat is ``dm``."""
+    whether the chat is a group) runs in. An API client's message is its client's own session. The dashboard chat and
+    the operator's own direct chats are ``main``; so is any direct chat of a bot with no ``operator_id``, which cannot
+    tell the operator apart (RFC 5.3.1). A group is ``group``; another sender's direct chat is ``dm``."""
     channel, channel_id, chat = origin.get("channel"), origin.get("channel_id"), origin.get("chat")
+    if client_id and channel == "web":
+        return client_key(client_id)
     if not (is_lark(channel) or channel == "telegram") or not channel_id or not chat:
         return MAIN_KEY
     if origin.get("group"):
@@ -136,11 +174,51 @@ def checked_max_resident(value: Any) -> int:
     return value
 
 
+def max_resident_total() -> int:
+    return _max_resident_total
+
+
+def checked_max_resident_total(value: Any) -> int:
+    low, high = MAX_RESIDENT_TOTAL_RANGE
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"max_resident_total must be an integer from {low} to {high}")
+    return value
+
+
+def set_max_resident_total(value: int) -> None:
+    """Apply the machine cap in memory; resident_limits.update stores it first."""
+    global _max_resident_total
+    _max_resident_total = checked_max_resident_total(value)
+
+
+def idle_reclaim_seconds() -> int:
+    return _idle_reclaim_seconds
+
+
+def checked_idle_reclaim_seconds(value: Any) -> int:
+    if type(value) is not int or not (value == 0 or 60 <= value <= 86400):
+        raise ValueError("idle_reclaim_seconds must be an integer: 0 (off), or 60 to 86400 seconds")
+    return value
+
+
+def set_idle_reclaim_seconds(value: int) -> None:
+    """Apply the idle timeout in memory; resident_limits.update stores it first."""
+    global _idle_reclaim_seconds
+    _idle_reclaim_seconds = checked_idle_reclaim_seconds(value)
+
+
 def routes(manager_id: str) -> bool:
     """Default Manager: global switch. Scenario Manager: its independent typed definition setting."""
     from .managers_api import DEFAULT_MANAGER_ID  # here: the Managers' definitions import the chat settings
 
-    return _routing_enabled if manager_id == DEFAULT_MANAGER_ID else _scenario_routing.get(manager_id) == "per_chat"
+    return _routing_enabled if manager_id == DEFAULT_MANAGER_ID else _scenario_routing.get(manager_id) in ("per_chat", "scoped")
+
+
+def scoped(manager_id: str) -> bool:
+    """Only a scenario Manager can opt into fingerprinted scope sessions."""
+    from .managers_api import DEFAULT_MANAGER_ID
+
+    return manager_id != DEFAULT_MANAGER_ID and _scenario_routing.get(manager_id) == "scoped"
 
 
 def set_scenario_routing(manager_id: str, value: str) -> None:
@@ -162,6 +240,15 @@ def apply_stored(stored: Mapping[str, str]) -> None:
         set_max_resident(int(stored.get(MAX_RESIDENT_KEY, DEFAULT_MAX_RESIDENT)))
     except ValueError:
         set_max_resident(DEFAULT_MAX_RESIDENT)
+    for key, default, setter in (
+        (MAX_RESIDENT_TOTAL_KEY, DEFAULT_MAX_RESIDENT_TOTAL, set_max_resident_total),
+        (IDLE_RECLAIM_KEY, DEFAULT_IDLE_RECLAIM_SECONDS, set_idle_reclaim_seconds),
+    ):
+        try:
+            setter(int(stored.get(key, default)))
+        except (TypeError, ValueError):
+            logger.warning("Invalid stored %s; using default %s", key, default)
+            setter(default)
 
 
 def group_isolation(manager_id: str) -> GroupIsolation:

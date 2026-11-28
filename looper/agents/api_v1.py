@@ -31,12 +31,18 @@ ACCEPTED = "202 Accepted"
 STATUS: dict[ErrorCode, str] = {
     ErrorCode.INTERNAL: "500 Internal Server Error",
     ErrorCode.INVALID: "400 Bad Request",
+    ErrorCode.INVALID_CURSOR: "400 Bad Request",
+    ErrorCode.CURSOR_SESSION_MISMATCH: "400 Bad Request",
     ErrorCode.UNAUTHORIZED: "401 Unauthorized",
     ErrorCode.FORBIDDEN: "403 Forbidden",
     ErrorCode.BLOCKED: "403 Forbidden",
     ErrorCode.NOT_FOUND: "404 Not Found",
     ErrorCode.CONFLICT: "409 Conflict",
     ErrorCode.REQUIREMENT_CHANGED: "409 Conflict",
+    ErrorCode.TASK_MANAGER_OFF: "409 Conflict",
+    ErrorCode.TASK_MANAGER_BUSY: "409 Conflict",
+    ErrorCode.TASK_MANAGER_RUNTIME_UNSUPPORTED: "400 Bad Request",
+    ErrorCode.NETWORK_POLICY_INVALID: "400 Bad Request",
     ErrorCode.EXPIRED: "410 Gone",
     ErrorCode.RATE_LIMITED: "429 Too Many Requests",
     ErrorCode.UNAVAILABLE: "503 Service Unavailable",
@@ -380,7 +386,7 @@ def operations(tools: Sequence[Tool] | None = None) -> list[Operation]:
         tools = CLIENT_TOOLS
     registered = [*tool_operations(tools), *HAND_OPERATIONS, WHOAMI, *ONLINE_OPERATIONS]
     registered.extend(op for domain in domains() for op in domain.OPERATIONS)
-    description = "Run the operation this client was asked to confirm in this session."
+    description = "The calling client confirms its own pending request in this session; not an operator approval."
     registered.append(Operation("confirm", "POST", f"{PREFIX}/confirm", description, description,
         _object({"confirmation_id": {"type": "string", "minLength": 1}}, closed=True),
         {"description": "The result of the confirmed operation; compatible result shapes may overlap.",
@@ -411,6 +417,16 @@ def domains() -> tuple[Any, ...]:
     from .v1_domains import _DOMAINS
 
     return _DOMAINS
+
+
+def preload_domains() -> None:
+    """Import every discovered domain module before the event loop starts.
+
+    The first import loads the whole domain package (over a hundred modules, some pulling in heavy
+    dependencies); the synchronous serve entrypoint calls this while no loop runs, so that cost is
+    never charged to the loop as a block during the http startup step. Later calls hit the cache.
+    """
+    domains()
 
 
 def domain_for(operation: Operation) -> Any | None:
@@ -498,7 +514,8 @@ def _responses(operation: Operation) -> dict[str, Any]:
             {"$ref": "#/components/schemas/OpOk"}, {"type": "object", "properties": {"result": dict(operation.result)}}]}}}}
     responses: dict[str, Any] = {"200": ok}
     if operation.confirms:
-        responses["202"] = {"description": "needs_confirmation: POST /confirm with the confirmation_id",
+        responses["202"] = {"description": "needs_confirmation: the calling client confirms its own request with POST /confirm "
+                                            "and the confirmation_id; this is not an operator approval",
                             "content": {"application/json": {"schema": {
                                 "$ref": "#/components/schemas/OpNeedsConfirmation"}}}}
     responses["default"] = {"description": "error", "content": {"application/json": {"schema": {
@@ -565,7 +582,8 @@ def _document(ops: Sequence[Operation]) -> dict[str, Any]:
                 "OpError": _object({"status": {"const": "error"}, "error": _object({
                     "code": {"$ref": "#/components/schemas/ErrorCode"}, "message": _STR, "field": _STR,
                     "details": _object({"manager_id": _STR, "state": _STR, "phase": _NULL_STR,
-                                        "method": _NULL_STR, "current_version": _INT}, [], closed=True)}, ["code", "message"])}),
+                                        "method": _NULL_STR, "current_version": _INT, "requested_runtime": _STR,
+                                        "supported": _STR}, [], closed=True)}, ["code", "message"])}),
                 "OpOk": _object({"status": {"const": "ok"}, "result": _OBJ, "notes": _array(_STR)},
                                 ["status", "result"]),
                 "OpNeedsConfirmation": _object({

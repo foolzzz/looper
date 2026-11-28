@@ -287,10 +287,11 @@ async def _repair(move: ProjectMove, worktrees: list[Any], source: str,
                     logger.warning("cannot inspect moved worktree %s: %s", checkout, exc)
         try:
             args = ("--git-dir=.",) if bare else ()
-            run = await step_workspaces._git(repo, *args, "worktree", "repair", *sorted(set(paths)))
-            output = (run.stdout + run.stderr).decode("utf-8", "replace").strip()
-            result = {"repository": str(repo), "ok": True, "output": output}
-            logger.info("repaired moved repository %s: %s", repo, output)
+            # The moved checkouts' links are stale: that is what repair fixes, so their layout is not checked.
+            run = await step_workspaces._git(repo, *args, "worktree", "repair", *sorted(set(paths)), layout=False)
+            # What git printed is not passed on (``git_safe.GitFailure``).
+            result = {"repository": str(repo), "ok": True, "output": ""}
+            logger.info("repaired moved repository %s: git worktree (exit %d)", repo, run.returncode)
         except (step_workspaces.GitError, OSError) as exc:
             result = {"repository": str(repo), "ok": False, "output": str(exc)}
             logger.warning("cannot repair moved repository %s: %s", repo, exc)

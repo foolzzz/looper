@@ -35,12 +35,15 @@ def off_snapshot():
         bindings.append(launch.binding_sha256)
     # These are the actual inputs that decide whether a resident process is restarted.
     signatures = []
+    # The chat-scope launch member adds this one node, guarded by `scope is not None` (shown in
+    # test_chat_scope_signature_off_path.py); with routing off it never runs, so main's list stays the frozen one.
+    scope_node = ast.dump(ast.parse("signature += (scope.fingerprint, scope.mode.value)").body[0], include_attributes=False)
     for method in (manager.ManagerAgent._prepare_turn, planner_tier.PlannerAgent._run_turn):
         tree = ast.parse(textwrap.dedent(inspect.getsource(method)))
         signatures.extend(ast.dump(node, include_attributes=False) for node in ast.walk(tree)
             if isinstance(node, (ast.Assign, ast.AugAssign)) and any(isinstance(part, ast.Name) and part.id == "signature"
                 for target in ([node.target] if isinstance(node, ast.AugAssign) else node.targets)
-                for part in ast.walk(target)))
+                for part in ast.walk(target)) and ast.dump(node, include_attributes=False) != scope_node)
     values = {"prompts": [manager.DEFAULT_SYSTEM_PROMPT, planner_tier.DEFAULT_SYSTEM_PROMPT,
                 worker.DEFAULT_SYSTEM_PROMPT, agent_settings.DEFAULT_HARNESS_PROMPT, system_prompt.REVIEW_CONTRACT],
         "tools": [(t.name, t.description, t.schema) for t in (*service.MANAGER_TOOLS, *clients.CLIENT_TOOLS,
@@ -76,6 +79,18 @@ def test_off_prompts_tools_commands_and_signatures_match_main(tmp_path, monkeypa
               + inspect.getsource(off_snapshot) + '\nprint(off_snapshot()["commands"])\n')
     baseline = subprocess.check_output([sys.executable, "-c", script], cwd=tmp_path, text=True).strip()
     assert snapshot["commands"] == baseline
+
+
+def test_work_on_and_task_manager_switch_off_prompts_and_tools_match_main(monkeypatch):
+    """With work mode on and tasks.conversations.manager_answers off, nothing the Planner or Manager sees changes."""
+    from looper.agents import task_conversations_settings as conversations
+
+    monkeypatch.setattr(conversations, "_enabled", True)
+    monkeypatch.setattr(conversations, "_manager_answers", False)
+    expected = json.loads((Path(__file__).parent / "fixtures/acp/default_off.json").read_text())["sha256"]
+    snapshot = off_snapshot()
+    assert {key: value for key, value in snapshot.items() if key != "commands"} == {
+        key: value for key, value in expected.items() if key != "commands"}
 
 
 async def _seed(pool):

@@ -18,6 +18,105 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.45] - 2026-11-27
+
+Frozen at `946876e38` (the merge of [#1905](https://github.com/foolzzz/looper/pull/1905)): everything merged to main after v2.15.44's freeze `448632f1f`, up to that commit. Tag this release PR's own head after merge if main has moved beyond the freeze. The release body is [docs/releases/v2.15.45.md](docs/releases/v2.15.45.md). Startup adds three migrations: `task_manager_sandbox_policy` (2160), `manager_action_sender` (2170) and `task_manager_refs` (2180). No runtime dependency changes. The task Manager changes apply only while `tasks.conversations.manager_answers` is on; read Before you upgrade in the release body first.
+
+### Security
+
+- **The Manager's action trail records who started each call** ([#1876](https://github.com/foolzzz/looper/pull/1876), [#1885](https://github.com/foolzzz/looper/pull/1885)).
+- **The task Manager's direct session runs inside Claude Code's Bash sandbox** with a fixed tool list ([#1871](https://github.com/foolzzz/looper/pull/1871)), starts only in a checked, unshared in-place directory ([#1872](https://github.com/foolzzz/looper/pull/1872), [#1890](https://github.com/foolzzz/looper/pull/1890)), is read back before every turn ([#1870](https://github.com/foolzzz/looper/pull/1870)), reports changed branches and tags ([#1878](https://github.com/foolzzz/looper/pull/1878), [#1879](https://github.com/foolzzz/looper/pull/1879)), runs with a classified process environment ([#1886](https://github.com/foolzzz/looper/pull/1886)) and reaches only the domains the operator allows per project, with explanations of denied commands ([#1873](https://github.com/foolzzz/looper/pull/1873)). Off by default.
+- **`looper leads eval-export` asks git through the hardened helper** ([#1881](https://github.com/foolzzz/looper/pull/1881)).
+- **Lark cards @-mention only a well-formed open_id** ([#1883](https://github.com/foolzzz/looper/pull/1883)); **very long Lark text is neutralized in one linear pass** ([#1875](https://github.com/foolzzz/looper/pull/1875)).
+- **The ACP preflight runs isolated; API responses carry `X-Content-Type-Options: nosniff`** ([#1884](https://github.com/foolzzz/looper/pull/1884)).
+- **Project instruction files that Looper reads itself are read only from inside the repository** ([#1901](https://github.com/foolzzz/looper/pull/1901)); the work directory is the boundary when the repository root is or holds the home or Looper's runtime root, and a file of a nested repository is left out ([#1907](https://github.com/foolzzz/looper/pull/1907)); upgrade if you run the DSH or pi runtime, or omp outside a repository.
+- **Looper's git calls refuse a repository that borrows another object store, ignore replacement refs and, on a git that honours `GIT_NO_LAZY_FETCH`, fetch no missing object lazily; the direct session's sandbox write-denies `.git/objects/info`** ([#1905](https://github.com/foolzzz/looper/pull/1905)); repack a repository cloned with `--shared` or `--reference` and remove its alternates file before you upgrade, or new tasks there are refused.
+
+### Fixed
+
+- **The profile reader no longer times out on a cold import** ([#1889](https://github.com/foolzzz/looper/pull/1889)).
+- **A runner that answered its health probe is no longer reclaimed after a host stall** ([#1888](https://github.com/foolzzz/looper/pull/1888)).
+- **A task stop survives a failing cleanup step, and a late Planner status no longer overwrites it** ([#1900](https://github.com/foolzzz/looper/pull/1900)).
+- **A Lark channel stop is no longer lost when a send completes as it is cancelled** ([#1903](https://github.com/foolzzz/looper/pull/1903)).
+
+### Internal
+
+- The REST confirmation wording of v2.15.44 ([#1892](https://github.com/foolzzz/looper/pull/1892)); tests, CI and plan sync with no product change ([#1880](https://github.com/foolzzz/looper/pull/1880), [#1882](https://github.com/foolzzz/looper/pull/1882), [#1887](https://github.com/foolzzz/looper/pull/1887), [#1891](https://github.com/foolzzz/looper/pull/1891), [#1893](https://github.com/foolzzz/looper/pull/1893), [#1895](https://github.com/foolzzz/looper/pull/1895), [#1896](https://github.com/foolzzz/looper/pull/1896), [#1897](https://github.com/foolzzz/looper/pull/1897), [#1898](https://github.com/foolzzz/looper/pull/1898), [#1899](https://github.com/foolzzz/looper/pull/1899), [#1902](https://github.com/foolzzz/looper/pull/1902), [#1904](https://github.com/foolzzz/looper/pull/1904), [#1906](https://github.com/foolzzz/looper/pull/1906), [#1908](https://github.com/foolzzz/looper/pull/1908), [#1909](https://github.com/foolzzz/looper/pull/1909)).
+
+## [2.15.44] - 2026-11-26
+
+Frozen at `448632f1f` (the merge of [#1874](https://github.com/foolzzz/looper/pull/1874)): everything merged to main after v2.15.43's freeze `45fc80461`, up to that commit. The release body is [docs/releases/v2.15.44.md](docs/releases/v2.15.44.md). Startup adds one migration, `manager_session_client_kind` (2150). The `test` extra gains `markdown-it-py`; no runtime dependency changes.
+
+### Security
+
+- **API clients get their own Manager session** ([#1858](https://github.com/foolzzz/looper/pull/1858)) with a short task-tool list instead of the operator's `main` session.
+- **Sender identity authorizes high-risk calls and confirmations in every session** ([#1874](https://github.com/foolzzz/looper/pull/1874)). With `manager.turn_context.enabled` off (the code default) or in a routed non-main session, a sender who could reach the Manager was treated as the operator. Every user turn is now classified and an unknown speaker is refused. A bot without an operator sender id has no chat sender that can ask for or confirm a high-risk call while the switch is off; only the dashboard can.
+- **The task Manager loads only allowed MCP servers** ([#1852](https://github.com/foolzzz/looper/pull/1852), [#1862](https://github.com/foolzzz/looper/pull/1862), [#1869](https://github.com/foolzzz/looper/pull/1869)): Looper's own server plus the user-scope servers named in `tasks.conversations.manager_mcp`.
+- **Git in agent-writable directories no longer runs repository-controlled code** ([#1861](https://github.com/foolzzz/looper/pull/1861)).
+- **Looper's MCP server launch ignores the session's working directory** ([#1864](https://github.com/foolzzz/looper/pull/1864)).
+- **The dashboard loads no remote content and links show their host** ([#1866](https://github.com/foolzzz/looper/pull/1866)).
+- **Lark messages carry no remote images or unlisted HTML tags** ([#1867](https://github.com/foolzzz/looper/pull/1867)); **Telegram messages carry no link previews** ([#1865](https://github.com/foolzzz/looper/pull/1865)).
+
+### Fixed
+
+- **`looper service upgrade` installs the target's dependencies before the drain** ([#1849](https://github.com/foolzzz/looper/pull/1849)).
+- **Startup and shutdown:** imports before the event loop ([#1853](https://github.com/foolzzz/looper/pull/1853)), a failed memory drafter side connection no longer stops the service ([#1855](https://github.com/foolzzz/looper/pull/1855)), HTTP shutdown on Python 3.13 and later ([#1851](https://github.com/foolzzz/looper/pull/1851)).
+- **Network pause:** task detail phase read in one statement ([#1847](https://github.com/foolzzz/looper/pull/1847)), an invalid stored maximum warns once per value ([#1843](https://github.com/foolzzz/looper/pull/1843)).
+- **Task Manager, off by default:** a worktree turn commits only its own changes ([#1848](https://github.com/foolzzz/looper/pull/1848)); the task thread shows every refusal reason ([#1859](https://github.com/foolzzz/looper/pull/1859)).
+
+### Added
+
+- **`looper-edit` command, not wired into any agent.** ([#1863](https://github.com/foolzzz/looper/pull/1863))
+
+### Internal
+
+- Task Manager safety boundary RFC ([#1860](https://github.com/foolzzz/looper/pull/1860)); tests, CI and plan sync with no product change ([#1844](https://github.com/foolzzz/looper/pull/1844), [#1846](https://github.com/foolzzz/looper/pull/1846), [#1850](https://github.com/foolzzz/looper/pull/1850), [#1854](https://github.com/foolzzz/looper/pull/1854), [#1856](https://github.com/foolzzz/looper/pull/1856), [#1857](https://github.com/foolzzz/looper/pull/1857)).
+
+## [2.15.43] - 2026-11-26
+
+Frozen at `45fc80461` (the merge of [#1840](https://github.com/foolzzz/looper/pull/1840)): everything merged to main after v2.15.42's freeze `0ad334847`, up to that commit. Tag this release PR's own head after merge if main has moved beyond the freeze. Startup adds two migrations over v2.15.42: `chat_message_entry_kind` (2100) and `network_pauses` (2120); both run even with optional features off. Adds the runtime dependency `cryptography>=46,<47` (history cursors); a source-checkout upgrade (`looper service upgrade`) installs it while the service is stopped and needs package index access then; an offline or pinned environment must provide it. From v2.15.38 or earlier, also read [v2.15.42](docs/releases/v2.15.42.md), [v2.15.41](docs/releases/v2.15.41.md), [v2.15.40](docs/releases/v2.15.40.md) and [v2.15.39](docs/releases/v2.15.39.md). See [the release notes](docs/releases/v2.15.43.md) for validation and exclusions.
+
+### Added
+
+- **Task Manager answers, off by default.** ([#1771](https://github.com/foolzzz/looper/pull/1771), [#1773](https://github.com/foolzzz/looper/pull/1773), [#1820](https://github.com/foolzzz/looper/pull/1820), [#1825](https://github.com/foolzzz/looper/pull/1825), [#1831](https://github.com/foolzzz/looper/pull/1831), [#1841](https://github.com/foolzzz/looper/pull/1841)) With `tasks.conversations.enabled` and the new `tasks.conversations.manager_answers` both on, a task has its own conversation answered by the task Manager, with task-bound tools, fixed commands and a Work centre pane. With `manager_answers` off, a task target is refused with `task_manager_off` and the Planner keeps the conversation. An unstarted Work draft can pick the task Manager model.
+- **Network pause, off by default.** ([#1802](https://github.com/foolzzz/looper/pull/1802), [#1812](https://github.com/foolzzz/looper/pull/1812)) `engine.network_pause.enabled` pauses a task on structured model-connection failures and resumes it without spending a step retry. Migration `network_pauses` (2120).
+- **Interrupted-attempt hint, off by default.** ([#1731](https://github.com/foolzzz/looper/pull/1731)) `worker.interrupted_hint.enabled` adds one fixed line to a re-dispatched Worker's prompt.
+- **Chat-scope code, not for use yet.** ([#1837](https://github.com/foolzzz/looper/pull/1837), [#1842](https://github.com/foolzzz/looper/pull/1842)) Included with every scope setting off and the default routing unchanged; `scoped` cannot be selected.
+
+### Changed
+
+- **Chat history paging and task-thread columns.** ([#1820](https://github.com/foolzzz/looper/pull/1820)) `operator_chat.messages` returns `has_more` and `next_before` on every call. Migration `chat_message_entry_kind` (2100).
+- **Startup timing.** ([#1757](https://github.com/foolzzz/looper/pull/1757)) Startup logs one timing line for each migration or online step that does work.
+
+### Internal
+
+- Evals and tests with no product change: real-mode task Manager eval runner and cases ([#1840](https://github.com/foolzzz/looper/pull/1840)), a same-profile reselect test ([#1838](https://github.com/foolzzz/looper/pull/1838)).
+
+## [2.15.42] - 2026-11-26
+
+Frozen at `0ad334847` (the merge of [#1804](https://github.com/foolzzz/looper/pull/1804)): everything merged to main after what v2.15.41 shipped, up to that commit. Tag this release PR's own head after merge if main has moved beyond the freeze. Startup adds three migrations over v2.15.41: `task_manager_role` (2090), `main_session_egress` (2130) and `completion_session_allowlist` (2140), each widening an existing check; all three run even with optional features off. From v2.15.38 or earlier, also read [v2.15.41](docs/releases/v2.15.41.md), [v2.15.40](docs/releases/v2.15.40.md) and [v2.15.39](docs/releases/v2.15.39.md). See [the release notes](docs/releases/v2.15.42.md) for validation and exclusions.
+
+### Changed
+
+- **The main Manager session only answers the operator.** ([#1824](https://github.com/foolzzz/looper/pull/1824)) In the default Manager, an autonomous reply (after a background job) is sent only when the last turn was the operator's own. A group, another person's direct chat or an API client's dashboard thread no longer receives it; it is recorded as a `manager_events` row of kind `autonomous` with reason `withheld_not_operator`. With completion turns on, another person's direct chat, an API client's dashboard thread and a schedule run whose direct-chat target is not the operator get the code notice instead of a main-session model reply. A bot without `operator_sender_id` is treated as not the operator's. Routed sessions, the operator's own chats and groups' completion handling are unchanged. Migration `main_session_egress` (2130) widens the `manager_events` kind and reason checks.
+- **Routed completion fallback is recorded as `session_allowlist`.** ([#1830](https://github.com/foolzzz/looper/pull/1830)) With session routing on and completion turns `dm_only`, a task asked in another sender's own session takes the fallback and delivers the code notice. Before, the reason write failed and the event stayed `running`, so no notice was sent. Migration `completion_session_allowlist` (2140) adds the reason. Routing off and the `withheld_not_operator` skip are unchanged.
+- **Operator profile facts render under About.** ([#1730](https://github.com/foolzzz/looper/pull/1730)) With profile injection on, `kind: fact` entries no longer appear as standing rules; they are compiled under `About:`, dropped first when the 1500-character cap is exceeded. Profiles without facts keep their compiled bytes.
+- **Work labels and states.** ([#1817](https://github.com/foolzzz/looper/pull/1817), [#1823](https://github.com/foolzzz/looper/pull/1823), [#1827](https://github.com/foolzzz/looper/pull/1827)) Behind `tasks.conversations.enabled`, the right panel shows a neutral message for unstarted draft, ready, pending and assigned tasks instead of an error, `handing_back` reads 交回中, and every task-composer hint names the Planner (规划者) from one answerer value.
+
+### Added
+
+- **Task Manager foundations, off by default.** ([#1768](https://github.com/foolzzz/looper/pull/1768), [#1770](https://github.com/foolzzz/looper/pull/1770), [#1804](https://github.com/foolzzz/looper/pull/1804)) Behind `tasks.conversations.enabled`, a task can own a Claude Code resident with launch checks that fail closed, a resident cap `tasks.managers.max_resident` (default 6, range 1-20), queued budgeted turns, session resume and per-turn commits. An independent `task_manager` role defaults to Sonnet. Operator-only `tasks.task_manager_profile_get` and `tasks.task_manager_profile_set` read and change a task's profile; `tasks.create_draft` accepts `task_manager_profile_id`. No conversation transport or UI uses it yet, and task conversations still go to the Planner. Migration `task_manager_role` (2090) allows the new role.
+
+### Fixed
+
+- **Stable state after isolated turns.** ([#1732](https://github.com/foolzzz/looper/pull/1732)) With stable context on, an operator turn that follows an isolated turn (a shared chat or an API client) now resends the whole block.
+- **Shutdown cannot hang on a stuck connection.** ([#1826](https://github.com/foolzzz/looper/pull/1826)) The recording proxy and the HTTP server abort connections that outlive the grace period, including ones accepted during stop.
+- **Dashboard static paths.** ([#1828](https://github.com/foolzzz/looper/pull/1828)) An overlong or NUL-containing path answers 404 instead of 500 or the dashboard page.
+
+### Internal
+
+- Test and tooling changes with no product behavior change: keeper, outbox, Grok steering and database schema-setup test timing ([#1800](https://github.com/foolzzz/looper/pull/1800), [#1801](https://github.com/foolzzz/looper/pull/1801), [#1805](https://github.com/foolzzz/looper/pull/1805), [#1833](https://github.com/foolzzz/looper/pull/1833)); web source-boundary controls ([#1821](https://github.com/foolzzz/looper/pull/1821)); a synthetic path in a test fixture ([#1829](https://github.com/foolzzz/looper/pull/1829)); browser fixtures for the Work sidebar probe ([#1813](https://github.com/foolzzz/looper/pull/1813)); eval checks and an offline rescore for the resident profile ([#1808](https://github.com/foolzzz/looper/pull/1808)) and private-details ([#1814](https://github.com/foolzzz/looper/pull/1814)); and the browser/desktop RFC ([#1810](https://github.com/foolzzz/looper/pull/1810)).
+
 ## [2.15.41] - 2026-11-25
 
 Contains exactly v2.15.40 at `1d90572f1` plus [#1818](https://github.com/foolzzz/looper/pull/1818), frozen at `322834fb6`, and release metadata. Tag this release PR's own head after merge, not the later main merge commit. No product behavior, migration or setting changes. From v2.15.38 or earlier, upgrade straight to v2.15.41; it includes all of [v2.15.40](docs/releases/v2.15.40.md) and [v2.15.39](docs/releases/v2.15.39.md), whose notes list two startup migrations. See [the release notes](docs/releases/v2.15.41.md) for validation and exclusions.
