@@ -2243,8 +2243,8 @@ with the built-in profile and a throwaway runtime root. It does not check the li
 differ with that service's environment, an Agent Profile, or a runtime root other than the default.
 
 It calls no model and costs nothing. The CLI (the same verified version) runs as a direct session, with the command,
-environment and pinned sandbox settings built by the functions a live session uses, under your `HOME` and
-configuration, but against a scripted server on 127.0.0.1 with the key `sk-probe-not-real`. The first request that
+environment, private temporary directory and pinned sandbox settings built by the functions a live session uses, under
+your `HOME` and configuration, but against a scripted server on 127.0.0.1 with the key `sk-probe-not-real`. The first request that
 carries an `Authorization` header, or another key, ends the probe at once (`ABORTED`); only that fact is recorded.
 For each path on the read deny list that exists here, the script runs one read-only command (list the directory and
 discard the names, or open the file and read no block of it) that prints `DENIED`, `ALLOWED` or `OTHER`. The server
