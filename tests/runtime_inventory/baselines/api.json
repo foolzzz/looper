@@ -1,8 +1,105 @@
 {
-  "argv": [],
-  "configured_mcp_servers": [],
-  "default_mcp_servers": [],
+  "runtime": "api",
+  "launch_path": "in-process",
+  "status": "pass",
+  "known_issue": null,
+  "loads_operator_config": false,
+  "home_private": false,
+  "user_mcp_excluded": true,
+  "listable_offline": true,
+  "listable_reason": "platform tools are declared in process",
   "desktop_tools_absent": true,
+  "launch_desktop_names": [],
+  "named_tools": [],
+  "denied_tools": [],
+  "platform_tools": [
+    "looper_agent_profiles",
+    "looper_catalog",
+    "looper_concurrency",
+    "looper_config_export",
+    "looper_confirm",
+    "looper_costs",
+    "looper_models",
+    "looper_overview",
+    "looper_projects",
+    "looper_providers",
+    "looper_schedules",
+    "looper_settings",
+    "looper_task_control",
+    "looper_task_create",
+    "looper_task_gate_reply",
+    "looper_task_instruct",
+    "looper_task_update",
+    "looper_tasks"
+  ],
+  "sdk_builtin_tools": [],
+  "switch_gated_tools": [
+    {
+      "name": "looper_intents_recognize",
+      "switch": "intents.enabled+intents.on_request.enabled",
+      "enabled": false
+    },
+    {
+      "name": "looper_leads_search",
+      "switch": "leads.enabled",
+      "enabled": false
+    },
+    {
+      "name": "looper_ledger_add",
+      "switch": "ledger.enabled",
+      "enabled": false
+    },
+    {
+      "name": "looper_ledger_update",
+      "switch": "ledger.enabled",
+      "enabled": false
+    },
+    {
+      "name": "looper_memory_propose",
+      "switch": "memory_write",
+      "enabled": false
+    },
+    {
+      "name": "looper_reminder_cancel",
+      "switch": "reminders.enabled",
+      "enabled": false
+    },
+    {
+      "name": "looper_reminder_create",
+      "switch": "reminders.enabled",
+      "enabled": false
+    },
+    {
+      "name": "looper_reminder_list",
+      "switch": "reminders.enabled",
+      "enabled": false
+    },
+    {
+      "name": "looper_session_search",
+      "switch": "manager.session_search.enabled",
+      "enabled": false
+    },
+    {
+      "name": "looper_skill_propose",
+      "switch": "projects.skill_proposals",
+      "enabled": false
+    },
+    {
+      "name": "looper_task_hold",
+      "switch": "engine.failure_typing",
+      "enabled": false
+    },
+    {
+      "name": "looper_vault_read",
+      "switch": "vault.manager_read",
+      "enabled": false
+    },
+    {
+      "name": "looper_vault_search",
+      "switch": "vault.manager_read",
+      "enabled": false
+    }
+  ],
   "effective_tools": [
     "looper_agent_profiles",
     "looper_catalog",
@@ -24,37 +121,10 @@
     "looper_tasks"
   ],
   "env": [],
-  "home_private": false,
-  "known_issue": null,
-  "launch_desktop_names": [],
-  "listable_offline": true,
-  "listable_reason": "platform tools are declared in process",
-  "loads_operator_config": false,
+  "default_mcp_servers": [],
+  "configured_mcp_servers": [],
+  "user_level_standin_loaded": false,
   "looper_standin_loaded": false,
   "looper_standin_skipped": false,
-  "named_tools": [],
-  "platform_tools": [
-    "looper_agent_profiles",
-    "looper_catalog",
-    "looper_concurrency",
-    "looper_config_export",
-    "looper_confirm",
-    "looper_costs",
-    "looper_models",
-    "looper_overview",
-    "looper_projects",
-    "looper_providers",
-    "looper_schedules",
-    "looper_settings",
-    "looper_task_control",
-    "looper_task_create",
-    "looper_task_gate_reply",
-    "looper_task_instruct",
-    "looper_task_update",
-    "looper_tasks"
-  ],
-  "runtime": "api",
-  "status": "pass",
-  "user_level_standin_loaded": false,
-  "user_mcp_excluded": true
+  "argv": []
 }

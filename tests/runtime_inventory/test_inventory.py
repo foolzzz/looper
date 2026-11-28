@@ -1,34 +1,43 @@
 """Launch-contract baselines for the ten runtimes.
 
-The records are what a worker launch puts on its command line. They do not start
-a runtime CLI, a model request, or a login flow.
+The records are what a worker launch puts on its command line and, for Pi and
+DSH, the builtin list the default SDK runner passes. They do not start a model
+request or a login flow. The installed-CLI check runs ``--version`` only.
 """
 
 from __future__ import annotations
 
 import json
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+from tests.runtime_inventory.desktop_mcp_standin import TOOL_NAME
 from tests.runtime_inventory.harness import (
     DESKTOP_TOOL_NAMES,
     DESKTOP_TOOLS_IN_DSH_CONTRACT,
     DSH_SDK_BUILTINS,
     PI_SDK_BUILTINS,
     PROBE_SERVER,
+    PROBE_TOOL,
     RUNTIMES,
     InventoryTimeout,
     capture,
+    classified_tools,
+    desktop_names_in,
+    digest,
     dsh_expected_tools,
     load_baseline,
     run_bounded,
     sdk_builtin_names,
 )
 
-# Runtimes that forward every server in Looper's MCP file. Pi skips catalog servers.
-_FORWARDS_MCP = ("claude-code", "codex", "coco", "omp", "grok", "cursor-agent", "dsh")
+# CLI launches that forward every server in Looper's MCP file.
+# The default Pi and DSH path is the SDK runner, which does not.
+_FORWARDS_MCP = ("claude-code", "codex", "coco", "omp", "grok", "cursor-agent")
 # api and acp have no runtime CLI of their own.
 _CLI = {
     "claude-code": "claude",
@@ -50,6 +59,7 @@ def records(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
         left = capture(root / f"{runtime}-a", runtime)
         right = capture(root / f"{runtime}-b", runtime)
         assert left == right, runtime
+        assert digest(left) == digest(right), runtime
         found[runtime] = left
     return found
 
@@ -84,7 +94,7 @@ def test_cursor_keeps_the_operator_home_and_fails(records: dict[str, dict]) -> N
     assert record["home_private"] is False
     assert record["loads_operator_config"] is True
     assert record["known_issue"]
-    assert record["user_level_standin_loaded"] is False
+    assert record["user_level_standin_loaded"] is True
     assert record["looper_standin_loaded"] is True
     assert PROBE_SERVER in record["configured_mcp_servers"]
 
@@ -109,21 +119,96 @@ def test_a_user_level_standin_is_not_part_of_an_isolated_launch(
         assert record["looper_standin_loaded"] is True
         assert PROBE_SERVER in record["configured_mcp_servers"]
         assert PROBE_SERVER not in record["default_mcp_servers"]
-    elif runtime == "pi":
+    elif runtime in {"pi", "dsh"}:
+        assert record["launch_path"] == "sdk-runner"
+        assert record["listable_offline"] is True
+        assert record["desktop_tools_absent"] is True
+        assert record["sdk_builtin_tools"]
+        assert set(record["sdk_builtin_tools"]).isdisjoint(DESKTOP_TOOL_NAMES)
         assert record["looper_standin_loaded"] is False
-        assert record["looper_standin_skipped"] is True
-        assert "--no-mcp" in record["argv"]
+        assert "--no-mcp" not in record["argv"]
+        if runtime == "pi":
+            assert record["looper_standin_skipped"] is True
     else:
         assert record["looper_standin_loaded"] is False
 
 
 def test_api_platform_tools_name_no_desktop_tool(records: dict[str, dict]) -> None:
     record = records["api"]
+    assert record["launch_path"] == "in-process"
     assert record["listable_offline"] is True
     assert record["desktop_tools_absent"] is True
     assert record["argv"] == []
     assert set(record["platform_tools"]).isdisjoint(DESKTOP_TOOL_NAMES)
     assert record["effective_tools"] == record["platform_tools"]
+    gated = record["switch_gated_tools"]
+    assert gated
+    assert [item["name"] for item in gated] == sorted(item["name"] for item in gated)
+    assert all(item["enabled"] is False for item in gated)
+    assert any(item["name"] == "looper_leads_search" for item in gated)
+    assert desktop_names_in([item["name"] for item in gated]) == []
+    assert set(record["effective_tools"]).isdisjoint(item["name"] for item in gated)
+
+
+def test_claude_code_records_a_denied_tool_as_denied(records: dict[str, dict]) -> None:
+    record = records["claude-code"]
+    assert "ListAgents" in record["denied_tools"]
+    assert "ListAgents" not in record["effective_tools"]
+    assert "ListAgents" not in record["named_tools"]
+    assert "ListAgents" not in record["launch_desktop_names"]
+
+
+def test_a_denied_desktop_tool_is_not_present() -> None:
+    found = classified_tools(
+        [
+            "bin",
+            "--disallowedTools",
+            "mcp__desk__desktop_snapshot,ListAgents",
+            "--allowedTools",
+            "Read",
+        ]
+    )
+    assert found["denied_tools"] == ["mcp__desk__desktop_snapshot", "ListAgents"]
+    assert found["effective_tools"] == ["Read"]
+    assert found["named_tools"] == ["Read"]
+    assert "desktop_snapshot" not in found["launch_desktop_names"]
+    assert "desktop_snapshot" not in found["effective_tools"]
+
+
+def test_a_prefixed_mcp_tool_matches_its_desktop_leaf() -> None:
+    assert desktop_names_in(["mcp__server__desktop_click"]) == ["desktop_click"]
+
+
+def test_the_standin_speaks_newline_delimited_json() -> None:
+    script = Path(__file__).parent / "desktop_mcp_standin.py"
+    payload = (
+        "\n".join(
+            [
+                json.dumps(
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+                ),
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            ]
+        )
+        + "\n"
+    )
+    done = subprocess.run(
+        [sys.executable, str(script)],
+        input=payload,
+        text=True,
+        capture_output=True,
+        timeout=5,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "Content-Length" not in done.stdout
+    lines = [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert all("\n" not in line for line in done.stdout.splitlines() if line.strip())
+    name = lines[1]["result"]["tools"][0]["name"]
+    assert name == TOOL_NAME == PROBE_TOOL
+    assert name in DESKTOP_TOOL_NAMES
 
 
 def test_dsh_platform_contract_and_sdk_allowlists_name_no_desktop_tool() -> None:
@@ -145,13 +230,14 @@ def test_a_tool_list_that_times_out_fails(tmp_path: Path) -> None:
 
 @pytest.mark.installed
 @pytest.mark.parametrize("runtime", tuple(_CLI))
-def test_a_missing_runtime_cli_skips_and_an_installed_one_is_not_listed_offline(
-    runtime: str,
-    records: dict[str, dict],
+def test_an_installed_cli_matches_the_baseline_and_a_missing_one_skips(
+    runtime: str, tmp_path: Path
 ) -> None:
-    executable = _CLI[runtime]
-    if shutil.which(executable) is None:
-        pytest.skip(f"installed: requires an installed runtime CLI ({executable})")
-    record = records[runtime]
-    assert record["listable_offline"] is False
-    assert record["desktop_tools_absent"] in ("not listable offline", "FAIL")
+    """A skip is not a pass. A probe that exceeds its deadline fails."""
+    name = _CLI[runtime]
+    executable = shutil.which(name)
+    if executable is None:
+        pytest.skip(f"installed: {name} is not on PATH; a skip is not a pass")
+    fresh = capture(tmp_path / runtime, runtime, probe_executable=executable)
+    assert digest(fresh) == digest(load_baseline(runtime))
+    assert fresh == load_baseline(runtime)

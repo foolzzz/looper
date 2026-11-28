@@ -1,8 +1,9 @@
 """Stdio stand-in that advertises one desktop tool and then exits.
 
-The inventory harness points launch configuration at this file. It does not
-move the pointer, capture the screen, or call a model. A tools/list request
-returns ``desktop_snapshot`` so a test can tell this server from any other.
+The inventory harness points launch configuration at this file. It speaks
+newline-delimited JSON, the MCP stdio framing. It does not move the pointer,
+capture the screen, or call a model. A tools/list request returns
+``desktop_snapshot`` so a test can tell this server from any other.
 """
 
 from __future__ import annotations
@@ -15,26 +16,20 @@ SERVER_NAME = "inventory_desktop_probe"
 
 
 def _read_message() -> dict | None:
-    length = None
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            return None
-        if line in (b"\r\n", b"\n"):
-            break
-        key, _, value = line.decode("utf-8", "replace").partition(":")
-        if key.strip().lower() == "content-length":
-            length = int(value.strip())
-    if length is None:
+    line = sys.stdin.buffer.readline()
+    if not line:
         return None
-    return json.loads(sys.stdin.buffer.read(length))
+    text = line.decode("utf-8", "replace").strip()
+    if not text:
+        return _read_message()
+    return json.loads(text)
 
 
 def _write_message(payload: dict) -> None:
-    body = json.dumps(payload).encode("utf-8")
-    sys.stdout.buffer.write(
-        f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
-    )
+    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+    if "\n" in body:
+        raise RuntimeError("MCP stdio messages are one JSON value per line")
+    sys.stdout.buffer.write(body.encode("ascii") + b"\n")
     sys.stdout.buffer.flush()
 
 

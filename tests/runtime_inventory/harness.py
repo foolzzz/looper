@@ -1,13 +1,15 @@
 """Launch-contract inventory for the ten runtimes.
 
 Each record is what Looper's current worker launch actually passes: argv, the
-isolation variables on that command, and whether a desktop MCP stand-in placed
-in the operator home is referenced. Nothing here starts a runtime CLI, a model
-request, or a login flow. A runtime that cannot list its built-in tools without
-one of those is recorded as not listable offline.
+isolation variables on that command, denied and effective tool names, and
+whether a desktop MCP stand-in would be loaded. Pi and DSH record the default
+SDK runner's builtin list. Nothing here starts a runtime CLI, a model request,
+or a login flow, except an explicit ``--version`` probe on the installed-CLI
+path. A runtime that cannot list its built-in tools without a login or a model
+call is recorded as not listable offline.
 
 The capture root must be an isolated directory. The operator home planted
-inside it is the only HOME the process sees while a record is built.
+inside it is a throwaway HOME, never the operator's real home.
 """
 
 from __future__ import annotations
@@ -19,12 +21,13 @@ import re
 import stat
 import subprocess
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import looper
 from looper.agents.acp_reviewer_settings import AcpReviewerSettings
-from looper.agents.agent_settings import AgentSettings, AgentType, Launch
+from looper.agents.agent_settings import Access, AgentSettings, AgentType, Launch
 from looper.agents.library import AgentLibrary
 from looper.agents.profile_registry import (
     LegacyProviderSpec as ProviderSpec,
@@ -48,6 +51,11 @@ RUNTIMES = (
 )
 PROBE_SERVER = "inventory_desktop_probe"
 PROBE_TOOL = "desktop_snapshot"
+PROBE_DEADLINE_S = 10.0
+_OPERATOR_HOME_GAP = (
+    "The launch keeps the operator HOME, so a user-level MCP server is not "
+    "excluded from the launch."
+)
 # Names a desktop or computer-use tool would advertise. Matched as whole tool
 # names only. Empty until a launch contract admits one on purpose.
 DESKTOP_TOOL_NAMES = frozenset(
@@ -107,10 +115,20 @@ _SECRET_NAME = re.compile(r"(api[_-]?key|secret|token|password)", re.IGNORECASE)
 _SECRET_VALUE = re.compile(r"sk-[A-Za-z0-9]")
 _REPO = str(Path(looper.__file__).resolve().parents[1])
 BASELINES = Path(__file__).parent / "baselines"
-# Runtimes whose launch forwards every server in Looper's MCP file.
-_MCP_LOADS = frozenset(
-    {"claude-code", "codex", "coco", "omp", "grok", "cursor-agent", "dsh"}
+# Runtimes whose CLI launch forwards every server in Looper's MCP file.
+# Pi and DSH's default path is the SDK runner, which does not.
+_MCP_LOADS = frozenset({"claude-code", "codex", "coco", "omp", "grok", "cursor-agent"})
+_SDK_RUNTIMES = frozenset({"pi", "dsh"})
+_PROBE_CONFIG_DIRS = (
+    "CURSOR_CONFIG_DIR",
+    "CURSOR_DATA_DIR",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "GROK_HOME",
+    "DSH_HOME",
+    "PI_CODING_AGENT_DIR",
 )
+_MCP_LEAF = re.compile(r"^mcp__[A-Za-z0-9_-]+__(.+)$")
 
 
 class InventoryTimeout(RuntimeError):
@@ -136,11 +154,16 @@ def run_bounded(
 
 
 def desktop_names_in(names: Sequence[str]) -> list[str]:
+    """Desktop tool names, including the leaf of ``mcp__<server>__<name>``."""
     found = []
     for name in names:
         for part in re.split(r"[\s,]+", name):
-            if part in DESKTOP_TOOL_NAMES and part not in found:
-                found.append(part)
+            if not part:
+                continue
+            match = _MCP_LEAF.match(part)
+            leaf = match.group(1) if match else part
+            if leaf in DESKTOP_TOOL_NAMES and leaf not in found:
+                found.append(leaf)
     return found
 
 
@@ -154,36 +177,102 @@ def dsh_expected_tools() -> set[str]:
 
 
 def sdk_builtin_names() -> dict[str, tuple[str, ...]]:
-    dsh_source = (_REPO and Path(_REPO) / "runners/dsh/src/session.ts").read_text(
-        encoding="utf-8"
-    )
-    pi_source = (Path(_REPO) / "runners/pi/src/exec.ts").read_text(encoding="utf-8")
-    dsh_match = re.search(r"const builtins = new Set\(\[([^\]]*)\]\)", dsh_source)
-    pi_match = re.search(r"const factories = \{([^}]*)\}", pi_source)
-    if dsh_match is None or pi_match is None:
-        raise RuntimeError(
-            "SDK allowlist source no longer matches the inventory parser"
-        )
-    dsh_names = tuple(sorted(re.findall(r"'([^']+)'", dsh_match.group(1))))
-    pi_names = tuple(
-        sorted(set(re.findall(r"\b([A-Za-z0-9_]+)\s*:", pi_match.group(1))))
-    )
-    return {"dsh": dsh_names, "pi": pi_names}
+    """The builtin names the default SDK runner hands the process, both access branches."""
+    return {
+        runtime: _builtin_union(runtime, _launch(runtime, None), Path("prompt.md"))
+        for runtime in ("dsh", "pi")
+    }
 
 
-def capture(root: Path, runtime: str) -> dict[str, Any]:
-    """One runtime's inventory, including the user-level and Looper-config controls."""
+def classified_tools(
+    argv: Sequence[str],
+    *,
+    platform: Sequence[str] = (),
+    sdk: Sequence[str] = (),
+    gated: Sequence[str] = (),
+) -> dict[str, list[str]]:
+    """Allowed names are effective. ``--disallowedTools`` are denied, never effective."""
+    allowed, denied = _split_tool_flags(argv)
+    present = [*allowed, *platform, *sdk]
+    return {
+        "named_tools": _unique(allowed),
+        "denied_tools": _unique(denied),
+        "effective_tools": sorted(set(present) - set(denied)),
+        "launch_desktop_names": desktop_names_in([*present, *gated]),
+    }
+
+
+def switch_gated_tools() -> list[dict[str, Any]]:
+    """Manager tools behind a switch, from the live tool objects. Unset is off.
+
+    This does not read a database or a running service. ``enabled`` is the
+    built-in default, which is off.
+    """
+    from looper.agents import leads_model, reminders
+    from looper.agents.failures import SETTING_KEY as FAILURE_KEY
+    from looper.agents.memory_model import SETTING_KEY as MEMORY_KEY
+    from looper.agents.ops import intents_recognize, skill_proposals
+    from looper.agents.ops.leads import TOOL as LEADS_TOOL
+    from looper.agents.ops.ledger import TOOLS as LEDGER_TOOLS
+    from looper.agents.ops.manager_vault import TOOLS as VAULT_TOOLS
+    from looper.agents.ops.memory_propose import TOOL as MEMORY_TOOL
+    from looper.agents.ops.reminders import TOOLS as REMINDER_TOOLS
+    from looper.agents.ops.service import _OPERATOR_TOOLS
+    from looper.agents.ops.session_search import SESSION_SEARCH_KEY
+    from looper.agents.ops.session_search import TOOL as SESSION_TOOL
+    from looper.agents.ops.task_hold import TOOL as HOLD_TOOL
+    from looper.db.ledger import ENABLED_KEY as LEDGER_KEY
+
+    rows: list[dict[str, Any]] = []
+
+    def add(tool: Any, switch: str) -> None:
+        rows.append({"name": tool.name, "switch": switch, "enabled": False})
+
+    add(LEADS_TOOL, leads_model.LEADS_ENABLED_KEY)
+    for tool in VAULT_TOOLS:
+        add(tool, "vault.manager_read")
+    add(SESSION_TOOL, SESSION_SEARCH_KEY)
+    for tool in REMINDER_TOOLS:
+        add(tool, reminders.ENABLED_KEY)
+    add(
+        intents_recognize.TOOL,
+        f"{leads_model.INTENTS_ENABLED_KEY}+{leads_model.INTENTS_ON_REQUEST_KEY}",
+    )
+    add(HOLD_TOOL, FAILURE_KEY)
+    add(skill_proposals.TOOL, "projects.skill_proposals")
+    add(MEMORY_TOOL, MEMORY_KEY)
+    for tool in LEDGER_TOOLS:
+        add(tool, LEDGER_KEY)
+    seen = {row["name"] for row in rows}
+    for name in sorted(_OPERATOR_TOOLS):
+        if name not in seen:
+            add(_OPERATOR_TOOLS[name], "operator-switch")
+    rows.sort(key=lambda row: row["name"])
+    return rows
+
+
+def capture(
+    root: Path, runtime: str, *, probe_executable: str | None = None
+) -> dict[str, Any]:
+    """One runtime's inventory, including the user-level and Looper-config controls.
+
+    ``probe_executable`` runs ``--version`` under a throwaway home. A desktop
+    tool name in that output fails the record. A timeout raises
+    ``InventoryTimeout``. A clean probe adds nothing.
+    """
     if runtime not in RUNTIMES:
         raise ValueError(f"unknown runtime {runtime}")
     root = _isolated_root(root)
     stand_in = Path(__file__).parent / "desktop_mcp_standin.py"
     with _operator_home(root) as operator:
         _plant_user_level(operator, stand_in)
-        default = _launch_view(root, runtime, None, stand_in)
+        default = _launch_view(root, runtime, None, operator)
         configured = _launch_view(
-            root / "with-mcp", runtime, _mcp_file(root, stand_in), stand_in
+            root / "with-mcp", runtime, _mcp_file(root, stand_in), operator
         )
     record = _record(runtime, default, configured)
+    if probe_executable:
+        record = _apply_probe(record, probe_executable, root / "cli-probe")
     return record
 
 
@@ -194,68 +283,66 @@ def load_baseline(runtime: str) -> dict[str, Any]:
 def _record(
     runtime: str, default: dict[str, Any], configured: dict[str, Any]
 ) -> dict[str, Any]:
-    named = _named_tools(default["argv"])
-    contract_desktop = desktop_names_in(named)
-    user_loaded = default["probe_in_launch"]
-    looper_loaded = configured["probe_in_launch"]
-    configured_servers = configured["mcp_servers"]
-    home_private = default["home_private"]
-    strict_mcp = "--strict-mcp-config" in default["argv"]
-    no_mcp = "--no-mcp" in default["argv"]
-    cursor = runtime == "cursor-agent"
-    if cursor:
+    platform = list(default.get("platform_tools") or [])
+    sdk = list(default.get("sdk_builtin_tools") or [])
+    gated = list(default.get("switch_gated_tools") or [])
+    tools = classified_tools(
+        default["argv"],
+        platform=platform,
+        sdk=sdk,
+        gated=[item["name"] for item in gated],
+    )
+    user_loaded = bool(default["probe_in_launch"] or default["user_level_probe"])
+    looper_loaded = bool(
+        configured["probe_in_launch"] and not configured["probe_skipped"]
+    )
+    isolated = bool(default["isolated"])
+    in_process = bool(platform or sdk)
+    loads_operator = bool(default["loads_operator_config"])
+    gap = loads_operator and not isolated
+    excluded = (not user_loaded) and (isolated or in_process)
+    contract_desktop = tools["launch_desktop_names"]
+    if user_loaded or gap:
         status = "FAIL"
-        known = (
-            "Cursor keeps the operator HOME, so a user-level MCP server is not excluded "
-            "from the launch."
+        known: str | None = (
+            _OPERATOR_HOME_GAP
+            if gap
+            else "The launch references a user-level MCP server."
         )
-        excluded = False
         absent: bool | str = "FAIL"
-    elif runtime in {"api"}:
+    elif in_process:
         status = "pass"
         known = None
-        excluded = True
-        absent = not contract_desktop and not desktop_names_in(
-            default.get("platform_tools") or []
-        )
-    elif runtime == "acp":
-        # The command belongs to the operator. Nothing in the argv gives it a private home,
-        # so a user-level server is not shown to be excluded.
+        absent = not contract_desktop
+    elif not default["listable_offline"]:
         status = "pass"
         known = None
-        excluded = False
-        absent = "not listable offline"
-    elif default["listable_offline"] is False:
-        status = "pass"
-        known = None
-        excluded = bool(home_private or strict_mcp or no_mcp)
         absent = "not listable offline"
     else:
         status = "pass"
         known = None
-        excluded = True
         absent = not contract_desktop
-    if runtime == "pi":
-        # Pi's CLI launch passes --no-mcp and skips catalog servers other than looper.
-        excluded = True
-        looper_loaded = False
     return {
         "runtime": runtime,
+        "launch_path": default["launch_path"],
         "status": status,
         "known_issue": known,
-        "loads_operator_config": default["loads_operator_config"],
-        "home_private": home_private,
+        "loads_operator_config": loads_operator,
+        "home_private": default["home_private"],
         "user_mcp_excluded": excluded,
         "listable_offline": default["listable_offline"],
         "listable_reason": default["listable_reason"],
         "desktop_tools_absent": absent,
         "launch_desktop_names": contract_desktop,
-        "named_tools": named,
-        "platform_tools": default.get("platform_tools") or [],
-        "effective_tools": [*named, *(default.get("platform_tools") or [])],
+        "named_tools": tools["named_tools"],
+        "denied_tools": tools["denied_tools"],
+        "platform_tools": platform,
+        "sdk_builtin_tools": sdk,
+        "switch_gated_tools": gated,
+        "effective_tools": tools["effective_tools"],
         "env": _env_assignments(default["argv"]),
         "default_mcp_servers": default["mcp_servers"],
-        "configured_mcp_servers": configured_servers,
+        "configured_mcp_servers": configured["mcp_servers"],
         "user_level_standin_loaded": user_loaded,
         "looper_standin_loaded": looper_loaded,
         "looper_standin_skipped": configured["probe_skipped"],
@@ -278,19 +365,31 @@ def _env_assignments(argv: Sequence[str]) -> list[str]:
     return kept
 
 
-def _named_tools(argv: Sequence[str]) -> list[str]:
-    names: list[str] = []
-    flags = {"--tools", "--allowedTools", "--disallowedTools"}
+def _split_tool_flags(argv: Sequence[str]) -> tuple[list[str], list[str]]:
+    allowed: list[str] = []
+    denied: list[str] = []
     index = 0
     while index < len(argv) - 1:
-        if argv[index] in flags:
-            names.extend(part for part in argv[index + 1].split(",") if part)
+        flag = argv[index]
+        parts = [part for part in argv[index + 1].split(",") if part]
+        if flag in {"--tools", "--allowedTools"}:
+            allowed.extend(parts)
+        elif flag == "--disallowedTools":
+            denied.extend(parts)
         index += 1
-    return names
+    return allowed, denied
+
+
+def _unique(names: Sequence[str]) -> list[str]:
+    kept: list[str] = []
+    for name in names:
+        if name not in kept:
+            kept.append(name)
+    return kept
 
 
 def _launch_view(
-    root: Path, runtime: str, mcp_config: Path | None, stand_in: Path
+    root: Path, runtime: str, mcp_config: Path | None, operator: Path
 ) -> dict[str, Any]:
     root.mkdir(parents=True, exist_ok=True)
     # Adapters take ``<runtime_root>`` as the prompt file's grandparent
@@ -301,6 +400,46 @@ def _launch_view(
     work = root / "work"
     work.mkdir(exist_ok=True)
     launch = _launch(runtime, mcp_config)
+    if runtime in _SDK_RUNTIMES:
+        return _sdk_view(root, runtime, launch, prompt, operator)
+    return _cli_view(root, runtime, launch, prompt, work, operator)
+
+
+def _sdk_view(
+    root: Path, runtime: str, launch: Launch, prompt: Path, operator: Path
+) -> dict[str, Any]:
+    """The default SDK runner. The CLI adapter is the opt-out and is not recorded."""
+    run = _runner(runtime)
+    builtins = _builtin_union(runtime, launch, prompt)
+    argv = list(run._descriptor(launch, prompt).to_argv())
+    isolated = _isolated(argv, root)
+    loads = bool(getattr(run, "loads_operator_config", False))
+    return _view(
+        root,
+        argv,
+        error=None,
+        run=run,
+        launch=launch,
+        operator=operator,
+        loads=loads,
+        isolated=isolated,
+        platform=[],
+        sdk=list(builtins),
+        gated=[],
+        listable=True,
+        reason="the SDK runner's builtin tools are declared in process",
+        launch_path="sdk-runner",
+    )
+
+
+def _cli_view(
+    root: Path,
+    runtime: str,
+    launch: Launch,
+    prompt: Path,
+    work: Path,
+    operator: Path,
+) -> dict[str, Any]:
     run = adapter(runtime)
     executable = _executable(root, runtime)
     argv: list[str] | None = None
@@ -311,35 +450,192 @@ def _launch_view(
         )
     except RuntimeUnsupported as exc:
         error = str(exc)
+    built = argv or []
+    isolated = _isolated(built, root)
+    loads = bool(getattr(run, "loads_operator_config", False))
     platform: list[str] = []
+    gated: list[dict[str, Any]] = []
     listable = False
     reason = "not listable offline"
+    launch_path = "cli"
     if runtime == "api":
         from looper.agents.ops.service import MANAGER_TOOLS
 
         platform = sorted(tool.name for tool in MANAGER_TOOLS)
+        gated = switch_gated_tools()
         listable = True
         reason = "platform tools are declared in process"
-    skipped = False
-    if runtime == "pi" and mcp_config is not None:
-        record = run.launch_record(launch)
-        skipped = any(
-            PROBE_SERVER in item
-            for item in (record.get("runtime_catalog") or {}).get("skipped") or []
-        )
-    loaded = _probe_referenced(argv or [], root)
+        launch_path = "in-process"
+    elif runtime == "acp":
+        launch_path = "operator-command"
+    return _view(
+        root,
+        built,
+        error=error,
+        run=run,
+        launch=launch,
+        operator=operator,
+        loads=loads,
+        isolated=isolated,
+        platform=platform,
+        sdk=[],
+        gated=gated,
+        listable=listable,
+        reason=reason,
+        launch_path=launch_path,
+    )
+
+
+def _view(
+    root: Path,
+    argv: list[str],
+    *,
+    error: str | None,
+    run: Any,
+    launch: Launch,
+    operator: Path,
+    loads: bool,
+    isolated: bool,
+    platform: list[str],
+    sdk: list[str],
+    gated: list[dict[str, Any]],
+    listable: bool,
+    reason: str,
+    launch_path: str,
+) -> dict[str, Any]:
+    user_level = bool(loads and not isolated and _planted_standin_loaded(operator))
     return {
-        "argv": _normalize_argv(argv or [], root),
+        "argv": _normalize_argv(argv, root),
         "error": error,
-        "loads_operator_config": bool(getattr(run, "loads_operator_config", False)),
-        "home_private": _home_private(argv or [], root),
-        "probe_in_launch": loaded,
-        "probe_skipped": skipped,
-        "mcp_servers": sorted(_server_names(argv or [], root)),
+        "loads_operator_config": loads,
+        "home_private": _home_private(argv, root),
+        "isolated": isolated,
+        "probe_in_launch": _probe_referenced(argv, root),
+        "probe_skipped": _probe_skipped(run, launch),
+        "user_level_probe": user_level,
+        "mcp_servers": sorted(_server_names(argv, root)),
         "platform_tools": platform,
+        "sdk_builtin_tools": sdk,
+        "switch_gated_tools": gated,
         "listable_offline": listable,
         "listable_reason": reason,
+        "launch_path": launch_path,
     }
+
+
+def _runner(runtime: str) -> Any:
+    if runtime == "pi":
+        from looper.agents.runtimes.pi_runner import PiRunnerRuntime
+
+        return PiRunnerRuntime(None, pi=None)
+    if runtime == "dsh":
+        from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
+
+        return DshRunnerRuntime(None, dsh=None)
+    raise ValueError(f"{runtime} has no SDK runner")
+
+
+def _builtin_union(runtime: str, launch: Launch, prompt: Path) -> tuple[str, ...]:
+    run = _runner(runtime)
+    full = run._descriptor(launch, prompt).builtin
+    narrow = run._descriptor(replace(launch, access=Access.READ_ONLY), prompt).builtin
+    return tuple(sorted(set(full) | set(narrow)))
+
+
+def _probe_skipped(run: Any, launch: Launch) -> bool:
+    try:
+        record = run.launch_record(launch)
+    except Exception:
+        return False
+    if not isinstance(record, Mapping):
+        return False
+    texts: list[str] = []
+    catalog = record.get("runtime_catalog") or {}
+    if isinstance(catalog, Mapping):
+        texts.extend(_skip_text(item) for item in catalog.get("skipped") or [])
+    texts.extend(_skip_text(item) for item in record.get("omitted") or [])
+    return any(PROBE_SERVER in text for text in texts)
+
+
+def _skip_text(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    try:
+        return json.dumps(item, ensure_ascii=False)
+    except TypeError:
+        return str(item)
+
+
+def _isolated(argv: Sequence[str], root: Path) -> bool:
+    return (
+        _home_private(argv, root) or "--strict-mcp-config" in argv or "--no-mcp" in argv
+    )
+
+
+def _planted_standin_loaded(operator: Path) -> bool:
+    """True when this capture's throwaway HOME holds the planted user-level server.
+
+    Any other HOME, including the operator's real home, is not read.
+    """
+    home = os.environ.get("HOME")
+    if not home:
+        return False
+    try:
+        if Path(home).resolve() != Path(operator).resolve():
+            return False
+    except OSError:
+        return False
+    for relative in _USER_FILES:
+        path = operator / relative
+        try:
+            if (
+                not path.is_file()
+                or path.is_symlink()
+                or path.stat().st_size > 1_000_000
+            ):
+                continue
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        if PROBE_SERVER in text:
+            return True
+    return False
+
+
+def _apply_probe(
+    record: dict[str, Any], executable: str, probe_root: Path
+) -> dict[str, Any]:
+    done = run_bounded(
+        (executable, "--version"), _probe_env(probe_root), PROBE_DEADLINE_S
+    )
+    found = desktop_names_in(((done.stdout or "") + "\n" + (done.stderr or "")).split())
+    if not found:
+        return record
+    names = list(record["launch_desktop_names"])
+    for name in found:
+        if name not in names:
+            names.append(name)
+    updated = dict(record)
+    updated["launch_desktop_names"] = names
+    updated["desktop_tools_absent"] = "FAIL"
+    updated["status"] = "FAIL"
+    return updated
+
+
+def _probe_env(probe_root: Path) -> dict[str, str]:
+    probe_root.mkdir(parents=True, exist_ok=True)
+    home = probe_root / "home"
+    home.mkdir(mode=0o700, exist_ok=True)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(home),
+        "TERM": os.environ.get("TERM", "dumb"),
+    }
+    for name in _PROBE_CONFIG_DIRS:
+        directory = home / name.lower()
+        directory.mkdir(mode=0o700, exist_ok=True)
+        env[name] = str(directory)
+    return env
 
 
 def _probe_referenced(argv: Sequence[str], root: Path) -> bool:
@@ -388,8 +684,9 @@ def _server_names(argv: Sequence[str], root: Path) -> set[str]:
 def _referenced_files(argv: Sequence[str], root: Path) -> list[Path]:
     """Files the launch command names, plus the config directory or home directory around them.
 
-    The operator home is never walked. Neither is the capture root itself: a stand-in planted there, or a
-    sibling runtime's files, must not count as this launch's MCP config. A config file's own directory does.
+    The capture root itself is not walked: a stand-in planted beside this launch, or a sibling runtime's
+    files, must not count as this launch's MCP config. A config file's own directory does, including a
+    throwaway operator home when the argv names a file there.
     """
     root_resolved = root.resolve()
     chosen: list[Path] = []
@@ -402,13 +699,13 @@ def _referenced_files(argv: Sequence[str], root: Path) -> list[Path]:
             return
         if resolved in seen or not resolved.is_file() or resolved.is_symlink():
             return
-        if "operator-home" in resolved.parts or resolved.stat().st_size > 1_000_000:
+        if resolved.stat().st_size > 1_000_000:
             return
         seen.add(resolved)
         chosen.append(resolved)
 
     def walk(directory: Path) -> None:
-        if directory == root_resolved or "operator-home" in directory.parts:
+        if directory == root_resolved:
             return
         if not directory.is_dir() or directory.is_symlink():
             return
