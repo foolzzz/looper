@@ -2,8 +2,8 @@
 
 A task Manager's direct session edits the user's repository itself, and what it leaves in ``.git`` stays there for
 every later git call Looper makes on that repository. Checking the files git might open cannot cover them all, so on
-macOS the kernel enforces the boundary instead, for every ``git_safe`` command (the probes too), whichever task or
-code path starts it:
+macOS the kernel enforces the boundary instead, for each ``git_safe`` command (the probes too) that
+``git_confinement.required`` names, whichever task or code path starts it:
 
 * reads: everything except the direct session's own read deny list (``task_manager_sandbox.read_deny_paths``, F10);
   a denied read kills git with SIGKILL;
@@ -175,13 +175,19 @@ class PrivateIndex:
 
 @dataclass(frozen=True)
 class BranchSections:
-    """``git branch -d``/``-D``: the common git directory, whose configuration loses the deleted branch's section."""
+    """``git branch -d``/``-D``: of the common git directory only the refs, their logs and the configuration (which
+    loses the deleted branch's section) are written."""
 
     common: str
 
 
 WriteTarget = (WorktreeTarget | RemoveTarget | CheckoutPrefix | CloneDestination | OwnClone | RepairTarget | PrivateIndex
                | BranchSections)
+
+
+# What deleting a branch writes in the common git directory.
+_BRANCH_DIRS = ("refs", "logs", "reftable")
+_BRANCH_FILES = ("packed-refs", "packed-refs.lock", "packed-refs.new", "config", "config.lock")
 
 
 def _resolved(path: str) -> str:
@@ -322,9 +328,12 @@ def profile(roots: Sequence[str] = (), *, common: str | None = None, targets: Se
     writable = [("subpath", root) for root in real_roots]
     own_config = False
     for target in targets:
-        if isinstance(target, BranchSections):  # inside the roots already; only the protection of ``config`` goes
+        if isinstance(target, BranchSections):  # instead of the roots, which are only read
             if common is None or _resolved(target.common) != _resolved(common):
                 raise JailRefused("the branch's configuration is not this repository's")
+            own = _resolved(common)
+            writable = [("subpath", f"{own}/{name}") for name in _BRANCH_DIRS]
+            writable += [("literal", f"{own}/{name}") for name in _BRANCH_FILES]
             own_config = True
             continue
         writable.append(_validated(target, common))

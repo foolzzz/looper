@@ -202,6 +202,17 @@ def check_config(raw: Mapping, *, validate_profile: bool = True) -> VaultConfig:
     return VaultConfig(root, tuple(folders), rules, manager_read, source, worktree_root)
 
 
+async def configured_paths() -> tuple[Path, ...]:
+    """The directories the stored setting names (the vault and its worktrees), unchecked."""
+    stored = await system_settings.get_settings([SETTING_KEY])
+    try:
+        raw = json.loads(stored.get(SETTING_KEY) or "{}")
+        return tuple(Path(value) for value in (raw.get("path"), raw.get("worktree_root"))
+                     if isinstance(value, str) and os.path.isabs(value))
+    except (ValueError, AttributeError):
+        return ()
+
+
 async def load() -> tuple[VaultConfig | None, str | None]:
     """The setting, rechecked now; a stale setting is a problem, never an active vault."""
     stored = await system_settings.get_settings([SETTING_KEY])

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from looper.agents import git_jail, git_safe, task_manager_sandbox
+from looper.agents import git_confinement, git_jail, git_safe, task_manager_sandbox
 
 darwin = pytest.mark.skipif(sys.platform != "darwin", reason="the jail is macOS Seatbelt (sandbox-exec)")
 
@@ -41,6 +41,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(git_jail, "_projects_root", None)
     monkeypatch.setattr(git_jail, "_workspace_roots", set())
     monkeypatch.setattr(git_jail, "_session_denies", set())
+    monkeypatch.setattr(git_confinement, "_roots", None)  # not read: every command is confined
     git_safe._memo.clear()
     yield base
     git_safe._memo.clear()

@@ -27,10 +27,11 @@ Every git command Looper runs in a task, step or worktree directory goes through
   not point back (another repository, a ``core.worktree`` elsewhere, a ``gitdir:`` link that is not a linked
   worktree's or a submodule's), so the checks above are made on the repository the directory claims to be.
 
-On macOS every command, the probes included, also runs under a Seatbelt profile (``git_jail``): the direct
-session's read deny list, writes only to the repository's own directories and the write targets derived from the
-command, no network. A command the profile kills, or a profile that cannot be applied, is a ``RepositoryRefused``
-with no output. Other platforms are unchanged.
+On macOS a command, its probes included, runs under a Seatbelt profile (``git_jail``) when
+``git_confinement.required`` says so, decided once as the call starts: the direct session's read deny list, writes
+only to the repository's own directories and the write targets derived from the command, no network. A command the
+profile kills, a profile that cannot be applied, or an optional filter in the operator's own git configuration is a
+``RepositoryRefused`` with no output. Where it is not required, and on other platforms, nothing is added.
 
 The drivers are found before the command runs, so an agent that writes a definition in between is not stopped
 (the fixed overrides, which do not depend on the repository, are). ``cached`` reuses one check for a directory
@@ -59,7 +60,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import git_jail
+from . import git_confinement, git_jail
 
 # Each setting names a program or a place one is read from; the command line beats every configuration file,
 # so the repository's value never applies.
@@ -108,8 +109,10 @@ class RepositoryRefused(subprocess.SubprocessError):
     ``reason`` is ``attributes_driver`` (``info/attributes`` assigns a driver), ``git_dir_mismatch`` (the ``.git``
     does not belong to this directory), ``outside_worktree`` (the directory is not inside the work tree git
     reports), ``object_alternates`` (``objects/info/alternates`` or ``http-alternates`` is not empty),
-    ``sandbox_denied`` (the macOS jail killed git, or a path may not be part of its profile) or
-    ``sandbox_unavailable`` (the jail could not be applied).
+    ``sandbox_denied`` (the macOS jail killed git, or a path may not be part of its profile),
+    ``sandbox_unavailable`` (the jail could not be applied) or ``optional_filter`` (a confined command, and the
+    operator's git configuration has a filter that is not ``required``: git would keep content unfiltered if the jail
+    stopped it).
     """
 
     def __init__(self, reason: str, directory: str | Path, detail: str):
@@ -129,8 +132,8 @@ class GitFailure:
 
     @classmethod
     def of(cls, args: Sequence[str], exit_code: int) -> GitFailure:
-        """The failure of ``git args``, which are Looper's own: the subcommand is the first that is no option."""
-        return cls(next((arg for arg in args if not arg.startswith("-")), "command"), exit_code)
+        """The failure of ``git args``, which are Looper's own."""
+        return cls(_subcommand(args)[0] or "command", exit_code)
 
     def __str__(self) -> str:
         return f"git_failed:{self.subcommand} (exit {self.exit_code})"
@@ -184,10 +187,17 @@ MAX_SUBMODULE_DEPTH = 8
 # --- The macOS jail ---
 
 
+# The decision of the check in progress, for its probes.
+_confining: contextvars.ContextVar[bool] = contextvars.ContextVar("git_safe_confining", default=True)
+
+
+def _decide(directory: str | Path | None) -> bool:
+    """Whether this call runs under the jail. Asked once, as the call starts."""
+    return git_jail.ENABLED and git_confinement.required(directory)
+
+
 def _jailed(command: list[str], directory: str | Path | None, **profile: Any) -> list[str]:
-    """``command`` under the jail's profile (``git_jail.profile``'s arguments); unchanged where there is no jail."""
-    if not git_jail.ENABLED:
-        return command
+    """``command`` under the jail's profile (``git_jail.profile``'s arguments)."""
     try:
         return git_jail.wrap(command, git_jail.profile(**profile))
     except git_jail.JailRefused as error:
@@ -195,9 +205,9 @@ def _jailed(command: list[str], directory: str | Path | None, **profile: Any) ->
 
 
 def _refuse_jailed(directory: str | Path | None, exit_code: int | None, stderr: Any = None) -> None:
-    """Raise when the jail ended the command: it killed git (the caller knows Looper did not), or could not be
-    applied. Nothing the command printed is carried."""
-    if not git_jail.ENABLED or exit_code is None or exit_code == 0:
+    """For a confined command: raise when the jail ended it, because it killed git (the caller knows Looper did not)
+    or could not be applied. Nothing the command printed is carried."""
+    if exit_code is None or exit_code == 0:
         return
     if exit_code == git_jail.KILLED:
         raise RepositoryRefused("sandbox_denied", directory or ".",
@@ -262,7 +272,11 @@ def _write_targets(directory: str | Path | None, args: Sequence[str], extra_env:
 def _confined(directory: str | Path | None, args: Sequence[str], extra_env: Mapping[str, str] | None,
               inspection: Inspection | None) -> list[str]:
     command = argv(*args, directory=directory, overrides=inspection.overrides if inspection else ())
-    if not git_jail.ENABLED:
+    if inspection is None and directory is not None:
+        confined = _decide(directory)  # no repository there: the command itself will say so
+    else:
+        confined = inspection.confined if inspection else _decide(None)
+    if not confined:
         return command
     # A clone reads its source, which the caller has checked.
     subcommand, rest = _subcommand(args)
@@ -320,7 +334,8 @@ def _moved_worktree(entry: Path, common: str, here: str) -> bool:
 
 def _run_probe(command: list[str]) -> str:
     directory = command[command.index("-C") + 1]
-    jailed = _jailed(command, directory, reads=[directory])
+    confined = _confining.get()
+    jailed = _jailed(command, directory, reads=[directory]) if confined else command
     try:
         done = subprocess.run(jailed, capture_output=True, text=True, timeout=PREFLIGHT_TIMEOUT_SEC,
                               env=_probe_environment(), stdin=subprocess.DEVNULL, errors="surrogateescape")
@@ -328,7 +343,8 @@ def _run_probe(command: list[str]) -> str:
         if jailed[0] != git_jail.SANDBOX_EXEC:
             raise
         raise RepositoryRefused("sandbox_unavailable", directory, "the macOS sandbox is missing") from None
-    _refuse_jailed(directory, done.returncode, done.stderr)
+    if confined:
+        _refuse_jailed(directory, done.returncode, done.stderr)
     return done.stdout
 
 
@@ -368,7 +384,7 @@ def _drivers(checkout: str | Path, depth: int = 0) -> tuple[str, list[Path]]:
 
 MEMO_SECONDS = 120
 MEMO_LIMIT = 256
-_memo: dict[tuple[str, bool], tuple[float, tuple, Inspection, tuple]] = {}
+_memo: dict[tuple[str, bool, bool], tuple[float, tuple, Inspection, tuple]] = {}
 _memo_lock = threading.Lock()
 _INCLUDE = re.compile(rb"^\s*\[\s*include", re.IGNORECASE | re.MULTILINE)
 
@@ -427,7 +443,7 @@ def _signature(directory: str | Path, top: str | None, git_dir: str, common: str
 _MISS = object()
 
 
-def _remembered(key: tuple[str, bool], directory: str | Path) -> Any:
+def _remembered(key: tuple[str, bool, bool], directory: str | Path) -> Any:
     with _memo_lock:
         entry = _memo.get(key)
     if entry is None or time.monotonic() - entry[0] > MEMO_SECONDS:
@@ -436,7 +452,7 @@ def _remembered(key: tuple[str, bool], directory: str | Path) -> Any:
     return inspection if _signature(directory, *args) == signature else _MISS
 
 
-def _remember(key: tuple[str, bool], signature: tuple, inspection: Inspection, args: tuple) -> None:
+def _remember(key: tuple[str, bool, bool], signature: tuple, inspection: Inspection, args: tuple) -> None:
     with _memo_lock:
         _memo[key] = (time.monotonic(), signature, inspection, args)
         while len(_memo) > MEMO_LIMIT:
@@ -495,6 +511,7 @@ class Inspection:
     overrides: tuple[str, ...] = ()
     roots: tuple[str, ...] = ()  # what the jail lets a command write (``_roots``); empty without a jail
     common: str | None = None  # the common git directory, whose protected parts stay unwritable
+    confined: bool = False  # whether the call runs under the jail, as decided when it started
 
 
 def _overrides(output: str) -> tuple[str, ...]:
@@ -522,6 +539,31 @@ def _overrides(output: str) -> tuple[str, ...]:
         trusted = [value for scope, value in entries if scope in _TRUSTED_SCOPES]
         settings.append(f"{key}={trusted[-1] if trusted else empty}")
     return tuple(sorted(settings))
+
+
+def _refuse_optional_filters(directory: str | Path, output: str) -> None:
+    """Refuse when the operator's or the system's configuration defines a filter program without ``required``: a
+    confined filter the jail stops would leave git to carry on with unfiltered content."""
+    fields = output.split("\0")
+    programs: dict[str, dict[str, str]] = {}
+    required: dict[str, bool] = {}
+    for scope, _origin, entry in zip(fields[0::3], fields[1::3], fields[2::3]):
+        if scope not in _TRUSTED_SCOPES:
+            continue
+        key, newline, value = entry.partition("\n")
+        section, _, rest = key.partition(".")
+        name, _, variable = rest.rpartition(".")
+        if section != "filter" or not name:
+            continue
+        if variable == "required":  # a key without a value is true
+            required[name] = not newline or value.strip().lower() in ("true", "yes", "on", "1")
+        elif variable in _PROGRAMS["filter"]:
+            programs.setdefault(name, {})[variable] = value
+    if any(any(found.values()) and not required.get(name) for name, found in programs.items()):
+        raise RepositoryRefused("optional_filter", directory,
+                                "your git configuration defines a filter that is not required, which the sandbox "
+                                "could stop and git would then skip (set filter.<name>.required to true, or remove "
+                                "the filter)")
 
 
 def _probe_environment() -> dict[str, str]:
@@ -618,8 +660,8 @@ def cached_operation(function):
     return wrapper
 
 
-def _cache_key(directory: str | Path, layout: bool) -> tuple[str, bool]:
-    return _real(directory), layout
+def _cache_key(directory: str | Path, layout: bool, confined: bool) -> tuple[str, bool, bool]:
+    return _real(directory), layout, confined
 
 
 def check_repository(directory: str | Path, *, layout: bool = True) -> Inspection | None:
@@ -629,8 +671,20 @@ def check_repository(directory: str | Path, *, layout: bool = True) -> Inspectio
     An answer is remembered (up to ``MEMO_SECONDS``) while the files it read are unchanged (``_signature``): a
     configuration that includes other files is never remembered, and any change to a ``.git``, a configuration,
     ``info/attributes``, the index, an alternates file or a submodule's, gives a fresh check."""
+    return _check(directory, layout, _decide(directory))
+
+
+def _check(directory: str | Path, layout: bool, confined: bool) -> Inspection | None:
+    token = _confining.set(confined)
+    try:
+        return _inspect(directory, layout, confined)
+    finally:
+        _confining.reset(token)
+
+
+def _inspect(directory: str | Path, layout: bool, confined: bool) -> Inspection | None:
     store = _cache.get()
-    key = _cache_key(directory, layout)
+    key = _cache_key(directory, layout, confined)
     if store is not None and key in store:
         return store[key]
     found = _remembered(key, directory)
@@ -639,10 +693,12 @@ def check_repository(directory: str | Path, *, layout: bool = True) -> Inspectio
         output = _run_probe(_probe(directory))
         top, inside, git_dir, common = _judge(directory, output, layout)
         if inside:
-            roots = _roots(directory, top, git_dir, common, layout) if git_jail.ENABLED else ()
+            roots = _roots(directory, top, git_dir, common, layout) if confined else ()
             before = _signature(directory, top, git_dir, common, None)
             text, links = _drivers(top if top is not None else directory)
-            found = Inspection(_overrides(text), roots, common if git_jail.ENABLED else None)
+            if confined:
+                _refuse_optional_filters(directory, text)
+            found = Inspection(_overrides(text), roots, common if confined else None, confined)
             args = (top, git_dir, common, tuple(links))
             # Only what was read unchanged since before the probes is remembered.
             if before is not None and _signature(directory, top, git_dir, common, None) == before:
@@ -710,11 +766,14 @@ def recheck(directory: str | Path, before: Inspection | None) -> None:
     whose blocks run where no agent writes. Never raises."""
     if before is None or _cache.get() is not None:
         return
+    token = _confining.set(before.confined)
     try:
         appeared = sorted({entry.partition("=")[0] for entry in _overrides(_run_probe(_config_probe(directory)))}
                           - {entry.partition("=")[0] for entry in before.overrides})
     except (OSError, subprocess.SubprocessError):
         return
+    finally:
+        _confining.reset(token)
     if appeared:
         task_id, step_id = _attribution.get()
         logger.warning("git_safe: a repository-defined driver appeared while git ran in %s (task %s, step %s): %s",
@@ -737,7 +796,7 @@ async def recheck_async(process: asyncio.subprocess.Process) -> None:
     jail ended it; the caller drops its output."""
     target = getattr(process, "git_safe", None)
     if target is not None:
-        if not process.looper_killed:
+        if target[1] is not None and target[1].confined and not process.looper_killed:
             _refuse_jailed(target[0], process.returncode)
         await asyncio.to_thread(recheck, *target)
 
@@ -753,12 +812,15 @@ def run(directory: str | Path | None, *args: str, extra_env: Mapping[str, str] |
         raise ValueError("git_safe.run: env, cwd and shell are not accepted")
     inspection = check_repository(directory) if directory is not None else None
     command = _confined(directory, args, extra_env, inspection)
+    if command[0] != git_jail.SANDBOX_EXEC:
+        done = subprocess.run(command, env=environment(extra_env), **kwargs)
+        if directory is not None:
+            recheck(directory, inspection)
+        return done
     check = kwargs.pop("check", False)
     try:
         done = subprocess.run(command, env=environment(extra_env), **kwargs)
     except FileNotFoundError:
-        if command[0] != git_jail.SANDBOX_EXEC:
-            raise
         raise RepositoryRefused("sandbox_unavailable", directory or ".", "the macOS sandbox is missing") from None
     # ``subprocess.run``'s own timeout raises, so a SIGKILL seen here is not Looper's.
     _refuse_jailed(directory, done.returncode, done.stderr)
@@ -783,6 +845,7 @@ async def spawn(directory: str | Path, *args: str, extra_env: Mapping[str, str] 
         if command[0] != git_jail.SANDBOX_EXEC:
             raise
         raise RepositoryRefused("sandbox_unavailable", directory, "the macOS sandbox is missing") from None
-    _record_kills(process)
+    if command[0] == git_jail.SANDBOX_EXEC:
+        _record_kills(process)
     process.git_safe = (directory, inspection)  # for recheck_async, once the caller has the command's result
     return process

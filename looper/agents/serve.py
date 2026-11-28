@@ -865,6 +865,9 @@ async def _run_agent_system_watched(
                 await session_tools_settings.load()
                 from . import task_conversations_settings
                 await task_conversations_settings.load()
+                from . import git_confinement
+                await git_confinement.load()
+                await git_confinement.load_profile_denies(runtime_root, ops.path)
                 await admission.initialize()
                 await persona.load()
                 from .channels import down_alert_settings

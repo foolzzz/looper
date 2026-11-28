@@ -639,7 +639,7 @@ def test_a_repository_definition_of_a_user_level_filter_gets_the_users_back(repo
     upper = tmp_path / "upper.sh"
     upper.write_text("#!/bin/sh\ntr a-z A-Z\n")
     upper.chmod(0o755)
-    _global_config(tmp_path, monkeypatch, f'[filter "lfsish"]\n\tclean = {upper}\n')
+    _global_config(tmp_path, monkeypatch, f'[filter "lfsish"]\n\tclean = {upper}\n\trequired = true\n')
     plain(repo, "config", "filter.lfsish.clean", str(probe))  # the repository redefines it
     plain(repo, "config", "filter.lfsish.smudge", str(probe))
     plain(repo, "config", "filter.lfsish.required", "true")
