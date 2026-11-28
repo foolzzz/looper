@@ -599,6 +599,20 @@ class TaskManagerAgent:
         raise Refused(RefuseReason(reason.value),
                       task_manager_readback.notice(mismatches, task_manager_safety.VERIFIED_CLI_VERSION))
 
+    async def _prepare_turn(self) -> tuple[Mapping[str, Any], Any, Launch, SystemPrompt]:
+        """``prepare`` for a turn. A direct session of a worktree task is refused here too, after the directory check
+        (``task_manager_dirs.check``) that refuses it before any launch: the turn's ref guard and end-of-turn commit
+        were not reviewed for that combination."""
+        prepared = await self.prepare()
+        if self.mode == "direct" and prepared[0].get("workspace_mode") == "worktree":
+            task_manager_safety.record_refusal(task_manager_safety.Reason.WORKTREE_UNSUPPORTED, "turn")
+            await self.resident.stop(kill=True)
+            raise Refused(RefuseReason.WORKTREE_UNSUPPORTED,
+                          "The task Manager's direct mode does not run a task that works in its own worktree. Use the "
+                          "background (orchestrated) mode for it, or open the task in place on a repository.",
+                          task_manager_dirs.Kind.WORKSPACE_MODE)
+        return prepared
+
     async def turn(self, request: _Request) -> None:
         try:
             gate = await task_budget.gate(self.task_id)
@@ -612,10 +626,10 @@ class TaskManagerAgent:
         if gate is not None and gate.unknown_models:
             await activity.insert_activity(task_id=self.task_id, kind="error",
                 summary="Warning: task Manager cost is unknown for " + ", ".join(gate.unknown_models))
-        task, reopened, launch, prompt = await self.prepare()
+        task, reopened, launch, prompt = await self._prepare_turn()
         await self._verify(launch, reopened)
-        # A worktree task never gets here in direct mode: ``task_manager_dirs.check`` refuses it before any launch
-        # (``worktree_unsupported``), so the worktree conditions below are unreachable guards in v1.
+        # A worktree task never gets here in direct mode (``_prepare_turn``), so the worktree conditions below are
+        # unreachable in v1.
         # An in-place direct session writes the real checkout: record its branches and tags and settle the task branch
         # (a detached or moved HEAD refuses here, before the message is admitted).
         refs_before, task_branch = ((await task_manager_refs.begin_turn(task, reopened.work_dir, sink=request.sink, phase="turn"))
@@ -734,7 +748,7 @@ class TaskManagerAgent:
                         await request.sink.event(TaskManagerEvent.SESSION_FRESH,
                                                 {"reason": "resume_failed", "detail": str(exc)})
                         # Re-run all configuration and review gates before the one fresh attempt.
-                        task, reopened, launch, prompt = await self.prepare()
+                        task, reopened, launch, prompt = await self._prepare_turn()
                         await self._verify(launch, reopened)
                         await self._notice_skipped(request.sink, request.message_id)
                         continue
