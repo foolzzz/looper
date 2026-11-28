@@ -25,9 +25,9 @@ change is still listed, told apart by what Looper's own read of the ref files sh
 Snapshots cannot tell which of two turns on one repository changed a ref, so a turn whose time overlapped another
 task's turn there gets no command at all (``open_turn``, ``close_turn``). Nor is a command given that would write
 another unfinished task's branch, or any name that branch reads through before or after the turn when it is a symbolic
-ref (``_reads``), nor one that shares a command with a change to that branch. When such a branch cannot be followed (a
-refused ref file or directory, a chain through ``HEAD``, a hop outside branches and tags that git cannot read), the
-report has no command at all.
+ref (``_reads``), nor one that shares a command with a change to that branch. When such a branch cannot be followed (its
+ref file or a directory holding it is refused, or anything it reads through is not an existing branch that is no
+symbolic ref), the report has no command at all.
 """
 from __future__ import annotations
 
@@ -234,23 +234,22 @@ def _key(name: str) -> str:
 
 def _reads(snap: Snapshot, ref: str) -> tuple[set[str], bool]:
     """The keys of every name ``ref`` is or reads through in ``snap``, by any target git or a ref file gives (without
-    direct targets that includes the recorded end of the chain), and whether those are all of them: nothing is known
-    past a name outside ``refs/`` (``HEAD``) or a hop git could not read."""
+    direct targets that includes the recorded end of the chain), and whether those are all of them. That is known only
+    when every target is a branch that exists and is no symbolic ref: any other (another namespace, per-worktree ones
+    included, a root ref, a name outside ``refs/``, a missing or unread ref, a further link) may lead elsewhere in
+    another worktree or somewhere this snapshot does not show."""
     edges: dict[str, set[str]] = {}
     for links in (snap.hops, snap.symrefs, snap.spelled):
         for name, target in links.items():
             edges.setdefault(_key(name), set()).add(target)
-    found: set[str] = set()
-    queue, complete = [ref], True
+    found, queue, complete = {_key(ref)}, [ref], True
     while queue:
-        name = queue.pop()
-        if _key(name) in found:
-            continue
-        found.add(_key(name))
-        unread = (snap.gap is None and not name.startswith(COMPARED)
-                  and name not in snap.hops and name not in snap.outside)
-        complete = complete and name.startswith("refs/") and not unread
-        queue.extend(edges.get(_key(name), ()))
+        for target in edges.get(_key(queue.pop()), ()):
+            complete = (complete and target.startswith(HEADS) and target in snap.refs
+                        and not any(target in links for links in (snap.hops, snap.symrefs, snap.spelled)))
+            if _key(target) not in found:
+                found.add(_key(target))
+                queue.append(target)
     return found, complete
 
 

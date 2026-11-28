@@ -896,16 +896,20 @@ def test_a_chain_that_ties_a_change_to_another_tasks_branch_gets_no_command(repo
 
     report = run(repo, go, active=active, branch="other")
     assert [c.ref for c in report.changes] == ["refs/heads/a-outer", "refs/heads/apart", "refs/heads/leaf"]
-    tied = [c for c in report.changes if c.ref != "refs/heads/apart"]
-    assert [(c.restore, c.not_restorable) for c in tied] == [(None, refs.NotRestorable.OVERLAPPING_TURN)] * 2
+    # Behind a hop that is not a branch the other task's chain counts as unknown: even the untied branch loses its.
+    followed = through.startswith(refs.HEADS)
+    tied = [c for c in report.changes if not (followed and c.ref == "refs/heads/apart")]
+    assert [(c.restore, c.not_restorable) for c in tied] == [(None, refs.NotRestorable.OVERLAPPING_TURN)] * len(tied)
     assert [c.ref for c in report.info] == ["refs/heads/looper/task-two/bystander", step]
     assert [(c.restore, c.not_restorable) for c in report.info] == [(None, refs.NotRestorable.OTHER_TASK_BRANCH)] * 2
     assert report.needs_you
     # Following every command the report gives touches nothing of the other task's chain.
     left = _stored(repo)
     commands = [c.restore for c in (*report.changes, *report.info) if c.restore]
-    assert len(commands) == 1 and _run(repo, commands[0]).returncode == 0
-    del left["refs/heads/apart"]
+    assert len(commands) == followed
+    if followed:
+        assert _run(repo, commands[0]).returncode == 0
+        del left["refs/heads/apart"]
     assert _stored(repo) == left and left != before
 
 
@@ -971,10 +975,19 @@ OTHER_TASK_CHAINS = {
         lambda r: (_set(r, END, "first"), _set(r, "refs/heads/else", "second"),
                    _chain_of_step(r, "refs/remotes/o/h", END), _point(r, MID, "refs/remotes/o/h")),
         lambda r: _point(r, "refs/remotes/o/h", "refs/heads/else")),
+    # The two links spell the shared direct ref differently; where the disk ignores case both open one file.
+    "shared direct ref outside spelled in two cases": (
+        lambda r: (_set(r, "refs/remotes/o/h", "first"), _chain_of_step(r, "refs/remotes/O/H"),
+                   _point(r, MID, "refs/remotes/o/h")),
+        lambda r: _set(r, "refs/remotes/o/h", "second")),
     "link removed in the turn": (
         lambda r: (_set(r, END, "first"), _chain_of_step(r, END)),
         lambda r: (git(r, "symbolic-ref", "-d", STEP), _set(r, END, "second"))),
 }
+
+
+# Those whose every target, before and after the turn, is an existing branch that is no symbolic ref.
+FOLLOWED_CHAINS = ("end moved", "link made in the turn", "link removed in the turn")
 
 
 def _resolves(repo: Path, name: str) -> str:
@@ -1015,10 +1028,13 @@ def test_no_command_moves_what_another_tasks_symbolic_branch_resolves_to(repo, m
         _without_direct_targets(monkeypatch, "git_too_old")
     report = _report_with_task_two(repo, lambda: (turn(repo), _set(repo, ASIDE, "second")))
     _follow_every_command(repo, report)
-    # The control: a branch the other task does not read through keeps its command, and it works.
-    assert by_ref(report)[ASIDE].restore is not None and _resolves(repo, ASIDE) == _resolves(repo, "first")
+    # The control: while the chain is one step to an existing branch, a branch it does not read through keeps its
+    # command, and it works.
+    followed = scenario in FOLLOWED_CHAINS
+    assert (by_ref(report)[ASIDE].restore is not None) is followed
+    assert not followed or _resolves(repo, ASIDE) == _resolves(repo, "first")
     # What has no command stays a change that needs the operator, with the reason.
-    ordinary = [c for c in report.changes if c.ref != ASIDE]
+    ordinary = [c for c in report.changes if not (followed and c.ref == ASIDE)]
     assert all(c.restore is None and c.not_restorable is not None for c in ordinary)
     assert report.needs_you
     if direct_targets:
@@ -1081,6 +1097,68 @@ def test_a_refused_branch_of_another_task_leaves_no_command(repo, tmp_path, refu
     _follow_every_command(repo, report)
     assert [c.restore for c in (*report.changes, *report.info)] == [None] * (len(report.changes) + len(report.info))
     assert by_ref(report)[END].not_restorable is refs.NotRestorable.OVERLAPPING_TURN and report.needs_you
+
+
+# What another task's branch points at, and how that name is made. None of these is an existing branch that is no link.
+UNDETERMINED_TARGETS = {
+    "per-worktree ref": ("refs/worktree/x", lambda r, tree: _point(tree, "refs/worktree/x", END)),
+    "bisect ref": ("refs/bisect/x", lambda r, tree: _point(tree, "refs/bisect/x", END)),
+    "rewritten ref": ("refs/rewritten/x", lambda r, tree: _point(tree, "refs/rewritten/x", END)),
+    "per-worktree ref in another case": ("refs/WorkTree/x", lambda r, tree: _point(tree, "refs/worktree/x", END)),
+    "root ref": ("ORIG_HEAD", lambda r, tree: _set(r, "ORIG_HEAD", "first")),
+    "name outside refs": ("HEAD", lambda r, tree: None),
+    "missing branch": ("refs/heads/gone", lambda r, tree: None),
+    "missing ref elsewhere": ("refs/hidden/gone", lambda r, tree: None),
+    "remote-tracking ref": ("refs/remotes/o/h", lambda r, tree: _set(r, "refs/remotes/o/h", "first")),
+    "tag": ("refs/tags/v1", lambda r, tree: None),
+    "another namespace": ("refs/hidden/h", lambda r, tree: _set(r, "refs/hidden/h", "first")),
+    "further link": (MID, lambda r, tree: _point(r, MID, END)),
+}
+
+
+@pytest.mark.parametrize("direct_targets", [True, False])
+@pytest.mark.parametrize("kind", UNDETERMINED_TARGETS)
+def test_another_tasks_chain_to_anything_but_a_direct_branch_leaves_no_command(repo, tmp_path, monkeypatch, kind,
+                                                                              direct_targets):
+    _two_commits(repo)
+    _set(repo, END, "first")
+    _set(repo, ASIDE, "first")
+    tree = tmp_path / "tree"
+    git(repo, "worktree", "add", "-q", "--detach", str(tree))
+    target, make = UNDETERMINED_TARGETS[kind]
+    make(repo, tree)
+    _chain_of_step(repo, target)
+    theirs = _resolves(tree, STEP)
+    if not direct_targets:
+        _without_direct_targets(monkeypatch, "git_too_old")
+    report = _report_with_task_two(repo, lambda: (_set(repo, END, "second"), _set(repo, ASIDE, "second")))
+    for command in dict.fromkeys(c.restore for c in (*report.changes, *report.info) if c.restore):
+        _run(repo, command)
+        assert _resolves(tree, STEP) == theirs, command
+    assert [c.restore for c in (*report.changes, *report.info)] == [None] * (len(report.changes) + len(report.info))
+    assert report.needs_you
+    if direct_targets:
+        assert by_ref(report)[ASIDE].not_restorable is refs.NotRestorable.OVERLAPPING_TURN
+
+
+def test_a_direct_branch_of_another_task_leaves_the_other_commands(repo):
+    _two_commits(repo)
+    for name in (STEP, END, ASIDE):
+        _set(repo, name, "first")
+    report = _report_with_task_two(repo, lambda: (_set(repo, END, "second"), _set(repo, ASIDE, "second")))
+    assert [(c.ref, c.restore is not None) for c in report.changes] == [(ASIDE, True), (END, True)]
+
+
+def test_what_a_command_writes_is_matched_by_the_name_on_disk_not_the_name_shown(repo):
+    """A listed name has its format characters escaped; the branch another task reads through is still protected."""
+    _two_commits(repo)
+    end = "refs/heads/zero\u200bwidth"
+    _set(repo, end, "first")
+    _chain_of_step(repo, end)
+    report = _report_with_task_two(repo, lambda: _set(repo, end, "second"))
+    change, = report.changes
+    assert change.ref != end and change.restore is None
+    assert change.not_restorable is refs.NotRestorable.OVERLAPPING_TURN
 
 
 @pytest.mark.parametrize("hop", ["HEAD", "refs/hidden/h"])
