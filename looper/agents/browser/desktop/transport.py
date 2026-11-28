@@ -17,6 +17,7 @@ from __future__ import annotations
 import hmac
 import os
 import secrets
+import select
 import socket
 import struct
 import threading
@@ -151,9 +152,11 @@ class Endpoint:
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._bound = False
+        self._wake_r: int | None = None
+        self._wake_w: int | None = None
 
     def start(self) -> None:
-        if self._listen is not None or self._thread is not None:
+        if self._listen is not None or self._thread is not None or self._stop.is_set():
             raise TransportError("desktop endpoint already started")
         if not self.enabled:
             return
@@ -161,6 +164,9 @@ class Endpoint:
             raise TransportError("socket path is too long")
         if self.path.exists():
             raise TransportError("socket path already exists")
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        os.set_blocking(write_fd, False)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         _no_sigpipe(sock)
         created = False
@@ -169,26 +175,52 @@ class Endpoint:
             created = True
             os.chmod(self.path, 0o600)
             sock.listen(8)
+            sock.setblocking(False)
+            self._wake_r = read_fd
+            self._wake_w = write_fd
+            self._bound = True
+            self._listen = sock
+            self._thread = threading.Thread(target=self._accept, name="desktop-rpc")
+            self._thread.start()
         except Exception:
+            self._listen = None
+            self._thread = None
+            self._wake_r = None
+            self._wake_w = None
+            self._bound = False
             sock.close()
+            os.close(read_fd)
+            os.close(write_fd)
             if created and self.path.exists():
                 self.path.unlink()
             raise
-        self._bound = True
-        self._listen = sock
-        self._thread = threading.Thread(target=self._accept, name="desktop-rpc")
-        self._thread.start()
 
     def close(self) -> None:
+        """Stop the listener and drop its sessions.
+
+        Closing the listening socket does not interrupt a waiting accept on
+        every platform, so this writes the wake pipe first and joins. A thread
+        that is still alive is not closed: the socket and the session table
+        stay, and ``start`` keeps refusing until a later close finishes.
+        """
         self._stop.set()
+        self._wake_accept()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5)
+            if thread.is_alive():
+                raise TransportError("desktop listener is still running")
+        self._thread = None
         listen = self._listen
         self._listen = None
         if listen is not None:
             listen.close()
-        thread = self._thread
-        self._thread = None
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=5)
+        self._close_wake()
+        self._sessions.clear()
+        self._by_token.clear()
+        self._nonces.clear()
+        self.last_peer = None
+        self._stop.clear()
         self._unlink_if_bound()
 
     def __enter__(self) -> Endpoint:
@@ -200,18 +232,66 @@ class Endpoint:
 
     def _accept(self) -> None:
         listen = self._listen
+        wake = self._wake_r
         if listen is None:
             return
+        waiting = [listen] if wake is None else [listen, wake]
         while not self._stop.is_set():
             try:
+                readable, _, _ = select.select(waiting, [], [])
+            except (OSError, ValueError):
+                return
+            if wake is not None and wake in readable:
+                self._drain_wake()
+            if self._stop.is_set():
+                return
+            if listen not in readable:
+                continue
+            try:
                 conn, _ = listen.accept()
+            except BlockingIOError:
+                continue
             except OSError:
                 return
             _no_sigpipe(conn)
             try:
                 self._speak(conn)
+            except Exception as exc:
+                # One connection must not end the listener. The record is the
+                # log; the socket is closed below and the next accept proceeds.
+                self.log.add("bad_request", None, exc.__class__.__name__)
             finally:
                 conn.close()
+
+    def _wake_accept(self) -> None:
+        fd = self._wake_w
+        if fd is None:
+            return
+        try:
+            os.write(fd, b"\x00")
+        except OSError:
+            return
+
+    def _drain_wake(self) -> None:
+        fd = self._wake_r
+        if fd is None:
+            return
+        try:
+            while os.read(fd, 256):
+                pass
+        except OSError:
+            return
+
+    def _close_wake(self) -> None:
+        for name in ("_wake_r", "_wake_w"):
+            fd = getattr(self, name)
+            if fd is None:
+                continue
+            setattr(self, name, None)
+            try:
+                os.close(fd)
+            except OSError:
+                continue
 
     def _speak(self, conn: socket.socket) -> None:
         conn.settimeout(TIMEOUT_S["session.open"])

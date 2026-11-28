@@ -93,6 +93,25 @@ def test_a_short_nonce_is_rejected():
     assert exc.value.code == "bad_request"
 
 
+@pytest.mark.parametrize("kind", ([], {"name": "observe"}))
+def test_a_kind_that_is_not_a_string_is_rejected(kind):
+    with pytest.raises(ContractError) as exc:
+        parse_request(_call(kind=kind))
+    assert exc.value.code == "bad_request"
+
+
+def test_a_value_nested_too_deep_is_rejected():
+    body: dict = {}
+    cursor = body
+    for _ in range(2000):
+        nxt: dict = {}
+        cursor["n"] = nxt
+        cursor = nxt
+    with pytest.raises(ContractError) as exc:
+        dumps({"body": body})
+    assert exc.value.code == "bad_request"
+
+
 def test_an_oversize_payload_is_rejected_before_it_is_sent():
     payload = _call(body={"blob": "x" * MAX_FRAME_BYTES})
     with pytest.raises(ContractError) as exc:

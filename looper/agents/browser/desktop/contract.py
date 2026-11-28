@@ -178,7 +178,9 @@ def parse_request(value: object) -> Request:
             raise ContractError("version_mismatch", "version mismatch")
         raise ContractError("bad_request", "version")
     kind = value.get("kind")
-    if kind not in KINDS:
+    # A list or object is unhashable: membership against the kind set would
+    # raise TypeError and kill the caller. Reject the type first.
+    if not isinstance(kind, str) or kind not in KINDS:
         raise ContractError("bad_request", "unknown kind")
     nonce = value.get("nonce")
     if not isinstance(nonce, str) or _TOKEN.fullmatch(nonce) is None:
@@ -227,7 +229,7 @@ def parse_response(value: object) -> Response:
 def dumps(value: Mapping) -> bytes:
     try:
         raw = json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":"), sort_keys=True).encode("ascii")
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise ContractError("bad_request", "not encodable") from exc
     if len(raw) > MAX_FRAME_BYTES:
         raise ContractError("frame_too_large", "frame too large")

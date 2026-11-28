@@ -4,6 +4,7 @@ import os
 import socket
 import struct
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from looper.agents.browser.desktop.contract import (
     PROTOCOL_VERSION,
     dumps,
     loads,
+    parse_request,
     parse_response,
 )
 from looper.agents.browser.desktop.fake_driver import FakeDriver
@@ -25,6 +27,7 @@ from looper.agents.browser.desktop.transport import (
     DisconnectLog,
     Endpoint,
     PeerCredentials,
+    TransportError,
     read_frame,
     read_handshake,
     write_frame,
@@ -327,5 +330,167 @@ def test_a_timed_out_write_is_not_sent_again(monkeypatch):
         assert calls == ["act"]
     finally:
         release.set()
+        endpoint.close()
+        _unlink(path)
+
+
+def _nested(depth: int) -> dict:
+    body: dict = {}
+    cursor = body
+    for _ in range(depth):
+        nxt: dict = {}
+        cursor["n"] = nxt
+        cursor = nxt
+    return body
+
+
+class _DeepObserve:
+    def __init__(self) -> None:
+        self._inner = FakeDriver()
+        self.body = _nested(2000)
+
+    def handle(self, kind, body, session_id):
+        if kind == "observe":
+            return "ok", self.body
+        return self._inner.handle(kind, body, session_id)
+
+
+class _StillRunning:
+    def join(self, timeout: float | None = None) -> None:
+        return None
+
+    def is_alive(self) -> bool:
+        return True
+
+
+def _exchange(path: Path, payload: dict):
+    sock = _open(path)
+    try:
+        write_frame(sock, dumps(payload))
+        return parse_response(loads(read_frame(sock)))
+    finally:
+        sock.close()
+
+
+def test_a_later_call_succeeds_after_each_malformed_message():
+    path = _socket()
+    endpoint, _driver, log = _boot(path, driver=_DeepObserve())
+    try:
+        for kind in (["observe"], {"name": "observe"}):
+            response = _exchange(path, {
+                "body": {},
+                "kind": kind,
+                "nonce": "b" * 16,
+                "v": PROTOCOL_VERSION,
+            })
+            assert response.code == "bad_request"
+            assert DesktopClient(path).open_session().code == "ok"
+        client = DesktopClient(path)
+        assert client.open_session().code == "ok"
+        assert client.request("observe").code == "bad_request"
+        assert client.request("health").code == "ok"
+        assert log.records
+        assert all(record.reason == "bad_request" for record in log.records)
+    finally:
+        endpoint.close()
+        _unlink(path)
+
+
+def test_an_unexpected_error_on_one_connection_does_not_stop_the_listener(monkeypatch):
+    path = _socket()
+    endpoint, _driver, log = _boot(path)
+    real = parse_request
+
+    def blow(value):
+        if isinstance(value, dict) and value.get("nonce") == "u" * 16:
+            raise RuntimeError("boom")
+        return real(value)
+
+    monkeypatch.setattr("looper.agents.browser.desktop.transport.parse_request", blow)
+    try:
+        sock = _open(path)
+        try:
+            write_frame(sock, dumps({
+                "body": {},
+                "capability": "c" * 16,
+                "kind": "health",
+                "nonce": "u" * 16,
+                "session_id": "session-1",
+                "v": PROTOCOL_VERSION,
+            }))
+            with pytest.raises((EOFError, OSError)):
+                read_frame(sock)
+        finally:
+            sock.close()
+        assert [record.detail for record in log.records] == ["RuntimeError"]
+        assert DesktopClient(path).open_session().code == "ok"
+    finally:
+        endpoint.close()
+        _unlink(path)
+
+
+def test_close_leaves_no_listener_thread():
+    path = _socket()
+    endpoint, _driver, _log = _boot(path)
+    thread = endpoint._thread
+    assert thread is not None and thread.is_alive()
+    started = time.monotonic()
+    try:
+        endpoint.close()
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0
+        assert thread.is_alive() is False
+        assert endpoint._thread is None
+        assert not path.exists()
+        alive = [
+            item.name for item in threading.enumerate()
+            if item.is_alive() and item.name == "desktop-rpc"
+        ]
+        assert alive == []
+    finally:
+        _unlink(path)
+
+
+def test_close_then_start_serves_a_fresh_session():
+    path = _socket()
+    endpoint, _driver, _log = _boot(path)
+    try:
+        client = DesktopClient(path)
+        assert client.open_session().code == "ok"
+        old_session = client.session_id
+        old_capability = client.capability
+        endpoint.close()
+        assert endpoint._sessions == {}
+        assert not path.exists()
+        endpoint.start()
+        fresh = DesktopClient(path)
+        assert fresh.open_session().code == "ok"
+        stale = DesktopClient(path)
+        stale.session_id = old_session
+        stale.capability = old_capability
+        assert stale.request("health").code == "forbidden"
+        assert fresh.request("health").code == "ok"
+    finally:
+        endpoint.close()
+        _unlink(path)
+
+
+def test_a_listener_that_is_still_alive_is_not_closed():
+    path = _socket()
+    endpoint, _driver, _log = _boot(path)
+    real = endpoint._thread
+    try:
+        opened = DesktopClient(path).open_session()
+        assert opened.code == "ok"
+        endpoint._thread = _StillRunning()
+        with pytest.raises(TransportError, match="still running"):
+            endpoint.close()
+        assert path.exists()
+        assert endpoint._listen is not None
+        assert list(endpoint._sessions) == [opened.body["session_id"]]
+        with pytest.raises(TransportError):
+            endpoint.start()
+    finally:
+        endpoint._thread = real
         endpoint.close()
         _unlink(path)
