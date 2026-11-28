@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 BASE = "/tmp"
 # Claude Code 2.1.332: the longest ``<CLAUDE_CODE_TMPDIR>/claude-<uid>``, in bytes, its Bash children use.
 MAX_ROOT_BYTES = 44
+# Names tried before giving up: a name is short, so that the longest user id fits, and ``mkdir`` is exclusive.
+NAME_ATTEMPTS = 8
 ENV_NAME = "CLAUDE_CODE_TMPDIR"
 _OPEN = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -71,7 +73,7 @@ def create(*, uid: int | None = None, base: str = BASE) -> PrivateTmpdir:
     """A new, empty private temporary directory for one launch, or ``Unusable``."""
     uid = os.getuid() if uid is None else uid
     parent = f"{base}/lpr-{uid}"
-    name = secrets.token_hex(4)
+    name = secrets.token_hex(3)
     path = f"{parent}/{name}"
     root = f"{path}/claude-{uid}"
     if len(root.encode()) > MAX_ROOT_BYTES:
@@ -88,7 +90,15 @@ def create(*, uid: int | None = None, base: str = BASE) -> PrivateTmpdir:
         if made and os.fstat(parent_fd).st_uid == uid:
             os.fchmod(parent_fd, 0o700)  # whatever the umask took away
         _own_private(parent_fd, parent, uid)
-        os.mkdir(name, 0o700, dir_fd=parent_fd)  # exclusive: an existing entry is never adopted
+        for attempt in range(1, NAME_ATTEMPTS + 1):
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent_fd)  # exclusive: an existing entry is never adopted
+                break
+            except FileExistsError:
+                if attempt == NAME_ATTEMPTS:
+                    raise
+                name = secrets.token_hex(3)
+                path = f"{parent}/{name}"
         fd = os.open(name, _OPEN, dir_fd=parent_fd)
         try:
             os.fchmod(fd, 0o700)

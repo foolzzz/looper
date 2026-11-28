@@ -13,7 +13,7 @@ from looper.agents import task_manager_tmpdir as tmpdir
 
 def _root_bytes(base: str) -> int:
     uid = os.getuid()
-    return len(f"{base}/lpr-{uid}/{'0' * 8}/claude-{uid}".encode())
+    return len(f"{base}/lpr-{uid}/{'0' * 6}/claude-{uid}".encode())
 
 
 @pytest.fixture
@@ -48,15 +48,25 @@ def test_create_makes_two_private_levels_and_a_new_directory_each_time(base):
 
 def test_the_default_location_is_used_exactly_when_it_is_within_the_limit():
     assert tmpdir.MAX_ROOT_BYTES == 44
-    if _root_bytes(tmpdir.BASE) > 44:  # a user id of ten digits
-        with pytest.raises(tmpdir.Unusable, match="longer than 44 bytes"):
-            tmpdir.create()
-        return
     made = tmpdir.create()
     try:
         assert len(f"{made.path}/claude-{os.getuid()}".encode()) == _root_bytes(tmpdir.BASE)
     finally:
         made.remove()
+
+
+def test_the_longest_user_id_fits_the_default_location(monkeypatch):
+    uid = 2**32 - 2  # ten digits
+    # The directory this process makes is not that user's; ownership is tested below.
+    monkeypatch.setattr(tmpdir, "_own_private", lambda fd, path, uid: os.fstat(fd))
+    parent = Path(tmpdir.BASE) / f"lpr-{uid}"
+    made = tmpdir.create(uid=uid)
+    try:
+        assert len(f"{made.path}/claude-{uid}".encode()) == 44
+    finally:
+        made.remove()
+        parent.chmod(0o700)
+        parent.rmdir()
 
 
 def test_a_root_too_long_for_this_user_is_refused():
@@ -113,12 +123,21 @@ def test_a_parent_that_is_a_link_or_a_file_is_refused(base, kind):
 
 
 def test_an_existing_entry_is_never_adopted(base, monkeypatch):
-    monkeypatch.setattr(tmpdir.secrets, "token_hex", lambda n: "0" * 8)
+    monkeypatch.setattr(tmpdir.secrets, "token_hex", lambda n: "0" * 6)
     first = tmpdir.create(base=base)
     with pytest.raises(tmpdir.Unusable, match="FileExistsError"):
         tmpdir.create(base=base)
     assert os.path.isdir(first.path)
     first.remove()
+
+
+def test_a_name_collision_is_retried_with_another_name(base, monkeypatch):
+    names = iter(["0" * 6, "0" * 6, "1" * 6])
+    monkeypatch.setattr(tmpdir.secrets, "token_hex", lambda n: next(names))
+    first, second = tmpdir.create(base=base), tmpdir.create(base=base)
+    assert [Path(made.path).name for made in (first, second)] == ["0" * 6, "1" * 6]
+    first.remove()
+    second.remove()
 
 
 def test_remove_deletes_the_directory_without_following_links_out_of_it(base):
