@@ -4580,6 +4580,19 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   the history as stored. Lazy fetches from a promisor remote are off
   (`GIT_NO_LAZY_FETCH=1`): in a partial clone, objects not yet fetched are
   reported missing by Looper's git calls instead of being fetched.
+  The helper also refuses (`repository_extension`) a repository, or a
+  checked-out submodule, whose own configuration sets a repository format
+  extension (`extensions.*`) that is not on the accepted list, or gives a listed
+  one another value: `refStorage` (`files` or `reftable`), `objectFormat`
+  (`sha1` or `sha256`), `worktreeConfig`, `preciousObjects`,
+  `relativeWorktrees` (booleans) and `partialClone` (a plain remote name).
+  Everything else is refused, `noop`, `noop-v1`, `compatObjectFormat`,
+  `submodulePathConfig` and extensions a later git adds included. The user's and
+  the system's configuration are not judged. The message names the key, never
+  its value. A direct session's turn and a Worker step are refused for it as for
+  the reasons below, and it is listed in "needs you". Where the installed git
+  itself cannot open the repository because of an extension, git's own failure
+  is what is reported.
   The helper also refuses a repository whose git directory holds, at one of the
   places listed below, a symbolic link, a hard link or a symbolic ref it does
   not accept (`ref_symlink`, `ref_hardlink`, `ref_symref_target`,
