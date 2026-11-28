@@ -4591,9 +4591,11 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
     `reftable` trees, for each entry of `worktrees/` the entry itself and its
     `HEAD`, `refs`, `logs`, `gitdir` and `commondir`, and the `logs`,
     `logs/HEAD` and `logs/refs` entries. The root refs and the files under
-    `refs` are read for a symbolic ref's target; the `HEAD` of each entry of
-    `worktrees/` only for a command that can read other worktrees (one that can
-    write refs, `worktree` or `--all`). A
+    `refs` are read for a symbolic ref's target. Only for a command that can
+    read other worktrees (one that can write refs, `worktree` or `--all`), the
+    `HEAD` of each entry of `worktrees/` is read too, and that entry's
+    `reftable` and the files in it are checked for links (a reftable repository
+    keeps the worktree's `HEAD` there). A
     command that can write refs also has this worktree's whole `logs` tree
     checked, and every component of the shared reflogs of `HEAD`'s branch and of the refs its arguments may name
     (all of them for `fetch`, `pull`, `remote` and `--stdin`).
@@ -4602,7 +4604,7 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
     direct turn and of each Worker step, before a command that reads reflogs
     (an argument containing `@{`, `-g`, `--reflog`, `--walk-reflogs`, `reflog`
     or `stash`) or names another worktree's ref (an argument containing
-    `worktrees/` that is not an absolute path), and when the process first
+    `worktrees/`, in any case, that is not an absolute path), and when the process first
     judges a repository (and again, after a refusal, until a walk that no
     refusal overlapped passes).
 
