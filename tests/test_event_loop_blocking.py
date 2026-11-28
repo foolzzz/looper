@@ -1,6 +1,6 @@
 """Blocking work that used to run on the event-loop thread stays off it.
 
-A stand-in sleeps inside the real process start. A callback scheduled
+A stand-in sleeps inside the real call (process start, or the managed-settings read). A callback scheduled
 before that call records when the loop could run it. The sleep is long enough that a synchronous call on the
 loop misses the deadline, and short enough that the test does not wait on the loop watchdog's own threshold.
 """
@@ -10,9 +10,12 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from looper.agents import processor
 from looper.agents.channels import lark_cli
 from looper.agents.channels.lark_cli import LarkCliError
 from looper.agents.channels.lark_transport import CliTransport
@@ -81,6 +84,33 @@ def test_lark_event_consumer_spawn_does_not_block_the_loop(monkeypatch: pytest.M
                 await anext(stream)
         finally:
             await stream.aclose()
+
+    async def main() -> None:
+        blocked = await _loop_blocked_ms(call())
+        assert blocked < _LIMIT_MS, f"event loop blocked for {blocked:.0f} ms"
+
+    asyncio.run(main())
+
+
+def test_managed_hooks_read_does_not_block_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = Path.read_text
+    slept = False
+
+    def slow(self: Path, *args: object, **kwargs: object) -> str:
+        nonlocal slept
+        if self.name == "managed-settings.json":
+            if not slept:
+                slept = True
+                time.sleep(_SLEEP_S)
+            raise FileNotFoundError(self)
+        return original(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", slow)
+    settings = SimpleNamespace(profile=SimpleNamespace(runtime=SimpleNamespace(type="claude-code")))
+
+    async def call() -> None:
+        assert await processor._read_managed_hooks(settings) is None
+        assert slept
 
     async def main() -> None:
         blocked = await _loop_blocked_ms(call())
