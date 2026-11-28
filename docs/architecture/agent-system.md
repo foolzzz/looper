@@ -649,7 +649,9 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   preferences, standing rules and background facts (`about`) — with relative-path, heading and line citations.
   Inline `[kind:: fact]` bullets compile under `About:`; `person`, `decision`, `commitment`, `request` and
   `deadline` remain under `Standing rules:`, while `preference` and `habit` remain under `Communication:`.
-  Superseded and deleted entries, frontmatter and fenced code are excluded; unknown kinds are skipped;
+  An inline bullet that also carries `[share:: hook]` (exact, case-sensitive) is shared with local sessions; the
+  field never reaches compiled text. Superseded and deleted entries, frontmatter and fenced code are excluded;
+  unknown kinds are skipped;
   backticks are normalized. Duplicate single-value fields fail compilation. The text stays within 1500 Unicode
   characters, dropping lower-priority fields first (`About:` before `Standing rules:`) and truncating a remaining
   oversized value with `…`. Profiles without facts keep exactly the same compiled text.
@@ -665,12 +667,19 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   otherwise it is its own resident section before Projects. Shared and API-client turns never receive private
   profile text in stable-state removal lines either. This does not erase profile text already present in a
   shared resident session's history.
-  `looper profile show [--runtime-root …] [--config …]` reads the same file with the same compiler and prints
-  exactly the resident section's body, with no added newline, whether injection is on or off. It makes no model
-  call or schema/cache write. Its worker bounds its database and settings reads to 0.7 seconds after its imports, and the parent waits at most 4.5 seconds for the worker to exit;
+  `looper profile show [--runtime-root …] [--config …]` reads the same file with the same compiler, validates the
+  whole note, and prints only the active inline entries marked `[share:: hook]`, under the same 1500-character
+  cap, with no added newline, whether injection is on or off. Heading fields, plain rules and unmarked entries
+  stay out of this output and remain in the Manager's profile. After upgrading, an installation whose profile note
+  marks no entry gets empty output from the SessionStart hook and from `looper profile show`, and
+  `looper claude-code status` prints `Looper: not answering (profile unavailable or empty (check
+  knowledge_vault.profile_source, database settings and that entries carry [share:: hook]))` (exit 1 when the hook
+  is installed); the Manager's resident profile, `profile.get`, the dashboard, Lark and Telegram are unchanged.
+  The command makes no model call or schema/cache write. Its worker bounds its database and settings reads to 0.7
+  seconds after its imports, and the parent waits at most 4.5 seconds for the worker to exit;
   missing settings, an unavailable database, an invalid profile or timeout prints nothing and exits 0.
   Output is bounded by the compiler's 1500-character cap (at most 6000 UTF-8 bytes).
-  `looper claude-code profile` prints the same text for the operator's own Claude Code
+  `looper claude-code profile` prints that shared subset for the operator's own Claude Code
   ([session-start hook](#the-operators-own-claude-code-profile-at-session-start)). Lark and Telegram share the
   Manager path and need no new configuration command. Real-model evaluation remains pending maintainer approval.
   See the [operator profile RFC](rfcs/operator-profile-v0.zh-CN.md) for the original compiler design.
@@ -1000,8 +1009,14 @@ them.
   Hooks are not pinned: v1 injects no Looper hook. The settings file is named by the SHA-256 of its
   content and is part of the launch signature, so a change in any pinned value, the network
   allowlist or the read deny list restarts the session.
-- **Write scope.** The task directory and the sandbox's temporary directory; `.git/objects/info`, `.git/hooks`,
-  `.git/config`, `.git/info` and `.git/modules` of the task directory are write-denied.
+- **Write scope.** The task directory and the session's temporary directory, which is private to the launch
+  (`task_manager_tmpdir`: `CLAUDE_CODE_TMPDIR` is a new 0700 directory under `/tmp/lpr-<uid>`, owner-checked and
+  removed when the session ends; a path the CLI would not accept, or a directory that is not private, refuses the
+  launch with `private_tmpdir_unusable`). `.git/objects/info`, `.git/hooks`, `.git/config`, `.git/info` and
+  `.git/modules` of the task directory are write-denied, and so are the sandbox runtime's fixed shared paths
+  (`shared_write_roots`). The readback refuses a write set that holds anything else besides device files, or the
+  temporary root shared by the user's Claude Code sessions. `evals/prompt_regression/task_manager_write_probe.py`
+  checks the same boundary with commands run inside a session.
 - **Read deny list.** `read_deny_paths()`: credential directories and files of the operator (`~/.ssh`,
   `~/.aws`, `~/.gnupg`, `~/.docker`, `~/.kube`, `~/.azure`, `.netrc`, `.git-credentials`, `.npmrc`,
   `.pypirc`, ..., credential stores under `~/.config`), the login keychain, the whole Claude
@@ -1087,6 +1102,45 @@ them.
   `ref_report` and the `refs_unreadable` notice carry the turn's `message_id`.
   Every git call goes through `git_safe`; the real-CLI rows are `tests/test_task_manager_refs_probe.py`.
 
+**Project instructions and editing.** A direct session's fixed instructions
+(`task_manager_brief.instructions`) say what its sandbox allows: Bash is its only built-in
+tool (`BUILTIN_TOOLS`, the one switch for the wording), files are read and searched through Bash,
+changed with `looper-edit replace` or `looper-edit patch` (`looper/file_edit.py`, which changes
+only files inside the directory it runs in and uses an empty `old` only to create a missing file),
+shell writes stay in the task directory (not `.git/hooks`, `.git/config`, `.git/info`,
+`.git/modules` or `.git/objects/info`; the sentence and the sandbox share
+`task_manager_sandbox.GIT_DENY_WRITE_PARTS`) and `$TMPDIR`, some locations outside the task
+directory (credentials, agent settings) cannot be read, the network reaches only the project's
+allowed domains, `looper task` and Go command-line tools such as `gh` do not work, and pushing is
+the user's. The text does not
+promise that Looper explains a denial: only the network allowlist's denials are explained (#1873).
+`looper-edit` is on the session's `PATH` through a private directory under the operator's cache
+(`task_manager_edit.edit_bin`: one symlink to the console script next to the interpreter, never
+under the runtime root, the task directory or any other place the sandbox can write; a missing console script fails the
+launch). The orchestrated session's instructions are unchanged. Because a direct session loads
+user settings only, Claude Code no longer reads the project's `CLAUDE.md` files as memory;
+Looper reads `CLAUDE.md`, `CLAUDE.local.md` and `AGENTS.md` from the task directory's root
+(`task_manager_project_instructions`: never parents or nested directories; each file is read through
+`safe_read` with the task directory as the boundary, so only a regular file with no other hard link,
+inside the directory and in no other repository below it, opened from a directory descriptor with no
+symlink at any component; a symlink is followed only to a file with one of those three names; 32 KiB
+per file and 64 KiB in all with a truncation line (the caps count the written-out size), strict
+UTF-8, control and format characters (NUL, ESC, zero-width, bidirectional, the tag block) written
+out as `\uXXXX`, `@` text and imports kept as written) and appends them after the brief, each in an
+`untrusted` fence with
+source `project_instructions`, between a lead and a closing line that say they are not the
+user's requests. They are read on every launch and resume, so an edit takes effect from the
+next turn (the prompt hash in the launch signature changes and the session resumes). Project
+skills, commands and nested `CLAUDE.md` files are not available to a direct session. A file that
+exists but was not read is reported to the user as a `sandbox_notice` with notice
+`project_instructions_skipped` and a code-written `detail` (`<file>: <reason>`, sorted), once for
+each change of the skipped set. It is sent once the turn is admitted, after the readback and the
+task-branch check, so a turn either of them refuses does not use it up. The reason is a
+`safe_read.Skip` (`outside`, `other_repository`,
+`not_an_instruction_file`, `symlink`, `hard_linked`, `not_regular`, `io_error`), `not_utf8`, or
+`budget_exhausted` (the 64 KiB total is already spent);
+the notice is a stored conversation event and never part of a model's input.
+
 Directory checks. A direct session starts only for an in-place task whose directory is the root of its own non-bare git repository. A worktree task (`workspace_mode` worktree), a linked worktree, or a submodule (`.git` is a file or a symlink) is refused with `worktree_unsupported`: v1 has no direct mode for a worktree task, and orchestrated mode is unchanged, so the commit-per-turn of worktree tasks (#1848) is not reached in direct mode. The operator's home is `workspace_is_home`. A system directory (`/`, or `/System`, `/Library`, `/usr`, `/bin`, `/sbin`, `/etc`, `/private/etc`, `/dev`, `/Applications`, `/cores`, and anything under those) is `workspace_in_system_dir`. A directory that is, or contains, trusted configuration (credentials, the operator's configuration, the Claude configuration directory, the runtime root, and the ops file) is `workspace_contains_trusted_config`. A subdirectory, a bare repository, or a directory that is not a git repository is `workspace_not_repo_root`. A directory that equals, contains, or is inside another live direct session is `workspace_overlaps_session`. Comparisons use the device and inode of the resolved directory, so two spellings of one directory are the same directory. One directory has one lock, `task-manager-locks/<device>-<inode>.lock` under the runtime root (the directory is mode 0700, the file mode 0600, and the file is never deleted). A second session that finds the lock held gets the same refusal and names the holder. The resident's stop releases the lock. After that lock is taken, still inside admission and before the resident starts, the directory that was opened by path must have the same device and inode as both the checked directory and the directory the lock was actually taken on, and the whole check, including the overlap check, runs again. So a parent directory and a child directory that both passed the earlier check cannot both start, and a directory renamed or replaced in between is refused with `workspace_unavailable` (`kind` `changed_after_check`). An OS error during the checks or the lock (the directory is gone, a permission or I/O error) is the same typed refusal. At `inspect`, a path with no repository (missing, a plain file, an empty directory) is `workspace_not_repo_root` / `not_git` (a subdirectory of a repository stays `subdirectory`, a bare repository `bare`); `not_a_directory` is used only when, at lock time, the directory is gone or no longer a directory, and `io_error` covers a symlink loop, a permission or I/O error, or a runtime root that cannot hold the lock directory), never a generic turn failure, and admission does not report started. The refusal result carries `kind` as a typed field. The checks and the lock run in a worker thread. The session is started from the path, so a same-user writer swapping the path or its `.git` from the identity comparison inside admission until the spawn is not detected (a documented residual risk, outside the v1 threat model). The lock is per runtime root and per exact directory: two Looper processes with different runtime roots, or a parent and a child directory across processes, are not serialized, and a machine-wide lock is not built. The runtime root must be on a local filesystem. The lock descriptor is close-on-exec. If the Looper process dies while the Claude process is still alive, the kernel releases the lock when the Looper process exits, which can be before that Claude process exits. That early release is accepted for v1. These checks run only while `tasks.conversations.manager_answers` is on, which defaults off.
 
 Readback. A direct session does not trust that Claude Code applied what Looper injected: before the user message
@@ -1111,9 +1165,10 @@ model, but it does not wait for Looper, so a tool can run before Looper has read
 from starting. The refusal text is generated by code and never carries an environment value, a policy's content or an MCP server's
 command line. The positive tool list (`system/init.tools`) exists only after the first turn, so before it the check
 runs on the negative list; `mcp_status` returns only `type`, `command`, `args` and `url`, so `env` and `cwd` are
-covered by the resolver-side fingerprint only. The control subtypes are an undocumented protocol of the CLI, covered
-by the opt-in upgrade probe (`tests/test_task_manager_readback_probe.py`), which must be rerun, and
-`KNOWN_BUILTIN_TOOLS` updated, before `VERIFIED_CLI_VERSION` changes. The readback does not guarantee the network
+covered by the resolver-side fingerprint only. The control subtypes are an undocumented protocol of the CLI: a CLI
+version change reruns the opt-in readback probe (`tests/test_task_manager_readback_probe.py`) and the write probe (P19
+in `tests/test_task_manager_sandbox_probe.py`), and updates `KNOWN_BUILTIN_TOOLS`, before `VERIFIED_CLI_VERSION`
+changes. The readback does not guarantee the network
 allowlist: the hostile-configuration probe does.
 
 `tasks.managers.max_resident` defaults to 6 (1–20). Admission can reclaim the least
@@ -1889,7 +1944,8 @@ runs without the shared leader; OMP 18.4.3).
 ### The operator's own Claude Code: profile at session start
 
 `looper claude-code profile` reuses `looper profile show` and the Manager's single compiler; it reads the
-configured vault note locally through the database, without an HTTP request, model call or cache write.
+configured vault note locally through the database, without an HTTP request, model call or cache write, and
+keeps only entries marked `[share:: hook]` (the rest stays available on demand through `vault_read`).
 `--hook` returns SessionStart JSON whose `additionalContext` is that same text, capped at 3000 characters.
 The shared reader gives its worker 4.5 seconds in total, including imports (the hook itself is cut off at 5 seconds); an unavailable or empty profile,
 errors and timeouts produce no stdout or stderr and exit 0. A stopped HTTP server alone does not prevent a read.
@@ -2134,11 +2190,23 @@ Every way Looper ends an agent goes through `looper/agents/proc_tree.py`:
   pool that has stopped still answers a Planner's `KILL_WORK` at once
   (`killed: false`), so a shutdown does not grow with the number of running
   steps (with 3 tasks and 12 steps it took about 1 s on the real path). A
-  stop that cancels a message loop cancels it again every `RECANCEL_SEC`
-  (5 s) while it runs on (`supervisor.cancel_and_wait`): Python 3.11's
-  `asyncio.wait_for` drops a cancellation that arrives as what it waits for
-  completes, and the loop then waits for its next message for good. The
-  bus's request-reply does not use it. The whole shutdown has
+  stop that cancels a message loop waits it out, and cancels it again while
+  it keeps running. A task that is already cancelling is left for one
+  interval before another cancel, so the cleanup the first cancel started
+  can finish that interval. A service stop uses `SERVICE_STOP_AGAIN_SEC`
+  (1 s). A stop that is reaping a process uses `RECANCEL_SEC` (5 s):
+  consults, scheduler background jobs, worker runs, runner starts, the task
+  router's loop, task-manager runs, wait checks, and the fleet's idle close.
+  `supervisor.cancel_and_wait` is that wait. Python 3.11's `asyncio.wait_for`
+  drops a cancellation that arrives as what it waits for completes, and the
+  loop then waits for its next message for good. The bus's request-reply
+  waits on its own. Those reap intervals run one after another. With one
+  runner kind the process-class ones add up to 40 s (eight times 5 s), and
+  to 45 s when a second runner kind stops in the same loop. About twenty-five
+  service stops add a second each, and ending a worker's process adds its
+  3 s SIGTERM grace. That is past the shutdown deadline below, so a
+  worst-case shutdown exits at the deadline and the next start reaps what
+  is left. The whole shutdown has
   `SHUTDOWN_DEADLINE_SEC` (15 s, under the installed service's 30 s before SIGKILL): past
   it the server logs `the shutdown did not finish within 15 s` and exits with
   code 1, and a second SIGINT or SIGTERM during the shutdown exits at once the
@@ -4510,6 +4578,15 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   `tests/test_git_safe.py` fails on a direct `git` call elsewhere
   in `looper/`, except for Looper's own checkout, a fresh clone, and the
   knowledge vault, each listed there with its reason.
+- **Git's output stays inside.** Git's messages can quote file content that
+  Looper does not control. A git command that
+  fails in a task, step or worktree directory, or in a repository a project move
+  repairs, is reported only as its subcommand and exit code
+  (`git_safe.GitFailure`, for example `git_failed:merge-tree (exit 128)`): in
+  errors, a step workspace's `detail`, activity, review gates, the Planner's
+  messages, the reported-files check, API answers and the service log. None of
+  git's stderr or stdout goes with it. A successful project move repair reports
+  an empty `output`. To see what git said, run the command in the repository.
 - **Kept and removed.** A step that a replan drops, from a decision or a change
   to the task, loses its worktree and branch at once. A completed task's
   worktrees and branches are removed.

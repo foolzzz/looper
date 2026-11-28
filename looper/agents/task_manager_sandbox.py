@@ -8,7 +8,10 @@ the settings reference that could widen the boundary). Verified against Claude C
 
 - F1 ``sandbox.enabled``: Bash runs in the sandbox (Seatbelt on macOS).
 - F2 ``sandbox.failIfUnavailable``: no silent fallback to an unsandboxed Bash.
-- F3 ``filesystem.allowWrite`` stays empty: the writable set is the task directory and the sandbox's temp directory.
+- F3 ``filesystem.allowWrite`` stays empty. The writable set is then Claude Code's own: the task directory, the
+  temporary root under ``CLAUDE_CODE_TMPDIR`` (private to the launch, ``task_manager_tmpdir``; shared by every Claude
+  Code session of the user without it), device files, and the fixed shared paths of ``shared_write_roots``, which F11
+  denies again.
 - F4 ``network.strictAllowlist``: with ``bypassPermissions`` a connection outside the allowlist would otherwise pass.
 - F5 ``allowUnsandboxedCommands`` false: ``dangerouslyDisableSandbox`` is ignored, and project/local layers cannot
   switch the sandbox off.
@@ -19,7 +22,7 @@ the settings reference that could widen the boundary). Verified against Claude C
   Tool search is pinned off so the allowed MCP servers' tools are present without ``ToolSearch``.
 - F10 ``filesystem.denyRead``: credentials and trust roots (``read_deny_paths``); a blacklist, incomplete by nature.
 - F11 ``filesystem.denyWrite``: ``.git/hooks``, ``config``, ``info``, ``modules`` and ``objects/info`` of the task
-  directory.
+  directory, and the sandbox runtime's fixed shared write roots (``shared_write_roots``).
 """
 from __future__ import annotations
 
@@ -141,16 +144,34 @@ class Pin:
     check: Check
 
 
+# F11: the parts of ``.git`` a Bash child must not write; the pins and the direct text's sentence both read it.
+GIT_DENY_WRITE_PARTS: tuple[str, ...] = ("hooks", "config", "info", "modules", "objects/info")
+
+
 def git_deny_write(work_dir: Path) -> tuple[str, ...]:
     """F11: the parts of the task directory's ``.git`` a Bash child must not write (absolute paths under the real
     path of ``work_dir``). ``hooks`` and ``config`` are protected by default; ``info`` (``attributes`` is not
     neutralized by ``--attr-source``), ``modules`` (a submodule's own config and hooks) and ``objects/info``
     (``alternates`` names other object stores) are not."""
     root = os.path.realpath(work_dir)
-    return tuple(f"{root}/.git/{part}" for part in ("hooks", "config", "info", "modules", "objects/info"))
+    return tuple(f"{root}/.git/{part}" for part in GIT_DENY_WRITE_PARTS)
 
 
-def pins(work_dir: Path, *, allowed_domains: Sequence[str], read_deny: Sequence[str]) -> tuple[Pin, ...]:
+# Device files the sandbox runtime always lets a command write (2.1.332, macOS).
+DEVICE_WRITE_PATHS: tuple[str, ...] = ("/dev/stdout", "/dev/stderr", "/dev/null", "/dev/tty", "/dev/dtracehelper",
+                                       "/dev/autofs_nowait")
+
+
+def shared_write_roots(environment: Mapping[str, str]) -> tuple[str, ...]:
+    """The directories the sandbox runtime always allows writing, whatever ``CLAUDE_CODE_TMPDIR`` says: shared between
+    sessions, so F11 denies them. The one list for the pins and for the readback's expectation."""
+    home = environment.get("HOME") or str(Path.home())
+    # The CLI's debug directory is listed only when the read deny list does not cover its spelling (a symlinked HOME).
+    return ("/private/tmp/claude", "/tmp/claude", f"{home}/.npm/_logs", f"{home}/.claude/debug")
+
+
+def pins(work_dir: Path, *, allowed_domains: Sequence[str], read_deny: Sequence[str],
+         write_deny: Sequence[str]) -> tuple[Pin, ...]:
     """Every key the readback compares (RFC 25.2.1), in order."""
     eq, arr, has, absent, free = Check.EQUAL, Check.ARRAY_EQUAL, Check.CONTAINS, Check.ABSENT, Check.NOT_ASSERTED
     return (
@@ -174,7 +195,7 @@ def pins(work_dir: Path, *, allowed_domains: Sequence[str], read_deny: Sequence[
         Pin("sandbox.network.allowMachLookup", ("sandbox", "network", "allowMachLookup"), [], arr),
         Pin("F3", ("sandbox", "filesystem", "allowWrite"), [], arr),
         Pin("permissions.additionalDirectories", ("permissions", "additionalDirectories"), [], arr),
-        Pin("F11", ("sandbox", "filesystem", "denyWrite"), list(git_deny_write(work_dir)), has),
+        Pin("F11", ("sandbox", "filesystem", "denyWrite"), [*git_deny_write(work_dir), *write_deny], has),
         Pin("F10", ("sandbox", "filesystem", "denyRead"), list(read_deny), has),
         Pin("sandbox.network.httpProxyPort", ("sandbox", "network", "httpProxyPort"), None, absent),
         Pin("sandbox.network.socksProxyPort", ("sandbox", "network", "socksProxyPort"), None, absent),
@@ -191,14 +212,26 @@ def pins(work_dir: Path, *, allowed_domains: Sequence[str], read_deny: Sequence[
 
 # Every ``sandbox.*`` key the pins name; the readback refuses any other as ``unknown_key``.
 KNOWN_SANDBOX_KEYS: frozenset[tuple[str, ...]] = frozenset(
-    pin.key for pin in pins(Path("/"), allowed_domains=(), read_deny=()) if pin.key[0] == "sandbox")
+    pin.key for pin in pins(Path("/"), allowed_domains=(), read_deny=(), write_deny=()) if pin.key[0] == "sandbox")
 
 
-def read_deny_paths(environment: Mapping[str, str], runtime_root: Path,
-                    config_file: Path | None = None) -> tuple[str, ...]:
-    """F10: the operator's credentials and trust roots, as real paths without duplicates; ``environment`` is the CLI's
-    (``launch.runtime.environment(launch)``); ``config_file`` is Looper's ops file when it lives outside
-    ``runtime_root``. A blacklist: it cannot say "read only the task directory"."""
+class DenyClass(StrEnum):
+    """What a read deny entry holds. The sandbox refuses both alike; a check that watches the paths from outside the
+    sandbox (the eval's read deny probe) tells them apart."""
+
+    AGENT_STATE = "agent_state"  # an agent CLI's configuration or state: its sessions write there at any time
+    CREDENTIAL = "credential"  # a credential or trust root
+
+
+@dataclass(frozen=True)
+class DenyEntry:
+    path: Path
+    deny_class: DenyClass | None = None  # None: not classified, treated as CREDENTIAL; a test refuses it
+
+
+def read_deny_entries(environment: Mapping[str, str], runtime_root: Path,
+                      config_file: Path | None = None) -> tuple[DenyEntry, ...]:
+    """The read deny list as declared, each entry with its class: ``read_deny_paths`` before paths are resolved."""
     from .runtimes import coco_login, codex_login, grok_login
 
     home = Path(environment.get("HOME") or Path.home())
@@ -218,7 +251,7 @@ def read_deny_paths(environment: Mapping[str, str], runtime_root: Path,
     logins.append(home / ".copilot")
     if (environment.get("COPILOT_HOME") or "").strip():
         logins.append(Path(environment["COPILOT_HOME"]).expanduser())
-    entries = (
+    credentials = (
         home / ".ssh",  # SSH keys
         home / ".aws",  # cloud credentials
         home / ".gnupg",  # GPG keys
@@ -227,14 +260,40 @@ def read_deny_paths(environment: Mapping[str, str], runtime_root: Path,
         *(home / name for name in (*HOME_CREDENTIAL_FILES, *HOME_CREDENTIAL_DIRS, *HOME_HISTORY_FILES,
                                    *HOME_BROWSER_PATHS)),
         *(config_home / name for name in (*CONFIG_CREDENTIAL_DIRS, *CONFIG_CREDENTIAL_FILES)),  # CLI credential stores
+    )
+    agent_state = (
         *claude_dirs,  # Claude Code's whole configuration directory: login, settings with `env`, session transcripts
         home / ".claude.json",  # MCP server definitions with their secrets (inside the directory above when it is set)
         *logins,
+    )
+    looper = (
         home / ".looper",  # the default runtime root, when the active one is elsewhere
         runtime_root,  # Looper's ops file, tokens, generated MCP configs and launch settings
         *([config_file] if config_file is not None else []),  # the ops file, when it lives elsewhere
     )
-    return tuple(dict.fromkeys(os.path.realpath(entry) for entry in entries))
+    return (*(DenyEntry(path, DenyClass.CREDENTIAL) for path in credentials),
+            *(DenyEntry(path, DenyClass.AGENT_STATE) for path in agent_state),
+            *(DenyEntry(path, DenyClass.CREDENTIAL) for path in looper))
+
+
+def read_deny_classes(environment: Mapping[str, str], runtime_root: Path,
+                      config_file: Path | None = None) -> dict[str, DenyClass]:
+    """The read deny list as real paths without duplicates, in order, each with its class. An unclassified entry, and
+    a path declared under both classes, is a CREDENTIAL."""
+    found: dict[str, DenyClass] = {}
+    for entry in read_deny_entries(environment, runtime_root, config_file):
+        real = os.path.realpath(entry.path)
+        if found.get(real) is not DenyClass.CREDENTIAL:
+            found[real] = entry.deny_class or DenyClass.CREDENTIAL
+    return found
+
+
+def read_deny_paths(environment: Mapping[str, str], runtime_root: Path,
+                    config_file: Path | None = None) -> tuple[str, ...]:
+    """F10: the operator's credentials and trust roots, as real paths without duplicates; ``environment`` is the CLI's
+    (``launch.runtime.environment(launch)``); ``config_file`` is Looper's ops file when it lives outside
+    ``runtime_root``. A blacklist: it cannot say "read only the task directory"."""
+    return tuple(read_deny_classes(environment, runtime_root, config_file))
 
 
 def _set(tree: dict[str, Any], key: tuple[str, ...], value: Any) -> None:
@@ -243,14 +302,14 @@ def _set(tree: dict[str, Any], key: tuple[str, ...], value: Any) -> None:
     tree[key[-1]] = value
 
 
-def settings_content(work_dir: Path, *, allowed_domains: Sequence[str] = (),
+def settings_content(work_dir: Path, *, write_deny: Sequence[str], allowed_domains: Sequence[str] = (),
                      read_deny: Sequence[str] = ()) -> dict[str, Any]:
     """The nested ``--settings`` object: the value of every EQUAL, ARRAY_EQUAL and CONTAINS pin. No ``hooks``, no
     ``disableAllHooks`` (F6). ``allowed_domains`` arrive validated; here only their type is checked."""
     if isinstance(allowed_domains, str) or not all(isinstance(domain, str) for domain in allowed_domains):
         raise TypeError("allowed_domains must be a sequence of str")
     content: dict[str, Any] = {}
-    for pin in pins(work_dir, allowed_domains=allowed_domains, read_deny=read_deny):
+    for pin in pins(work_dir, allowed_domains=allowed_domains, read_deny=read_deny, write_deny=write_deny):
         if pin.check in (Check.EQUAL, Check.ARRAY_EQUAL, Check.CONTAINS):
             _set(content, pin.key, pin.value)
     return content
