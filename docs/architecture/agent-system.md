@@ -4593,8 +4593,13 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   branch or detached; only plumbing (`git symbolic-ref`, `git update-ref
   --stdin`) writes another target. Any other symbolic ref may name a ref under
   `refs/` or a root ref such as `ORIG_HEAD`. A place it cannot look at, or
-  deeper than 64 directories, is refused as `ref_unchecked`. The message names
-  the path inside the repository, never what a link or a symbolic ref points at.
+  deeper than 64 directories, is refused as `ref_unchecked`. So is a reftable
+  repository's table list (`reftable/tables.list`) that cannot be read whole (at
+  most 64 KiB) or has a line that is not a plain file name (it holds a `/`, or
+  is empty, `.` or `..`): git appends each line to that directory's path, and
+  with plain names it reaches nothing below the directory's top level, whose
+  entries are checked for links. The message names the path inside the
+  repository, never what a link, a symbolic ref or a table list points at.
   This is an **early warning for the places listed, not confinement**: it does
   not keep a git process inside the repository (`objects/`, for one, is checked
   as an entry only); confinement has to come from the operating system and is a
@@ -4608,17 +4613,20 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
     `reftable` trees, for each entry of `worktrees/` the entry itself and its
     `HEAD`, `refs`, `logs`, `gitdir` and `commondir`, and the `logs`,
     `logs/HEAD` and `logs/refs` entries. The root refs and the files under
-    `refs` are read for a symbolic ref's target. Only for a command that can
+    `refs` are read for a symbolic ref's target, and the `reftable` table list
+    for its names. Only for a command that can
     read other worktrees (one that can write refs, `worktree` or `--all`), the
     `HEAD` of each entry of `worktrees/` is read too, and that entry's
-    `reftable` and the files in it are checked for links (a reftable repository
-    keeps the worktree's `HEAD` there). A
+    `reftable` entry and the files at that directory's top level are checked for
+    links, and the names in its table list as below (a reftable repository keeps
+    the worktree's `HEAD` there). A
     command that can write refs also has this worktree's whole `logs` tree
     checked, and every component of the shared reflogs of `HEAD`'s branch and of the refs its arguments may name
     (all of them for `fetch`, `pull`, `remote` and `--stdin`).
   - **The full walk** adds the whole `logs` trees and each linked worktree's
-    root refs, `refs`, `logs` and `reftable`. It runs at the start and end of a
-    direct turn and of each Worker step, before a command that reads reflogs
+    root refs, `refs`, `logs` and `reftable` (with its table list). It runs at
+    the start and end of a direct turn and of each Worker step, before a command
+    that reads reflogs
     (an argument containing `@{`, `-g`, `--reflog`, `--walk-reflogs`, `reflog`
     or `stash`) or names another worktree's ref (an argument containing
     `worktrees/`, in any case, that is not an absolute path), and when the process first
