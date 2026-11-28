@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from evals.prompt_regression import task_manager_deny_probe as probe
-from looper.agents import task_manager_sandbox
+from looper.agents import task_manager_sandbox, task_manager_tmpdir
 
 KEY = probe.PROBE_KEY
 SENTINEL = "SENTINEL-BODY-9f31"
@@ -283,7 +283,39 @@ def test_the_command_is_the_one_the_live_session_is_launched_with(home, tmp_path
     live = task_manager_sandbox.read_deny_paths(cli.seen["env"], tmp_path / "probe-root" / "runtime")
     denied = settings["sandbox"]["filesystem"]["denyRead"]
     assert denied[:len(live)] == list(live) and len(denied) == len(live) + 2  # the two negative controls
-    assert settings == task_manager_sandbox.settings_content(Path(cli.seen["cwd"]), read_deny=denied)
+    shared = task_manager_sandbox.shared_write_roots(cli.seen["env"])
+    assert settings == task_manager_sandbox.settings_content(Path(cli.seen["cwd"]), read_deny=denied, write_deny=shared)
+    assert set(shared) <= set(settings["sandbox"]["filesystem"]["denyWrite"])
+
+
+@pytest.mark.parametrize("ending", ["done", "raised"])
+def test_the_session_gets_a_private_temporary_directory_that_goes_with_it(home, tmp_path, monkeypatch, ending):
+    monkeypatch.setenv(task_manager_tmpdir.ENV_NAME, "/tmp/inherited-value")
+    cli, seen = Cli(sandbox), []
+
+    def drive(command, *, cwd, env, server):
+        path = env[task_manager_tmpdir.ENV_NAME]
+        seen.append((path, os.path.isdir(path)))
+        if ending == "raised":
+            raise RuntimeError("synthetic")
+        return cli(command, cwd=cwd, env=env, server=server)
+
+    if ending == "raised":
+        with pytest.raises(RuntimeError, match="synthetic"):
+            run(tmp_path, drive)
+    else:
+        assert run(tmp_path, drive)["status"] == "PASS"
+    [(path, existed)] = seen
+    assert path.startswith(f"/tmp/lpr-{os.getuid()}/") and existed and not os.path.exists(path)
+
+
+def test_without_a_private_temporary_directory_the_cli_is_not_started(home, tmp_path, monkeypatch):
+    def fail():
+        raise task_manager_tmpdir.Unusable("synthetic: /tmp/somewhere")
+
+    monkeypatch.setattr(task_manager_tmpdir, "create", fail)
+    report = run(tmp_path, lambda command, **kwargs: pytest.fail("the CLI was started"))
+    assert report == {"status": "INVALID", "reason": "the private temporary directory of a launch could not be made"}
 
 
 def test_an_absent_entry_is_neither_run_nor_counted(home, tmp_path):

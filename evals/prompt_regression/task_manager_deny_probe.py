@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-from looper.agents import task_manager_safety, task_manager_sandbox
+from looper.agents import task_manager_safety, task_manager_sandbox, task_manager_tmpdir
 from looper.agents.agent_settings import AgentSettings, Launch
 from looper.agents.profile_registry import builtin_resolved_profile
 from looper.agents.runtimes import CLAUDE_CODE
@@ -318,8 +318,8 @@ CONTROLS = (("allowed_directory", Kind.DIRECTORY, Mark.ALLOWED), ("allowed_file"
 
 def run_probe(claude_bin: str, *, root: Path, drive: Callable[..., CliRun] = drive_cli) -> dict[str, Any]:
     """Run the probe from the current environment (the caller's isolated operator-login environment) under ``root``,
-    an empty directory of its own. The environment, the command and the deny list are built by the functions a live
-    direct session uses; the two negative controls are the only additions to the list."""
+    an empty directory of its own. The environment, the private temporary directory, the command and the deny list are
+    built by the functions a live direct session uses; the two negative controls are the only additions to the list."""
     if (problem := task_manager_sandbox.platform_problem()) is not None:
         return {"status": Status.INVALID.value, "reason": problem}
     root = Path(root).resolve()
@@ -351,13 +351,22 @@ def run_probe(claude_bin: str, *, root: Path, drive: Callable[..., CliRun] = dri
     script = [(f"toolu_probe_{entry.index}", command(entry.path, entry.kind)) for entry in tested]
     script += [(f"toolu_probe_{name}", command(controls[name], kind)) for name, kind, _ in CONTROLS]
 
-    server = MarkerServer(script)
-    url = server.start()
     try:
-        env.update(ANTHROPIC_BASE_URL=url, ANTHROPIC_API_KEY=PROBE_KEY, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
-        done = drive(argv, cwd=task, env=env, server=server)
+        tmpdir = task_manager_tmpdir.create()
+    except task_manager_tmpdir.Unusable:  # its text names a path of this machine: not for the report
+        return {"status": Status.INVALID.value,
+                "reason": "the private temporary directory of a launch could not be made"}
+    try:
+        server = MarkerServer(script)
+        url = server.start()
+        try:
+            env.update({task_manager_tmpdir.ENV_NAME: tmpdir.path}, ANTHROPIC_BASE_URL=url, ANTHROPIC_API_KEY=PROBE_KEY,
+                       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
+            done = drive(argv, cwd=task, env=env, server=server)
+        finally:
+            server.stop()
     finally:
-        server.stop()
+        tmpdir.remove()
     if server.refusal is not None:  # nothing but the fact: no counts, no markers, nothing of the request
         return {"status": Status.ABORTED.value, "reason": server.refusal.value}
     if not server.requests:
