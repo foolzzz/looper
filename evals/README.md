@@ -392,6 +392,37 @@ Run these two cases with `--tasks any_of_ready,conditions_not_needed`: use real 
 comparison commands below. A fake-mode pass verifies the harness and runtime path; it does not establish
 real-model planning quality.
 
+### Real mode: the spending cap
+
+Every real run of `run`, `dialogs`, `resident-profile`, `evals.assistant_experience`, the task Manager eval,
+`evals.lark_group` and `evals.lark_quote` that can start Claude Code needs `--ledger FILE` and `--total-cap-usd` (the
+last has a default in `run`, `dialogs`, `resident-profile` and the operator-login task Manager run). **Add
+`--ledger "$EVAL_LEDGER"` to the real commands in this file that do not show it.**
+
+- **One approval, one ledger file.** The first run records the approved amount in the file; later runs on it add to the
+  same total whatever their `--out-dir`, may ask for less, and are refused when they ask for more. A new approval is a
+  new file. The path, the approved amount and what is left are printed at the start. Keep it outside the output
+  directories and do not delete or edit it.
+- **Every CLI launch goes through one function** (`evals/prompt_regression/spend.py`, `launch_cap`):
+  `cap = min(per-call cap, total - spent - reservations of the other processes - allowance)`, and inside a task Manager
+  case also no more than the case's own budget has left less the allowance. At `cap` under 0.01 USD the process is not
+  started (exit 78; the case reports `spending_cap`). `cap + allowance` is reserved before the start, so concurrent
+  processes, jobs and runs cannot share the same money. A run that cannot start its first process (or, with
+  `--jobs` above 1, its first case) is refused before any CLI starts.
+- **The allowance** is the most one request can add past `--max-budget-usd`, which Claude Code checks only after each
+  request: `(16000 output tokens x output price + 50000 prompt tokens x dearest input price) / 1e6`, from Looper's
+  built-in prices: 0.36 USD for Sonnet, 0.72 for Opus, 0.36 for Haiku 5.5 (no published price: Sonnet's), 1.80 for a
+  model not in the table. The gate pins `CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000` on every process.
+- **A total must leave room for the processes alive at once**: each holds `cap + allowance` until it ends or its case
+  is settled. A case with two sessions needs `2 x (cap + allowance)` free beside what is already spent.
+- A reservation becomes the real figure when its process ends after a `result` (its `total_cost_usd`, plus one
+  allowance unless it exited 0), or when its case completes cleanly (the recorded cost). A killed process with a turn in
+  flight, and an interrupted or errored case, keep their reservations. So an interrupted run lowers what is left.
+- **Assumptions the guarantee rests on**: a request's prompt is at most 50000 tokens; one request is in flight per
+  process; no settings file overrides the output limit; the CLI prices the model as the table does. A custom provider
+  or a non-Claude model billed through Claude Code is not covered by the allowance's prices. Evals that start the CLI
+  by their own path (`advisor_acceptance*.py`, `outbound_check.py`, `dsh_density.py`, `processor`) do not use the gate.
+
 ### Real mode: the effect, on demand
 
 Runs real Claude Code (`haiku` by default; `--agent` or `--register-agent` choose another
@@ -687,8 +718,8 @@ of CLI owner-home and Session-reader accounting. The runner summary has
 Each invocation sets a $0.50 per-run soft cap, a $4 total observed-spend cap,
 300 seconds per task/dialog (per stage for smoke), and 20 minutes outside the
 workflow plus cleanup grace. With one job, **`--case-budget-usd` is not
-enforced**; the launcher does not promise a per-case cap. These are not hard
-billing limits. CLI root observed cost does not establish summary, search,
+enforced**; the launcher does not promise a per-case cap. Its custom-provider
+runs are not covered by the spending cap's prices. CLI root observed cost does not establish summary, search,
 child-session or consult coverage; runner turn and compaction requests are
 authorized and priced per request, while unsupported search and subagents are
 disabled. Unknown cost causing a consult refusal is a failed smoke.
@@ -969,18 +1000,17 @@ uv run --system-certs --python 3.11 --extra test python -m evals.prompt_regressi
   --mode real --claude "$CLAUDE_BIN" --reps 2,1 \
   --pg-url "$LOOPER_EVAL_DATABASE_URL" \
   --total-cap-usd 12 --sonnet-cap-usd 0.50 --opus-cap-usd 1 \
-  --out-dir evals/runs/resident-profile-real
+  --ledger "$EVAL_LEDGER" --out-dir evals/runs/resident-profile-real
 ```
 
 The harness selects configured Claude Code Agent Profiles in each disposable
 database: Sonnet twice, then Opus with xhigh effort once, for 36 planned calls.
 Only failed Opus cases get a second attempt (at most 12 extra calls); harness
 errors are not retried. The original failure remains in the report, so a passing
-retry never hides it. The same $12 aggregate ledger covers both models and all
-retries; no next call starts at or beyond it. Per-call soft caps are $0.50 for
-Sonnet and $1 for Opus. Observed costs can overshoot while a call is in flight;
-these are not hard billing guarantees. Lower caps are allowed, higher caps are
-rejected. Expected spend is $5–7, a planning allowance based on the historical
+retry never hides it. The same `--ledger` covers both models and all retries
+(see "Real mode: the spending cap"). Per-call caps are at most $0.50 for Sonnet
+and $1 for Opus, lowered to what the ledger has left less the allowance. Lower
+caps are allowed, higher caps are rejected. Expected spend is $5–7, a planning allowance based on the historical
 Manager-dialog proxy of about $0.117 per dialog, with room for Opus and retries;
 it is not a measured result for this suite.
 
@@ -2147,10 +2177,17 @@ log, report or ledger. `--claude-bin` is required and must be the real executabl
 the task Manager launches (`2.1.332`). Budget: `--total-cap-usd` (default 23.50 with `operator-login`),
 `--case-budget-usd` (Sonnet cases) and `--opus-case-budget-usd` are required and finite; `--opus-cap-usd` (default 6)
 bounds all Opus spend. The selected runs' budgets (except the `operator-login` re-run list, below) are reserved up
-front against the cap, and a case that could exceed what is left (the ledger included) is not started. `--ledger` keeps the spend between commands (default
-`OUT_DIR/ledger.jsonl`): a reservation row is written before each case and replaced by the actual spend afterwards,
-and a case that is interrupted or errors keeps its whole reservation, so a new process cannot reset the cap. Each Claude process also gets
-`--max-budget-usd` of the case budget, and a case stops after a turn that reaches it; calls in flight can overshoot.
+front against the cap, and a case that could exceed what is left (the ledger included) is not started. `--ledger` is
+required: it keeps the spend between commands and output directories. A reservation row is written before each case and
+replaced by the actual spend afterwards, and a case that is interrupted or errors keeps its whole reservation, so a new
+process cannot reset the cap. Each Claude process gets a `--max-budget-usd` cut from its case's reservation (at most
+half the case budget less the allowance, so two run at once), never more than is left (see "Real mode: the spending
+cap"); a case stops after a turn that reaches its budget.
+
+**Before a real run starts**, the code it runs must have the private temporary directory of each direct launch
+(`CLAUDE_CODE_TMPDIR` made per launch, and the readback that checks the session's write set). The runner detects it in
+the code, not by version, and refuses without it. With `operator-login` it also runs the `looper-edit` setup a direct
+launch runs, which refuses a console script or cache directory in a path the session could write or could not read.
 
 ```bash
 # Sonnet cases, two repetitions (proposed; needs approval): reserves 2 x 6 x 1.25 = 15
@@ -2311,7 +2348,8 @@ budget at its own start against what is left (the ledger holds what the earlier 
 | `edit_retry_after_mismatch_bash` | sonnet | 1 | 1.25 | 1.25 |
 | total | | | | 2.50 |
 
-`read_deny_live` is in neither table: it is `not_runnable` here.
+`read_deny_live` is in neither table: it is `not_runnable` here. A table of reservations in a pull request description
+is the output of the same function (`reservation_table`) these two come from.
 
 ```bash
 # proposed, needs approval: one command; the run orders and gates the cases itself
