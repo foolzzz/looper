@@ -1069,9 +1069,9 @@ them.
   conversation with one restore command per entry. Commands are given only where the repository keeps its refs in
   files. **On a reftable repository the report is informational only:** it lists the changes Looper sees, each with
   no command and `ref_backend_unsupported` (an entry that was not read keeps `ref_file_unreadable`), and the
-  conversation says so. Looper decides this from `extensions.refStorage` in the repository's own `config`, which is
-  where git records the backend: the file is read through the same descriptors as ref files (never a link) and git
-  parses those bytes, without includes. Only an absent key or `files` counts, before and after git reads the refs, in
+  conversation says so. Looper decides this from `extensions.refStorage`, where git records the backend: it is read
+  from the repository's own config, without includes, the way git reads it. The file is read through the same
+  descriptors as ref files (never a link) and git parses those bytes. Only an absent key or `files` counts, before and after git reads the refs, in
   both of the turn's snapshots; any other value, or a `config` that is linked, has another hard link, is over 1 MiB
   or cannot be read or parsed, is treated like reftable. The rules below about commands apply to the files backend.
   A symbolic ref is recorded hop by hop: the direct target
