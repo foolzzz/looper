@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import re
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from datetime import datetime, timezone
@@ -22,6 +24,7 @@ from looper.agents.room import (
     RoomService,
     Seat,
     Target,
+    _commit_exists,
     addressed,
     check_scope,
     members,
@@ -858,3 +861,77 @@ def test_confirmation_failure_does_not_interrupt_the_stream(tmp_path, caplog):
         assert 'failed to confirm room delivery through 42' in caplog.text
 
     asyncio.run(run())
+
+
+def _commit_repo(tmp_path: Path) -> tuple[Path, str, str]:
+    """A repository with two commits. Returns it, the older commit and the tip."""
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        done = subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "user.email=t@example.com", "-c", "user.name=t",
+             "-C", str(repo), *args],
+            check=True, capture_output=True, text=True)
+        return done.stdout.strip()
+
+    git("init", "-q", "-b", "main")
+    (repo / "f").write_text("one\n")
+    git("add", "f")
+    git("commit", "-qm", "one")
+    first = git("rev-parse", "HEAD")
+    (repo / "f").write_text("two\n")
+    git("commit", "-qam", "two")
+    return repo, first, git("rev-parse", "HEAD")
+
+
+def test_a_commit_named_in_a_message_is_not_a_file_in_the_git_directory(tmp_path: Path,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """A short or full commit id is the object. A file of that name in the git directory is not the commit."""
+    from looper.agents import git_safe
+
+    repo, first, tip = _commit_repo(tmp_path)
+    prefix = tip[:4]
+    for length in range(4, len(tip) + 1):
+        candidate = tip[:length]
+        listed = subprocess.run(["git", "-C", str(repo), "rev-parse", f"--disambiguate={candidate}"],
+                                capture_output=True, text=True, check=False)
+        if [line for line in listed.stdout.splitlines() if line] == [tip]:
+            prefix = candidate
+            break
+    (repo / ".git" / prefix).write_text(first + "\n")
+    decoy = next(name for name in ("abcd", "ffff", "0000", "1111")
+                 if name != prefix and not first.startswith(name) and not tip.startswith(name))
+    (repo / ".git" / decoy).write_text(tip + "\n")
+    bare = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", f"{prefix}^{{commit}}"],
+                          capture_output=True, text=True, check=True)
+    assert bare.stdout.strip() == first  # bare git reads the file, not the object the prefix names
+
+    calls: list[tuple[Any, ...]] = []
+    original = git_safe.run
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", spy)
+    seat = Seat("worker@s1", "worker", MemberKind.WORK, work_dir=str(repo))
+    room = RoomService()
+    assert asyncio.run(room._refs(seat, (), (prefix,))) == [{"commit": prefix, "resolved": True}]
+    assert _commit_exists(str(repo), tip) is True
+    assert asyncio.run(room._refs(seat, (), (decoy,))) == [{"commit": decoy, "resolved": False}]
+    wide = "ab" * 32
+    assert asyncio.run(room._refs(seat, (), (wide,))) == [{"commit": wide, "resolved": False}]
+    with pytest.raises(OpError, match="not a commit id"):
+        asyncio.run(room._refs(seat, (), ("notes",)))
+
+    revisions = []
+    for args in calls:
+        if "--end-of-options" in args:
+            revisions.append(args[args.index("--end-of-options") + 1])
+    assert f"{tip}^{{commit}}" in revisions
+    assert f"{wide}^{{commit}}" in revisions
+    assert f"{prefix}^{{commit}}" not in revisions
+    assert f"{decoy}^{{commit}}" not in revisions

@@ -80,7 +80,7 @@ PLANNER = "planner"
 LOOPER = "looper"
 EVERYONE = "all"
 ROOM_ADDRESS = AgentAddress(agent_type="room", agent_id="room")
-_COMMIT = re.compile(r"[0-9a-fA-F]{4,40}")
+_COMMIT = re.compile(r"[0-9a-fA-F]{4,40}|[0-9a-fA-F]{64}")
 
 
 class MemberKind(str, Enum):
@@ -698,7 +698,7 @@ class RoomService:
         if any(len(ref) > REF_MAX_CHARS for ref in [*files, *commits]):
             raise OpError(ErrorCode.INVALID, f"each reference allows at most {REF_MAX_CHARS} characters")
         if bad := next((c for c in commits if not _COMMIT.fullmatch(c)), None):
-            raise OpError(ErrorCode.INVALID, f"{bad!r} is not a commit id (4 to 40 hex digits)")
+            raise OpError(ErrorCode.INVALID, f"{bad!r} is not a commit id (4 to 40 hex digits, or 64)")
         refs: list[dict[str, Any]] = [{"file": f, **({"work_dir": sender.work_dir} if sender.work_dir else {})}
                                       for f in files]
         for commit in commits:
@@ -1275,12 +1275,19 @@ def _seat_of(key: str, context: _Context | None, member: Member | None = None) -
 
 
 def _commit_exists(work_dir: str | None, commit: str) -> bool | None:
-    """Whether ``commit`` names a commit in ``work_dir``'s repository; None when it cannot be told."""
+    """Whether ``commit`` names a commit in ``work_dir``'s repository; None when it cannot be told.
+
+    A short hex id is expanded to the one object it names before git sees it. Passed through as text, git would
+    read a file of that name in the git directory first. ``--end-of-options`` comes before the revision.
+    """
     if not work_dir or not Path(work_dir).is_dir():
         return None
     try:
-        done = git_safe.run(work_dir, "cat-file", "-e", f"{commit}^{{commit}}", capture_output=True,
-                            timeout=GIT_TIMEOUT_SEC, check=False)
+        revision = git_safe.unambiguous_revision(work_dir, commit)
+        if revision is None:
+            return False
+        done = git_safe.run(work_dir, "cat-file", "-e", "--end-of-options", f"{revision}^{{commit}}",
+                            capture_output=True, timeout=GIT_TIMEOUT_SEC, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     return done.returncode == 0

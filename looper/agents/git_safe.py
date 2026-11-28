@@ -90,6 +90,11 @@ _FIXED_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_EDITOR": "tru
 
 # An attribute line that assigns a filter, diff or merge driver (``-diff`` and ``diff`` assign none).
 _DRIVER = re.compile(r"(?:^|\s)(filter|diff|merge)=")
+# Object ids git treats as the object itself: 40 hex (SHA-1) or 64 hex (SHA-256). A shorter hex string is only
+# a prefix, and a name of any length can be a file in the git directory, which git then prefers to a branch.
+_FULL_OBJECT_ID = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
+_SHORT_OBJECT_ID = re.compile(r"[0-9a-fA-F]{4,39}")
+_QUALIFIED_REF = ("refs/tags/", "refs/heads/")
 # The files under ``objects/info`` that point a repository at other object stores.
 _ALTERNATES = ("alternates", "http-alternates")
 
@@ -585,6 +590,77 @@ def run(directory: str | Path | None, *args: str, extra_env: Mapping[str, str] |
     if directory is not None:
         recheck(directory, inspection)
     return done
+
+
+def _git_text(done: subprocess.CompletedProcess) -> str | None:
+    """stdout as one line, or None when git failed or printed more than a name."""
+    if done.returncode != 0:
+        return None
+    text = done.stdout.decode("utf-8", "surrogateescape")
+    if text.endswith("\n"):
+        text = text[:-1]
+    if not text or text.startswith("-") or "\n" in text or "\r" in text or "\0" in text:
+        return None
+    return text
+
+
+def _branch_name(directory: str | Path, name: str) -> str | None:
+    """``name`` as ``git check-ref-format --branch`` prints it, or None. A leading ``-`` is refused here so it is
+    never an option to that command (``--branch`` has no ``--end-of-options``)."""
+    if not name or name.startswith("-") or "\n" in name or "\r" in name or "\0" in name:
+        return None
+    done = run(directory, "check-ref-format", "--branch", name, capture_output=True, check=False,
+               timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
+    return _git_text(done)
+
+
+def _ref_exists(directory: str | Path, ref: str) -> bool:
+    done = run(directory, "rev-parse", "--verify", "-q", "--end-of-options", ref, capture_output=True, check=False,
+               timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
+    return done.returncode == 0
+
+
+def _unique_object_id(directory: str | Path, prefix: str) -> str | None:
+    """The one object whose name starts with ``prefix``, as its full id. ``--disambiguate`` reads the object
+    store, not a file in the git directory."""
+    done = run(directory, "rev-parse", f"--disambiguate={prefix}", capture_output=True, check=False,
+               timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
+    if done.returncode != 0:
+        return None
+    lines = [line for line in done.stdout.decode("utf-8", "surrogateescape").splitlines() if line]
+    if len(lines) != 1 or not _FULL_OBJECT_ID.fullmatch(lines[0]):
+        return None
+    return lines[0]
+
+
+@cached_operation
+def unambiguous_revision(directory: str | Path, name: str) -> str | None:
+    """A form of ``name`` that git cannot read as a file in the git directory.
+
+    Git takes ``$GIT_DIR/<name>`` for a short revision before it takes a branch of that name, so a branch whose
+    name matches a file there resolves to the file. This returns a 40- or 64-hex object id unchanged, a name
+    ``git check-ref-format --branch`` accepts as ``refs/tags/<name>`` when that tag exists and otherwise as
+    ``refs/heads/<name>`` when that branch exists (git's order, without the git-directory file), or the full id
+    of the one object a shorter hex prefix names. None when ``name`` is none of those: the caller refuses it
+    and does not pass the text through. The caller puts ``--end-of-options`` before the result.
+    """
+    if _FULL_OBJECT_ID.fullmatch(name):
+        return name
+    for prefix in _QUALIFIED_REF:
+        if name.startswith(prefix):
+            suffix = _branch_name(directory, name[len(prefix):])
+            if suffix is not None:
+                return prefix + suffix
+            break
+    branch = _branch_name(directory, name)
+    if branch is not None:
+        for prefix in _QUALIFIED_REF:
+            ref = prefix + branch
+            if _ref_exists(directory, ref):
+                return ref
+    if _SHORT_OBJECT_ID.fullmatch(name):
+        return _unique_object_id(directory, name)
+    return None
 
 
 async def spawn(directory: str | Path, *args: str, extra_env: Mapping[str, str] | None = None,

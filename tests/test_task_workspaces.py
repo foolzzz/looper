@@ -512,3 +512,80 @@ def test_a_repository_without_a_commit_does_not_silently_run_in_place(tmp_path: 
     with pytest.raises(TaskWorkspaceError, match="no readable commit"):
         prepare(store, task("task-1", path), tmp_path / "rt")
     assert not store.work_dirs and not store.notes
+
+
+def _record_git(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+    """The argv of every git command the workspace check runs, delegated to the real runner."""
+    calls: list[tuple[str, ...]] = []
+    original = ws._git
+
+    async def spy(cwd: str | Path, *args: str, **kwargs: Any) -> Any:
+        calls.append(args)
+        return await original(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(ws, "_git", spy)
+    return calls
+
+
+def _revision_after_end(calls: list[tuple[str, ...]]) -> list[str]:
+    found = []
+    for args in calls:
+        if "--end-of-options" in args:
+            found.append(args[args.index("--end-of-options") + 1])
+    return found
+
+
+def test_a_base_that_names_a_file_in_the_git_directory_resolves_to_the_branch(
+        repo: Path, store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A short branch name is a branch even when the git directory has a file of that name holding another commit."""
+    first = git(repo, "rev-parse", "HEAD")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "second")
+    git(repo, "branch", "notes")
+    branch = git(repo, "rev-parse", "refs/heads/notes")
+    assert branch != first
+    (repo / ".git" / "notes").write_text(first + "\n")
+    assert git(repo, "rev-parse", "--verify", "notes^{commit}") == first  # bare git reads the file
+
+    calls = _record_git(monkeypatch)
+    assert run(tw.check(str(repo), mode=WORKTREE, base="notes"))["git"]["base_commit"] == branch
+    assert run(tw.check(str(repo), mode=WORKTREE, base="refs/heads/notes"))["git"]["base_commit"] == branch
+    assert "refs/heads/notes^{commit}" in _revision_after_end(calls)
+    assert "notes^{commit}" not in _revision_after_end(calls)
+    assert not any(arg == "notes^{commit}" for args in calls for arg in args)
+
+    (repo / ".git" / "loose").write_text(first + "\n")  # a file only: not a branch, so not a base
+    with pytest.raises(TaskWorkspaceError, match="'loose' is not a branch, tag or commit"):
+        run(tw.check(str(repo), mode=WORKTREE, base="loose"))
+    assert not any(arg == "loose^{commit}" for args in calls for arg in args)
+
+
+def _unique_prefix(repo: Path, tip: str) -> str:
+    """The shortest hex prefix that names only ``tip`` in the object store."""
+    for length in range(4, len(tip) + 1):
+        prefix = tip[:length]
+        done = subprocess.run(["git", "-C", str(repo), "rev-parse", f"--disambiguate={prefix}"],
+                              capture_output=True, text=True, check=False)
+        if [line for line in done.stdout.splitlines() if line] == [tip]:
+            return prefix
+    raise AssertionError(f"{tip} has no unique prefix")
+
+
+def test_a_base_commit_id_is_the_object_and_a_tag_is_its_ref(repo: Path, store: Store,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hex id stays an object id, including one whose prefix matches a file; a tag stays the tag."""
+    first = git(repo, "rev-parse", "HEAD")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "second")
+    tip = git(repo, "rev-parse", "HEAD")
+    prefix = _unique_prefix(repo, tip)
+    (repo / ".git" / prefix).write_text(first + "\n")
+    assert git(repo, "rev-parse", "--verify", f"{prefix}^{{commit}}") == first
+
+    calls = _record_git(monkeypatch)
+    assert run(tw.check(str(repo), mode=WORKTREE, base=prefix))["git"]["base_commit"] == tip
+    assert run(tw.check(str(repo), mode=WORKTREE, base=tip))["git"]["base_commit"] == tip
+    assert run(tw.check(str(repo), mode=WORKTREE, base="v1"))["git"]["base_commit"] == git(repo, "rev-parse", "v1")
+    revisions = _revision_after_end(calls)
+    assert f"{tip}^{{commit}}" in revisions
+    assert "refs/tags/v1^{commit}" in revisions
+    assert f"{prefix}^{{commit}}" not in revisions
+    assert "v1^{commit}" not in revisions

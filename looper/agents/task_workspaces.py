@@ -217,9 +217,18 @@ async def _repository(workspace: str) -> _Repository | None:
 
 
 async def _base_commit(repo: _Repository, base: str) -> str:
+    """The commit ``base`` names: a full object id, or ``refs/heads`` / ``refs/tags`` of a branch name.
+
+    A short name is never passed to git. Git would read a file of that name in the git directory before the
+    branch, so the revision is the unambiguous form and ``--end-of-options`` comes before it.
+    """
     if not base:
         return repo.head
-    run = await ws._git(repo.toplevel, "rev-parse", "--verify", "-q", f"{base}^{{commit}}", check=False)
+    revision = await asyncio.to_thread(git_safe.unambiguous_revision, repo.toplevel, base)
+    if revision is None:
+        raise TaskWorkspaceError(f"the base {base!r} is not a branch, tag or commit of {repo.toplevel}")
+    run = await ws._git(repo.toplevel, "rev-parse", "--verify", "-q", "--end-of-options",
+                        f"{revision}^{{commit}}", check=False)
     if run.returncode != 0:
         raise TaskWorkspaceError(f"the base {base!r} is not a branch, tag or commit of {repo.toplevel}")
     return run.text
