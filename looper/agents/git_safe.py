@@ -28,8 +28,9 @@ Every git command Looper runs in a task, step or worktree directory goes through
   worktree's or a submodule's), so the checks above are made on the repository the directory claims to be.
 * A repository (or a checked-out submodule) is refused (``ref_links``) when its git directory holds, at one of the
   places listed there, a symbolic link or a hard link, or a symbolic ref Looper does not accept (a ``HEAD`` or a ref
-  under ``refs/heads`` that names no branch; any other that points outside ``refs`` and the root refs): git would
-  read, write and delete through such a link or ref, outside the repository. This is an early warning for the places
+  under ``refs/heads`` that names no branch; any other that points outside ``refs`` and the root refs), or a reftable
+  table list with a line that is not a plain file name: git would read, write and delete through such a link or ref,
+  and read the tables such a line names, outside the repository. This is an early warning for the places
   listed, not confinement: it does not keep a git process inside the repository. This part is
   never remembered, inside ``cached()`` either. Before every command ``run`` and ``spawn`` start, a fixed check
   (``ref_links.check``) looks at the git directory and the common directory; a command that writes refs
@@ -47,10 +48,11 @@ sandboxed and can already read and write such files itself, but what a git comma
 still reach Looper's records (a failed command's output does not, ``GitFailure``).
 The check before a command is not the full walk: what is placed deeper under ``logs``, or among another worktree's own
 refs and root pseudo-refs, between two full walks is found at the next full walk, or at the next command that writes
-that reflog; another worktree's ``HEAD`` is read for its target, and its ``reftable`` storage checked, only before a
-command that reads other worktrees (``_reads_worktree_heads``). Reading commands in between do not go through these
-(a command given a reflog or another worktree's ref walks everything; revisions passed on standard input are not
-looked at for that), and no command Looper runs reads another worktree's root pseudo-refs (``ORIG_HEAD``, ...).
+that reflog; another worktree's ``HEAD`` is read for its target, and its ``reftable`` entry, top-level files and
+table list checked, only before a command that reads other worktrees (``_reads_worktree_heads``). Reading commands in
+between do not go through these (a command given a reflog or another worktree's ref walks everything; revisions passed
+on standard input are not looked at for that), and no command Looper runs reads another worktree's root pseudo-refs
+(``ORIG_HEAD``, ...).
 The drivers are found before the command runs, so an agent that writes a definition in between is not stopped
 (the fixed overrides, which do not depend on the repository, are). ``cached`` reuses one check for a directory
 inside a block, for an operation that runs many commands and has no agent running meanwhile.
@@ -482,7 +484,8 @@ _REF_DETAILS = {
     ref_links.Kind.SYMREF_TARGET: "is a symbolic ref Looper does not accept: HEAD and the refs under refs/heads/ may "
                                   "only name a branch (refs/heads/), any other only a name under refs/ or a root ref "
                                   "(point it at a branch, or remove it)",
-    ref_links.Kind.UNCHECKED: "could not be checked for links",
+    ref_links.Kind.UNCHECKED: "could not be checked for links (a reftable table list must also be readable and name "
+                              "only files in its own directory)",
 }
 
 

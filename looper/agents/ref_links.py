@@ -10,18 +10,26 @@ top, looked at here). A root ref and some namespaces (``refs/worktree``, ``refs/
 resolved inside the git directory of the worktree whose ref is being read, also for another worktree's ``HEAD``, whose
 directory the check before a command does not walk. So a ``HEAD``, and a symbolic ref under ``refs/heads`` (which a
 ``HEAD`` can go through), may only name a branch (``refs/heads/``): git's own commands write no other symbolic
-``HEAD``. Two looks at one git directory:
+``HEAD``.
+
+A reftable repository's refs are the tables its ``reftable/tables.list`` names. git appends each line to that
+directory's path as it is, so every line must be a plain file name: no ``/``, and not empty, ``.`` or ``..``. Then git
+reaches nothing below the directory's top level, whose entries are looked at for links. A list that cannot be read
+whole is refused too.
+
+Two looks at one git directory:
 
 * ``check``, made before every git command (``git_safe``): every entry at the top and in ``info`` (``objects`` and
   ``hooks`` as entries only, not walked), the whole ``refs`` and ``reftable`` trees, for each linked worktree under
   ``worktrees`` the entry itself and its ``HEAD``, ``refs``, ``logs``, ``gitdir`` and ``commondir``, and ``logs``,
   ``logs/HEAD`` and ``logs/refs`` as entries. For a command that writes refs it also walks ``logs``, or looks at
   every component of the reflogs of the refs named. The root refs at the top and every file under ``refs`` are read
-  for a symbolic ref's target; with ``worktree_heads``, each linked worktree's ``HEAD`` too, and its ``reftable``
-  entry and the files in it (where a reftable repository keeps that worktree's real ``HEAD``) are looked at.
+  for a symbolic ref's target, and ``reftable``'s table list for the names in it; with ``worktree_heads``, each linked
+  worktree's ``HEAD`` too, and (where a reftable repository keeps that worktree's real ``HEAD``) its ``reftable``
+  entry, the files at that directory's top level and the names in its table list.
 * ``find``, the full walk: ``HEAD``, the root refs (``ORIG_HEAD``, ``MERGE_HEAD``, ...), ``packed-refs``, the whole
   ``refs``, ``logs`` and ``reftable`` trees, and the same places of each linked worktree under ``worktrees``, with the
-  root refs and the files under ``refs`` read for their targets.
+  root refs and the files under ``refs`` read for their targets and each ``reftable``'s table list for its names.
 
 Every regular file among the places looked at must have no other hard link. ``objects`` is not walked: git itself
 hard-links objects (a local clone).
@@ -56,6 +64,8 @@ _NAMED = ("HEAD", "packed-refs", *_TREES, "worktrees")
 # What ``check`` looks at in each linked worktree's entry.
 _WORKTREE_ENTRIES = ("HEAD", "refs", "logs", "gitdir", "commondir")
 _REF_LIMIT = 4096  # the most read of a file for a symbolic ref's target
+# The longest reftable table list read: over a thousand names, where git's compaction keeps a few.
+_TABLE_LIST_LIMIT = 64 * 1024
 # Names at the top of a git directory that git reads as refs, matched without case: on a case-insensitive file system
 # git opens ``orig_head`` as ``ORIG_HEAD``. (The fixed names above are looked up by name, which has the same effect.)
 _ROOT_REF = re.compile(r"[a-z0-9_-]*head|auto_merge|bisect_expected_rev|notes_merge_(partial|ref)|merge_autostash")
@@ -163,8 +173,8 @@ def _refuse_hard_link(name: str, parent: int, path: str) -> None:
         raise _Found(path, Kind.HARD_LINK)
 
 
-def _read(name: str, parent: int | None, path: str) -> bytes | None:
-    """Up to ``_REF_LIMIT + 1`` bytes of the regular file ``name``, refused when it is a link or has another hard
+def _read(name: str, parent: int | None, path: str, limit: int = _REF_LIMIT) -> bytes | None:
+    """Up to ``limit + 1`` bytes of the regular file ``name``, refused when it is a link or has another hard
     link; None when there is no such regular file."""
     try:
         descriptor = safe_read._open(name, os.O_NONBLOCK, parent)
@@ -180,7 +190,7 @@ def _read(name: str, parent: int | None, path: str) -> bytes | None:
             return None
         if info.st_nlink > 1:
             raise _Found(path, Kind.HARD_LINK)
-        return safe_read._read_bytes(descriptor, _REF_LIMIT + 1)
+        return safe_read._read_bytes(descriptor, limit + 1)
     except OSError:
         raise _Found(path, Kind.UNCHECKED) from None
     finally:
@@ -218,6 +228,24 @@ def _ref_file(name: str, parent: int, path: str, *, branch_only: bool = False) -
 def _top_ref_file(name: str, parent: int, path: str) -> None:
     """``_ref_file`` for a root ref at the top of a git directory (``HEAD`` in any case: git may open it as that)."""
     _ref_file(name, parent, path, branch_only=name.casefold() == "head")
+
+
+def _table_list(tables: int, path: str) -> None:
+    """Refuse the table list of the reftable directory ``tables`` (named ``path``) unless it is read whole and every
+    line is a plain file name (see the module); a directory without one passes."""
+    path = f"{path}/tables.list"
+    data = _read("tables.list", tables, path, _TABLE_LIST_LIMIT)
+    if data is None:
+        if _mode("tables.list", tables, path) is not None:  # there, but no file to read
+            raise _Found(path, Kind.UNCHECKED)
+        return
+    lines = data.split(b"\n")
+    if lines[-1] == b"":  # after the last line's end, or an empty list
+        lines.pop()
+    # A NUL ends the name git sees, so a line holding one is not the name checked here.
+    if len(data) > _TABLE_LIST_LIMIT or any(
+            line in (b"", b".", b"..") or b"/" in line or b"\0" in line for line in lines):
+        raise _Found(path, Kind.UNCHECKED)
 
 
 def _tree(directory: int, path: str, depth: int, *, refs: bool, branches: bool = False) -> None:
@@ -269,6 +297,8 @@ def _git_directory(directory: int, path: str, *, worktrees: bool) -> None:
         try:
             if name != "worktrees":
                 _tree(child, below, 1, refs=name == "refs")
+                if name == "reftable":
+                    _table_list(child, below)
                 continue
             links, entries, _ = _entries(child, below)
             if links:
@@ -357,6 +387,8 @@ def _fixed(directory: int, path: str, log_tree: bool, reflogs: Collection[str], 
         with _below(name, directory, f"{path}/{name}") as tree:
             if tree is not None:
                 _tree(tree, f"{path}/{name}", 1, refs=name == "refs")
+                if name == "reftable":
+                    _table_list(tree, f"{path}/{name}")
     with _below("worktrees", directory, f"{path}/worktrees") as worktrees:
         if worktrees is not None:
             for entry in _refuse_links(worktrees, f"{path}/worktrees")[0]:
@@ -369,12 +401,14 @@ def _fixed(directory: int, path: str, log_tree: bool, reflogs: Collection[str], 
                     if linked is None:
                         continue
                     _top_ref_file("HEAD", linked, f"{path}/worktrees/{entry}/HEAD")
-                    # In a reftable repository the file is a stub: the HEAD git reads is in this flat directory.
+                    # In a reftable repository the file is a stub: the HEAD git reads is in the tables this
+                    # directory's list names.
                     below = f"{path}/worktrees/{entry}/reftable"
                     _refuse_hard_link("reftable", linked, below)
                     with _below("reftable", linked, below) as tables:
                         if tables is not None:
                             _refuse_links(tables, below)
+                            _table_list(tables, below)
     with _below("logs", directory, f"{path}/logs") as logs:
         if logs is None:
             return
@@ -391,8 +425,8 @@ def check(git_dir: str | Path, label: str, *, log_tree: bool = False, reflogs: C
           worktree_heads: bool = False) -> Finding | None:
     """The fixed check of the resolved git directory ``git_dir`` (see the module), named below ``label``; with
     ``log_tree`` the whole ``logs`` tree too, else every component of each of ``reflogs`` (paths below ``logs``);
-    with ``worktree_heads``, each linked worktree's ``HEAD`` is read as a ref too, and its ``reftable`` entry and
-    the files in it are checked.
+    with ``worktree_heads``, each linked worktree's ``HEAD`` is read as a ref too, and its ``reftable`` entry, the
+    files at that directory's top level and the names in its table list are checked.
     None when nothing is found, also when there is no such directory."""
     try:
         with _below(str(git_dir), None, label) as directory:

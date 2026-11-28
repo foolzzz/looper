@@ -780,6 +780,137 @@ def test_another_worktrees_reftable_is_checked_before_a_command_that_reads_its_h
     assert refused.value.path in [f".git/worktrees/wt/reftable{name}" for name in refused_at]
 
 
+def _two_reftables(tmp_path: Path) -> tuple[Path, Path]:
+    """A reftable repository with a linked worktree ``wt``, and another one whose branch names must not show."""
+    directory, other = tmp_path / "repo", tmp_path / "other"
+    _reftable(directory)
+    _reftable(other)
+    plain(directory, "worktree", "add", "-q", "--detach", str(tmp_path / "wt"), "HEAD")
+    plain(other, "worktree", "add", "-q", "-b", "elsewhere-branch", str(tmp_path / "owt"), "HEAD")
+    plain(other, "branch", "elsewhere-shared")
+    _judged(directory)
+    return directory, other
+
+
+def _list_refused(attempt, reason: str, place: str) -> None:
+    with pytest.raises(git_safe.RepositoryRefused) as refused:
+        attempt()
+    assert (refused.value.reason, refused.value.path) == (reason, place)
+    assert "elsewhere" not in f"{refused.value}{vars(refused.value)}"
+
+
+@pytest.mark.parametrize("shape", ["nested-link", "nested-hardlink", "parent-path"])
+def test_a_linked_worktrees_table_list_may_not_lead_below_or_out_of_its_directory(tmp_path, shape):
+    directory, other = _two_reftables(tmp_path)
+    place = directory / ".git" / "worktrees" / "wt" / "reftable"
+    source = other / ".git" / "worktrees" / "owt" / "reftable"
+    tables = (source / "tables.list").read_text().split()
+    assert tables
+    prefix = "sub/"
+    if shape == "parent-path":
+        prefix = os.path.relpath(source, place) + "/"
+        assert prefix.startswith("../") and not any(path.is_symlink() for path in place.iterdir())
+    else:
+        (place / "sub").mkdir()
+        for name in tables:
+            if shape == "nested-link":
+                (place / "sub" / name).symlink_to(source / name)
+            else:
+                os.link(source / name, place / "sub" / name)
+    (place / "tables.list").write_text("".join(f"{prefix}{name}\n" for name in tables))
+    # Positive control: git reads the other repository's worktree through it.
+    assert "refs/heads/elsewhere-branch" in plain(directory, "worktree", "list", "--porcelain")
+    assert safe(directory, "for-each-ref").returncode == 0  # control: not read for every command
+    refused_at = ".git/worktrees/wt/reftable/tables.list"
+    _list_refused(lambda: safe(directory, "worktree", "list", "--porcelain"), "ref_unchecked", refused_at)
+    # The full walk alone too: it also finds a link below the directory.
+    found = ref_links.find(directory / ".git", ".git")
+    assert found is not None and found.path.startswith(".git/worktrees/wt/reftable/")
+    with pytest.raises(git_safe.RepositoryRefused):
+        git_safe.check_repository(directory)
+
+
+def test_the_main_table_list_may_not_lead_out_of_its_directory(tmp_path):
+    directory, other = _two_reftables(tmp_path)
+    place = directory / ".git" / "reftable"
+    source = other / ".git" / "reftable"
+    prefix = os.path.relpath(source, place)
+    with open(place / "tables.list", "a") as handle:
+        handle.writelines(f"{prefix}/{name}\n" for name in (source / "tables.list").read_text().split())
+    # Positive control: git lists the other repository's branch as this one's.
+    assert "refs/heads/elsewhere-shared" in plain(directory, "for-each-ref", "--format=%(refname)")
+    refused_at = ".git/reftable/tables.list"
+    for attempt in (lambda: safe(directory, "for-each-ref"), lambda: git_safe.check_repository(directory)):
+        _list_refused(attempt, "ref_unchecked", refused_at)
+    assert ref_links.find(directory / ".git", ".git") == ref_links.Finding(refused_at, ref_links.Kind.UNCHECKED)
+    # The direct session's ref snapshot refuses instead of listing the other repository's branches.
+    with pytest.raises(Exception) as unread:
+        asyncio.run(task_manager_refs.snapshot(directory))
+    assert refused_at in f"{unread.value}{vars(unread.value)}"
+    assert "elsewhere" not in f"{unread.value}{vars(unread.value)}"
+
+
+@pytest.mark.parametrize("line", ["", ".", "..", "sub/table.ref", "/table.ref", "table.ref/", "..\0x"])
+def test_a_table_list_line_that_is_no_file_name_is_refused(tmp_path, line):
+    directory = tmp_path / "repo"
+    _reftable(directory)
+    tables = directory / ".git" / "reftable" / "tables.list"
+    tables.write_bytes(tables.read_bytes() + os.fsencode(line) + b"\n")
+    assert ref_links.check(directory / ".git", ".git") == ref_links.Finding(
+        ".git/reftable/tables.list", ref_links.Kind.UNCHECKED)
+
+
+@pytest.mark.parametrize("shape", ["too-large", "directory", "fifo", "unreadable"])
+def test_a_table_list_that_cannot_be_read_whole_is_refused(tmp_path, shape):
+    directory = tmp_path / "repo"
+    _reftable(directory)
+    tables = directory / ".git" / "reftable" / "tables.list"
+    if shape == "too-large":
+        tables.write_text("t\n" * (ref_links._TABLE_LIST_LIMIT // 2 + 1))
+    elif shape == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root reads every file")
+        tables.chmod(0)
+    else:
+        tables.unlink()
+        tables.mkdir() if shape == "directory" else os.mkfifo(tables)
+    assert ref_links.check(directory / ".git", ".git") == ref_links.Finding(
+        ".git/reftable/tables.list", ref_links.Kind.UNCHECKED)
+
+
+def test_the_table_lists_git_writes_pass(tmp_path):
+    directory = tmp_path / "repo"
+    _reftable(directory)
+    main = directory / ".git" / "reftable" / "tables.list"
+    linked = directory / ".git" / "worktrees" / "wt" / "reftable" / "tables.list"
+
+    def passes() -> None:
+        assert ref_links.check(directory / ".git", ".git", worktree_heads=True) is None
+        assert ref_links.find(directory / ".git", ".git") is None
+        for command in (("for-each-ref",), ("worktree", "list", "--porcelain")):
+            assert safe(directory, *command).returncode == 0, command
+
+    passes()  # fresh
+    plain(directory, "worktree", "add", "-q", "--detach", str(tmp_path / "wt"), "HEAD")
+    passes()
+    longest = 0
+    for number in range(40):  # git compacts the stack as it grows
+        safe(directory, "branch", f"b{number}").check_returncode()
+        safe(tmp_path / "wt", "commit", "-q", "--allow-empty", "-m", str(number)).check_returncode()
+        longest = max(longest, len(main.read_text().split()))
+    assert longest > 1 and linked.read_text()
+    passes()
+    plain(directory, "pack-refs", "--all")
+    assert len(main.read_text().split()) == 1  # control: compacted
+    passes()
+    # A list longer than a loose ref may be (no compaction) is still read whole.
+    for number in range(120):
+        subprocess.run(["git", "-C", str(directory), "update-ref", f"refs/heads/n{number}", "HEAD"], check=True,
+                       env={**_ENV, "GIT_TEST_REFTABLE_AUTOCOMPACTION": "false"}, timeout=30)
+    assert main.stat().st_size > ref_links._REF_LIMIT
+    passes()
+
+
 def _hard_link(repo: Path, place: str) -> None:
     path = repo / ".git" / place
     path.parent.mkdir(parents=True, exist_ok=True)
