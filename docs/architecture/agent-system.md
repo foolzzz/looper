@@ -5098,7 +5098,7 @@ evaluation is required before the original schedule requirement is complete.
   | Event | Alert of episode e | Recovery of episode e |
   | --- | --- | --- |
   | The alert switches on (e opens) | Created `pending`, no due time. Every `pending` row of an earlier episode, alert or recovery, becomes `superseded` | |
-  | The notice is written | `pending`, due now; `dashboard` if it does not go to a chat (also when the recovery had already superseded it) | `pending`, due now; `dashboard` if it does not go to a chat |
+  | The notice is written | `pending`, due now; `dashboard` if it does not go to a chat (also when a later switch had already superseded it). A chat notice already `superseded` stays so, is not sent, and is recorded as `dashboard` in the outbox | The same |
   | The alert switches off (e closes) | A `pending` alert becomes `superseded` and is not sent. A `sending` alert stays until its result | Created `pending`, no due time |
   | Due, while `pending` | Claim `sending` and send | Claim `sending` only when the alert is neither `pending` nor `sending`. Otherwise stay `pending`, and do not count a retry |
   | Send accepted | `sent` | `sent` |
