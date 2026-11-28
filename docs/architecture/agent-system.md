@@ -1066,7 +1066,15 @@ them.
   `refs/tags` and `HEAD` before every turn in the running turn's memory (the sandbox cannot reach it;
   nothing else is listed, and packed refs, `gc` and reflogs show no change
   because values are compared, not files), compares them after, and says what changed in the task
-  conversation with one restore command per entry. A symbolic ref is recorded hop by hop: the direct target
+  conversation with one restore command per entry. Commands are given only where the repository keeps its refs in
+  files. **On a reftable repository the report is informational only:** it lists the changes Looper sees, each with
+  no command and `ref_backend_unsupported` (an entry that was not read keeps `ref_file_unreadable`), and the
+  conversation says so. Looper decides this from `extensions.refStorage` in the repository's own `config`, which is
+  where git records the backend: the file is read through the same descriptors as ref files (never a link) and git
+  parses those bytes, without includes. Only an absent key or `files` counts, before and after git reads the refs, in
+  both of the turn's snapshots; any other value, or a `config` that is linked, has another hard link, is over 1 MiB
+  or cannot be read or parsed, is treated like reftable. The rules below about commands apply to the files backend.
+  A symbolic ref is recorded hop by hop: the direct target
   of every link (`git symbolic-ref --no-recurse`), dangling links included (git does not list those, so their
   names come from the loose ref files; a reftable repository has none, and a link newly made dangling there is
   not seen), and every ref its chain goes through outside branches and tags (a `refs/remotes` ref is read only
@@ -1081,8 +1089,8 @@ them.
   no recorded earlier value: it is checked, never written. When no such command can be built, the entry has no
   command but `not_restorable`: `too_many_symrefs` (more than 200 symbolic refs), `git_too_old` (older than
   git 2.46), `chain_outside_refs` (a chain through a name such as `HEAD`), `chain_unreadable` (git could not
-  read a hop), `ref_file_unreadable` (below), `overlapping_turn` (below) or `other_task_branch` (an `info` entry,
-  below); the conversation says why in text the dashboard writes. The command that creates a deleted ref again
+  read a hop), `ref_file_unreadable` (below), `overlapping_turn` (below), `other_task_branch` (an `info` entry,
+  below) or `ref_backend_unsupported` (above); the conversation says why in text the dashboard writes. The command that creates a deleted ref again
   names the zero object id as the expected value, so it refuses once the name exists again. A missing command never hides a change: where git is not asked for direct targets or cannot read
   one, a link whose own file, or the file of a hop outside branches and tags, spells another target is still listed
   (a reftable repository has no such files, so there a retarget that leaves the end of the chain is not seen in
@@ -1129,11 +1137,12 @@ them.
   there and count for "needs you", with `overlapping_turn` (unless another reason applies). What the branch reads
   through is known only when every target in its chain, before and after the turn, is an existing branch under
   `refs/heads/` that is no symbolic ref. Otherwise (a further link; another namespace, per-worktree ones such as
-  `refs/worktree/` included; a root ref or another name outside `refs/`; a missing, refused or unreadable ref), or
+  `refs/worktree/` included; a root ref or another name outside `refs/`; a missing, refused or unreadable ref), when
+  the branch is a symbolic ref whose target neither git (not asked, or no answer) nor a ref file gives, or
   when its own ref file or a directory holding it is refused,
   the report has no command at all, and so do later turns' reports while that lasts. Not covered: a link
-  swapped and swapped back between two reads, a branch linked after the report was made, and in a reftable repository
-  a dangling link, which is not listed. The
+  swapped and swapped back between two reads (the `config` too), and a branch linked after the report was made; in a
+  reftable repository a dangling link is not listed. The
   task branch is recorded once, at the first enablement (`task_manager_branches`, with a
   `sandbox_notice` event that the real checkout is edited directly); a detached `HEAD` then refuses the
   first turn (`head_detached`), and every later turn refuses while `HEAD` is not on that branch
