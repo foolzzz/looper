@@ -395,7 +395,8 @@ def test_the_jail_denies_everything_the_session_is_denied(world, monkeypatch):
     session_env = {**os.environ, "CLAUDE_CONFIG_DIR": str(custom), "XDG_CONFIG_HOME": str(world / "xdg")}
     read_deny = task_manager_sandbox.read_deny_paths(session_env, world / "runtime", ops)
     git_jail.add_session_denies(read_deny)
-    session = task_manager_sandbox.settings_content(world, read_deny=read_deny)["sandbox"]["filesystem"]["denyRead"]
+    session = task_manager_sandbox.settings_content(world, read_deny=read_deny, write_deny=())["sandbox"]["filesystem"][
+        "denyRead"]
     assert str(custom) in session
     assert set(session) <= set(git_jail.read_deny())
     text = git_jail.profile()
