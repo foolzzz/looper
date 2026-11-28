@@ -89,8 +89,10 @@ from looper.agents.tiers.manager import _looper_call
 
 from .compare import outcome
 from . import group_dialogs
+from . import spend as spending
 from .routed_dialogs import cases as _routed_cases
 from .metrics import runner_evidence
+from .spend import SpendLedger, SpendScope
 from .runner import (
     INTERRUPTED, Api, ErrorClass, EvalError, Outcome, _git, aborted_reason, check_case_budget, error_row,
     planned_runtime_types, require_claude,
@@ -4171,7 +4173,8 @@ def _api_session_check(database_url: str, agent: str, since: int, expected_turns
 def run_dialog(api: Api, dialog: Dialog, *, database_url: str, project_id: str, scenarios: Path, mode: str,
                timeout: float, runtime_root: Path | None = None, cap_left: float | None = None,
                switch_spec: dict[str, Any] | None = None,
-               manager_profile: dict[str, Any] | None = None) -> dict[str, Any]:
+               manager_profile: dict[str, Any] | None = None,
+               refused: Callable[[], str | None] | None = None) -> dict[str, Any]:
     """Run ``dialog`` on the server it has to itself; its row without its cost (read once the server stopped).
     No reply within ``timeout`` is an error of class ``timeout``, and any other exception, such as the slow task
     not getting under way, one of class ``harness``; the turns after an error are not sent. With ``cap_left``,
@@ -4185,6 +4188,8 @@ def run_dialog(api: Api, dialog: Dialog, *, database_url: str, project_id: str, 
     overrun: dict[int, float] = {}
 
     def check_budget() -> None:
+        if refused is not None and (reason := refused()):
+            raise SpendingCap(reason)
         if cap_left is not None and _usage(database_url)[0] + _root_overrun(api, overrun) >= cap_left:
             raise SpendingCap("the dialog reached its spending cap")
 
@@ -4482,6 +4487,7 @@ def run(
     delivery_guard: bool = False,
     untrusted_fence: bool = False,
     claude_bin: str | None = None,
+    ledger: SpendLedger | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Run ``dialogs`` ``reps`` times each in ``mode``, rep-major, ``jobs`` at a time, each (dialog, rep) on a
     database, a server, a working directory and a project of its own (``runner.run``'s setup); the run and the JSON file written to
@@ -4510,6 +4516,8 @@ def run(
     require_claude(mode, real_claude, planned_runtime_types(
         register=register, agent=agent, model=model, manager_model=manager_model,
         specs=(manager_agent, switch_agent)))
+    if ledger is not None and real_claude:
+        spending.preflight(ledger, [manager_model or model, model], case_budget_usd if jobs > 1 else None)
     git = _git()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -4532,7 +4540,9 @@ def run(
             scenarios = case / "scenarios.json"
             scenarios.write_text(json.dumps({os.path.realpath(work_dir): dialog.fake_task or _SLOW_FAKE, "manager": {}}),
                                  encoding="utf-8")
-            install_claude(case / "bin", mode=mode, scenarios=scenarios,
+            scope = (SpendScope.open(ledger, dialog.id, rep, manager_model or model or "default")
+                     if ledger is not None and real_claude else None)
+            install_claude(case / "bin", mode=mode, scenarios=scenarios, spend=scope,
                            max_budget_usd=None if register is not None else max_budget_usd,
                            real_claude=real_claude, **({"failure_injection": True} if dialog.failure_hold else {}))
             if dialog.session:
@@ -4597,7 +4607,8 @@ def run(
                         _turn_on(database_url, "untrusted_fence.enabled")
                     row = run_dialog(api, dialog, database_url=database_url, project_id=project_id,
                                      scenarios=scenarios, mode=mode, timeout=timeout,
-                                     runtime_root=case / "runtime", cap_left=cap_left if jobs > 1 else None,
+                                     runtime_root=case / "runtime", cap_left=cap_left,
+                                     **({"refused": scope.refusal} if scope is not None else {}),
                                      switch_spec=switch_agent, manager_profile=configs[dialog.id, rep][1])
                     if delivery_guard or dialog.id == "tools_only_no_text":
                         manager_id = f"manager-{dialog.manager}" if dialog.manager else "manager"
@@ -4618,6 +4629,10 @@ def run(
                     # DSH's full bill is unknown. Use reported root spend for the
                     # suite's observable soft cap rather than a null bill as zero.
                     cost, row["observed_cost_complete"] = observed_cost(cost, row["runtime_evidence"])
+            if scope is not None:  # the server has stopped: a clean case settles at what it recorded
+                if refusal := scope.refusal():
+                    row = {**row, **error_row(ErrorClass.SPENDING_CAP, refusal, stopped_by_cap=True)}
+                scope.settle(cost, "error" if row.get("error_class") or row.get("stopped_by_cap") else "pass")
             return {**row, "cost_usd": round(cost, 6), "models": models}
 
         # A failure to set a dialog's server up is not caught: it stops the run (catch off).

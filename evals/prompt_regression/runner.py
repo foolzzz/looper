@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from looper import ops_config
 from looper.agents import operator_auth
@@ -54,8 +54,10 @@ from looper.agents.project_execution import ProjectExecution
 from looper.agents.provider_presets import api_models
 
 from . import metrics
+from . import spend as spending
 from . import tasks as task_list
 from .fake_claude import REAL_CLAUDE_ENV
+from .spend import EvalError, SpendLedger, SpendScope
 from .tasks import (
     CHOSEN_PROFILE, DEFAULT_GATE_SCRIPT, END_DISCUSSION, EVAL_VAULT, MEMORY_VAULT, MEMORY_WRITE, EvalTask,
 )
@@ -87,10 +89,6 @@ _SERVE = (
     "    serve.ReminderService = partial(serve.ReminderService, clock=lambda: now)\n"
     "serve_agent(host='127.0.0.1', port=int(sys.argv[1]), runtime_root=Path(sys.argv[2]), work_dir=Path(sys.argv[3]))\n"
 )
-
-
-class EvalError(RuntimeError):
-    """The eval could not run (no database, the server did not start, an API call failed)."""
 
 
 class ApiError(EvalError):
@@ -327,13 +325,19 @@ def uses_role_shim(tasks: Iterable[EvalTask]) -> bool:
 
 def install_claude(bin_dir: Path, *, mode: str, scenarios: Path | None = None,
                    max_budget_usd: float | None = None, real_claude: str | None = None,
-                   real_reviewer: bool = False, failure_injection: bool = False) -> Path | None:
+                   real_reviewer: bool = False, failure_injection: bool = False,
+                   spend: SpendScope | Literal["stand-in"] | None = None) -> Path | None:
     """Put the ``claude`` the server runs in ``bin_dir``: the stand-in, or real Claude Code with a budget (none when
     no agent runs it: ``real_claude`` None). With ``real_reviewer`` installs the role-selective stand-in in real
     mode. Each task script chooses real Reviewers, a real Planner, or a scripted Planner
-    (``fake_claude.REAL_CLAUDE_ENV``); other tasks remain fully real."""
+    (``fake_claude.REAL_CLAUDE_ENV``); other tasks remain fully real.
+
+    A real ``claude`` is started only through the spending gate (``spend``): ``max_budget_usd`` is then what each call
+    asks for, and the gate gives it that or less (``spend.launch_cap``). Without a ``spend`` scope the installed
+    ``claude`` refuses every call that could reach a model; ``"stand-in"`` declares that ``real_claude`` is a
+    scripted program that spends nothing."""
     bin_dir.mkdir(parents=True, exist_ok=True)
-    prefix = ""
+    env: dict[str, str] = {}
     if mode == "fake":
         assert scenarios is not None
         target = [sys.executable, str(FAKE_CLAUDE), str(scenarios)]
@@ -344,17 +348,21 @@ def install_claude(bin_dir: Path, *, mode: str, scenarios: Path | None = None,
         if real_reviewer:
             assert scenarios is not None
             target = [sys.executable, str(FAKE_CLAUDE), str(scenarios)]
-            prefix = f"{REAL_CLAUDE_ENV}={shlex.quote(real_claude)} "
+            env = {REAL_CLAUDE_ENV: real_claude}
     if failure_injection:
         assert scenarios is not None
         target = [sys.executable, str(Path(__file__).with_name("failure_cli.py")), str(scenarios), json.dumps(target)]
-    extra = ["--max-budget-usd", f"{max_budget_usd:g}"] if mode == "real" and max_budget_usd else []
     script = bin_dir / "claude"
-    run = prefix + "exec " + " ".join(shlex.quote(part) for part in target) + ' "$@"'
-    # A call that sets its own cap (a spawned run's: the advisor's consult budget) keeps it; the others get the
-    # eval's, which would otherwise override it (the last --max-budget-usd wins).
-    guard = f'case " $* " in *" --max-budget-usd "*) {run} ;; esac\n' if extra else ""
-    script.write_text("#!/bin/sh\n" + guard + run + "".join(f" {shlex.quote(part)}" for part in extra) + "\n")
+    if mode == "real" and spend != "stand-in":
+        config = bin_dir / "claude-spend.json"
+        config.write_text(json.dumps(spending.launcher_config(spend, command=target, env=env,
+                                                              per_call=max_budget_usd)))
+        script.write_text("#!/bin/sh\nexec " + " ".join(shlex.quote(part) for part in (
+            sys.executable, "-I", str(Path(spending.__file__)), "launch", str(config))) + ' "$@"\n')
+    else:
+        prefix = "".join(f"{name}={shlex.quote(value)} " for name, value in env.items())
+        script.write_text("#!/bin/sh\n" + prefix + "exec " + " ".join(shlex.quote(part) for part in target)
+                          + ' "$@"\n')
     script.chmod(0o755)
     return script
 
@@ -1280,6 +1288,7 @@ def run(
     pi_runtime: str = "cli",
     dsh_runtime: str = "cli",
     untrusted_fence: bool = False,
+    ledger: SpendLedger | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Run ``tasks`` ``reps`` times each in ``mode`` (``fake`` or ``real``), ``jobs`` at a time on the one server
     (each in a project, a working directory and a task of its own); returns the run and the JSON file
@@ -1315,6 +1324,8 @@ def run(
     real_claude = shutil.which("claude") if mode == "real" else None
     require_claude(mode, real_claude, planned_runtime_types(register=register, agent=agent, model=model,
                                                           specs=(worker_agent,)))
+    if ledger is not None and real_claude:
+        spending.preflight(ledger, [model], case_budget_usd if jobs > 1 else None)
     version = claude_version(real_claude)
     git = _git()  # what is being evaluated, before anything runs
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -1329,7 +1340,10 @@ def run(
     aborted: str | None = None
     chosen: dict[str, Any] = {}
     worker: dict[str, Any] = {}
+    scope: SpendScope | None = None
     try:
+        if ledger is not None and real_claude:
+            scope = SpendScope.open(ledger, "tasks", 1, model or "default")
         scenarios = root / "scenarios.json"
         work_dirs = {(task.id, rep): root / "work" / task.id / str(rep) for rep in range(1, reps + 1) for task in tasks}
         fake = {task.id: {**task.fake, "_eval_requirement": task.requirement} for task in tasks}
@@ -1337,7 +1351,7 @@ def run(
                                          for (task_id, _), path in work_dirs.items()}), encoding="utf-8")
         install_claude(root / "bin", mode=mode, scenarios=scenarios,
                        max_budget_usd=None if provider is not None or register is not None else max_budget_usd,
-                       real_claude=real_claude, real_reviewer=uses_role_shim(tasks),
+                       real_claude=real_claude, real_reviewer=uses_role_shim(tasks), spend=scope,
                        **({"failure_injection": True} if any(task.failure_handling for task in tasks) else {}))
         (root / "runtime").mkdir(mode=0o700)
         home = root / "home" if mode == "fake" else None
@@ -1427,6 +1441,8 @@ def run(
                 jobs=jobs,
                 run_budget_usd=case_budget_usd,
             )
+            if scope is not None and scope.refusal():
+                stopped = True
     except BaseException as exc:
         aborted = aborted_reason(exc)
         if not isinstance(exc, Exception):
@@ -1442,6 +1458,10 @@ def run(
             if worker_agent is not None:
                 row["worker_agent"] = {key: worker.get(key) for key in
                                        ("profile_id", "name", "runtime_type", "model", "effort")}
+        if scope is not None:  # the server has stopped: a clean run settles at what it recorded
+            clean = not aborted and not stopped and results and all(
+                not (r.get("error_class") or r.get("stopped_by_cap") or r.get("timed_out")) for r in results)
+            scope.settle(sum(float(r.get("cost_usd") or 0.0) for r in results), "pass" if clean else "error")
         path = out_dir / f"{stamp}-{mode}.json"
         run_result = write_result({
             "schema": SCHEMA,

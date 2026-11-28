@@ -520,7 +520,8 @@ def test_comparison_runs_only_affected_cases_at_documented_tiers(tmp_path: Path,
         assert _flag(argv, "--mode") == "real"
         assert _flag(argv, "--reps") == str((2, 1, 2, 1)[index])
         assert _flag(argv, "--jobs") == "4"
-        assert float(_flag(argv, "--total-cap-usd")) == pytest.approx(float(TOTAL) - index * 0.1)
+        assert float(_flag(argv, "--total-cap-usd")) == float(TOTAL)  # one approval, one ledger for every tier
+        assert _flag(argv, "--ledger") == _flag(runs[0], "--ledger")
         assert _flag(argv, "--case-budget-usd") == CASE
         assert _flag(argv, "--max-budget-usd") == CASE
         assert _flag(argv, "--task-timeout" if index < 2 else "--timeout") == "180"
@@ -604,7 +605,7 @@ def test_comparison_does_not_reset_case_reservations_between_tiers(tmp_path: Pat
     completed = _run(tmp_path, comparison_env, script=COMPARISON_SCRIPT)
     assert completed.returncode == 2, completed.stderr
     runs = [r["argv"] for r in _invocations(tmp_path) if "compare" not in r["argv"]]
-    assert [float(_flag(r, "--total-cap-usd")) for r in runs] == [0.55, 0.45]
+    assert [float(_flag(r, "--total-cap-usd")) for r in runs] == [0.55, 0.55]
     assert "remaining budget below case reservation" in (COMPARISON_STATE / "latest/ledger.txt").read_text()
 
 

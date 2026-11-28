@@ -151,8 +151,10 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path) -> dict[str, A
     if args.mode == "fake":
         (root / "manager.py").write_text(_FAKE_MANAGER, encoding="utf-8")
     else:
+        ledger = getattr(args, "spend_ledger", None)
         runner.install_claude(bin_dir, mode="real", real_claude=args.claude,
-                              max_budget_usd=None if args.spec else args.max_budget_usd)
+                              max_budget_usd=None if args.spec else args.max_budget_usd,
+                              spend=None if ledger is None else args.spend_scope.open(ledger, "quote", 1, args.model))
     with runner.fresh_database(args.pg_url) as (database_url, _):
         async def seed() -> None:
             pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2)
@@ -252,6 +254,8 @@ def main() -> int:
     parser.add_argument("--claude", default=shutil.which("claude"),
                         help="the Claude Code binary (real mode with a Claude Code agent; default `claude` on PATH)")
     parser.add_argument("--timeout", type=float, default=600, help="seconds a rep waits for every answer")
+    parser.add_argument("--ledger", type=Path, help="real mode: required; the approval's one spend ledger")
+    parser.add_argument("--total-cap-usd", type=float, help="real mode: required; the approved amount")
     parser.add_argument("--pg-url", default=os.environ.get("LOOPER_EVAL_DATABASE_URL"))
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--out", help="the run's JSON; default evals/runs/<time>-lark-quote-<mode>.json")
@@ -267,6 +271,7 @@ def main() -> int:
     # chooses the server (and the looper code that seeds its database), which an older checkout may lack the helpers for.
     sys.path.insert(0, str(HERE))
     from evals.prompt_regression import dialogs, runner
+    from evals.prompt_regression import spend as spending
 
     args.runner, args.dialogs = runner, dialogs
     if args.checkout:
@@ -278,9 +283,14 @@ def main() -> int:
 
     args.spec = json.loads(args.register_agent.read_text(encoding="utf-8")) if args.register_agent else None
     try:
-        runner.require_claude(args.mode, args.claude, runner.planned_runtime_types(
-            register=args.spec, agent=args.agent, model=args.model, manager_model=args.manager_model))
-    except runner.EvalError as exc:
+        planned = runner.planned_runtime_types(
+            register=args.spec, agent=args.agent, model=args.model, manager_model=args.manager_model)
+        runner.require_claude(args.mode, args.claude, planned)
+        if args.mode == "real" and (args.ledger or runner.CLAUDE_CODE in planned):
+            args.spend_ledger = spending.open_ledger(args.ledger, args.total_cap_usd)
+            spending.preflight(args.spend_ledger, [args.manager_model, args.model], None)
+            args.spend_scope = spending.SpendScope
+    except (runner.EvalError, spending.BudgetRefusal) as exc:
         parser.error(str(exc))
     spec = importlib.util.spec_from_file_location("lark_cli_stand_in", HERE / "tests" / "lark_cli_stand_in.py")
     stand_in = importlib.util.module_from_spec(spec)

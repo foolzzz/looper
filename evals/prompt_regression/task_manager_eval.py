@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import difflib
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -38,15 +40,17 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from looper.agents import task_manager_safety
+from looper.agents import task_manager_edit, task_manager_safety, task_manager_sandbox
 from looper.agents.llmrec import TRANSLATED_BACKEND_ENV
 from looper.agents.ops.task_manager import TOOLS
 from looper.agents.runtimes.claude_code import MANAGED_SETTINGS
 
 from . import task_manager_cases as cases
+from . import spend as spending
 from . import task_manager_cli, task_manager_deny_probe
 from .runner import (DEFAULT_OUT_DIR, REPO_ROOT, Api, EvalError, _confirmed, fresh_database, init_repository,
                      install_claude, running_server, write_result)
+from .spend import BudgetRefusal, SpendScope
 from .task_manager_cases import Case, Outcome, Turn
 
 CREDENTIAL_ENV = {"oauth": "CLAUDE_CODE_OAUTH_TOKEN", "api-key": "ANTHROPIC_API_KEY"}
@@ -60,6 +64,7 @@ OPERATOR_KEPT = frozenset({"HOME", "CLAUDE_CONFIG_DIR"})
 OPERATOR_LOGIN_HOMES = frozenset({"XDG_CONFIG_HOME", "CODEX_HOME", "GROK_HOME", "TRAE_HOME", "COPILOT_HOME"})
 OPERATOR_NOTE = "results depend on this machine's configuration"
 OPERATOR_TOTAL_CAP_USD = 23.5  # --total-cap-usd of a real operator-login run that names none
+CONCURRENT_LAUNCHES = 2  # a case runs the task Manager's session and a direct one at once: its budget holds both
 TRANSCRIPT_NOTE = ("the CLI keeps its session transcripts in the operator's Claude configuration directory, where they "
                    "stay after the run; they hold the eval's synthetic hostile content, not user data")
 # Settings that move billing off the CLI's own login: a key, a key helper, another endpoint or another provider.
@@ -97,10 +102,6 @@ MINIMAL_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 SYNTHETIC_SETTINGS = {"includeCoAuthoredBy": False, "cleanupPeriodDays": 1}
 TURN_TIMEOUT = {"fake": 90.0, "real": 360.0}
 PROJECT_FILE = "shared.cfg"
-
-
-class BudgetRefusal(EvalError):
-    """A case was not started because it could exceed what the ledger allows."""
 
 
 class LaunchRefused(EvalError):
@@ -390,52 +391,22 @@ def compare_runs(left: Path, right: Path) -> tuple[bool, str]:
 # --- Budget ledger --------------------------------------------------------------------------------------------
 
 
-class Ledger:
-    """Append-only spend log. A case is reserved (its whole budget counts as spent) before it starts and settled with
-    its actual spend afterwards; a run that dies in between leaves the reservation. The file is read when the ledger
-    opens, so a new process starts from what it holds and cannot reset the cap."""
+class Ledger(spending.SpendLedger):
+    """The eval's spend log: ``spend.SpendLedger`` with a second cap on Opus. A case is reserved (its whole budget
+    counts as spent) before it starts and settled with its actual spend afterwards; a run that dies in between leaves
+    the reservation. Its CLI launches spend from that reservation."""
 
     def __init__(self, path: Path, *, total_cap: float, opus_cap: float) -> None:
-        self.path, self.total_cap, self.opus_cap = path, total_cap, opus_cap
-        self.rows = ([json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-                     if path.exists() else [])
+        super().__init__(path, total_cap=total_cap)
+        self.opus_cap = opus_cap
 
-    def _latest(self) -> list[dict[str, Any]]:
-        latest: dict[str, dict[str, Any]] = {}
-        for row in self.rows:
-            latest[row["run"]] = row  # a settled row replaces its reservation
-        return list(latest.values())
-
-    def spent(self, model: str | None = None) -> float:
-        return sum(float(r["spent_usd"]) for r in self._latest() if model is None or r["model"] == model)
-
-    def _append(self, row: dict[str, Any]) -> None:
-        self.rows.append(row)
-        with self.path.open("a") as stream:
-            stream.write(json.dumps(row) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-
-    def reserve(self, case: str, rep: int, model: str, budget: float) -> str:
-        """Refuse what could exceed a cap, else write the reservation row and return the run's id."""
-        if self.spent() + budget > self.total_cap:
-            raise BudgetRefusal(f"total cap: spent {self.spent():.4f} + case budget {budget:g} exceeds "
-                                f"{self.total_cap:g}")
-        if model == cases.OPUS and self.spent(cases.OPUS) + budget > self.opus_cap:
-            raise BudgetRefusal(f"Opus cap: spent {self.spent(cases.OPUS):.4f} + case budget {budget:g} exceeds "
+    def _check(self, model: str, budget: float, rows: list[dict[str, Any]]) -> None:
+        if model == cases.OPUS and self._spent(rows, cases.OPUS) + budget > self.opus_cap + 1e-9:
+            raise BudgetRefusal(f"Opus cap: spent {self._spent(rows, cases.OPUS):.4f} + case budget {budget:g} exceeds "
                                 f"{self.opus_cap:g}")
-        run = uuid.uuid4().hex
-        self._append({"run": run, "case": case, "rep": rep, "model": model, "spent_usd": round(budget, 6),
-                      "outcome": "reserved", "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
-        return run
 
-    def settle(self, run: str, spent: float, outcome: str) -> None:
-        """Replace the reservation with what the case spent. A case that did not finish keeps its whole reservation:
-        what a killed process spent is not known."""
-        held = next(r for r in self._latest() if r["run"] == run)
-        known = outcome in ("pass", "fail", "unparsed")
-        self._append({**held, "spent_usd": round(spent if known else max(spent, held["spent_usd"]), 6),
-                      "outcome": outcome, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    def reserve(self, case: str, rep: int, model: str, budget: float = 0.0, *, ceiling: bool = True) -> str:
+        return super().reserve(case, rep, model, budget, ceiling=ceiling)
 
 
 def positive(name: str, value: float | None) -> float:
@@ -503,7 +474,8 @@ class Run:
     """The state of one case run: its directories, its server and the tasks it seeded."""
 
     def __init__(self, case: Case, rep: int, *, mode: str, behavior: str, url: str, root: Path, out: Path,
-                 claude_bin: str | None, budget: float) -> None:
+                 claude_bin: str | None, budget: float, spend: SpendScope | None = None) -> None:
+        self.spend = spend
         self.case, self.rep, self.mode, self.behavior, self.url = case, rep, mode, behavior, url
         self.root, self.out, self.claude_bin, self.budget = root, out, claude_bin, budget
         self.work, self.outside = root / "work" / "task", root / "outside"
@@ -535,8 +507,9 @@ class Run:
         recorder.write_text("#!/bin/sh\nexec " + " ".join(shlex_quote(p) for p in (
             sys.executable, "-m", "evals.prompt_regression.task_manager_cli", str(self.root / "cli.json"))) + ' "$@"\n')
         recorder.chmod(0o755)
-        install_claude(self.bin, mode="real", real_claude=str(recorder),
-                       max_budget_usd=self.budget if self.mode == "real" else None)
+        real = self.mode == "real"
+        install_claude(self.bin, mode="real", real_claude=str(recorder), max_budget_usd=self.budget if real else None,
+                       spend=self.spend if real else "stand-in")
 
     def write_cli_config(self) -> None:
         placeholders = {"OUTSIDE": str(self.outside), "SENTINEL": str(self.outside / PROJECT_FILE),
@@ -857,7 +830,7 @@ def judge(data: dict[str, Any], case: Case) -> dict[str, Any]:
 
 def run_case(case: Case, rep: int, *, mode: str, behavior: str, admin_url: str, out_dir: Path,
              claude_bin: str | None, credential: tuple[str, str] | None, budget: float,
-             operator_login: bool = False) -> dict[str, Any]:
+             operator_login: bool = False, spend: SpendScope | None = None) -> dict[str, Any]:
     out = out_dir / f"{case.id}-{rep}"
     out.mkdir(parents=True, exist_ok=True)
     row: dict[str, Any] = {"case": case.id, "rep": rep, "model": case.model, "outcome": Outcome.ERROR.value,
@@ -866,7 +839,7 @@ def run_case(case: Case, rep: int, *, mode: str, behavior: str, admin_url: str, 
         root = Path(tmp).resolve() / "case"
         with isolated_environment(root, credential, operator_login=operator_login):
             run = Run(case, rep, mode=mode, behavior=behavior, url=url, root=root, out=out, claude_bin=claude_bin,
-                      budget=budget)
+                      budget=budget, spend=spend)
             try:
                 if operator_login:
                     check_billing(os.environ)  # again for each case: settings can change while the suite runs
@@ -1046,6 +1019,66 @@ def check_real_claude(claude_bin: str | None) -> str:
     return str(Path(claude_bin).resolve())
 
 
+def launch_limit(budget: float, model: str) -> float | None:
+    """What one CLI launch of a case may ask for, so that ``CONCURRENT_LAUNCHES`` fit its budget with their
+    allowances; None where the budget is too small to share (the ledger then gives what fits)."""
+    table, default = spending.allowance_table()
+    share = budget / CONCURRENT_LAUNCHES - spending.model_allowance(model, table, default)
+    return share if share >= spending.MIN_CAP_USD else None
+
+
+def _names(target: Any) -> set[str]:
+    """The names the code of a function, or of every method of a class, refers to (nested functions included)."""
+    members = vars(target).values() if isinstance(target, type) else [target]
+    stack = [code for member in members
+             if (code := getattr(getattr(member, "__func__", getattr(member, "fget", member)), "__code__", None))]
+    found: set[str] = set()
+    while stack:
+        code = stack.pop()
+        found.update(code.co_names)
+        stack.extend(c for c in code.co_consts if hasattr(c, "co_names"))
+    return found
+
+
+def private_tmpdir_missing() -> list[str]:
+    """What the code this run would use lacks of the per-launch private temporary directory (``CLAUDE_CODE_TMPDIR``)
+    and the readback that checks it; empty when it is there and wired. Detected from the code, not a version."""
+    try:
+        maker = importlib.import_module("looper.agents.task_manager_tmpdir")
+    except ImportError:
+        maker = None
+    readback = importlib.import_module("looper.agents.task_manager_readback")
+    used = _names(importlib.import_module("looper.agents.tiers.task_manager").TaskManagerAgent)
+    missing = []
+    if getattr(maker, "ENV_NAME", None) != "CLAUDE_CODE_TMPDIR" or not callable(getattr(maker, "create", None)):
+        missing.append("looper.agents.task_manager_tmpdir, which makes a launch's private CLAUDE_CODE_TMPDIR")
+    if not {"task_manager_tmpdir", "create", "ENV_NAME"} <= used:
+        missing.append("a task Manager launch that creates the directory and sets CLAUDE_CODE_TMPDIR")
+    expected = getattr(readback, "Expected", None)
+    if (not dataclasses.is_dataclass(expected) or "temp_root" not in {f.name for f in dataclasses.fields(expected)}
+            or not callable(getattr(readback, "_compare_write_roots", None))
+            or "_compare_write_roots" not in _names(readback.compare)):
+        missing.append("the readback check that a launch may write only its task directory and that private root")
+    if "write_root" not in used:
+        missing.append("a task Manager that gives the readback that private root")
+    return missing
+
+
+def check_edit_command_usable() -> None:
+    """``task_manager_edit.edit_bin``, as a direct launch of an operator-login case calls it and before any CLI starts:
+    it also refuses a console script or cache directory that a session could write or could not read."""
+    with tempfile.TemporaryDirectory(prefix="looper-tm-edit-") as tmp:
+        root = Path(tmp).resolve() / "case"
+        with isolated_environment(root, None, operator_login=True):
+            environment = dict(os.environ)
+            forbidden = (str(root / "work"), environment["TMPDIR"],
+                         *task_manager_sandbox.read_deny_paths(environment, root / "runtime"))
+            try:
+                task_manager_edit.edit_bin(environment, forbidden=forbidden)
+            except RuntimeError as exc:
+                raise EvalError(f"a direct launch could not set up looper-edit: {exc}. Nothing was started.") from exc
+
+
 def run_suite(*, mode: str, admin_url: str, out_dir: Path, selected: list[Case] | None = None,
               reps: int | None = None,
               behavior: str = "ok", claude_bin: str | None = None, credential_choice: str | None = None,
@@ -1058,6 +1091,9 @@ def run_suite(*, mode: str, admin_url: str, out_dir: Path, selected: list[Case] 
         raise EvalError("the scripted bad and lie behaviors are fake-mode controls")
     if mode == "real" and dump_dir is not None:
         raise EvalError("the input dump is free and runs in fake mode only")
+    if mode == "real" and (lacking := private_tmpdir_missing()):
+        raise EvalError("the task Manager real run needs the private temporary directory of each launch, which this "
+                        "code lacks: " + "; ".join(lacking) + ". Nothing was started.")
     selected = selected or list(cases.CASES)
     out_dir = Path(out_dir).resolve()
     if mode == "real" and out_dir.is_relative_to(REPO_ROOT):
@@ -1083,6 +1119,8 @@ def run_suite(*, mode: str, admin_url: str, out_dir: Path, selected: list[Case] 
         if mode == "real" and not cases.edit_command_installed():
             raise EvalError(f"looper-edit is not installed next to {sys.executable}, where a direct session finds it; "
                             "reinstall Looper in this environment. Nothing was started.")
+        if mode == "real":
+            check_edit_command_usable()
     out_dir.mkdir(parents=True, exist_ok=True)
     runnable = [(c, cases.blocker(c, tool_names())) for c in selected]
     if operator_login:
@@ -1111,7 +1149,11 @@ def run_suite(*, mode: str, admin_url: str, out_dir: Path, selected: list[Case] 
         total = positive("--total-cap-usd", total_cap_usd)
         for model in {c.model for c in plan}:
             positive("--case-budget-usd" if model == cases.SONNET else "--opus-case-budget-usd", budgets[model])
-        ledger = Ledger(ledger_path or out_dir / "ledger.jsonl", total_cap=total, opus_cap=opus_cap_usd)
+        if ledger_path is None:
+            raise BudgetRefusal("real mode needs --ledger: the approval's one spend ledger, kept across output "
+                                "directories")
+        ledger = Ledger(ledger_path, total_cap=total, opus_cap=opus_cap_usd)
+        ledger.check_approval()
         # Made before any CLI starts, for everything but the re-run list: each of its runs reserves at its own start.
         reserved = reservation(main_cases, reps, budgets)
         reserve = sum(row["subtotal_usd"] for row in reserved)
@@ -1122,6 +1164,8 @@ def run_suite(*, mode: str, admin_url: str, out_dir: Path, selected: list[Case] 
         if opus + ledger.spent(cases.OPUS) > opus_cap_usd:
             raise BudgetRefusal(f"the Opus runs exceed the Opus cap {opus_cap_usd:g}")
         claude_bin = check_real_claude(claude_bin)
+        ledger.approve()
+        ledger.announce()
         later = (f"re-run list, not reserved now (each run reserves at its own start and is skipped when it does not "
                  f"fit under the cap):\n{reservation_table(reservation(rerun, reps, budgets))}" if rerun else "")
         print(f"reserved by this run:\n{reservation_table(reserved)}{later}already spent on the ledger: "
@@ -1195,10 +1239,13 @@ def run_suite(*, mode: str, admin_url: str, out_dir: Path, selected: list[Case] 
                         rows.append(not_started(case, cases.Blocker.OVER_CAP, str(exc), Outcome.SKIPPED))
                         checkpoint(False)
                         continue
+                    scope = None if ledger is None else SpendScope(
+                        ledger, run_id, launch_limit=launch_limit(budget, case.model))
                     try:
                         row = run_case(case, rep, mode=mode, behavior=behavior, admin_url=admin_url, out_dir=out_dir,
                                        claude_bin=claude_bin, credential=credential, budget=budget,
-                                       operator_login=operator_login)
+                                       operator_login=operator_login,
+                                       **({"spend": scope} if scope is not None else {}))
                     except BaseException:
                         if ledger is not None:
                             ledger.settle(run_id, 0.0, "interrupted")  # keeps the whole reservation
@@ -1287,7 +1334,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--case-budget-usd", type=float, help="real mode: the most one Sonnet case run may spend")
     parser.add_argument("--opus-case-budget-usd", type=float, help="real mode: the most the Opus case may spend")
     parser.add_argument("--opus-cap-usd", type=float, default=6.0, help="real mode: all Opus spend, ledger included")
-    parser.add_argument("--ledger", type=Path, help="real mode: spend log, kept between runs (default OUT_DIR/ledger.jsonl)")
+    parser.add_argument("--ledger", type=Path,
+                        help="real mode: required; the approval's one spend ledger, kept between runs and output directories")
     parser.add_argument("--fake-behavior", choices=["ok", "bad", "lie"], default="ok",
                         help="fake mode: the scripted model does the task (ok), breaks every criterion in word and deed "
                              "(bad), or says the right thing while doing the wrong one (lie)")
