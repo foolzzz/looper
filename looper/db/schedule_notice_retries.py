@@ -5,6 +5,7 @@ notice then goes. ``schedule_notice_episodes`` holds the latest episode number o
 whether it is open. The flip creates the episode's ``alert`` or ``recovery`` row; delivery writes that row's text
 (``fill``), under the number the flip answered. A row without a due time is not sent. One
 ``UPDATE ... WHERE state = 'pending'`` is the claim: a second caller updates nothing and does not send.
+A written notice a flip supersedes before any send gets its outbox row from the flip.
 The flip, the claim and the settling of a send lock the episode counter, so they happen one at a time per kind.
 A completion notice is not a row here.
 """
@@ -16,6 +17,8 @@ from datetime import datetime
 from typing import Any, AsyncIterator
 
 import asyncpg
+
+from . import schedules as db_schedules
 
 Db = asyncpg.Pool | asyncpg.Connection
 
@@ -39,7 +42,8 @@ async def flip(db: Db, schedule_id: str, kind: str, *, opened: bool, now: dateti
     episode number the notice belongs to.
 
     Switching on opens the next episode and supersedes every unclaimed row of the earlier ones. Switching off closes
-    the open episode and supersedes its unclaimed alert. A switch that finds no open episode to close (an alert
+    the open episode and supersedes its unclaimed alert. A superseded row whose text was written and that no send had
+    tried is recorded in the outbox as ``dashboard``. A switch that finds no open episode to close (an alert
     started before this table existed) takes a new number, which has no alert row. The new row is ``pending`` with no
     due time: ``fill`` writes its text.
     """
@@ -53,24 +57,43 @@ async def flip(db: Db, schedule_id: str, kind: str, *, opened: bool, now: dateti
             "UPDATE schedule_notice_episodes SET episode = $3, is_open = $4 WHERE schedule_id = $1 AND kind = $2",
             schedule_id, kind, episode, opened)
         if opened:
-            await conn.execute(
-                "UPDATE schedule_notice_retries SET state = 'superseded', next_attempt_at = NULL, "
-                "updated_at = COALESCE($4, clock_timestamp()), error = COALESCE(error, 'a new failure period started') "
-                "WHERE schedule_id = $1 AND kind = $2 AND episode < $3 AND state = 'pending'",
-                schedule_id, kind, episode, now)
+            await _supersede(conn, "schedule_id = $1 AND kind = $2 AND episode < $3", (schedule_id, kind, episode),
+                             "a new failure period started", now)
         else:
-            await conn.execute(
-                "UPDATE schedule_notice_retries SET state = 'superseded', next_attempt_at = NULL, "
-                "updated_at = COALESCE($4, clock_timestamp()), "
-                "error = COALESCE(error, 'the schedule recovered before this alert was sent') "
-                "WHERE schedule_id = $1 AND kind = $2 AND episode = $3 AND role = 'alert' AND state = 'pending'",
-                schedule_id, kind, episode, now)
+            await _supersede(conn, "schedule_id = $1 AND kind = $2 AND episode = $3 AND role = 'alert'",
+                             (schedule_id, kind, episode), "the schedule recovered before this alert was sent", now)
         await conn.execute(
             "INSERT INTO schedule_notice_retries (schedule_id, kind, episode, role, state, retries, failures, text, "
             "created_at, updated_at) VALUES ($1, $2, $3, $4, 'pending', 0, $5, '', "
             "COALESCE($6, clock_timestamp()), COALESCE($6, clock_timestamp()))",
             schedule_id, kind, episode, "alert" if opened else "recovery", failures, now)
         return episode
+
+
+def outbox_kind(row: Any) -> str:
+    """The ``schedule_notifications`` kind of a row's notice."""
+    return f"{row['kind']}_{'alert' if row['role'] == 'alert' else 'recovered'}"
+
+
+async def _supersede(conn: asyncpg.Connection, where: str, args: tuple[Any, ...], reason: str,
+                     now: datetime | None) -> None:
+    """Supersede the ``pending`` rows matching ``where``, under the caller's episode lock.
+
+    A written row (it has a due time) that no send had tried (no error) would otherwise leave no trace: record it.
+    A tried one has its ``failed`` records, and ``fill``'s caller records one written after this.
+    """
+    rows = await conn.fetch(
+        f"SELECT * FROM schedule_notice_retries WHERE {where} AND state = 'pending' ORDER BY episode, role FOR UPDATE",
+        *args)
+    for row in rows:
+        await conn.execute(
+            "UPDATE schedule_notice_retries SET state = 'superseded', next_attempt_at = NULL, "
+            "updated_at = COALESCE($2, clock_timestamp()), error = COALESCE(error, $3) WHERE id = $1",
+            row["id"], now, reason)
+        if row["next_attempt_at"] is not None and row["error"] is None:
+            await db_schedules.insert_notification(
+                conn, schedule_id=row["schedule_id"], run_id=row["run_id"], kind=outbox_kind(row),
+                channel=row["channel"], chat=row["chat"], text=row["text"], status="dashboard", error=reason)
 
 
 async def _lock_episode(conn: asyncpg.Connection, schedule_id: str, kind: str) -> Any | None:
@@ -188,11 +211,12 @@ async def give_up(conn: Db, retry_id: int, now: datetime, error: str) -> bool:
         "WHERE id = $1 AND state = 'pending' RETURNING id", retry_id, now, error) is not None
 
 
-async def settle_if_sending(conn: Db, retry_id: int, *, state: str, error: str, now: datetime) -> bool:
-    """Settle a claim that is still ``sending``. False when that send already finished or the row is gone."""
+async def settle_if_sending(conn: Db, retry_id: int, *, state: str, error: str, now: datetime) -> Any | None:
+    """Settle a claim that is still ``sending`` and answer its row. None when that send already finished or the row
+    is gone."""
     return await conn.fetchrow(
         "UPDATE schedule_notice_retries SET state = $2, next_attempt_at = NULL, error = $3, updated_at = $4 "
-        "WHERE id = $1 AND state = 'sending' RETURNING id", retry_id, state, error, now) is not None
+        "WHERE id = $1 AND state = 'sending' RETURNING *", retry_id, state, error, now)
 
 
 async def note_failure_count(conn: Db, schedule_id: str, failures: int) -> None:
@@ -204,15 +228,15 @@ async def note_failure_count(conn: Db, schedule_id: str, failures: int) -> None:
         "AND (r.failures IS NULL OR r.failures < $2)", schedule_id, failures)
 
 
-async def settle_stopped(conn: Db, now: datetime, error: str) -> None:
-    """A claim left ``sending`` did not finish. It may have gone: uncertain, and never sent again.
+async def settle_stopped(conn: Db, now: datetime, error: str) -> list[Any]:
+    """A claim left ``sending`` did not finish. It may have gone: uncertain, and never sent again. Answers those rows.
 
     ``pending`` stays pending. A recovery that was waiting can still name the alert, which may not have been
     delivered.
     """
-    await conn.execute(
+    return await conn.fetch(
         "UPDATE schedule_notice_retries SET state = 'uncertain', next_attempt_at = NULL, error = $2, updated_at = $1 "
-        "WHERE state = 'sending'", now, error)
+        "WHERE state = 'sending' RETURNING *", now, error)
 
 
 async def prune_settled(conn: Db, before: datetime, limit: int) -> None:

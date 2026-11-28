@@ -380,10 +380,6 @@ def _family_role(kind: Kind) -> tuple[str, str]:
     return kind.value.removesuffix("_alert"), "alert"
 
 
-def _outbox_kind(row: Any) -> str:
-    return f"{row['kind']}_{'alert' if row['role'] == 'alert' else 'recovered'}"
-
-
 def recovered_text(schedule: Mapping[str, Any], project_name: str, run: Mapping[str, Any], kind: Kind, *,
                    base: str = "") -> str:
     what = "不再连续失败" if kind is Kind.FAILURES_RECOVERED else "又有成功的运行"
@@ -713,7 +709,8 @@ class Notifier:
 
     async def settle_stopped(self) -> None:
         """A restart found claims still ``sending``: the channel may already have them, so they are not sent again."""
-        await db_notice.settle_stopped(db_connection.get_pool(), self._clock(), STOPPED_ERROR)
+        for row in await db_notice.settle_stopped(db_connection.get_pool(), self._clock(), STOPPED_ERROR):
+            await self._record_unfinished(row, STOPPED_ERROR)
 
     async def retry_due(self, now: datetime, *, paused: Callable[[], bool] | None = None) -> None:
         """Send each due pending notice once. The claim is the lock: a second pass updates nothing.
@@ -731,13 +728,16 @@ class Notifier:
             try:
                 await asyncio.wait_for(self._retry_one(row, now), SEND_TIMEOUT_SECONDS)
             except TimeoutError:
-                if await db_notice.settle_if_sending(
+                if claimed := await db_notice.settle_if_sending(
                         pool, row["id"], state="uncertain", error=SEND_TIMEOUT_ERROR, now=now):
-                    logger.warning("schedule %s: the %s notice send timed out", row["schedule_id"], _outbox_kind(row))
+                    logger.warning("schedule %s: the %s notice send timed out", row["schedule_id"],
+                                   db_notice.outbox_kind(row))
+                    await self._record_unfinished(claimed, SEND_TIMEOUT_ERROR)
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("schedule %s: could not retry the %s notice", row["schedule_id"], _outbox_kind(row))
+                logger.exception("schedule %s: could not retry the %s notice", row["schedule_id"],
+                                 db_notice.outbox_kind(row))
 
     async def _retry_one(self, row: Any, now: datetime) -> None:
         pool = db_connection.get_pool()
@@ -745,7 +745,7 @@ class Notifier:
         if schedule is None:
             await db_notice.give_up(pool, row["id"], now, "the schedule is gone")
             return
-        kind = Kind(_outbox_kind(row))
+        kind = Kind(db_notice.outbox_kind(row))
         reason = await self._retry_refusal(schedule, kind, row["run_id"])
         if reason is not None:
             if await db_notice.give_up(pool, row["id"], now, reason):
@@ -900,7 +900,7 @@ class Notifier:
         if outcome is PostOutcome.REJECTED and not error:
             error = "the channel refused the send"
         state, nxt = _retry_state(outcome, int(row["retries"]), now)
-        kind = _outbox_kind(row)
+        kind = db_notice.outbox_kind(row)
         await db_notice.finish_send(
             db_connection.get_pool(), int(row["id"]), outcome=outcome.value,
             error=None if outcome is PostOutcome.SENT else error, now=now, rejected_state=state, rejected_at=nxt)
@@ -910,6 +910,12 @@ class Notifier:
         if outcome is not PostOutcome.SENT:
             logger.warning("schedule %s: the %s message to %s could not be sent", schedule["id"], kind, channel)
         return status
+
+    async def _record_unfinished(self, row: Any, error: str) -> None:
+        """The outbox row of a send that gave no result. It holds the stored text, without a recovery's
+        supplement."""
+        await self._record_outbox({"id": row["schedule_id"]}, db_notice.outbox_kind(row), row["text"], row["run_id"],
+                                  row["channel"], row["chat"], "failed", error)
 
     async def _record_outbox(self, schedule: Mapping[str, Any], kind: str, text: str, run_id: str | None,
                              channel: str | None, chat: str | None, status: str, error: str | None) -> None:

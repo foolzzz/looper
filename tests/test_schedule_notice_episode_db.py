@@ -24,7 +24,7 @@ from typing import Any
 
 import pytest
 
-from looper.agents import schedules
+from looper.agents import schedule_notify, schedules
 from looper.agents.channels.base import NotifyAnswer, PostOutcome
 from looper.agents.schedule_notify import Kind, _summary_line
 from looper.db import schedule_notice_retries as db_notice, schedules as db_schedules
@@ -270,6 +270,37 @@ class _World:
             await self._end(self.channel.open()[0], "sent")
         assert not self.passes
 
+    async def check_outbox(self) -> None:
+        """Every notice that was written ends with exactly one outbox row per finished send, or, when it was never
+        sent, exactly one row saying why. A retry stopped by the allowlist adds the one row of that stop."""
+        if self.deleted_at:
+            return  # the outbox goes with the schedule
+        written = await self.env.pool.fetch(
+            "SELECT * FROM schedule_notice_retries WHERE schedule_id = $1 AND text <> '' ORDER BY id", self.sid)
+        outbox = await self.env.pool.fetch(
+            "SELECT * FROM schedule_notifications WHERE schedule_id = $1 ORDER BY created_at, id", self.sid)
+        matched = 0
+        for row in written:
+            episode, role = row["episode"], row["role"]
+            kind = f"{self.family}_{'alert' if role == 'alert' else 'recovered'}"
+            assert row["state"] not in ("pending", "sending"), ("a written notice never settled", dict(row))
+            records = [r for r in outbox
+                       if r["kind"] == kind and int(_EP.search(r["text"].splitlines()[0]).group(1)) == episode]
+            matched += len(records)
+            seen = [(r["status"], r["error"]) for r in records]
+            flights = [f for f in self.channel.flights if (f.episode, f.role) == (episode, role)]
+            if not flights:
+                assert len(records) == 1 and records[0]["status"] != "sent", (
+                    "O1 a notice never sent has not exactly one record", role, episode, row["state"], seen)
+                self.covered[f"recorded unsent {row['state']}"] += 1
+                continue
+            stops = [r for r in records if (r["error"] or "").startswith("the notification target is unavailable")]
+            attempts = [r for r in records if r not in stops]
+            assert len(stops) <= (row["state"] == "gave_up") and sorted(r["status"] for r in attempts) == sorted(
+                "sent" if f.outcome == "sent" else "failed" for f in flights), (
+                "O2 the records are not one per send", role, episode, row["state"], [f.outcome for f in flights], seen)
+        assert matched == len(outbox), ("O3 a record of a notice nothing wrote", [dict(r) for r in outbox])
+
     async def check(self) -> None:
         for episode in range(1, self.episode + 1):
             flights = {role: [f for f in self.channel.flights if (f.episode, f.role) == (episode, role)]
@@ -414,6 +445,7 @@ def test_episode_sequences_keep_alert_and_recovery_sends_apart(monkeypatch: pyte
                     sid, _channel = await _setup(env)
                 await env.pool.execute("DELETE FROM schedule_notice_retries WHERE schedule_id = $1", sid)
                 await env.pool.execute("DELETE FROM schedule_notice_episodes WHERE schedule_id = $1", sid)
+                await env.pool.execute("DELETE FROM schedule_notifications WHERE schedule_id = $1", sid)
                 await env.pool.execute(
                     "UPDATE schedules SET failures_alert_at = NULL, stale_alert_at = NULL, deadline_alert_at = NULL, "
                     "overlap_alert_at = NULL, consecutive_failures = 0 WHERE id = $1", sid)
@@ -426,6 +458,7 @@ def test_episode_sequences_keep_alert_and_recovery_sends_apart(monkeypatch: pyte
                         await world.apply(event)
                     await world.finish()
                     await world.check()
+                    await world.check_outbox()
                     assert not errors.messages, ("I8 raised", errors.messages)
                 except Exception as exc:
                     raise AssertionError(
@@ -443,6 +476,8 @@ def test_episode_sequences_keep_alert_and_recovery_sends_apart(monkeypatch: pyte
             assert covered[f"{event} while alert sending"], (event, covered)
         for event in ("T", "REC", "DUE", "RST", "DEL"):
             assert covered[f"{event} while recovery sending"], (event, covered)
+        for state in ("superseded", "dashboard"):
+            assert covered[f"recorded unsent {state}"], (state, covered)
 
     run_scheduled(test, monkeypatch, tmp_path)
 
@@ -631,6 +666,91 @@ def test_a_recovery_handed_over_before_its_periods_alert_is_sent(monkeypatch: py
         await _handed(env, sid, Kind.OVERLAP_ALERT, "告警：2", opened)
         await env.scheduler._notifier.retry_due(env.clock.now)
         assert [text.splitlines()[0] for text in channel.got] == ["告警：1", "恢复：1", "恢复：2"], channel.got
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+async def _records(env: ScheduleEnv, sid: str) -> list[tuple[str, str, str]]:
+    return [(row["kind"], row["status"], row["text"]) for row in await env.pool.fetch(
+        "SELECT kind, status, text FROM schedule_notifications WHERE schedule_id = $1 ORDER BY created_at, id", sid)]
+
+
+def test_a_written_alert_overtaken_by_its_recovery_is_recorded_on_the_dashboard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        sid, channel = await _setup(env)
+        await _handed(env, sid, Kind.STALE_ALERT, "告警：1", await _switched(env, sid, "stale", True))
+        closed = await _switched(env, sid, "stale", False)
+        # the record is written by the switch itself, before any delivery or retry pass
+        assert await _records(env, sid) == [("stale_alert", "dashboard", "告警：1")]
+        await _handed(env, sid, Kind.STALE_RECOVERED, "恢复：1", closed)
+        await env.scheduler._notifier.retry_due(env.clock.now)
+        await env.scheduler._notifier.retry_due(env.clock.now)
+        assert [text.splitlines()[0] for text in channel.got] == ["恢复：1"]
+        assert [(kind, status) for kind, status, _ in await _records(env, sid)] == [
+            ("stale_alert", "dashboard"), ("stale_recovered", "sent")]
+        record = await env.pool.fetchrow("SELECT * FROM schedule_notifications WHERE kind = 'stale_alert'")
+        assert (record["channel"], record["chat"]) != (None, None) and record["error"] == (
+            "the schedule recovered before this alert was sent")
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_written_notices_overtaken_by_a_new_failure_period_are_recorded_on_the_dashboard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        sid, channel = await _setup(env)
+        await _handed(env, sid, Kind.STALE_ALERT, "告警：1", await _switched(env, sid, "stale", True))
+        await _handed(env, sid, Kind.STALE_RECOVERED, "恢复：1", await _switched(env, sid, "stale", False))
+        await _handed(env, sid, Kind.STALE_ALERT, "告警：2", await _switched(env, sid, "stale", True))
+        await env.scheduler._notifier.retry_due(env.clock.now)
+        await env.scheduler._notifier.retry_due(env.clock.now)
+        assert channel.got == ["告警：2"]
+        assert await _records(env, sid) == [("stale_alert", "dashboard", "告警：1"),
+                                            ("stale_recovered", "dashboard", "恢复：1"),
+                                            ("stale_alert", "sent", "告警：2")]
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_a_refused_notice_overtaken_by_a_switch_keeps_only_its_failed_record(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        sid, channel = await _setup(env)
+        channel.script = ["rejected", "rejected"]
+        await _handed(env, sid, Kind.STALE_ALERT, "告警：1", await _switched(env, sid, "stale", True))
+        await env.scheduler._notifier.retry_due(env.clock.now)
+        await _handed(env, sid, Kind.STALE_RECOVERED, "恢复：1", await _switched(env, sid, "stale", False))
+        await env.scheduler._notifier.retry_due(env.clock.now)  # the recovery is refused
+        await _switched(env, sid, "stale", True)
+        assert [(kind, status) for kind, status, _ in await _records(env, sid)] == [
+            ("stale_alert", "failed"), ("stale_recovered", "failed")]
+        assert await _rows(env, "stale") == [(1, "alert", "superseded"), (1, "recovery", "superseded"),
+                                             (2, "alert", "pending")]
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_a_send_that_times_out_is_recorded_as_failed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        sid, channel = await _setup(env)
+        await _handed(env, sid, Kind.STALE_ALERT, "告警：slow", await _switched(env, sid, "stale", True))
+
+        async def hang(*_args: Any, **_kwargs: Any) -> tuple[bool, None]:
+            await asyncio.Event().wait()
+            return True, None
+
+        env.scheduler._notifier._sender = hang
+        monkeypatch.setattr(schedule_notify, "SEND_TIMEOUT_SECONDS", 1)
+        await env.scheduler._notifier.retry_due(env.clock.now)
+        env.scheduler._notifier._sender = channel
+        await env.scheduler._notifier.retry_due(env.clock.now)
+        assert await _rows(env, "stale") == [(1, "alert", "uncertain")] and not channel.got
+        assert await _records(env, sid) == [("stale_alert", "failed", "告警：slow")]
+        assert await env.pool.fetchval("SELECT error FROM schedule_notifications") == schedule_notify.SEND_TIMEOUT_ERROR
 
     run_scheduled(test, monkeypatch, tmp_path)
 

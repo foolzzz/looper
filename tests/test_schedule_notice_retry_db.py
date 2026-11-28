@@ -285,6 +285,8 @@ def test_a_stop_in_the_middle_of_a_retry_does_not_send_it_twice(monkeypatch: pyt
         [row] = await _retries(env)
         assert row["state"] == "uncertain" and "stopped" in row["error"]
         assert len(channel.alerts()) == 2
+        # the first refusal and the send the stop interrupted, each recorded once
+        assert await _outbox(env, sid, "failures_alert") == ["failed", "failed"]
 
     run_scheduled(test, monkeypatch, tmp_path)
 
