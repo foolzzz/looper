@@ -649,7 +649,9 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   preferences, standing rules and background facts (`about`) — with relative-path, heading and line citations.
   Inline `[kind:: fact]` bullets compile under `About:`; `person`, `decision`, `commitment`, `request` and
   `deadline` remain under `Standing rules:`, while `preference` and `habit` remain under `Communication:`.
-  Superseded and deleted entries, frontmatter and fenced code are excluded; unknown kinds are skipped;
+  An inline bullet that also carries `[share:: hook]` (exact, case-sensitive) is shared with local sessions; the
+  field never reaches compiled text. Superseded and deleted entries, frontmatter and fenced code are excluded;
+  unknown kinds are skipped;
   backticks are normalized. Duplicate single-value fields fail compilation. The text stays within 1500 Unicode
   characters, dropping lower-priority fields first (`About:` before `Standing rules:`) and truncating a remaining
   oversized value with `…`. Profiles without facts keep exactly the same compiled text.
@@ -665,12 +667,19 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   otherwise it is its own resident section before Projects. Shared and API-client turns never receive private
   profile text in stable-state removal lines either. This does not erase profile text already present in a
   shared resident session's history.
-  `looper profile show [--runtime-root …] [--config …]` reads the same file with the same compiler and prints
-  exactly the resident section's body, with no added newline, whether injection is on or off. It makes no model
-  call or schema/cache write. Its worker bounds its database and settings reads to 0.7 seconds after its imports, and the parent waits at most 4.5 seconds for the worker to exit;
+  `looper profile show [--runtime-root …] [--config …]` reads the same file with the same compiler, validates the
+  whole note, and prints only the active inline entries marked `[share:: hook]`, under the same 1500-character
+  cap, with no added newline, whether injection is on or off. Heading fields, plain rules and unmarked entries
+  stay out of this output and remain in the Manager's profile. After upgrading, an installation whose profile note
+  marks no entry gets empty output from the SessionStart hook and from `looper profile show`, and
+  `looper claude-code status` prints `Looper: not answering (profile unavailable or empty (check
+  knowledge_vault.profile_source, database settings and that entries carry [share:: hook]))` (exit 1 when the hook
+  is installed); the Manager's resident profile, `profile.get`, the dashboard, Lark and Telegram are unchanged.
+  The command makes no model call or schema/cache write. Its worker bounds its database and settings reads to 0.7
+  seconds after its imports, and the parent waits at most 4.5 seconds for the worker to exit;
   missing settings, an unavailable database, an invalid profile or timeout prints nothing and exits 0.
   Output is bounded by the compiler's 1500-character cap (at most 6000 UTF-8 bytes).
-  `looper claude-code profile` prints the same text for the operator's own Claude Code
+  `looper claude-code profile` prints that shared subset for the operator's own Claude Code
   ([session-start hook](#the-operators-own-claude-code-profile-at-session-start)). Lark and Telegram share the
   Manager path and need no new configuration command. Real-model evaluation remains pending maintainer approval.
   See the [operator profile RFC](rfcs/operator-profile-v0.zh-CN.md) for the original compiler design.
@@ -1928,7 +1937,8 @@ runs without the shared leader; OMP 18.4.3).
 ### The operator's own Claude Code: profile at session start
 
 `looper claude-code profile` reuses `looper profile show` and the Manager's single compiler; it reads the
-configured vault note locally through the database, without an HTTP request, model call or cache write.
+configured vault note locally through the database, without an HTTP request, model call or cache write, and
+keeps only entries marked `[share:: hook]` (the rest stays available on demand through `vault_read`).
 `--hook` returns SessionStart JSON whose `additionalContext` is that same text, capped at 3000 characters.
 The shared reader gives its worker 4.5 seconds in total, including imports (the hook itself is cut off at 5 seconds); an unavailable or empty profile,
 errors and timeouts produce no stdout or stderr and exit 0. A stopped HTTP server alone does not prevent a read.
