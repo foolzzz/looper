@@ -723,19 +723,61 @@ def test_a_local_clone_with_hard_linked_objects_passes(repo, tmp_path):
         assert safe(clone, *command).returncode == 0, command
 
 
+def _reftable(directory: Path) -> None:
+    try:
+        plain(directory.parent, "init", "-q", "--ref-format=reftable", "-b", "main", str(directory))
+    except subprocess.CalledProcessError:
+        pytest.skip("this git does not write reftable repositories (--ref-format=reftable)")
+    plain(directory, "commit", "-q", "--allow-empty", "-m", directory.name)
+
+
 def test_a_reftable_repository_and_its_worktree_pass(tmp_path):
     directory = tmp_path / "reftable"
-    try:
-        plain(tmp_path, "init", "-q", "--ref-format=reftable", "-b", "main", str(directory))
-    except subprocess.CalledProcessError:
-        pytest.skip("this git does not write reftable repositories")
-    plain(directory, "commit", "-q", "--allow-empty", "-m", "a")
+    _reftable(directory)
     plain(directory, "worktree", "add", "-q", "-b", "other", str(tmp_path / "other"))
     assert (directory / ".git" / "HEAD").read_text() == "ref: refs/heads/.invalid\n"  # positive control: git's stub
     for place in (directory, tmp_path / "other"):
         assert git_safe.check_repository(place) is not None
         assert safe(place, "commit", "-q", "--allow-empty", "-m", "c").returncode == 0
         assert safe(place, "branch").returncode == 0
+        for command in (("worktree", "list", "--porcelain"), ("log", "--all", "-1")):
+            assert safe(place, *command).returncode == 0, command
+
+
+@pytest.mark.parametrize("shape", ["directory-link", "table-link", "list-link", "table-hardlink"])
+def test_another_worktrees_reftable_is_checked_before_a_command_that_reads_its_head(tmp_path, shape):
+    directory, other = tmp_path / "repo", tmp_path / "other"
+    _reftable(directory)
+    _reftable(other)
+    plain(directory, "worktree", "add", "-q", "--detach", str(tmp_path / "wt"), "HEAD")
+    plain(other, "worktree", "add", "-q", "-b", "elsewhere-branch", str(tmp_path / "owt"), "HEAD")
+    _judged(directory)
+    place = directory / ".git" / "worktrees" / "wt" / "reftable"
+    source = other / ".git" / "worktrees" / "owt" / "reftable"
+    shutil.rmtree(place)
+    if shape == "directory-link":
+        place.symlink_to(source)
+        refused_at = [""]
+    else:
+        place.mkdir()
+        tables = sorted(path.name for path in source.iterdir() if path.name != "tables.list")
+        assert tables  # control: there is a table besides the list
+        shared = ["tables.list"] if shape == "list-link" else tables
+        for path in source.iterdir():
+            if path.name not in shared:
+                shutil.copy(path, place / path.name)
+            elif shape == "table-hardlink":
+                os.link(path, place / path.name)
+            else:
+                (place / path.name).symlink_to(path)
+        refused_at = [f"/{name}" for name in shared]
+    # Positive control: git reads the other repository's worktree through it.
+    assert "refs/heads/elsewhere-branch" in plain(directory, "worktree", "list", "--porcelain")
+    assert safe(directory, "for-each-ref").returncode == 0  # control: not read for every command
+    with pytest.raises(git_safe.RepositoryRefused) as refused:
+        safe(directory, "worktree", "list", "--porcelain")
+    assert refused.value.reason == ("ref_hardlink" if shape == "table-hardlink" else "ref_symlink")
+    assert refused.value.path in [f".git/worktrees/wt/reftable{name}" for name in refused_at]
 
 
 def _hard_link(repo: Path, place: str) -> None:
@@ -875,6 +917,8 @@ def test_another_worktrees_head_on_a_branch_is_accepted(repo, target):
     ("worktrees/wt/ORIG_HEAD", "worktrees/wt/ORIG_HEAD"),
     ("worktrees/wt/refs/bisect/bad", "worktrees/wt/refs/bisect/bad"),
     ("worktrees/wt/ORIG_HEAD", "main..worktrees/wt/ORIG_HEAD"),
+    ("worktrees/wt/ORIG_HEAD", "Worktrees/wt/ORIG_HEAD"),  # the same file where names ignore case
+    ("worktrees/wt/ORIG_HEAD", "main..WORKTREES/wt/ORIG_HEAD"),
 ])
 def test_a_command_given_another_worktrees_ref_walks_everything(repo, place, revision):
     _judged(repo)
