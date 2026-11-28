@@ -266,7 +266,7 @@ def test_a_direct_session_has_neither_the_database_address_nor_the_ops_file(worl
     ops = world / "elsewhere" / "ops.toml"
     denied = task_manager_sandbox.read_deny_paths(child_env.inherited(), world / "runtime", ops)
     assert str(ops) in denied and str(world / "runtime") in denied
-    content = task_manager_sandbox.settings_content(world / "task", read_deny=denied)["sandbox"]
+    content = task_manager_sandbox.settings_content(world / "task", read_deny=denied, write_deny=())["sandbox"]
     assert content["filesystem"]["allowWrite"] == [] and content["network"]["allowedDomains"] == []
 
 
