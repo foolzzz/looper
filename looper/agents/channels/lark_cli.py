@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import json
 import math
@@ -41,6 +42,12 @@ CALL_TIMEOUT_SECONDS = 20.0
 # How often a call in another thread looks for cancellation. Short enough that stop() reaps lark-cli promptly,
 # long enough that the wait is not a busy loop.
 _POLL_SECONDS = 0.05
+# A cancelled call waits this long for its reader to kill the child, and a reap waits this long for the child to
+# die. The wait is bounded: the loop joins its default executor on shutdown, so a read that never returns would
+# keep the process alive. Starts and reads run on a daemon thread instead (``_off_loop``).
+_REAP_SECONDS = 2.0
+# A start that never returns is a failed start. Long enough for a slow fork; a stuck one ends and is reaped.
+_SPAWN_SECONDS = 60.0
 IDENTITY_TTL_SECONDS = 30.0
 NAMES_TTL_SECONDS = 300.0
 SEARCH_MAX = 10
@@ -297,11 +304,51 @@ def environment() -> dict[str, str]:
 
 
 def _kill_and_reap(process: subprocess.Popen[bytes]) -> None:
-    """SIGKILL ``process`` and wait for it. One thread owns the ``Popen``; this runs on that thread."""
+    """SIGKILL ``process`` and wait for it. One thread owns the ``Popen``; this runs on that thread.
+
+    ``communicate`` without a timeout holds the process lock inside ``waitpid``. A later ``poll`` then never
+    observes the exit, so the wait is bounded and a child that does not die is left for the caller to give up on.
+    """
     with contextlib.suppress(OSError):
         process.kill()
-    with contextlib.suppress(OSError):
-        process.communicate()
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        process.communicate(timeout=_REAP_SECONDS)
+
+
+async def _off_loop(func: Any, /, *args: Any) -> Any:
+    """Run ``func`` on a daemon thread and wait for it. The loop stays free while it runs.
+
+    The default executor's threads are not daemons: shutting the loop joins them. A lark-cli start or read that
+    never returns would keep the process alive after the caller has already given up.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[Any] = loop.create_future()
+    ctx = contextvars.copy_context()
+
+    def run() -> None:
+        try:
+            result = ctx.run(func, *args)
+        except BaseException as exc:
+            outcome: tuple[bool, Any] = (False, exc)
+        else:
+            outcome = (True, result)
+
+        def publish() -> None:
+            if future.done():
+                return
+            ok, value = outcome
+            if ok:
+                future.set_result(value)
+            else:
+                future.set_exception(value)
+
+        try:
+            loop.call_soon_threadsafe(publish)
+        except RuntimeError:
+            return  # the loop is closed; the caller is already gone
+
+    threading.Thread(target=run, name="lark-off-loop", daemon=True).start()
+    return await future
 
 
 async def _spawn(program: str, *args: str, env: Mapping[str, str], cwd: Path | None = None,
@@ -310,7 +357,8 @@ async def _spawn(program: str, *args: str, env: Mapping[str, str], cwd: Path | N
     """Start ``program`` off the event-loop thread.
 
     ``asyncio.create_subprocess_exec`` still calls ``Popen`` on the loop thread, and that fork (closing the
-    parent's other descriptors) stalls the loop for the whole spawn.
+    parent's other descriptors) stalls the loop for the whole spawn. A start that does not return within
+    ``_SPAWN_SECONDS`` is the same failure as an exec the operating system refused.
     """
     box: list[subprocess.Popen[bytes] | BaseException] = []
     started = threading.Event()
@@ -325,14 +373,27 @@ async def _spawn(program: str, *args: str, env: Mapping[str, str], cwd: Path | N
             started.set()
 
     def reap_if_started() -> None:
+        if not started.wait(_REAP_SECONDS):
+            # Still inside the fork. Keep waiting on a daemon so this call can return.
+            threading.Thread(target=_reap_when_started, name="lark-cli-reap", daemon=True).start()
+            return
+        _reap_box()
+
+    def _reap_when_started() -> None:
         started.wait()
+        _reap_box()
+
+    def _reap_box() -> None:
         if box and isinstance(box[0], subprocess.Popen):
             _kill_and_reap(box[0])
 
     try:
-        await asyncio.to_thread(start)
+        await asyncio.wait_for(_off_loop(start), _SPAWN_SECONDS)
+    except asyncio.TimeoutError:
+        threading.Thread(target=reap_if_started, name="lark-cli-reap", daemon=True).start()
+        raise OSError(f"lark-cli did not start within {_SPAWN_SECONDS:g} s") from None
     except asyncio.CancelledError:
-        await asyncio.to_thread(reap_if_started)
+        await _off_loop(reap_if_started)
         raise
     except GeneratorExit:
         # The caller may be an async generator (the event consumer). Awaiting here would make it yield out of
@@ -370,8 +431,9 @@ async def _joined(process: subprocess.Popen[bytes], timeout: float) -> tuple[byt
     """``process``'s stdout and stderr, read off the loop.
 
     ``asyncio.TimeoutError`` when it outlives ``timeout`` (the process is already killed and reaped). A
-    cancellation kills and reaps it before the error propagates, so no lark-cli call is left behind. The same
-    thread owns every ``Popen`` call: ``kill`` from the loop while this thread is in ``communicate`` is not safe.
+    cancellation tells that thread to kill and reap it, then waits ``_REAP_SECONDS`` for the thread to finish.
+    The same thread owns every ``Popen`` call: ``kill`` from the loop while this thread is in ``communicate``
+    is not safe. A reader that ignores the cancellation does not keep the process alive (``_off_loop``).
     """
     cancelled = threading.Event()
     finished = threading.Event()
@@ -384,10 +446,10 @@ async def _joined(process: subprocess.Popen[bytes], timeout: float) -> tuple[byt
             finished.set()
 
     try:
-        await asyncio.to_thread(wait)
+        await _off_loop(wait)
     except asyncio.CancelledError:
         cancelled.set()
-        await asyncio.to_thread(finished.wait)
+        await _off_loop(finished.wait, _REAP_SECONDS)
         raise
     kind, stdout, stderr = box[0]
     if kind == "timeout":

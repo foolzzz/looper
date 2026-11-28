@@ -166,7 +166,7 @@ class _OffLoopProcess:
                 cancel.wait(0.05)
 
         try:
-            code = await asyncio.to_thread(poll_until)
+            code = await lark_cli._off_loop(poll_until)
         except asyncio.CancelledError:
             cancel.set()
             raise
@@ -229,7 +229,11 @@ async def _stop_consumer(process: _Child) -> None:
         process.kill()
     except ProcessLookupError:
         pass
-    await process.wait()
+    # Same grace as the earlier steps. A child that ignores SIGKILL must not leave the caller waiting on it.
+    try:
+        await asyncio.wait_for(process.wait(), timeout=_CONSUMER_STOP_GRACE_SEC)
+    except asyncio.TimeoutError:
+        return
 
 
 class CliTransport:
