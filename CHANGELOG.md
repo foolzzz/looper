@@ -20,7 +20,7 @@ How the agent system works today is described in
 
 ## [2.15.46] - 2026-11-28
 
-Frozen at `c826cad5f` (the merge of [#1923](https://github.com/foolzzz/looper/pull/1923)): everything merged to main after v2.15.45's freeze `946876e38`, up to that commit. Tag this release PR's own head after merge if main has moved beyond the freeze. The release body is [docs/releases/v2.15.46.md](docs/releases/v2.15.46.md). No database migration and no dependency change. Read Before you upgrade in the release body first.
+Frozen at `d7b909b6a` (the merge of [#1931](https://github.com/foolzzz/looper/pull/1931)): everything merged to main after v2.15.45's freeze `946876e38`, up to that commit. Tag this release PR's own head after merge if main has moved beyond the freeze. The release body is [docs/releases/v2.15.46.md](docs/releases/v2.15.46.md). No database migration and no dependency change. Read Before you upgrade in the release body first.
 
 ### Security
 
