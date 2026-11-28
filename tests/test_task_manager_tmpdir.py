@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import secrets
 import shutil
 import tempfile
 from pathlib import Path
@@ -12,9 +11,16 @@ import pytest
 from looper.agents import task_manager_tmpdir as tmpdir
 
 
+def _root_bytes(base: str) -> int:
+    uid = os.getuid()
+    return len(f"{base}/lpr-{uid}/{'0' * 8}/claude-{uid}".encode())
+
+
 @pytest.fixture
-def base():
-    """A short scratch base: pytest's own temporary paths are longer than the guard allows."""
+def base(monkeypatch):
+    """A scratch base for the ownership, mode and removal tests. Any base is longer than ``/tmp``, so with a long user
+    id its root passes the real limit; the length guard is lifted here and tested on its own below."""
+    monkeypatch.setattr(tmpdir, "MAX_ROOT_BYTES", 1024)
     path = tempfile.mkdtemp(prefix="lt-", dir="/tmp")
     try:
         yield path
@@ -40,39 +46,33 @@ def test_create_makes_two_private_levels_and_a_new_directory_each_time(base):
     second.remove()
 
 
-def test_the_default_location_is_within_the_limit():
+def test_the_default_location_is_used_exactly_when_it_is_within_the_limit():
+    assert tmpdir.MAX_ROOT_BYTES == 44
+    if _root_bytes(tmpdir.BASE) > 44:  # a user id of ten digits
+        with pytest.raises(tmpdir.Unusable, match="longer than 44 bytes"):
+            tmpdir.create()
+        return
     made = tmpdir.create()
     try:
-        assert len(f"{made.path}/claude-{os.getuid()}".encode()) <= tmpdir.MAX_ROOT_BYTES
+        assert len(f"{made.path}/claude-{os.getuid()}".encode()) == _root_bytes(tmpdir.BASE)
     finally:
         made.remove()
 
 
-@pytest.fixture
-def bases():
-    """Directories under ``/tmp`` whose launch root is exactly the limit, and one byte longer."""
-    uid = os.getuid()
-    rest = len(f"/tmp//lpr-{uid}/{'0' * 8}/claude-{uid}")
-    made = []
-    for length in (tmpdir.MAX_ROOT_BYTES, tmpdir.MAX_ROOT_BYTES + 1):
-        path = f"/tmp/{secrets.token_hex(16)[:length - rest]}"
-        os.mkdir(path, 0o700)
-        made.append(path)
-    try:
-        yield made
-    finally:
-        for path in made:
-            shutil.rmtree(path)
-
-
-def test_a_root_of_exactly_the_limit_is_used_and_one_byte_more_is_refused_before_anything_is_made(bases):
-    fits, too_long = bases
-    made = tmpdir.create(base=fits)
-    assert len(f"{made.path}/claude-{os.getuid()}".encode()) == 44
-    made.remove()
+def test_a_root_too_long_for_this_user_is_refused():
+    base = "/tmp/" + "x" * max(1, 45 - _root_bytes("/tmp/"))
+    assert _root_bytes(base) > 44
     with pytest.raises(tmpdir.Unusable, match="longer than 44 bytes"):
-        tmpdir.create(base=too_long)
-    assert os.listdir(too_long) == []
+        tmpdir.create(base=base)
+
+
+def test_a_root_of_exactly_the_limit_is_used_and_one_byte_more_is_refused_before_anything_is_made(base, monkeypatch):
+    monkeypatch.setattr(tmpdir, "MAX_ROOT_BYTES", _root_bytes(base) - 1)
+    with pytest.raises(tmpdir.Unusable, match="longer than"):
+        tmpdir.create(base=base)
+    assert os.listdir(base) == []
+    monkeypatch.setattr(tmpdir, "MAX_ROOT_BYTES", _root_bytes(base))
+    tmpdir.create(base=base).remove()
 
 
 @pytest.mark.parametrize("mode", [0o755, 0o770, 0o600])
