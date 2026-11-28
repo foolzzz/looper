@@ -107,3 +107,30 @@ def test_a_link_made_between_the_preparation_and_the_snapshot_is_the_same_refusa
         await _needs_you(db, task_id)
         assert await db.fetchval("SELECT count(*) FROM task_manager_branches") == 0 and sink.events == []
     run_db(check, monkeypatch, timeout=60)
+
+
+def test_an_unaccepted_repository_extension_refuses_a_turn_and_needs_you(monkeypatch, tmp_path, native):
+    async def check(db):
+        task_id, directory = await make_task(native, db, tmp_path)
+        with open(directory / ".git" / "config", "a") as config:
+            config.write(f"[extensions]\n\tfutureThing = {MARKER}\n")
+        pool = tm.TaskManagerPool(tmp_path / "runtime", native.executable, max_resident=lambda: 1)
+        try:
+            sink = Sink()
+            result = await pool.submit(task_id, "reply", message_id="m1", sink=sink)
+            assert result.state == "refused" and result.reason is tm.RefuseReason.WORKSPACE
+            await sink.done()
+            (text, outcome), = sink.finals
+            assert outcome == "refused" and "extensions.futurething" in text and "扩展" in text
+            assert MARKER not in repr(sink.finals) + repr(sink.events)
+            assert native.records("launch") == [] and native.records("input") == []
+            items, total = await attention._task_manager_refs(None)
+            item, = items
+            assert total == 1 and item["facts"] == {"refs": ["extensions.futurething"], "count": 1,
+                                                    "reason": "repository_extension"}
+            assert "扩展" in item["title"]
+            line = attention._line("task_manager_refs", item, item["since"])
+            assert "extensions.futurething" in line and "扩展" in line and MARKER not in line + repr(item)
+        finally:
+            await pool.shutdown()
+    run_db(check, monkeypatch, timeout=90)

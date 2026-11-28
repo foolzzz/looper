@@ -21,6 +21,10 @@ Every git command Looper runs in a task, step or worktree directory goes through
   another object store (a non-empty ``objects/info/alternates`` or ``http-alternates``). ``environment`` also
   turns lazy fetches off: in a partial clone, objects not yet fetched are reported missing by Looper's git calls
   instead of being fetched.
+* ``check_repository`` refuses a repository (or a checked-out submodule) whose own configuration holds a
+  repository format extension (``extensions.*``) that is not on the accepted list (``_EXTENSIONS``) or has a value
+  that list does not allow: an extension changes how, or where, git reads the repository, and the checks here are
+  written for the ones listed. An extension a later git adds is refused until it is listed.
 * ``environment`` builds the child's environment from an allowlist: the server's database credentials, tokens
   and provider keys never reach git or anything it runs.
 * ``check_repository`` refuses, with ``RepositoryRefused``, a directory whose ``.git`` points somewhere that does
@@ -53,9 +57,10 @@ table list checked, only before a command that reads other worktrees (``_reads_w
 between do not go through these (a command given a reflog or another worktree's ref walks everything; revisions passed
 on standard input are not looked at for that), and no command Looper runs reads another worktree's root pseudo-refs
 (``ORIG_HEAD``, ...).
-The drivers are found before the command runs, so an agent that writes a definition in between is not stopped
-(the fixed overrides, which do not depend on the repository, are). ``cached`` reuses one check for a directory
-inside a block, for an operation that runs many commands and has no agent running meanwhile.
+The drivers and the extensions are found before the command runs, so an agent that writes a definition or an
+extension in between is not stopped (the fixed overrides, which do not depend on the repository, are). ``cached``
+reuses one check for a directory inside a block, for an operation that runs many commands and has no agent running
+meanwhile.
 
 ``tests/test_git_safe.py`` fails when a direct ``git`` call appears elsewhere in ``looper/`` without a reason
 listed there.
@@ -97,9 +102,11 @@ OVERRIDES = (
     "advice.graftFileDeprecated=false",
 )
 PREFLIGHT_TIMEOUT_SEC = 10
-# The ``RepositoryRefused`` reasons about the git directory's refs and files; ``path`` names the place inside the
-# repository.
-REF_REASONS = tuple(kind.value for kind in ref_links.Kind)
+EXTENSION_REASON = "repository_extension"
+# The ``RepositoryRefused`` reasons that refuse a task Manager turn or a Worker step at its boundaries and carry a
+# ``path``: those about the git directory's refs and files (``path`` names the place inside the repository), and a
+# repository format extension (``path`` is the configuration key).
+REF_REASONS = (*(kind.value for kind in ref_links.Kind), EXTENSION_REASON)
 logger = logging.getLogger(__name__)
 
 # What reaches git. Where programs and the user's files are (PATH, HOME, USER, LOGNAME), temporary files (TMPDIR),
@@ -136,10 +143,11 @@ class RepositoryRefused(subprocess.SubprocessError):
     reports), ``object_alternates`` (``objects/info/alternates`` or ``http-alternates`` is not empty),
     ``ref_symlink`` or ``ref_hardlink`` (the git directory holds a symbolic or a hard link at a place
     ``ref_links`` checks), ``ref_symref_target`` (a ``HEAD`` or a ref under ``refs/heads`` there names something else
-    than a branch, or another symbolic ref points outside ``refs`` and the root refs) or ``ref_unchecked`` (such a
-    place could not be looked at).
+    than a branch, or another symbolic ref points outside ``refs`` and the root refs), ``ref_unchecked`` (such a
+    place could not be looked at) or ``repository_extension`` (the repository's configuration sets an extension, or a
+    value of one, that is not on the accepted list).
     For the ``ref_`` reasons, ``path`` names the place (``.git/refs/heads/x``), never what a link or a symbolic ref
-    points at.
+    points at; for ``repository_extension`` it is the key (``extensions.refstorage``), never its value.
     """
 
     def __init__(self, reason: str, directory: str | Path, detail: str, *, path: str | None = None):
@@ -196,8 +204,30 @@ def _probe(directory: str | Path) -> list[str]:
                 directory=directory)
 
 
-# What the config probe asks for: every driver definition, and where attributes are read from.
-_CONFIG_KEYS = r"^(filter|diff|merge)\.|^core\.attributesfile$"
+# What the config probe asks for: every driver definition, where attributes are read from, and every repository
+# format extension.
+_CONFIG_KEYS = r"^(filter|diff|merge|extensions)\.|^core\.attributesfile$"
+
+# git's spellings of a boolean (case does not matter; a key written without a value is true).
+_BOOLEAN = re.compile(r"(?i:true|false|yes|no|on|off|1|0)?")
+# The repository format extensions a repository may set, and the whole value each may have. Anything else is refused.
+_EXTENSIONS = {
+    # The two ref formats ``ref_links`` checks, by name only: they keep the refs in the git directory it looks at.
+    "extensions.refstorage": re.compile(r"files|reftable"),
+    # The hash of object ids, which Looper reads at either length.
+    "extensions.objectformat": re.compile(r"sha1|sha256"),
+    # Adds ``config.worktree``, which the config probe, the memo's signature and the link check already cover.
+    "extensions.worktreeconfig": _BOOLEAN,
+    # Forbids deleting objects; changes nothing git reads.
+    "extensions.preciousobjects": _BOOLEAN,
+    # How ``git worktree`` writes the links between a worktree and its entry.
+    "extensions.relativeworktrees": _BOOLEAN,
+    # The name of the promisor remote (a plain name, no path or URL); lazy fetches are off (``_FIXED_ENV``).
+    "extensions.partialclone": re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*"),
+    # Not listed, among those git knows: ``noop`` and ``noop-v1`` (for testing git; nothing writes them),
+    # ``compatObjectFormat`` (unfinished in git; a second kind of object id nothing here reads) and
+    # ``submodulePathConfig`` (submodules' git directories come from configuration instead of their usual place).
+}
 # The settings of a driver that name a program (git runs them), by section.
 _PROGRAMS = {"filter": ("clean", "smudge", "process"), "diff": ("textconv", "command"), "merge": ("driver",)}
 # Configuration the operator owns; everything else (the repository's config, its worktree config, what they include)
@@ -247,6 +277,27 @@ def _drivers(checkout: str | Path, depth: int = 0) -> tuple[str, list[Path]]:
     if store is not None:
         store[key] = (answer, links)
     return answer, links
+
+
+def _refuse_extensions(directory: str | Path, output: str) -> None:
+    """Refuse when the config probe's ``output`` holds, outside the operator's own configuration, an extension that
+    is not in ``_EXTENSIONS`` or a value it does not allow. git (2.50, 2.56) takes extensions from the repository's
+    ``config`` alone; every entry of the repository is judged here, those of ``config.worktree`` and included files
+    too. The refusal names the key, never its value."""
+    fields = output.split("\0")
+    for scope, _origin, entry in zip(fields[0::3], fields[1::3], fields[2::3]):
+        key, newline, value = entry.partition("\n")
+        if not key.startswith("extensions.") or scope in _TRUSTED_SCOPES or scope == "command":
+            continue
+        allowed = _EXTENSIONS.get(key)
+        # Without a newline the key was written without a value.
+        if allowed is not None and (allowed.fullmatch(value) if newline else allowed is _BOOLEAN):
+            continue
+        name = ref_links.printable(key)
+        raise RepositoryRefused(EXTENSION_REASON, directory,
+                                f"its configuration sets {name}, a repository format extension or value that is not "
+                                f"accepted (accepted: {', '.join(_EXTENSIONS)}; remove the setting, or give it an "
+                                "accepted value)", path=name)
 
 
 # --- Remembering a check while the files it read are unchanged ---
@@ -719,6 +770,7 @@ def _inspect(directory: str | Path, layout: bool) -> Inspection | None:
         if inside:
             before = _signature(directory, top, git_dir, common, None)
             text, links = _drivers(top if top is not None else directory)
+            _refuse_extensions(directory, text)  # the answers cover the checked-out submodules too
             found = Inspection(_overrides(text), top, git_dir, common, tuple(links))
             args = (top, git_dir, common, tuple(links))
             # Only what was read unchanged since before the probes is remembered.

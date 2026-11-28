@@ -518,7 +518,8 @@ _TITLES = {"gates": "等你回复的关卡", "confirmations": "等你确认的�
 _REF_REFUSALS = {"ref_symlink": "任务管家这一轮被拒绝：仓库的 git 目录里有符号链接",
                  "ref_hardlink": "任务管家这一轮被拒绝：仓库的 git 目录里有硬链接文件",
                  "ref_symref_target": "任务管家这一轮被拒绝：仓库的 git 目录里有不被接受的符号引用",
-                 "ref_unchecked": "任务管家这一轮被拒绝：仓库的 git 目录无法完整检查"}
+                 "ref_unchecked": "任务管家这一轮被拒绝：仓库的 git 目录无法完整检查",
+                 "repository_extension": "任务管家这一轮被拒绝：仓库配置里有不被接受的仓库格式扩展"}
 _CHANNELS = {"web": "控制台聊天", "lark": "飞书", "lark_bot": "飞书", "telegram": "Telegram"}
 _ALERTS = {"failures": "连续失败告警", "stale": "太久没成功", "deadline": "没在截止时间前成功", "overlap": "运行重叠",
            "unanswered": "没人回，已自动暂停"}

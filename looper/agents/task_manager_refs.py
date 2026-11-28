@@ -153,7 +153,7 @@ def _refused(exc: git_safe.RepositoryRefused):
 async def _refuse_ref_storage(task_id: str, exc: git_safe.RepositoryRefused, *, phase: str, after_turn: bool,
                               message_id: str | None):
     """The refusal of a turn for the repository's git directory (``git_safe.REF_REASONS``), listed in "needs you". Names
-    the path inside the repository only."""
+    the path inside the repository (for an extension, its key) only."""
     from .tiers.task_manager import RefuseReason, Refused
 
     reason = RefuseReason.WORKSPACE
@@ -169,6 +169,9 @@ async def _refuse_ref_storage(task_id: str, exc: git_safe.RepositoryRefused, *, 
         problem = ("任务目录仓库的 git 目录里有不被接受的符号引用（HEAD 和 refs/heads/ 只能指向分支，"
                    f"其他只能指向 refs/ 之内或 root ref）：{exc.path}。")
         fix = "让它指向一个分支（或删掉）后再发消息。"
+    elif exc.reason == "repository_extension":
+        problem = f"任务目录仓库的配置里有不被接受的仓库格式扩展或取值：{exc.path}。"
+        fix = "从仓库配置里删掉它（或改成被接受的值）后再发消息。"
     else:
         problem = f"任务目录仓库的 git 目录无法完整检查：{exc.path}。"
         fix = "让这个位置可以正常读取（或删掉）后再发消息。"
