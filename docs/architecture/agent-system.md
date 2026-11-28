@@ -4579,12 +4579,25 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   path, and by device and inode so a renamed directory still counts), is a
   linked worktree or submodule of its repository, is a checkout in one of
   Looper's workspace places, or is registered to a project that has a record
-  (read at start and at each new record). It fails closed: when the answer
-  cannot be told (the record was not read in this process, as in a `looper`
-  command other than `serve`; no repository at the directory; an unreadable
-  `.git` link; a clone) the call is confined. With nothing recorded and the
-  switch off, git runs as it does without the profile: no profile, no extra
-  process. Other platforms are unchanged: direct mode is refused there.
+  (read at start and at each new record). Inside `looper serve` only, an
+  unknown answer confines too: the record not read yet, or, with something
+  recorded, a directory outside the record whose repository cannot be told (no
+  repository there, an unreadable `.git` link, a clone, which names none). With
+  nothing recorded and the switch off, git runs as it does without the profile:
+  no profile, no extra process. Other platforms are unchanged: direct mode is
+  refused there.
+- **The commands outside `serve`** that run the helper:
+
+  | Command | Where its git runs | What confines it |
+  | --- | --- | --- |
+  | `looper doctor` | the default directory of each project that uses step worktrees | reads the switch and the record from the database before the first such call; with the database unreachable it knows no project and runs no git |
+  | `looper leads eval-export` (both forms) | the existing directory nearest the `--out` file | reads the switch and the record before the check; when they cannot be read it exits 6 and runs no git |
+  | `evals.prompt_regression`, `evals.advisor_acceptance` (operator notes of a task that has them) | a task directory the runner has just made, before any agent runs in it | reads neither, never confined: it is not a project and no session has run there |
+
+  The two `looper` commands use the server's rules with the ops file's runtime
+  root and denied paths. A database `serve` has not upgraded to the record table
+  has no record. No other command (`loopercli`, `looper mcp-server`,
+  `looper service`, the hooks, the keeper) runs the helper.
 - **What a confined command may do.** It reads everything except the direct
   session's read deny list (the server's, every Agent Profile's provider and
   settings-layer environment as read at start, and every session launched
@@ -4602,14 +4615,17 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   output (git may leave a lock file behind, which the user removes); when the
   profile cannot be applied the refusal is `sandbox_unavailable`; and direct
   mode refuses to start unless a self-check finds that a confined read of a
-  synthetic denied file is killed, an allowed read works and git runs.
+  synthetic denied file is killed, an allowed read works, git runs, and the
+  operator's own git configuration has no filter that would refuse every
+  confined command (below).
 - **Where confinement stops.** The knowledge vault's git (its commit hooks run
   by design) and the git of `looper service upgrade` on Looper's own checkout
   are not confined, so direct mode refuses a task directory that overlaps the
   vault, its worktree root, or the checkout Looper runs from. **Known limit,
   filters:** a filter in the operator's own git configuration that is not
   `required` would be skipped by git when the profile stops it, storing
-  unfiltered content, so a confined command is refused as `optional_filter`.
+  unfiltered content, so a confined command is refused as `optional_filter`,
+  and the self-check names such a filter as the reason direct mode cannot start.
   A project that relies on Git LFS or a similar global filter needs
   `filter.<name>.required = true` for direct mode, and a filter that needs the
   network or writes outside the repository does not work in a confined
@@ -7492,7 +7508,8 @@ detail, confidence and source messages (ref, chat, sender, `sent_at`, text). It
 is written only outside any git work tree or where `git check-ignore` matches it
 (`evals/runs/`), both judged on the path with its symbolic links resolved; a
 target that is itself a symbolic link, or anything else, is refused (exit 4)
-before the database is read. It is written through a mode-600 temporary file in
+before any lead is read (only what confines that git is read first, so with the
+database unreachable the command exits 6). It is written through a mode-600 temporary file in
 the resolved directory that replaces the target at once, so a failure (exit 2)
 leaves nothing behind. It prints counts only.
 
