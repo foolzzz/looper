@@ -1,10 +1,11 @@
 """One failure period of one schedule alert is one episode.
 
-A recovery is not sent while that episode's alert is still in flight, an alert is not sent
-after its recovery was claimed, and a later episode never reuses the previous episode's text.
-An uncertain send is not repeated. The scheduler tick does not wait for a send. Deleting the
-schedule does not raise. Completion notices are not rows of this table: a failed one is sent
-again the next time that run ends, whether the channel refused it or the call raised.
+The episode opens and closes where the alert's switch flips, wherever its notices go. A recovery is
+not sent while that episode's alert is unsettled, an alert is not sent after its recovery, and a
+later episode supersedes whatever of the earlier one no send had claimed. An uncertain send is not
+repeated. The scheduler tick does not wait for a send. Deleting the schedule does not raise.
+Completion notices are not rows of this table: a failed one is sent again the next time that run
+ends, whether the channel refused it or the call raised.
 
 Runs only when LOOPER_TEST_DATABASE_URL points at a disposable database.
 """
@@ -12,16 +13,21 @@ Runs only when LOOPER_TEST_DATABASE_URL points at a disposable database.
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import logging
 import random
 import re
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from looper.agents import schedules
+from looper.agents.channels.base import NotifyAnswer, PostOutcome
 from looper.agents.schedule_notify import Kind, _summary_line
-from looper.db import schedules as db_schedules
+from looper.db import schedule_notice_retries as db_notice, schedules as db_schedules
 from tests.db_support import DSN
 from tests.schedule_support import ScheduleEnv, run_scheduled
 from tests.test_schedule_notice_retry_db import Channel, _fire, _pass, _retries, _setup
@@ -29,9 +35,8 @@ from tests.test_schedule_notice_retry_db import Channel, _fire, _pass, _retries,
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
 SEED = 20261128
+SEQUENCES = 600
 _EP = re.compile(r"ep(\d+)")
-_OUTCOME = {"OK": "sent", "REJ": "rejected", "UNK": "unknown"}
-
 
 def test_a_notice_still_sending_is_described_as_maybe_not_delivered() -> None:
     moment = datetime(2026, 1, 15, 20, 4, tzinfo=timezone.utc)
@@ -44,177 +49,298 @@ def test_a_notice_still_sending_is_described_as_maybe_not_delivered() -> None:
         assert "没有送达" in line and "可能没有送达" not in line
 
 
-class Recording(Channel):
+def test_a_dashboard_alert_is_not_named_by_its_recovery() -> None:
+    assert _summary_line({"state": "dashboard"}, "America/Los_Angeles") == ""
+
+
+class _Ledger:
     def __init__(self) -> None:
-        super().__init__("sent")
-        self.log: list[dict[str, Any]] = []
+        self.seq = 0
+
+    def next(self) -> int:
+        self.seq += 1
+        return self.seq
+
+
+class _Flight:
+    """One send: it starts when the sender is called and ends when the generator answers it, as two events."""
+
+    def __init__(self, text: str, start: int, owner: "_Pass") -> None:
+        self.text = text
+        self.role = "alert" if text.startswith("告警") else "recovery"
+        self.episode = int(_EP.search(text.splitlines()[0]).group(1))
+        self.start = start
+        self.end = 0
+        self.outcome = ""
+        self.owner = owner
+        self.answer: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+
+class _Pass:
+    def __init__(self) -> None:
+        self.moved = asyncio.Event()  # it called the sender, or it ended
+        self.task: asyncio.Task[Any]
+
+
+_CURRENT: contextvars.ContextVar[_Pass] = contextvars.ContextVar("notice_pass")
+
+
+class _Held:
+    """A channel whose sends stay in flight until answered."""
+
+    def __init__(self, ledger: _Ledger) -> None:
+        self.ledger = ledger
+        self.flights: list[_Flight] = []
 
     async def __call__(self, channel: str, chat: str, text: str, *, proactive: Any = None,
-                       group: bool = False) -> tuple[bool, str | None]:
-        step = self.script[0] if self.script else self.default
-        self.log.append({"text": text, "outcome": step, "ep": _episode(text), "role": _role(text)})
-        return await super().__call__(channel, chat, text, proactive=proactive, group=group)
+                       group: bool = False) -> NotifyAnswer:
+        owner = _CURRENT.get()
+        flight = _Flight(text, self.ledger.next(), owner)
+        self.flights.append(flight)
+        owner.moved.set()
+        try:
+            answer = await flight.answer
+        except asyncio.CancelledError:
+            flight.end, flight.outcome = self.ledger.next(), "cancelled"
+            raise
+        flight.end = self.ledger.next()
+        flight.outcome = "unknown" if answer == "raise" else answer
+        if answer == "raise":
+            raise TimeoutError("the answer was lost")
+        return NotifyAnswer(PostOutcome(answer), None if answer == "sent" else "the channel did not accept it")
+
+    def open(self) -> list[_Flight]:
+        return [flight for flight in self.flights if not flight.end]
 
 
-def _episode(text: str) -> int | None:
-    match = _EP.search(text)
-    return int(match.group(1)) if match else None
+class _Errors(logging.Handler):
+    """The retry pass logs what raises in it and goes on: the test collects those and asserts there are none."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.ERROR)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(f"{record.getMessage()} {record.exc_info[1] if record.exc_info else ''}")
 
 
-def _role(text: str) -> str | None:
-    if text.startswith("告警"):
-        return "alert"
-    if text.startswith("恢复"):
-        return "recovery"
-    return None
+_FAMILIES = ("failures", "stale", "deadline", "overlap")
+_WEIGHTS = {"T": 6, "REC": 6, "DELIVER": 12, "START": 9, "DUE": 4, "OK": 4, "REJ": 4, "UNK": 2, "RST": 1,
+            "BLK": 1, "UNB": 2, "DEL": 0.3}
 
 
 class _World:
-    def __init__(self, env: ScheduleEnv, channel: Recording, sid: str, family: str) -> None:
-        self.env = env
-        self.channel = channel
-        self.sid = sid
-        self.family = family
-        self.deleted = False
-        self.episode = 0
+    """The events of one sequence, in any order: the switch flips (``T``, ``REC``), a flipped notice is handed to
+    delivery (``DELIVER``), a retry pass starts (``START``, or ``DUE`` after time passes), a send in flight ends
+    (``OK``, ``REJ``, ``UNK``), the chat leaves and rejoins the allowlist (``BLK``, ``UNB``), the process restarts
+    (``RST``: queued notices and passes are lost) and the schedule is deleted (``DEL``)."""
+
+    def __init__(self, env: ScheduleEnv, sid: str, family: str, rng: random.Random, blocked: list[bool],
+                 covered: Counter[str]) -> None:
+        self.env, self.sid, self.family, self.rng, self.blocked, self.covered = env, sid, family, rng, blocked, covered
+        self.ledger = _Ledger()
+        self.channel = _Held(self.ledger)
+        self.passes: list[_Pass] = []
+        self.queue: list[tuple[str, int]] = []
+        self.opened: dict[int, int] = {}
+        self.closed: dict[int, int] = {}
         self.counts: dict[int, int] = {}
-        self.open_at: dict[int, int] = {}
-        self.sched: Any = None
-        self.alert_kind = Kind.FAILURES_ALERT if family == "failures" else Kind.STALE_ALERT
-        self.recovery_kind = Kind.FAILURES_RECOVERED if family == "failures" else Kind.STALE_RECOVERED
+        self.delivered: dict[tuple[str, int], tuple[int, bool]] = {}
+        self.blocks: list[int] = []
+        self.episode = 0
+        self.deleted_at = 0
+        self.schedule: Any = None
 
-    async def refresh(self) -> None:
-        if not self.deleted:
-            self.sched = await db_schedules.get_schedule(self.sid)
+    @property
+    def notifier(self) -> Any:
+        return self.env.scheduler._notifier
 
-    async def flush(self) -> None:
-        await self.env.scheduler._notifier.retry_due(self.env.clock.now)
-
-    async def apply(self, event: str, count: int) -> None:
-        if self.deleted and event in ("T", "REC", "DUE", "RST"):
-            before = len(self.channel.log)
-            try:
-                if event == "T":
-                    await self._open_alert(count)
-                elif event == "REC":
-                    await self._recover()
-                elif event == "DUE":
-                    await self._due()
-                else:
-                    await self.env.scheduler._notifier.settle_stopped()
-            except Exception as exc:
-                raise AssertionError(f"I8 raised after delete on {event}: {type(exc).__name__}: {exc}") from exc
-            assert len(self.channel.log) == before, "I8 sent after the schedule was deleted"
-            return
-        if event in _OUTCOME:
-            self.channel.default = _OUTCOME[event]
-            return
+    async def apply(self, event: str) -> None:
+        sending = {flight.role for flight in self.channel.open()}
+        for role in sending:
+            self.covered[f"{event} while {role} sending"] += 1
         if event == "T":
-            await self._open_alert(count)
+            await self._flip(True)
         elif event == "REC":
-            await self._recover()
-        elif event == "DUE":
-            await self._due()
+            await self._flip(False)
+        elif event == "DELIVER" and self.queue:
+            await self._deliver(*self.queue.pop(self.rng.randrange(len(self.queue))))
+        elif event in ("START", "DUE"):
+            if event == "DUE":
+                self.env.clock.now += timedelta(minutes=20)
+            if len(self.passes) < 3:
+                await self._start()
+        elif event in ("OK", "REJ", "UNK") and self.channel.open():
+            flight = self.rng.choice(self.channel.open())
+            answer = {"OK": "sent", "REJ": "rejected", "UNK": self.rng.choice(["unknown", "raise"])}[event]
+            await self._end(flight, answer)
         elif event == "RST":
-            await self.env.scheduler._notifier.settle_stopped()
-        elif event == "DEL":
-            # A repeated delete must not drop the row captured before the first one. Later events still
-            # hand that row to delivery, which finds the schedule gone and logs it.
-            if not self.deleted:
-                self.sched = await db_schedules.get_schedule(self.sid)
-                await self.env.pool.execute("DELETE FROM schedules WHERE id = $1", self.sid)
-                self.deleted = True
+            await self._stop()
+            self.queue.clear()
+            await self.notifier.settle_stopped()
+        elif event == "BLK":
+            self.blocked[0] = True
+            self.blocks.append(self.ledger.next())
+        elif event == "UNB":
+            self.blocked[0] = False
+        elif event == "DEL" and not self.deleted_at:
+            await self.env.pool.execute("DELETE FROM schedules WHERE id = $1", self.sid)
+            self.deleted_at = self.ledger.next()
+
+    async def _flip(self, opening: bool) -> None:
+        column = f"{self.family}_alert_at"
+        count = self.rng.randint(1, 6)
+        if opening and not self.deleted_at:
+            await self.env.pool.execute("UPDATE schedules SET consecutive_failures = $2 WHERE id = $1", self.sid, count)
+        if not opening and self.family == "overlap":
+            episode = await db_schedules.reset_overlaps(self.env.pool, self.sid)
         else:
-            raise AssertionError(event)
-
-    async def _open_alert(self, count: int) -> None:
-        self.episode += 1
-        episode = self.episode
-        self.counts[episode] = count
-        self.open_at[episode] = len(self.channel.log)
-        if not self.deleted:
-            await self.env.pool.execute(
-                "UPDATE schedules SET consecutive_failures = $2 WHERE id = $1", self.sid, count)
-        await self.refresh()
-        before = len(self.channel.log)
-        await self.env.scheduler._notifier._deliver(self.sched, self.alert_kind, f"告警：ep{episode}")
-        await self.flush()
-        if self.deleted:
+            episode = await db_schedules.set_alert(self.env.pool, self.sid, column,
+                                                   self.env.clock.now if opening else None)
+        if not episode:
+            if opening and self.family == "failures" and not self.deleted_at:
+                await db_notice.note_failure_count(self.env.pool, self.sid, count)
+                self.counts[self.episode] = max(self.counts[self.episode], count)
             return
-        fresh = [item for item in self.channel.log[before:] if item["role"] == "alert"]
-        assert fresh, f"I4 episode {episode} was not sent ({self.family})"
-        assert all(item["ep"] == episode for item in fresh), fresh
-
-    async def _recover(self) -> None:
-        episode = self.episode
-        if not self.deleted:
-            await self.refresh()
-        before = len(self.channel.log)
-        await self.env.scheduler._notifier._deliver(self.sched, self.recovery_kind, f"恢复：ep{episode}")
-        await self.flush()
-        for index in range(before, len(self.channel.log)):
-            item = self.channel.log[index]
-            if item["role"] != "recovery":
-                continue
-            self._named(item, index)
-
-    def _named(self, item: dict[str, Any], index: int) -> None:
-        prior = [row for at, row in enumerate(self.channel.log)
-                 if at < index and row["ep"] == item["ep"] and row["role"] == "alert"]
-        text = item["text"]
-        last = prior[-1]["outcome"] if prior else "sent"
-        if last == "sent":
-            assert "补充" not in text, text
-            return
-        if last in ("unknown", "raise"):
-            assert "可能没有送达" in text, text
+        if opening:
+            assert episode not in self.opened, ("an episode number was reused", episode)
+            self.episode = episode
+            self.opened[episode] = self.ledger.next()
+            self.counts[episode] = count
         else:
-            assert "没有送达" in text and "可能没有送达" not in text, text
-            if self.family == "failures":
-                assert "失败告警" in text and f"涉及连续 {self.counts[item['ep']]} 次运行" in text, text
-        assert text.count("补充") == 1, text
+            assert episode == self.episode and episode not in self.closed, ("closed another episode", episode)
+            self.closed[episode] = self.ledger.next()
+        self.schedule = self.schedule if self.deleted_at else await db_schedules.get_schedule(self.sid)
+        self.queue.append(("alert" if opening else "recovery", episode))
 
-    async def _due(self) -> None:
-        self.env.clock.now += timedelta(minutes=20)
-        if not self.deleted:
-            await self.env.pool.execute(
-                "UPDATE schedules SET next_fire_at = $2 WHERE id = $1", self.sid,
-                self.env.clock.now + timedelta(days=30))
-        await self.flush()
+    async def _deliver(self, role: str, episode: int) -> None:
+        kind = Kind(f"{self.family}_{'alert' if role == 'alert' else 'recovered'}")
+        word = "告警" if role == "alert" else "恢复"
+        before = len(self.channel.flights)
+        await self.notifier._deliver(self.schedule, kind, f"{word}：ep{episode}", episode=episode)
+        assert len(self.channel.flights) == before, "delivery itself sent"
+        self.delivered[role, episode] = (self.ledger.next(), self.blocked[0])
 
-    def check(self) -> None:
-        log = self.channel.log
-        for episode in self.open_at:
-            alerts = [(index, row) for index, row in enumerate(log)
-                      if row["ep"] == episode and row["role"] == "alert"]
-            recoveries = [index for index, row in enumerate(log)
-                          if row["ep"] == episode and row["role"] == "recovery"]
-            if recoveries:
-                assert all(index < recoveries[0] for index, _row in alerts), ("I1", episode, log)
-            delivered = [index for index, row in alerts if row["outcome"] == "sent"]
-            assert len(delivered) <= 1, ("I2", episode, log)
-            stopped = [index for index, row in alerts if row["outcome"] in ("sent", "unknown", "raise")]
-            if stopped:
-                assert all(index <= min(stopped) for index, _row in alerts), ("I2", episode, log)
+    async def _start(self) -> None:
+        current = _Pass()
+        now = self.env.clock.now
+
+        async def run() -> None:
+            _CURRENT.set(current)
+            try:
+                await self.notifier.retry_due(now)
+            finally:
+                current.moved.set()
+
+        current.task = asyncio.create_task(run())
+        self.passes.append(current)
+        await self._follow(current)
+
+    async def _follow(self, current: _Pass) -> None:
+        """Until the pass is inside a send, or over."""
+        await asyncio.wait_for(current.moved.wait(), 10)
+        current.moved.clear()
+        if not any(flight.owner is current for flight in self.channel.open()):
+            await current.task
+            self.passes.remove(current)
+
+    async def _end(self, flight: _Flight, answer: str) -> None:
+        flight.owner.moved.clear()
+        flight.answer.set_result(answer)
+        await self._follow(flight.owner)
+
+    async def _stop(self) -> None:
+        tasks = [current.task for current in self.passes]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.passes.clear()
+
+    async def finish(self) -> None:
+        """The chat is allowed again, every notice is delivered, and every send from here is accepted."""
+        self.blocked[0] = False
+        while self.queue:
+            await self._deliver(*self.queue.pop(self.rng.randrange(len(self.queue))))
+        for _round in range(4):
+            while self.channel.open():
+                await self._end(self.channel.open()[0], "sent")
+            self.env.clock.now += timedelta(minutes=20)
+            await self._start()
+        while self.channel.open():
+            await self._end(self.channel.open()[0], "sent")
+        assert not self.passes
+
+    async def check(self) -> None:
+        for episode in range(1, self.episode + 1):
+            flights = {role: [f for f in self.channel.flights if (f.episode, f.role) == (episode, role)]
+                       for role in ("alert", "recovery")}
+            alerts, recoveries = flights["alert"], flights["recovery"]
+            closed, replaced = self.closed.get(episode), self.opened.get(episode + 1)
+            if closed:
+                assert all(a.start < closed for a in alerts), ("I1 alert claimed after the recovery", episode)
+            for recovery in recoveries:
+                assert all(a.end and a.end < recovery.start for a in alerts), (
+                    "I1 recovery claimed while the alert was unsettled", episode)
+            for number, role in (("I2", "alert"), ("I3", "recovery")):
+                ordered = flights[role]
+                for first, later in zip(ordered, ordered[1:]):
+                    assert first.end and first.end < later.start, (number, "two sends at once", role, episode)
+                    assert first.outcome == "rejected", (number, "sent again after", first.outcome, role, episode)
+                assert len(ordered) <= 4, (number, "too many tries", role, episode)
+            if replaced:
+                assert all(a.start < replaced for a in alerts), ("I4 old alert after a new period", episode)
+                assert all(r.start < replaced for r in recoveries), ("I6 old recovery after a new period", episode)
+            for recovery in recoveries:
+                outcomes = {a.outcome for a in alerts}
+                handed = self.delivered.get(("alert", episode))
+                text = recovery.text
+                if "sent" in outcomes or (not alerts and handed and handed[1] and handed[0] < recovery.start):
+                    assert "补充" not in text, ("I5", episode, text)
+                    continue
+                assert text.count("补充") == 1, ("I5", episode, outcomes, text)
+                if outcomes & {"unknown", "cancelled"}:
+                    assert "可能没有送达" in text, ("I5", episode, outcomes, text)
+                else:
+                    assert "没有送达" in text and "可能没有送达" not in text, ("I5", episode, outcomes, text)
+                if self.family == "failures":
+                    assert f"涉及连续 {self.counts[episode]} 次运行" in text, ("I5 count", episode, text)
             for role in ("alert", "recovery"):
-                rows = [(index, row) for index, row in enumerate(log)
-                        if row["ep"] == episode and row["role"] == role]
-                unknown = [index for index, row in rows if row["outcome"] in ("unknown", "raise")]
-                if unknown:
-                    assert all(index <= unknown[0] for index, _row in rows), ("I3", episode, role, log)
-        for episode, opened in self.open_at.items():
-            if episode - 1 not in self.open_at:
-                continue
-            later = [row for index, row in enumerate(log)
-                     if index >= opened and row["role"] == "recovery" and row["ep"] == episode - 1]
-            assert not later, ("I6", episode - 1, later)
+                handed = self.delivered.get((role, episode))
+                overtaken = replaced or (role == "alert" and closed)
+                if (handed and not handed[1] and not overtaken and not self.deleted_at
+                        and not any(at > handed[0] for at in self.blocks)):
+                    assert flights[role], ("a notice for the chat was never sent", role, episode)
+        if self.deleted_at:
+            assert all(f.start < self.deleted_at for f in self.channel.flights), "I8 sent after the delete"
+            return
+        for row in await self.env.pool.fetch(
+                "SELECT episode, text FROM schedule_notice_retries WHERE schedule_id = $1 AND text <> ''", self.sid):
+            assert f"ep{row['episode']}" in row["text"], ("I4 a row holds another episode's text", dict(row))
 
 
-async def _ticks_while_a_send_hangs(env: ScheduleEnv, sid: str, channel: Recording,
+_FIXED = [
+    # the recovery is claimed only after the alert in flight has ended
+    ("failures", ["T", "DELIVER", "START", "REC", "DELIVER", "START", "REJ", "START"]),
+    # a new period overtakes a recovery and an alert nothing had claimed
+    ("stale", ["T", "DELIVER", "REC", "DELIVER", "T", "DELIVER", "START"]),
+    # the recovery is delivered before its own alert
+    ("overlap", ["T", "REC", "DELIVER", "START", "DELIVER", "START"]),
+    # a refusal that arrives after the recovery
+    ("deadline", ["T", "DELIVER", "START", "REC", "REJ", "DELIVER", "START"]),
+    ("failures", ["T", "DELIVER", "START", "RST", "REC", "DELIVER", "START"]),
+    ("failures", ["BLK", "T", "DELIVER", "UNB", "REC", "DELIVER", "START"]),
+    ("stale", ["T", "DELIVER", "START", "DEL", "REJ", "REC", "DELIVER", "DUE"]),
+    # deleted while a recovery is in flight
+    ("failures", ["T", "DELIVER", "REC", "DELIVER", "START", "DEL", "REJ", "DUE"]),
+]
+
+
+async def _ticks_while_a_send_hangs(env: ScheduleEnv, sid: str, channel: Channel,
                                     monkeypatch: pytest.MonkeyPatch) -> None:
     channel.script = ["rejected"]
     schedule = await db_schedules.get_schedule(sid)
-    await env.scheduler._notifier._deliver(schedule, Kind.STALE_ALERT, "告警：hang")
+    episode = await db_schedules.set_alert(env.pool, sid, "stale_alert_at", env.clock.now)
+    await env.scheduler._notifier._deliver(schedule, Kind.STALE_ALERT, "告警：hang", episode=episode)
     await env.scheduler._notifier.retry_due(env.clock.now)
     env.clock.now += timedelta(minutes=2)
     started, release = asyncio.Event(), asyncio.Event()
@@ -258,59 +384,270 @@ async def _ticks_while_a_send_hangs(env: ScheduleEnv, sid: str, channel: Recordi
 
 def test_episode_sequences_keep_alert_and_recovery_sends_apart(monkeypatch: pytest.MonkeyPatch,
                                                               tmp_path: Path) -> None:
-    """Seeded sequences over trigger, outcome, due, recovery, delete and restart. The seed is fixed."""
+    """Seeded sequences in which a send's start and end are separate events. The seed is fixed."""
 
     async def test(env: ScheduleEnv) -> None:
         print(f"schedule notice episode seed {SEED}", flush=True)
         rng = random.Random(SEED)
-        sid, _created = await _setup(env)
-        channel = Recording()
-        env.scheduler._notifier._sender = channel
+        sid, channel = await _setup(env)
         await _ticks_while_a_send_hangs(env, sid, channel, monkeypatch)
-        print("I7 ok", flush=True)
-        channel.log.clear()
-        channel.attempts.clear()
-        channel.got.clear()
-        fixed = [
-            ("stale", ["REJ", "T", "REC", "DUE"]),
-            ("failures", ["REJ", "T", "T", "DUE"]),
-            ("stale", ["REJ", "T", "REJ", "REC", "T", "DUE"]),
-            ("failures", ["UNK", "T", "DUE"]),
-            ("failures", ["OK", "T", "REC"]),
-        ]
+        blocked = [False]
+        targets = schedules.notify_targets
+
+        async def allowed() -> Any:
+            return [] if blocked[0] else await targets()
+
+        monkeypatch.setattr(schedules, "notify_targets", allowed)
+        errors, covered = _Errors(), Counter()
+        logger = logging.getLogger("looper.agents.schedule_notify")
+        logger.addHandler(errors)
+        level = logger.level
+        logger.setLevel(logging.ERROR)  # the thousands of expected refusals are not what a failure needs
         random_ones = [
-            (rng.choice(["failures", "stale"]), [rng.choice(["T", "OK", "REJ", "UNK", "DUE", "REC", "DEL", "RST"])
-                                                 for _ in range(rng.randint(1, 30))])
-            for _ in range(500)
+            (rng.choice(_FAMILIES), rng.choices(list(_WEIGHTS), list(_WEIGHTS.values()), k=rng.randint(1, 30)))
+            for _ in range(SEQUENCES)
         ]
-        for number, (family, events) in enumerate([*fixed, *random_ones]):
-            world_sid = sid
-            if not await db_schedules.get_schedule(world_sid):
-                world_sid, _again = await _setup(env)
-                env.scheduler._notifier._sender = channel
-                sid = world_sid
-            await env.pool.execute("DELETE FROM schedule_notice_retries WHERE schedule_id = $1", sid)
-            await env.pool.execute(
-                "UPDATE schedules SET failures_alert_at = NULL, stale_alert_at = NULL, "
-                "consecutive_failures = 0 WHERE id = $1", sid)
-            channel.log.clear()
-            channel.attempts.clear()
-            channel.got.clear()
-            channel.script.clear()
-            channel.default = "sent"
-            world = _World(env, channel, sid, family)
-            try:
-                for event in events:
-                    await world.apply(event, rng.randint(1, 4))
-                world.check()
-            except AssertionError as exc:
-                raise AssertionError(
-                    f"seed {SEED} sequence {number} family {family} events {events}: {exc}") from exc
-            if world.deleted:
-                sid = ""
-        print(f"schedule notice episode seed {SEED} sequences {len(fixed) + len(random_ones)}", flush=True)
+        sends = 0
+        try:
+            for number, (family, events) in enumerate([*_FIXED, *random_ones]):
+                if await db_schedules.get_schedule(sid) is None:
+                    sid, _channel = await _setup(env)
+                await env.pool.execute("DELETE FROM schedule_notice_retries WHERE schedule_id = $1", sid)
+                await env.pool.execute("DELETE FROM schedule_notice_episodes WHERE schedule_id = $1", sid)
+                await env.pool.execute(
+                    "UPDATE schedules SET failures_alert_at = NULL, stale_alert_at = NULL, deadline_alert_at = NULL, "
+                    "overlap_alert_at = NULL, consecutive_failures = 0 WHERE id = $1", sid)
+                blocked[0] = False
+                world = _World(env, sid, family, rng, blocked, covered)
+                world.schedule = await db_schedules.get_schedule(sid)
+                env.scheduler._notifier._sender = world.channel
+                try:
+                    for event in events:
+                        await world.apply(event)
+                    await world.finish()
+                    await world.check()
+                    assert not errors.messages, ("I8 raised", errors.messages)
+                except Exception as exc:
+                    raise AssertionError(
+                        f"seed {SEED} sequence {number} family {family} events {events}: {exc!r}") from exc
+                finally:
+                    await world._stop()
+                sends += len(world.channel.flights)
+        finally:
+            logger.removeHandler(errors)
+            logger.setLevel(level)
+        total = len(_FIXED) + len(random_ones)
+        print(f"schedule notice episode seed {SEED} sequences {total} sends {sends} covered {dict(covered)}",
+              flush=True)
+        for event in ("T", "REC", "DUE", "START", "RST", "DEL", "DELIVER"):
+            assert covered[f"{event} while alert sending"], (event, covered)
+        for event in ("T", "REC", "DUE", "RST", "DEL"):
+            assert covered[f"{event} while recovery sending"], (event, covered)
 
     run_scheduled(test, monkeypatch, tmp_path)
+
+
+# --- Reviewed orderings, each fixed ---
+
+
+async def _rows(env: ScheduleEnv, kind: str = "failures") -> list[tuple[int, str, str]]:
+    return [(row["episode"], row["role"], row["state"]) for row in await env.pool.fetch(
+        "SELECT * FROM schedule_notice_retries WHERE kind = $1 ORDER BY episode, role", kind)]
+
+
+async def _gate(env: ScheduleEnv, sid: str, command: str) -> None:
+    await env.ok("POST", "/api/v1/schedule_admin/update", {"schedule_id": sid, "fields": {"gate_command": command}})
+
+
+def _blocking(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Set the first element to take the chat off the allowlist."""
+    blocked = [False]
+    real = schedules.notify_targets
+
+    async def targets() -> Any:
+        return [] if blocked[0] else await real()
+
+    monkeypatch.setattr(schedules, "notify_targets", targets)
+    return blocked
+
+
+def test_a_recovery_is_sent_after_a_period_whose_alert_stayed_on_the_dashboard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        blocked = _blocking(monkeypatch)
+        sid, channel = await _setup(env)
+        await _fire(env, sid)  # period 1: alert sent
+        await _gate(env, sid, "true")
+        await _fire(env, sid)
+        await _pass(env, sid, 1)  # recovery 1 sent
+        blocked[0] = True
+        await _gate(env, sid, "exit 3")
+        await _fire(env, sid)  # period 2: the alert stays on the dashboard
+        blocked[0] = False
+        sent = len(channel.got)
+        await _gate(env, sid, "true")
+        await _fire(env, sid)
+        await _pass(env, sid, 1)
+        assert [text[:2] for text in channel.got[sent:]] == ["恢复"], await _rows(env)
+        assert "补充" not in channel.got[-1]
+        assert await _rows(env) == [(1, "alert", "sent"), (1, "recovery", "sent"),
+                                    (2, "alert", "dashboard"), (2, "recovery", "sent")]
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_a_pending_alert_is_not_sent_after_a_dashboard_recovery(monkeypatch: pytest.MonkeyPatch,
+                                                                tmp_path: Path) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        blocked = _blocking(monkeypatch)
+        sid, channel = await _setup(env)
+        channel.script = ["rejected"]
+        await _fire(env, sid)  # alert refused: pending
+        blocked[0] = True
+        await _gate(env, sid, "true")
+        await env.due(sid)
+        await env.scheduler.tick()
+        while env.scheduler._background:
+            await asyncio.gather(*list(env.scheduler._background))
+        blocked[0] = False  # the recovery stayed on the dashboard; the target is back
+        await _pass(env, sid, 2)
+        assert await env.pool.fetchval("SELECT failures_alert_at FROM schedules WHERE id = $1", sid) is None
+        assert not [text for text in channel.got if text.startswith("告警")], channel.got
+        assert await _rows(env) == [(1, "alert", "superseded"), (1, "recovery", "dashboard")]
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_a_pending_recovery_is_not_sent_after_a_new_dashboard_failure(monkeypatch: pytest.MonkeyPatch,
+                                                                      tmp_path: Path) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        blocked = _blocking(monkeypatch)
+        sid, channel = await _setup(env)
+        await _fire(env, sid)  # alert sent
+        channel.script = ["rejected"]
+        await _gate(env, sid, "true")
+        await _fire(env, sid)  # recovery refused: pending
+        blocked[0] = True
+        await _gate(env, sid, "exit 3")
+        await env.due(sid)
+        await env.scheduler.tick()
+        while env.scheduler._background:
+            await asyncio.gather(*list(env.scheduler._background))
+        blocked[0] = False
+        await _pass(env, sid, 2)
+        assert await env.pool.fetchval("SELECT failures_alert_at FROM schedules WHERE id = $1", sid) is not None
+        assert not [text for text in channel.got if text.startswith("恢复")], channel.got
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_a_recovery_does_not_name_the_previous_periods_alert(monkeypatch: pytest.MonkeyPatch,
+                                                             tmp_path: Path) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        blocked = _blocking(monkeypatch)
+        sid, channel = await _setup(env)
+        channel.script = ["rejected"] * 4
+        await _fire(env, sid)
+        for minutes in (1, 5, 15):
+            await _pass(env, sid, minutes)  # period 1's alert gave up
+        blocked[0] = True
+        await _gate(env, sid, "true")
+        await _fire(env, sid)  # recovery 1: dashboard
+        await _gate(env, sid, "exit 3")
+        await _fire(env, sid)  # period 2's alert: dashboard
+        blocked[0] = False
+        await _gate(env, sid, "true")
+        await _fire(env, sid)
+        await _pass(env, sid, 1)
+        assert [text[:2] for text in channel.got] == ["恢复"] and "补充" not in channel.got[0], channel.got
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+async def _switched(env: ScheduleEnv, sid: str, family: str, opening: bool) -> int:
+    return await db_schedules.set_alert(env.pool, sid, f"{family}_alert_at", env.clock.now if opening else None)
+
+
+async def _handed(env: ScheduleEnv, sid: str, kind: Kind, text: str, episode: int) -> None:
+    schedule = await db_schedules.get_schedule(sid)
+    await env.scheduler._notifier._deliver(schedule, kind, text, episode=episode)
+
+
+def test_an_alert_handed_over_after_the_due_rows_were_read_is_not_sent_after_its_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        sid, channel = await _setup(env)
+        opened = await _switched(env, sid, "overlap", True)
+        closed = await _switched(env, sid, "overlap", False)
+        await _handed(env, sid, Kind.OVERLAP_RECOVERED, "恢复：overlap", closed)
+        real = db_notice.due
+
+        async def due_then_alert(conn: Any, now: datetime) -> Any:
+            rows = await real(conn, now)
+            monkeypatch.setattr(db_notice, "due", real)
+            await _handed(env, sid, Kind.OVERLAP_ALERT, "告警：overlap", opened)
+            return rows
+
+        monkeypatch.setattr(db_notice, "due", due_then_alert)
+        await env.scheduler._notifier.retry_due(env.clock.now)
+        await env.scheduler._notifier.retry_due(env.clock.now)
+        assert [text[:2] for text in channel.got] == ["恢复"], await _rows(env, "overlap")
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_a_new_failure_supersedes_an_unclaimed_recovery_whose_alert_was_never_handed_over(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        sid, channel = await _setup(env)
+        await _switched(env, sid, "stale", True)
+        closed = await _switched(env, sid, "stale", False)
+        await _handed(env, sid, Kind.STALE_RECOVERED, "恢复：period-1", closed)
+        again = await _switched(env, sid, "stale", True)
+        await _handed(env, sid, Kind.STALE_ALERT, "告警：period-2", again)
+        await env.scheduler._notifier.retry_due(env.clock.now)
+        assert channel.got == ["告警：period-2"], await _rows(env, "stale")
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_a_recovery_handed_over_before_its_periods_alert_is_sent(monkeypatch: pytest.MonkeyPatch,
+                                                                 tmp_path: Path) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        sid, channel = await _setup(env)
+        for opening, kind, text in ((True, Kind.OVERLAP_ALERT, "告警：1"), (False, Kind.OVERLAP_RECOVERED, "恢复：1")):
+            await _handed(env, sid, kind, text, await _switched(env, sid, "overlap", opening))
+            await env.scheduler._notifier.retry_due(env.clock.now)
+        opened = await _switched(env, sid, "overlap", True)
+        closed = await _switched(env, sid, "overlap", False)
+        # the two tasks of period 2 are handed over in the other order
+        await _handed(env, sid, Kind.OVERLAP_RECOVERED, "恢复：2", closed)
+        await _handed(env, sid, Kind.OVERLAP_ALERT, "告警：2", opened)
+        await env.scheduler._notifier.retry_due(env.clock.now)
+        assert [text.splitlines()[0] for text in channel.got] == ["告警：1", "恢复：1", "恢复：2"], channel.got
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_a_recovery_of_an_alert_started_before_the_episodes_were_recorded_is_sent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        sid, channel = await _setup(env)
+        await env.pool.execute("UPDATE schedules SET failures_alert_at = $2 WHERE id = $1", sid, env.clock.now)
+        await _recover_by_gate(env, sid)
+        assert [text[:2] for text in channel.got] == ["恢复"] and "补充" not in channel.got[0], channel.got
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+async def _recover_by_gate(env: ScheduleEnv, sid: str) -> None:
+    await _gate(env, sid, "true")
+    await _fire(env, sid)
+    await _pass(env, sid, 1)
 
 
 def test_refused_stale_alert_is_not_sent_after_its_recovery(monkeypatch: pytest.MonkeyPatch,

@@ -826,29 +826,46 @@ async def fail_gating_runs(conn: Db, at: datetime) -> int:
     return len(rows)
 
 
-async def set_alert(conn: Db, schedule_id: str, column: str, at: datetime | None) -> bool:
-    """Start (``at``) or end (None) an alert, once: False when it already was in that state."""
+async def set_alert(conn: Db, schedule_id: str, column: str, at: datetime | None) -> int:
+    """Start (``at``) or end (None) an alert, once. Answers the notice episode the switch opened or closed
+    (``schedule_notice_retries.flip``), or 0 when the alert already was in that state."""
     if column not in ("failures_alert_at", "stale_alert_at", "deadline_alert_at", "overlap_alert_at"):
         raise ValueError(f"not an alert column: {column}")
     condition = f"{column} IS NULL" if at is not None else f"{column} IS NOT NULL"
-    return await conn.execute(f"UPDATE schedules SET {column} = $2 WHERE id = $1 AND {condition}",
-                              schedule_id, at) == "UPDATE 1"
+    return await _flip_alert(conn, schedule_id, column, at,
+                             f"UPDATE schedules SET {column} = $2 WHERE id = $1 AND {condition}", schedule_id, at)
 
 
-async def start_stale_alert(conn: Db, schedule_id: str, at: datetime, *, last_ok_at: datetime | None) -> bool:
+async def _flip_alert(conn: Db, schedule_id: str, column: str, at: datetime | None, update: str, *args: Any) -> int:
+    """Run the switch's ``update`` and, when it changed the schedule, record the notice episode with it."""
+    from .schedule_notice_retries import _transaction, flip
+
+    async with _transaction(conn) as tx:
+        row = await tx.fetchrow(f"{update} RETURNING consecutive_failures", *args)
+        if row is None:
+            return 0
+        kind = column.removesuffix("_alert_at")
+        return await flip(tx, schedule_id, kind, opened=at is not None, now=at,
+                          failures=row["consecutive_failures"] if kind == "failures" and at is not None else None)
+
+
+async def start_stale_alert(conn: Db, schedule_id: str, at: datetime, *, last_ok_at: datetime | None) -> int:
     """Start the stale alert, once, while the schedule's latest ok run is still ``last_ok_at``, the one its deadline
-    was found from: False when it already started, or when a run went well since (a long run that succeeded after
-    the pass read the schedule), which leaves it not stale."""
-    return await conn.execute(
+    was found from: 0 when it already started, or when a run went well since (a long run that succeeded after
+    the pass read the schedule), which leaves it not stale. Otherwise the notice episode it opened."""
+    return await _flip_alert(
+        conn, schedule_id, "stale_alert_at", at,
         "UPDATE schedules SET stale_alert_at = $2 WHERE id = $1 AND stale_alert_at IS NULL "
-        "AND last_ok_at IS NOT DISTINCT FROM $3", schedule_id, at, last_ok_at) == "UPDATE 1"
+        "AND last_ok_at IS NOT DISTINCT FROM $3", schedule_id, at, last_ok_at)
 
 
-async def start_deadline_alert(conn: Db, schedule_id: str, at: datetime, *, last_ok_at: datetime | None) -> bool:
-    """Start the deadline alert once, unless a successful run has finished since the candidate was read."""
-    return await conn.execute(
+async def start_deadline_alert(conn: Db, schedule_id: str, at: datetime, *, last_ok_at: datetime | None) -> int:
+    """Start the deadline alert once, unless a successful run has finished since the candidate was read. Answers the
+    notice episode it opened, or 0."""
+    return await _flip_alert(
+        conn, schedule_id, "deadline_alert_at", at,
         "UPDATE schedules SET deadline_alert_at = $2 WHERE id = $1 AND deadline_alert_at IS NULL "
-        "AND last_ok_at IS NOT DISTINCT FROM $3", schedule_id, at, last_ok_at) == "UPDATE 1"
+        "AND last_ok_at IS NOT DISTINCT FROM $3", schedule_id, at, last_ok_at)
 
 
 async def add_overlap(conn: Db, schedule_id: str) -> int:
@@ -858,13 +875,18 @@ async def add_overlap(conn: Db, schedule_id: str) -> int:
         "RETURNING consecutive_overlaps", schedule_id)
 
 
-async def reset_overlaps(conn: Db, schedule_id: str) -> bool:
-    """Reset the streak for a started run, returning whether its overlap alert needs recovery."""
-    # A notification's foreign key holds KEY SHARE; resetting non-key columns must not wait on it.
-    return await conn.fetchval(
-        "UPDATE schedules s SET consecutive_overlaps = 0, overlap_alert_at = NULL "
-        "FROM (SELECT overlap_alert_at AS was FROM schedules WHERE id = $1 FOR NO KEY UPDATE) old "
-        "WHERE s.id = $1 RETURNING old.was IS NOT NULL", schedule_id)
+async def reset_overlaps(conn: Db, schedule_id: str) -> int:
+    """Reset the streak for a started run. Answers the notice episode this closed when the overlap alert needs its
+    recovery, otherwise 0."""
+    from .schedule_notice_retries import _transaction, flip
+
+    async with _transaction(conn) as tx:
+        # A notification's foreign key holds KEY SHARE; resetting non-key columns must not wait on it.
+        was = await tx.fetchval(
+            "UPDATE schedules s SET consecutive_overlaps = 0, overlap_alert_at = NULL "
+            "FROM (SELECT overlap_alert_at AS was FROM schedules WHERE id = $1 FOR NO KEY UPDATE) old "
+            "WHERE s.id = $1 RETURNING old.was IS NOT NULL", schedule_id)
+        return await flip(tx, schedule_id, "overlap", opened=False, now=None) if was else 0
 
 
 async def insert_notification(conn: Db, *, schedule_id: str, run_id: str | None, kind: str, channel: str | None,

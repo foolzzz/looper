@@ -412,16 +412,15 @@ def test_no_retry_is_sent_while_the_server_drains(monkeypatch: pytest.MonkeyPatc
     run_scheduled(test, monkeypatch, tmp_path)
 
 
-def test_a_delivered_notice_and_a_dashboard_one_leave_no_retry(monkeypatch: pytest.MonkeyPatch,
-                                                              tmp_path: Path) -> None:
+def test_a_delivered_notice_and_a_dashboard_one_are_settled_without_a_retry(monkeypatch: pytest.MonkeyPatch,
+                                                                            tmp_path: Path) -> None:
     async def test(env: ScheduleEnv) -> None:
         sid, channel = await _setup(env)
         await _fire(env, sid)
         other = (await env.enabled(gate_command="exit 3", alert_failures_after=1))["schedule_id"]
         await _fire(env, other)
-        assert await env.pool.fetchval("SELECT count(*) FROM schedule_notice_retries") == 1
-        [row] = await _retries(env)
-        assert row["state"] == "sent"
+        rows = {row["schedule_id"]: (row["state"], row["next_attempt_at"]) for row in await _retries(env)}
+        assert rows == {sid: ("sent", None), other: ("dashboard", None)}
         await _recover(env, sid)
         assert "补充" not in channel.got[-1]
 
@@ -583,8 +582,10 @@ def test_schedule_deleted_before_the_claim(monkeypatch: pytest.MonkeyPatch, tmp_
 
         sid, _ = await _setup(env)
         schedule = await db_schedules.get_schedule(sid)
+        episode = await db_schedules.set_alert(env.pool, sid, "stale_alert_at", env.clock.now)
         await env.pool.execute("DELETE FROM schedules WHERE id = $1", sid)
-        await env.scheduler._notifier._deliver(schedule, Kind.STALE_ALERT, "告警：x")
+        assert await env.scheduler._notifier._deliver(
+            schedule, Kind.STALE_ALERT, "告警：x", episode=episode) == "failed"
 
     run_scheduled(test, monkeypatch, tmp_path)
 

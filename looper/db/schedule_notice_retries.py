@@ -1,8 +1,11 @@
 """One episode of one alert kind of one schedule.
 
-The key is the schedule, the alert family (``kind``), the episode and the role (``alert`` or ``recovery``).
-Episode numbers increase when that kind's failure period opens and are not reused. One
+An episode opens and closes where the alert's switch flips (``flip``, in the flip's own transaction), wherever the
+notice then goes. ``schedule_notice_episodes`` holds the latest episode number of each schedule and kind, and
+whether it is open. The flip creates the episode's ``alert`` or ``recovery`` row; delivery writes that row's text
+(``fill``), under the number the flip answered. A row without a due time is not sent. One
 ``UPDATE ... WHERE state = 'pending'`` is the claim: a second caller updates nothing and does not send.
+The flip, the claim and the settling of a send lock the episode counter, so they happen one at a time per kind.
 A completion notice is not a row here.
 """
 
@@ -16,7 +19,7 @@ import asyncpg
 
 Db = asyncpg.Pool | asyncpg.Connection
 
-_TERMINAL = ("sent", "uncertain", "gave_up", "superseded")
+_TERMINAL = ("sent", "uncertain", "gave_up", "superseded", "dashboard")
 
 
 @asynccontextmanager
@@ -30,90 +33,78 @@ async def _transaction(db: Db) -> AsyncIterator[asyncpg.Connection]:
             yield db
 
 
-async def open_alert(db: Db, *, schedule_id: str, kind: str, run_id: str | None, text: str, channel: str | None,
-                     chat: str | None, failures: int | None, now: datetime) -> Any | None:
-    """Open an alert as ``pending``, due now. Supersede a pending alert or recovery of this kind.
+async def flip(db: Db, schedule_id: str, kind: str, *, opened: bool, now: datetime | None,
+               failures: int | None = None) -> int:
+    """Record that this kind's alert switched on (``opened``) or off, in the caller's transaction, and answer the
+    episode number the notice belongs to.
 
-    A recovery that was recorded and not yet claimed, whose episode has no alert row, is that same failure
-    period: the alert joins it and that recovery stays. Any other open is the next episode. None when the
-    schedule is already gone.
+    Switching on opens the next episode and supersedes every unclaimed row of the earlier ones. Switching off closes
+    the open episode and supersedes its unclaimed alert. A switch that finds no open episode to close (an alert
+    started before this table existed) takes a new number, which has no alert row. The new row is ``pending`` with no
+    due time: ``fill`` writes its text.
     """
     async with _transaction(db) as conn:
-        if await conn.fetchval("SELECT id FROM schedules WHERE id = $1 FOR UPDATE", schedule_id) is None:
-            return None
-        latest = await conn.fetchval(
-            "SELECT COALESCE(MAX(episode), 0) FROM schedule_notice_retries "
-            "WHERE schedule_id = $1 AND kind = $2", schedule_id, kind)
-        attached = None
-        if latest:
-            recovery = await conn.fetchrow(
-                "SELECT * FROM schedule_notice_retries WHERE schedule_id = $1 AND kind = $2 AND episode = $3 "
-                "AND role = 'recovery' FOR UPDATE", schedule_id, kind, latest)
-            has_alert = await conn.fetchval(
-                "SELECT EXISTS (SELECT 1 FROM schedule_notice_retries WHERE schedule_id = $1 AND kind = $2 "
-                "AND episode = $3 AND role = 'alert')", schedule_id, kind, latest)
-            if (recovery is not None and not has_alert and recovery["state"] == "pending"
-                    and recovery["retries"] == 0 and recovery["error"] is None):
-                attached = recovery
-        if attached is not None:
-            episode = attached["episode"]
+        await conn.execute(
+            "INSERT INTO schedule_notice_episodes (schedule_id, kind, episode, is_open) VALUES ($1, $2, 0, false) "
+            "ON CONFLICT (schedule_id, kind) DO NOTHING", schedule_id, kind)
+        counter = await _lock_episode(conn, schedule_id, kind)
+        episode = counter["episode"] + (1 if opened or not counter["is_open"] else 0)
+        await conn.execute(
+            "UPDATE schedule_notice_episodes SET episode = $3, is_open = $4 WHERE schedule_id = $1 AND kind = $2",
+            schedule_id, kind, episode, opened)
+        if opened:
             await conn.execute(
-                "UPDATE schedule_notice_retries SET state = 'superseded', next_attempt_at = NULL, updated_at = $3, "
-                "error = COALESCE(error, 'a new failure period started') "
-                "WHERE schedule_id = $1 AND kind = $2 AND state = 'pending' AND id <> $4",
-                schedule_id, kind, now, attached["id"])
+                "UPDATE schedule_notice_retries SET state = 'superseded', next_attempt_at = NULL, "
+                "updated_at = COALESCE($4, clock_timestamp()), error = COALESCE(error, 'a new failure period started') "
+                "WHERE schedule_id = $1 AND kind = $2 AND episode < $3 AND state = 'pending'",
+                schedule_id, kind, episode, now)
         else:
             await conn.execute(
-                "UPDATE schedule_notice_retries SET state = 'superseded', next_attempt_at = NULL, updated_at = $3, "
-                "error = COALESCE(error, 'a new failure period started') "
-                "WHERE schedule_id = $1 AND kind = $2 AND state = 'pending'",
-                schedule_id, kind, now)
-            episode = latest + 1
-        return await conn.fetchrow(
-            "INSERT INTO schedule_notice_retries (schedule_id, kind, episode, role, run_id, state, retries, "
-            "next_attempt_at, failures, text, channel, chat, created_at, updated_at) "
-            "VALUES ($1, $2, $3, 'alert', $4, 'pending', 0, $5, $6, $7, $8, $9, $5, $5) RETURNING *",
-            schedule_id, kind, episode, run_id, now, failures, text, channel, chat)
-
-
-async def open_recovery(db: Db, *, schedule_id: str, kind: str, run_id: str | None, text: str, channel: str | None,
-                        chat: str | None, now: datetime) -> Any | None:
-    """Open the latest episode's recovery as ``pending``, due now, and supersede that episode's pending alert.
-
-    The text stored here is the plain recovery. The supplement is chosen later, when the row is claimed. None when
-    the schedule is gone, or when this episode's recovery has already left ``pending``. A recovery that is still
-    pending is made due now and returned.
-    """
-    async with _transaction(db) as conn:
-        if await conn.fetchval("SELECT id FROM schedules WHERE id = $1 FOR UPDATE", schedule_id) is None:
-            return None
-        latest = await conn.fetchval(
-            "SELECT COALESCE(MAX(episode), 0) FROM schedule_notice_retries WHERE schedule_id = $1 AND kind = $2",
-            schedule_id, kind)
-        if latest:
-            recovery = await conn.fetchrow(
-                "SELECT * FROM schedule_notice_retries WHERE schedule_id = $1 AND kind = $2 AND episode = $3 "
-                "AND role = 'recovery' FOR UPDATE", schedule_id, kind, latest)
-            if recovery is not None:
-                if recovery["state"] != "pending":
-                    return None
-                return await conn.fetchrow(
-                    "UPDATE schedule_notice_retries SET next_attempt_at = $2, updated_at = $2, text = $3, "
-                    "run_id = $4, channel = $5, chat = $6 WHERE id = $1 RETURNING *",
-                    recovery["id"], now, text, run_id, channel, chat)
-            await conn.execute(
-                "UPDATE schedule_notice_retries SET state = 'superseded', next_attempt_at = NULL, updated_at = $4, "
+                "UPDATE schedule_notice_retries SET state = 'superseded', next_attempt_at = NULL, "
+                "updated_at = COALESCE($4, clock_timestamp()), "
                 "error = COALESCE(error, 'the schedule recovered before this alert was sent') "
                 "WHERE schedule_id = $1 AND kind = $2 AND episode = $3 AND role = 'alert' AND state = 'pending'",
-                schedule_id, kind, latest, now)
-            episode = latest
-        else:
-            episode = 1
-        return await conn.fetchrow(
-            "INSERT INTO schedule_notice_retries (schedule_id, kind, episode, role, run_id, state, retries, "
-            "next_attempt_at, text, channel, chat, created_at, updated_at) "
-            "VALUES ($1, $2, $3, 'recovery', $4, 'pending', 0, $5, $6, $7, $8, $5, $5) RETURNING *",
-            schedule_id, kind, episode, run_id, now, text, channel, chat)
+                schedule_id, kind, episode, now)
+        await conn.execute(
+            "INSERT INTO schedule_notice_retries (schedule_id, kind, episode, role, state, retries, failures, text, "
+            "created_at, updated_at) VALUES ($1, $2, $3, $4, 'pending', 0, $5, '', "
+            "COALESCE($6, clock_timestamp()), COALESCE($6, clock_timestamp()))",
+            schedule_id, kind, episode, "alert" if opened else "recovery", failures, now)
+        return episode
+
+
+async def _lock_episode(conn: asyncpg.Connection, schedule_id: str, kind: str) -> Any | None:
+    return await conn.fetchrow(
+        "SELECT * FROM schedule_notice_episodes WHERE schedule_id = $1 AND kind = $2 FOR UPDATE", schedule_id, kind)
+
+
+async def fill(db: Db, *, schedule_id: str, kind: str, episode: int, role: str, run_id: str | None, text: str,
+               channel: str | None, chat: str | None, now: datetime, refusal: str | None) -> str | None:
+    """Write the notice onto the row its flip created, and answer the row's state.
+
+    A row still ``pending`` becomes due now. With ``refusal`` the notice does not go to a chat: the row settles as
+    ``dashboard``, also when a later flip superseded it before this write, since the chat was never to get it. A row
+    a later flip superseded otherwise keeps that state and is not sent. A recovery stores the plain
+    text; its supplement is chosen when it is claimed. None when the row is gone with its schedule.
+    """
+    async with _transaction(db) as conn:
+        await _lock_episode(conn, schedule_id, kind)
+        row = await conn.fetchrow(
+            "SELECT * FROM schedule_notice_retries WHERE schedule_id = $1 AND kind = $2 AND episode = $3 "
+            "AND role = $4 FOR UPDATE", schedule_id, kind, episode, role)
+        if row is None:
+            return None
+        state, due_at, error = row["state"], row["next_attempt_at"], row["error"]
+        if refusal is not None and state in ("pending", "superseded"):
+            state, due_at, error = "dashboard", None, refusal
+        elif state == "pending":
+            due_at = now
+        await conn.execute(
+            "UPDATE schedule_notice_retries SET state = $2, next_attempt_at = $3, error = $4, run_id = $5, "
+            "text = $6, channel = $7, chat = $8, updated_at = $9, "
+            "created_at = CASE WHEN role = 'recovery' THEN $9 ELSE created_at END WHERE id = $1",
+            row["id"], state, due_at, error, run_id, text, channel, chat, now)
+        return state
 
 
 async def due(conn: Db, now: datetime) -> list[Any]:
@@ -127,12 +118,15 @@ async def claim_for_send(db: Db, retry_id: int, now: datetime) -> tuple[Any, Any
     """Move a due ``pending`` row to ``sending``. None when it is no longer claimable.
 
     The first claim does not count a retry. A later one does, once a previous attempt has failed. A recovery whose
-    alert is still ``sending`` stays ``pending`` and is not counted: the next pass tries again. The returned alert
-    row, when there is one, is locked with the claim so the supplement matches it.
+    alert has not settled (``pending`` or ``sending``) stays ``pending`` and is not counted: the next pass tries
+    again. The returned alert row, when there is one, is read under the same lock, so the supplement matches it.
     """
     async with _transaction(db) as conn:
-        row = await conn.fetchrow(
-            "SELECT * FROM schedule_notice_retries WHERE id = $1 FOR UPDATE", retry_id)
+        row = await conn.fetchrow("SELECT * FROM schedule_notice_retries WHERE id = $1", retry_id)
+        if row is None:
+            return None
+        await _lock_episode(conn, row["schedule_id"], row["kind"])
+        row = await conn.fetchrow("SELECT * FROM schedule_notice_retries WHERE id = $1 FOR UPDATE", retry_id)
         if row is None or row["state"] != "pending":
             return None
         alert = None
@@ -140,10 +134,7 @@ async def claim_for_send(db: Db, retry_id: int, now: datetime) -> tuple[Any, Any
             alert = await conn.fetchrow(
                 "SELECT * FROM schedule_notice_retries WHERE schedule_id = $1 AND kind = $2 AND episode = $3 "
                 "AND role = 'alert' FOR UPDATE", row["schedule_id"], row["kind"], row["episode"])
-            if alert is not None and alert["state"] == "sending":
-                await conn.execute(
-                    "UPDATE schedule_notice_retries SET next_attempt_at = $2, updated_at = $2 WHERE id = $1",
-                    retry_id, now)
+            if alert is not None and alert["state"] not in _TERMINAL:
                 return None
         retries = row["retries"] + (1 if row["retries"] or row["error"] is not None else 0)
         claimed = await conn.fetchrow(
@@ -159,13 +150,16 @@ async def finish_send(db: Db, retry_id: int, *, outcome: str, error: str | None,
                       rejected_state: str, rejected_at: datetime | None) -> str:
     """Settle a ``sending`` row. A missing row was deleted with its schedule and is ``superseded``.
 
-    ``sent`` and ``unknown`` land as ``sent`` and ``uncertain``. A refusal is ``rejected_state`` unless this
-    episode's alert already has a recovery, or a later episode of this kind exists: then it is ``superseded``
+    ``sent`` and ``unknown`` land as ``sent`` and ``uncertain``. A refusal is ``rejected_state`` unless a later
+    episode of this kind has opened, or the row is an alert whose episode has closed: then it is ``superseded``
     and is not queued again.
     """
     async with _transaction(db) as conn:
-        row = await conn.fetchrow(
-            "SELECT * FROM schedule_notice_retries WHERE id = $1 FOR UPDATE", retry_id)
+        row = await conn.fetchrow("SELECT * FROM schedule_notice_retries WHERE id = $1", retry_id)
+        if row is None:
+            return "superseded"
+        counter = await _lock_episode(conn, row["schedule_id"], row["kind"])
+        row = await conn.fetchrow("SELECT * FROM schedule_notice_retries WHERE id = $1 FOR UPDATE", retry_id)
         if row is None:
             return "superseded"
         if row["state"] != "sending":
@@ -175,16 +169,9 @@ async def finish_send(db: Db, retry_id: int, *, outcome: str, error: str | None,
         elif outcome == "unknown":
             state, nxt, err = "uncertain", None, error
         else:
-            higher = await conn.fetchval(
-                "SELECT EXISTS (SELECT 1 FROM schedule_notice_retries WHERE schedule_id = $1 AND kind = $2 "
-                "AND episode > $3)", row["schedule_id"], row["kind"], row["episode"])
-            closed = False
-            if row["role"] == "alert":
-                closed = await conn.fetchval(
-                    "SELECT EXISTS (SELECT 1 FROM schedule_notice_retries WHERE schedule_id = $1 AND kind = $2 "
-                    "AND episode = $3 AND role = 'recovery')",
-                    row["schedule_id"], row["kind"], row["episode"])
-            if higher or closed:
+            over = counter is not None and (
+                counter["episode"] > row["episode"] or (row["role"] == "alert" and not counter["is_open"]))
+            if over:
                 state, nxt, err = "superseded", None, error
             else:
                 state, nxt, err = rejected_state, rejected_at, error
@@ -211,12 +198,10 @@ async def settle_if_sending(conn: Db, retry_id: int, *, state: str, error: str, 
 async def note_failure_count(conn: Db, schedule_id: str, failures: int) -> None:
     """The open failure alert's count is the streak at the latest failure, not the count when it was opened."""
     await conn.execute(
-        "UPDATE schedule_notice_retries SET failures = $2 "
-        "WHERE schedule_id = $1 AND kind = 'failures' AND role = 'alert' "
-        "AND episode = (SELECT MAX(episode) FROM schedule_notice_retries "
-        "WHERE schedule_id = $1 AND kind = 'failures') "
-        "AND state <> 'superseded' AND (failures IS NULL OR failures < $2)",
-        schedule_id, failures)
+        "UPDATE schedule_notice_retries r SET failures = $2 FROM schedule_notice_episodes e "
+        "WHERE e.schedule_id = $1 AND e.kind = 'failures' AND e.is_open AND r.schedule_id = e.schedule_id "
+        "AND r.kind = e.kind AND r.episode = e.episode AND r.role = 'alert' "
+        "AND (r.failures IS NULL OR r.failures < $2)", schedule_id, failures)
 
 
 async def settle_stopped(conn: Db, now: datetime, error: str) -> None:
@@ -231,7 +216,10 @@ async def settle_stopped(conn: Db, now: datetime, error: str) -> None:
 
 
 async def prune_settled(conn: Db, before: datetime, limit: int) -> None:
-    """Drop settled retry rows older than ``before``. ``pending`` and ``sending`` stay."""
+    """Drop settled retry rows older than ``before``. ``pending`` and ``sending`` stay, and so do the rows of each
+    kind's latest episode: its recovery still reads its alert."""
     await conn.execute(
-        "DELETE FROM schedule_notice_retries WHERE id IN (SELECT id FROM schedule_notice_retries "
-        "WHERE state = ANY($3::text[]) AND created_at < $1 LIMIT $2)", before, limit, list(_TERMINAL))
+        "DELETE FROM schedule_notice_retries WHERE id IN (SELECT r.id FROM schedule_notice_retries r "
+        "WHERE r.state = ANY($3::text[]) AND r.created_at < $1 AND NOT EXISTS ("
+        "SELECT 1 FROM schedule_notice_episodes e WHERE e.schedule_id = r.schedule_id AND e.kind = r.kind "
+        "AND e.episode = r.episode) LIMIT $2)", before, limit, list(_TERMINAL))

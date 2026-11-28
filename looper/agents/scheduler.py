@@ -426,8 +426,9 @@ class _Launched:
     fingerprint: str | None = None
     gate_enabled: bool | None = None
     command: CommandSpec | None = None
-    overlap_alert: bool = False
-    overlap_recovered: bool = False
+    # The notice episode the overlap alert opened or closed; 0 when its switch did not flip.
+    overlap_alert: int = 0
+    overlap_recovered: int = 0
     overlap_count: int = 0
     overlap_run: Mapping[str, Any] | None = None
     resume_queued: bool = False  # a firing a drain deferred takes the free slot first (``_start_queued``)
@@ -933,9 +934,11 @@ class Scheduler:
             self._spawn(self._notifier.run_ended(launched.run_id))
         if launched.overlap_alert:
             self._spawn(self._notifier.overlap_alert(schedule["id"], launched.run_id,
+                                                    episode=launched.overlap_alert,
                                                     count=launched.overlap_count, running=launched.overlap_run))
         if launched.overlap_recovered:
-            self._spawn(self._notifier.overlap_recovered(schedule["id"], launched.run_id))
+            self._spawn(self._notifier.overlap_recovered(schedule["id"], launched.run_id,
+                                                         episode=launched.overlap_recovered))
         if launched.resume_queued:
             await self._start_queued(schedule["id"])
         return started
@@ -996,8 +999,9 @@ class Scheduler:
                                   fired_at=now, error=reason)
         count = await db_schedules.add_overlap(conn, schedule["id"])
         threshold = alert_policy(schedule).overlap_after
-        alert = (threshold > 0 and count >= threshold
-                 and await db_schedules.set_alert(conn, schedule["id"], "overlap_alert_at", now))
+        alert = 0
+        if threshold > 0 and count >= threshold:
+            alert = await db_schedules.set_alert(conn, schedule["id"], "overlap_alert_at", now)
         # Keep the alert's evidence even if the next run resets the streak before delivery.
         running = next((run for run in open_runs if run["status"] != db_schedules.QUEUED), None)
         return _Launched(run_id, overlap_alert=alert, overlap_count=count, overlap_run=running)

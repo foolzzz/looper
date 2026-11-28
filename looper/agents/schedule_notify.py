@@ -10,8 +10,10 @@ skips, and an extraction subscription's second check failing in consecutive
 runs that otherwise succeeded (its items stored unchecked). ``alert_policy`` resolves their configurable thresholds with the
 existing agent defaults. An OK run recovers the success alerts; starting a
 new run recovers the overlap alert. Every message goes through the outbox,
-recorded as ``sent``, ``failed`` or ``dashboard``. A chat alert or recovery
-is one episode of one kind in ``schedule_notice_retries``. A refused send is
+recorded as ``sent``, ``failed`` or ``dashboard``. An alert and its recovery
+are one episode of one kind: it opens and closes where the alert's switch
+flips, wherever the notice goes, and each notice has a row in
+``schedule_notice_retries``. A refused send is
 tried again a few times; a send that may have gone is ``uncertain`` and is
 not sent again. A notice still in flight is described as maybe not delivered.
 Completion notices are not rows of that table: a failed one is sent again
@@ -344,12 +346,12 @@ def _retry_state(outcome: PostOutcome, retries: int, now: datetime) -> tuple[str
 
 
 def _summary_line(alert: Mapping[str, Any], zone_name: str) -> str:
-    """The recovery's supplement. Empty when the alert was delivered.
+    """The recovery's supplement. Empty when the alert was delivered, or was only ever for the dashboard.
 
     A notice that is still ``sending`` may have gone out, same as ``uncertain``. A refused or superseded one
     did not.
     """
-    if alert["state"] == "sent":
+    if alert["state"] in ("sent", "dashboard"):
         return ""
     when = _local(alert["created_at"], zone_name)
     verb = "可能没有送达" if alert["state"] in ("uncertain", "sending") else "没有送达"
@@ -371,14 +373,11 @@ def _recovery_text(plain: str, alert: Mapping[str, Any] | None, zone_name: str) 
     return body + line
 
 
-def _family_role(kind: Kind) -> tuple[str, str] | None:
-    """``(family, role)`` for an alert or recovery. None for a completion notice."""
-    value = kind.value
-    if value.endswith("_recovered"):
-        return value[: -len("_recovered")], "recovery"
-    if value.endswith("_alert"):
-        return value[: -len("_alert")], "alert"
-    return None
+def _family_role(kind: Kind) -> tuple[str, str]:
+    """``(family, role)`` of an alert or recovery."""
+    if kind.value.endswith("_recovered"):
+        return kind.value.removesuffix("_recovered"), "recovery"
+    return kind.value.removesuffix("_alert"), "alert"
 
 
 def _outbox_kind(row: Any) -> str:
@@ -428,27 +427,30 @@ class Notifier:
                     await completion_events.mark_sent(recorded)
         now = self._clock()
         if status in db_schedules.FAILURES and schedule["consecutive_failures"] >= alert_policy(schedule).failures_after:
-            if await self._switch(schedule["id"], "failures_alert_at", now):
+            if episode := await self._switch(schedule["id"], "failures_alert_at", now):
                 await self._deliver(schedule, Kind.FAILURES_ALERT,
                                     failures_alert_text(schedule, project_name, run, base=self._base,
                                                         context_max_tokens=await scheduler_settings.session_context_max_tokens()),
-                                    run_id=run_id)
+                                    run_id=run_id, episode=episode)
             else:
                 # The live counter is the streak now. The recovery reads the number stored on the alert row.
                 await db_notice.note_failure_count(
                     db_connection.get_pool(), schedule["id"], int(schedule["consecutive_failures"]))
-        if status in db_schedules.OK and await self._switch(schedule["id"], "failures_alert_at", None):
+        if status in db_schedules.OK and (
+                episode := await self._switch(schedule["id"], "failures_alert_at", None)):
             await self._deliver(schedule, Kind.FAILURES_RECOVERED,
                                 recovered_text(schedule, project_name, run, Kind.FAILURES_RECOVERED, base=self._base),
-                                run_id=run_id)
-        if status in db_schedules.OK and await self._switch(schedule["id"], "stale_alert_at", None):
+                                run_id=run_id, episode=episode)
+        if status in db_schedules.OK and (
+                episode := await self._switch(schedule["id"], "stale_alert_at", None)):
             await self._deliver(schedule, Kind.STALE_RECOVERED,
                                 recovered_text(schedule, project_name, run, Kind.STALE_RECOVERED, base=self._base),
-                                run_id=run_id)
-        if status in db_schedules.OK and await self._switch(schedule["id"], "deadline_alert_at", None):
+                                run_id=run_id, episode=episode)
+        if status in db_schedules.OK and (
+                episode := await self._switch(schedule["id"], "deadline_alert_at", None)):
             await self._deliver(schedule, Kind.DEADLINE_RECOVERED,
                                 recovered_text(schedule, project_name, run, Kind.DEADLINE_RECOVERED, base=self._base),
-                                run_id=run_id)
+                                run_id=run_id, episode=episode)
         if schedule["kind"] == "subscription":
             await self._check_streak(schedule, project_name, run, now)
             await self._skip_streak(schedule, project_name, run, now)
@@ -467,13 +469,14 @@ class Notifier:
         if stream["outcome"] == "skipped":
             threshold = alert_policy(schedule).failures_after
             skips = await db_subs.skip_streak(pool, schedule["id"], limit=threshold)
-            if skips >= threshold and await db_subs.set_skip_alert(pool, schedule["id"], now):
+            if skips >= threshold and (episode := await db_subs.set_skip_alert(pool, schedule["id"], now)):
                 await self._deliver(schedule, Kind.SKIP_ALERT,
                                     skip_alert_text(schedule, project_name, skips, stream["skip_reason"],
-                                                    base=self._base), run_id=run["id"])
-        elif await db_subs.set_skip_alert(pool, schedule["id"], None):
+                                                    base=self._base), run_id=run["id"], episode=episode)
+        elif episode := await db_subs.set_skip_alert(pool, schedule["id"], None):
             await self._deliver(schedule, Kind.SKIP_RECOVERED,
-                                skip_recovered_text(schedule, project_name, run, base=self._base), run_id=run["id"])
+                                skip_recovered_text(schedule, project_name, run, base=self._base), run_id=run["id"],
+                                episode=episode)
 
     async def _check_streak(self, schedule: Mapping[str, Any], project_name: str, run: Mapping[str, Any],
                             now: datetime) -> None:
@@ -488,13 +491,14 @@ class Notifier:
         if check == "failed":
             threshold = alert_policy(schedule).failures_after
             failures = await db_subs.check_failures(pool, schedule["id"], limit=threshold)
-            if failures >= threshold and await db_subs.set_check_alert(pool, schedule["id"], now):
+            if failures >= threshold and (episode := await db_subs.set_check_alert(pool, schedule["id"], now)):
                 await self._deliver(schedule, Kind.CHECK_ALERT,
                                     check_alert_text(schedule, project_name, failures, base=self._base),
-                                    run_id=run["id"])
-        elif check == "checked" and await db_subs.set_check_alert(pool, schedule["id"], None):
+                                    run_id=run["id"], episode=episode)
+        elif check == "checked" and (episode := await db_subs.set_check_alert(pool, schedule["id"], None)):
             await self._deliver(schedule, Kind.CHECK_RECOVERED,
-                                check_recovered_text(schedule, project_name, run, base=self._base), run_id=run["id"])
+                                check_recovered_text(schedule, project_name, run, base=self._base), run_id=run["id"],
+                                episode=episode)
 
     @staticmethod
     async def _record_end(schedule: Mapping[str, Any], run: Mapping[str, Any], text: str):
@@ -623,13 +627,13 @@ class Notifier:
                                           enabled_at=schedule["enabled_at"],
                                           rule_changed_at=schedule.get("rule_changed_at"),
                                           window=alert_policy(schedule).stale_after)
-                if deadline is None or now < deadline or not await db_schedules.start_stale_alert(
-                        pool, schedule["id"], now, last_ok_at=schedule["last_ok_at"]):
+                if deadline is None or now < deadline or not (episode := await db_schedules.start_stale_alert(
+                        pool, schedule["id"], now, last_ok_at=schedule["last_ok_at"])):
                     continue
                 project = await db_projects.get_project(schedule["project_id"])
                 await self._deliver(schedule, Kind.STALE_ALERT,
                                     stale_alert_text(schedule, (project or {}).get("name") or "", deadline,
-                                                     base=self._base))
+                                                     base=self._base), episode=episode)
             except Exception:
                 logger.exception("could not check whether schedule %s has gone without a success", schedule["id"])
 
@@ -654,8 +658,8 @@ class Notifier:
                     continue
                 opened = await db_schedules.open_runs(pool, schedule["id"])
                 recent = [] if opened else await db_schedules.recent_runs(pool, schedule["id"], limit=1)
-                if not await db_schedules.start_deadline_alert(pool, schedule["id"], now,
-                                                              last_ok_at=schedule["last_ok_at"]):
+                if not (episode := await db_schedules.start_deadline_alert(
+                        pool, schedule["id"], now, last_ok_at=schedule["last_ok_at"])):
                     continue
                 last_ok = (f"上次成功：{_local(schedule['last_ok_at'], schedule['timezone'])}"
                            if schedule["last_ok_at"] is not None else "还没有成功过")
@@ -671,11 +675,11 @@ class Notifier:
                         last += f" · {error}"
                     lines.append(last)
                 lines.append(schedule_link(self._base, schedule))
-                await self._deliver(schedule, Kind.DEADLINE_ALERT, "\n".join(lines))
+                await self._deliver(schedule, Kind.DEADLINE_ALERT, "\n".join(lines), episode=episode)
             except Exception:
                 logger.exception("could not check success deadline for schedule %s", schedule["id"])
 
-    async def overlap_alert(self, schedule_id: str, run_id: str, *, count: int | None = None,
+    async def overlap_alert(self, schedule_id: str, run_id: str, *, episode: int, count: int | None = None,
                             running: Mapping[str, Any] | None = None) -> None:
         schedule = await db_schedules.get_schedule(schedule_id)
         if schedule is None:
@@ -692,19 +696,19 @@ class Notifier:
                      f"开始，可能卡住了。\n{run_link(self._base, schedule, running['id'])}")
         else:
             text += f"。\n{schedule_link(self._base, schedule)}"
-        await self._deliver(schedule, Kind.OVERLAP_ALERT, text, run_id=run_id)
+        await self._deliver(schedule, Kind.OVERLAP_ALERT, text, run_id=run_id, episode=episode)
 
-    async def overlap_recovered(self, schedule_id: str, run_id: str) -> None:
+    async def overlap_recovered(self, schedule_id: str, run_id: str, *, episode: int) -> None:
         schedule = await db_schedules.get_schedule(schedule_id)
         if schedule is None:
             return
         project = await db_projects.get_project(schedule["project_id"])
         text = (f"恢复：定时任务「{schedule['name']}」（项目 {(project or {}).get('name') or schedule['project_id']}）"
                 f"又开始了新的运行。\n{schedule_link(self._base, schedule)}")
-        await self._deliver(schedule, Kind.OVERLAP_RECOVERED, text, run_id=run_id)
+        await self._deliver(schedule, Kind.OVERLAP_RECOVERED, text, run_id=run_id, episode=episode)
 
     @staticmethod
-    async def _switch(schedule_id: str, column: str, at: datetime | None) -> bool:
+    async def _switch(schedule_id: str, column: str, at: datetime | None) -> int:
         return await db_schedules.set_alert(db_connection.get_pool(), schedule_id, column, at)
 
     async def settle_stopped(self) -> None:
@@ -781,11 +785,13 @@ class Notifier:
                     "its allowlist entry or chat binding was removed")
         return None
 
-    async def _deliver(self, schedule: Mapping[str, Any], kind: Kind, text: str, *, run_id: str | None = None) -> str:
-        """Record a completion notice after its send. Enqueue an alert or recovery; the retry pass sends it.
+    async def _deliver(self, schedule: Mapping[str, Any], kind: Kind, text: str, *, run_id: str | None = None,
+                       episode: int | None = None) -> str:
+        """Record a completion notice after its send. Queue an alert or recovery; the retry pass sends it.
 
-        The scheduler tick does not wait for that send. A pre-send refusal stays on the dashboard and is not a row.
-        A schedule that is already gone is logged and not raised.
+        ``episode`` is the number the alert's switch answered: the notice is that episode's. The scheduler tick does
+        not wait for the send. A notice that stays on the dashboard settles its episode's row without a send. A
+        schedule that is already gone is logged and not raised.
         """
         if schedule is None:
             logger.info("a schedule was deleted: its %s message is not recorded", kind.value)
@@ -796,7 +802,7 @@ class Notifier:
             schedule = await db_schedules.get_schedule(schedule["id"]) or schedule
         if kind is Kind.RUN:
             return await self._deliver_run(schedule, text, run_id=run_id)
-        return await self._enqueue_notice(schedule, kind, text, run_id=run_id)
+        return await self._enqueue_notice(schedule, kind, text, run_id=run_id, episode=episode)
 
     async def _deliver_run(self, schedule: Mapping[str, Any], text: str, *, run_id: str | None) -> str:
         """A completion notice, sent here. A refusal or a raised send is replayed the next time the run ends."""
@@ -828,12 +834,13 @@ class Notifier:
         return status
 
     async def _enqueue_notice(self, schedule: Mapping[str, Any], kind: Kind, text: str, *,
-                              run_id: str | None) -> str:
-        """Open this alert or recovery as ``pending`` and due now. The retry pass sends it."""
+                              run_id: str | None, episode: int | None) -> str:
+        """Write this alert or recovery onto its episode's row: due now when it goes to a chat, otherwise settled
+        and recorded on the dashboard."""
         from .schedules import notify_targets
 
         channel, chat = schedule.get("notify_channel"), schedule.get("notify_chat")
-        status, error = "dashboard", None
+        to_chat, error = False, None
         dashboard_alert = schedule.get("notify_format") == "deliverable"
         unconfirmed = await _held_back(schedule, run_id)
         if channel and chat and schedule["notify"] != "never" and not dashboard_alert and not unconfirmed:
@@ -843,39 +850,28 @@ class Notifier:
             elif self._sender is None:
                 error = "this server cannot send messages"
             else:
-                return await self._open_notice(schedule, kind, text, run_id=run_id, channel=channel, chat=chat)
+                to_chat = True
             if error:
                 logger.warning("schedule %s: the %s message to %s could not be sent", schedule["id"], kind.value,
                                channel)
-        await self._record_outbox(schedule, kind.value, text, run_id, channel, chat, status, error)
-        return status
-
-    async def _open_notice(self, schedule: Mapping[str, Any], kind: Kind, text: str, *, run_id: str | None,
-                           channel: str, chat: str) -> str:
-        mapped = _family_role(kind)
-        if mapped is None:
-            return "failed"
-        family, role = mapped
-        now = self._clock()
-        pool = db_connection.get_pool()
-        try:
-            if role == "alert":
-                failures = int(schedule["consecutive_failures"]) if kind is Kind.FAILURES_ALERT else None
-                row = await db_notice.open_alert(
-                    pool, schedule_id=schedule["id"], kind=family, run_id=run_id, text=text, channel=channel,
-                    chat=chat, failures=failures, now=now)
-            else:
-                row = await db_notice.open_recovery(
-                    pool, schedule_id=schedule["id"], kind=family, run_id=run_id, text=text, channel=channel,
-                    chat=chat, now=now)
-        except asyncpg.ForeignKeyViolationError:
-            logger.info("schedule %s was deleted: its %s message is not recorded", schedule["id"], kind.value)
-            return "failed"
-        if row is None:
-            if await db_schedules.get_schedule(schedule["id"]) is None:
+        if to_chat and episode is None:
+            raise ValueError(f"a chat {kind.value} needs the episode its alert switch answered")
+        if episode is not None:
+            family, role = _family_role(kind)
+            try:
+                state = await db_notice.fill(
+                    db_connection.get_pool(), schedule_id=schedule["id"], kind=family, episode=episode, role=role,
+                    run_id=run_id, text=text, channel=channel, chat=chat, now=self._clock(),
+                    refusal=None if to_chat else error or "the notice stays on the dashboard")
+            except asyncpg.ForeignKeyViolationError:
+                state = None
+            if state is None:
                 logger.info("schedule %s was deleted: its %s message is not recorded", schedule["id"], kind.value)
-            return "failed"
-        return "pending"
+                return "failed"
+            if to_chat:
+                return state
+        await self._record_outbox(schedule, kind.value, text, run_id, channel, chat, "dashboard", error)
+        return "dashboard"
 
     async def _call_sender(self, channel: str, chat: str, text: str, run_id: str | None,
                            schedule: Mapping[str, Any]) -> tuple[PostOutcome, str | None] | None:
