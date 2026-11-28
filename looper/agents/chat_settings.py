@@ -381,8 +381,9 @@ async def update_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
 
 
 async def load() -> bool:
-    """Read the stored settings at startup; a missing or unreadable value is the default (off). Answers whether
-    stopping a reply is on."""
+    """Read the stored settings. Called at startup and again when settings are saved or a configuration import is
+    applied. A missing value is the default. A failed re-read turns the in-memory browser switches off while the
+    stored rows may stay on, and still raises. Answers whether stopping a reply is on."""
     from . import receipts_settings, status_card
     from .browser import browser_settings
 

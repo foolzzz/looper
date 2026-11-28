@@ -1,15 +1,15 @@
 """The browser/computer-use switches: default-off in-memory settings with no consumer yet.
 
 The module owns the ``browser.*`` system settings only. With no row (or any value other than the string ``"true"``)
-every switch is off. A failed read leaves them off. They are not chat settings, and nothing in the prompt, tool,
-argv, OpenAPI or task-JSON surfaces changes. The golden hashes freeze the main tool list and the OpenAPI document
-(task schemas included; the package version is redacted).
+every switch is off. A failed read, including a re-read after startup, turns the in-memory switches off and leaves
+the stored rows unchanged. They are not chat settings, and nothing in the prompt, tool, argv, OpenAPI or task-JSON
+surfaces changes. With the switches off (no row, or the stored value ``false``) the manager tool list and the
+OpenAPI document match the same surfaces with the switches on, and neither contains a browser tool, operation or
+schema. The package version is redacted before the document is compared.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 from collections.abc import Mapping
 from typing import Any
@@ -46,14 +46,6 @@ def _defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         browser_settings, "_retention_days", browser_settings.DEFAULT_RETENTION_DAYS
     )
     monkeypatch.setattr(browser_settings, "_generation", 0)
-
-
-def _hash(value: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(
-            value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        ).encode()
-    ).hexdigest()
 
 
 def test_the_factory_defaults_are_all_off() -> None:
@@ -104,10 +96,21 @@ def test_each_boolean_switch_reads_its_own_row() -> None:
         (None, 7, False),
         ("14", 14, False),
         (" 7 ", 7, False),
+        ("1", 1, False),
+        (
+            str(browser_settings.MAX_RETENTION_DAYS),
+            browser_settings.MAX_RETENTION_DAYS,
+            False,
+        ),
         ("0", 7, True),
         ("-3", 7, True),
         ("1.5", 7, True),
         ("garbage", 7, True),
+        ("+7", 7, True),
+        ("1_000", 7, True),
+        ("\uff17", 7, True),
+        (str(browser_settings.MAX_RETENTION_DAYS + 1), 7, True),
+        ("99999999999999999999", 7, True),
     ],
 )
 def test_retention_falls_back_to_the_default_but_accepts_a_positive_integer(
@@ -265,6 +268,10 @@ def test_update_persists_each_field_and_null_deletes_the_row(
         {"retention_days": 1.5},
         {"retention_days": True},
         {"retention_days": "14"},
+        {"retention_days": "+7"},
+        {"retention_days": "1_000"},
+        {"retention_days": "\uff17"},
+        {"retention_days": browser_settings.MAX_RETENTION_DAYS + 1},
     ],
 )
 def test_update_rejects_bad_input_without_writing(
@@ -277,6 +284,90 @@ def test_update_rejects_bad_input_without_writing(
             await browser_settings.update(changes)
         assert stored == {} and writes == []
         assert browser_settings.view() == DEFAULTS
+
+    import asyncio
+
+    asyncio.run(check())
+
+
+def test_update_accepts_retention_at_the_maximum(
+    _stored: tuple[dict[str, str], list[dict[str, str | None]]],
+) -> None:
+    stored, writes = _stored
+
+    async def check() -> None:
+        view = await browser_settings.update(
+            {"retention_days": browser_settings.MAX_RETENTION_DAYS}
+        )
+        assert view["retention_days"] == browser_settings.MAX_RETENTION_DAYS
+        assert stored == {
+            browser_settings.RETENTION_DAYS_KEY: str(browser_settings.MAX_RETENTION_DAYS)
+        }
+        assert writes != []
+
+    import asyncio
+
+    asyncio.run(check())
+
+
+def test_update_keeps_memory_unchanged_when_the_write_fails(
+    _stored: tuple[dict[str, str], list[dict[str, str | None]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stored, writes = _stored
+    browser_settings.apply_stored(
+        {
+            browser_settings.ENABLED_KEY: "true",
+            browser_settings.RETENTION_DAYS_KEY: "30",
+        }
+    )
+    before = browser_settings.view()
+
+    async def fail(values: Mapping[str, str | None], **_: object) -> None:
+        raise OSError("store unavailable")
+
+    monkeypatch.setattr(chat_settings.db_settings, "put_settings", fail)
+
+    async def check() -> None:
+        with pytest.raises(OSError, match="store unavailable"):
+            await browser_settings.update({"user_chrome": True, "retention_days": 14})
+        assert browser_settings.view() == before
+        assert stored == {}
+        assert writes == []
+
+    import asyncio
+
+    asyncio.run(check())
+
+
+def test_a_failed_runtime_reread_turns_memory_off_and_leaves_the_stored_row(
+    _stored: tuple[dict[str, str], list[dict[str, str | None]]],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stored, _writes = _stored
+    stored[browser_settings.ENABLED_KEY] = "true"
+    stored[browser_settings.RETENTION_DAYS_KEY] = "30"
+
+    async def boom(keys: list[str], **_: object) -> dict[str, str]:
+        raise OSError("database unavailable")
+
+    async def check() -> None:
+        await chat_settings.load()
+        assert browser_settings.enabled() is True
+        assert browser_settings.retention_days() == 30
+        monkeypatch.setattr(chat_settings.db_settings, "get_settings", boom)
+        with caplog.at_level(
+            logging.WARNING, logger="looper.agents.browser.browser_settings"
+        ):
+            with pytest.raises(OSError, match="database unavailable"):
+                await chat_settings.update({"stop_enabled": False})
+        assert browser_settings.view() == DEFAULTS
+        assert browser_settings.generation() == 1
+        assert stored[browser_settings.ENABLED_KEY] == "true"
+        assert stored[browser_settings.RETENTION_DAYS_KEY] == "30"
+        assert [record.levelname for record in caplog.records] == ["WARNING"]
+        assert "leaving them off" in caplog.records[0].getMessage()
 
     import asyncio
 
@@ -397,9 +488,51 @@ def test_browser_settings_are_not_chat_settings(
     asyncio.run(check())
 
 
-def test_no_browser_tool_or_operation_exists_while_the_capability_is_off() -> None:
+def _switches(stored: str | None) -> dict[str, str]:
+    if stored is None:
+        return {}
+    return {
+        browser_settings.ENABLED_KEY: stored,
+        browser_settings.USER_CHROME_KEY: stored,
+        browser_settings.DESKTOP_KEY: stored,
+    }
+
+
+def _apply_switches(stored: str | None) -> None:
+    browser_settings.apply_stored(_switches(stored))
+
+
+def _tool_surface() -> dict[str, Any]:
+    return {
+        "manager:names": [tool.name for tool in service.MANAGER_TOOLS],
+        "manager:listings": {
+            tool.name: tool.listing() for tool in service.MANAGER_TOOLS
+        },
+        "planner:names": [tool.name for tool in (*planner.TOOLS, *planner.ROLE_TOOLS)],
+        "worker:names": [
+            tool.name for tool in (*room.tools_for(MemberKind.WORK), *vault.TOOLS)
+        ],
+    }
+
+
+def _assert_no_browser_tool(surface: Mapping[str, Any]) -> None:
+    names = (
+        *surface["manager:names"],
+        *surface["planner:names"],
+        *surface["worker:names"],
+    )
+    assert all("browser" not in name for name in names)
+    assert all("browser" not in name for name in surface["manager:listings"])
+
+
+@pytest.mark.parametrize("off", ["no row", "false"])
+def test_no_browser_tool_or_operation_exists_while_the_capability_is_off(
+    off: str,
+) -> None:
     from looper.agents.api_v1 import operations
 
+    _apply_switches(None if off == "no row" else "false")
+    assert browser_settings.enabled() is False
     manager_names = [tool.name for tool in service.MANAGER_TOOLS]
     planner_names = [tool.name for tool in (*planner.TOOLS, *planner.ROLE_TOOLS)]
     worker_names = [
@@ -410,6 +543,7 @@ def test_no_browser_tool_or_operation_exists_while_the_capability_is_off() -> No
         for name in (*manager_names, *planner_names, *worker_names)
     )
     assert all("browser" not in operation.path for operation in operations())
+    assert all("browser" not in operation.operation_id for operation in operations())
     # The browser package exposes settings only; it registers no ops Tool.
     import pkgutil
 
@@ -418,47 +552,60 @@ def test_no_browser_tool_or_operation_exists_while_the_capability_is_off() -> No
     assert "browser" not in {info.name for info in pkgutil.iter_modules(ops.__path__)}
 
 
-# Captured on origin/main a2876936f. Wiring these settings must not change a model-facing tool name or listing.
-MAIN_BASELINE = {
-    "manager:names": "e21c252de1cf2e317a45e2af4678878855c2a8c93c2e0deb5555c684cb396324",
-    "manager:listings": "88d1de01be909942e37135699521f10c08fc78e9e090a74f3194c8a1a95d059d",
-    "planner:names": "04fb21cb7613c78265b058dc2e8cb8ba2771aca4868820d7513b073f5d5e4597",
-    "worker:names": "aa369e1fc795f7cc7a6bea761a545f21b5aeb04982af0579a395e75af1dcc3cc",
-}
+@pytest.mark.parametrize("off", ["no row", "false"])
+def test_manager_tool_list_matches_with_the_switch_off_and_on(off: str) -> None:
+    """The switch has no consumer, so turning it on does not add or change a manager tool."""
+    _apply_switches(None if off == "no row" else "false")
+    assert browser_settings.enabled() is False
+    off_surface = _tool_surface()
+    _apply_switches("true")
+    assert browser_settings.enabled() is True
+    assert _tool_surface() == off_surface
+    _assert_no_browser_tool(off_surface)
 
 
-def test_model_facing_tool_lists_remain_byte_identical_to_main() -> None:
-    observed = {
-        "manager:names": _hash([tool.name for tool in service.MANAGER_TOOLS]),
-        "manager:listings": _hash(
-            {tool.name: _hash(tool.listing()) for tool in service.MANAGER_TOOLS}
-        ),
-        "planner:names": _hash(
-            [tool.name for tool in (*planner.TOOLS, *planner.ROLE_TOOLS)]
-        ),
-        "worker:names": _hash(
-            [tool.name for tool in (*room.tools_for(MemberKind.WORK), *vault.TOOLS)]
-        ),
-    }
-    assert observed == MAIN_BASELINE
+def _openapi_document() -> dict[str, Any]:
+    """The public document, rebuilt so a switch-dependent catalog cannot hide in the cache.
 
-
-# The package version is redacted so a release bump does not look like an API change.
-# Captured on origin/main a2876936f; this change does not edit the operation catalog.
-OPENAPI_BASELINE = "87b3ae1ada46d5b7269dd367082f136828cb2f73ada75d4c4450545f51d99c08"
-
-
-def _openapi_bytes() -> bytes:
+    The package version is redacted so a release bump is not an API change.
+    """
     from looper.agents import api_v1
 
+    api_v1._default_document.cache_clear()
     document = api_v1.document()
     info = dict(document["info"])
     info["version"] = "<version>"
-    body = {**document, "info": info}
-    return json.dumps(
-        body, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode()
+    return {**document, "info": info}
 
 
-def test_openapi_document_stays_byte_identical_to_main() -> None:
-    assert hashlib.sha256(_openapi_bytes()).hexdigest() == OPENAPI_BASELINE
+def _browser_operations_or_schemas(document: Mapping[str, Any]) -> list[str]:
+    found: list[str] = []
+    paths = document["paths"]
+    assert isinstance(paths, dict)
+    for path, item in paths.items():
+        if "browser" in path:
+            found.append(path)
+        if not isinstance(item, dict):
+            continue
+        for operation in item.values():
+            operation_id = operation.get("operationId", "") if isinstance(operation, dict) else ""
+            if "browser" in str(operation_id):
+                found.append(str(operation_id))
+    schemas = document["components"]
+    assert isinstance(schemas, dict)
+    names = schemas["schemas"]
+    assert isinstance(names, dict)
+    found.extend(name for name in names if "browser" in name)
+    return found
+
+
+@pytest.mark.parametrize("off", ["no row", "false"])
+def test_openapi_document_matches_with_the_switch_off_and_on(off: str) -> None:
+    """The switch has no consumer, so turning it on does not add a browser operation or schema."""
+    _apply_switches(None if off == "no row" else "false")
+    assert browser_settings.enabled() is False
+    off_document = _openapi_document()
+    _apply_switches("true")
+    assert browser_settings.enabled() is True
+    assert _openapi_document() == off_document
+    assert _browser_operations_or_schemas(off_document) == []

@@ -1,11 +1,13 @@
 """The browser/computer-use switches: system settings ``browser.*``, all off by default.
 
 Only the lowercase string ``"true"`` is on; no row, or any other value, is off. Until ``chat_settings.load`` reads
-the rows the switches are off. A failed read is logged, forces every switch off, and still propagates, so startup
-does not continue on an unreadable settings table. The values are kept in memory. This module owns the settings
-only; no tool, prompt or process consumes them yet.
+the rows the switches are off. A failed read is logged, forces every in-memory switch off, and still propagates.
+``load`` runs at startup and again when other settings are saved or a configuration import is applied, so a failed
+re-read at runtime turns the in-memory switches off while the stored rows are left unchanged and may stay on.
+The values are kept in memory. This module owns the settings only; no tool, prompt or process consumes them yet.
 
-``browser.retention_days`` is the audit/screenshot retention horizon; a missing or invalid row falls back to
+``browser.retention_days`` is the audit/screenshot retention horizon. A missing row, a value that is not a
+positive whole number of ASCII digits, or a value above :data:`MAX_RETENTION_DAYS` falls back to
 :data:`DEFAULT_RETENTION_DAYS`.
 """
 
@@ -22,6 +24,7 @@ USER_CHROME_KEY = "browser.user_chrome"
 DESKTOP_KEY = "browser.desktop"
 RETENTION_DAYS_KEY = "browser.retention_days"
 DEFAULT_RETENTION_DAYS = 7
+MAX_RETENTION_DAYS = 3650  # ten years, the same ceiling as schedule-run retention
 
 _FIELDS = ("enabled", "user_chrome", "desktop", "retention_days")
 _BOOL_FIELDS = ("enabled", "user_chrome", "desktop")
@@ -73,19 +76,27 @@ def _stored_switch(value: str | None) -> bool:
 
 
 def _parse_retention_days(raw: str | None) -> int:
-    """A positive base-10 integer. Surrounding whitespace is ignored; anything else is the default."""
+    """A whole number of ASCII digits ``0``-``9``, from 1 to :data:`MAX_RETENTION_DAYS`.
+
+    Surrounding whitespace is ignored. A sign, an underscore, a non-ASCII digit, a value above the maximum,
+    or any other shape is the default.
+    """
     if raw is None:
         return DEFAULT_RETENTION_DAYS
-    try:
-        parsed = int(raw.strip(), 10)
-    except (ValueError, TypeError):
-        parsed = None
-    if parsed is None or parsed <= 0:
+    text = raw.strip()
+    parsed: int | None = None
+    if text and all("0" <= char <= "9" for char in text):
+        try:
+            parsed = int(text, 10)
+        except (ValueError, TypeError):
+            parsed = None
+    if parsed is None or not 1 <= parsed <= MAX_RETENTION_DAYS:
         logger.warning(
-            "Ignoring invalid %s %r; using the default %d",
+            "Ignoring invalid %s %r; using the default %d (want 1 to %d)",
             RETENTION_DAYS_KEY,
             raw,
             DEFAULT_RETENTION_DAYS,
+            MAX_RETENTION_DAYS,
         )
         return DEFAULT_RETENTION_DAYS
     return parsed
@@ -101,7 +112,10 @@ def apply_stored(stored: Mapping[str, str]) -> None:
 
 
 def note_unreadable(exc: BaseException) -> None:
-    """A failed read leaves every switch off. The caller still raises ``exc``."""
+    """A failed read turns every in-memory switch off and leaves the stored rows unchanged.
+
+    The caller still raises ``exc``.
+    """
     logger.warning("Could not read browser settings; leaving them off", exc_info=exc)
     apply_stored({})
 
@@ -139,8 +153,13 @@ async def update(changes: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError(f"{field} must be true, false or null")
     if "retention_days" in changes:
         retention = changes["retention_days"]
-        if retention is not None and (type(retention) is not int or retention <= 0):
-            raise ValueError("retention_days must be a positive integer or null")
+        if retention is not None and (
+            type(retention) is not int or not 1 <= retention <= MAX_RETENTION_DAYS
+        ):
+            raise ValueError(
+                "retention_days must be a whole number of days from 1 to "
+                f"{MAX_RETENTION_DAYS} or null"
+            )
 
     from ...db import system_settings as db_settings
 
