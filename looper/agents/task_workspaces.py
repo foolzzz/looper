@@ -217,10 +217,11 @@ async def _repository(workspace: str) -> _Repository | None:
 
 
 async def _base_commit(repo: _Repository, base: str) -> str:
-    """The commit ``base`` names: a full object id, or ``refs/heads`` / ``refs/tags`` of a branch name.
+    """The commit ``base`` names: a full object id, ``HEAD``, or ``refs/heads`` / ``refs/tags`` of a name.
 
     A short name is never passed to git. Git would read a file of that name in the git directory before the
-    branch, so the revision is the unambiguous form and ``--end-of-options`` comes before it.
+    branch, so the revision is the unambiguous form (``HEAD`` is the branch it names, or the detached commit)
+    and ``--end-of-options`` comes before it.
     """
     if not base:
         return repo.head

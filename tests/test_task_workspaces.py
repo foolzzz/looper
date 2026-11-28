@@ -589,3 +589,25 @@ def test_a_base_commit_id_is_the_object_and_a_tag_is_its_ref(repo: Path, store: 
     assert "refs/tags/v1^{commit}" in revisions
     assert f"{prefix}^{{commit}}" not in revisions
     assert "v1^{commit}" not in revisions
+
+
+def test_head_is_the_checked_out_branch_or_the_detached_commit(
+        repo: Path, store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``HEAD`` is the branch it names, or that commit when detached. The short name is not passed on."""
+    calls = _record_git(monkeypatch)
+    tip = git(repo, "rev-parse", "HEAD")
+    branch = git(repo, "symbolic-ref", "HEAD")
+    assert run(tw.check(str(repo), mode=WORKTREE, base="HEAD"))["git"]["base_commit"] == tip
+    assert f"{branch}^{{commit}}" in _revision_after_end(calls)
+    assert "HEAD^{commit}" not in _revision_after_end(calls)
+    prepare(store, task("task-head", repo, base="HEAD"), tmp_path / "rt")
+    assert git(tmp_path / "rt" / "task-worktrees" / "task-head", "rev-parse", "HEAD") == tip
+
+    git(repo, "checkout", "-q", "--detach")
+    calls.clear()
+    assert run(tw.check(str(repo), mode=WORKTREE, base="HEAD"))["git"]["base_commit"] == tip
+    revisions = _revision_after_end(calls)
+    assert f"{tip}^{{commit}}" in revisions
+    assert "HEAD^{commit}" not in revisions
+    prepare(store, task("task-detached", repo, base="HEAD"), tmp_path / "rt")
+    assert git(tmp_path / "rt" / "task-worktrees" / "task-detached", "rev-parse", "HEAD") == tip

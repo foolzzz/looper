@@ -620,6 +620,30 @@ def _ref_exists(directory: str | Path, ref: str) -> bool:
     return done.returncode == 0
 
 
+def _head_revision(directory: str | Path) -> str | None:
+    """``HEAD`` as the branch it names (``refs/heads/<name>``), or the full id of the detached commit.
+
+    The same two reads repository inspection uses: ``symbolic-ref -q HEAD`` (exit 1 and no output means
+    detached), otherwise ``HEAD^{commit}``. The short name is not returned, so the caller never passes it on.
+    """
+    done = run(directory, "symbolic-ref", "-q", "HEAD", capture_output=True, check=False,
+               timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
+    if done.returncode == 0:
+        text = _git_text(done)
+        if text is not None and text.startswith("refs/heads/"):
+            suffix = _branch_name(directory, text.removeprefix("refs/heads/"))
+            if suffix is not None:
+                return "refs/heads/" + suffix
+    elif not (done.returncode == 1 and not done.stdout and not done.stderr):
+        return None
+    commit = run(directory, "rev-parse", "--verify", "-q", "--end-of-options", "HEAD^{commit}",
+                 capture_output=True, check=False, timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
+    text = _git_text(commit)
+    if text is not None and _FULL_OBJECT_ID.fullmatch(text):
+        return text
+    return None
+
+
 def _unique_object_id(directory: str | Path, prefix: str) -> str | None:
     """The one object whose name starts with ``prefix``, as its full id. ``--disambiguate`` reads the object
     store, not a file in the git directory."""
@@ -638,14 +662,17 @@ def unambiguous_revision(directory: str | Path, name: str) -> str | None:
     """A form of ``name`` that git cannot read as a file in the git directory.
 
     Git takes ``$GIT_DIR/<name>`` for a short revision before it takes a branch of that name, so a branch whose
-    name matches a file there resolves to the file. This returns a 40- or 64-hex object id unchanged, a name
-    ``git check-ref-format --branch`` accepts as ``refs/tags/<name>`` when that tag exists and otherwise as
-    ``refs/heads/<name>`` when that branch exists (git's order, without the git-directory file), or the full id
-    of the one object a shorter hex prefix names. None when ``name`` is none of those: the caller refuses it
-    and does not pass the text through. The caller puts ``--end-of-options`` before the result.
+    name matches a file there resolves to the file. This returns a 40- or 64-hex object id unchanged, ``HEAD``
+    as the branch it names or the full id of the detached commit, a name ``git check-ref-format --branch``
+    accepts as ``refs/tags/<name>`` when that tag exists and otherwise as ``refs/heads/<name>`` when that branch
+    exists (git's order, without the git-directory file), or the full id of the one object a shorter hex prefix
+    names. None when ``name`` is none of those: the caller refuses it and does not pass the text through. The
+    caller puts ``--end-of-options`` before the result.
     """
     if _FULL_OBJECT_ID.fullmatch(name):
         return name
+    if name == "HEAD":
+        return _head_revision(directory)
     for prefix in _QUALIFIED_REF:
         if name.startswith(prefix):
             suffix = _branch_name(directory, name[len(prefix):])
