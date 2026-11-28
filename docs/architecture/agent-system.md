@@ -4551,14 +4551,25 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   the history as stored. Lazy fetches from a promisor remote are off
   (`GIT_NO_LAZY_FETCH=1`): in a partial clone, objects not yet fetched are
   reported missing by Looper's git calls instead of being fetched.
-  The helper also refuses a repository whose git directory holds a symbolic
-  link or a hard link where git reads refs or its own files, or a symbolic ref
-  that points outside `refs/` (`ref_symlink`, `ref_hardlink`,
-  `ref_symref_target`, `looper/agents/ref_links.py`; a root ref such as
-  `ORIG_HEAD` is also an allowed target, and `objects/` is checked as an entry
-  only); a place it cannot look at, or deeper than 64 directories, is refused
-  as `ref_unchecked`. The message names the path inside the repository, never
-  what a link or a symbolic ref points at. This refuses workspaces that
+  The helper also refuses a repository whose git directory holds, at one of the
+  places listed below, a symbolic link, a hard link or a symbolic ref it does
+  not accept (`ref_symlink`, `ref_hardlink`, `ref_symref_target`,
+  `looper/agents/ref_links.py`). A `HEAD` at the top of a git directory (a
+  linked worktree's and a submodule's included) and a symbolic ref under
+  `refs/heads/` may only name a branch (`refs/heads/`): git resolves a root ref,
+  `refs/worktree/`, `refs/bisect/` and `refs/rewritten/` inside the git
+  directory of the worktree whose ref it is reading, which for another
+  worktree is not walked before a command. git's own commands (`checkout`,
+  `switch`, `worktree add`, `clone`, `rebase`, `bisect`) leave `HEAD` on a
+  branch or detached; only plumbing (`git symbolic-ref`, `git update-ref
+  --stdin`) writes another target. Any other symbolic ref may name a ref under
+  `refs/` or a root ref such as `ORIG_HEAD`. A place it cannot look at, or
+  deeper than 64 directories, is refused as `ref_unchecked`. The message names
+  the path inside the repository, never what a link or a symbolic ref points at.
+  This is an **early warning for the places listed, not confinement**: it does
+  not keep a git process inside the repository (`objects/`, for one, is checked
+  as an entry only); confinement has to come from the operating system and is a
+  separate change. This refuses workspaces that
   share parts of `.git` through links (`git-new-workdir` and similar layouts, a
   linked `.git/hooks` directory, or an old `core.preferSymlinkRefs` `HEAD`).
   Nothing is cached, inside `cached()` either. Two checks:
@@ -4570,7 +4581,7 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
     `logs/HEAD` and `logs/refs` entries. The root refs and the files under
     `refs` are read for a symbolic ref's target; the `HEAD` of each entry of
     `worktrees/` only for a command that can read other worktrees (one that can
-    write refs, `worktree`, `--all`, or an argument naming `worktrees/`). A
+    write refs, `worktree` or `--all`). A
     command that can write refs also has this worktree's whole `logs` tree
     checked, and every component of the shared reflogs of `HEAD`'s branch and of the refs its arguments may name
     (all of them for `fetch`, `pull`, `remote` and `--stdin`).
@@ -4578,8 +4589,10 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
     root refs, `refs`, `logs` and `reftable`. It runs at the start and end of a
     direct turn and of each Worker step, before a command that reads reflogs
     (an argument containing `@{`, `-g`, `--reflog`, `--walk-reflogs`, `reflog`
-    or `stash`), and when the process first judges a repository (and again,
-    after a refusal, until a walk passes).
+    or `stash`) or names another worktree's ref (an argument containing
+    `worktrees/` that is not an absolute path), and when the process first
+    judges a repository (and again, after a refusal, until a walk that no
+    refusal overlapped passes).
 
   A Worker step whose directory is refused at its start does not run; one
   refused at its end fails. Both checks grow with the number of directories
