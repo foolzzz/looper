@@ -11,14 +11,17 @@ import os
 import signal
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from lark_cli_stand_in import BOT_MENTION, BOT_OPEN_ID, OPEN_ID, OTHER
 from looper.agents.bus import MessageBus
-from looper.agents.channels import lark_cli, lark_settings
+from looper.agents.channels import lark_cli, lark_settings, lark_transport
 from looper.agents.channels.allowlist import SenderAllowlist
 from looper.agents.channels.lark import LarkChannelAdapter
 from looper.agents.channels.lark_cli import (
@@ -586,6 +589,90 @@ def test_stop_leaves_the_event_consumer_time_to_end(tmp_path: Path, monkeypatch:
                 os.kill(int(pid_file.read_text()), signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+def test_stopping_a_consumer_gives_up_when_the_child_never_exits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A child that ignores stdin, SIGTERM and SIGKILL must not pin the caller past the stop grace."""
+    monkeypatch.setattr(lark_transport, "_CONSUMER_STOP_GRACE_SEC", 0.05)
+
+    class Child:
+        stdin = None
+        returncode = None
+        killed = False
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            self.killed = True
+
+        async def wait(self) -> int:
+            await asyncio.Event().wait()
+            return 0
+
+    child = Child()
+
+    async def main() -> None:
+        await asyncio.wait_for(lark_transport._stop_consumer(child), timeout=2)
+
+    asyncio.run(main())
+    assert child.killed
+
+
+def test_cancel_does_not_wait_out_a_reader_that_never_finishes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancelling a call whose reader never returns still ends, and shutting the loop does too.
+
+    The assertion runs only after ``asyncio.run`` has shut the loop down. A reader parked on the default
+    executor would still be joined there, so this would not return.
+    """
+
+    entered = threading.Event()
+
+    def stuck(process: object, timeout: float, cancelled: object) -> tuple[str, bytes, bytes]:
+        entered.set()
+        threading.Event().wait()
+        return "done", b"", b""
+
+    monkeypatch.setattr(lark_cli, "_take", stuck)
+    started = time.monotonic()
+
+    async def main() -> None:
+        task = asyncio.create_task(lark_cli._joined(SimpleNamespace(), 1))  # type: ignore[arg-type]
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(main())
+    assert entered.is_set()
+    assert time.monotonic() - started < 5
+
+
+def test_a_spawn_that_never_returns_fails_the_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A start that never returns fails like an exec the operating system refused, and the loop can shut down."""
+    async def refused() -> LarkCliError:
+        with pytest.raises(LarkCliError) as failure:
+            await lark_cli.run(["/not/a/real-lark-cli"])
+        return failure.value
+
+    refused_error = asyncio.run(refused())
+    monkeypatch.setattr(lark_cli, "_SPAWN_SECONDS", 0.05)
+
+    entered = threading.Event()
+
+    def hang(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        entered.set()
+        threading.Event().wait()
+        raise OSError("still starting")
+
+    monkeypatch.setattr(subprocess, "Popen", hang)
+    started = time.monotonic()
+    with pytest.raises(LarkCliError, match="could not start") as failure:
+        asyncio.run(lark_cli.run(["lark-cli", "whoami"]))
+    assert entered.wait(2)
+    assert failure.value.not_sent and refused_error.not_sent
+    assert type(failure.value) is type(refused_error)
+    assert time.monotonic() - started < 5
 
 
 def test_a_stop_still_raises_what_a_loop_failed_with(tmp_path: Path) -> None:
