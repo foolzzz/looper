@@ -413,15 +413,32 @@ last has a default in `run`, `dialogs`, `resident-profile` and the operator-logi
   request: `(16000 output tokens x output price + 50000 prompt tokens x dearest input price) / 1e6`, from Looper's
   built-in prices: 0.36 USD for Sonnet, 0.72 for Opus, 0.36 for Haiku 5.5 (no published price: Sonnet's), 1.80 for a
   model not in the table. The gate pins `CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000` on every process.
-- **A total must leave room for the processes alive at once**: each holds `cap + allowance` until it ends or its case
-  is settled. A case with two sessions needs `2 x (cap + allowance)` free beside what is already spent.
-- A reservation becomes the real figure when its process ends after a `result` (its `total_cost_usd`, plus one
-  allowance unless it exited 0), or when its case completes cleanly (the recorded cost). A killed process with a turn in
-  flight, and an interrupted or errored case, keep their reservations. So an interrupted run lowers what is left.
-- **Assumptions the guarantee rests on**: a request's prompt is at most 50000 tokens; one request is in flight per
-  process; no settings file overrides the output limit; the CLI prices the model as the table does. A custom provider
-  or a non-Claude model billed through Claude Code is not covered by the allowance's prices. Evals that start the CLI
-  by their own path (`advisor_acceptance*.py`, `outbound_check.py`, `dsh_density.py`, `processor`) do not use the gate.
+- **A total must leave room for the processes alive at once**: each holds `cap + allowance` until it settles. A case
+  with two sessions needs `2 x (cap + allowance)` free beside what is already spent.
+- **Only a process's own evidence releases its reservation**: a final `result` with its `total_cost_usd`, no input
+  written to it and no turn event after that result, then its exit (an exit other than 0 settles at the cost plus one
+  allowance). A case's verdict never does: its settlement is what it recorded plus the reservation of every process
+  without that evidence, running or killed, and an interrupted or errored case also keeps what it held. So a killed
+  process lowers what is left by `cap + allowance`. To leave sessions idle when they are stopped, a run on a ledger
+  waits up to 120 seconds for the running turns before it stops its server, and reads the spend after the stop.
+- **Checked before every launch, before anything is reserved**: the `--settings` flag, the layers
+  `--setting-sources` selects (all three without the flag), the global configuration's `env`, the remote and
+  administrator-managed settings, and the process environment. The launch is refused when a source sets
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to anything but 16000, a model alias or the subagent model, a context-window
+  variable, `modelOverrides` (or `model` on a launch without `--model`), or cannot be read or parsed. The refusal names
+  the source, the key and, for the output limit, the number; no other value. A custom provider that maps model aliases
+  is therefore refused. A session with platform tools only (a routed group session) is also refused any built-in tool
+  or `--agents`. The check reads the files as they are at the launch; a later change to them is not seen.
+- **Known limits, not enforced by code.** An approval can be exceeded if either does not hold, so say so when asking
+  for one. `P` is the processes alive at once (routing: 2, Sonnet; resident profile: 1, Opus at worst).
+  (i) One request's prompt is at most 50000 tokens; a prompt of `L` tokens adds up to
+  `P x (L - 50000) x dearest input price / 1e6`: at `L` = 200000, +1.20 USD for each of the routing and the resident
+  profile eval. (ii) One request is in flight per process; `N` at once add up to `P x (N - 1) x allowance`: at `N` = 2,
+  +0.72 USD for each. (For a platform-tools-only session no subagent can add to `N`.)
+- The guarantee also rests on the CLI honouring the output limit and pricing the model as the table does. A custom
+  provider or a non-Claude model billed through Claude Code is not covered by the allowance's prices. Evals that start
+  the CLI by their own path (`advisor_acceptance*.py`, `outbound_check.py`, `dsh_density.py`, `processor`) do not use
+  the gate.
 
 ### Real mode: the effect, on demand
 
@@ -2179,8 +2196,8 @@ the task Manager launches (`2.1.332`). Budget: `--total-cap-usd` (default 23.50 
 bounds all Opus spend. The selected runs' budgets (except the `operator-login` re-run list, below) are reserved up
 front against the cap, and a case that could exceed what is left (the ledger included) is not started. `--ledger` is
 required: it keeps the spend between commands and output directories. A reservation row is written before each case and
-replaced by the actual spend afterwards, and a case that is interrupted or errors keeps its whole reservation, so a new
-process cannot reset the cap. Each Claude process gets a `--max-budget-usd` cut from its case's reservation (at most
+replaced by the actual spend (plus the reservation of any process that did not settle) afterwards, and a case that is
+interrupted or errors keeps its whole reservation, so a new process cannot reset the cap. Each Claude process gets a `--max-budget-usd` cut from its case's reservation (at most
 half the case budget less the allowance, so two run at once), never more than is left (see "Real mode: the spending
 cap"); a case stops after a turn that reaches its budget.
 
