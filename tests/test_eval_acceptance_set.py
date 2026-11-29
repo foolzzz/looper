@@ -520,7 +520,7 @@ def test_scripted_planner_installs_the_role_shim(tmp_path: Path):
     scenarios = tmp_path / "scenarios.json"
     scenarios.write_text(json.dumps({os.path.realpath(work): edited.fake}), encoding="utf-8")
     script = runner.install_claude(tmp_path / "bin", mode="real", scenarios=scenarios, real_claude=str(real),
-                                   real_reviewer=uses_role_shim((edited,)))
+                                   real_reviewer=uses_role_shim((edited,)), spend="stand-in")
 
     def started(section: str) -> list:
         prompt = tmp_path / "prompt.md"

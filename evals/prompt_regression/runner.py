@@ -41,12 +41,12 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from looper import ops_config
 from looper.agents import operator_auth
@@ -54,8 +54,10 @@ from looper.agents.project_execution import ProjectExecution
 from looper.agents.provider_presets import api_models
 
 from . import metrics
+from . import spend as spending
 from . import tasks as task_list
 from .fake_claude import REAL_CLAUDE_ENV
+from .spend import EvalError, SpendLedger, SpendScope
 from .tasks import (
     CHOSEN_PROFILE, DEFAULT_GATE_SCRIPT, END_DISCUSSION, EVAL_VAULT, MEMORY_VAULT, MEMORY_WRITE, EvalTask,
 )
@@ -87,10 +89,6 @@ _SERVE = (
     "    serve.ReminderService = partial(serve.ReminderService, clock=lambda: now)\n"
     "serve_agent(host='127.0.0.1', port=int(sys.argv[1]), runtime_root=Path(sys.argv[2]), work_dir=Path(sys.argv[3]))\n"
 )
-
-
-class EvalError(RuntimeError):
-    """The eval could not run (no database, the server did not start, an API call failed)."""
 
 
 class ApiError(EvalError):
@@ -327,13 +325,19 @@ def uses_role_shim(tasks: Iterable[EvalTask]) -> bool:
 
 def install_claude(bin_dir: Path, *, mode: str, scenarios: Path | None = None,
                    max_budget_usd: float | None = None, real_claude: str | None = None,
-                   real_reviewer: bool = False, failure_injection: bool = False) -> Path | None:
+                   real_reviewer: bool = False, failure_injection: bool = False,
+                   spend: SpendScope | Literal["stand-in"] | None = None) -> Path | None:
     """Put the ``claude`` the server runs in ``bin_dir``: the stand-in, or real Claude Code with a budget (none when
     no agent runs it: ``real_claude`` None). With ``real_reviewer`` installs the role-selective stand-in in real
     mode. Each task script chooses real Reviewers, a real Planner, or a scripted Planner
-    (``fake_claude.REAL_CLAUDE_ENV``); other tasks remain fully real."""
+    (``fake_claude.REAL_CLAUDE_ENV``); other tasks remain fully real.
+
+    A real ``claude`` is started only through the spending gate (``spend``): ``max_budget_usd`` is then what each call
+    asks for, and the gate gives it that or less (``spend.launch_cap``). Without a ``spend`` scope the installed
+    ``claude`` refuses every call that could reach a model; ``"stand-in"`` declares that ``real_claude`` is a
+    scripted program that spends nothing."""
     bin_dir.mkdir(parents=True, exist_ok=True)
-    prefix = ""
+    env: dict[str, str] = {}
     if mode == "fake":
         assert scenarios is not None
         target = [sys.executable, str(FAKE_CLAUDE), str(scenarios)]
@@ -344,17 +348,21 @@ def install_claude(bin_dir: Path, *, mode: str, scenarios: Path | None = None,
         if real_reviewer:
             assert scenarios is not None
             target = [sys.executable, str(FAKE_CLAUDE), str(scenarios)]
-            prefix = f"{REAL_CLAUDE_ENV}={shlex.quote(real_claude)} "
+            env = {REAL_CLAUDE_ENV: real_claude}
     if failure_injection:
         assert scenarios is not None
         target = [sys.executable, str(Path(__file__).with_name("failure_cli.py")), str(scenarios), json.dumps(target)]
-    extra = ["--max-budget-usd", f"{max_budget_usd:g}"] if mode == "real" and max_budget_usd else []
     script = bin_dir / "claude"
-    run = prefix + "exec " + " ".join(shlex.quote(part) for part in target) + ' "$@"'
-    # A call that sets its own cap (a spawned run's: the advisor's consult budget) keeps it; the others get the
-    # eval's, which would otherwise override it (the last --max-budget-usd wins).
-    guard = f'case " $* " in *" --max-budget-usd "*) {run} ;; esac\n' if extra else ""
-    script.write_text("#!/bin/sh\n" + guard + run + "".join(f" {shlex.quote(part)}" for part in extra) + "\n")
+    if mode == "real" and spend != "stand-in":
+        config = bin_dir / "claude-spend.json"
+        config.write_text(json.dumps(spending.launcher_config(spend, command=target, env=env,
+                                                              per_call=max_budget_usd)))
+        script.write_text("#!/bin/sh\nexec " + " ".join(shlex.quote(part) for part in (
+            sys.executable, "-I", str(Path(spending.__file__)), "launch", str(config))) + ' "$@"\n')
+    else:
+        prefix = "".join(f"{name}={shlex.quote(value)} " for name, value in env.items())
+        script.write_text("#!/bin/sh\n" + prefix + "exec " + " ".join(shlex.quote(part) for part in target)
+                          + ' "$@"\n')
     script.chmod(0o755)
     return script
 
@@ -456,11 +464,13 @@ def running_server(*, database_url: str, runtime_root: Path, bin_dir: Path, log_
                    startup_timeout: float = 90.0, env: dict[str, str] | None = None,
                    pi_runtime: str = "cli", dsh_runtime: str = "cli",
                    keeper_mode: str = "off", port: int | None = None,
-                   reminder_now: datetime | None = None) -> Iterator[Api]:
+                   reminder_now: datetime | None = None, turn_wait: float = 0.0) -> Iterator[Api]:
     """``looper serve`` on ``port`` (default: a free one), with an ops file of its own in ``runtime_root`` naming
     ``database_url``; stopped with SIGINT, as the operator would. ``notes_root`` stands in for the operator's ``~/.claude/projects``
     (the operator's notes). ``env``: variables the server gets on top of this process's (a key read for it alone).
-    ``reminder_now`` freezes only the reminder tools and delivery clock for a fake reminder dialog."""
+    ``reminder_now`` freezes only the reminder tools and delivery clock for a fake reminder dialog. With
+    ``turn_wait`` (a run on a spend ledger) the server is stopped only once no turn is running, or after that many
+    seconds: a process stopped mid-turn keeps its spending reservation."""
     if port == RESERVED_PORT:
         raise EvalError(f"port {RESERVED_PORT} is the operator's own server")
     install_gh(bin_dir, diffs=gh_diffs, views=gh_views)
@@ -512,6 +522,8 @@ def running_server(*, database_url: str, runtime_root: Path, bin_dir: Path, log_
                     raise EvalError(f"the server did not answer within {startup_timeout:g} s") from None
                 time.sleep(0.25)
         yield api
+        if turn_wait and process.poll() is None:
+            wait_for_turns(database_url, turn_wait)
     finally:
         if process.poll() is None:
             process.send_signal(signal.SIGINT)
@@ -521,6 +533,64 @@ def running_server(*, database_url: str, runtime_root: Path, bin_dir: Path, log_
                 process.kill()
                 process.wait()
         log.close()
+
+
+TURN_SETTLE_SEC = 120.0  # how long a real run waits for its running turns before it stops the server
+
+
+def _query_value(database_url: str, sql: str) -> Any:
+    import asyncpg
+
+    async def read() -> Any:
+        conn = await asyncpg.connect(database_url, timeout=10, command_timeout=30)
+        try:
+            return await conn.fetchval(sql)
+        finally:
+            await conn.close()
+
+    return asyncio.run(read())
+
+
+def _running_turns(database_url: str) -> int:
+    # A dialog's seeded record of a Worker that does not exist never finishes.
+    return _query_value(database_url, "SELECT count(*) FROM llm_records WHERE finished_at IS NULL "
+                                      "AND agent_id <> 'worker-eval-running'")
+
+
+def wait_for_turns(database_url: str, timeout: float, *, poll: float = 1.0) -> bool:
+    """Wait until two reads in a row find no running turn (a queued follow-up starts in between), at most
+    ``timeout`` seconds; whether they did. A database that cannot be read ends the wait."""
+    deadline = time.monotonic() + timeout
+    idle = 0
+    while True:
+        try:
+            idle = 0 if _running_turns(database_url) else idle + 1
+        except Exception as exc:
+            print(f"could not read the running turns: {type(exc).__name__}", file=sys.stderr)
+            return False
+        if idle >= 2:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(poll)
+
+
+def recorded_spend(database_url: str) -> float:
+    """What a server's runs recorded; read it once the server has stopped, so every run is in."""
+    return float(_query_value(database_url, "SELECT COALESCE(sum(cost_usd), 0) FROM llm_records"))
+
+
+@contextmanager
+def _read_spend_after(database_url: str, into: list[float]) -> Iterator[None]:
+    """Entered around a server: once it has stopped, add what its runs recorded to ``into``. A read that fails leaves
+    the case's reservation to count what is unsettled."""
+    try:
+        yield
+    finally:
+        try:
+            into.append(recorded_spend(database_url))
+        except Exception as exc:
+            print(f"could not read the recorded spend: {type(exc).__name__}", file=sys.stderr)
 
 
 # --- Working directories ------------------------------------------------------------------------------
@@ -1280,6 +1350,7 @@ def run(
     pi_runtime: str = "cli",
     dsh_runtime: str = "cli",
     untrusted_fence: bool = False,
+    ledger: SpendLedger | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Run ``tasks`` ``reps`` times each in ``mode`` (``fake`` or ``real``), ``jobs`` at a time on the one server
     (each in a project, a working directory and a task of its own); returns the run and the JSON file
@@ -1315,6 +1386,8 @@ def run(
     real_claude = shutil.which("claude") if mode == "real" else None
     require_claude(mode, real_claude, planned_runtime_types(register=register, agent=agent, model=model,
                                                           specs=(worker_agent,)))
+    if ledger is not None and real_claude:
+        spending.preflight(ledger, [model], case_budget_usd if jobs > 1 else None)
     version = claude_version(real_claude)
     git = _git()  # what is being evaluated, before anything runs
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -1329,7 +1402,11 @@ def run(
     aborted: str | None = None
     chosen: dict[str, Any] = {}
     worker: dict[str, Any] = {}
+    scope: SpendScope | None = None
+    recorded: list[float] = []
     try:
+        if ledger is not None and real_claude:
+            scope = SpendScope.open(ledger, "tasks", 1, model or "default")
         scenarios = root / "scenarios.json"
         work_dirs = {(task.id, rep): root / "work" / task.id / str(rep) for rep in range(1, reps + 1) for task in tasks}
         fake = {task.id: {**task.fake, "_eval_requirement": task.requirement} for task in tasks}
@@ -1337,7 +1414,7 @@ def run(
                                          for (task_id, _), path in work_dirs.items()}), encoding="utf-8")
         install_claude(root / "bin", mode=mode, scenarios=scenarios,
                        max_budget_usd=None if provider is not None or register is not None else max_budget_usd,
-                       real_claude=real_claude, real_reviewer=uses_role_shim(tasks),
+                       real_claude=real_claude, real_reviewer=uses_role_shim(tasks), spend=scope,
                        **({"failure_injection": True} if any(task.failure_handling for task in tasks) else {}))
         (root / "runtime").mkdir(mode=0o700)
         home = root / "home" if mode == "fake" else None
@@ -1358,11 +1435,14 @@ def run(
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8")
             init_repository(vault_dir)
-        with fresh_database(admin_url) as (database_url, clock_offset), running_server(
+        with fresh_database(admin_url) as (database_url, clock_offset), (
+            _read_spend_after(database_url, recorded) if scope is not None else nullcontext()
+        ), running_server(
             database_url=database_url, runtime_root=root / "runtime", bin_dir=root / "bin", log_path=log_path,
             home=home, notes_root=notes_root, pi_runtime=pi_runtime, dsh_runtime=dsh_runtime,
             gh_diffs={pr: diff for task in tasks for pr, diff in task.gh_pr_diffs.items()},
             gh_views={pr: view for task in tasks for pr, view in task.gh_pr_views.items()},
+            **({"turn_wait": TURN_SETTLE_SEC} if scope is not None else {}),
         ) as api:
             if any(task.gh_pr_fix_files or task.gh_pr_views for task in tasks):
                 api.post("/api/v1/wait_settings/update", {"min_check_seconds": 10})
@@ -1427,6 +1507,8 @@ def run(
                 jobs=jobs,
                 run_budget_usd=case_budget_usd,
             )
+            if scope is not None and scope.refusal():
+                stopped = True
     except BaseException as exc:
         aborted = aborted_reason(exc)
         if not isinstance(exc, Exception):
@@ -1442,6 +1524,11 @@ def run(
             if worker_agent is not None:
                 row["worker_agent"] = {key: worker.get(key) for key in
                                        ("profile_id", "name", "runtime_type", "model", "effort")}
+        if scope is not None:  # the server has stopped: a clean run settles at what it recorded
+            clean = not aborted and not stopped and results and all(
+                not (r.get("error_class") or r.get("stopped_by_cap") or r.get("timed_out")) for r in results)
+            spent = sum(float(r.get("cost_usd") or 0.0) for r in results)
+            scope.settle(max([spent, *recorded]), "pass" if clean else "error")
         path = out_dir / f"{stamp}-{mode}.json"
         run_result = write_result({
             "schema": SCHEMA,
