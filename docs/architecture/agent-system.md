@@ -4591,7 +4591,12 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   table; nothing removes a row (not turning the switch off, deleting the task
   or restarting), and an upgrade records the in-place tasks that already have a
   task branch. A session cannot write the record: it has neither the database
-  address nor the ops file, and its sandbox opens no network. A directory
+  address nor the ops file, and its sandbox opens no network. A project move
+  records, inside its own transaction and before it renames the directory,
+  what was recorded at, under or around the old path at the new one, with the
+  device and inode, so Looper's git there is confined from the move on. The
+  upgrade stores the device and inode of each directory it records, when the
+  directory can be looked at. A directory
   belongs to the record when it is inside or around a recorded one (known by
   path, and by device and inode so a renamed directory still counts), is a
   linked worktree or submodule of its repository, is a checkout in one of
@@ -4599,7 +4604,9 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   (read at start and at each new record). Inside `looper serve` only, an
   unknown answer confines too: the record not read yet, or, with something
   recorded, a directory outside the record whose repository cannot be told (no
-  repository there, an unreadable `.git` link, a clone, which names none). With
+  repository there, an unreadable `.git` link, a clone, which names none).
+  Outside `serve` an unknown answer does not confine; a pointer that cannot be
+  read still leaves the places already named to compare. With
   nothing recorded and the switch off, git runs as it does without the profile:
   no profile, no extra process. Other platforms are unchanged: direct mode is
   refused there.
@@ -4610,6 +4617,7 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   | `looper doctor` | the default directory of each project that uses step worktrees | reads the switch and the record from the database before the first such call; with the database unreachable it knows no project and runs no git |
   | `looper leads eval-export` (both forms) | the existing directory nearest the `--out` file | reads the switch and the record before the check; when they cannot be read it exits 6 and runs no git |
   | `evals.prompt_regression`, `evals.advisor_acceptance` (operator notes of a task that has them) | a task directory the runner has just made, before any agent runs in it | reads neither, never confined: it is not a project and no session has run there |
+  | `evals.prompt_regression.task_manager_eval`, direct-mode cases and the deny probe (macOS) | a temporary directory the platform self-check makes: one `git config` that reads the operator's and system configuration for filters | not confined: it opens no project repository |
 
   The two `looper` commands use the server's rules with the ops file's runtime
   root and denied paths. A database `serve` has not upgraded to the record table
@@ -4617,8 +4625,9 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   `looper service`, the hooks, the keeper) runs the helper.
 - **What a confined command may do.** It reads everything except the direct
   session's read deny list (the server's, every Agent Profile's provider and
-  settings-layer environment as read at start, and every session launched
-  since), writes only the repository's work tree and git directories (never the
+  settings-layer environment as read at start, and what every recorded
+  session was denied when it was launched: that list is stored with its record
+  and stays denied after the profile changes and across restarts), writes only the repository's work tree and git directories (never the
   parts of the git directory a session may not write) and the places the
   command itself names (a worktree, snapshot or clone under Looper's runtime
   root, a private index in Looper's temporary directory, a moved checkout's
@@ -4638,7 +4647,11 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
 - **Where confinement stops.** The knowledge vault's git (its commit hooks run
   by design) and the git of `looper service upgrade` on Looper's own checkout
   are not confined, so direct mode refuses a task directory that overlaps the
-  vault, its worktree root, or the checkout Looper runs from. **Known limit,
+  vault, its worktree root, or the checkout Looper runs from, and the vault
+  cannot be newly pointed (path or worktree root) at a recorded directory. A
+  record that already overlaps either one (an upgraded installation) is
+  reported as a warning when `serve` starts; Looper's git there stays
+  unconfined. **Known limit,
   filters:** a filter in the operator's own git configuration that is not
   `required` would be skipped by git when the profile stops it, storing
   unfiltered content, so a confined command is refused as `optional_filter`,
@@ -4649,7 +4662,8 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   repository. **Residuals:** Seatbelt judges paths, so a hard link to a denied
   file made beforehand by a process outside the sandbox is readable; what
   Looper reads in its own process (the repository checks above) is not
-  confined; a directory that joins a recorded project, and that no direct
+  confined; what the sessions recorded by an upgrade were denied is not known;
+  a directory that joins a recorded project, and that no direct
   session ran in, counts from the next start or record; a copy of a recorded
   repository made outside Looper is not recognized; and an environment changed
   after start is denied from the next session that uses it.
