@@ -1,6 +1,7 @@
 """Desktop RPC over a real unix socket, with the in-memory driver behind it."""
 
 import os
+import resource
 import socket
 import struct
 import threading
@@ -492,5 +493,87 @@ def test_a_listener_that_is_still_alive_is_not_closed():
             endpoint.start()
     finally:
         endpoint._thread = real
+        endpoint.close()
+        _unlink(path)
+
+
+def _hold_descriptors_past(limit: int) -> list[int]:
+    """Hold /dev/null open until one descriptor number is at least ``limit``."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = limit + 128
+    ceiling = target if hard == resource.RLIM_INFINITY else min(target, hard)
+    if ceiling < limit + 8:
+        pytest.fail(f"descriptor limit {hard} cannot reach {limit}")
+    if soft < ceiling:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (ceiling, hard))
+    held: list[int] = []
+    try:
+        while True:
+            fd = os.open("/dev/null", os.O_RDONLY)
+            held.append(fd)
+            if fd >= limit:
+                return held
+            if len(held) > limit + 256:
+                break
+    except OSError:
+        pass
+    for fd in held:
+        os.close(fd)
+    pytest.fail(f"could not open a descriptor numbered {limit}")
+
+
+def _release_descriptors(held: list[int]) -> None:
+    for fd in held:
+        os.close(fd)
+
+
+def test_the_listener_serves_when_a_descriptor_is_past_the_select_limit():
+    path = _socket()
+    held = _hold_descriptors_past(1100)
+    endpoint = None
+    try:
+        endpoint, _driver, _log = _boot(path)
+        thread = endpoint._thread
+        assert thread is not None
+        assert held[-1] >= 1100
+        started = time.monotonic()
+        opened = DesktopClient(path, timeouts={"session.open": 2.0}).open_session()
+        assert opened.code == "ok"
+        assert time.monotonic() - started < 2.0
+        assert thread.is_alive()
+    finally:
+        try:
+            if endpoint is not None:
+                endpoint.close()
+        finally:
+            _release_descriptors(held)
+            _unlink(path)
+
+
+def test_a_wait_failure_while_not_stopping_fails_the_call_fast(monkeypatch):
+    path = _socket()
+
+    def fail_wait(self, selector):
+        raise OSError("injected wait failure")
+
+    monkeypatch.setattr(Endpoint, "_wait_ready", fail_wait)
+    endpoint, _driver, log = _boot(path)
+    try:
+        assert endpoint._failed.wait(2)
+        assert endpoint._thread is not None
+        endpoint._thread.join(timeout=2)
+        assert isinstance(endpoint.failure, TransportError)
+        assert endpoint.failure.code == "listener_failed"
+        started = time.monotonic()
+        opened = DesktopClient(path, timeouts={"session.open": 2.0}).open_session()
+        assert time.monotonic() - started < 1.0
+        assert opened.code == "desktop_unavailable"
+        assert [record.reason for record in log.records] == ["listener_failed"]
+        assert endpoint._thread is not None and endpoint._thread.is_alive() is False
+        stopped = time.monotonic()
+        endpoint.close()
+        assert time.monotonic() - stopped < 2.0
+        assert not path.exists()
+    finally:
         endpoint.close()
         _unlink(path)

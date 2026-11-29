@@ -10,6 +10,11 @@ was started for close the connection and append a disconnect record.
 
 Nothing in this module binds a socket unless ``Endpoint.start`` is called
 with ``enabled=True``. The default is off.
+
+The listener waits with ``selectors``, which stays valid when a descriptor
+number is past the ``select`` limit. If that wait fails while the listener
+is not stopping, the failure is recorded and the listening socket is closed,
+so a call returns ``desktop_unavailable`` instead of waiting out its deadline.
 """
 
 from __future__ import annotations
@@ -17,7 +22,7 @@ from __future__ import annotations
 import hmac
 import os
 import secrets
-import select
+import selectors
 import socket
 import struct
 import threading
@@ -58,6 +63,14 @@ class TransportError(OSError):
 
 class FrameTooLarge(TransportError):
     pass
+
+
+class ListenerWaitFailed(TransportError):
+    """The listener's wait failed while it was not stopping."""
+
+    def __init__(self) -> None:
+        super().__init__("desktop listener wait failed")
+        self.code = "listener_failed"
 
 
 @dataclass(frozen=True)
@@ -154,10 +167,14 @@ class Endpoint:
         self._bound = False
         self._wake_r: int | None = None
         self._wake_w: int | None = None
+        self.failure: ListenerWaitFailed | None = None
+        self._failed = threading.Event()
 
     def start(self) -> None:
         if self._listen is not None or self._thread is not None or self._stop.is_set():
             raise TransportError("desktop endpoint already started")
+        self.failure = None
+        self._failed.clear()
         if not self.enabled:
             return
         if len(str(self.path).encode()) > 100:
@@ -235,33 +252,75 @@ class Endpoint:
         wake = self._wake_r
         if listen is None:
             return
-        waiting = [listen] if wake is None else [listen, wake]
-        while not self._stop.is_set():
+        selector = selectors.DefaultSelector()
+        failed: BaseException | None = None
+        try:
             try:
-                readable, _, _ = select.select(waiting, [], [])
-            except (OSError, ValueError):
-                return
-            if wake is not None and wake in readable:
-                self._drain_wake()
-            if self._stop.is_set():
-                return
-            if listen not in readable:
-                continue
-            try:
-                conn, _ = listen.accept()
-            except BlockingIOError:
-                continue
-            except OSError:
-                return
-            _no_sigpipe(conn)
-            try:
-                self._speak(conn)
+                selector.register(listen, selectors.EVENT_READ)
+                if wake is not None:
+                    selector.register(wake, selectors.EVENT_READ)
             except Exception as exc:
-                # One connection must not end the listener. The record is the
-                # log; the socket is closed below and the next accept proceeds.
-                self.log.add("bad_request", None, exc.__class__.__name__)
-            finally:
-                conn.close()
+                failed = exc
+                return
+            while not self._stop.is_set():
+                try:
+                    ready = self._wait_ready(selector)
+                except Exception as exc:
+                    if self._stop.is_set():
+                        return
+                    failed = exc
+                    return
+                if self._stop.is_set():
+                    return
+                listen_fd = listen.fileno()
+                wake_ready = False
+                accept_ready = False
+                for key, _mask in ready:
+                    if wake is not None and key.fd == wake:
+                        wake_ready = True
+                    if key.fd == listen_fd:
+                        accept_ready = True
+                if wake_ready:
+                    self._drain_wake()
+                if self._stop.is_set():
+                    return
+                if not accept_ready:
+                    continue
+                try:
+                    conn, _ = listen.accept()
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    return
+                _no_sigpipe(conn)
+                try:
+                    self._speak(conn)
+                except Exception as exc:
+                    # One connection must not end the listener. The record is the
+                    # log; the socket is closed below and the next accept proceeds.
+                    self.log.add("bad_request", None, exc.__class__.__name__)
+                finally:
+                    conn.close()
+        finally:
+            selector.close()
+            if failed is not None and not self._stop.is_set():
+                self._record_wait_failure(failed)
+
+    def _wait_ready(self, selector: selectors.BaseSelector):
+        return selector.select()
+
+    def _record_wait_failure(self, exc: BaseException) -> None:
+        """Record the wait failure and refuse new connections immediately."""
+        failure = ListenerWaitFailed()
+        self.failure = failure
+        self.log.add(failure.code, None, type(exc).__name__)
+        listen = self._listen
+        if listen is not None:
+            try:
+                listen.close()
+            except OSError:
+                pass
+        self._failed.set()
 
     def _wake_accept(self) -> None:
         fd = self._wake_w
