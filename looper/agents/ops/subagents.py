@@ -183,6 +183,46 @@ def _view(row: Mapping[str, Any], *, hold: Hold | None = None) -> dict[str, Any]
     return value
 
 
+_RECOVERY_SQL = (
+    "SELECT s.id,s.state,s.spawner,r.status,t.status AS task_status "
+    "FROM agent_spawns s JOIN llm_records r ON r.id=s.parent_record_id "
+    "JOIN tasks t ON t.id=s.task_id WHERE s.kind='explorer' "
+    "AND (s.finished_at IS NULL OR (s.delivered_at IS NULL AND EXISTS "
+    "(SELECT 1 FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=s.task_id "
+    "AND p.subagents='on' AND COALESCE(p.agent_room,'on')='on')))"
+)
+
+
+def _recovery_connect_kwargs(pool: Any) -> dict[str, Any]:
+    kwargs = dict(pool._connect_kwargs)
+    settings = kwargs.get("server_settings")
+    if isinstance(settings, dict):
+        kwargs["server_settings"] = dict(settings)
+    return kwargs
+
+
+async def _recovery_fetch(pool: Any) -> list[Any]:
+    import asyncpg
+
+    # A pooled connection is bound to the server loop. This connection is private
+    # to the worker thread and still uses the pool's arguments (including search_path)
+    # and its init/setup fence.
+    conn = await asyncpg.connect(*pool._connect_args, **_recovery_connect_kwargs(pool))
+    try:
+        init, setup = pool._init, pool._setup
+        if init is not None:
+            await init(conn)
+        if setup is not None:
+            await setup(conn)
+        return await conn.fetch(_RECOVERY_SQL)
+    finally:
+        await conn.close()
+
+
+def _recovery_rows(pool: Any) -> list[Any]:
+    return asyncio.run(_recovery_fetch(pool))
+
+
 class WorkerSubagents:
     """Own launch/delivery tasks separately from an HTTP request's lifetime."""
     def __init__(self, service: SpawnService, room: Any, *, worker_pool: Any = None):
@@ -412,12 +452,7 @@ class WorkerSubagents:
                     if caller.budget_usd is not None and caller.spent_usd is not None:
                         await self.service.enforce_parent_budget(caller.parent.record_id, caller.budget_usd,
                                                                  caller.spent_usd)
-                rows = await self.service.pool.fetch("SELECT s.id,s.state,s.spawner,r.status,t.status AS task_status "
-                    "FROM agent_spawns s JOIN llm_records r ON r.id=s.parent_record_id "
-                    "JOIN tasks t ON t.id=s.task_id WHERE s.kind='explorer' "
-                    "AND (s.finished_at IS NULL OR (s.delivered_at IS NULL AND EXISTS "
-                    "(SELECT 1 FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=s.task_id "
-                    "AND p.subagents='on' AND COALESCE(p.agent_room,'on')='on')))")
+                rows = await asyncio.to_thread(_recovery_rows, self.service.pool)
                 for row in rows:
                     try:
                         if row["state"] == "finishing":
