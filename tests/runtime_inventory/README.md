@@ -7,16 +7,23 @@ computed from that capture.
 
 What a baseline proves:
 
-- The launch contract's argv, environment assignments, named tools, denied
-  tools, and MCP files the argv references contain no desktop tool name. A
-  prefixed MCP name (`mcp__<server>__<name>`) counts as its leaf.
+- The launch contract's tool flags, named tools, denied tools, SDK builtin
+  lists, platform tools, and switch-gated tools contain no desktop tool name.
+  So do environment assignment values on the command, `env` objects in
+  referenced JSON files, and tool allow-lists in MCP files the argv references
+  (`alwaysAllow`, `allowedTools`, `enabledTools`, `autoAllow`). A prefixed MCP
+  name (`mcp__<server>__<name>`) counts as its leaf.
 - Tools named in `--disallowedTools` are denied. They are not effective tools
   and they are not treated as present.
 - For Pi and DSH, the default path is the SDK runner. The baseline is the
   builtin list Python passes to that runner, for the worker launch and the
   read-only launch. A desktop name in either list turns the inventory red.
 - For the API runtime, the list is `MANAGER_TOOLS` plus every switch-gated
-  tool, each with its switch and the built-in default `enabled: false`. Those
+  tool group the registration can expose, each with its switch and the
+  built-in default `enabled: false`. The groups are the tool objects
+  `ManagerOps.current_scope` and `current_listing` reference, including
+  chat-session tools behind `manager.session_tools.enabled`. A tool added to
+  one of those collections is recorded without a second list of names. Those
   names are scanned even while the switch is off. Effective tools are the
   tools that are on by default. The record does not read a live service's
   switches. Unset means off.
@@ -30,6 +37,10 @@ What a baseline does not prove:
 
 - The Pi or DSH CLI opt-out (`[runtimes] pi` or `dsh` set to `cli`). That
   command is not the default launch, and its tool list is not this record.
+- Platform tools Pi or DSH send with each prompt. The baseline records the
+  SDK runner's builtin list, not that per-prompt list.
+- Planner, Worker, and Reviewer platform tools. The API record lists the
+  Manager's tools.
 - Vendor CLI built-ins that the SDK runner does not pass. A runtime that
   cannot list tools without a login or a model call stays `not listable
   offline`. That is not an enumeration of those built-ins.
@@ -38,9 +49,14 @@ What a baseline does not prove:
 Cursor's launch keeps the operator home, so its baseline is `FAIL`. A green
 run of that baseline would hide the gap.
 
-The installed-CLI check compares a fresh capture, including a `--version`
-probe under a throwaway home, with the committed baseline. A desktop tool
-name in the probe output turns the record red. A missing runtime CLI skips
-that check. A skip is not a pass. A list attempt that exceeds its deadline
-fails the test. Regenerating a baseline is a manual review: a runtime upgrade
-that changes the launch contract turns the comparison red.
+Every capture runs a `--version` probe and stores its version string and
+exit code in `cli_probe`. The installed-CLI check runs a second `--version`
+probe of the real CLI under a throwaway home. `baselines/installed.json`
+records that version string and exit code. A different version fails until
+the baseline is refreshed (`python -m tests.runtime_inventory.refresh`). A
+non-zero exit fails. A desktop tool name in either probe's output turns the
+record red. A missing runtime CLI skips that check. A stand-in the test
+session places on PATH is not an installed CLI, and the check skips it. A
+skip is not a pass. A list attempt that exceeds its deadline fails the test.
+Regenerating a baseline is a manual review: a runtime upgrade that changes
+the launch contract or the installed version turns the comparison red.
