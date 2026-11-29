@@ -1076,7 +1076,11 @@ them.
   task event whose conversation text the dashboard writes from its fields. The event is stored for the
   dashboard and is not part of the model's history. The task page shows the project's effective list
   read-only; editing is in the operations.
-- **Ref reports.** In an in-place direct session the model's Bash writes the real `.git`, so a turn
+- **Ref reports.** A repository the git directory check below refuses (see the table under `git_safe`) gets no
+  report: the turn is refused before it starts, or after it with no summary. What this item says about linked or
+  hard-linked ref files, a linked `config` and symbolic refs that check does not accept therefore applies only to
+  one placed between the check and git's read.
+  In an in-place direct session the model's Bash writes the real `.git`, so a turn
   can move a branch, delete a tag or switch `HEAD`. `task_manager_refs` records `refs/heads`,
   `refs/tags` and `HEAD` before every turn in the running turn's memory (the sandbox cannot reach it;
   nothing else is listed, and packed refs, `gc` and reflogs show no change
@@ -4671,7 +4675,8 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   | The other root refs at the top and the other files under `refs/` | a symbolic ref that names neither a valid ref name under `refs/` nor a root ref, or is longer than 4 KiB | every command, full walk | `ref_symref_target` |
   | `reftable/tables.list` | not a regular file, not readable, over 64 KiB, or a line that is not a plain file name (holds `/` or NUL, or is empty, `.` or `..`) | every command, full walk | `ref_unchecked` |
   | Reflogs a command writes: this worktree's whole `logs/` tree, and every component of the shared reflogs of `HEAD`'s branch and of the refs the arguments may name (every reflog for `fetch`, `pull`, `remote`, `--stdin`) | a symbolic link; a regular file with another hard link | commands that can write refs | `ref_symlink`, `ref_hardlink` |
-  | Each linked worktree's `commondir` content | missing, not a regular file, not readable, over 4 KiB, or not naming the directory that holds the entry (read as git reads it: relative to the entry, or absolute; no symbolic link on the way) | commands that can read other worktrees, full walk | `ref_unchecked` |
+  | Each linked worktree's `commondir` content | when the file has content: not a regular file, not readable, over 4 KiB, or not naming the directory that holds the entry (read as git reads it: relative to the entry, or absolute; no symbolic link on the way). A **missing or empty** file is not refused (see "While git writes") | commands that can read other worktrees, full walk | `ref_unchecked` |
+  | The `packed-refs` and whole `refs/` tree of a linked worktree whose `commondir` is missing or empty (its `reftable` is the row below) | links and symbolic refs as above | commands that can read other worktrees, full walk | `ref_symlink`, `ref_hardlink`, `ref_symref_target`, `ref_unchecked` |
   | Each linked worktree's `HEAD` content | as for `HEAD` above | commands that can read other worktrees, full walk | `ref_symref_target` |
   | Each linked worktree's `reftable` entry, the files at that directory's top level, and its table list | a symbolic or hard link; the table list as above | commands that can read other worktrees, full walk | `ref_symlink`, `ref_hardlink`, `ref_unchecked` |
   | Each linked worktree's root refs, `packed-refs`, and its whole `refs/`, `logs/` and `reftable/` trees; the whole `logs/` trees of the git directory and the common directory | links and symbolic refs as above | full walk only | `ref_symlink`, `ref_hardlink`, `ref_symref_target`, `ref_unchecked` |
@@ -4691,6 +4696,26 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
     repositories have passed a full walk. The extension row is part of the configuration check, which is reused inside
     `cached()`, and otherwise for up to two minutes while the files it read are unchanged (never when the
     configuration includes other files).
+
+  **While git writes.** The check reads directories git is rewriting, and refuses none of the states ordinary git
+  writes leave in between. Each is decided by what git reads in that state, not by looking again:
+
+  - A linked worktree entry without `commondir` (`worktree add` writes it after the entry's first files; `remove`
+    and `prune` delete the files one by one): git takes the shared refs from the entry itself, so the entry is
+    checked as the common directory is.
+  - An empty `commondir` (created, not yet written): git reads nothing through it and fails. The entry is checked
+    the same way.
+  - An entry removed after its `commondir` was read: `../..`, what git writes, names the directory holding the
+    entry by where the entry was opened.
+  - A name that is gone, or a directory that became a file, between listing and opening (a deleted ref, a branch
+    `a` replacing `a/b`, `pack-refs` pruning loose refs, a removed reflog directory): nothing is there for git to
+    read. A file that became a directory is walked. One open decides what a name is.
+  - Lock files, `packed-refs.new`, an empty `HEAD`: judged like any other file; an empty one names nothing.
+  - A reftable table list that is not there yet: git has no tables to read. git replaces the list by rename.
+
+  A link, a hard link, a symbolic ref that is not accepted and a `commondir` that names another place are refused
+  in these states too. `tests/test_git_safe_ref_links_stress.py` runs ordinary git writes against the check and
+  fails on any refusal; `LOOPER_REF_STRESS_SECONDS=<n>` makes each ref format run that long.
 
   A refusal names the path inside the repository, or the extension's key, never
   what a link, a symbolic ref or a file points at, nor a setting's value. A
