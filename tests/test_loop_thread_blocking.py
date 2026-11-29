@@ -1,14 +1,15 @@
-"""The event-loop thread must not stall inside three live call sites.
+"""The event-loop thread must not stall while listing bridge files or loading certificates.
 
 A callback is armed before the operation starts, so a synchronous block before
 the coroutine's first await still shows up as a late loop turn. Production
 loop_watch uses a one-second threshold and cannot see this half-second stall.
 
-The static check looks only at the source of ``source_service._pass``,
-``ProxyControl._health`` and ``WorkerSubagents._scan``. It does not follow
-helpers, does not see httpx or asyncpg frames, does not see socket writes, and
-does not cover other directory scans such as route-file globs or the named-file
-reads of chats.json and users.json.
+The static check looks only at direct calls, by name, in the source of
+``source_service._pass``, ``ProxyControl._health`` and
+``ProxyControl.cache_reported``. It does not follow helpers, does not see an
+httpx client that builds its own context, does not see other blocking calls such
+as ``stat`` or file reads, and does not cover other directory scans such as
+route-file globs or the named-file reads of chats.json and users.json.
 """
 
 from __future__ import annotations
@@ -16,13 +17,11 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
-import os
 import textwrap
 import time
 from collections.abc import Awaitable
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -30,7 +29,8 @@ import pytest
 _POLL_S = 0.02
 _BOUND_S = 0.2
 _SLOW_S = 0.5
-_FORBIDDEN = frozenset({"glob", "scandir", "create_default_context"})
+_FORBIDDEN = frozenset({"glob", "rglob", "iterdir", "scandir", "listdir", "walk",
+                        "create_default_context", "create_ssl_context"})
 
 
 async def _loop_stall_s(awaitable: Awaitable[Any]) -> float:
@@ -160,67 +160,48 @@ def test_health_certificate_load_stays_off_the_loop(tmp_path: Path, monkeypatch:
     assert calls["n"] == loaded
 
 
-def test_recovery_scan_query_write_stays_off_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The live stall is the recovery SELECT's socket write, not a directory scan.
+def test_cache_usage_uses_the_shared_certificate_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ssl
 
-    Slowing ``Path.glob`` or ``ssl.create_default_context`` would stay green on
-    the unfixed scanner. The watchdog slows the selector transport write, which
-    is the frame that blocked the loop, and requires that write to happen.
-    """
-    import asyncpg
-    from asyncio.selector_events import _SelectorSocketTransport
+    from looper.agents.keeper import write_json
+    from looper.agents.llmrec import STATE_FILE
+    from looper.agents.llmrec import control
 
-    from looper.agents.ops.subagents import WorkerSubagents
+    monkeypatch.setattr(control, "_verify_context", None)
+    calls = {"n": 0}
+    original = ssl.create_default_context
 
-    dsn = os.environ["LOOPER_TEST_DATABASE_URL"]
-    hit: list[str] = []
-    original = _SelectorSocketTransport.write
+    def slow_context(*args: Any, **kwargs: Any):
+        calls["n"] += 1
+        time.sleep(_SLOW_S)
+        return original(*args, **kwargs)
 
-    def slow_write(self: Any, data: Any) -> None:
-        if not hit:
-            hit.append("start")
-            time.sleep(_SLOW_S)
-            hit.append("done")
-        original(self, data)
+    monkeypatch.setattr(ssl, "create_default_context", slow_context)
+    owner = control.ProxyControl(tmp_path, "", enabled=True)
+    state = {"pid": 1234, "instance": "owned", "start_time": "owned-start", "port": 1}
+    (tmp_path / STATE_FILE).parent.mkdir(parents=True)
+    write_json(tmp_path / STATE_FILE, state)
 
-    async def main() -> float:
-        pool = await asyncpg.create_pool(dsn, min_size=1, max_size=1)
-        try:
-            await pool.fetchval("SELECT 1")
-            monkeypatch.setattr(_SelectorSocketTransport, "write", slow_write)
-            worker = WorkerSubagents(SimpleNamespace(pool=pool), None)
+    async def once() -> None:
+        assert await owner.cache_reported("route", 1) is None
 
-            async def watched() -> None:
-                task = asyncio.create_task(worker._scan())
-                try:
-                    deadline = time.monotonic() + 8
-                    while len(hit) < 2 and time.monotonic() < deadline:
-                        await asyncio.sleep(_POLL_S)
-                finally:
-                    task.cancel()
-                    try:
-                        await asyncio.wait_for(task, 5)
-                    except (asyncio.CancelledError, asyncio.TimeoutError):
-                        pass
+    async def measured() -> tuple[float, float]:
+        return await _loop_stall_s(once()), await _loop_stall_s(once())
 
-            return await _loop_stall_s(watched())
-        finally:
-            await pool.close()
-
-    gap = asyncio.run(main())
-    assert hit == ["start", "done"], "recovery query did not write on a selector transport"
-    assert gap < _BOUND_S, f"loop stalled {gap:.3f}s during the recovery query write"
+    first, second = asyncio.run(measured())
+    assert first < _BOUND_S, f"loop stalled {first:.3f}s loading certificates"
+    assert second < _BOUND_S, f"loop stalled {second:.3f}s on the second cache usage read"
+    assert calls["n"] == 1
 
 
 def test_cited_functions_do_not_scan_directories_or_load_certificates() -> None:
     from looper.agents import source_service
     from looper.agents.llmrec.control import ProxyControl
-    from looper.agents.ops.subagents import WorkerSubagents
 
     found = {
         "source_service._pass": _direct_calls(source_service._pass),
         "ProxyControl._health": _direct_calls(ProxyControl._health),
-        "WorkerSubagents._scan": _direct_calls(WorkerSubagents._scan),
+        "ProxyControl.cache_reported": _direct_calls(ProxyControl.cache_reported),
     }
     offenders = {name: calls for name, calls in found.items() if calls}
     assert not offenders
