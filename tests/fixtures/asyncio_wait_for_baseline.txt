@@ -15,7 +15,7 @@ looper/agents/catalog_sources.py	_clone	0	plain-timeout
 looper/agents/catalog_sources.py	_head	0	plain-timeout
 looper/agents/channels/down_alerts.py	Monitor._tick	0	plain-timeout
 looper/agents/channels/lark.py	LarkChannelAdapter._card_action	0	plain-timeout
-looper/agents/channels/lark.py	LarkChannelAdapter._catch_up	0	plain-timeout
+looper/agents/channels/lark.py	LarkChannelAdapter._catch_up	0	stop-or-cancel-path
 looper/agents/channels/lark.py	LarkChannelAdapter.read_quote	0	plain-timeout
 looper/agents/channels/lark.py	LarkChannelAdapter._collect	0	plain-timeout
 looper/agents/channels/lark.py	LarkChannelAdapter._sender_name	0	plain-timeout

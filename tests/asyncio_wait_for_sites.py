@@ -8,6 +8,11 @@ had not been cancelled. New code under ``looper/`` waits with
 The baseline names each existing call by file, enclosing function and the
 call's index in that function. It does not use line numbers, so an edit that
 does not add or remove a call leaves the list alone.
+
+A name bound to ``asyncio`` or ``asyncio.tasks`` is that module: a plain
+import, a dotted import (``import asyncio.<submodule>`` binds ``asyncio``),
+``import ... as``, ``from asyncio import tasks``, or a simple assignment.
+An attribute chain such as ``asyncio.tasks.wait_for`` is a call of ``wait_for``.
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ from pathlib import Path
 
 CLASSES = ("plain-timeout", "stop-or-cancel-path")
 REPLACEMENT = "asyncio.timeout(...) or supervisor.cancel_and_wait"
+_MODULE_KINDS = ("wait_for", "asyncio_mod", "asyncio_tasks")
 
 
 @dataclass(frozen=True)
@@ -43,9 +49,33 @@ class BaselineEntry:
         return (self.path, self.function, self.index)
 
 
+@dataclass(frozen=True)
+class _CachedScan:
+    sites: tuple[CallSite, ...]
+    direct: int
+
+
+# One walk per package for the process. The ratchet tests share it.
+_SCAN_CACHE: dict[tuple[str, str], _CachedScan] = {}
+
+
 def scan_package(package: Path, *, root: Path) -> list[CallSite]:
     """Every ``asyncio.wait_for`` call under ``package``, in source order."""
+    return list(_cached_scan(package, root=root).sites)
+
+
+def direct_wait_for_calls(package: Path, *, root: Path) -> int:
+    """Calls written ``asyncio.wait_for(...)``, ignoring aliases. Same walk as ``scan_package``."""
+    return _cached_scan(package, root=root).direct
+
+
+def _cached_scan(package: Path, *, root: Path) -> _CachedScan:
+    key = (str(package.resolve()), str(root.resolve()))
+    cached = _SCAN_CACHE.get(key)
+    if cached is not None:
+        return cached
     found: list[tuple[str, str]] = []
+    direct = 0
     for path in sorted(package.rglob("*.py")):
         if "__pycache__" in path.parts:
             continue
@@ -55,14 +85,28 @@ def scan_package(package: Path, *, root: Path) -> list[CallSite]:
         except SyntaxError as exc:
             rel = path.relative_to(root).as_posix()
             raise SyntaxError(f"{rel} cannot be parsed: {exc.msg}") from exc
+        direct += _syntactic_asyncio_wait_for(tree)
         found.extend((path.relative_to(root).as_posix(), qual) for qual in _calls(tree))
     counts: dict[tuple[str, str], int] = {}
     sites: list[CallSite] = []
-    for path, qual in found:
-        index = counts.get((path, qual), 0)
-        counts[(path, qual)] = index + 1
-        sites.append(CallSite(path, qual, index))
-    return sites
+    for rel_path, qual in found:
+        index = counts.get((rel_path, qual), 0)
+        counts[(rel_path, qual)] = index + 1
+        sites.append(CallSite(rel_path, qual, index))
+    cached = _CachedScan(tuple(sites), direct)
+    _SCAN_CACHE[key] = cached
+    return cached
+
+
+def _syntactic_asyncio_wait_for(tree: ast.AST) -> int:
+    """Calls whose function is the name ``asyncio`` and the attribute ``wait_for``."""
+    found = 0
+    for node in ast.walk(tree):
+        func = getattr(node, "func", None)
+        if (isinstance(node, ast.Call) and isinstance(func, ast.Attribute) and func.attr == "wait_for"
+                and isinstance(func.value, ast.Name) and func.value.id == "asyncio"):
+            found += 1
+    return found
 
 
 def load_baseline(path: Path) -> list[BaselineEntry]:
@@ -140,19 +184,39 @@ class _Collector(ast.NodeVisitor):
     def _kind(self, node: ast.AST) -> str | None:
         if isinstance(node, ast.Name):
             return self._lookup(node.id)
-        if isinstance(node, ast.Attribute) and node.attr == "wait_for" and self._kind(node.value) == "asyncio_mod":
-            return "wait_for"
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
-            if len(node.args) >= 2 and self._kind(node.args[0]) == "asyncio_mod":
-                key = node.args[1]
-                if isinstance(key, ast.Constant) and key.value == "wait_for":
-                    return "wait_for"
+        if isinstance(node, ast.Attribute):
+            base = self._kind(node.value)
+            if node.attr == "wait_for" and base in {"asyncio_mod", "asyncio_tasks"}:
+                return "wait_for"
+            if node.attr == "tasks" and base == "asyncio_mod":
+                return "asyncio_tasks"
+            return None
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+                and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)):
+            base = self._kind(node.args[0])
+            key = node.args[1].value
+            if key == "wait_for" and base in {"asyncio_mod", "asyncio_tasks"}:
+                return "wait_for"
+            if key == "tasks" and base == "asyncio_mod":
+                return "asyncio_tasks"
         return None
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            if alias.name == "asyncio":
-                self._bind(alias.asname or alias.name, "asyncio_mod")
+            name = alias.name
+            if name != "asyncio" and not name.startswith("asyncio."):
+                continue
+            if alias.asname:
+                if name == "asyncio":
+                    kind = "asyncio_mod"
+                elif name == "asyncio.tasks":
+                    kind = "asyncio_tasks"
+                else:
+                    kind = "other"
+                self._bind(alias.asname, kind)
+            else:
+                # `import asyncio.<submodule>` binds the name asyncio.
+                self._bind("asyncio", "asyncio_mod")
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         module = node.module or ""
@@ -164,9 +228,14 @@ class _Collector(ast.NodeVisitor):
         for alias in node.names:
             if alias.name == "*":
                 self._bind("*", "star_asyncio")
+                continue
+            if alias.name == "wait_for":
+                kind = "wait_for"
+            elif module == "asyncio" and alias.name == "tasks":
+                kind = "asyncio_tasks"
             else:
-                kind = "wait_for" if alias.name == "wait_for" else "other"
-                self._bind(alias.asname or alias.name, kind)
+                kind = "other"
+            self._bind(alias.asname or alias.name, kind)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         self._assign(node.targets, node.value)
@@ -185,7 +254,7 @@ class _Collector(ast.NodeVisitor):
         if len(targets) != 1 or not isinstance(targets[0], ast.Name) or value is None:
             return
         kind = self._kind(value)
-        self._bind(targets[0].id, kind if kind in {"wait_for", "asyncio_mod"} else "other")
+        self._bind(targets[0].id, kind if kind in _MODULE_KINDS else "other")
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._function(node)
