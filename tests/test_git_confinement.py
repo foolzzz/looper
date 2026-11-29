@@ -157,6 +157,49 @@ def test_an_identity_that_cannot_be_told_is_confined(case, world):
     assert not git_confinement.required(directory)
 
 
+@pytest.mark.parametrize("serving", [False, True])
+def test_a_later_pointer_that_cannot_be_read_keeps_the_places_already_named(serving, world, monkeypatch):
+    """A sibling checkout outside the record: its link names an entry inside the recorded repository, and the
+    entry's next pointer cannot be read. What was already named still places it."""
+    repo, unrelated = make_repo(world / "project"), make_repo(world / "unrelated")
+    sibling = world / "sibling"
+    plain(repo, "worktree", "add", "-q", "--detach", str(sibling), "HEAD")
+    pointer = repo / ".git" / "worktrees" / "sibling" / "commondir"
+    pointer.unlink()
+    pointer.mkdir()
+    monkeypatch.setattr(git_confinement, "_serving", serving)
+    record(repo / ".git")
+    assert git_confinement.required(sibling)
+    record(unrelated)  # nothing it names is recorded: unknown, which only the server confines
+    assert git_confinement.required(sibling) is serving
+
+
+# --- The record against the places Looper runs its own git in ---
+
+
+@pytest.mark.parametrize("relation", ["same", "inside", "around"])
+def test_a_place_that_overlaps_the_record_is_named(relation, world):
+    outer = make_repo(world / "outer")
+    inner = make_repo(outer / "inner")
+    recorded, place = {"same": (outer, outer), "inside": (outer, inner), "around": (inner, outer)}[relation]
+    record(recorded)
+    assert git_confinement.record_overlap(place) == str(recorded)
+    assert git_confinement.record_overlap(world / "elsewhere") is None
+    git_confinement.set_roots([])
+    assert git_confinement.record_overlap(place) is None
+
+
+def test_the_server_reports_a_recorded_vault_or_checkout(world, caplog):
+    vault_dir, checkout, apart = (make_repo(world / name) for name in ("vault", "checkout", "apart"))
+    record(vault_dir, checkout)
+    places = ((task_manager_dirs.Kind.VAULT, vault_dir), (task_manager_dirs.Kind.LOOPER_CHECKOUT, checkout),
+              (task_manager_dirs.Kind.VAULT, apart))
+    with caplog.at_level("WARNING", logger="looper.agents.git_confinement"):
+        git_confinement.report_overlaps(places)
+    messages = [entry.getMessage() for entry in caplog.records]
+    assert len(messages) == 2 and "vault" in messages[0] and "checkout" in messages[1]
+
+
 # --- Optional filters ---
 
 

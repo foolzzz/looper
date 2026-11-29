@@ -416,6 +416,22 @@ def test_a_gitdir_link_to_another_repository_is_refused(repo, tmp_path):
     assert refused.value.reason == "git_dir_mismatch"
 
 
+def test_a_linked_entry_whose_common_directory_is_another_repository_is_refused(repo, tmp_path):
+    """The entry points back at its link, but the common directory it names is not the repository holding it."""
+    other = tmp_path / "other"
+    other.mkdir()
+    plain(other, "init", "-q")
+    task = tmp_path / "wt"
+    plain(repo, "worktree", "add", "-q", "--detach", str(task), "HEAD")
+    entry = next((repo / ".git" / "worktrees").iterdir())
+    assert safe(task, "rev-parse", "--git-dir", check=True).stdout.strip()  # the control: as made, it passes
+    (entry / "commondir").write_text(f"{other / '.git'}\n")
+    git_safe._memo.clear()
+    with pytest.raises(git_safe.RepositoryRefused) as refused:
+        safe(task, "rev-parse", "--git-dir")
+    assert refused.value.reason == "git_dir_mismatch"
+
+
 def test_a_gitdir_link_to_another_worktrees_entry_is_refused(repo, tmp_path):
     plain(repo, "worktree", "add", "-q", "--detach", str(tmp_path / "wt"), "HEAD")
     forged = tmp_path / "forged"
@@ -1028,7 +1044,10 @@ DIRECT_GIT_ALLOWED = {
     "looper/agents/vault.py": "the operator's knowledge vault: its commit hooks run by design",
     "looper/agents/vault_commit.py": "the operator's knowledge vault: its commit hooks run by design",
     "looper/agents/memory_settings.py": "the operator's knowledge vault",
+    "looper/agents/memory_write.py": "the operator's knowledge vault, through ``vault._git``",
+    "looper/agents/vault_commit_attention.py": "the operator's knowledge vault, through ``vault._git``",
 }
+_VAULT_GIT = {"_git", "_run_git", "_git_root", "_git_root_sync"}
 _SPAWNERS = {"run", "Popen", "call", "check_call", "check_output", "create_subprocess_exec", "create_subprocess_shell"}
 
 
@@ -1062,7 +1081,7 @@ def _direct_git_calls(source: str) -> list[int]:
     """Lines that start git directly: an argv (a list or tuple starting with git, its absolute path or a variable
     named like it) passed to a process starter, or one whose next item is an option or a ``*args``;
     ``create_subprocess_exec("git", ...)``; a shell string starting with git given to a starter or ``os.system``;
-    ``shutil.which("git")``."""
+    ``shutil.which("git")``; any use of the vault's git runner (``_VAULT_GIT``)."""
     lines = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, (ast.List, ast.Tuple)) and len(node.elts) > 1 and _is_git_word(node.elts[0]):
@@ -1078,6 +1097,10 @@ def _direct_git_calls(source: str) -> list[int]:
                 lines.append(node.lineno)
             elif name == "which" and first is not None and _is_git_word(first):
                 lines.append(node.lineno)
+        # The vault's own git runner is a direct call too, wherever it is used or handed to a thread.
+        elif isinstance(node, ast.Attribute) and node.attr in _VAULT_GIT \
+                and isinstance(node.value, ast.Name) and node.value.id == "vault":
+            lines.append(node.lineno)
     return lines
 
 
@@ -1092,6 +1115,9 @@ def test_direct_git_calls_are_found_by_the_scan():
     assert _direct_git_calls('os.system("git status")')
     assert _direct_git_calls('subprocess.run([git, "status"])') and _direct_git_calls('x = [git, *args]')
     assert not _direct_git_calls('subprocess.run(["ls"])\ngit_safe.run(d, "status")')
+    for name in ("_git", "_run_git", "_git_root", "_git_root_sync"):
+        assert _direct_git_calls(f'vault.{name}(repo, "status")'), name
+    assert _direct_git_calls('await asyncio.to_thread(vault._git_root_sync, path)')
 
 
 def test_no_direct_git_calls_outside_the_allowlist():

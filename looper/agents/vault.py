@@ -271,6 +271,18 @@ async def settings_view() -> dict:
             "problem": problem, **({"worktree_root": raw["worktree_root"]} if raw.get("worktree_root") else {})}
 
 
+async def _refuse_recorded(config: VaultConfig) -> None:
+    """The vault's git is not confined, so it cannot be newly pointed where a direct session has run."""
+    from . import git_confinement
+
+    for place in (config.path, config.worktree_root):
+        if place is None or (found := await asyncio.to_thread(git_confinement.record_overlap, place)) is None:
+            continue
+        if place not in await configured_paths():
+            raise ValueError(f"{place} overlaps {found}, which a task Manager's direct session may have written; "
+                             "Looper runs the vault's git outside the sandbox, so choose another directory")
+
+
 async def update_settings(body: Mapping) -> dict:
     from . import projects
 
@@ -281,6 +293,7 @@ async def update_settings(body: Mapping) -> dict:
             await system_settings.put_settings({SETTING_KEY: None})
         else:
             config = check_config(body)
+            await _refuse_recorded(config)
             await system_settings.put_settings({SETTING_KEY: json.dumps({
                 "path": str(config.path), "writable": list(config.writable), "rules_file": config.rules_file,
                 **({"profile_source": config.profile_source} if config.profile_source != DEFAULT_PROFILE_SOURCE else {}),

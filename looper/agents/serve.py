@@ -868,6 +868,8 @@ async def _run_agent_system_watched(
                 await task_conversations_settings.load()
                 await git_confinement.load()
                 await git_confinement.load_profile_denies(runtime_root, ops.path)
+                from . import task_manager_dirs
+                await asyncio.to_thread(git_confinement.report_overlaps, await task_manager_dirs.unconfined_places())
                 await admission.initialize()
                 await persona.load()
                 from .channels import down_alert_settings

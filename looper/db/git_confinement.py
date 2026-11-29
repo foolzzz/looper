@@ -31,6 +31,28 @@ async def record(work_dir: str, project_id: str, task_id: str, device: int | Non
         "inode = EXCLUDED.inode", work_dir, project_id, task_id, device, inode)
 
 
+async def add_denied(work_dir: str, project_id: str, denied: list[str], *,
+                     pool: asyncpg.Pool | None = None) -> None:
+    done = await (pool or get_pool()).execute(
+        "UPDATE task_manager_direct_roots SET denied = ARRAY(SELECT DISTINCT unnest(denied || $3::text[])) "
+        "WHERE work_dir = $1 AND project_id = $2", work_dir, project_id, denied)
+    if done != "UPDATE 1":
+        raise RuntimeError("the direct session has no record to store its denied reads with")
+
+
+async def records(*, pool: asyncpg.Pool | asyncpg.Connection) -> list[asyncpg.Record]:
+    return await pool.fetch("SELECT work_dir, project_id, task_id FROM task_manager_direct_roots")
+
+
+async def denied(*, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> list[str]:
+    """Every read any recorded session was denied."""
+    db = pool or get_pool()
+    if not await has_table("task_manager_direct_roots", db):
+        return []
+    rows = await db.fetch("SELECT DISTINCT unnest(denied) AS path FROM task_manager_direct_roots")
+    return [row["path"] for row in rows]
+
+
 async def has_table(name: str, pool: asyncpg.Pool | asyncpg.Connection) -> bool:
     return await pool.fetchval("SELECT to_regclass($1) IS NOT NULL", name)
 

@@ -5,12 +5,13 @@ import asyncio
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import asyncpg
 import pytest
 
-from looper.agents import git_confinement, git_jail, task_conversations_settings
+from looper.agents import git_confinement, git_jail, projects, task_conversations_settings, vault
 from looper.agents.tiers import task_manager as tm
 from looper.db import tasks
 from looper.db.migrations import task_manager_direct_roots as migration
@@ -98,10 +99,89 @@ def test_a_projects_other_directories_count_and_an_upgrade_records_past_turns(mo
             assert not await migration.apply(conn, sql="", state="current")
         await db.execute("UPDATE projects SET work_dir = $1 WHERE id = (SELECT project_id FROM tasks WHERE id = $2)",
                          str(second), task_id)
+        row = await db.fetchrow("SELECT * FROM task_manager_direct_roots")
+        found = os.stat(directory)
+        assert (row["work_dir"], row["device"], row["inode"]) == (os.path.realpath(directory), found.st_dev,
+                                                                  found.st_ino)
         await git_confinement.load()
         monkeypatch.setattr(task_conversations_settings, "_manager_answers", False)
         assert git_confinement.required(directory) and git_confinement.required(second)
         assert not git_confinement.required(init_repo(tmp_path / "unrelated"))
+        # Renamed after the upgrade, outside Looper: the backfilled row still knows it.
+        renamed = tmp_path / "renamed"
+        directory.rename(renamed)
+        assert git_confinement.required(renamed)
+    run_db(check, monkeypatch, timeout=60)
+
+
+def test_the_upgrade_records_a_directory_that_is_not_there_by_its_path(monkeypatch, tmp_path, native):
+    async def check(db):
+        directory = init_repo(tmp_path / "repository")
+        task_id, _, _ = await native.create(db, path=directory, git=False)
+        await db.execute("INSERT INTO task_manager_branches (task_id, branch, recorded_by) "
+                         "VALUES ($1, 'main', 'first_enable')", task_id)
+        await db.execute("UPDATE tasks SET work_dir = $1 WHERE id = $2", str(tmp_path / "gone"), task_id)
+        await db.execute("DROP TABLE task_manager_direct_roots")
+        await db.execute("DELETE FROM schema_migrations WHERE name = $1", migration.name)
+        async with db.acquire() as conn, conn.transaction():
+            assert await migration.apply(conn, sql="", state="current")
+        row = await db.fetchrow("SELECT * FROM task_manager_direct_roots")
+        assert (row["work_dir"], row["device"], row["inode"]) == (os.path.realpath(tmp_path / "gone"), None, None)
+    run_db(check, monkeypatch, timeout=60)
+
+
+def test_a_profile_path_a_direct_turn_was_denied_stays_denied(monkeypatch, tmp_path, native):
+    async def check(db):
+        directory = init_repo(tmp_path / "repository")
+        before, after = tmp_path / "profile-before", tmp_path / "profile-after"
+        task_id, _, _ = await native.create(db, path=directory, git=False)
+        profile = native.settings.profile
+        provider = replace(profile.resolved_model.provider)
+        # Set past the registry's own checks: what matters here is a path only this session's environment names.
+        object.__setattr__(provider, "env", (("COPILOT_HOME", str(before)),))
+        native.settings = replace(native.settings, profile=replace(
+            profile, resolved_model=replace(profile.resolved_model, provider=provider)))
+        pool = tm.TaskManagerPool(tmp_path / "runtime", native.executable, max_resident=lambda: 2)
+        try:
+            await submit_and_wait(pool, task_id)
+        finally:
+            await pool.shutdown()
+        denied = os.path.realpath(before)
+        assert denied in await db.fetchval("SELECT denied FROM task_manager_direct_roots")
+        # The environments change and the process restarts: the earlier turn's denies are still in force.
+        await db.execute("INSERT INTO agent_setting_layers (scope, env) VALUES ('system', $1::jsonb)",
+                         json.dumps([{"key": "XDG_CONFIG_HOME", "value": str(after)}]))
+        monkeypatch.setattr(git_jail, "_session_denies", set())
+        git_confinement.set_roots(None)
+        await git_confinement.load()
+        await git_confinement.load_profile_denies(tmp_path / "runtime")
+        assert denied in git_jail.read_deny()
+        assert os.path.realpath(after / "gh") in git_jail.read_deny()
+        # A later turn adds to what is stored and removes nothing.
+        monkeypatch.setattr(git_confinement, "_roots", None)
+        await git_confinement.record_denies(directory, await db.fetchval("SELECT project_id FROM tasks"),
+                                            [str(after)])
+        stored = await db.fetchval("SELECT denied FROM task_manager_direct_roots")
+        assert denied in stored and str(after) in stored
+    run_db(check, monkeypatch, timeout=60)
+
+
+def test_the_vault_cannot_be_pointed_at_a_recorded_repository(monkeypatch, tmp_path, native):
+    async def check(db):
+        written, apart = init_repo(tmp_path / "written"), init_repo(tmp_path / "apart")
+        task_id, project_id, _ = await native.create(db, path=written, git=False)
+        await git_confinement.record_direct(written, project_id, task_id)
+        with pytest.raises(projects.RequestError, match="direct session"):
+            await vault.update_settings({"path": os.path.realpath(written)})
+        with pytest.raises(projects.RequestError, match="direct session"):
+            await vault.update_settings({"path": os.path.realpath(apart),
+                                         "worktree_root": os.path.realpath(written / "trees")})
+        assert await vault.configured_paths() == ()
+        await vault.update_settings({"path": os.path.realpath(apart)})
+        assert await vault.configured_paths() == (Path(os.path.realpath(apart)),)
+        # A vault recorded after it was set (a backfilled row) can still have its other settings saved.
+        await git_confinement.record_direct(apart, project_id, task_id)
+        await vault.update_settings({"path": os.path.realpath(apart), "manager_read": True})
     run_db(check, monkeypatch, timeout=60)
 
 
@@ -133,6 +213,8 @@ def test_a_restarted_serve_denies_the_profiles_paths_before_any_session(tmp_path
         (bin_dir / name).write_text(f"#!{sys.executable}\nimport sys\nsys.exit(76)\n")
         (bin_dir / name).chmod(0o755)
     provider_path, layer_path = tmp_path / "provider-claude", tmp_path / "layer-config"
+    vault_path = tmp_path / "vault"
+    vault_path.mkdir()
 
     async def configure(url: str) -> None:
         conn = await asyncpg.connect(url, timeout=10, command_timeout=30)
@@ -142,6 +224,11 @@ def test_a_restarted_serve_denies_the_profiles_paths_before_any_session(tmp_path
                                json.dumps([{"key": "CLAUDE_CONFIG_DIR", "value": str(provider_path)}]))
             await conn.execute("INSERT INTO agent_setting_layers (scope, env) VALUES ('system', $1::jsonb)",
                                json.dumps([{"key": "XDG_CONFIG_HOME", "value": str(layer_path)}]))
+            # A record that overlaps the knowledge vault, as an upgrade may leave one.
+            await conn.execute("INSERT INTO system_settings (key, value) VALUES ($1, $2)", vault.SETTING_KEY,
+                               json.dumps({"path": str(vault_path)}))
+            await conn.execute("INSERT INTO task_manager_direct_roots (work_dir, project_id, task_id) "
+                               "VALUES ($1, 'p', 't')", os.path.realpath(vault_path))
         finally:
             await conn.close()
 
@@ -154,3 +241,4 @@ def test_a_restarted_serve_denies_the_profiles_paths_before_any_session(tmp_path
             denied = json.loads((runtime / "denies.json").read_text())
     assert os.path.realpath(provider_path) in denied
     assert os.path.realpath(layer_path / "gh") in denied
+    assert f"overlaps {os.path.realpath(vault_path)}" in (tmp_path / "serve.log").read_text()

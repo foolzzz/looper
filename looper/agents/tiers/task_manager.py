@@ -518,6 +518,8 @@ class TaskManagerAgent:
                     await asyncio.to_thread(operator_mcp.reset_cwd, self._mcp_cwd())
                 launch = await configure()
                 command = command_for(launch)
+                if direct:  # kept: Looper's git stays denied what this session is, whatever the profile says later
+                    await git_confinement.record_denies(reopened.work_dir, project["id"], self.read_deny)
                 if direct:  # removed by ``_TaskResident.stop``, which every way a session ends goes through
                     try:
                         self.tmpdir = task_manager_tmpdir.create()
