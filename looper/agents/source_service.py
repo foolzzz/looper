@@ -356,15 +356,12 @@ async def _pass(source: Mapping[str, Any], directory: Path, mode: str, trigger: 
                                                        "manual" if days is not None else trigger, now=now)
     names = (_load_names(directory / "chats.json"), _load_names(directory / "users.json"))
     import_since = now - timedelta(days=days) if days is not None else None
-    listed = await asyncio.to_thread(_bridge_chat_files, directory)
-    if listed is None:
-        files: list[Path] = []
-        report.error = "the bridge directory has no chats directory"
-    else:
-        files = listed
     failures: list[str] = []
     try:
-        for path in files:
+        files = await asyncio.to_thread(_bridge_chat_files, directory)
+        if files is None:
+            report.error = "the bridge directory has no chats directory"
+        for path in files or ():
             report.files += 1
             try:
                 report.file_reports.append(await _ingest_file(
