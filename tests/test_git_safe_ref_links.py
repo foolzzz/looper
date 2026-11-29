@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from looper.agents import git_safe, ref_links, step_workspaces, task_manager_refs
+from looper.agents import git_safe, ref_links, reported_files, step_workspaces, task_manager_refs
 from looper.agents.tiers import worker
 
 MARKER = "OUTSIDE_MARKER_7c1d"
@@ -909,6 +909,139 @@ def test_the_table_lists_git_writes_pass(tmp_path):
                        env={**_ENV, "GIT_TEST_REFTABLE_AUTOCOMPACTION": "false"}, timeout=30)
     assert main.stat().st_size > ref_links._REF_LIMIT
     passes()
+
+
+# --- What another worktree's ``commondir`` names ---
+
+COMMONDIR = ".git/worktrees/wt/commondir"
+
+
+def _commondir_repositories(tmp_path: Path, ref_format: str) -> tuple[Path, Path, str]:
+    """A repository with a linked worktree ``wt`` on a branch, and another repository with a branch of that name:
+    the two directories and the other branch's commit."""
+    directory, other = tmp_path / "repo", tmp_path / "other"
+    for place in (directory, other):
+        if ref_format == "reftable":
+            _reftable(place)
+        else:
+            plain(tmp_path, "init", "-q", "-b", "main", str(place))
+            plain(place, "commit", "-q", "--allow-empty", "-m", place.name)
+    plain(directory, "worktree", "add", "-q", "-b", "shared", str(tmp_path / "wt"))
+    plain(other, "branch", "shared")
+    _judged(directory)
+    return directory, other, plain(other, "rev-parse", "shared")
+
+
+def _commondir_refused(attempt, secret: str, reason: str = "ref_unchecked") -> None:
+    with pytest.raises(git_safe.RepositoryRefused) as refused:
+        attempt()
+    assert (refused.value.reason, refused.value.path) == (reason, COMMONDIR)
+    assert secret not in f"{refused.value}{vars(refused.value)}"
+
+
+@pytest.mark.parametrize("ref_format", ["files", "reftable"])
+@pytest.mark.parametrize("spelling", ["absolute", "relative"])
+def test_another_worktrees_commondir_may_not_name_another_repository(tmp_path, ref_format, spelling):
+    directory, other, secret = _commondir_repositories(tmp_path, ref_format)
+    commondir = directory / ".git" / "worktrees" / "wt" / "commondir"
+    target = other / ".git"
+    commondir.write_text(f"{target if spelling == 'absolute' else os.path.relpath(target, commondir.parent)}\n")
+    assert secret in plain(directory, "worktree", "list", "--porcelain")  # positive control: git reads through it
+    assert safe(directory, "for-each-ref").returncode == 0  # control: not read for every command
+    for command in (("worktree", "list", "--porcelain", "-z"), ("log", "--all", "-1"), ("branch", "another")):
+        git_safe._walked[str(directory / ".git")] = None  # the fixed check, not the walk after a refusal
+        _commondir_refused(lambda: safe(directory, *command), secret)
+    assert ref_links.check(directory / ".git", ".git", worktree_heads=True) == ref_links.Finding(
+        COMMONDIR, ref_links.Kind.UNCHECKED)
+    assert ref_links.find(directory / ".git", ".git") == ref_links.Finding(COMMONDIR, ref_links.Kind.UNCHECKED)
+    _commondir_refused(lambda: git_safe.check_repository(directory), secret)
+    _commondir_refused(lambda: safe(directory, "rev-parse", "HEAD"), secret)  # walked in full after a refusal
+
+
+@pytest.mark.parametrize("ref_format", ["files", "reftable"])
+def test_a_reported_file_is_not_looked_for_through_another_repositorys_refs(tmp_path, ref_format):
+    directory, other, secret = _commondir_repositories(tmp_path, ref_format)
+    (tmp_path / "wt" / "made.txt").write_text("x\n")
+    before = reported_files.check(["made.txt"], [], work_dir=directory, since=None)
+    own = plain(directory, "rev-parse", "shared")
+    assert [(item.evidence, item.commit) for item in before.files] == [(reported_files.Evidence.IN_WORKTREE, own)]
+    (directory / ".git" / "worktrees" / "wt" / "commondir").write_text(f"{other / '.git'}\n")
+    assert secret in plain(directory, "worktree", "list", "--porcelain")  # positive control
+    for walked in (True, False):  # the fixed check, and a repository still to be walked
+        if walked:
+            git_safe._walked[str(directory / ".git")] = None
+        else:
+            git_safe._walked.clear()
+        found = reported_files.check(["made.txt"], [], work_dir=directory, since=None)
+        assert [(item.evidence, item.commit) for item in found.files] == [(reported_files.Evidence.MISSING, "")]
+        assert secret not in repr(found)
+
+
+@pytest.mark.parametrize("ref_format", ["files", "reftable"])
+@pytest.mark.parametrize("content", ["../..\n", "../..", "../..\r\n\n", "../../\n", "{common}\n"])
+def test_a_commondir_that_names_this_repository_passes(tmp_path, ref_format, content):
+    directory, _, _ = _commondir_repositories(tmp_path, ref_format)
+    commondir = directory / ".git" / "worktrees" / "wt" / "commondir"
+    assert commondir.read_text() == "../..\n"  # control: what git writes
+    commondir.write_bytes(content.replace("{common}", str((directory / ".git").resolve())).encode())
+    own = plain(directory, "rev-parse", "shared")
+    assert ref_links.find(directory / ".git", ".git") is None
+    assert git_safe.check_repository(directory) is not None
+    listed = safe(directory, "worktree", "list", "--porcelain")
+    assert listed.returncode == 0 and f"HEAD {own}\nbranch refs/heads/shared" in listed.stdout
+    assert safe(directory, "branch", "another").returncode == 0
+    assert safe(tmp_path / "wt", "worktree", "list").returncode == 0
+
+
+@pytest.mark.parametrize("shape", ["missing", "empty", "no-such-place", "other-directory", "own-entry", "nul",
+                                   "too-large", "too-long-a-name", "through-a-link", "directory", "fifo",
+                                   "unreadable"])
+def test_a_commondir_that_does_not_name_this_repository_is_refused(tmp_path, shape):
+    directory, _, secret = _commondir_repositories(tmp_path, "files")
+    commondir = directory / ".git" / "worktrees" / "wt" / "commondir"
+    contents = {"empty": b"", "no-such-place": b"../../nowhere\n", "other-directory": b"../../refs\n",
+                "own-entry": b".\n", "nul": b"../..\0elsewhere\n",
+                "too-large": b"../.." + b"\n" * ref_links._REF_LIMIT,  # names this repository, but is not read whole
+                "too-long-a-name": b"x" * 2000 + b"\n"}
+    if shape in contents:
+        commondir.write_bytes(contents[shape])
+    elif shape == "through-a-link":  # it leads here now; what a link leads to is not for the check to rely on
+        (tmp_path / "alias").symlink_to(directory / ".git")
+        commondir.write_text(f"{tmp_path / 'alias'}\n")
+    elif shape == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root reads every file")
+        commondir.chmod(0)
+    else:
+        commondir.unlink()
+        if shape != "missing":
+            commondir.mkdir() if shape == "directory" else os.mkfifo(commondir)
+    _commondir_refused(lambda: safe(directory, "worktree", "list", "--porcelain"), secret)
+    git_safe._walked.clear()
+    _commondir_refused(lambda: git_safe.check_repository(directory), secret)
+    assert ref_links.find(directory / ".git", ".git") == ref_links.Finding(COMMONDIR, ref_links.Kind.UNCHECKED)
+
+
+def test_a_moved_repository_with_a_stale_absolute_commondir_is_refused(tmp_path):
+    directory, _, secret = _commondir_repositories(tmp_path, "files")
+    commondir = directory / ".git" / "worktrees" / "wt" / "commondir"
+    commondir.write_text(f"{(directory / '.git').resolve()}\n")
+    moved = tmp_path / "moved"
+    directory.rename(moved)
+    with pytest.raises(subprocess.CalledProcessError):  # control: git cannot list the worktrees either
+        plain(moved, "worktree", "list", "--porcelain")
+    _commondir_refused(lambda: git_safe.check_repository(moved), secret)
+
+
+def test_the_commondir_of_a_submodules_worktree_names_the_submodules_repository(repo, tmp_path):
+    plain(repo / "module", "worktree", "add", "-q", "--detach", str(tmp_path / "mwt"), "HEAD")
+    assert git_safe.check_repository(repo) is not None
+    commondir = repo / ".git" / "modules" / "module" / "worktrees" / "mwt" / "commondir"
+    commondir.write_text(f"{repo / '.git'}\n")  # the superproject is another repository to the submodule
+    with pytest.raises(git_safe.RepositoryRefused) as refused:
+        git_safe.check_repository(repo)
+    assert (refused.value.reason, refused.value.path) == (
+        "ref_unchecked", ".git/modules/module/worktrees/mwt/commondir")
 
 
 def _hard_link(repo: Path, place: str) -> None:

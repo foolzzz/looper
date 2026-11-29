@@ -33,8 +33,9 @@ Every git command Looper runs in a task, step or worktree directory goes through
 * A repository (or a checked-out submodule) is refused (``ref_links``) when its git directory holds, at one of the
   places listed there, a symbolic link or a hard link, or a symbolic ref Looper does not accept (a ``HEAD`` or a ref
   under ``refs/heads`` that names no branch; any other that points outside ``refs`` and the root refs), or a reftable
-  table list with a line that is not a plain file name: git would read, write and delete through such a link or ref,
-  and read the tables such a line names, outside the repository. This is an early warning for the places
+  table list with a line that is not a plain file name, or a linked worktree's ``commondir`` that does not name that
+  git directory: git would read, write and delete through such a link or ref, and read the tables such a line names
+  or the refs of the directory such a file names, outside the repository. This is an early warning for the places
   listed, not confinement: it does not keep a git process inside the repository. This part is
   never remembered, inside ``cached()`` either. Before every command ``run`` and ``spawn`` start, a fixed check
   (``ref_links.check``) looks at the git directory and the common directory; a command that writes refs
@@ -144,7 +145,8 @@ class RepositoryRefused(subprocess.SubprocessError):
     ``ref_symlink`` or ``ref_hardlink`` (the git directory holds a symbolic or a hard link at a place
     ``ref_links`` checks), ``ref_symref_target`` (a ``HEAD`` or a ref under ``refs/heads`` there names something else
     than a branch, or another symbolic ref points outside ``refs`` and the root refs), ``ref_unchecked`` (such a
-    place could not be looked at) or ``repository_extension`` (the repository's configuration sets an extension, or a
+    place could not be looked at, or a reftable table list or a linked worktree's ``commondir`` is not accepted) or
+    ``repository_extension`` (the repository's configuration sets an extension, or a
     value of one, that is not on the accepted list).
     For the ``ref_`` reasons, ``path`` names the place (``.git/refs/heads/x``), never what a link or a symbolic ref
     points at; for ``repository_extension`` it is the key (``extensions.refstorage``), never its value.
@@ -535,8 +537,9 @@ _REF_DETAILS = {
     ref_links.Kind.SYMREF_TARGET: "is a symbolic ref Looper does not accept: HEAD and the refs under refs/heads/ may "
                                   "only name a branch (refs/heads/), any other only a name under refs/ or a root ref "
                                   "(point it at a branch, or remove it)",
-    ref_links.Kind.UNCHECKED: "could not be checked for links (a reftable table list must also be readable and name "
-                              "only files in its own directory)",
+    ref_links.Kind.UNCHECKED: "could not be checked (a reftable table list must also be readable and name only files "
+                              "in its own directory, and a linked worktree's commondir must exist and name this "
+                              "repository's git directory, as git writes it: ../..)",
 }
 
 

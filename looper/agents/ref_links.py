@@ -17,6 +17,11 @@ directory's path as it is, so every line must be a plain file name: no ``/``, an
 reaches nothing below the directory's top level, whose entries are looked at for links. A list that cannot be read
 whole is refused too.
 
+git reads another worktree's refs through ``worktrees/<id>/commondir``: it takes the refs that worktree shares (the
+``refs`` tree and ``packed-refs``, or the repository's tables) from the directory the file names. So that file must
+name the directory holding the entry, through no symbolic link; an entry without it is refused as well. The
+current worktree's own common directory is ``git_safe``'s to judge.
+
 Two looks at one git directory:
 
 * ``check``, made before every git command (``git_safe``): every entry at the top and in ``info`` (``objects`` and
@@ -25,11 +30,13 @@ Two looks at one git directory:
   ``logs/HEAD`` and ``logs/refs`` as entries. For a command that writes refs it also walks ``logs``, or looks at
   every component of the reflogs of the refs named. The root refs at the top and every file under ``refs`` are read
   for a symbolic ref's target, and ``reftable``'s table list for the names in it; with ``worktree_heads``, each linked
-  worktree's ``HEAD`` too, and (where a reftable repository keeps that worktree's real ``HEAD``) its ``reftable``
-  entry, the files at that directory's top level and the names in its table list.
+  worktree's ``commondir`` for the directory it names and its ``HEAD`` too, and (where a reftable repository keeps
+  that worktree's real ``HEAD``) its ``reftable`` entry, the files at that directory's top level and the names in its
+  table list.
 * ``find``, the full walk: ``HEAD``, the root refs (``ORIG_HEAD``, ``MERGE_HEAD``, ...), ``packed-refs``, the whole
   ``refs``, ``logs`` and ``reftable`` trees, and the same places of each linked worktree under ``worktrees``, with the
-  root refs and the files under ``refs`` read for their targets and each ``reftable``'s table list for its names.
+  root refs and the files under ``refs`` read for their targets, each ``reftable``'s table list for its names and
+  each linked worktree's ``commondir`` for the directory it names.
 
 Every regular file among the places looked at must have no other hard link. ``objects`` is not walked: git itself
 hard-links objects (a local clone).
@@ -248,6 +255,34 @@ def _table_list(tables: int, path: str) -> None:
         raise _Found(path, Kind.UNCHECKED)
 
 
+def _names_directory(base: str, name: str, directory: int) -> bool:
+    """Whether ``name``, taken from the directory ``base``, is the directory open as ``directory`` (by device and
+    inode) without a symbolic link at any part of it: where a link leads can depend on the process that follows it."""
+    here = os.sep if os.path.isabs(name) else base
+    try:
+        for part in name.split(os.sep):
+            if part in ("", "."):
+                continue
+            here = os.path.join(here, part)
+            if stat.S_ISLNK(os.lstat(here).st_mode):
+                return False
+        return os.path.samestat(os.stat(here), os.fstat(directory))
+    except OSError:
+        return False
+
+
+def _commondir(entry: int, entry_dir: str, common: int, path: str) -> None:
+    """Refuse the ``commondir`` of the linked worktree entry open as ``entry`` (the directory ``entry_dir``), named
+    ``path``, unless it is a regular file, read whole, that names the directory open as ``common``, the one holding
+    the entry: git takes the refs that worktree shares from the directory it names (without the file, from the
+    entry itself). Read as git reads it: line ends at the end dropped, a relative name from the entry."""
+    data = _read("commondir", entry, path)
+    # A NUL ends the name git sees.
+    if (data is None or len(data) > _REF_LIMIT or b"\0" in data
+            or not _names_directory(entry_dir, os.fsdecode(data.rstrip(b"\r\n")), common)):
+        raise _Found(path, Kind.UNCHECKED)
+
+
 def _tree(directory: int, path: str, depth: int, *, refs: bool, branches: bool = False) -> None:
     """Refuse a link anywhere below ``directory``; with ``refs`` every file is read as a ref, and with ``branches``
     (below ``refs/heads``) as one that may only name a branch."""
@@ -273,7 +308,9 @@ def _tree(directory: int, path: str, depth: int, *, refs: bool, branches: bool =
             os.close(child)
 
 
-def _git_directory(directory: int, path: str, *, worktrees: bool) -> None:
+def _git_directory(directory: int, path: str, *, worktrees_of: str | None) -> None:
+    """The full walk of the git directory open as ``directory``; ``worktrees_of`` is its own path when the entries
+    under its ``worktrees`` are to be walked too."""
     modes = {name: _mode(name, directory, f"{path}/{name}") for name in _NAMED}
     for name, mode in modes.items():
         if mode is not None and stat.S_ISLNK(mode):
@@ -287,7 +324,7 @@ def _git_directory(directory: int, path: str, *, worktrees: bool) -> None:
             _top_ref_file(entry.name, directory, f"{path}/{entry.name}")
     for name in ("packed-refs", "gitdir", "commondir"):
         _refuse_hard_link(name, directory, f"{path}/{name}")
-    for name in (*_TREES, "worktrees") if worktrees else _TREES:
+    for name in (*_TREES, "worktrees") if worktrees_of is not None else _TREES:
         if modes[name] is None:
             continue
         below = f"{path}/{name}"
@@ -308,7 +345,9 @@ def _git_directory(directory: int, path: str, *, worktrees: bool) -> None:
                 if linked is None:
                     continue
                 try:
-                    _git_directory(linked, f"{below}/{entry}", worktrees=False)
+                    _git_directory(linked, f"{below}/{entry}", worktrees_of=None)
+                    _commondir(linked, os.path.join(worktrees_of, "worktrees", entry), directory,
+                               f"{below}/{entry}/commondir")
                 finally:
                     os.close(linked)
         finally:
@@ -316,14 +355,14 @@ def _git_directory(directory: int, path: str, *, worktrees: bool) -> None:
 
 
 def find(git_dir: str | Path, label: str) -> Finding | None:
-    """The first link (or place that cannot be checked) in the ref storage of the resolved git directory ``git_dir``,
+    """The first link (or place that cannot be accepted) in the ref storage of the resolved git directory ``git_dir``,
     named below ``label``; None when there is none, also when there is no such directory."""
     try:
         directory = _enter(str(git_dir), None, label)
         if directory is None:
             return None
         try:
-            _git_directory(directory, label, worktrees=True)
+            _git_directory(directory, label, worktrees_of=str(git_dir))
         finally:
             os.close(directory)
     except _Found as found:
@@ -376,7 +415,8 @@ def _reflog(logs: int, name: str, path: str) -> None:
             return
 
 
-def _fixed(directory: int, path: str, log_tree: bool, reflogs: Collection[str], worktree_heads: bool) -> None:
+def _fixed(directory: int, git_dir: str, path: str, log_tree: bool, reflogs: Collection[str],
+           worktree_heads: bool) -> None:
     for entry in _refuse_links(directory, path)[1]:
         if _ROOT_REF.fullmatch(entry.name.casefold()):
             _top_ref_file(entry.name, directory, f"{path}/{entry.name}")
@@ -400,6 +440,8 @@ def _fixed(directory: int, path: str, log_tree: bool, reflogs: Collection[str], 
                 with _below(entry, worktrees, f"{path}/worktrees/{entry}") as linked:
                     if linked is None:
                         continue
+                    _commondir(linked, os.path.join(git_dir, "worktrees", entry), directory,
+                               f"{path}/worktrees/{entry}/commondir")
                     _top_ref_file("HEAD", linked, f"{path}/worktrees/{entry}/HEAD")
                     # In a reftable repository the file is a stub: the HEAD git reads is in the tables this
                     # directory's list names.
@@ -425,13 +467,14 @@ def check(git_dir: str | Path, label: str, *, log_tree: bool = False, reflogs: C
           worktree_heads: bool = False) -> Finding | None:
     """The fixed check of the resolved git directory ``git_dir`` (see the module), named below ``label``; with
     ``log_tree`` the whole ``logs`` tree too, else every component of each of ``reflogs`` (paths below ``logs``);
-    with ``worktree_heads``, each linked worktree's ``HEAD`` is read as a ref too, and its ``reftable`` entry, the
-    files at that directory's top level and the names in its table list are checked.
+    with ``worktree_heads``, each linked worktree's ``commondir`` is read for the directory it names, its ``HEAD`` as
+    a ref, and its ``reftable`` entry, the files at that directory's top level and the names in its table list are
+    checked.
     None when nothing is found, also when there is no such directory."""
     try:
         with _below(str(git_dir), None, label) as directory:
             if directory is not None:
-                _fixed(directory, label, log_tree, reflogs, worktree_heads)
+                _fixed(directory, str(git_dir), label, log_tree, reflogs, worktree_heads)
     except _Found as found:
         return Finding(printable(found.path), found.kind)
     return None
