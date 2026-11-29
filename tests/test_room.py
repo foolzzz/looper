@@ -922,8 +922,6 @@ def test_a_commit_named_in_a_message_is_not_a_file_in_the_git_directory(tmp_path
     assert asyncio.run(room._refs(seat, (), (prefix,))) == [{"commit": prefix, "resolved": True}]
     assert _commit_exists(str(repo), tip) is True
     assert asyncio.run(room._refs(seat, (), (decoy,))) == [{"commit": decoy, "resolved": False}]
-    wide = "ab" * 32
-    assert asyncio.run(room._refs(seat, (), (wide,))) == [{"commit": wide, "resolved": False}]
     with pytest.raises(OpError, match="not a commit id"):
         asyncio.run(room._refs(seat, (), ("notes",)))
 
@@ -932,6 +930,76 @@ def test_a_commit_named_in_a_message_is_not_a_file_in_the_git_directory(tmp_path
         if "--end-of-options" in args:
             revisions.append(args[args.index("--end-of-options") + 1])
     assert f"{tip}^{{commit}}" in revisions
-    assert f"{wide}^{{commit}}" in revisions
     assert f"{prefix}^{{commit}}" not in revisions
     assert f"{decoy}^{{commit}}" not in revisions
+    wide = "ab" * 32  # 64 hex: a full id only in SHA-256, so a SHA-1 room refuses it
+    with pytest.raises(OpError, match=r"not a commit id \(4 to 40 hex digits\)"):
+        asyncio.run(room._refs(seat, (), (wide,)))
+    assert not any(wide in str(arg) for args in calls for arg in args)
+
+
+def _format_repo(tmp_path: Path, object_format: str) -> tuple[Path, str, str]:
+    """A repository of ``object_format`` with two commits: the older one and the tip."""
+    repo = tmp_path / f"fmt-{object_format}"
+    repo.mkdir()
+    args = ["init", "-q", "-b", "main"]
+    if object_format != "sha1":
+        args.append(f"--object-format={object_format}")
+    try:
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "user.email=t@example.com", "-c", "user.name=t",
+             "-C", str(repo), *args],
+            check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError:
+        pytest.skip(f"this git cannot make a {object_format} repository")
+
+    def git(*cmd: str) -> str:
+        done = subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "user.email=t@example.com", "-c", "user.name=t",
+             "-C", str(repo), *cmd],
+            check=True, capture_output=True, text=True)
+        return done.stdout.strip()
+
+    (repo / "f").write_text("one\n")
+    git("add", "f")
+    git("commit", "-qm", "one")
+    first = git("rev-parse", "HEAD")
+    (repo / "f").write_text("two\n")
+    git("commit", "-qam", "two")
+    return repo, first, git("rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize(("object_format", "foreign_len"), [("sha1", 64), ("sha256", 40)])
+def test_a_commit_id_of_the_wrong_length_is_not_a_file_in_the_git_directory(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, object_format: str, foreign_len: int) -> None:
+    """A same-named file is not a commit when the hex length is not this repository's object id."""
+    from looper.agents import git_safe
+
+    repo, first, tip = _format_repo(tmp_path, object_format)
+    assert len(tip) == (40 if object_format == "sha1" else 64)
+    foreign = "ab" * (foreign_len // 2)
+    listed = subprocess.run(["git", "-C", str(repo), "rev-parse", f"--disambiguate={foreign}"],
+                            capture_output=True, text=True, check=False)
+    assert listed.stdout.strip() == ""
+    (repo / ".git" / foreign).write_text(first + "\n")
+    bare = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", f"{foreign}^{{commit}}"],
+                          capture_output=True, text=True, check=True)
+    assert bare.stdout.strip() == first
+
+    calls: list[tuple[Any, ...]] = []
+    original = git_safe.run
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", spy)
+    seat = Seat("worker@s1", "worker", MemberKind.WORK, work_dir=str(repo))
+    room = RoomService()
+    if object_format == "sha1":
+        with pytest.raises(OpError, match=r"not a commit id \(4 to 40 hex digits\)"):
+            asyncio.run(room._refs(seat, (), (foreign,)))
+    else:
+        assert asyncio.run(room._refs(seat, (), (foreign,))) == [{"commit": foreign, "resolved": False}]
+        assert asyncio.run(room._refs(seat, (), (tip,))) == [{"commit": tip, "resolved": True}]
+    assert not any(f"{foreign}^{{commit}}" in args for args in calls)

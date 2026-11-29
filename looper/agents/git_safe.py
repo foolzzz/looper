@@ -90,10 +90,11 @@ _FIXED_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_EDITOR": "tru
 
 # An attribute line that assigns a filter, diff or merge driver (``-diff`` and ``diff`` assign none).
 _DRIVER = re.compile(r"(?:^|\s)(filter|diff|merge)=")
-# Object ids git treats as the object itself: 40 hex (SHA-1) or 64 hex (SHA-256). A shorter hex string is only
-# a prefix, and a name of any length can be a file in the git directory, which git then prefers to a branch.
-_FULL_OBJECT_ID = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
-_SHORT_OBJECT_ID = re.compile(r"[0-9a-fA-F]{4,39}")
+# A full object id is only the length of this repository's object format (``rev-parse --show-object-format``):
+# 40 hex in SHA-1, 64 hex in SHA-256. Any other length is a name or, when it is shorter hex, a prefix.
+# A name of any length can be a file in the git directory, which git then prefers to a branch.
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_OBJECT_ID_LENGTH = {"sha1": 40, "sha256": 64}
 _QUALIFIED_REF = ("refs/tags/", "refs/heads/")
 # The files under ``objects/info`` that point a repository at other object stores.
 _ALTERNATES = ("alternates", "http-alternates")
@@ -614,13 +615,38 @@ def _branch_name(directory: str | Path, name: str) -> str | None:
     return _git_text(done)
 
 
-def _ref_exists(directory: str | Path, ref: str) -> bool:
-    done = run(directory, "rev-parse", "--verify", "-q", "--end-of-options", ref, capture_output=True, check=False,
+def _hex_digits(name: str, low: int, high: int) -> bool:
+    return low <= len(name) <= high and all(character in _HEX_DIGITS for character in name)
+
+
+def object_id_length(directory: str | Path) -> int | None:
+    """40 in a SHA-1 repository, 64 in a SHA-256 repository, None when git cannot say.
+
+    One ``rev-parse --show-object-format`` per call. A full object id is only that many hex digits.
+    """
+    try:
+        done = run(directory, "rev-parse", "--show-object-format", capture_output=True, check=False,
+                   timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return _OBJECT_ID_LENGTH.get(_git_text(done) or "")
+
+
+def _ref_object(directory: str | Path, ref: str, length: int) -> str | None:
+    """The object id of exactly ``ref``, or None.
+
+    ``show-ref --verify`` does not dwim a missing ref into another prefix, and it does not parse a describe
+    form. ``rev-parse --verify`` does both, so a branch named ``fix-1-g<hex>`` would resolve to that hex.
+    """
+    done = run(directory, "show-ref", "--verify", "--hash", "--", ref, capture_output=True, check=False,
                timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
-    return done.returncode == 0
+    text = _git_text(done)
+    if text is not None and _hex_digits(text, length, length):
+        return text
+    return None
 
 
-def _head_revision(directory: str | Path) -> str | None:
+def _head_revision(directory: str | Path, length: int) -> str | None:
     """``HEAD`` as the branch it names (``refs/heads/<name>``), or the full id of the detached commit.
 
     The same two reads repository inspection uses: ``symbolic-ref -q HEAD`` (exit 1 and no output means
@@ -639,20 +665,20 @@ def _head_revision(directory: str | Path) -> str | None:
     commit = run(directory, "rev-parse", "--verify", "-q", "--end-of-options", "HEAD^{commit}",
                  capture_output=True, check=False, timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
     text = _git_text(commit)
-    if text is not None and _FULL_OBJECT_ID.fullmatch(text):
+    if text is not None and _hex_digits(text, length, length):
         return text
     return None
 
 
-def _unique_object_id(directory: str | Path, prefix: str) -> str | None:
+def _unique_object_id(directory: str | Path, prefix: str, length: int) -> str | None:
     """The one object whose name starts with ``prefix``, as its full id. ``--disambiguate`` reads the object
-    store, not a file in the git directory."""
+    store, not a file in the git directory. Two matches (a commit and a blob) are not one object."""
     done = run(directory, "rev-parse", f"--disambiguate={prefix}", capture_output=True, check=False,
                timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
     if done.returncode != 0:
         return None
     lines = [line for line in done.stdout.decode("utf-8", "surrogateescape").splitlines() if line]
-    if len(lines) != 1 or not _FULL_OBJECT_ID.fullmatch(lines[0]):
+    if len(lines) != 1 or not _hex_digits(lines[0], length, length):
         return None
     return lines[0]
 
@@ -662,31 +688,36 @@ def unambiguous_revision(directory: str | Path, name: str) -> str | None:
     """A form of ``name`` that git cannot read as a file in the git directory.
 
     Git takes ``$GIT_DIR/<name>`` for a short revision before it takes a branch of that name, so a branch whose
-    name matches a file there resolves to the file. This returns a 40- or 64-hex object id unchanged, ``HEAD``
-    as the branch it names or the full id of the detached commit, a name ``git check-ref-format --branch``
-    accepts as ``refs/tags/<name>`` when that tag exists and otherwise as ``refs/heads/<name>`` when that branch
-    exists (git's order, without the git-directory file), or the full id of the one object a shorter hex prefix
-    names. None when ``name`` is none of those: the caller refuses it and does not pass the text through. The
-    caller puts ``--end-of-options`` before the result.
+    name matches a file there resolves to the file. A full object id is returned unchanged only when it has this
+    repository's length (40 hex in SHA-1, 64 in SHA-256). ``HEAD`` is the branch it names or the full id of the
+    detached commit. A name ``git check-ref-format --branch`` accepts is the object id of ``refs/tags/<name>``
+    when that tag exists and otherwise of ``refs/heads/<name>`` when that branch exists (git's order). A
+    qualified ``refs/tags/`` or ``refs/heads/`` input is that same lookup and does not fall through. A shorter
+    hex prefix that names one object is that object's full id. The object id is what the caller passes on, not
+    the name. None when ``name`` is none of those: the caller refuses it and does not pass the text through.
+    The caller puts ``--end-of-options`` before the result.
     """
-    if _FULL_OBJECT_ID.fullmatch(name):
+    length = object_id_length(directory)
+    if length is None:
+        return None
+    if _hex_digits(name, length, length):
         return name
     if name == "HEAD":
-        return _head_revision(directory)
+        return _head_revision(directory, length)
     for prefix in _QUALIFIED_REF:
         if name.startswith(prefix):
             suffix = _branch_name(directory, name[len(prefix):])
-            if suffix is not None:
-                return prefix + suffix
-            break
+            if suffix is None:
+                return None
+            return _ref_object(directory, prefix + suffix, length)
     branch = _branch_name(directory, name)
     if branch is not None:
         for prefix in _QUALIFIED_REF:
-            ref = prefix + branch
-            if _ref_exists(directory, ref):
-                return ref
-    if _SHORT_OBJECT_ID.fullmatch(name):
-        return _unique_object_id(directory, name)
+            found = _ref_object(directory, prefix + branch, length)
+            if found is not None:
+                return found
+    if _hex_digits(name, 4, length - 1):
+        return _unique_object_id(directory, name, length)
     return None
 
 

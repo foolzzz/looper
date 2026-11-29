@@ -549,7 +549,8 @@ def test_a_base_that_names_a_file_in_the_git_directory_resolves_to_the_branch(
     calls = _record_git(monkeypatch)
     assert run(tw.check(str(repo), mode=WORKTREE, base="notes"))["git"]["base_commit"] == branch
     assert run(tw.check(str(repo), mode=WORKTREE, base="refs/heads/notes"))["git"]["base_commit"] == branch
-    assert "refs/heads/notes^{commit}" in _revision_after_end(calls)
+    assert f"{branch}^{{commit}}" in _revision_after_end(calls)
+    assert "refs/heads/notes^{commit}" not in _revision_after_end(calls)
     assert "notes^{commit}" not in _revision_after_end(calls)
     assert not any(arg == "notes^{commit}" for args in calls for arg in args)
 
@@ -572,7 +573,7 @@ def _unique_prefix(repo: Path, tip: str) -> str:
 
 def test_a_base_commit_id_is_the_object_and_a_tag_is_its_ref(repo: Path, store: Store,
                                                             monkeypatch: pytest.MonkeyPatch) -> None:
-    """A hex id stays an object id, including one whose prefix matches a file; a tag stays the tag."""
+    """A hex id stays an object id, including one whose prefix matches a file; a tag is that tag's object id."""
     first = git(repo, "rev-parse", "HEAD")
     git(repo, "commit", "-q", "--allow-empty", "-m", "second")
     tip = git(repo, "rev-parse", "HEAD")
@@ -584,11 +585,113 @@ def test_a_base_commit_id_is_the_object_and_a_tag_is_its_ref(repo: Path, store: 
     assert run(tw.check(str(repo), mode=WORKTREE, base=prefix))["git"]["base_commit"] == tip
     assert run(tw.check(str(repo), mode=WORKTREE, base=tip))["git"]["base_commit"] == tip
     assert run(tw.check(str(repo), mode=WORKTREE, base="v1"))["git"]["base_commit"] == git(repo, "rev-parse", "v1")
+    tag = git(repo, "rev-parse", "refs/tags/v1")
     revisions = _revision_after_end(calls)
     assert f"{tip}^{{commit}}" in revisions
-    assert "refs/tags/v1^{commit}" in revisions
+    assert f"{tag}^{{commit}}" in revisions
+    assert "refs/tags/v1^{commit}" not in revisions
     assert f"{prefix}^{{commit}}" not in revisions
     assert "v1^{commit}" not in revisions
+
+
+def _object_format_repo(tmp_path: Path, object_format: str) -> Path:
+    """A repository of ``object_format`` with two commits. Skips when git cannot create it."""
+    path = tmp_path / f"fmt-{object_format}"
+    path.mkdir()
+    args = ["init", "-q", "-b", "main"]
+    if object_format != "sha1":
+        args.append(f"--object-format={object_format}")
+    try:
+        git(path, *args)
+    except subprocess.CalledProcessError:
+        pytest.skip(f"this git cannot make a {object_format} repository")
+    git(path, "config", "user.email", "user@example.com")
+    git(path, "config", "user.name", "User")
+    (path / "f").write_text("one\n")
+    git(path, "add", "f")
+    git(path, "commit", "-qm", "one")
+    (path / "f").write_text("two\n")
+    git(path, "commit", "-qam", "two")
+    return path
+
+
+def _git_dir_file(repo: Path, name: str, content: str) -> None:
+    """A file of ``name`` in the git directory, holding ``content``. Bare git reads it as a revision."""
+    (repo / ".git" / name).write_text(content + "\n")
+    assert git(repo, "rev-parse", "--verify", f"{name}^{{commit}}") == content
+
+
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+def test_a_full_commit_id_has_the_repository_object_length(
+        tmp_path: Path, store: Store, monkeypatch: pytest.MonkeyPatch, object_format: str) -> None:
+    """A hex string is a full object id only at the repository's length. Any other length is not that file."""
+    repo = _object_format_repo(tmp_path, object_format)
+    first = git(repo, "rev-parse", "HEAD~1")
+    tip = git(repo, "rev-parse", "HEAD")
+    full = 40 if object_format == "sha1" else 64
+    assert len(tip) == full
+    foreign = "ab" * (32 if object_format == "sha1" else 20)
+    assert len(foreign) == (64 if object_format == "sha1" else 40)
+    assert len(foreign) != full
+    listed = subprocess.run(["git", "-C", str(repo), "rev-parse", f"--disambiguate={foreign}"],
+                            capture_output=True, text=True, check=False)
+    assert listed.stdout.strip() == ""
+    _git_dir_file(repo, foreign, first)
+
+    calls = _record_git(monkeypatch)
+    assert run(tw.check(str(repo), mode=WORKTREE, base=tip))["git"]["base_commit"] == tip
+    with pytest.raises(TaskWorkspaceError, match="is not a branch, tag or commit") as raised:
+        run(tw.check(str(repo), mode=WORKTREE, base=foreign))
+    assert "Accepted:" in str(raised.value)
+    assert not any(arg == f"{foreign}^{{commit}}" for args in calls for arg in args)
+    assert run(tw.check(str(repo), mode=WORKTREE, base=tip))["git"]["base_commit"] == tip
+
+
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+def test_a_describe_shaped_branch_name_is_that_branch(
+        tmp_path: Path, store: Store, object_format: str) -> None:
+    """A branch whose name looks like ``git describe`` output is that branch, not the abbreviated object."""
+    repo = _object_format_repo(tmp_path, object_format)
+    own = git(repo, "rev-parse", "HEAD~1")
+    other = git(repo, "rev-parse", "HEAD")
+    name = f"fix-1-g{other[:10]}"
+    git(repo, "branch", name, own)
+    qualified = f"refs/heads/{name}"
+    assert git(repo, "rev-parse", "--verify", f"refs/tags/{name}") == other  # describe, not the branch
+    assert run(tw.check(str(repo), mode=WORKTREE, base=name))["git"]["base_commit"] == own
+    assert run(tw.check(str(repo), mode=WORKTREE, base=qualified))["git"]["base_commit"] == own
+
+    missing = f"zzz-1-g{other[:10]}"
+    with pytest.raises(TaskWorkspaceError, match="is not a branch, tag or commit"):
+        run(tw.check(str(repo), mode=WORKTREE, base=missing))
+    with pytest.raises(TaskWorkspaceError, match="is not a branch, tag or commit"):
+        run(tw.check(str(repo), mode=WORKTREE, base=f"refs/tags/{missing}"))
+
+
+def test_a_branch_named_like_a_tag_ref_does_not_accept_the_short_name(
+        tmp_path: Path, store: Store) -> None:
+    """A branch literally named ``refs/tags/ghost`` does not make the short name ``ghost`` a base."""
+    repo = _object_format_repo(tmp_path, "sha1")
+    git(repo, "branch", "refs/tags/ghost")
+    with pytest.raises(TaskWorkspaceError, match="is not a branch, tag or commit"):
+        run(tw.check(str(repo), mode=WORKTREE, base="ghost"))
+    assert run(tw.check(str(repo), mode=WORKTREE, base="refs/heads/refs/tags/ghost"))["git"]["base_commit"] == git(
+        repo, "rev-parse", "HEAD")
+
+
+def test_a_sha256_prefix_shorter_than_the_full_id_names_that_object(
+        tmp_path: Path, store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """In a SHA-256 repository a unique prefix longer than 40 hex digits is that one object."""
+    repo = _object_format_repo(tmp_path, "sha256")
+    tip = git(repo, "rev-parse", "HEAD")
+    prefix = tip[:41]
+    listed = subprocess.run(["git", "-C", str(repo), "rev-parse", f"--disambiguate={prefix}"],
+                            capture_output=True, text=True, check=False)
+    assert [line for line in listed.stdout.splitlines() if line] == [tip]
+    calls = _record_git(monkeypatch)
+    assert run(tw.check(str(repo), mode=WORKTREE, base=prefix))["git"]["base_commit"] == tip
+    assert f"{tip}^{{commit}}" in _revision_after_end(calls)
+    assert f"{prefix}^{{commit}}" not in _revision_after_end(calls)
 
 
 def test_head_is_the_checked_out_branch_or_the_detached_commit(
