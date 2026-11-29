@@ -1,9 +1,9 @@
 """Per-session approval to read or control one desktop app.
 
 A grant names the session, the app's bundle id, and a scope of ``read`` or ``control``. Control is for one
-turn, so ``turn_id`` is set on those rows and empty otherwise. Every column except the key is nullable: this
-change only creates the table. Nothing reads or writes it yet, and there is no denylist table here. No
-existing row is rewritten, so there is no online step.
+turn, so ``turn_id`` is set on those rows and empty otherwise. ``session_id``, ``bundle_id`` and ``scope``
+are required, and deleting the session deletes the grant. Nothing reads or writes the table yet, and there
+is no denylist table here. No existing row is rewritten, so there is no online step.
 
 ``rollback_ddl`` drops the table for a test. Startup does not run it.
 """
@@ -14,9 +14,9 @@ pending_order = 2220
 fresh_ddl = """\
 CREATE TABLE IF NOT EXISTS desktop_app_grants (
     id          BIGSERIAL PRIMARY KEY,
-    session_id  BIGINT,
-    bundle_id   TEXT,
-    scope       TEXT CHECK (scope IN ('read', 'control')),
+    session_id  BIGINT NOT NULL REFERENCES browser_sessions(id) ON DELETE CASCADE,
+    bundle_id   TEXT NOT NULL,
+    scope       TEXT NOT NULL CHECK (scope IN ('read', 'control')),
     turn_id     TEXT,
     granted_at  TIMESTAMPTZ,
     revoked_at  TIMESTAMPTZ,

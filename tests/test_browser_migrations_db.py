@@ -74,9 +74,9 @@ _ACTION_COLUMNS = {
 }
 _GRANT_COLUMNS = {
     "id": ("int8", "NO", "nextval("),
-    "session_id": ("int8", "YES", None),
-    "bundle_id": ("text", "YES", None),
-    "scope": ("text", "YES", None),
+    "session_id": ("int8", "NO", None),
+    "bundle_id": ("text", "NO", None),
+    "scope": ("text", "NO", None),
     "turn_id": ("text", "YES", None),
     "granted_at": ("timestamptz", "YES", None),
     "revoked_at": ("timestamptz", "YES", None),
@@ -197,19 +197,20 @@ def test_fresh_and_upgraded_databases_match_and_task_json_gains_no_key(monkeypat
             await connection.ensure_schema(upgraded)
             assert await _shape(upgraded) == saved
 
-            # A column or table that is already present short-circuits even without its marker.
-            await upgraded.execute("DELETE FROM schema_migrations WHERE name = ANY($1::text[])", list(_NEW))
+            # The migration row stays after the objects are dropped, so they are not pending and ensure
+            # does not recreate them.
+            await upgraded.execute(desktop_app_grants.rollback_ddl)
+            await upgraded.execute(browser_tables.rollback_ddl)
+            await upgraded.execute(tasks_initiator.rollback_ddl)
+            assert await _new_objects_absent(upgraded)
             assert not await browser_tables.pending(upgraded)
             assert not await desktop_app_grants.pending(upgraded)
             assert not await tasks_initiator.pending(upgraded)
+            await connection.ensure_schema(upgraded)
+            assert await _new_objects_absent(upgraded)
 
-            await upgraded.execute(browser_tables.rollback_ddl)
-            await upgraded.execute(desktop_app_grants.rollback_ddl)
-            await upgraded.execute(tasks_initiator.rollback_ddl)
-            assert await upgraded.fetchval("SELECT to_regclass('browser_actions') IS NULL")
-            assert not await upgraded.fetchval(
-                "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
-                "WHERE table_schema = current_schema() AND table_name = 'tasks' AND column_name = 'initiator')")
+            # Without that row, missing objects are pending and the next ensure restores them.
+            await upgraded.execute("DELETE FROM schema_migrations WHERE name = ANY($1::text[])", list(_NEW))
             assert await browser_tables.pending(upgraded)
             assert await desktop_app_grants.pending(upgraded)
             assert await tasks_initiator.pending(upgraded)
@@ -218,7 +219,88 @@ def test_fresh_and_upgraded_databases_match_and_task_json_gains_no_key(monkeypat
             assert await _shape(upgraded) == saved
             assert (await upgraded.fetchrow("SELECT initiator FROM tasks WHERE id = 'task-old'"))["initiator"] is None
 
+            # A table or column that is already present short-circuits even without its migration row.
+            await upgraded.execute("DELETE FROM schema_migrations WHERE name = ANY($1::text[])", list(_NEW))
+            assert not await browser_tables.pending(upgraded)
+            assert not await desktop_app_grants.pending(upgraded)
+            assert not await tasks_initiator.pending(upgraded)
+
     asyncio.run(check())
+
+
+def _use_migrations(monkeypatch, modules):
+    monkeypatch.setattr(connection, "_MIGRATIONS", modules)
+    monkeypatch.setattr(connection, "_PENDING_MIGRATIONS", migrations.pending_migrations(modules))
+    monkeypatch.setattr(connection, "_ONLINE_STEPS", migrations.online_steps(modules))
+
+
+def _migrations_without_new():
+    return tuple(module for module in migrations.discover() if module.name not in _NEW)
+
+
+def test_a_failure_in_the_last_migration_rolls_the_three_back(monkeypatch):
+    async def check():
+        async with fresh_schema() as conn:
+            _use_migrations(monkeypatch, _migrations_without_new())
+            await connection.ensure_schema(conn)
+            await conn.execute("INSERT INTO projects (id, name) VALUES ('project-one', 'One')")
+            _use_migrations(monkeypatch, migrations.discover())
+            original = tasks_initiator.apply
+
+            async def fail(db, *, sql, state):
+                await original(db, sql=sql, state=state)
+                raise RuntimeError("injected failure in tasks_initiator")
+
+            monkeypatch.setattr(tasks_initiator, "apply", fail)
+            with pytest.raises(RuntimeError, match="injected failure in tasks_initiator"):
+                await connection.ensure_schema(conn)
+            assert await _new_objects_absent(conn)
+            assert await conn.fetchval(
+                "SELECT count(*) FROM schema_migrations WHERE name = ANY($1::text[])", list(_NEW)) == 0
+            assert await conn.fetchval("SELECT name FROM projects WHERE id = 'project-one'") == "One"
+            monkeypatch.setattr(tasks_initiator, "apply", original)
+            await connection.ensure_schema(conn)
+            assert not await browser_tables.pending(conn)
+            assert not await desktop_app_grants.pending(conn)
+            assert not await tasks_initiator.pending(conn)
+            await _assert_catalog(conn)
+
+    asyncio.run(check())
+
+
+def test_a_partial_browser_table_set_is_completed(monkeypatch):
+    """One of the three browser tables already exists, and the migration marker does not."""
+
+    async def check():
+        async with fresh_schema() as conn:
+            _use_migrations(monkeypatch, _migrations_without_new())
+            await connection.ensure_schema(conn)
+            profiles = [part.strip() for part in browser_tables.fresh_ddl.split(";") if part.strip()][0]
+            await conn.execute(profiles)
+            assert await conn.fetchval("SELECT to_regclass('browser_profiles') IS NOT NULL")
+            assert await conn.fetchval("SELECT to_regclass('browser_sessions') IS NULL")
+            assert await conn.fetchval("SELECT to_regclass('browser_actions') IS NULL")
+            _use_migrations(monkeypatch, migrations.discover())
+            assert await browser_tables.pending(conn)
+            await connection.ensure_schema(conn)
+            assert not await browser_tables.pending(conn)
+            assert await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = 'browser_tables')")
+            await _assert_catalog(conn)
+
+    asyncio.run(check())
+
+
+async def _new_objects_absent(conn) -> bool:
+    absent = (
+        await conn.fetchval("SELECT to_regclass('browser_profiles') IS NULL")
+        and await conn.fetchval("SELECT to_regclass('browser_sessions') IS NULL")
+        and await conn.fetchval("SELECT to_regclass('browser_actions') IS NULL")
+        and await conn.fetchval("SELECT to_regclass('desktop_app_grants') IS NULL")
+        and not await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'tasks' AND column_name = 'initiator')"))
+    return bool(absent)
 
 
 async def _columns(conn, table):
@@ -267,12 +349,14 @@ async def _assert_catalog(conn):
         "SELECT c.relname AS table_name, pg_get_constraintdef(k.oid) AS definition "
         "FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid "
         "WHERE k.connamespace = current_schema()::regnamespace AND k.contype = 'f' "
-        "AND c.relname = ANY($1::text[])", ["browser_sessions", "browser_actions"])
+        "AND c.relname = ANY($1::text[])", ["browser_sessions", "browser_actions", "desktop_app_grants"])
     text = " ".join(row["definition"].lower() for row in fks)
     assert "references browser_profiles(id) on delete set null" in text
     assert "references llm_records(id) on delete set null" in text
     assert "references tasks(id) on delete cascade" in text
     assert "references browser_sessions(id) on delete cascade" in text
+    grant_fk = " ".join(row["definition"].lower() for row in fks if row["table_name"] == "desktop_app_grants")
+    assert "foreign key (session_id) references browser_sessions(id) on delete cascade" in grant_fk
 
 
 async def _check_text(conn):
@@ -342,6 +426,18 @@ async def _assert_constraints(conn):
         await conn.execute(
             "INSERT INTO desktop_app_grants (session_id, bundle_id, scope) VALUES ($1, 'example.app', 'admin')",
             session)
+    with pytest.raises(asyncpg.NotNullViolationError):
+        await conn.execute("INSERT INTO desktop_app_grants (bundle_id, scope) VALUES ('example.app', 'read')")
+    with pytest.raises(asyncpg.NotNullViolationError):
+        await conn.execute("INSERT INTO desktop_app_grants (session_id, scope) VALUES ($1, 'read')", session)
+    with pytest.raises(asyncpg.NotNullViolationError):
+        await conn.execute(
+            "INSERT INTO desktop_app_grants (session_id, bundle_id) VALUES ($1, 'example.app')", session)
+    with pytest.raises(asyncpg.ForeignKeyViolationError):
+        await conn.execute(
+            "INSERT INTO desktop_app_grants (session_id, bundle_id, scope) VALUES (0, 'example.app', 'read')")
+    await conn.execute("DELETE FROM browser_sessions WHERE id = $1", session)
+    assert await conn.fetchval("SELECT count(*) FROM desktop_app_grants") == 0
     await conn.execute("UPDATE tasks SET initiator = 'operator' WHERE id = 'task-old'")
     assert await conn.fetchval("SELECT initiator FROM tasks WHERE id = 'task-old'") == "operator"
     await conn.execute("UPDATE tasks SET initiator = NULL WHERE id = 'task-old'")
