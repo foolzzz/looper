@@ -22,6 +22,7 @@ from tests.runtime_inventory.ci_pins import (
     mismatch_message,
     pin_disagreements,
     preserve_ci,
+    selects_ci_baseline,
     workflow_install_pins,
     workflow_text,
 )
@@ -349,31 +350,153 @@ def test_an_installed_cli_matches_the_baseline_and_a_missing_one_skips(
     assert digest(contract) == digest(load_baseline(runtime))
 
 
+def _workflow_with_runs(*scripts: str) -> str:
+    steps: list[str] = []
+    for number, script in enumerate(scripts, start=1):
+        body = "\n".join(f"          {line}" for line in script.splitlines())
+        steps.append(f"      - name: step {number}\n        run: |\n{body}\n")
+    return "name: Installed runtime tests\njobs:\n  installed:\n    steps:\n" + "".join(steps)
+
+
+def _line_containing(text: str, snippet: str) -> int:
+    for number, line in enumerate(text.splitlines(), start=1):
+        if snippet in line:
+            return number
+    raise AssertionError(snippet)
+
+
+def _with_extra_step(script: str) -> str:
+    insertion = (
+        "      - name: Extra install\n"
+        f"        run: {script}\n"
+    )
+    needle = "      - name: Build the dashboard\n"
+    text = workflow_text()
+    if needle not in text:
+        raise AssertionError(needle)
+    return text.replace(needle, insertion + needle, 1)
+
+
 def test_workflow_pins_agree_with_the_installed_baseline() -> None:
     """A workflow pin bump without the baseline record fails outside the nightly job."""
+    assert selects_ci_baseline(workflow_text()) is True
     assert pin_disagreements(workflow_text(), load_installed()) == []
 
 
 def test_an_install_line_is_a_package_pin() -> None:
-    text = (
-        "run: npm install -g --ignore-scripts @scope/pi-agent@1.3.0\n"
-        "if ! npm install -g --ignore-scripts @scope/dsh@0.2.2-rc.5; then\n"
+    text = _workflow_with_runs(
+        "npm install -g --ignore-scripts @scope/pi-agent@1.3.0",
+        "if ! npm install --ignore-scripts -g @scope/dsh@0.2.2-rc.5; then\n  echo no\nfi",
+        "npm i -g @scope/other@2.0.0 @scope/extra@3.1.4",
+        "# npm install -g --ignore-scripts @scope/gone@9.9.9\nnpm install -g @scope/plain@4.0.0",
     )
     assert workflow_install_pins(text) == {
         "@scope/pi-agent": "1.3.0",
         "@scope/dsh": "0.2.2-rc.5",
+        "@scope/other": "2.0.0",
+        "@scope/extra": "3.1.4",
+        "@scope/plain": "4.0.0",
     }
 
 
 def test_a_substituted_install_version_is_not_a_pin() -> None:
-    text = 'npm install -g --ignore-scripts @scope/name@"$VERSION"\n'
-    with pytest.raises(RuntimeError, match="not a literal version"):
+    text = _workflow_with_runs('npm install -g --ignore-scripts @scope/name@"$VERSION"')
+    line = _line_containing(text, "$VERSION")
+    with pytest.raises(RuntimeError, match=rf"line {line}:.*not a literal version"):
+        workflow_install_pins(text)
+
+
+def test_a_matrix_install_version_is_not_a_pin() -> None:
+    text = _workflow_with_runs(
+        "npm install -g --ignore-scripts @scope/name@${{matrix.version}}"
+    )
+    line = _line_containing(text, "matrix.version")
+    with pytest.raises(RuntimeError, match=rf"line {line}:.*not a literal version"):
         workflow_install_pins(text)
 
 
 def test_a_workflow_without_pins_fails() -> None:
     with pytest.raises(RuntimeError, match="no pinned packages"):
         workflow_install_pins("name: Installed runtime tests\n")
+
+
+def test_a_commented_pin_line_is_not_an_install() -> None:
+    text = workflow_text().replace(
+        "run: npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.3.0",
+        'run: "# npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.3.0"',
+    )
+    assert "@earendil-works/pi-coding-agent" not in workflow_install_pins(text)
+    problems = pin_disagreements(text, load_installed())
+    assert (
+        "pi CI package @earendil-works/pi-coding-agent is not installed by the workflow"
+        in problems
+    )
+
+
+def test_reordered_flags_on_another_version_fail() -> None:
+    text = _with_extra_step(
+        "npm install --ignore-scripts -g @earendil-works/pi-coding-agent@9.9.9"
+    )
+    line = _line_containing(text, "@earendil-works/pi-coding-agent@9.9.9")
+    with pytest.raises(
+        RuntimeError, match=rf"line {line}:.*different versions.*9\.9\.9"
+    ):
+        pin_disagreements(text, load_installed())
+
+
+def test_an_npm_i_global_install_is_not_silent() -> None:
+    text = _with_extra_step("npm i -g --ignore-scripts @scope/other@2.0.0")
+    line = _line_containing(text, "@scope/other@2.0.0")
+    problems = pin_disagreements(text, load_installed())
+    assert f"line {line}: @scope/other@2.0.0 is not a baseline ci package" in problems
+
+
+def test_an_install_without_ignore_scripts_is_not_silent() -> None:
+    text = _with_extra_step("npm install -g @earendil-works/pi-coding-agent@9.9.9")
+    line = _line_containing(text, "@earendil-works/pi-coding-agent@9.9.9")
+    with pytest.raises(
+        RuntimeError, match=rf"line {line}:.*different versions.*9\.9\.9"
+    ):
+        pin_disagreements(text, load_installed())
+
+
+def test_two_packages_on_one_command_are_both_checked() -> None:
+    text = workflow_text().replace(
+        "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.3.0",
+        "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.3.0 @scope/extra@1.0.0",
+    )
+    line = _line_containing(text, "@scope/extra@1.0.0")
+    problems = pin_disagreements(text, load_installed())
+    assert f"line {line}: @scope/extra@1.0.0 is not a baseline ci package" in problems
+
+
+def test_an_unscoped_global_install_fails() -> None:
+    text = workflow_text().replace(
+        "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.3.0",
+        "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.3.0 left-pad@1.0.0",
+    )
+    line = _line_containing(text, "left-pad@1.0.0")
+    problems = pin_disagreements(text, load_installed())
+    assert f"line {line}: left-pad@1.0.0 is not a baseline ci package" in problems
+
+
+def test_the_ci_baseline_switch_is_the_installed_test_step() -> None:
+    text = workflow_text().replace("      LOOPER_INSTALLED_BASELINE: ci\n", "")
+    needle = "      - name: Install Pi's pinned compatibility target\n        run:"
+    if needle not in text:
+        raise AssertionError(needle)
+    text = text.replace(
+        needle,
+        "      - name: Install Pi's pinned compatibility target\n"
+        "        env:\n"
+        "          LOOPER_INSTALLED_BASELINE: ci\n"
+        "        run:",
+        1,
+    )
+    assert selects_ci_baseline(text) is False
+    assert pin_disagreements(text, load_installed()) == [
+        "installed workflow does not select the ci baseline on the installed-test step"
+    ]
 
 
 def test_an_unknown_installed_baseline_environment_fails() -> None:
@@ -428,3 +551,47 @@ def test_refresh_keeps_the_ci_pin_record() -> None:
     assert updated["version"] == "9.9.9"
     assert updated["ci"] == previous["ci"]
     assert "ci" not in preserve_ci({}, {"command": "pi", "version": "1", "exit_code": 0})
+
+
+def test_refresh_keeps_ci_when_it_rewrites_the_recorded_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rewriting an installed version keeps that runtime's ci pin."""
+    from tests.runtime_inventory import refresh as inventory_refresh
+
+    previous = {
+        "pi": {
+            "command": "pi",
+            "version": "1.5.2",
+            "exit_code": 0,
+            "ci": {
+                "package": "@earendil-works/pi-coding-agent",
+                "version": "1.3.0",
+            },
+        }
+    }
+    target = tmp_path / "installed.json"
+    monkeypatch.setattr(inventory_refresh, "load_installed", lambda: previous)
+    monkeypatch.setattr(inventory_refresh, "INSTALLED_BASELINE", target)
+    monkeypatch.setattr(
+        inventory_refresh,
+        "installed_executable",
+        lambda name: "pi" if name == "pi" else None,
+    )
+
+    def fake_capture(
+        root: Path, runtime: str, probe_executable: str | None = None
+    ) -> dict[str, object]:
+        assert runtime == "pi"
+        assert probe_executable == "pi"
+        return {
+            "launch_desktop_names": [],
+            "installed_probe": {"exit_code": 0, "version": "9.9.9"},
+        }
+
+    monkeypatch.setattr(inventory_refresh, "capture", fake_capture)
+    inventory_refresh.main()
+    written = json.loads(target.read_text(encoding="utf-8"))
+    assert written["pi"]["version"] == "9.9.9"
+    assert written["pi"]["exit_code"] == 0
+    assert written["pi"]["ci"] == previous["pi"]["ci"]
