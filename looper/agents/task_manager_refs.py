@@ -52,7 +52,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import git_safe, safe_read, task_manager_safety
+from . import git_safe, ref_links, safe_read, task_manager_safety
 from ..db import task_manager_refs as store
 
 if TYPE_CHECKING:
@@ -405,6 +405,17 @@ def _refused(exc: git_safe.RepositoryRefused):
     return Refused(RefuseReason.WORKSPACE, str(exc))
 
 
+# For ``ref_unchecked``, by cause: what is wrong with the place, and what makes it conform.
+_UNCHECKED_TEXT = {
+    ref_links.Cause.UNREADABLE: ("无法列出、打开或读取", "让它可以正常读取（或删掉）"),
+    ref_links.Cause.TOO_DEEP: (f"目录层数超过 {ref_links.MAX_DEPTH}", "删掉它"),
+    ref_links.Cause.TABLE_LIST: ("不是 git 写出的 reftable table list（不超过 64 KiB 的普通文件，每行是同目录下的一个文件名）",
+                                 "恢复这个列表"),
+    ref_links.Cause.COMMONDIR: ("它没有（不经任何符号链接地）指向持有这个 linked worktree 条目的 git 目录",
+                                "把内容改成 git 写的 ../.. "),
+}
+
+
 async def _refuse_ref_storage(task_id: str, exc: git_safe.RepositoryRefused, *, phase: str, after_turn: bool,
                               message_id: str | None):
     """The refusal of a turn for the repository's git directory (``git_safe.REF_REASONS``), listed in "needs you". Names
@@ -428,8 +439,9 @@ async def _refuse_ref_storage(task_id: str, exc: git_safe.RepositoryRefused, *, 
         problem = f"任务目录仓库的配置里有不被接受的仓库格式扩展或取值：{exc.path}。"
         fix = "从仓库配置里删掉它（或改成被接受的值）后再发消息。"
     else:
-        problem = f"任务目录仓库的 git 目录无法完整检查：{exc.path}。"
-        fix = "让这个位置可以正常读取（或删掉）后再发消息。"
+        why, fix = _UNCHECKED_TEXT[exc.cause]
+        problem = f"任务目录仓库的 git 目录里有一处不被接受：{exc.path}，{why}。"
+        fix = f"{fix}后再发消息。"
     effect = ("这是本轮结束后发现的：本轮的改动汇总和分支报告没有生成，请自己检查。" if after_turn
               else "这一轮没有开始。")
     try:

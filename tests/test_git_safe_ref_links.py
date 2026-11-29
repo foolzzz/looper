@@ -993,13 +993,13 @@ def test_a_commondir_that_names_this_repository_passes(tmp_path, ref_format, con
     assert safe(tmp_path / "wt", "worktree", "list").returncode == 0
 
 
-@pytest.mark.parametrize("shape", ["missing", "empty", "no-such-place", "other-directory", "own-entry", "nul",
+@pytest.mark.parametrize("shape", ["blank-line", "no-such-place", "other-directory", "own-entry", "nul",
                                    "too-large", "too-long-a-name", "through-a-link", "directory", "fifo",
                                    "unreadable"])
 def test_a_commondir_that_does_not_name_this_repository_is_refused(tmp_path, shape):
     directory, _, secret = _commondir_repositories(tmp_path, "files")
     commondir = directory / ".git" / "worktrees" / "wt" / "commondir"
-    contents = {"empty": b"", "no-such-place": b"../../nowhere\n", "other-directory": b"../../refs\n",
+    contents = {"blank-line": b"\n", "no-such-place": b"../../nowhere\n", "other-directory": b"../../refs\n",
                 "own-entry": b".\n", "nul": b"../..\0elsewhere\n",
                 "too-large": b"../.." + b"\n" * ref_links._REF_LIMIT,  # names this repository, but is not read whole
                 "too-long-a-name": b"x" * 2000 + b"\n"}
@@ -1014,8 +1014,7 @@ def test_a_commondir_that_does_not_name_this_repository_is_refused(tmp_path, sha
         commondir.chmod(0)
     else:
         commondir.unlink()
-        if shape != "missing":
-            commondir.mkdir() if shape == "directory" else os.mkfifo(commondir)
+        commondir.mkdir() if shape == "directory" else os.mkfifo(commondir)
     _commondir_refused(lambda: safe(directory, "worktree", "list", "--porcelain"), secret)
     git_safe._walked.clear()
     _commondir_refused(lambda: git_safe.check_repository(directory), secret)
@@ -1042,6 +1041,273 @@ def test_the_commondir_of_a_submodules_worktree_names_the_submodules_repository(
         git_safe.check_repository(repo)
     assert (refused.value.reason, refused.value.path) == (
         "ref_unchecked", ".git/modules/module/worktrees/mwt/commondir")
+
+
+# --- What git leaves behind for a moment while it writes ---
+
+
+def _accepted(directory: Path) -> None:
+    """Both looks, the check before a command that reads other worktrees and the full walk, refuse nothing."""
+    assert ref_links.check(directory / ".git", ".git", worktree_heads=True) is None
+    assert ref_links.check(directory / ".git", ".git", worktree_heads=True, log_tree=True) is None
+    assert ref_links.find(directory / ".git", ".git") is None
+    git_safe._walked[str(directory / ".git")] = None
+    git_safe.check_repository(directory, args=("worktree", "list"))
+    git_safe.check_repository(directory)
+
+
+@pytest.mark.parametrize("ref_format", ["files", "reftable"])
+@pytest.mark.parametrize("state", ["no-commondir", "empty-commondir", "directory-only", "no-files-yet"])
+def test_a_worktree_entry_being_added_or_removed_is_accepted(tmp_path, ref_format, state):
+    directory, _, _ = _commondir_repositories(tmp_path, ref_format)
+    entry = directory / ".git" / "worktrees" / "wt"
+    if state == "no-commondir":
+        (entry / "commondir").unlink()
+        listed = plain(directory, "worktree", "list", "--porcelain")  # control: git still lists the worktrees
+        assert str(tmp_path / "wt") in listed
+    elif state == "empty-commondir":
+        (entry / "commondir").write_bytes(b"")
+        with pytest.raises(subprocess.CalledProcessError):  # control: git reads nothing through it and fails
+            plain(directory, "worktree", "list", "--porcelain")
+    else:
+        shutil.rmtree(entry)
+        entry.mkdir()
+        if state == "no-files-yet":
+            (entry / "locked").write_text("initializing\n")
+            (entry / "gitdir").write_text(f"{tmp_path / 'wt' / '.git'}\n")
+    _accepted(directory)
+
+
+def _entry_without_commondir(tmp_path: Path, ref_format: str = "files") -> tuple[Path, Path]:
+    directory, _, _ = _commondir_repositories(tmp_path, ref_format)
+    entry = directory / ".git" / "worktrees" / "wt"
+    (entry / "commondir").unlink()
+    return directory, entry
+
+
+@pytest.mark.parametrize("place, reason", [
+    ("packed-refs", "ref_symlink"), ("refs/heads/x", "ref_symlink"), ("refs/remotes/o/x", "ref_symlink"),
+    ("packed-refs", "ref_hardlink"), ("refs/heads/x", "ref_hardlink"), ("refs/heads/x", "ref_symref_target"),
+])
+def test_an_entry_without_commondir_is_checked_as_the_common_directory(tmp_path, place, reason):
+    directory, entry = _entry_without_commondir(tmp_path)
+    _accepted(directory)  # control: clean, it passes
+    planted = entry / place
+    if reason == "ref_symlink":
+        link(planted, tmp_path / "outside")
+    else:
+        planted.parent.mkdir(parents=True, exist_ok=True)
+        if reason == "ref_hardlink":
+            os.link(_outside_marker(directory), planted)
+        else:
+            planted.write_text("ref: refs/tags/v1\n")
+    refused_at = f".git/worktrees/wt/{place}"
+    found = ref_links.check(directory / ".git", ".git", worktree_heads=True)
+    assert found == ref_links.Finding(refused_at, ref_links.Kind(reason))
+    git_safe._walked[str(directory / ".git")] = None  # the fixed check
+    with pytest.raises(git_safe.RepositoryRefused) as refused:
+        safe(directory, "worktree", "list", "--porcelain")
+    assert (refused.value.reason, refused.value.path) == (reason, refused_at)
+    assert ref_links.find(directory / ".git", ".git") is not None
+
+
+@pytest.mark.parametrize("shape", ["nested-table", "linked-table", "linked-reftable"])
+def test_an_entry_without_commondir_has_its_reftable_checked(tmp_path, shape):
+    directory, entry = _entry_without_commondir(tmp_path, "reftable")
+    _accepted(directory)
+    tables = entry / "reftable"
+    if shape == "nested-table":
+        (tables / "tables.list").write_text("../escape.ref\n")
+        expected = ref_links.Finding(".git/worktrees/wt/reftable/tables.list", ref_links.Kind.UNCHECKED)
+    elif shape == "linked-table":
+        link(tables / "tables.list", tmp_path / "outside")
+        expected = ref_links.Finding(".git/worktrees/wt/reftable/tables.list", ref_links.Kind.SYMLINK)
+    else:
+        link(tables, tmp_path / "outside")
+        expected = ref_links.Finding(".git/worktrees/wt/reftable", ref_links.Kind.SYMLINK)
+    assert ref_links.check(directory / ".git", ".git", worktree_heads=True) == expected
+
+
+def test_an_entry_that_names_this_repository_may_lose_its_directory_while_it_is_read(tmp_path, monkeypatch):
+    directory, _, _ = _commondir_repositories(tmp_path, "files")
+    entry = directory / ".git" / "worktrees" / "wt"
+    real = ref_links._read
+
+    def removed_after_reading(name, parent, path, *args, **kwargs):
+        data = real(name, parent, path, *args, **kwargs)
+        if name == "commondir" and entry.exists():
+            shutil.rmtree(entry)
+        return data
+
+    monkeypatch.setattr(ref_links, "_read", removed_after_reading)
+    for look in (lambda: ref_links.check(directory / ".git", ".git", worktree_heads=True),
+                 lambda: ref_links.find(directory / ".git", ".git")):
+        assert look() is None and not entry.exists()
+        plain(directory, "worktree", "add", "-q", "-f", str(tmp_path / f"again{len(list(tmp_path.iterdir()))}"),
+              "shared")
+        added = next((directory / ".git" / "worktrees").iterdir())
+        added.rename(entry)
+
+
+@pytest.mark.parametrize("becomes", ["a-file", "nothing"])
+@pytest.mark.parametrize("look", ["check", "find"])
+def test_a_ref_directory_replaced_while_it_is_walked_is_accepted(tmp_path, monkeypatch, becomes, look):
+    """``refs/heads/a/b`` deleted and ``refs/heads/a`` made a branch, between the listing and the open."""
+    directory = tmp_path / "repo"
+    plain(tmp_path, "init", "-q", "-b", "main", str(directory))
+    plain(directory, "commit", "-q", "--allow-empty", "-m", "a")
+    plain(directory, "branch", "a/b")
+    real = ref_links._enter
+    done = []
+
+    def replaced_first(name, parent, path):
+        if name == "a" and path.endswith("refs/heads/a") and not done:
+            done.append(path)
+            plain(directory, "update-ref", "-d", "refs/heads/a/b")
+            if becomes == "a-file":
+                plain(directory, "branch", "a")
+        return real(name, parent, path)
+
+    monkeypatch.setattr(ref_links, "_enter", replaced_first)
+    assert getattr(ref_links, look)(directory / ".git", ".git") is None and done
+
+
+@pytest.mark.parametrize("look", ["check", "find"])
+def test_a_file_replaced_by_a_ref_directory_before_it_is_opened_is_walked(tmp_path, monkeypatch, look):
+    """The other direction: what the one open finds is what is judged, here a directory with a link in it."""
+    directory = tmp_path / "repo"
+    plain(tmp_path, "init", "-q", "-b", "main", str(directory))
+    plain(directory, "commit", "-q", "--allow-empty", "-m", "a")
+    target = directory / ".git" / "refs" / "heads" / "a"
+    target.mkdir()
+    real = ref_links.safe_read._open
+    opened = []
+
+    def was_a_file(name, flags, parent=None):
+        if name == "a" and not opened:
+            opened.append(name)
+            target.rmdir()
+            target.write_text("0" * 40 + "\n")
+            descriptor = real(name, flags, parent)  # opened while it is a file
+            target.unlink()
+            target.mkdir()
+            return descriptor
+        return real(name, flags, parent)
+
+    monkeypatch.setattr(ref_links.safe_read, "_open", was_a_file)
+    assert getattr(ref_links, look)(directory / ".git", ".git") is None and opened
+
+
+def test_a_directory_removed_after_it_is_opened_holds_nothing(tmp_path, monkeypatch):
+    directory = tmp_path / "repo"
+    plain(tmp_path, "init", "-q", "-b", "main", str(directory))
+    plain(directory, "commit", "-q", "--allow-empty", "-m", "a")
+    (directory / ".git" / "refs" / "heads" / "gone").mkdir()
+    real = ref_links.os.scandir
+    seen = []
+
+    def removed(target):
+        try:
+            (directory / ".git" / "refs" / "heads" / "gone").rmdir()
+        except FileNotFoundError:
+            pass
+        else:
+            seen.append(target)
+            raise FileNotFoundError  # how some systems list a removed directory; others list it as empty
+        return real(target)
+
+    monkeypatch.setattr(ref_links.os, "scandir", removed)
+    assert ref_links.find(directory / ".git", ".git") is None and seen
+
+
+def test_a_reflog_directory_that_became_a_file_names_no_reflog(tmp_path, monkeypatch):
+    directory = tmp_path / "repo"
+    plain(tmp_path, "init", "-q", "-b", "main", str(directory))
+    plain(directory, "commit", "-q", "--allow-empty", "-m", "a")
+    plain(directory, "branch", "a/b")
+    logs = directory / ".git" / "logs" / "refs" / "heads"
+    real = ref_links.os.stat
+    seen = []
+
+    def replaced_after(path, *args, **kwargs):
+        found = real(path, *args, **kwargs)
+        if path == "refs/heads/a" and not seen:  # the directory was seen; now it is the file of branch ``a``
+            seen.append(path)
+            shutil.rmtree(logs / "a")
+            (logs / "a").write_text("")
+        return found
+
+    monkeypatch.setattr(ref_links.os, "stat", replaced_after)
+    assert ref_links.check(directory / ".git", ".git", reflogs=("refs/heads/a/b",)) is None and seen
+
+
+def test_a_table_list_that_appears_after_the_open_failed_is_accepted(tmp_path, monkeypatch):
+    directory = tmp_path / "repo"
+    _reftable(directory)
+    tables = directory / ".git" / "reftable" / "tables.list"
+    content = tables.read_bytes()
+    real = ref_links._read
+    seen = []
+
+    def absent_then_written(name, parent, path, *args, **kwargs):
+        if name != "tables.list" or seen:
+            return real(name, parent, path, *args, **kwargs)
+        tables.unlink()
+        data = real(name, parent, path, *args, **kwargs)
+        tables.write_bytes(content)
+        seen.append(path)
+        return data
+
+    monkeypatch.setattr(ref_links, "_read", absent_then_written)
+    assert ref_links.check(directory / ".git", ".git") is None and seen
+
+
+@pytest.mark.parametrize("state", ["empty-lock", "written-lock", "packed-refs-lock", "loose-ref-packed-away",
+                                   "empty-head"])
+def test_the_lock_files_and_gaps_of_a_ref_update_are_accepted(tmp_path, state):
+    directory = tmp_path / "repo"
+    plain(tmp_path, "init", "-q", "-b", "main", str(directory))
+    plain(directory, "commit", "-q", "--allow-empty", "-m", "a")
+    plain(directory, "worktree", "add", "-q", "--detach", str(tmp_path / "wt"), "HEAD")
+    git_dir = directory / ".git"
+    (git_dir / "refs" / "remotes" / "origin").mkdir(parents=True)
+    if state == "empty-lock":
+        for place in ("refs/remotes/origin/HEAD.lock", "refs/heads/main.lock", "HEAD.lock"):
+            (git_dir / place).write_bytes(b"")
+    elif state == "written-lock":
+        (git_dir / "refs" / "remotes" / "origin" / "HEAD.lock").write_text("ref: refs/remotes/origin/main\n")
+    elif state == "packed-refs-lock":
+        (git_dir / "packed-refs.lock").write_text("# pack-refs with: peeled fully-peeled sorted \n")
+        (git_dir / "packed-refs.new").write_bytes(b"")
+    elif state == "loose-ref-packed-away":
+        plain(directory, "pack-refs", "--all", "--prune")
+        assert not (git_dir / "refs" / "heads" / "main").exists()
+    else:
+        (git_dir / "worktrees" / "wt" / "HEAD").write_bytes(b"")
+    _accepted(directory)
+
+
+@pytest.mark.parametrize("cause, says", [("commondir", "does not name the git directory that holds"),
+                                         ("table_list", "not a reftable table list")])
+def test_a_refusal_says_which_place_does_not_conform_and_why(tmp_path, cause, says):
+    directory, other, _ = _commondir_repositories(tmp_path, "reftable")
+    if cause == "commondir":
+        place = ".git/worktrees/wt/commondir"
+        (directory / place).write_text(f"{other / '.git'}\n")
+    else:
+        place = ".git/worktrees/wt/reftable/tables.list"
+        (directory / place).write_text("sub/x.ref\n")
+    other_word = "commondir" if cause == "table_list" else "table list"
+    with pytest.raises(git_safe.RepositoryRefused) as refused:
+        git_safe.check_repository(directory)
+    messages = [str(refused.value), asyncio.run(worker._git_dir_refusal(directory))]
+    assert (refused.value.path, refused.value.cause) == (place, cause)
+    for message in messages:
+        assert place in message and says in message and other_word not in message.replace(place, ""), message
+    turn = asyncio.run(task_manager_refs._refuse_ref_storage(
+        "task", refused.value, phase="turn", after_turn=False, message_id=None))
+    why = task_manager_refs._UNCHECKED_TEXT[refused.value.cause][0]
+    assert place in str(turn) and why in str(turn)
 
 
 def _hard_link(repo: Path, place: str) -> None:

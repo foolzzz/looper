@@ -145,18 +145,21 @@ class RepositoryRefused(subprocess.SubprocessError):
     ``ref_symlink`` or ``ref_hardlink`` (the git directory holds a symbolic or a hard link at a place
     ``ref_links`` checks), ``ref_symref_target`` (a ``HEAD`` or a ref under ``refs/heads`` there names something else
     than a branch, or another symbolic ref points outside ``refs`` and the root refs), ``ref_unchecked`` (such a
-    place could not be looked at, or a reftable table list or a linked worktree's ``commondir`` is not accepted) or
+    place could not be looked at, or a reftable table list or a linked worktree's ``commondir`` is not accepted;
+    ``cause`` says which, a ``ref_links.Cause``) or
     ``repository_extension`` (the repository's configuration sets an extension, or a
     value of one, that is not on the accepted list).
     For the ``ref_`` reasons, ``path`` names the place (``.git/refs/heads/x``), never what a link or a symbolic ref
     points at; for ``repository_extension`` it is the key (``extensions.refstorage``), never its value.
     """
 
-    def __init__(self, reason: str, directory: str | Path, detail: str, *, path: str | None = None):
+    def __init__(self, reason: str, directory: str | Path, detail: str, *, path: str | None = None,
+                 cause: ref_links.Cause | None = None):
         super().__init__(f"git is not run in {directory}: {detail}")
         self.reason = reason
         self.directory = str(directory)
         self.path = path
+        self.cause = cause
 
 
 @dataclass(frozen=True)
@@ -537,16 +540,29 @@ _REF_DETAILS = {
     ref_links.Kind.SYMREF_TARGET: "is a symbolic ref Looper does not accept: HEAD and the refs under refs/heads/ may "
                                   "only name a branch (refs/heads/), any other only a name under refs/ or a root ref "
                                   "(point it at a branch, or remove it)",
-    ref_links.Kind.UNCHECKED: "could not be checked (a reftable table list must also be readable and name only files "
-                              "in its own directory, and a linked worktree's commondir must exist and name this "
-                              "repository's git directory, as git writes it: ../..)",
+}
+
+
+# For ``ref_unchecked``, by cause: what is wrong with the place, and what makes it conform.
+UNCHECKED_DETAILS = {
+    ref_links.Cause.UNREADABLE: ("it cannot be listed, opened or read", "make it readable, or remove it"),
+    ref_links.Cause.TOO_DEEP: (f"it lies more than {ref_links.MAX_DEPTH} directories deep", "remove it"),
+    ref_links.Cause.TABLE_LIST: ("it is not a reftable table list as git writes one: a file of at most 64 KiB whose "
+                                 "every line names a file in the same directory", "restore the list"),
+    ref_links.Cause.COMMONDIR: ("it does not name the git directory that holds this linked worktree's entry, through "
+                                "no symbolic link", "write ../.. in it, as git does"),
 }
 
 
 def _raise_for(directory: str | Path, finding: ref_links.Finding | None) -> None:
     if finding is not None:
-        raise RepositoryRefused(finding.kind.value, directory, f"{finding.path} {_REF_DETAILS[finding.kind]}",
-                                path=finding.path)
+        if finding.cause is None:
+            detail = _REF_DETAILS[finding.kind]
+        else:
+            why, fix = UNCHECKED_DETAILS[finding.cause]
+            detail = f"could not be accepted: {why} ({fix})"
+        raise RepositoryRefused(finding.kind.value, directory, f"{finding.path} {detail}", path=finding.path,
+                                cause=finding.cause)
 
 
 def _reads_worktree_heads(args: Sequence[str]) -> bool:

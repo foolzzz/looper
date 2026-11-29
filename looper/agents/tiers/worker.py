@@ -346,8 +346,6 @@ _REF_PROBLEMS = {
     "ref_symlink": ("holds a symbolic link at", "Replace it with a real file or directory"),
     "ref_hardlink": ("holds a hard-linked file at", "Replace it with a copy of its own"),
     "ref_symref_target": ("holds a symbolic ref Looper does not accept at", "Point it at a branch or remove it"),
-    "ref_unchecked": ("could not be checked at",
-                      "Replace it with a real file or directory (a linked worktree's commondir holds ../..)"),
     "repository_extension": ("is configured with a repository format extension or value Looper does not accept:",
                              "Remove it from the repository's configuration or give it an accepted value"),
 }
@@ -364,8 +362,13 @@ async def _git_dir_refusal(work_dir: str | Path) -> str | None:
         await git_safe.check_repository_async(work_dir)
     except git_safe.RepositoryRefused as exc:
         if exc.reason in git_safe.REF_REASONS:
-            found, fix = _REF_PROBLEMS[exc.reason]
-            return f"Looper does not run git in the work directory: its git directory {found} {exc.path}. {fix}, then retry."
+            if exc.cause is None:
+                found, fix = _REF_PROBLEMS[exc.reason]
+                problem = f"{found} {exc.path}. {fix}"
+            else:
+                why, fix = git_safe.UNCHECKED_DETAILS[exc.cause]
+                problem = f"could not be accepted at {exc.path}: {why}. To fix it, {fix}"
+            return f"Looper does not run git in the work directory: its git directory {problem}, then retry."
     except Exception:
         logger.warning("could not check the work directory's git directory", exc_info=True)
     return None

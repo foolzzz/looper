@@ -18,9 +18,14 @@ reaches nothing below the directory's top level, whose entries are looked at for
 whole is refused too.
 
 git reads another worktree's refs through ``worktrees/<id>/commondir``: it takes the refs that worktree shares (the
-``refs`` tree and ``packed-refs``, or the repository's tables) from the directory the file names. So that file must
-name the directory holding the entry, through no symbolic link; an entry without it is refused as well. The
-current worktree's own common directory is ``git_safe``'s to judge.
+``refs`` tree and ``packed-refs``, or the repository's tables) from the directory the file names. So a file with
+content must name the directory holding the entry, through no symbolic link. ``git worktree add`` and ``remove``
+leave an entry for a moment without the file, or with an empty one. Without it git takes the shared refs from the
+entry itself, so the entry is checked as that directory; from an empty one git reads nothing and fails. The current
+worktree's own common directory is ``git_safe``'s to judge.
+
+git rewrites these directories while they are looked at: a name that is gone holds nothing, and what a name is, is
+taken from one open or one stat of it.
 
 Two looks at one git directory:
 
@@ -32,7 +37,7 @@ Two looks at one git directory:
   for a symbolic ref's target, and ``reftable``'s table list for the names in it; with ``worktree_heads``, each linked
   worktree's ``commondir`` for the directory it names and its ``HEAD`` too, and (where a reftable repository keeps
   that worktree's real ``HEAD``) its ``reftable`` entry, the files at that directory's top level and the names in its
-  table list.
+  table list; for an entry whose ``commondir`` is missing or empty, its ``packed-refs`` and whole ``refs`` tree too.
 * ``find``, the full walk: ``HEAD``, the root refs (``ORIG_HEAD``, ``MERGE_HEAD``, ...), ``packed-refs``, the whole
   ``refs``, ``logs`` and ``reftable`` trees, and the same places of each linked worktree under ``worktrees``, with the
   root refs and the files under ``refs`` read for their targets, each ``reftable``'s table list for its names and
@@ -58,7 +63,7 @@ import re
 import stat
 import unicodedata
 from collections.abc import Collection, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
@@ -97,18 +102,31 @@ class Kind(StrEnum):
     UNCHECKED = "ref_unchecked"
 
 
+class Cause(StrEnum):
+    """Why a place is ``Kind.UNCHECKED``."""
+
+    UNREADABLE = "unreadable"  # it cannot be listed, opened or read
+    TOO_DEEP = "too_deep"  # more than ``MAX_DEPTH`` directories down
+    TABLE_LIST = "table_list"  # a reftable table list that is not one git writes
+    COMMONDIR = "commondir"  # a linked worktree's ``commondir`` that does not name the repository holding it
+
+
 @dataclass(frozen=True)
 class Finding:
-    """``path`` names the place inside the repository (``.git/refs/heads/x``), escaped and bounded."""
+    """``path`` names the place inside the repository (``.git/refs/heads/x``), escaped and bounded; ``cause`` is set
+    for ``Kind.UNCHECKED``."""
 
     path: str
     kind: Kind
+    cause: Cause | None = field(default=None, compare=False)
 
 
 class _Found(Exception):
-    def __init__(self, path: str, kind: Kind = Kind.SYMLINK) -> None:
+    def __init__(self, path: str, kind: Kind = Kind.SYMLINK, cause: Cause | None = None) -> None:
         super().__init__(path)
-        self.path, self.kind = path, kind
+        if kind is Kind.UNCHECKED and cause is None:
+            cause = Cause.UNREADABLE
+        self.path, self.kind, self.cause = path, kind, cause
 
 
 def printable(path: str) -> str:
@@ -119,7 +137,9 @@ def printable(path: str) -> str:
 
 
 def _open_directory(name: str, parent: int | None) -> int:
-    return safe_read._open(name, os.O_DIRECTORY, parent)
+    """Open ``name``, to be entered if it turns out to be a directory: never through a link, never waiting for a
+    FIFO's writer."""
+    return safe_read._open(name, os.O_NONBLOCK, parent)
 
 
 def _mode(name: str, parent: int, path: str) -> int | None:
@@ -133,20 +153,24 @@ def _mode(name: str, parent: int, path: str) -> int | None:
 
 
 def _enter(name: str, parent: int | None, path: str) -> int | None:
-    """A descriptor of the directory ``name``; None when it is gone or is an ordinary file."""
+    """A descriptor of the directory ``name``; None when it is gone or is no directory. One open decides both: git
+    replaces a ref's file with a directory, and back, while this runs."""
     try:
-        return _open_directory(name, parent)
-    except safe_read._LeftTheBoundary:  # a link, or not a directory
-        mode = _mode(name, parent, path)
-        if mode is not None and stat.S_ISLNK(mode):
-            raise _Found(path) from None
-        if mode is not None and stat.S_ISDIR(mode):  # it changed twice under us
-            raise _Found(path, Kind.UNCHECKED) from None
-        return None
-    except FileNotFoundError:
+        descriptor = _open_directory(name, parent)
+    except safe_read._LeftTheBoundary:
+        raise _Found(path) from None
+    except (FileNotFoundError, NotADirectoryError):
         return None
     except OSError:
         raise _Found(path, Kind.UNCHECKED) from None
+    try:
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            return descriptor
+    except OSError:
+        os.close(descriptor)
+        raise _Found(path, Kind.UNCHECKED) from None
+    os.close(descriptor)
+    return None
 
 
 def _entries(directory: int, path: str) -> tuple[list[str], list[str], list[os.DirEntry]]:
@@ -161,6 +185,8 @@ def _entries(directory: int, path: str) -> tuple[list[str], list[str], list[os.D
                     directories.append(entry.name)
                 elif entry.is_file(follow_symlinks=False):
                     files.append(entry)
+    except FileNotFoundError:  # removed since it was opened: git finds nothing in it either
+        pass
     except OSError:
         raise _Found(path, Kind.UNCHECKED) from None
     return links, directories, files
@@ -170,7 +196,7 @@ def _refuse_hard_link(name: str, parent: int, path: str) -> None:
     """Refuse ``name`` when it is a regular file with another hard link, or a symbolic link."""
     try:
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):  # nothing has that name
         return
     except OSError:
         raise _Found(path, Kind.UNCHECKED) from None
@@ -180,9 +206,11 @@ def _refuse_hard_link(name: str, parent: int, path: str) -> None:
         raise _Found(path, Kind.HARD_LINK)
 
 
-def _read(name: str, parent: int | None, path: str, limit: int = _REF_LIMIT) -> bytes | None:
+def _read(name: str, parent: int | None, path: str, limit: int = _REF_LIMIT, *,
+          must_be_file: Cause | None = None) -> bytes | None:
     """Up to ``limit + 1`` bytes of the regular file ``name``, refused when it is a link or has another hard
-    link; None when there is no such regular file."""
+    link; None when there is no such regular file. With ``must_be_file``, anything else at that name is refused for
+    that cause, and None says there is nothing."""
     try:
         descriptor = safe_read._open(name, os.O_NONBLOCK, parent)
     except safe_read._LeftTheBoundary:
@@ -194,6 +222,8 @@ def _read(name: str, parent: int | None, path: str, limit: int = _REF_LIMIT) -> 
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
+            if must_be_file is not None:
+                raise _Found(path, Kind.UNCHECKED, must_be_file)
             return None
         if info.st_nlink > 1:
             raise _Found(path, Kind.HARD_LINK)
@@ -241,10 +271,8 @@ def _table_list(tables: int, path: str) -> None:
     """Refuse the table list of the reftable directory ``tables`` (named ``path``) unless it is read whole and every
     line is a plain file name (see the module); a directory without one passes."""
     path = f"{path}/tables.list"
-    data = _read("tables.list", tables, path, _TABLE_LIST_LIMIT)
+    data = _read("tables.list", tables, path, _TABLE_LIST_LIMIT, must_be_file=Cause.TABLE_LIST)
     if data is None:
-        if _mode("tables.list", tables, path) is not None:  # there, but no file to read
-            raise _Found(path, Kind.UNCHECKED)
         return
     lines = data.split(b"\n")
     if lines[-1] == b"":  # after the last line's end, or an empty list
@@ -252,7 +280,7 @@ def _table_list(tables: int, path: str) -> None:
     # A NUL ends the name git sees, so a line holding one is not the name checked here.
     if len(data) > _TABLE_LIST_LIMIT or any(
             line in (b"", b".", b"..") or b"/" in line or b"\0" in line for line in lines):
-        raise _Found(path, Kind.UNCHECKED)
+        raise _Found(path, Kind.UNCHECKED, Cause.TABLE_LIST)
 
 
 def _names_directory(base: str, name: str, directory: int) -> bool:
@@ -271,16 +299,23 @@ def _names_directory(base: str, name: str, directory: int) -> bool:
         return False
 
 
-def _commondir(entry: int, entry_dir: str, common: int, path: str) -> None:
-    """Refuse the ``commondir`` of the linked worktree entry open as ``entry`` (the directory ``entry_dir``), named
-    ``path``, unless it is a regular file, read whole, that names the directory open as ``common``, the one holding
-    the entry: git takes the refs that worktree shares from the directory it names (without the file, from the
-    entry itself). Read as git reads it: line ends at the end dropped, a relative name from the entry."""
-    data = _read("commondir", entry, path)
+def _commondir(entry: int, entry_dir: str, common: int, path: str) -> bool:
+    """Judge the ``commondir`` of the linked worktree entry open as ``entry`` (the directory ``entry_dir``), named
+    ``path``; True when it is missing or empty, so that no directory is named (see the module). With content it must
+    be a regular file, read whole, that names the directory open as ``common``, the one holding the entry. Read as
+    git reads it: line ends at the end dropped, a relative name from the entry. ``../..``, what git writes, names
+    that directory by where the entry was opened, also once the entry is being removed."""
+    data = _read("commondir", entry, path, must_be_file=Cause.COMMONDIR)
+    if not data:
+        return True
+    name = data.rstrip(b"\r\n")
     # A NUL ends the name git sees.
-    if (data is None or len(data) > _REF_LIMIT or b"\0" in data
-            or not _names_directory(entry_dir, os.fsdecode(data.rstrip(b"\r\n")), common)):
-        raise _Found(path, Kind.UNCHECKED)
+    if len(data) <= _REF_LIMIT and b"\0" not in data:
+        if not name.startswith(b"/") and [part for part in name.split(b"/") if part not in (b"", b".")] == [b"..", b".."]:
+            return False
+        if _names_directory(entry_dir, os.fsdecode(name), common):
+            return False
+    raise _Found(path, Kind.UNCHECKED, Cause.COMMONDIR)
 
 
 def _tree(directory: int, path: str, depth: int, *, refs: bool, branches: bool = False) -> None:
@@ -297,7 +332,7 @@ def _tree(directory: int, path: str, depth: int, *, refs: bool, branches: bool =
     for name in directories:
         below = f"{path}/{name}"
         if depth >= MAX_DEPTH:
-            raise _Found(below, Kind.UNCHECKED)
+            raise _Found(below, Kind.UNCHECKED, Cause.TOO_DEEP)
         child = _enter(name, directory, below)
         if child is None:
             continue
@@ -366,7 +401,7 @@ def find(git_dir: str | Path, label: str) -> Finding | None:
         finally:
             os.close(directory)
     except _Found as found:
-        return Finding(printable(found.path), found.kind)
+        return Finding(printable(found.path), found.kind, found.cause)
     return None
 
 
@@ -402,7 +437,7 @@ def _reflog(logs: int, name: str, path: str) -> None:
         below = "/".join(parts[:end])
         try:
             mode = os.stat(below, dir_fd=logs, follow_symlinks=False).st_mode
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):  # a directory on the way is gone, or a file by now
             return
         except OSError as exc:
             if exc.errno == errno.ENAMETOOLONG:
@@ -413,6 +448,15 @@ def _reflog(logs: int, name: str, path: str) -> None:
         if not stat.S_ISDIR(mode):
             _refuse_hard_link(below, logs, f"{path}/{below}")
             return
+
+
+def _shared_refs(entry: int, path: str) -> None:
+    """The refs git takes from a linked worktree's entry that names no common directory: its ``packed-refs`` and its
+    ``refs`` tree. (The caller looks at its ``reftable``.)"""
+    _refuse_hard_link("packed-refs", entry, f"{path}/packed-refs")
+    with _below("refs", entry, f"{path}/refs") as tree:
+        if tree is not None:
+            _tree(tree, f"{path}/refs", 1, refs=True)
 
 
 def _fixed(directory: int, git_dir: str, path: str, log_tree: bool, reflogs: Collection[str],
@@ -440,8 +484,9 @@ def _fixed(directory: int, git_dir: str, path: str, log_tree: bool, reflogs: Col
                 with _below(entry, worktrees, f"{path}/worktrees/{entry}") as linked:
                     if linked is None:
                         continue
-                    _commondir(linked, os.path.join(git_dir, "worktrees", entry), directory,
-                               f"{path}/worktrees/{entry}/commondir")
+                    if _commondir(linked, os.path.join(git_dir, "worktrees", entry), directory,
+                                  f"{path}/worktrees/{entry}/commondir"):
+                        _shared_refs(linked, f"{path}/worktrees/{entry}")
                     _top_ref_file("HEAD", linked, f"{path}/worktrees/{entry}/HEAD")
                     # In a reftable repository the file is a stub: the HEAD git reads is in the tables this
                     # directory's list names.
@@ -476,7 +521,7 @@ def check(git_dir: str | Path, label: str, *, log_tree: bool = False, reflogs: C
             if directory is not None:
                 _fixed(directory, str(git_dir), label, log_tree, reflogs, worktree_heads)
     except _Found as found:
-        return Finding(printable(found.path), found.kind)
+        return Finding(printable(found.path), found.kind, found.cause)
     return None
 
 
