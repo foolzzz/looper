@@ -1,5 +1,6 @@
 """The on-disk and boot contract of a process holding one agent run."""
 
+import asyncio
 import json
 import os
 from enum import StrEnum
@@ -72,6 +73,11 @@ def read_json(path) -> dict | None:
         return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
+
+
+async def read_json_off_loop(path) -> dict | None:
+    # Same read as read_json. A missing, unreadable, or non-object file is still None.
+    return await asyncio.to_thread(read_json, path)
 
 
 BOOT = "import sys; sys.path.insert(0, sys.argv[1]); from looper.agents.keeper.__main__ import main; sys.exit(main(sys.argv[2:]))"

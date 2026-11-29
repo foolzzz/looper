@@ -300,9 +300,9 @@ class KeptRun:
     @classmethod
     async def attach(cls, run_dir, *, runtime, launch, epoch, on_stale, label):
         run_dir = Path(run_dir)
-        manifest = keeper.read_json(run_dir / keeper.MANIFEST)
-        state = keeper.read_json(run_dir / keeper.STATE)
-        detach = keeper.read_json(run_dir / keeper.DETACH)
+        manifest = await keeper.read_json_off_loop(run_dir / keeper.MANIFEST)
+        state = await keeper.read_json_off_loop(run_dir / keeper.STATE)
+        detach = await keeper.read_json_off_loop(run_dir / keeper.DETACH)
         try:
             if manifest is None or state is None or detach is None:
                 raise ValueError("missing or invalid keeper files")
@@ -349,7 +349,7 @@ class KeptRun:
                     await run._client.connect(run_dir / keeper.SOCKET)
                 except (ConnectionError, OSError):
                     # The keeper can finish normally between the state read and connect.
-                    latest = keeper.read_json(run_dir / keeper.STATE)
+                    latest = await keeper.read_json_off_loop(run_dir / keeper.STATE)
                     if not latest or latest.get("state") != keeper.KeeperState.EXITED:
                         raise
                     state, child_state = latest, keeper.KeeperState.EXITED
@@ -432,7 +432,7 @@ class KeptRun:
             while True:
                 self._check_launch()
                 if self._keeper_process.returncode is not None:
-                    state = keeper.read_json(self.run_dir / keeper.STATE) or {}
+                    state = await keeper.read_json_off_loop(self.run_dir / keeper.STATE) or {}
                     raise RunStartError(state.get("error") or "keeper exited before connecting")
                 try:
                     await self._client.connect(self.run_dir / keeper.SOCKET, timeout=0.1)
@@ -461,7 +461,7 @@ class KeptRun:
             message = str(exc)
             if created and isinstance(exc, KeeperGone):
                 # A failed spawn can close an already connected socket before initialize replies.
-                state = keeper.read_json(self.run_dir / keeper.STATE) or {}
+                state = await keeper.read_json_off_loop(self.run_dir / keeper.STATE) or {}
                 message = state.get("error") or message
             if created:
                 await asyncio.to_thread(self.release)
@@ -514,11 +514,11 @@ class KeptRun:
     async def _end_orphan(self):
         if self.state in (KeptRunState.FENCED, KeptRunState.DETACHED):
             return
-        state = keeper.read_json(self.run_dir / keeper.STATE) or {}
+        state = await keeper.read_json_off_loop(self.run_dir / keeper.STATE) or {}
         if state.get("child_pid") and state.get("child_started"):
             await proc_tree.end_orphan(state["child_pid"], state["child_started"], label=self._label)
             path = self._runtime_root / proc_tree.RECORDS_DIR / f"{state['child_pid']}.json"
-            record = keeper.read_json(path) or {}
+            record = await keeper.read_json_off_loop(path) or {}
             if record.get("started") == state["child_started"]:
                 path.unlink(missing_ok=True)
 

@@ -1277,7 +1277,7 @@ class WorkerPool:
     async def _end_candidate(self, candidate: kept_dirs.Candidate, reason: str, *, resume: bool = False) -> None:
         if proc_tree.spawns_fenced():
             raise RuntimeError("the control plane is fenced; candidate left for its next owner")
-        record = kept_dirs.KeeperRecord.read(candidate.run_dir / keeper.STATE)
+        record = await asyncio.to_thread(kept_dirs.KeeperRecord.read, candidate.run_dir / keeper.STATE)
         if record is None:
             raise OSError("cannot identify the candidate keeper")
         if (self._keeper is not None and record.controller_epoch is not None
@@ -1387,7 +1387,7 @@ class WorkerPool:
     async def adopt_dir(self, run_dir: Path, *, expect: RunHold, seat: Seat | None = None) -> AdoptResult:
         """Resume a held run's consumer; callers must establish the step's hold first."""
         run_dir = Path(run_dir)
-        manifest = keeper.read_json(run_dir / keeper.MANIFEST) or {}
+        manifest = await keeper.read_json_off_loop(run_dir / keeper.MANIFEST) or {}
         record_id, handle = manifest.get("record_id"), None
         run_id = run_dir.name
         try:
@@ -1518,8 +1518,10 @@ class WorkerPool:
             if handle is not None:
                 await handle.end()
             if run_dir.exists():
-                record = kept_dirs.KeeperRecord.read(run_dir / keeper.STATE) or kept_dirs._recover(
-                    run_dir, self._runtime_root / proc_tree.RECORDS_DIR)
+                record = await asyncio.to_thread(kept_dirs.KeeperRecord.read, run_dir / keeper.STATE)
+                if record is None:
+                    record = await asyncio.to_thread(
+                        kept_dirs._recover, run_dir, self._runtime_root / proc_tree.RECORDS_DIR)
                 if record is None:
                     raise OSError("cannot identify the unadopted keeper")
                 if (self._keeper is not None and record.controller_epoch is not None
@@ -1530,7 +1532,7 @@ class WorkerPool:
                 await kept_dirs.end_keeper(record, run_dir)
             if proc_tree.spawns_fenced():
                 return False
-            current = kept_dirs.KeeperRecord.read(run_dir / keeper.STATE)
+            current = await asyncio.to_thread(kept_dirs.KeeperRecord.read, run_dir / keeper.STATE)
             if (self._keeper is not None and current is not None and current.controller_epoch is not None
                     and current.controller_epoch > self._keeper.epoch):
                 return False
