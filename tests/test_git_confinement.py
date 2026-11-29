@@ -200,6 +200,27 @@ def test_the_server_reports_a_recorded_vault_or_checkout(world, caplog):
     assert len(messages) == 2 and "vault" in messages[0] and "checkout" in messages[1]
 
 
+@pytest.mark.parametrize("roots", [None, []])
+def test_with_nothing_recorded_the_report_reads_nothing(roots, monkeypatch):
+    async def read():
+        pytest.fail("the vault setting was read")
+
+    monkeypatch.setattr(task_manager_dirs, "unconfined_places", read)
+    git_confinement.set_roots(roots)
+    asyncio.run(git_confinement.report_unconfined())
+
+
+def test_a_report_that_cannot_read_does_not_stop_the_server(world, monkeypatch, caplog):
+    async def read():
+        raise RuntimeError("no pool")
+
+    monkeypatch.setattr(task_manager_dirs, "unconfined_places", read)
+    record(make_repo(world / "project"))
+    with caplog.at_level("WARNING", logger="looper.agents.git_confinement"):
+        asyncio.run(git_confinement.report_unconfined())
+    assert "cannot compare" in caplog.records[-1].getMessage()
+
+
 # --- Optional filters ---
 
 

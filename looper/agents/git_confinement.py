@@ -165,6 +165,20 @@ def report_overlaps(places: Iterable[tuple[Any, str | Path]]) -> None:
                            "confined. Check its .git directory (config, hooks, attributes)", kind.value, place, found)
 
 
+async def report_unconfined() -> None:
+    """At server start: ``report_overlaps`` for the vault and Looper's checkout. With nothing recorded nothing is
+    read, and a failed read is only logged."""
+    if not _roots:
+        return
+    from . import task_manager_dirs
+
+    try:
+        await asyncio.to_thread(report_overlaps, await task_manager_dirs.unconfined_places())
+    except Exception:
+        logger.warning("cannot compare the record of direct sessions with the vault and Looper's checkout",
+                       exc_info=True)
+
+
 async def load_profile_denies(runtime_root: Path, config_file: Path | None = None, *, pool: Any = None) -> None:
     """Deny Looper's git what a direct session would be denied under any Agent Profile's or settings layer's
     environment, before this process runs git for a project."""
