@@ -18,6 +18,27 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.46] - 2026-11-28
+
+Frozen at `d7b909b6a` (the merge of [#1931](https://github.com/foolzzz/looper/pull/1931)): everything merged to main after v2.15.45's freeze `946876e38`, up to that commit. Tag this release PR's own head after merge if main has moved beyond the freeze. The release body is [docs/releases/v2.15.46.md](docs/releases/v2.15.46.md). No database migration and no dependency change. Read Before you upgrade in the release body first.
+
+### Security
+
+- **`looper profile show` and the Claude Code SessionStart hook share only profile entries marked `[share:: hook]`** ([#1822](https://github.com/foolzzz/looper/pull/1822)). Until an entry is marked, the hook injects nothing, `profile show` prints nothing and `looper claude-code status` reports the profile as not answering; the Manager's profile is unchanged.
+- **Failed git commands in task repositories are reported with fixed reason codes** instead of git's output ([#1915](https://github.com/foolzzz/looper/pull/1915)); upgrade recommended.
+
+### Changed
+
+- **Task Manager, off by default:** the fixed instructions name only controls that exist ([#1839](https://github.com/foolzzz/looper/pull/1839)); the direct session is told its tools and sandbox and reads the task directory's instruction files as untrusted text ([#1868](https://github.com/foolzzz/looper/pull/1868)); each direct launch has a private temporary directory and cannot write the shared ones, with the new refusal `private_tmpdir_unusable` ([#1923](https://github.com/foolzzz/looper/pull/1923)). A resident direct session restarts once after the upgrade.
+
+### Fixed
+
+- **Stops cancel a dropped cancellation again and wait** ([#1914](https://github.com/foolzzz/looper/pull/1914)): every 1 s, or 5 s where processes are ended. A task already being cancelled first gets that interval and is cancelled again if it is still cleaning up after it, so a longer cleanup is still interrupted.
+
+### Internal
+
+- The task Manager evaluation's `operator-login` credential mode ([#1911](https://github.com/foolzzz/looper/pull/1911)); tests and plan sync with no product change ([#1912](https://github.com/foolzzz/looper/pull/1912), [#1917](https://github.com/foolzzz/looper/pull/1917), [#1918](https://github.com/foolzzz/looper/pull/1918), [#1921](https://github.com/foolzzz/looper/pull/1921), [#1925](https://github.com/foolzzz/looper/pull/1925)).
+
 ## [2.15.45] - 2026-11-27
 
 Frozen at `946876e38` (the merge of [#1905](https://github.com/foolzzz/looper/pull/1905)): everything merged to main after v2.15.44's freeze `448632f1f`, up to that commit. Tag this release PR's own head after merge if main has moved beyond the freeze. The release body is [docs/releases/v2.15.45.md](docs/releases/v2.15.45.md). Startup adds three migrations: `task_manager_sandbox_policy` (2160), `manager_action_sender` (2170) and `task_manager_refs` (2180). No runtime dependency changes. The task Manager changes apply only while `tasks.conversations.manager_answers` is on; read Before you upgrade in the release body first.
