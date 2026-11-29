@@ -22,7 +22,11 @@
   "dsh": {
     "command": "dsh",
     "version": "0.2.2-rc.1",
-    "exit_code": 0
+    "exit_code": 0,
+    "ci": {
+      "package": "@deepseek-ai/dsh",
+      "version": "0.2.2-rc.5"
+    }
   },
   "grok": {
     "command": "grok",
@@ -37,6 +41,10 @@
   "pi": {
     "command": "pi",
     "version": "1.5.2",
-    "exit_code": 0
+    "exit_code": 0,
+    "ci": {
+      "package": "@earendil-works/pi-coding-agent",
+      "version": "1.3.0"
+    }
   }
 }

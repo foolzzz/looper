@@ -11,6 +11,7 @@ import json
 import tempfile
 from pathlib import Path
 
+from tests.runtime_inventory.ci_pins import preserve_ci
 from tests.runtime_inventory.harness import (
     INSTALLED_BASELINE,
     capture,
@@ -44,11 +45,14 @@ def main() -> None:
             continue
         if len(version) > 4000:
             raise SystemExit(f"{runtime} version output is too long to record")
-        current[runtime] = {
-            "command": command,
-            "version": version,
-            "exit_code": probe["exit_code"],
-        }
+        current[runtime] = preserve_ci(
+            current.get(runtime, {}),
+            {
+                "command": command,
+                "version": version,
+                "exit_code": probe["exit_code"],
+            },
+        )
         print(f"recorded {runtime}")
     ordered = {key: current[key] for key in sorted(current)}
     INSTALLED_BASELINE.write_text(

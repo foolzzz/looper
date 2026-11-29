@@ -31,6 +31,7 @@ jobs:
     env:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       LOOPER_TEST_INSTALLED_DSH: '1'
+      LOOPER_INSTALLED_BASELINE: ci
     steps:
       - name: Increase PostgreSQL lock capacity
         run: |

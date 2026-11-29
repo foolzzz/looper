@@ -17,6 +17,14 @@ import pytest
 
 from looper.agents.ops.session_tools import TOOLS as SESSION_TOOLS
 from looper.agents.session_tools_settings import KEY as SESSION_TOOLS_KEY
+from tests.runtime_inventory.ci_pins import (
+    baseline_environment,
+    mismatch_message,
+    pin_disagreements,
+    preserve_ci,
+    workflow_install_pins,
+    workflow_text,
+)
 from tests.runtime_inventory.desktop_mcp_standin import TOOL_NAME
 from tests.runtime_inventory.harness import (
     DESKTOP_TOOL_NAMES,
@@ -307,7 +315,11 @@ def test_a_session_standin_is_not_an_installed_cli(
 def test_an_installed_cli_matches_the_baseline_and_a_missing_one_skips(
     runtime: str, tmp_path: Path
 ) -> None:
-    """A skip is not a pass. A non-zero exit fails. A version change fails until refresh."""
+    """A skip is not a pass. A non-zero exit fails. A version change fails.
+
+    The CI job expects the workflow install pin. Any other run expects the
+    baseline ``version`` until ``python -m tests.runtime_inventory.refresh``.
+    """
     name = _CLI[runtime]
     executable = installed_executable(name)
     if executable is None:
@@ -324,18 +336,95 @@ def test_an_installed_cli_matches_the_baseline_and_a_missing_one_skips(
             f"installed: {name} version output is not a public version string; "
             "a skip is not a pass"
         )
-    expected = load_installed().get(runtime)
-    if (
-        not isinstance(expected, dict)
-        or probe["version"] != expected.get("version")
-        or probe["exit_code"] != expected.get("exit_code")
-    ):
-        previous = None if not isinstance(expected, dict) else expected.get("version")
-        pytest.fail(
-            f"{runtime} version changed from {previous!r} to {probe['version']!r} "
-            f"(exit {probe['exit_code']}). The installed check fails until the baseline "
-            "is refreshed: python -m tests.runtime_inventory.refresh"
-        )
+    message = mismatch_message(
+        runtime,
+        probe["version"],
+        int(probe["exit_code"]),
+        load_installed().get(runtime),
+    )
+    if message:
+        pytest.fail(message)
     contract = {key: value for key, value in fresh.items() if key != "installed_probe"}
     assert contract == load_baseline(runtime)
     assert digest(contract) == digest(load_baseline(runtime))
+
+
+def test_workflow_pins_agree_with_the_installed_baseline() -> None:
+    """A workflow pin bump without the baseline record fails outside the nightly job."""
+    assert pin_disagreements(workflow_text(), load_installed()) == []
+
+
+def test_an_install_line_is_a_package_pin() -> None:
+    text = (
+        "run: npm install -g --ignore-scripts @scope/pi-agent@1.3.0\n"
+        "if ! npm install -g --ignore-scripts @scope/dsh@0.2.2-rc.5; then\n"
+    )
+    assert workflow_install_pins(text) == {
+        "@scope/pi-agent": "1.3.0",
+        "@scope/dsh": "0.2.2-rc.5",
+    }
+
+
+def test_a_substituted_install_version_is_not_a_pin() -> None:
+    text = 'npm install -g --ignore-scripts @scope/name@"$VERSION"\n'
+    with pytest.raises(RuntimeError, match="not a literal version"):
+        workflow_install_pins(text)
+
+
+def test_a_workflow_without_pins_fails() -> None:
+    with pytest.raises(RuntimeError, match="no pinned packages"):
+        workflow_install_pins("name: Installed runtime tests\n")
+
+
+def test_an_unknown_installed_baseline_environment_fails() -> None:
+    with pytest.raises(RuntimeError, match="LOOPER_INSTALLED_BASELINE"):
+        baseline_environment("prod")
+
+
+def test_ci_expects_the_workflow_pin_and_local_expects_the_recorded_version() -> None:
+    baseline = load_installed()
+    pins = workflow_install_pins(workflow_text())
+    checked = 0
+    for runtime, record in baseline.items():
+        ci = record.get("ci") if isinstance(record, dict) else None
+        if not isinstance(ci, dict):
+            continue
+        checked += 1
+        local = record["version"]
+        pin = pins[ci["package"]]
+        assert (
+            mismatch_message(
+                runtime, local, 0, record, environment="local", pins=pins
+            )
+            is None
+        )
+        assert (
+            mismatch_message(runtime, pin, 0, record, environment="ci", pins=pins)
+            is None
+        )
+        assert mismatch_message(
+            runtime, "not-the-recorded-version", 0, record, environment="local", pins=pins
+        )
+        assert mismatch_message(
+            runtime, "not-the-recorded-version", 0, record, environment="ci", pins=pins
+        )
+        assert mismatch_message(
+            runtime, pin, 1, record, environment="ci", pins=pins
+        )
+    assert checked == 2
+
+
+def test_refresh_keeps_the_ci_pin_record() -> None:
+    previous = {
+        "command": "pi",
+        "version": "1.5.2",
+        "exit_code": 0,
+        "ci": {"package": "@scope/pi-agent", "version": "1.3.0"},
+    }
+    updated = preserve_ci(
+        previous,
+        {"command": "pi", "version": "9.9.9", "exit_code": 0},
+    )
+    assert updated["version"] == "9.9.9"
+    assert updated["ci"] == previous["ci"]
+    assert "ci" not in preserve_ci({}, {"command": "pi", "version": "1", "exit_code": 0})
