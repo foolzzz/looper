@@ -366,7 +366,8 @@ def test_one_command_routes_the_plan_and_reports_incomplete_runs(monkeypatch, tm
     monkeypatch.setattr(profile, "run", run)
     assert cli.main(["resident-profile", "--mode", "real", "--claude", "/synthetic/claude",
                      "--reps", "2,1", "--pg-url", "disposable", "--total-cap-usd", "12",
-                     "--sonnet-cap-usd", ".5", "--opus-cap-usd", "1"]) == code
+                     "--sonnet-cap-usd", ".5", "--opus-cap-usd", "1",
+                     "--ledger", str(tmp_path / "spend.jsonl")]) == code
     assert calls[0]["reps"] == (2, 1)
     assert calls[0]["claude_bin"] == "/synthetic/claude"
     assert calls[0]["total_cap_usd"] == 12

@@ -104,7 +104,7 @@ def test_manager_spec_registers_once_per_case_and_only_selects_the_manager(runti
         "dialogs", "--mode", "real", "--pg-url", "unused", "--model", "sonnet",
         "--manager-agent", str(spec_path), "--dialogs", "status,ask_project",
         "--reps", "2", "--jobs", "2", "--out-dir", str(tmp_path),
-        "--case-budget-usd", "1.0", "--total-cap-usd", "4",
+        "--case-budget-usd", "1.0", "--total-cap-usd", "4", "--ledger", str(tmp_path / "spend.jsonl"),
         *(["--max-budget-usd", str(budget)] if budget is not None else []),
     ]) == 0
     result = json.loads(next(tmp_path.glob("*-dialogs-real.json")).read_text())
