@@ -52,11 +52,18 @@ run of that baseline would hide the gap.
 Every capture runs a `--version` probe and stores its version string and
 exit code in `cli_probe`. The installed-CLI check runs a second `--version`
 probe of the real CLI under a throwaway home. `baselines/installed.json`
-records that version string and exit code. A different version fails until
-the baseline is refreshed (`python -m tests.runtime_inventory.refresh`). A
-non-zero exit fails. A desktop tool name in either probe's output turns the
-record red. A missing runtime CLI skips that check. A stand-in the test
-session places on PATH is not an installed CLI, and the check skips it. A
-skip is not a pass. A list attempt that exceeds its deadline fails the test.
-Regenerating a baseline is a manual review: a runtime upgrade that changes
-the launch contract or the installed version turns the comparison red.
+records that version string and exit code. A runtime the installed workflow
+pins also records a `ci` object: the npm package and the version on that
+workflow's install line. The workflow selects those records with
+`LOOPER_INSTALLED_BASELINE=ci`, and the installed check then expects the
+version it just installed. Any other run expects `version`. A different
+local version fails until the baseline is refreshed
+(`python -m tests.runtime_inventory.refresh`); refresh rewrites `version`
+and leaves `ci` in place. A workflow pin that does not match the baseline
+`ci` record fails an ordinary test, before the nightly job. A non-zero exit
+fails. A desktop tool name in either probe's output turns the record red. A
+missing runtime CLI skips that check. A stand-in the test session places on
+PATH is not an installed CLI, and the check skips it. A skip is not a pass.
+A list attempt that exceeds its deadline fails the test. Regenerating a
+baseline is a manual review: a runtime upgrade that changes the launch
+contract or the installed version turns the comparison red.
