@@ -100,6 +100,18 @@ _QUALIFIED_REF = ("refs/tags/", "refs/heads/")
 _ALTERNATES = ("alternates", "http-alternates")
 
 
+class ObjectFormatUnread(Exception):
+    """The repository's object format could not be read, so a revision was not checked.
+
+    This is not "no such name". Callers leave the question open instead of refusing the name, and they do not
+    assume a full object id is 40 hex digits.
+    """
+
+    def __init__(self, directory: str | Path):
+        super().__init__(f"could not read the object format of {directory}")
+        self.directory = str(directory)
+
+
 class RepositoryRefused(subprocess.SubprocessError):
     """Looper will not run git here: the repository's layout or its ``info/attributes`` could run its own code, or
     it borrows another repository's objects.
@@ -695,11 +707,13 @@ def unambiguous_revision(directory: str | Path, name: str) -> str | None:
     qualified ``refs/tags/`` or ``refs/heads/`` input is that same lookup and does not fall through. A shorter
     hex prefix that names one object is that object's full id. The object id is what the caller passes on, not
     the name. None when ``name`` is none of those: the caller refuses it and does not pass the text through.
+    Raises ``ObjectFormatUnread`` when the format cannot be read (git timed out, the repository was refused, or
+    git did not say ``sha1`` or ``sha256``). That is not None, and a full id is not assumed to be 40 hex digits.
     The caller puts ``--end-of-options`` before the result.
     """
     length = object_id_length(directory)
     if length is None:
-        return None
+        raise ObjectFormatUnread(directory)
     if _hex_digits(name, length, length):
         return name
     if name == "HEAD":

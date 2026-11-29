@@ -1003,3 +1003,65 @@ def test_a_commit_id_of_the_wrong_length_is_not_a_file_in_the_git_directory(
         assert asyncio.run(room._refs(seat, (), (foreign,))) == [{"commit": foreign, "resolved": False}]
         assert asyncio.run(room._refs(seat, (), (tip,))) == [{"commit": tip, "resolved": True}]
     assert not any(f"{foreign}^{{commit}}" in args for args in calls)
+
+
+def _unreadable_object_format(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    """Git fails only while reading the object format: a timeout, or a repository it will not open."""
+    from looper.agents import git_safe
+
+    original = git_safe.run
+
+    def run(directory: str | Path, *args: str, **kwargs: Any) -> Any:
+        if "--show-object-format" in args:
+            if kind == "timeout":
+                raise subprocess.TimeoutExpired(["git"], 10)
+            raise git_safe.RepositoryRefused(
+                "attributes_driver", directory, "info/attributes assigns a filter, diff or merge driver")
+        return original(directory, *args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", run)
+
+
+@pytest.mark.parametrize("kind", ["timeout", "refused"])
+def test_an_unreadable_object_format_does_not_mark_a_full_length_id_resolved(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    """A full-length id stays unchecked when the object format cannot be read.
+
+    A missing id is still unresolved once the format can be read. Assuming 40 hex digits would mark the
+    repository's own commit resolved.
+    """
+    repo, _first, tip = _commit_repo(tmp_path)
+    assert len(tip) == 40
+    missing = "ab" * 20
+    other = "cd" * 32
+    assert len(other) == 64
+    seat = Seat("worker@s1", "worker", MemberKind.WORK, work_dir=str(repo))
+    room = RoomService()
+    assert asyncio.run(room._refs(seat, (), (missing,))) == [{"commit": missing, "resolved": False}]
+
+    _unreadable_object_format(monkeypatch, kind)
+    assert asyncio.run(room._refs(seat, (), (tip,))) == [{"commit": tip, "resolved": None}]
+    assert asyncio.run(room._refs(seat, (), (other,))) == [{"commit": other, "resolved": None}]
+
+
+def test_the_object_format_is_read_only_when_a_message_names_commits(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A message that names no commit does not ask git for the object format."""
+    from looper.agents import git_safe
+
+    repo, _first, tip = _commit_repo(tmp_path)
+    calls: list[tuple[Any, ...]] = []
+    original = git_safe.run
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        if "--show-object-format" in args:
+            calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", spy)
+    seat = Seat("worker@s1", "worker", MemberKind.WORK, work_dir=str(repo))
+    room = RoomService()
+    assert asyncio.run(room._refs(seat, ("f",), ())) == [{"file": "f", "work_dir": str(repo)}]
+    assert calls == []
+    assert asyncio.run(room._refs(seat, (), (tip,))) == [{"commit": tip, "resolved": True}]
+    assert calls

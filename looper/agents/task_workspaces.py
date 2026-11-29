@@ -228,16 +228,26 @@ def _base_refused(base: str, toplevel: str) -> str:
     return f"the base {base!r} is not a branch, tag or commit of {toplevel}. {_BASE_ACCEPTED}"
 
 
+def _base_unchecked(base: str, toplevel: str) -> str:
+    return (f"could not check whether the base {base!r} is a branch, tag or commit of {toplevel}: "
+            "the repository's object format could not be read")
+
+
 async def _base_commit(repo: _Repository, base: str) -> str:
     """The commit ``base`` names: a full object id, ``HEAD``, or the object id of a branch or tag.
 
     A short name is never passed to git. Git would read a file of that name in the git directory before the
     branch, so the revision is the unambiguous form (``HEAD`` is the branch it names, or the detached commit;
     a branch or tag is the object id ``show-ref --verify`` prints) and ``--end-of-options`` comes before it.
+    Raises ``TaskWorkspaceError`` when ``base`` is not one of those. A different error, starting with
+    "could not check", is raised when the object format could not be read: git did not say the name is absent.
     """
     if not base:
         return repo.head
-    revision = await asyncio.to_thread(git_safe.unambiguous_revision, repo.toplevel, base)
+    try:
+        revision = await asyncio.to_thread(git_safe.unambiguous_revision, repo.toplevel, base)
+    except git_safe.ObjectFormatUnread:
+        raise TaskWorkspaceError(_base_unchecked(base, repo.toplevel)) from None
     if revision is None:
         raise TaskWorkspaceError(_base_refused(base, repo.toplevel))
     run = await ws._git(repo.toplevel, "rev-parse", "--verify", "-q", "--end-of-options",

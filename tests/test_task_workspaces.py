@@ -714,3 +714,41 @@ def test_head_is_the_checked_out_branch_or_the_detached_commit(
     assert "HEAD^{commit}" not in revisions
     prepare(store, task("task-detached", repo, base="HEAD"), tmp_path / "rt")
     assert git(tmp_path / "rt" / "task-worktrees" / "task-detached", "rev-parse", "HEAD") == tip
+
+
+def _unreadable_object_format(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    """Git fails only while reading the object format: a timeout, or a repository it will not open."""
+    from looper.agents import git_safe
+
+    original = git_safe.run
+
+    def run(directory: str | Path, *args: str, **kwargs: Any) -> Any:
+        if "--show-object-format" in args:
+            if kind == "timeout":
+                raise subprocess.TimeoutExpired(["git"], 10)
+            raise git_safe.RepositoryRefused(
+                "attributes_driver", directory, "info/attributes assigns a filter, diff or merge driver")
+        return original(directory, *args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", run)
+
+
+@pytest.mark.parametrize("kind", ["timeout", "refused"])
+def test_an_unreadable_object_format_is_not_reported_as_a_missing_base(
+        repo: Path, store: Store, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    """When the object format cannot be read, a full-length id is not 'not a branch, tag or commit'.
+
+    A missing id is still that error once the format can be read. Assuming 40 hex digits would accept the
+    repository's own commit.
+    """
+    tip = git(repo, "rev-parse", "HEAD")
+    missing = "ab" * 20
+    other = "cd" * 32
+    with pytest.raises(TaskWorkspaceError, match="is not a branch, tag or commit"):
+        run(tw.check(str(repo), mode=WORKTREE, base=missing))
+
+    _unreadable_object_format(monkeypatch, kind)
+    for base in (tip, other):
+        with pytest.raises(TaskWorkspaceError, match="could not check") as raised:
+            run(tw.check(str(repo), mode=WORKTREE, base=base))
+        assert "is not a branch, tag or commit" not in str(raised.value)

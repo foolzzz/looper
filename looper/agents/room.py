@@ -700,7 +700,7 @@ class RoomService:
         if any(len(ref) > REF_MAX_CHARS for ref in [*files, *commits]):
             raise OpError(ErrorCode.INVALID, f"each reference allows at most {REF_MAX_CHARS} characters")
         length = None
-        if sender.work_dir and Path(sender.work_dir).is_dir():
+        if commits and sender.work_dir and Path(sender.work_dir).is_dir():
             length = await asyncio.to_thread(git_safe.object_id_length, sender.work_dir)
         if bad := next((c for c in commits if not _commit_id(c, length)), None):
             raise OpError(ErrorCode.INVALID, _commit_id_error(bad, length))
@@ -1305,7 +1305,8 @@ def _commit_exists(work_dir: str | None, commit: str) -> bool | None:
     A short hex id is expanded to the one object it names before git sees it. A full id is only the
     repository's object length, so a longer or shorter hex string is not passed through as an object id.
     Passed through as text, git would read a file of that name in the git directory first.
-    ``--end-of-options`` comes before the revision.
+    ``--end-of-options`` comes before the revision. None when the object format cannot be read: that is not
+    the same as a name this repository does not have.
     """
     if not work_dir or not Path(work_dir).is_dir():
         return None
@@ -1315,7 +1316,7 @@ def _commit_exists(work_dir: str | None, commit: str) -> bool | None:
             return False
         done = git_safe.run(work_dir, "cat-file", "-e", "--end-of-options", f"{revision}^{{commit}}",
                             capture_output=True, timeout=GIT_TIMEOUT_SEC, check=False)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, git_safe.ObjectFormatUnread):
         return None
     return done.returncode == 0
 
