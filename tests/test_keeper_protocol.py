@@ -1557,6 +1557,40 @@ def test_the_client_fails_every_pending_request_when_the_keeper_disappears() -> 
     exercise(check())
 
 
+@pytest.mark.parametrize("method", ["stdin_close", "stdin_write", "end"])
+def test_a_write_after_the_keeper_closed_still_delivers_what_had_arrived(launch, method) -> None:
+    body = """\
+import pathlib, sys, time
+while not pathlib.Path('leave').exists():
+    time.sleep(0.02)
+print('last words', flush=True)
+sys.exit(7)
+"""
+
+    async def check():
+        run = launch(body)
+        client, events, _ = await connected(run)
+        closing = []
+        client.on_closing = lambda stdout, stderr: closing.append((stdout, stderr))
+        try:
+            await client.subscribe(Stream.STDOUT, 0)
+            (run.cwd / "leave").touch()
+            # The loop is late: the keeper finishes and closes before anything is read.
+            run.process.wait(timeout=20)
+            args = (b"late", 0) if method == "stdin_write" else ()
+            with pytest.raises(KeeperGone):
+                await getattr(client, method)(*args)
+            await asyncio.wait_for(events.closed.wait(), 5)
+            assert events.exited == [(7, None)]
+            assert events.data[Stream.STDOUT] == b"last words\n"
+            assert closing == [(11, 0)]
+            assert events.order[-1] == "closed"
+        finally:
+            await client.close()
+
+    exercise(check())
+
+
 def test_a_slow_stdin_reader_does_not_delay_acknowledgement(launch) -> None:
     async def check():
         run = launch("""\

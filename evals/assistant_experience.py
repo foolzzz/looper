@@ -26,6 +26,8 @@ from zoneinfo import ZoneInfo
 
 from evals import lark_group as lark
 from evals.prompt_regression import runner
+from evals.prompt_regression import spend as spending
+from evals.prompt_regression.spend import SpendScope
 from evals.prompt_regression.assistant_metrics import online_metrics
 
 SCHEMA = 'looper-assistant-experience/v1'
@@ -498,8 +500,10 @@ def scripted_reply(case: Case, w: Window, failing: bool) -> str:
 
 
 class Session:
-    def __init__(self, args: argparse.Namespace, case: Case, stand_in: Any, failing: bool, cap: float | None):
+    def __init__(self, args: argparse.Namespace, case: Case, stand_in: Any, failing: bool, cap: float | None,
+                 scope: SpendScope | None = None):
         self.args, self.case, self.stand_in, self.failing, self.cap = args, case, stand_in, failing, cap
+        self.scope = scope
         self.secret = ''.join(secrets.choice(string.ascii_lowercase) for _ in range(8))
 
     def world(self, stand_in: Any, world: dict[str, Any]) -> dict[str, Any]:
@@ -513,7 +517,7 @@ class Session:
         self.scenarios = root / 'scenarios.json'
         self.scenarios.write_text('{"manager": {}}')
         runner.install_claude(bin_dir, mode='fake' if self.args.fake else 'real', scenarios=self.scenarios,
-                              real_claude=self.args.claude, max_budget_usd=self.cap)
+                              real_claude=self.args.claude, max_budget_usd=self.cap, spend=self.scope)
 
     def run(self, api: Any, database_url: str, world_file: Path, log: Path, world: dict[str, Any], work: Path) -> dict[str, Any]:
         import asyncpg
@@ -776,7 +780,8 @@ def main() -> int:
     parser.add_argument('--categories', default=','.join(Category))
     parser.add_argument('--cases')
     parser.add_argument('--case-budget-usd', type=float)
-    parser.add_argument('--total-cap-usd', type=float)
+    parser.add_argument('--total-cap-usd', type=float, help='real mode: the approved amount')
+    parser.add_argument('--ledger', type=Path, help='real mode: required; the one spend ledger of the approval')
     parser.add_argument('--baseline', type=Path)
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--ack-max-ms', type=int, default=2000)
@@ -822,13 +827,28 @@ def main() -> int:
     args.port = 0
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
+    ledger = None
+    if not args.fake:
+        try:
+            ledger = spending.open_ledger(args.ledger, args.total_cap_usd)
+            spending.preflight(ledger, [args.manager_model, args.model], args.case_budget_usd if args.jobs > 1 else None)
+        except spending.BudgetRefusal as exc:
+            parser.error(str(exc))
+
     def once(case: Case, rep: int, cap_left: float | None) -> dict[str, Any]:
         caps = [v for v in (cap_left, args.case_budget_usd) if v is not None]
         cap = min(caps) if caps else None
+        scope = None if ledger is None else SpendScope.open(ledger, case.id, rep, args.manager_model or args.model)
         with tempfile.TemporaryDirectory(prefix='looper-assistant-') as tmp:
             started = time.monotonic()
             positive = lark.run_once(args, stand_in, Path(tmp) / 'pass', 'direct',
-                                     session=Session(args, case, stand_in, False, cap))
+                                     session=Session(args, case, stand_in, False, cap, scope))
+            if scope is not None:  # the case's server has stopped
+                if refusal := scope.refusal():
+                    positive.update(stopped_by_cap=True, error=refusal, passed=False)
+                unclean = (positive.get('error') or positive.get('stopped_by_cap')
+                           or positive.get('checks', {}).get('reply_received') is not None)  # a turn left unanswered
+                scope.settle(positive.get('cost_usd'), 'error' if unclean else 'pass')
             positive['seconds'] = round(time.monotonic() - started, 2)
             if args.fake:
                 negative = lark.run_once(args, stand_in, Path(tmp) / 'fail', 'direct',

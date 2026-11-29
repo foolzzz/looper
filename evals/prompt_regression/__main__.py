@@ -11,6 +11,7 @@ from typing import Any
 from looper import env
 
 from . import compare, dialogs, resident_profile, runner
+from . import spend as spending
 
 
 def _reps(text: str) -> int:
@@ -47,6 +48,9 @@ _JOBS_HELP = ("run this many cases at once (default 1: one after another). Rows 
               "case in flight and of this one is within it (--case-budget-usd, the most one case may spend, is "
               "required with --jobs above 1 in real mode; --max-budget-usd caps each Claude call, not a case)")
 _CASE_BUDGET_HELP = "real mode, with --jobs above 1: the most one case may spend, reserved from --total-cap-usd"
+_LEDGER_HELP = ("real mode: required; the spend ledger of this approval. One approval is one ledger file: every run "
+                "of it, whatever its --out-dir, adds to the same total, and --total-cap-usd may not exceed what the "
+                "ledger first recorded")
 _REPS_HELP = ("run each case this many times (default 1), rep 1 of every case first; --total-cap-usd covers them "
               "all. A rerun is a new run: never keep the best of several")
 _BASELINE_HELP = ("compare with this run file, or with the newest earlier run in --out-dir (previous); default: the "
@@ -94,6 +98,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--max-budget-usd", type=float, default=0.25,
                      help="real mode: the cap of every Claude Code run (default 0.25): --max-budget-usd, or the cap "
                           "Looper keeps at the provider's prices with --provider-preset")
+    run.add_argument("--ledger", type=Path, help=_LEDGER_HELP)
     run.add_argument("--total-cap-usd", type=float, default=0.80,
                      help="real mode: stop the run once its tasks have spent this much (default 0.80)")
     run.add_argument("--pg-url", default=env.get("LOOPER_EVAL_DATABASE_URL") or env.get("LOOPER_TEST_DATABASE_URL"),
@@ -152,6 +157,7 @@ def _parser() -> argparse.ArgumentParser:
     talk.add_argument("--jobs", type=_jobs, default=1, help=_JOBS_HELP)
     talk.add_argument("--case-budget-usd", type=_case_budget, help=_CASE_BUDGET_HELP)
     talk.add_argument("--baseline", metavar="RUN.json|previous", help=_BASELINE_HELP)
+    talk.add_argument("--ledger", type=Path, help=_LEDGER_HELP)
     talk.add_argument("--max-budget-usd", type=float, default=0.25, help="real mode: the cap of every run")
     talk.add_argument("--total-cap-usd", type=float, default=0.50,
                       help="real mode: stop once the run has spent this much (default 0.50)")
@@ -172,6 +178,7 @@ def _parser() -> argparse.ArgumentParser:
     profile.add_argument("--mode", choices=("fake", "real"), default="fake")
     profile.add_argument("--claude", help="absolute path to the approved real Claude Code executable")
     profile.add_argument("--reps", default="2,1", help="Sonnet,Opus repetitions (default 2,1; Opus must be 1)")
+    profile.add_argument("--ledger", type=Path, help=_LEDGER_HELP)
     profile.add_argument("--total-cap-usd", type=_case_budget, default=12)
     profile.add_argument("--sonnet-cap-usd", type=_case_budget, default=.5)
     profile.add_argument("--opus-cap-usd", type=_case_budget, default=1)
@@ -217,6 +224,20 @@ def _selected_runtime(args: argparse.Namespace, kind: str) -> str:
     if getattr(args, f"{kind}_cli") and getattr(args, f"{kind}_runner"):
         raise runner.EvalError(f"pass only one of --{kind}-cli and --{kind}-runner")
     return "cli" if getattr(args, f"{kind}_cli") else "runner"
+
+
+def _ledger(args: argparse.Namespace, model: str | None, manager_model: str | None) -> spending.SpendLedger | None:
+    """The real run's ledger. Required unless no agent the flags choose is Claude Code (a run that then starts it
+    anyway has every model call refused)."""
+    specs = [json.loads(path.read_text(encoding="utf-8")) for path in (
+        args.register_agent, getattr(args, "manager_agent", None), getattr(args, "switch_agent", None),
+        getattr(args, "worker_agent", None)) if path]
+    types = runner.planned_runtime_types(
+        specs=specs, agent=args.agent or ("registered" if args.register_agent else None),
+        model=model, manager_model=manager_model)
+    if args.ledger is None and runner.CLAUDE_CODE not in types:
+        return None
+    return spending.open_ledger(args.ledger, args.total_cap_usd)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -273,7 +294,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.mode == "real" and not args.claude:
                 raise ValueError("resident-profile real mode requires an explicit --claude executable")
+            ledger = spending.open_ledger(args.ledger, args.total_cap_usd) if args.mode == "real" else None
             result, path = resident_profile.run(
+                ledger=ledger,
                 mode=args.mode, admin_url=args.pg_url, out_dir=args.out_dir, claude_bin=args.claude,
                 reps=tuple(int(n) for n in args.reps.split(",")), total_cap_usd=args.total_cap_usd,
                 sonnet_cap_usd=args.sonnet_cap_usd, opus_cap_usd=args.opus_cap_usd, timeout=args.timeout)
@@ -290,7 +313,9 @@ def main(argv: list[str] | None = None) -> int:
         real = args.mode == "real"
         provider = runner.ProviderChoice(args.provider_preset, args.agent_model, args.provider_base_url,
                                          env.get(runner.API_KEY_ENV)) if args.provider_preset else None
+        ledger = _ledger(args, args.model, None) if real else None
         result, path = runner.run(
+            ledger=ledger,
             mode=args.mode,
             tasks=selected,
             admin_url=args.pg_url,
@@ -331,7 +356,9 @@ def _dialogs(args: argparse.Namespace) -> int:
     try:
         if args.manager_agent is not None and not real:
             raise runner.EvalError("--manager-agent needs --mode real; the api runtime's fake runs are its own tests")
+        ledger = _ledger(args, args.model, args.manager_model) if real else None
         result, path = dialogs.run(
+            ledger=ledger,
             mode=args.mode, dialogs=dialogs.select(args.dialogs.split(",") if args.dialogs else None),
             admin_url=args.pg_url, out_dir=args.out_dir,
             model=args.model if real and not args.agent and not args.register_agent else None, agent=args.agent,
