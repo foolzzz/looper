@@ -1,8 +1,10 @@
-"""The event-loop thread must not stall while listing bridge files or loading certificates.
+"""The event-loop thread must not list bridge files or load certificates.
 
-A callback is armed before the operation starts, so a synchronous block before
-the coroutine's first await still shows up as a late loop turn. Production
-loop_watch uses a one-second threshold and cannot see this half-second stall.
+For the directory scan, a callback is armed before the operation starts, so a
+synchronous block before the coroutine's first await still shows up as a late
+loop turn. Production loop_watch uses a one-second threshold and cannot see this
+half-second stall. The certificate tests record which thread builds the context,
+so they do not depend on timing.
 
 The static check looks only at direct calls, by name, in the source of
 ``source_service._pass``, ``ProxyControl._health`` and
@@ -18,6 +20,7 @@ import ast
 import asyncio
 import inspect
 import textwrap
+import threading
 import time
 from collections.abc import Awaitable
 from datetime import datetime, timezone
@@ -129,15 +132,14 @@ def test_health_certificate_load_stays_off_the_loop(tmp_path: Path, monkeypatch:
 
     if hasattr(control, "_verify_context"):
         monkeypatch.setattr(control, "_verify_context", None)
-    calls = {"n": 0}
+    builders: list[int] = []
     original = ssl.create_default_context
 
-    def slow_context(*args: Any, **kwargs: Any):
-        calls["n"] += 1
-        time.sleep(_SLOW_S)
+    def recording_context(*args: Any, **kwargs: Any):
+        builders.append(threading.get_ident())
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(ssl, "create_default_context", slow_context)
+    monkeypatch.setattr(ssl, "create_default_context", recording_context)
     owner = control.ProxyControl(tmp_path, "", enabled=True)
     state = {"pid": 1234, "instance": "owned", "start_time": "owned-start", "port": 1}
     (tmp_path / STATE_FILE).parent.mkdir(parents=True)
@@ -147,17 +149,16 @@ def test_health_certificate_load_stays_off_the_loop(tmp_path: Path, monkeypatch:
     async def once() -> None:
         assert await owner._health() is None
 
-    async def measured() -> tuple[float, float, int]:
-        first = await _loop_stall_s(once())
-        loaded = calls["n"]
-        second = await _loop_stall_s(once())
-        return first, second, loaded
+    async def twice() -> tuple[int, int]:
+        await once()
+        loaded = len(builders)
+        await once()
+        return threading.get_ident(), loaded
 
-    first, second, loaded = asyncio.run(measured())
-    assert calls["n"] >= 1
-    assert first < _BOUND_S, f"loop stalled {first:.3f}s loading certificates"
-    assert second < _BOUND_S, f"loop stalled {second:.3f}s on the cached health check"
-    assert calls["n"] == loaded
+    loop_thread, loaded = asyncio.run(twice())
+    assert loaded == 1
+    assert len(builders) == loaded, "the second health check rebuilt the certificate context"
+    assert loop_thread not in builders, "certificates were loaded on the event-loop thread"
 
 
 def test_cache_usage_uses_the_shared_certificate_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -168,15 +169,14 @@ def test_cache_usage_uses_the_shared_certificate_context(tmp_path: Path, monkeyp
     from looper.agents.llmrec import control
 
     monkeypatch.setattr(control, "_verify_context", None)
-    calls = {"n": 0}
+    builders: list[int] = []
     original = ssl.create_default_context
 
-    def slow_context(*args: Any, **kwargs: Any):
-        calls["n"] += 1
-        time.sleep(_SLOW_S)
+    def recording_context(*args: Any, **kwargs: Any):
+        builders.append(threading.get_ident())
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(ssl, "create_default_context", slow_context)
+    monkeypatch.setattr(ssl, "create_default_context", recording_context)
     owner = control.ProxyControl(tmp_path, "", enabled=True)
     state = {"pid": 1234, "instance": "owned", "start_time": "owned-start", "port": 1}
     (tmp_path / STATE_FILE).parent.mkdir(parents=True)
@@ -185,13 +185,14 @@ def test_cache_usage_uses_the_shared_certificate_context(tmp_path: Path, monkeyp
     async def once() -> None:
         assert await owner.cache_reported("route", 1) is None
 
-    async def measured() -> tuple[float, float]:
-        return await _loop_stall_s(once()), await _loop_stall_s(once())
+    async def twice() -> int:
+        await once()
+        await once()
+        return threading.get_ident()
 
-    first, second = asyncio.run(measured())
-    assert first < _BOUND_S, f"loop stalled {first:.3f}s loading certificates"
-    assert second < _BOUND_S, f"loop stalled {second:.3f}s on the second cache usage read"
-    assert calls["n"] == 1
+    loop_thread = asyncio.run(twice())
+    assert len(builders) == 1, "the certificate context was not built exactly once"
+    assert loop_thread not in builders, "certificates were loaded on the event-loop thread"
 
 
 def test_cited_functions_do_not_scan_directories_or_load_certificates() -> None:
