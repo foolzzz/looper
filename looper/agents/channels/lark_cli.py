@@ -435,6 +435,7 @@ async def _joined(process: subprocess.Popen[bytes], timeout: float) -> tuple[byt
 
     ``asyncio.TimeoutError`` when it outlives ``timeout`` (the process is already killed and reaped). A
     cancellation tells that thread to kill and reap it, then waits ``_REAP_SECONDS`` for the thread to finish.
+    A call found to have exited 0 by then returns its output instead of raising the cancellation.
     The same thread owns every ``Popen`` call: ``kill`` from the loop while this thread is in ``communicate``
     is not safe. A reader that ignores the cancellation does not keep the process alive (``_off_loop``).
     """
@@ -453,7 +454,10 @@ async def _joined(process: subprocess.Popen[bytes], timeout: float) -> tuple[byt
     except asyncio.CancelledError:
         cancelled.set()
         await _off_loop(finished.wait, _REAP_SECONDS)
-        raise
+        # A call that already succeeded returns its result: a send nobody records is sent again after a restart.
+        # The cancellation is dropped here, and a stop that is still waiting cancels again (``cancel_and_wait``).
+        if not (box and box[0][0] == "done" and process.returncode == 0):
+            raise
     kind, stdout, stderr = box[0]
     if kind == "timeout":
         raise asyncio.TimeoutError

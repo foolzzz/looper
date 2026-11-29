@@ -509,11 +509,12 @@ def test_a_cancelled_call_leaves_no_lark_cli_behind(tmp_path: Path) -> None:
 
 
 def _cancel_with_next_result(monkeypatch: pytest.MonkeyPatch, task: asyncio.Task[Any],
-                             from_this_thread: Callable[[], bool]) -> list[bool]:
+                             from_this_thread: Callable[[], bool], *, result_ready: bool = True) -> list[bool]:
     """Cancel ``task`` in the same loop callback that hands it a result from a matching ``_off_loop`` thread.
 
-    The result is then set and the cancellation requested before the task runs again. The returned list is non-empty
-    once that has happened.
+    With ``result_ready`` the result is set first and the cancellation requested before the task runs again; without
+    it the cancellation comes first, while the result is not set yet. The returned list is non-empty once that has
+    happened.
     """
     loop = asyncio.get_running_loop()
     threadsafe = loop.call_soon_threadsafe
@@ -523,12 +524,15 @@ def _cancel_with_next_result(monkeypatch: pytest.MonkeyPatch, task: asyncio.Task
         if fired or threading.current_thread().name != "lark-off-loop" or not from_this_thread():
             return threadsafe(callback, *args, **kwargs)
 
-        def result_then_cancel() -> None:
-            callback(*args)
+        def hand_over_and_cancel() -> None:
+            if result_ready:
+                callback(*args)
             fired.append(True)
             task.cancel()
+            if not result_ready:
+                callback(*args)
 
-        return threadsafe(result_then_cancel)
+        return threadsafe(hand_over_and_cancel)
 
     monkeypatch.setattr(loop, "call_soon_threadsafe", hand_over)
     return fired
@@ -568,12 +572,12 @@ def test_a_cancel_arriving_as_the_start_completes_ends_the_call_and_reaps_the_ch
 
 
 @pytest.mark.parametrize("overtaken", [False, True], ids=["result-received", "result-overtaken"])
-def test_a_stop_arriving_as_a_send_finishes_ends_and_records_only_a_received_result(
+def test_a_stop_arriving_as_a_send_finishes_ends_and_records_it_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lark_cli_stand_in: Path, overtaken: bool,
 ) -> None:
-    """A send whose result reached the call is recorded once. Known limit: when the stop's cancellation lands after
-    lark-cli finished but before the call received the result, nothing is recorded and a restart sends it again
-    (without outbound delivery control, the send carries no idempotency key)."""
+    """A send that succeeded is recorded once, whether the stop's cancellation lands after the call received the
+    result or before it did (without outbound delivery control, the send carries no idempotency key, so a replay
+    would be a second message)."""
     joined, take = lark_cli._joined, lark_cli._take
     send_readers: set[int] = set()
 
@@ -611,8 +615,9 @@ def test_a_stop_arriving_as_a_send_finishes_ends_and_records_only_a_received_res
             if overtaken:
                 fired = _cancel_with_next_result(monkeypatch, outbound,
                                                  lambda: threading.get_ident() in send_readers)
-                await asyncio.wait({outbound}, timeout=10)
-                assert fired
+                async with asyncio.timeout(10):
+                    while not fired:
+                        await asyncio.sleep(0.01)
             else:
                 await asyncio.wait_for(sent.wait(), 10)
                 # The call finishes and stop() cancels the outbound loop in the same turn of the event loop.
@@ -626,14 +631,10 @@ def test_a_stop_arriving_as_a_send_finishes_ends_and_records_only_a_received_res
             assert len(sends) == 1 and "--idempotency-key" not in sends[0]
             delivered_log = tmp_path / ".local" / "agent-bus" / "delivered.txt"
             delivered = delivered_log.read_text().splitlines() if delivered_log.exists() else []
-            if overtaken:
-                assert recorded == [] and delivered == []
-                assert [item.message_id for item in bus.journal.undelivered()] == [envelope.message_id]
-                return
             assert recorded == [True]
             assert bus.journal.undelivered() == []  # a restart does not send it again
             assert delivered == [envelope.message_id]
-            if sys.version_info < (3, 12):
+            if not overtaken and sys.version_info < (3, 12):
                 # The send is awaited directly, not through wait_for, so nothing swallows this cancellation.
                 assert outbound.cancelling() == 1
         finally:
@@ -642,6 +643,96 @@ def test_a_stop_arriving_as_a_send_finishes_ends_and_records_only_a_received_res
                     task.cancel()
                     await asyncio.wait({task}, timeout=5)
             await bus.shutdown()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("tracking", [False, True], ids=["bare", "thread-tracking"])
+@pytest.mark.parametrize("route", ["private", "group"])
+@pytest.mark.parametrize("result_ready", [True, False], ids=["result-ready", "result-not-ready"])
+def test_a_send_that_succeeded_as_the_stop_cancelled_it_is_not_replayed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lark_cli_stand_in: Path, result_ready: bool, route: str,
+    tracking: bool,
+) -> None:
+    """lark-cli has exited successfully and the cancellation lands before the call resumes: the delivery is recorded,
+    the stop ends within one repeat of its cancellation, and a restart does not send the message again."""
+    take = lark_cli._take
+    send_readers: set[int] = set()
+    send_children: list[subprocess.Popen[bytes]] = []
+    verb = "+messages-reply" if route == "group" else "+messages-send"
+
+    def reading(process: Any, *args: Any) -> tuple[str, bytes, bytes]:
+        result = take(process, *args)
+        if verb in process.args:
+            send_readers.add(threading.get_ident())
+            send_children.append(process)
+        return result
+
+    async def remember(chat_id: str, thread_id: str) -> None:
+        return None
+
+    def adapter_on(bus: MessageBus, recorded: list[bool]) -> LarkChannelAdapter:
+        adapter = _adapter(tmp_path)
+        if tracking:
+            adapter._transport.inner.on_thread_activity = remember
+        adapter.delivery_observer = recorded.append
+        adapter._bus, adapter._running = bus, True
+        adapter._outbound_task = asyncio.create_task(adapter._outbound_loop())
+        return adapter
+
+    def reply(text: str) -> MessageEnvelope:
+        meta = {"chat_id": "oc_synthetic", **({"reply_to": "om_synthetic"} if route == "group" else {})}
+        return MessageEnvelope.create(
+            source=MANAGER_ADDRESS, target=channel_address("lark"), message_type=MessageType.AGENT_REPLY,
+            payload={"text": text}, metadata={"reply_route": meta})
+
+    def sends() -> list[list[str]]:
+        return [call for call in _calls(lark_cli_stand_in) if verb in call]
+
+    async def main() -> None:
+        monkeypatch.setattr(lark_cli, "_take", reading)
+        bus = MessageBus(runtime_root=tmp_path)
+        envelope = reply("synthetic reply")
+        await bus.publish(envelope)
+        recorded: list[bool] = []
+        adapter = adapter_on(bus, recorded)
+        outbound = adapter._outbound_task
+        fired = _cancel_with_next_result(monkeypatch, outbound, lambda: threading.get_ident() in send_readers,
+                                         result_ready=result_ready)
+        try:
+            async with asyncio.timeout(10):
+                while not fired:
+                    await asyncio.sleep(0.01)
+            stopping = asyncio.create_task(adapter.stop())
+            done, _ = await asyncio.wait({stopping}, timeout=RECANCEL_SEC + 2)
+            assert done, "stop() is still waiting for the outbound loop"
+            stopping.result()
+            assert outbound.done()
+            assert [child.returncode for child in send_children] == [0]  # reaped
+            assert recorded == [True]
+            assert bus.journal.undelivered() == []
+        finally:
+            await adapter.stop()
+            await bus.shutdown()
+
+        # Restart over the same journal. A replay would be queued ahead of the next message.
+        again = MessageBus(runtime_root=tmp_path)
+        recorded = []
+        second = adapter_on(again, recorded)
+        try:
+            await again.start()
+            await again.publish(reply("next synthetic reply"))
+            async with asyncio.timeout(10):
+                while not recorded or again.journal.undelivered():
+                    await asyncio.sleep(0.01)
+        finally:
+            await second.stop()
+            await again.shutdown()
+        assert recorded == [True]
+        assert [call.count("synthetic reply") for call in sends()] == [1, 0]
+        assert all("--idempotency-key" not in call for call in sends())
+        looked_up = any("om_" in arg and "/messages/" in arg for call in _calls(lark_cli_stand_in) for arg in call)
+        assert looked_up or not tracking, _calls(lark_cli_stand_in)
 
     asyncio.run(main())
 
