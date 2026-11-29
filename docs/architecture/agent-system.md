@@ -4580,79 +4580,70 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   the history as stored. Lazy fetches from a promisor remote are off
   (`GIT_NO_LAZY_FETCH=1`): in a partial clone, objects not yet fetched are
   reported missing by Looper's git calls instead of being fetched.
-  The helper also refuses (`repository_extension`) a repository, or a
-  checked-out submodule, whose own configuration sets a repository format
-  extension (`extensions.*`) that is not on the accepted list, or gives a listed
-  one another value: `refStorage` (`files` or `reftable`), `objectFormat`
-  (`sha1` or `sha256`), `worktreeConfig`, `preciousObjects`,
-  `relativeWorktrees` (booleans) and `partialClone` (a plain remote name).
-  Everything else is refused, `noop`, `noop-v1`, `compatObjectFormat`,
-  `submodulePathConfig` and extensions a later git adds included. The user's and
-  the system's configuration are not judged. The message names the key, never
-  its value. A direct session's turn and a Worker step are refused for it as for
-  the reasons below, and it is listed in "needs you". Where the installed git
-  itself cannot open the repository because of an extension, git's own failure
-  is what is reported.
-  The helper also refuses a repository whose git directory holds, at one of the
-  places listed below, a symbolic link, a hard link or a symbolic ref it does
-  not accept (`ref_symlink`, `ref_hardlink`, `ref_symref_target`,
-  `looper/agents/ref_links.py`). A `HEAD` at the top of a git directory (a
-  linked worktree's and a submodule's included) and a symbolic ref under
-  `refs/heads/` may only name a branch (`refs/heads/`): git resolves a root ref,
-  `refs/worktree/`, `refs/bisect/` and `refs/rewritten/` inside the git
-  directory of the worktree whose ref it is reading, which for another
-  worktree is not walked before a command. git's own commands (`checkout`,
-  `switch`, `worktree add`, `clone`, `rebase`, `bisect`) leave `HEAD` on a
-  branch or detached; only plumbing (`git symbolic-ref`, `git update-ref
-  --stdin`) writes another target. Any other symbolic ref may name a ref under
-  `refs/` or a root ref such as `ORIG_HEAD`. A place it cannot look at, or
-  deeper than 64 directories, is refused as `ref_unchecked`. So is a reftable
-  repository's table list (`reftable/tables.list`) that cannot be read whole (at
-  most 64 KiB) or has a line that is not a plain file name (it holds a `/`, or
-  is empty, `.` or `..`): git appends each line to that directory's path, and
-  with plain names it reaches nothing below the directory's top level, whose
-  entries are checked for links. The message names the path inside the
-  repository, never what a link, a symbolic ref or a table list points at.
-  This is an **early warning for the places listed, not confinement**: it does
-  not keep a git process inside the repository (`objects/`, for one, is checked
-  as an entry only); confinement has to come from the operating system and is a
-  separate change. This refuses workspaces that
-  share parts of `.git` through links (`git-new-workdir` and similar layouts, a
-  linked `.git/hooks` directory, or an old `core.preferSymlinkRefs` `HEAD`).
-  Nothing is cached, inside `cached()` either. Two checks:
-  - **Before every command**, for the git directory and the common directory
-    (and those of each checked-out submodule): every entry at the top and in
-    `info/` (`objects` and `hooks` as entries only), the whole `refs` and
-    `reftable` trees, for each entry of `worktrees/` the entry itself and its
-    `HEAD`, `refs`, `logs`, `gitdir` and `commondir`, and the `logs`,
-    `logs/HEAD` and `logs/refs` entries. The root refs and the files under
-    `refs` are read for a symbolic ref's target, and the `reftable` table list
-    for its names. Only for a command that can
-    read other worktrees (one that can write refs, `worktree` or `--all`), the
-    `HEAD` of each entry of `worktrees/` is read too, and that entry's
-    `reftable` entry and the files at that directory's top level are checked for
-    links, and the names in its table list as below (a reftable repository keeps
-    the worktree's `HEAD` there). A
-    command that can write refs also has this worktree's whole `logs` tree
-    checked, and every component of the shared reflogs of `HEAD`'s branch and of the refs its arguments may name
-    (all of them for `fetch`, `pull`, `remote` and `--stdin`).
-  - **The full walk** adds the whole `logs` trees and each linked worktree's
-    root refs, `refs`, `logs` and `reftable` (with its table list). It runs at
-    the start and end of a direct turn and of each Worker step, before a command
-    that reads reflogs
-    (an argument containing `@{`, `-g`, `--reflog`, `--walk-reflogs`, `reflog`
-    or `stash`) or names another worktree's ref (an argument containing
-    `worktrees/`, in any case, that is not an absolute path), and when the process first
-    judges a repository (and again, after a refusal, until a walk that no
-    refusal overlapped passes).
+  The helper also refuses a repository for what the table below lists, in two
+  families: repository format extensions (`repository_extension`) and, in the
+  git directory, links, symbolic refs and the files that send git elsewhere
+  (`ref_symlink`, `ref_hardlink`, `ref_symref_target`, `ref_unchecked`,
+  `looper/agents/ref_links.py`).
 
-  A Worker step whose directory is refused at its start does not run; one
-  refused at its end fails. Both checks grow with the number of directories
-  under `refs` and `logs`, and the one before a command also with the number of
-  linked worktrees: tens of milliseconds for a few hundred ref directories on a
-  system where opening a directory is slow (macOS with endpoint security), and
-  several times that for the full walk. Graft files are ignored
-  (`GIT_GRAFT_FILE=/dev/null`). **Known race limit:** a check and the command
+  This is an early warning for these locations, not confinement — confinement is the system-level git
+  sandbox (separate PR). Anything not in this table is not a promise of this check.
+
+  | Location / check | Refused | When | Typed reason |
+  | --- | --- | --- | --- |
+  | Git directory and common directory: every entry at the top (`objects` and `hooks` as entries only) and in `info/`; the whole `refs/` and `reftable/` trees; the `logs`, `logs/HEAD` and `logs/refs` entries | a symbolic link; a regular file with another hard link | every command, full walk | `ref_symlink`, `ref_hardlink` |
+  | Each entry of `worktrees/`: the entry itself and its `HEAD`, `refs`, `logs`, `gitdir`, `commondir` | a symbolic link; a regular file with another hard link | every command, full walk | `ref_symlink`, `ref_hardlink` |
+  | `HEAD` of the git directory and the common directory, and every file under `refs/heads/` | a symbolic ref that names anything but a branch (`refs/heads/`), or is longer than 4 KiB | every command, full walk | `ref_symref_target` |
+  | The other root refs at the top and the other files under `refs/` | a symbolic ref that names neither a valid ref name under `refs/` nor a root ref, or is longer than 4 KiB | every command, full walk | `ref_symref_target` |
+  | `reftable/tables.list` | not a regular file, not readable, over 64 KiB, or a line that is not a plain file name (holds `/` or NUL, or is empty, `.` or `..`) | every command, full walk | `ref_unchecked` |
+  | Reflogs a command writes: this worktree's whole `logs/` tree, and every component of the shared reflogs of `HEAD`'s branch and of the refs the arguments may name (every reflog for `fetch`, `pull`, `remote`, `--stdin`) | a symbolic link; a regular file with another hard link | commands that can write refs | `ref_symlink`, `ref_hardlink` |
+  | Each linked worktree's `commondir` content | missing, not a regular file, not readable, over 4 KiB, or not naming the directory that holds the entry (read as git reads it: relative to the entry, or absolute; no symbolic link on the way) | commands that can read other worktrees, full walk | `ref_unchecked` |
+  | Each linked worktree's `HEAD` content | as for `HEAD` above | commands that can read other worktrees, full walk | `ref_symref_target` |
+  | Each linked worktree's `reftable` entry, the files at that directory's top level, and its table list | a symbolic or hard link; the table list as above | commands that can read other worktrees, full walk | `ref_symlink`, `ref_hardlink`, `ref_unchecked` |
+  | Each linked worktree's root refs, `packed-refs`, and its whole `refs/`, `logs/` and `reftable/` trees; the whole `logs/` trees of the git directory and the common directory | links and symbolic refs as above | full walk only | `ref_symlink`, `ref_hardlink`, `ref_symref_target`, `ref_unchecked` |
+  | Any place above that cannot be looked at or read, or lies more than 64 directories deep | always | where that place is looked at | `ref_unchecked` |
+  | `extensions.*` in the repository's own configuration (`config.worktree` and included files too; not the user's or the system's) | a key or value outside: `refStorage` (`files`, `reftable`), `objectFormat` (`sha1`, `sha256`), `worktreeConfig`, `preciousObjects`, `relativeWorktrees` (booleans), `partialClone` (a plain remote name) | with the configuration check | `repository_extension` |
+
+  - Every row covers the repository and each checked-out submodule; the reflog row covers a submodule only when
+    every reflog is walked.
+  - **Every command** is each command `run` and `spawn` start. When git finds no repository, the git directory the
+    nearest `.git` names, and its common directory, still get that check.
+  - Commands that **can read other worktrees**: one that can write refs, `worktree`, or `--all`.
+  - The **full walk** runs at the start and end of a direct turn and of each Worker step, before a command that reads
+    reflogs (an argument containing `@{`, `-g`, `--reflog`, `--walk-reflogs`, `reflog` or `stash`) or names another
+    worktree's ref (an argument containing `worktrees/`, in any case, that is not an absolute path), and when the
+    process first judges a repository (and again, after a refusal, until a walk that no refusal overlapped passes).
+  - **What is cached:** nothing a `ref_` row reads, inside `cached()` either; the process only remembers which
+    repositories have passed a full walk. The extension row is part of the configuration check, which is reused inside
+    `cached()`, and otherwise for up to two minutes while the files it read are unchanged (never when the
+    configuration includes other files).
+
+  A refusal names the path inside the repository, or the extension's key, never
+  what a link, a symbolic ref or a file points at, nor a setting's value. A
+  direct session's turn and a Worker step are refused for either family, and it
+  is listed in "needs you": a Worker step whose directory is refused at its start
+  does not run; one refused at its end fails. Where the installed git itself
+  cannot open the repository because of an extension, git's own failure is what
+  is reported. `noop`, `noop-v1`, `compatObjectFormat`, `submodulePathConfig`
+  and extensions a later git adds are refused.
+
+  The branch-only rule is there because git resolves a root ref,
+  `refs/worktree/`, `refs/bisect/` and `refs/rewritten/` inside the git directory
+  of the worktree whose ref it is reading, which for another worktree is not
+  walked before a command; git's own commands (`checkout`, `switch`, `worktree
+  add`, `clone`, `rebase`, `bisect`) leave `HEAD` on a branch or detached, and
+  only plumbing (`git symbolic-ref`, `git update-ref --stdin`) writes another
+  target. The checks refuse workspaces that share parts of `.git` through links
+  (`git-new-workdir` and similar layouts, a linked `.git/hooks` directory, or an
+  old `core.preferSymlinkRefs` `HEAD`), and a moved repository whose linked
+  worktrees still hold the old absolute path in `commondir`. Their cost grows
+  with the number of directories under `refs` and `logs`, and the check before a
+  command also with the number of linked worktrees: tens of milliseconds for a
+  few hundred ref directories on a system where opening a directory is slow
+  (macOS with endpoint security), and several times that for the full walk. Graft
+  files are ignored (`GIT_GRAFT_FILE=/dev/null`).
+
+  **Known race limit:** a check and the command
   are not atomic, so a process that writes the repository at the same moment can
   add a link or such a symbolic ref after the check. One placed deeper under
   `logs`, or among another worktree's own refs and root pseudo-refs, between two full walks is
