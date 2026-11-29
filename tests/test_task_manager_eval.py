@@ -19,6 +19,12 @@ from tests.db_support import DSN
 SECRET = "sk-test-not-a-real-secret-value"
 
 
+
+@pytest.fixture(autouse=True)
+def private_tmpdir_present(monkeypatch):
+    """Stand in for the per-launch private temporary directory: the gate itself is tested in test_eval_spend_cap."""
+    monkeypatch.setattr(evaluation, "private_tmpdir_missing", lambda: [])
+
 @pytest.fixture
 def clean_environment(monkeypatch):
     for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"):
