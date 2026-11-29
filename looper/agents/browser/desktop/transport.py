@@ -15,6 +15,8 @@ The listener waits with ``selectors``, which stays valid when a descriptor
 number is past the ``select`` limit. If that wait fails while the listener
 is not stopping, the failure is recorded and the listening socket is closed,
 so a call returns ``desktop_unavailable`` instead of waiting out its deadline.
+Closing from a handler only sets the stop flag. The loop leaves after that
+handler returns, and only then closes its descriptors.
 """
 
 from __future__ import annotations
@@ -169,12 +171,14 @@ class Endpoint:
         self._wake_w: int | None = None
         self.failure: ListenerWaitFailed | None = None
         self._failed = threading.Event()
+        self._defer_release = False
 
     def start(self) -> None:
         if self._listen is not None or self._thread is not None or self._stop.is_set():
             raise TransportError("desktop endpoint already started")
         self.failure = None
         self._failed.clear()
+        self._defer_release = False
         if not self.enabled:
             return
         if len(str(self.path).encode()) > 100:
@@ -219,14 +223,31 @@ class Endpoint:
         every platform, so this writes the wake pipe first and joins. A thread
         that is still alive is not closed: the socket and the session table
         stay, and ``start`` keeps refusing until a later close finishes.
+
+        A handler runs on the listener thread. Closing from there only sets
+        the stop flag. The loop checks that flag after the handler returns
+        and only then unregisters and closes its descriptors. Clearing the
+        flag or closing them in this call would leave the loop waiting on a
+        closed descriptor. A later close, once that thread has left, is a no-op.
         """
         self._stop.set()
         self._wake_accept()
         thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
+        if thread is not None and thread is threading.current_thread():
+            # This call is on the listener stack. Keep the descriptors open and
+            # keep the stop flag set so the loop can leave before it waits.
+            self._defer_release = True
+            return
+        if thread is not None:
             thread.join(timeout=5)
             if thread.is_alive():
                 raise TransportError("desktop listener is still running")
+        if thread is None or self._thread is thread:
+            self._release_listener()
+
+    def _release_listener(self) -> None:
+        """Drop the listener after its loop has left. Safe to call twice."""
+        self._defer_release = False
         self._thread = None
         listen = self._listen
         self._listen = None
@@ -301,9 +322,15 @@ class Endpoint:
                     self.log.add("bad_request", None, exc.__class__.__name__)
                 finally:
                     conn.close()
+                # A handler may have closed the endpoint on this thread. Leave
+                # before waiting; the descriptors are still registered here.
+                if self._stop.is_set():
+                    return
         finally:
             selector.close()
-            if failed is not None and not self._stop.is_set():
+            if self._defer_release:
+                self._release_listener()
+            elif failed is not None and not self._stop.is_set():
                 self._record_wait_failure(failed)
 
     def _wait_ready(self, selector: selectors.BaseSelector):

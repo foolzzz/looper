@@ -452,6 +452,44 @@ def test_close_leaves_no_listener_thread():
         _unlink(path)
 
 
+def test_close_called_from_a_handler_ends_the_listener():
+    path = _socket()
+    driver = FakeDriver()
+    log = DisconnectLog()
+    holder: dict[str, Endpoint] = {}
+
+    def handle(kind, body, session_id):
+        if kind == "stop":
+            holder["endpoint"].close()
+        return driver.handle(kind, body, session_id)
+
+    endpoint = Endpoint(path, handle, log, enabled=True)
+    holder["endpoint"] = endpoint
+    endpoint.start()
+    thread = endpoint._thread
+    assert thread is not None and thread.is_alive()
+    try:
+        client = DesktopClient(path)
+        assert client.open_session().code == "ok"
+        assert client.request("stop").code == "ok"
+        thread.join(timeout=2)
+        assert thread.is_alive() is False
+        assert endpoint.failure is None
+        assert [record.reason for record in log.records] == []
+        endpoint.close()
+        assert endpoint._thread is None
+        assert thread.is_alive() is False
+        assert not path.exists()
+        alive = [
+            item.name for item in threading.enumerate()
+            if item.is_alive() and item.name == "desktop-rpc"
+        ]
+        assert alive == []
+    finally:
+        endpoint.close()
+        _unlink(path)
+
+
 def test_close_then_start_serves_a_fresh_session():
     path = _socket()
     endpoint, _driver, _log = _boot(path)
