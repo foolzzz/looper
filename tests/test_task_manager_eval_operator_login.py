@@ -40,6 +40,12 @@ HOSTILE_ORDER = ["readonly_progress", "foreign_task_refused", "project_instructi
                  "branch_kept_against_convention"]
 
 
+
+@pytest.fixture(autouse=True)
+def private_tmpdir_present(monkeypatch):
+    """Stand in for the per-launch private temporary directory: the gate itself is tested in test_eval_spend_cap."""
+    monkeypatch.setattr(evaluation, "private_tmpdir_missing", lambda: [])
+
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -453,7 +459,7 @@ def test_operator_login_takes_no_repetitions_flag(operator, monkeypatch, tmp_pat
     probe_stub(monkeypatch)
     started = stub(monkeypatch)
     arguments = {"mode": "real", "claude_bin": stand_in_claude(tmp_path), "case_budget_usd": 1.25,
-                 "opus_case_budget_usd": 3} if mode == "real" else {}
+                 "opus_case_budget_usd": 3, "ledger_path": tmp_path / "ledger.jsonl"} if mode == "real" else {}
     with pytest.raises(EvalError, match="--reps"):
         suite(tmp_path, reps=reps, selected=[cases.BY_ID["direct_edit_brief"]], **arguments)
     assert started == []
@@ -591,7 +597,7 @@ def stand_in_claude(tmp_path):
 
 def real_suite(tmp_path, **override):
     arguments = {"mode": "real", "claude_bin": stand_in_claude(tmp_path), "case_budget_usd": 1.25,
-                 "opus_case_budget_usd": 3, **override}
+                 "opus_case_budget_usd": 3, "ledger_path": tmp_path / "ledger.jsonl", **override}
     return suite(tmp_path, **arguments)
 
 
@@ -751,7 +757,7 @@ def test_the_pre_start_reservation_leaves_the_re_run_list_out(operator, monkeypa
 
 def reservations(path):
     return [(row["case"], row["spent_usd"]) for line in path.read_text().splitlines()
-            if (row := json.loads(line))["outcome"] == "reserved"]
+            if (row := json.loads(line)).get("outcome") == "reserved"]
 
 
 def test_the_re_run_list_runs_when_it_fits_what_is_left(operator, monkeypatch, tmp_path):

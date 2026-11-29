@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from evals.prompt_regression import spend as spending
 from evals import dsh_consult_replay, lark_quote, stop_realpath
 from evals.prompt_regression import runner
 
@@ -48,22 +49,28 @@ def test_claude_is_required_only_for_a_claude_code_agent_in_real_mode(mode, clau
 def test_real_mode_installs_no_claude_stand_in_when_no_agent_runs_it(tmp_path):
     assert runner.install_claude(tmp_path / "none", mode="real", real_claude=None) is None
     assert not (tmp_path / "none" / "claude").exists()
-    installed = runner.install_claude(tmp_path / "real", mode="real", real_claude="/bin/claude")
+    installed = runner.install_claude(tmp_path / "real", mode="real", real_claude="/bin/claude", spend="stand-in")
     assert installed == tmp_path / "real" / "claude" and "/bin/claude" in installed.read_text()
 
 
-def test_the_real_claude_wrapper_adds_the_eval_cap_only_to_a_call_without_its_own(tmp_path):
+def test_the_real_claude_wrapper_adds_the_eval_cap_only_to_a_call_without_its_own(tmp_path, monkeypatch):
     import subprocess
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))  # the gate reads the launch's settings files
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
 
     echo = tmp_path / "echo-args"
     echo.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
     echo.chmod(0o755)
-    wrapper = runner.install_claude(tmp_path / "bin", mode="real", real_claude=str(echo), max_budget_usd=0.25)
+    ledger = spending.SpendLedger(tmp_path / "spend.jsonl", total_cap=100)
+    ledger.approve()
+    wrapper = runner.install_claude(tmp_path / "bin", mode="real", real_claude=str(echo), max_budget_usd=0.25,
+                                    spend=spending.SpendScope.open(ledger, "case", 1, "sonnet"))
 
     def args(*given: str) -> list[str]:
         return subprocess.run([str(wrapper), *given], capture_output=True, text=True, check=True).stdout.split()
 
-    assert args("--print", "--model", "sonnet") == ["--print", "--model", "sonnet", "--max-budget-usd", "0.25"]
+    assert args("--print", "--model", "sonnet") == ["--print", "--model", "sonnet", "--max-budget-usd", "0.2500"]
     # a spawned run's cap (the advisor's 1 USD consult budget) is not lowered by the eval's
     assert args("--print", "--max-budget-usd", "0.9994") == ["--print", "--max-budget-usd", "0.9994"]
 
@@ -114,7 +121,11 @@ def test_lark_quote_needs_claude_only_for_a_claude_code_agent(monkeypatch, tmp_p
     assert _lark_main(monkeypatch, tmp_path, "--claude", "", "--agent", "codex/gpt") == 0
     with pytest.raises(SystemExit):  # the Manager's own model is Claude Code
         _lark_main(monkeypatch, tmp_path, "--claude", "", "--agent", "codex/gpt", "--manager-model", "opus")
-    assert _lark_main(monkeypatch, tmp_path, "--claude", "/bin/claude") == 0
+    with pytest.raises(SystemExit):  # a real Claude Code needs the approval's ledger
+        _lark_main(monkeypatch, tmp_path, "--claude", "/bin/claude")
+    assert "--ledger" in capsys.readouterr().err
+    assert _lark_main(monkeypatch, tmp_path, "--claude", "/bin/claude", "--ledger", str(tmp_path / "spend.jsonl"),
+                      "--total-cap-usd", "5") == 0
     assert json.loads((tmp_path / "out.json").read_text())["model"] == "sonnet"
 
 

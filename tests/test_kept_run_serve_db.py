@@ -14,7 +14,7 @@ import tempfile
 
 import pytest
 
-from evals.prompt_regression.runner import fresh_database, running_server
+from evals.prompt_regression.runner import REPO_ROOT, fresh_database, running_server
 from looper.agents import keeper, proc_tree
 from tests.db_support import DSN
 from tests.runner_support import require_disposable_database
@@ -110,7 +110,16 @@ def _running(runtime, count=1, *, role=None):
 
 
 def _records(url, task):
-    return _query(url, "SELECT * FROM llm_records WHERE task_id=$1 AND agent_id LIKE 'worker-%' ORDER BY id", task)
+    return _query(url, "SELECT * FROM llm_records WHERE task_id=$1 AND agent_id LIKE 'worker-%' ORDER BY created_at, id", task)
+
+
+def _assert_reviews_completed(url, task, log_path):
+    rows = _query(url, "SELECT status, error FROM llm_records WHERE task_id=$1 AND agent_id LIKE 'reviewer-%' "
+                       "ORDER BY created_at, id", task)
+    assert rows and all(row['status'] == 'completed' for row in rows), (
+        f"reviewer records: {[(row['status'], row['error']) for row in rows]}\n"
+        f"serve log:\n{log_path.read_text(encoding='utf-8', errors='replace')}")
+    return rows
 
 
 @pytest.mark.parametrize('variant', ['held', 'review'])
@@ -149,8 +158,47 @@ def test_a_worker_runs_through_a_keeper(variant):
             _completed(api, task)
             _until(lambda: not list((server['runtime_root'] / keeper.RUNS_DIR).glob('*')), 'released runs')
             if variant == 'review':
-                rows = _query(url, "SELECT status FROM llm_records WHERE task_id=$1 AND agent_id LIKE 'reviewer-%'", task)
-                assert rows and all(row['status'] == 'completed' for row in rows)
+                _assert_reviews_completed(url, task, root / 'serve.log')
+            assert all(row['status'] == 'completed' for row in _records(url, task))
+
+
+# Loaded by the served process only: its loop is held right before it closes a Reviewer's stdin,
+# until that Reviewer's keeper has sent everything it had and closed the connection.
+LATE_LOOP = '''
+import sys
+
+if any('serve_agent' in argument for argument in sys.orig_argv):
+    import time
+    from looper.agents import keeper, kept_run
+
+    close = kept_run.KeptStdin._close
+
+    async def late_close(self):
+        directory = self._client._run_dir
+        if (keeper.read_json(directory / keeper.MANIFEST) or {}).get('role') == 'reviewer':
+            limit = time.monotonic() + 20
+            while (directory / keeper.SOCKET).exists() and time.monotonic() < limit:
+                time.sleep(0.02)
+            print('late loop: keeper closed =', not (directory / keeper.SOCKET).exists(), flush=True)
+        await close(self)
+
+    kept_run.KeptStdin._close = late_close
+'''
+
+
+def test_a_late_serve_loop_does_not_fail_a_finished_reviewer():
+    with fixture() as (root, url, state, server):
+        late = root / 'late'
+        late.mkdir()
+        (late / 'sitecustomize.py').write_text(LATE_LOOP)
+        env = {'PYTHONPATH': os.pathsep.join([str(late), str(REPO_ROOT)])}
+        with running_server(**server, log_path=root / 'serve.log', env=env) as api:
+            task = _task(api, _project(api, root, 'review'), 'review')
+            _running(server['runtime_root'], role='reviewer')
+            (state / 'release-review').touch()
+            _completed(api, task)
+            assert 'late loop: keeper closed = True' in (root / 'serve.log').read_text()
+            assert len(_assert_reviews_completed(url, task, root / 'serve.log')) == 1
             assert all(row['status'] == 'completed' for row in _records(url, task))
 
 
