@@ -35,6 +35,26 @@
   "sdk_builtin_tools": [],
   "switch_gated_tools": [
     {
+      "name": "looper_chat_task_control",
+      "switch": "manager.session_tools.enabled",
+      "enabled": false
+    },
+    {
+      "name": "looper_chat_task_create",
+      "switch": "manager.session_tools.enabled",
+      "enabled": false
+    },
+    {
+      "name": "looper_chat_task_instruct",
+      "switch": "manager.session_tools.enabled",
+      "enabled": false
+    },
+    {
+      "name": "looper_chat_tasks",
+      "switch": "manager.session_tools.enabled",
+      "enabled": false
+    },
+    {
       "name": "looper_intents_recognize",
       "switch": "intents.enabled+intents.on_request.enabled",
       "enabled": false
@@ -126,5 +146,9 @@
   "user_level_standin_loaded": false,
   "looper_standin_loaded": false,
   "looper_standin_skipped": false,
-  "argv": []
+  "argv": [],
+  "cli_probe": {
+    "version": "looper-inventory-probe 1",
+    "exit_code": 0
+  }
 }

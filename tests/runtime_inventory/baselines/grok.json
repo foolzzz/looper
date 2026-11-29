@@ -43,5 +43,9 @@
     "gpt-5.5",
     "--effort",
     "low"
-  ]
+  ],
+  "cli_probe": {
+    "version": "looper-inventory-probe 1",
+    "exit_code": 0
+  }
 }

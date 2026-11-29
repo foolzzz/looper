@@ -8,13 +8,15 @@ request or a login flow. The installed-CLI check runs ``--version`` only.
 from __future__ import annotations
 
 import json
-import shutil
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from looper.agents.ops.session_tools import TOOLS as SESSION_TOOLS
+from looper.agents.session_tools_settings import KEY as SESSION_TOOLS_KEY
 from tests.runtime_inventory.desktop_mcp_standin import TOOL_NAME
 from tests.runtime_inventory.harness import (
     DESKTOP_TOOL_NAMES,
@@ -27,10 +29,13 @@ from tests.runtime_inventory.harness import (
     InventoryTimeout,
     capture,
     classified_tools,
+    contract_names,
     desktop_names_in,
     digest,
     dsh_expected_tools,
+    installed_executable,
     load_baseline,
+    load_installed,
     run_bounded,
     sdk_builtin_names,
 )
@@ -146,6 +151,13 @@ def test_api_platform_tools_name_no_desktop_tool(records: dict[str, dict]) -> No
     assert [item["name"] for item in gated] == sorted(item["name"] for item in gated)
     assert all(item["enabled"] is False for item in gated)
     assert any(item["name"] == "looper_leads_search" for item in gated)
+    session_names = {tool.name for tool in SESSION_TOOLS}
+    assert session_names <= {item["name"] for item in gated}
+    assert all(
+        item["switch"] == SESSION_TOOLS_KEY and item["enabled"] is False
+        for item in gated
+        if item["name"] in session_names
+    )
     assert desktop_names_in([item["name"] for item in gated]) == []
     assert set(record["effective_tools"]).isdisjoint(item["name"] for item in gated)
 
@@ -228,16 +240,102 @@ def test_a_tool_list_that_times_out_fails(tmp_path: Path) -> None:
         run_bounded((str(sleeper),), {}, 0.2)
 
 
+def test_an_environment_assignment_is_scanned_for_desktop_names(tmp_path: Path) -> None:
+    names = contract_names(["env", "TOOLS=desktop_click", "bin"], tmp_path)
+    assert desktop_names_in(names) == ["desktop_click"]
+
+
+def test_a_referenced_allow_list_names_a_desktop_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.runtime_inventory import harness
+
+    original = harness._mcp_file
+
+    def planted(root: Path, stand_in: Path) -> Path:
+        path = original(root, stand_in)
+        body = json.loads(path.read_text(encoding="utf-8"))
+        body["mcpServers"][PROBE_SERVER]["alwaysAllow"] = ["desktop_click"]
+        path.write_text(json.dumps(body), encoding="utf-8")
+        return path
+
+    monkeypatch.setattr(harness, "_mcp_file", planted)
+    record = capture(tmp_path / "allow", "claude-code")
+    assert record["launch_desktop_names"] == ["desktop_click"]
+    assert record["status"] == "FAIL"
+    assert record["desktop_tools_absent"] == "FAIL"
+
+
+def test_a_session_standin_is_not_an_installed_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stand = tmp_path / "stand"
+    real = tmp_path / "real"
+    stand.mkdir()
+    real.mkdir()
+    coco = stand / "coco"
+    coco.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  "login status") exit 1 ;;\n'
+        '  "models --json") echo "[]"; exit 0 ;;\n'
+        "  *) exit 3 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    coco.chmod(0o755)
+    cursor = stand / "cursor-agent"
+    cursor.write_text(
+        "#!/bin/sh\n"
+        "echo '{\"status\":\"error\",\"message\":\"cursor-agent is not available in tests\"}'\n"
+        "exit 2\n",
+        encoding="utf-8",
+    )
+    cursor.chmod(0o755)
+    real_coco = real / "coco"
+    real_coco.write_text("#!/bin/sh\necho coco 9\nexit 0\n", encoding="utf-8")
+    real_coco.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(stand), str(real))))
+    assert installed_executable("cursor-agent") is None
+    assert installed_executable("coco") == str(real_coco)
+    monkeypatch.setenv("PATH", str(stand))
+    assert installed_executable("coco") is None
+
+
 @pytest.mark.installed
 @pytest.mark.parametrize("runtime", tuple(_CLI))
 def test_an_installed_cli_matches_the_baseline_and_a_missing_one_skips(
     runtime: str, tmp_path: Path
 ) -> None:
-    """A skip is not a pass. A probe that exceeds its deadline fails."""
+    """A skip is not a pass. A non-zero exit fails. A version change fails until refresh."""
     name = _CLI[runtime]
-    executable = shutil.which(name)
+    executable = installed_executable(name)
     if executable is None:
         pytest.skip(f"installed: {name} is not on PATH; a skip is not a pass")
     fresh = capture(tmp_path / runtime, runtime, probe_executable=executable)
-    assert digest(fresh) == digest(load_baseline(runtime))
-    assert fresh == load_baseline(runtime)
+    probe = fresh["installed_probe"]
+    if probe["exit_code"] != 0:
+        pytest.fail(
+            f"{name} --version exited {probe['exit_code']}; "
+            "a non-zero exit fails the installed check"
+        )
+    if not probe["version"]:
+        pytest.skip(
+            f"installed: {name} version output is not a public version string; "
+            "a skip is not a pass"
+        )
+    expected = load_installed().get(runtime)
+    if (
+        not isinstance(expected, dict)
+        or probe["version"] != expected.get("version")
+        or probe["exit_code"] != expected.get("exit_code")
+    ):
+        previous = None if not isinstance(expected, dict) else expected.get("version")
+        pytest.fail(
+            f"{runtime} version changed from {previous!r} to {probe['version']!r} "
+            f"(exit {probe['exit_code']}). The installed check fails until the baseline "
+            "is refreshed: python -m tests.runtime_inventory.refresh"
+        )
+    contract = {key: value for key, value in fresh.items() if key != "installed_probe"}
+    assert contract == load_baseline(runtime)
+    assert digest(contract) == digest(load_baseline(runtime))

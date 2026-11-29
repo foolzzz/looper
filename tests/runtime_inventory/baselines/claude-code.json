@@ -52,5 +52,9 @@
     "opus",
     "--teammate-mode",
     "in-process"
-  ]
+  ],
+  "cli_probe": {
+    "version": "looper-inventory-probe 1",
+    "exit_code": 0
+  }
 }

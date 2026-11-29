@@ -14,12 +14,16 @@ inside it is a throwaway HOME, never the operator's real home.
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import importlib
+import inspect
 import json
 import os
 import re
 import stat
 import subprocess
+import textwrap
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -190,65 +194,226 @@ def classified_tools(
     platform: Sequence[str] = (),
     sdk: Sequence[str] = (),
     gated: Sequence[str] = (),
+    extra: Sequence[str] = (),
 ) -> dict[str, list[str]]:
-    """Allowed names are effective. ``--disallowedTools`` are denied, never effective."""
+    """Allowed names are effective. ``--disallowedTools`` are denied, never effective.
+
+    ``extra`` is scanned for desktop names (allow-lists and env values) and is
+    not added to the effective list.
+    """
     allowed, denied = _split_tool_flags(argv)
     present = [*allowed, *platform, *sdk]
     return {
         "named_tools": _unique(allowed),
         "denied_tools": _unique(denied),
         "effective_tools": sorted(set(present) - set(denied)),
-        "launch_desktop_names": desktop_names_in([*present, *gated]),
+        "launch_desktop_names": desktop_names_in([*present, *gated, *extra]),
     }
 
 
 def switch_gated_tools() -> list[dict[str, Any]]:
-    """Manager tools behind a switch, from the live tool objects. Unset is off.
+    """Switch-gated tools the API runtime can expose, from the registration code.
 
-    This does not read a database or a running service. ``enabled`` is the
-    built-in default, which is off.
+    The names are the tool objects ``ManagerOps.current_scope`` and
+    ``current_listing`` reference, including each ``_with_*`` helper those
+    methods call. A tool added to one of those collections is recorded here
+    without a second list of names. ``enabled`` is the built-in default, which
+    is off. This does not read a database or a running service.
     """
-    from looper.agents import leads_model, reminders
-    from looper.agents.failures import SETTING_KEY as FAILURE_KEY
-    from looper.agents.memory_model import SETTING_KEY as MEMORY_KEY
-    from looper.agents.ops import intents_recognize, skill_proposals
-    from looper.agents.ops.leads import TOOL as LEADS_TOOL
-    from looper.agents.ops.ledger import TOOLS as LEDGER_TOOLS
-    from looper.agents.ops.manager_vault import TOOLS as VAULT_TOOLS
-    from looper.agents.ops.memory_propose import TOOL as MEMORY_TOOL
-    from looper.agents.ops.reminders import TOOLS as REMINDER_TOOLS
-    from looper.agents.ops.service import _OPERATOR_TOOLS
-    from looper.agents.ops.session_search import SESSION_SEARCH_KEY
-    from looper.agents.ops.session_search import TOOL as SESSION_TOOL
-    from looper.agents.ops.task_hold import TOOL as HOLD_TOOL
-    from looper.db.ledger import ENABLED_KEY as LEDGER_KEY
+    from looper.agents.ops.service import MANAGER_TOOLS
 
+    platform = {tool.name for tool in MANAGER_TOOLS}
     rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for tool in _tools_registered_for_api():
+        if tool.name in platform or tool.name in seen:
+            continue
+        seen.add(tool.name)
+        rows.append({"name": tool.name, "switch": _switch_for(tool), "enabled": False})
+    from looper.agents.ops.session_tools import TOOLS as SESSION_TOOLS
 
-    def add(tool: Any, switch: str) -> None:
-        rows.append({"name": tool.name, "switch": switch, "enabled": False})
-
-    add(LEADS_TOOL, leads_model.LEADS_ENABLED_KEY)
-    for tool in VAULT_TOOLS:
-        add(tool, "vault.manager_read")
-    add(SESSION_TOOL, SESSION_SEARCH_KEY)
-    for tool in REMINDER_TOOLS:
-        add(tool, reminders.ENABLED_KEY)
-    add(
-        intents_recognize.TOOL,
-        f"{leads_model.INTENTS_ENABLED_KEY}+{leads_model.INTENTS_ON_REQUEST_KEY}",
-    )
-    add(HOLD_TOOL, FAILURE_KEY)
-    add(skill_proposals.TOOL, "projects.skill_proposals")
-    add(MEMORY_TOOL, MEMORY_KEY)
-    for tool in LEDGER_TOOLS:
-        add(tool, LEDGER_KEY)
-    seen = {row["name"] for row in rows}
-    for name in sorted(_OPERATOR_TOOLS):
-        if name not in seen:
-            add(_OPERATOR_TOOLS[name], "operator-switch")
+    missing = [tool.name for tool in SESSION_TOOLS if tool.name not in seen]
+    if missing:
+        raise RuntimeError(
+            "switch-gated inventory missed tools the session listing registers: "
+            + ", ".join(missing)
+        )
     rows.sort(key=lambda row: row["name"])
     return rows
+
+
+def _tools_registered_for_api() -> list[Any]:
+    """Tool objects referenced by the API registration methods."""
+    from looper.agents.ops import service
+
+    found: list[Any] = []
+    for method in _registration_methods(service.ManagerOps):
+        found.extend(_tools_referenced(method, service))
+    return found
+
+
+def _registration_methods(cls: type) -> list[ast.AST]:
+    source = textwrap.dedent(inspect.getsource(cls))
+    tree = ast.parse(source)
+    definition = tree.body[0]
+    if not isinstance(definition, ast.ClassDef):
+        raise RuntimeError("ManagerOps source is not a class")
+    methods = {
+        node.name: node
+        for node in definition.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    if "current_scope" not in methods or "current_listing" not in methods:
+        raise RuntimeError("API registration methods are missing")
+    names: list[str] = []
+
+    class _Calls(ast.NodeVisitor):
+        def visit_Attribute(self, node: ast.Attribute) -> None:
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id == "self"
+                and node.attr.startswith("_with_")
+                and node.attr in methods
+            ):
+                names.append(node.attr)
+            self.generic_visit(node)
+
+    _Calls().visit(methods["current_scope"])
+    ordered = ["current_scope", *names, "current_listing"]
+    unique: list[str] = []
+    for name in ordered:
+        if name not in unique:
+            unique.append(name)
+    return [methods[name] for name in unique]
+
+
+def _tools_referenced(method: ast.AST, service: Any) -> list[Any]:
+    found: list[Any] = []
+    for node in ast.walk(method):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            module = _import_from(service, node)
+            if module is None:
+                continue
+            for alias in node.names:
+                if alias.name in {"TOOL", "TOOLS"}:
+                    found.extend(_as_tools(getattr(module, alias.name, None)))
+            continue
+        if isinstance(node, ast.Attribute) and node.attr in {"TOOL", "TOOLS"}:
+            found.extend(_as_tools(_resolve_attribute(node, service)))
+            continue
+        if isinstance(node, ast.Name):
+            found.extend(_as_tools(getattr(service, node.id, None)))
+    return found
+
+
+def _import_from(service: Any, node: ast.ImportFrom) -> Any:
+    package = service.__package__
+    if node.level:
+        parts = package.split(".")
+        keep = len(parts) - (node.level - 1)
+        base = ".".join(parts[:keep]) if keep else package
+        module_name = f"{base}.{node.module}" if node.module else base
+    else:
+        module_name = node.module or ""
+    try:
+        return importlib.import_module(module_name)
+    except (ImportError, ValueError):
+        return None
+
+
+def _resolve_attribute(node: ast.Attribute, service: Any) -> Any:
+    if not isinstance(node.value, ast.Name):
+        return None
+    owner = getattr(service, node.value.id, None)
+    if owner is None:
+        return None
+    return getattr(owner, node.attr, None)
+
+
+def _as_tools(value: Any) -> list[Any]:
+    from looper.agents.ops import Tool
+
+    if isinstance(value, Tool):
+        return [value]
+    if isinstance(value, Mapping):
+        found: list[Any] = []
+        for item in value.values():
+            found.extend(_as_tools(item))
+        return found
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        found = []
+        for item in value:
+            found.extend(_as_tools(item))
+        return found
+    if inspect.ismodule(value):
+        found = []
+        for attr in ("TOOL", "TOOLS"):
+            found.extend(_as_tools(getattr(value, attr, None)))
+        return found
+    return []
+
+
+def _switch_for(tool: Any) -> str:
+    """The switch the registration consults for this tool's module."""
+    module_name = getattr(getattr(tool, "run", None), "__module__", "") or ""
+    if module_name.endswith(".leads"):
+        from looper.agents.leads_model import LEADS_ENABLED_KEY
+
+        return LEADS_ENABLED_KEY
+    if module_name.endswith(".manager_vault"):
+        return "vault.manager_read"
+    if module_name.endswith(".session_search"):
+        from looper.agents.ops.session_search import SESSION_SEARCH_KEY
+
+        return SESSION_SEARCH_KEY
+    if module_name.endswith(".reminders"):
+        from looper.agents.reminders import ENABLED_KEY
+
+        return ENABLED_KEY
+    if module_name.endswith(".intents_recognize"):
+        from looper.agents.leads_model import (
+            INTENTS_ENABLED_KEY,
+            INTENTS_ON_REQUEST_KEY,
+        )
+
+        return f"{INTENTS_ENABLED_KEY}+{INTENTS_ON_REQUEST_KEY}"
+    if module_name.endswith(".task_hold"):
+        from looper.agents.failures import SETTING_KEY
+
+        return SETTING_KEY
+    if module_name.endswith(".skill_proposals"):
+        return "projects.skill_proposals"
+    if module_name.endswith(".memory_propose"):
+        from looper.agents.memory_model import SETTING_KEY
+
+        return SETTING_KEY
+    if module_name.endswith(".ledger"):
+        from looper.db.ledger import ENABLED_KEY
+
+        return ENABLED_KEY
+    if module_name.endswith(".session_tools"):
+        from looper.agents.session_tools_settings import KEY
+
+        return KEY
+    module = _import_module(module_name)
+    if module is not None:
+        keys = [
+            getattr(module, attr)
+            for attr in ("KEY", "ENABLED_KEY", "SETTING_KEY")
+            if isinstance(getattr(module, attr, None), str)
+        ]
+        if len(keys) == 1:
+            return keys[0]
+    return "unlisted"
+
+
+def _import_module(module_name: str) -> Any:
+    if not module_name:
+        return None
+    try:
+        return importlib.import_module(module_name)
+    except ImportError:
+        return None
 
 
 def capture(
@@ -256,9 +421,11 @@ def capture(
 ) -> dict[str, Any]:
     """One runtime's inventory, including the user-level and Looper-config controls.
 
-    ``probe_executable`` runs ``--version`` under a throwaway home. A desktop
-    tool name in that output fails the record. A timeout raises
-    ``InventoryTimeout``. A clean probe adds nothing.
+    Every capture runs a ``--version`` probe and records its version string
+    and exit code (``cli_probe``). ``probe_executable`` is a second probe of
+    an installed CLI, recorded as ``installed_probe``. A desktop tool name in
+    either output fails the record. A non-zero harness exit fails the record.
+    A timeout raises ``InventoryTimeout``.
     """
     if runtime not in RUNTIMES:
         raise ValueError(f"unknown runtime {runtime}")
@@ -271,9 +438,7 @@ def capture(
             root / "with-mcp", runtime, _mcp_file(root, stand_in), operator
         )
     record = _record(runtime, default, configured)
-    if probe_executable:
-        record = _apply_probe(record, probe_executable, root / "cli-probe")
-    return record
+    return _apply_probe(record, probe_executable, root / "cli-probe")
 
 
 def load_baseline(runtime: str) -> dict[str, Any]:
@@ -286,11 +451,16 @@ def _record(
     platform = list(default.get("platform_tools") or [])
     sdk = list(default.get("sdk_builtin_tools") or [])
     gated = list(default.get("switch_gated_tools") or [])
+    extra = [
+        *(default.get("referenced_names") or []),
+        *(configured.get("referenced_names") or []),
+    ]
     tools = classified_tools(
         default["argv"],
         platform=platform,
         sdk=sdk,
         gated=[item["name"] for item in gated],
+        extra=extra,
     )
     user_loaded = bool(default["probe_in_launch"] or default["user_level_probe"])
     looper_loaded = bool(
@@ -310,10 +480,14 @@ def _record(
             else "The launch references a user-level MCP server."
         )
         absent: bool | str = "FAIL"
+    elif contract_desktop:
+        status = "FAIL"
+        known = None
+        absent = "FAIL"
     elif in_process:
         status = "pass"
         known = None
-        absent = not contract_desktop
+        absent = True
     elif not default["listable_offline"]:
         status = "pass"
         known = None
@@ -321,7 +495,7 @@ def _record(
     else:
         status = "pass"
         known = None
-        absent = not contract_desktop
+        absent = True
     return {
         "runtime": runtime,
         "launch_path": default["launch_path"],
@@ -513,6 +687,7 @@ def _view(
         "probe_in_launch": _probe_referenced(argv, root),
         "probe_skipped": _probe_skipped(run, launch),
         "user_level_probe": user_level,
+        "referenced_names": contract_names(argv, root),
         "mcp_servers": sorted(_server_names(argv, root)),
         "platform_tools": platform,
         "sdk_builtin_tools": sdk,
@@ -602,24 +777,210 @@ def _planted_standin_loaded(operator: Path) -> bool:
     return False
 
 
+_HARNESS_PROBE_VERSION = "looper-inventory-probe 1"
+_ALLOW_KEYS = frozenset({"alwaysAllow", "allowedTools", "enabledTools", "autoAllow"})
+_ALLOW_ASSIGN = re.compile(
+    r"(?im)\b(?P<key>alwaysAllow|allowedTools|enabledTools|autoAllow)\b"
+    r"\s*[:=]\s*(?P<value>\[[^\]]*\]|\"[^\"]*\"|'[^']*'|\S+)"
+)
+INSTALLED_BASELINE = BASELINES / "installed.json"
+
+
+def contract_names(argv: Sequence[str], root: Path) -> list[str]:
+    """Env assignment values and allow-list tokens in files ``argv`` references."""
+    found: list[str] = []
+
+    def add(token: str) -> None:
+        if token and token not in found:
+            found.append(token)
+
+    for item in _env_assignments(argv):
+        add(item.split("=", 1)[1])
+    for path in _referenced_files(argv, root):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        for token in _allow_tokens(text):
+            add(token)
+    return found
+
+
+def _allow_tokens(text: str) -> list[str]:
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if parsed is not None:
+        return _json_allow_tokens(parsed)
+    return _text_allow_tokens(text)
+
+
+def _json_allow_tokens(value: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            if key in _ALLOW_KEYS:
+                found.extend(_string_items(child))
+            elif key == "env" and isinstance(child, Mapping):
+                for item in child.values():
+                    if isinstance(item, str):
+                        found.append(item)
+            else:
+                found.extend(_json_allow_tokens(child))
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(_json_allow_tokens(item))
+    return found
+
+
+def _string_items(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [part for part in re.split(r"[\s,]+", value) if part]
+    if isinstance(value, list):
+        found: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                found.extend(part for part in re.split(r"[\s,]+", item) if part)
+        return found
+    return []
+
+
+def _text_allow_tokens(text: str) -> list[str]:
+    found: list[str] = []
+    for match in _ALLOW_ASSIGN.finditer(text):
+        raw = match.group("value").strip()
+        if raw.startswith("["):
+            for part in raw.strip("[]").split(","):
+                token = part.strip().strip("'\"")
+                if token:
+                    found.append(token)
+        else:
+            found.append(raw.strip("'\""))
+    return found
+
+
 def _apply_probe(
-    record: dict[str, Any], executable: str, probe_root: Path
+    record: dict[str, Any], executable: str | None, probe_root: Path
 ) -> dict[str, Any]:
-    done = run_bounded(
-        (executable, "--version"), _probe_env(probe_root), PROBE_DEADLINE_S
+    """Record the harness probe, and the installed CLI when ``executable`` is set."""
+    harness = _write_harness_probe(probe_root)
+    done = run_bounded((harness, "--version"), _probe_env(probe_root), PROBE_DEADLINE_S)
+    record = _fold_probe(record, done, fail_on_nonzero=True)
+    if executable:
+        installed = run_bounded(
+            (executable, "--version"),
+            _probe_env(probe_root / "installed"),
+            PROBE_DEADLINE_S,
+        )
+        probed = _fold_probe(record, installed, fail_on_nonzero=False)
+        probed["installed_probe"] = _probe_payload(installed)
+        record = probed
+    return record
+
+
+def _write_harness_probe(probe_root: Path) -> str:
+    probe_root.mkdir(parents=True, exist_ok=True)
+    path = probe_root / "inventory-probe"
+    path.write_text(
+        "#!/bin/sh\necho " + _HARNESS_PROBE_VERSION + "\nexit 0\n",
+        encoding="utf-8",
     )
-    found = desktop_names_in(((done.stdout or "") + "\n" + (done.stderr or "")).split())
-    if not found:
-        return record
-    names = list(record["launch_desktop_names"])
-    for name in found:
-        if name not in names:
-            names.append(name)
+    path.chmod(0o755)
+    return str(path)
+
+
+def _probe_payload(done: subprocess.CompletedProcess[str]) -> dict[str, Any]:
+    return {
+        "version": publishable_probe_version(_probe_text(done)),
+        "exit_code": int(done.returncode),
+    }
+
+
+_PRIVATE_PROBE = re.compile(
+    r"\binternal\b|/Users/|persona[/\\]myloopx|sk-",
+    re.IGNORECASE,
+)
+_VERSION_TOKEN = re.compile(r"\b\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.]+)?\b")
+
+
+def publishable_probe_version(text: str) -> str:
+    """Version text safe to store in the public baseline.
+
+    A probe that names a private install channel keeps only its dotted version.
+    """
+    if not _PRIVATE_PROBE.search(text):
+        return text
+    match = _VERSION_TOKEN.search(text)
+    return match.group(0) if match else ""
+
+
+def _probe_text(done: subprocess.CompletedProcess[str]) -> str:
+    text = (done.stdout or "").strip()
+    error = (done.stderr or "").strip()
+    if text and error:
+        return text + "\n" + error
+    return text or error
+
+
+def _fold_probe(
+    record: dict[str, Any],
+    done: subprocess.CompletedProcess[str],
+    *,
+    fail_on_nonzero: bool,
+) -> dict[str, Any]:
     updated = dict(record)
-    updated["launch_desktop_names"] = names
-    updated["desktop_tools_absent"] = "FAIL"
-    updated["status"] = "FAIL"
+    if fail_on_nonzero:
+        updated["cli_probe"] = _probe_payload(done)
+    found = desktop_names_in([_probe_text(done)])
+    if found or (fail_on_nonzero and done.returncode != 0):
+        names = list(updated["launch_desktop_names"])
+        for name in found:
+            if name not in names:
+                names.append(name)
+        updated["launch_desktop_names"] = names
+        updated["desktop_tools_absent"] = "FAIL"
+        updated["status"] = "FAIL"
     return updated
+
+
+def installed_executable(name: str) -> str | None:
+    """The first real ``name`` on PATH, skipping session stand-ins.
+
+    A stand-in the test session places ahead of a missing CLI is not that CLI.
+    """
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        candidate = Path(directory) / name
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            continue
+        if _session_standin(candidate):
+            continue
+        return str(candidate)
+    return None
+
+
+def _session_standin(path: Path) -> bool:
+    try:
+        raw = path.read_bytes()[:4096]
+    except OSError:
+        return False
+    if b"\0" in raw:
+        return False
+    text = raw.decode("utf-8", errors="replace")
+    if "cursor-agent is not available in tests" in text:
+        return True
+    return '"login status"' in text and "models --json" in text and "exit 3" in text
+
+
+def load_installed() -> dict[str, Any]:
+    if not INSTALLED_BASELINE.is_file():
+        return {}
+    loaded = json.loads(INSTALLED_BASELINE.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise RuntimeError("installed baseline is not an object")
+    return loaded
 
 
 def _probe_env(probe_root: Path) -> dict[str, str]:
