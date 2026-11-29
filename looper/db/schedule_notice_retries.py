@@ -137,8 +137,12 @@ async def due(conn: Db, now: datetime) -> list[Any]:
         "ORDER BY role, id", now)
 
 
-async def claim_for_send(db: Db, retry_id: int, now: datetime) -> tuple[Any, Any | None] | None:
+async def claim_for_send(db: Db, retry_id: int, now: datetime, *, channel: str,
+                         chat: str) -> tuple[Any, Any | None] | None:
     """Move a due ``pending`` row to ``sending``. None when it is no longer claimable.
+
+    ``channel`` and ``chat`` are where this send goes: the claim writes them onto the row, over the target the text
+    was written for, so a send that gives no result is recorded under them.
 
     The first claim does not count a retry. A later one does, once a previous attempt has failed. A recovery whose
     alert has not settled (``pending`` or ``sending``) stays ``pending`` and is not counted: the next pass tries
@@ -162,8 +166,9 @@ async def claim_for_send(db: Db, retry_id: int, now: datetime) -> tuple[Any, Any
         retries = row["retries"] + (1 if row["retries"] or row["error"] is not None else 0)
         claimed = await conn.fetchrow(
             "UPDATE schedule_notice_retries SET state = 'sending', retries = $2, next_attempt_at = NULL, "
-            "updated_at = $3 WHERE id = $1 AND state = 'pending' AND next_attempt_at <= $3 RETURNING *",
-            retry_id, retries, now)
+            "updated_at = $3, channel = $4, chat = $5 "
+            "WHERE id = $1 AND state = 'pending' AND next_attempt_at <= $3 RETURNING *",
+            retry_id, retries, now, channel, chat)
         if claimed is None:
             return None
         return claimed, alert

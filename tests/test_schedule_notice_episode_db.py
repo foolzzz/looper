@@ -755,6 +755,52 @@ def test_a_send_that_times_out_is_recorded_as_failed(monkeypatch: pytest.MonkeyP
     run_scheduled(test, monkeypatch, tmp_path)
 
 
+@pytest.mark.parametrize("how", ["timeout", "stop"])
+def test_an_unfinished_send_is_recorded_under_the_target_it_was_sent_to(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, how: str,
+) -> None:
+    """The target changes after the notice is written: the send that gives no result goes to the new one."""
+    new_chat = "10000019"
+
+    async def test(env: ScheduleEnv) -> None:
+        sid, _channel = await _setup(env)
+        await _handed(env, sid, Kind.STALE_ALERT, "告警：moved", await _switched(env, sid, "stale", True))
+        await env.pool.execute(
+            "UPDATE schedules SET notify_channel = 'lark', notify_chat = $2 WHERE id = $1", sid, new_chat)
+
+        async def targets() -> list[dict[str, str]]:
+            return [{"channel": "lark", "chat": new_chat}]
+
+        monkeypatch.setattr(schedules, "notify_targets", targets)
+        tried: list[str] = []
+        started = asyncio.Event()
+
+        async def hang(_channel: str, chat: str, _text: str, **_kwargs: Any) -> tuple[bool, None]:
+            tried.append(chat)
+            started.set()
+            await asyncio.Event().wait()
+            return True, None
+
+        notifier = env.scheduler._notifier
+        notifier._sender = hang
+        if how == "timeout":
+            monkeypatch.setattr(schedule_notify, "SEND_TIMEOUT_SECONDS", 1)
+            await notifier.retry_due(env.clock.now)
+            error = schedule_notify.SEND_TIMEOUT_ERROR
+        else:
+            task = asyncio.create_task(notifier.retry_due(env.clock.now))
+            await asyncio.wait_for(started.wait(), 10)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await notifier.settle_stopped()
+            error = schedule_notify.STOPPED_ERROR
+        assert tried == [new_chat]
+        records = await env.pool.fetch("SELECT channel, chat, status, error FROM schedule_notifications")
+        assert [tuple(row) for row in records] == [("lark", new_chat, "failed", error)]
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
 def test_a_recovery_of_an_alert_started_before_the_episodes_were_recorded_is_sent(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

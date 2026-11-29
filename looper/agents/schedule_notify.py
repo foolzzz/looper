@@ -752,14 +752,14 @@ class Notifier:
                 await self._record_outbox(schedule, kind.value, row["text"], row["run_id"],
                                           schedule.get("notify_channel"), schedule.get("notify_chat"), "failed", reason)
             return
-        claimed = await db_notice.claim_for_send(pool, row["id"], now)
+        channel, chat = schedule["notify_channel"], schedule["notify_chat"]
+        claimed = await db_notice.claim_for_send(pool, row["id"], now, channel=channel, chat=chat)
         if claimed is None:
             return
         row, alert = claimed
         text = row["text"]
         if row["role"] == "recovery":
             text = _recovery_text(text, alert, schedule["timezone"])
-        channel, chat = schedule["notify_channel"], schedule["notify_chat"]
         outcome = await self._call_sender(channel, chat, text, row["run_id"], schedule)
         if outcome is None:
             return  # the claim stays sending; the next start settles it to uncertain
