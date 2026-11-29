@@ -343,10 +343,12 @@ raise SystemExit(7)
 
 def _leave_while_the_loop_is_held(handle: KeptRun, cwd: Path) -> None:
     """Synchronous on purpose: the keeper finishes before the loop reads anything from it."""
+    pid = keeper.read_json(handle.run_dir / keeper.STATE)['keeper_pid']
     (cwd / 'leave').touch()
     deadline = time.monotonic() + 20
-    while (handle.run_dir / keeper.SOCKET).exists():
-        assert time.monotonic() < deadline, 'the keeper did not close its socket'
+    # The keeper writes its record again after removing its socket, so wait for the process itself.
+    while live(pid):
+        assert time.monotonic() < deadline, 'the keeper did not exit'
         time.sleep(0.02)
 
 
