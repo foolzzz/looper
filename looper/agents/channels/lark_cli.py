@@ -388,7 +388,10 @@ async def _spawn(program: str, *args: str, env: Mapping[str, str], cwd: Path | N
             _kill_and_reap(box[0])
 
     try:
-        await asyncio.wait_for(_off_loop(start), _SPAWN_SECONDS)
+        # Not asyncio.wait_for: on Python 3.11 it returns the result when a cancellation arrives as the start
+        # completes, and the cancellation is lost.
+        async with asyncio.timeout(_SPAWN_SECONDS):
+            await _off_loop(start)
     except asyncio.TimeoutError:
         threading.Thread(target=reap_if_started, name="lark-cli-reap", daemon=True).start()
         raise OSError(f"lark-cli did not start within {_SPAWN_SECONDS:g} s") from None

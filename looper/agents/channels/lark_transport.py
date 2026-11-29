@@ -231,7 +231,8 @@ async def _stop_consumer(process: _Child) -> None:
         pass
     # Same grace as the earlier steps. A child that ignores SIGKILL must not leave the caller waiting on it.
     try:
-        await asyncio.wait_for(process.wait(), timeout=_CONSUMER_STOP_GRACE_SEC)
+        async with asyncio.timeout(_CONSUMER_STOP_GRACE_SEC):  # wait_for would drop a cancel arriving with the exit
+            await process.wait()
     except asyncio.TimeoutError:
         return
 
