@@ -240,7 +240,8 @@ async def _base_commit(repo: _Repository, base: str) -> str:
     branch, so the revision is the unambiguous form (``HEAD`` is the branch it names, or the detached commit;
     a branch or tag is the object id ``show-ref --verify`` prints) and ``--end-of-options`` comes before it.
     Raises ``TaskWorkspaceError`` when ``base`` is not one of those. A different error, starting with
-    "could not check", is raised when the object format could not be read: git did not say the name is absent.
+    "could not check", is raised when the object format could not be read, and when ``show-ref`` or
+    ``--disambiguate`` times out after it was read: git did not say the name is absent.
     """
     if not base:
         return repo.head

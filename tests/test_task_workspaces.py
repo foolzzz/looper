@@ -752,3 +752,45 @@ def test_an_unreadable_object_format_is_not_reported_as_a_missing_base(
         with pytest.raises(TaskWorkspaceError, match="could not check") as raised:
             run(tw.check(str(repo), mode=WORKTREE, base=base))
         assert "is not a branch, tag or commit" not in str(raised.value)
+
+
+def _timeout_after_format(monkeypatch: pytest.MonkeyPatch, which: str) -> dict[str, int]:
+    """The object format is read. Then ``which`` (``show-ref`` or ``disambiguate``) times out."""
+    from looper.agents import git_safe
+
+    original = git_safe.run
+    seen = {"show-ref": 0, "disambiguate": 0}
+
+    def run(directory: str | Path, *args: str, **kwargs: Any) -> Any:
+        if args and args[0] == "show-ref":
+            seen["show-ref"] += 1
+            if which == "show-ref":
+                raise subprocess.TimeoutExpired(["git"], 10)
+        if any(str(arg).startswith("--disambiguate=") for arg in args):
+            seen["disambiguate"] += 1
+            if which == "disambiguate":
+                raise subprocess.TimeoutExpired(["git"], 10)
+        return original(directory, *args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", run)
+    return seen
+
+
+@pytest.mark.parametrize(("which", "kind"), [("show-ref", "branch"), ("disambiguate", "prefix")])
+def test_a_lookup_timeout_after_the_format_was_read_is_not_a_missing_base(
+        repo: Path, store: Store, monkeypatch: pytest.MonkeyPatch, which: str, kind: str) -> None:
+    """A timeout of show-ref or --disambiguate, after the format was read, is the could-not-check error.
+
+    Git did not say the name is absent, so this is not 'not a branch, tag or commit'.
+    """
+    tip = git(repo, "rev-parse", "HEAD")
+    base = "main" if kind == "branch" else tip[:8]
+    assert run(tw.check(str(repo), mode=WORKTREE, base=base))["git"]["base_commit"] == tip
+
+    seen = _timeout_after_format(monkeypatch, which)
+    with pytest.raises(TaskWorkspaceError, match="could not check") as raised:
+        run(tw.check(str(repo), mode=WORKTREE, base=base))
+    assert seen[which] >= 1
+    text = str(raised.value)
+    assert "is not a branch, tag or commit" not in text
+    assert "object format could not be read" in text

@@ -1065,3 +1065,40 @@ def test_the_object_format_is_read_only_when_a_message_names_commits(
     assert calls == []
     assert asyncio.run(room._refs(seat, (), (tip,))) == [{"commit": tip, "resolved": True}]
     assert calls
+
+
+def _timeout_after_format(monkeypatch: pytest.MonkeyPatch, which: str) -> dict[str, int]:
+    """The object format is read. Then ``which`` (``show-ref`` or ``disambiguate``) times out."""
+    from looper.agents import git_safe
+
+    original = git_safe.run
+    seen = {"show-ref": 0, "disambiguate": 0}
+
+    def run(directory: str | Path, *args: str, **kwargs: Any) -> Any:
+        if args and args[0] == "show-ref":
+            seen["show-ref"] += 1
+            if which == "show-ref":
+                raise subprocess.TimeoutExpired(["git"], 10)
+        if any(str(arg).startswith("--disambiguate=") for arg in args):
+            seen["disambiguate"] += 1
+            if which == "disambiguate":
+                raise subprocess.TimeoutExpired(["git"], 10)
+        return original(directory, *args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", run)
+    return seen
+
+
+@pytest.mark.parametrize("which", ["show-ref", "disambiguate"])
+def test_a_lookup_timeout_after_the_format_was_read_leaves_the_commit_unchecked(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, which: str) -> None:
+    """A timeout of show-ref or --disambiguate, after the format was read, leaves the commit unchecked."""
+    repo, _first, tip = _commit_repo(tmp_path)
+    prefix = tip[:8]
+    seat = Seat("worker@s1", "worker", MemberKind.WORK, work_dir=str(repo))
+    room = RoomService()
+    assert asyncio.run(room._refs(seat, (), (prefix,))) == [{"commit": prefix, "resolved": True}]
+
+    seen = _timeout_after_format(monkeypatch, which)
+    assert asyncio.run(room._refs(seat, (), (prefix,))) == [{"commit": prefix, "resolved": None}]
+    assert seen[which] >= 1
