@@ -100,7 +100,8 @@ def test_profile_show_prints_about_without_writing_the_cache(tmp_path):
         pytest.skip("LOOPER_TEST_DATABASE_URL is not set")
     vault = tmp_path / "vault"
     vault.mkdir()
-    (vault / "关于我.md").write_text("- Builds compilers [kind:: fact]\n", encoding="utf-8")
+    (vault / "关于我.md").write_text("- Builds compilers [kind:: fact] [share:: hook]\n"
+                                 "- Builds linkers [kind:: fact]\n", encoding="utf-8")
     with fresh_database(DSN) as (database_url, _):
         async def prepare():
             conn = await asyncpg.connect(database_url)

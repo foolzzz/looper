@@ -15,7 +15,7 @@ from looper.agents.ops.task_manager import TaskManagerOps
 from looper.agents.tiers import task_manager as tm
 from looper.db import tasks
 from tests.db_support import run_db
-from tests.task_manager_support import NativeTaskManager, Sink
+from tests.task_manager_support import NativeTaskManager, Sink, submit_and_wait
 
 
 @pytest.fixture
@@ -99,3 +99,45 @@ def test_an_unsafe_launcher_refuses_before_launch(monkeypatch, tmp_path, native)
         finally:
             await pool.shutdown()
     run_db(check, monkeypatch)
+
+
+@pytest.mark.parametrize("prepared", ["first", "after_a_failed_resume"])
+def test_a_direct_turn_of_a_worktree_task_is_refused_even_if_the_directory_check_lets_it_through(
+        monkeypatch, tmp_path, native, prepared):
+    original = tm.TaskManagerAgent.prepare
+    calls, commits, worktree_from = [], [], 1 if prepared == "first" else 3
+
+    async def as_worktree(agent, **kwargs):
+        task, *rest = await original(agent, **kwargs)
+        calls.append(task)
+        if len(calls) >= worktree_from:
+            task = {**task, "workspace_mode": "worktree"}
+        return (task, *rest)
+
+    async def commit_paths(*args):
+        commits.append(args)
+
+    monkeypatch.setattr(tm.TaskManagerAgent, "prepare", as_worktree)
+    monkeypatch.setattr(tm.step_workspaces, "commit_paths", commit_paths)
+
+    async def check(db):
+        task_id, _, directory = await native.create(db)
+        pool = tm.TaskManagerPool(tmp_path / "runtime", native.executable, max_resident=lambda: 1)
+        try:
+            if prepared == "after_a_failed_resume":
+                await submit_and_wait(pool, task_id)
+                (directory / "AGENTS.md").write_text("A new rule.\n")  # restarts the session with --resume
+                (directory / "reject-resume").write_text("")
+            inputs = len(native.records("input"))
+            sink = Sink()
+            await pool.submit(task_id, "write", message_id="m2", sink=sink)
+            await sink.done()
+            assert len(calls) == worktree_from
+            assert sink.finals[-1][1] == "refused" and "worktree" in sink.finals[-1][0]
+            assert ("refused", {"reason": tm.RefuseReason.WORKTREE_UNSUPPORTED}) in sink.events
+            assert len(native.records("input")) == inputs and commits == []
+            agent = pool.agent(task_id)
+            assert not agent.resident.started and agent.tmpdir is None
+        finally:
+            await pool.shutdown()
+    run_db(check, monkeypatch, timeout=60)
