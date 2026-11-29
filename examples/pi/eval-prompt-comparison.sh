@@ -88,7 +88,7 @@ def money(name):
 
 if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
     fail(f"ANTHROPIC_API_KEY missing; Claude CLI 对照 0/{total}，真实通过 0、失败 0、未验证 {total}")
-remaining = money("PI_EVAL_TOTAL_CAP_USD")
+remaining = approved = money("PI_EVAL_TOTAL_CAP_USD")
 case_budget = money("PI_EVAL_CASE_BUDGET_USD")
 if case_budget > remaining:
     fail("case budget exceeds total cap")
@@ -175,7 +175,8 @@ for label, phase, ids, model, reps, extra, baseline in tiers:
     output.mkdir()
     argv = command + ["run" if phase == "tasks" else "dialogs", "--mode", "real", "--model", model,
         "--reps", str(reps), "--jobs", "4", "--case-budget-usd", str(case_budget),
-        "--max-budget-usd", str(case_budget), "--total-cap-usd", str(remaining), "--pg-url", pg,
+        "--max-budget-usd", str(case_budget), "--total-cap-usd", str(approved), "--ledger", str(run / "spend.jsonl"),
+        "--pg-url", pg,
         "--out-dir", str(output), "--tasks" if phase == "tasks" else "--dialogs", ids,
         "--task-timeout" if phase == "tasks" else "--timeout", "180", *extra]
     code = bounded(argv, output / "runner.log")
