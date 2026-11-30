@@ -2706,8 +2706,14 @@ Manager tools.
   nothing but the configured base URL is contacted. A launch that cannot get
   the whole configuration (another version, a non-empty working directory, a
   kept session directory) is refused before any model request, never
-  downgraded. Its spend is the root step's: one request, no compaction, no
-  retry of DSH's own, and a per-request output limit the spend cap buys.
+  downgraded: the launch runs one resolved executable that was checked with its
+  `dsh-base` and `dsh-headless` packages, takes no settings or provider variable
+  that selects a program or code (`PATH`, `NODE_*`, `LD_*`, `DYLD_*`, temporary
+  directories), keeps its temporary files inside the run's directory, and stops
+  before its request if any tool is registered. Its spend is the root step's:
+  one request, no compaction, no retry of DSH's own, and a per-request output
+  limit the spend cap buys; the input is not deducted, so one request can pass
+  the cap by its input cost.
 
   SDK runner pools place new leases on the member with the most free slots.
   Each lease keeps its bridge for prompts, steering, cancellation and close;
