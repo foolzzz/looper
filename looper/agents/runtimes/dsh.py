@@ -62,7 +62,7 @@ _PACKAGE = "@deepseek-ai/dsh"
 # Every model-facing tool package of the headless composition, then the services and out-of-band model calls behind
 # them (compaction, titles, goals, subagents, web). The model cannot reach what no plugin registers.
 NO_TOOLS_DISABLED = (
-    "tool-bash", "tool-pwsh", "tool-jobs", "tool-fs", "tool-fs-search", "tool-skill", "tool-working-directory",
+    "tool-bash", "tool-pwsh", "bash-sandbox", "pwsh-sandbox", "tool-jobs", "tool-fs", "tool-fs-search", "tool-skill", "tool-working-directory",
     "tool-agent-team", "tool-subagent", "tool-subagent-fork", "tool-subagent-control", "tool-workflow",
     "tool-todo", "tool-goal", "tool-web", "mcp-resources", "plan-mode",
     "skill", "skill-filesystem", "subagent", "agent-team", "subagent-spawn-in-process", "subagent-fork-in-process",
@@ -399,9 +399,13 @@ class DshRuntime(RuntimeAdapter):
             # directory is kept. Every check precedes any file this launch writes.
             if session_dir is not None:
                 raise RuntimeUnsupported("a tool-less DSH run keeps no session directory")
-            _require_supported_installation(executable)
-            directory = _empty_workspace(cwd)
-            return self._command(executable, cwd=cwd, prompt_file=prompt_file, launch=launch,
+            _require_tool_less_environment(launch)
+            # Resolve the executable once: the version checked, the bootstrap anchor and the argv are this one file,
+            # never a name another PATH could resolve differently.
+            anchor = _require_supported_installation(executable)
+            cwd = _private_workspace(cwd)
+            directory = cwd / _WORKSPACE_HOME
+            return self._command(str(anchor), cwd=cwd, prompt_file=prompt_file, launch=launch,
                                  owner=str(directory), directory=directory)
         owner = str(Path(session_dir).absolute()) if session_dir is not None else uuid4().hex
         return self._command(executable, cwd=cwd, prompt_file=prompt_file, launch=launch, owner=owner,
@@ -412,6 +416,7 @@ class DshRuntime(RuntimeAdapter):
         self.bind_provider(launch.profile.provider, launch.model, launch.effort)
         if launch.read_only and launch.read_only_mode is ReadOnly.CHECK:
             raise RuntimeUnsupported("DSH read-only runs require the execution guard")
+        _require_role_matches_tools(launch)
         if launch.no_tools and not Path(owner).is_relative_to(Path(cwd).absolute() / _WORKSPACE_HOME):
             # Only run_command prepares a tool-less launch; a resident or consult path has no such home.
             raise RuntimeUnsupported("a tool-less DSH run is launched only as a one-shot run")
@@ -433,7 +438,8 @@ class DshRuntime(RuntimeAdapter):
         home = write_home(local, {**files, "looper.yml": patch_text,
                                  "launch-record.json": json.dumps(record, ensure_ascii=False)}, owner=owner,
                           directory=directory)
-        return ["env", *(f"{name}={value}" for name, value in home.paths.items()), executable,
+        paths = {**home.paths, **({"TMPDIR": _private_tmp(home)} if launch.no_tools else {})}
+        return ["env", *(f"{name}={value}" for name, value in paths.items()), executable,
                 *self.launch_args(launch), "--patch", str(home.config / "looper.yml"), "--json", "-"]
 
     def kept_session_dir(self, command: Sequence[str]) -> Path | None:
@@ -818,39 +824,94 @@ def _mcp(launch: Launch) -> DshMcpConfig | None:
 _WORKSPACE_HOME = ".dsh"
 
 
-def _empty_workspace(cwd: str | Path) -> Path:
-    """The tool-less run's owner home inside its working directory, which must hold nothing else: the directory is
-    the run's private one, removed by its caller, so nothing the run stores can outlive it."""
-    root = Path(cwd).absolute()
-    if root.is_symlink() or not root.is_dir():
+def _private_workspace(cwd: str | Path) -> Path:
+    """The tool-less run's working directory, resolved once: a real directory of this user that nobody else can enter,
+    holding nothing but this run's home. Everything later uses the resolved path, so a symlinked spelling of a
+    private directory (a system temporary root often is one) works and a directory reached through a link another
+    user controls does not."""
+    try:
+        root = Path(cwd).resolve(strict=True)
+        status = root.stat()
+    except OSError:
+        raise RuntimeUnsupported("a tool-less DSH run needs its own private working directory") from None
+    if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
         raise RuntimeUnsupported("a tool-less DSH run needs its own private working directory")
     if any(entry.name != _WORKSPACE_HOME for entry in root.iterdir()):
         raise RuntimeUnsupported("a tool-less DSH run needs an empty private working directory")
-    return root / _WORKSPACE_HOME
+    return root
 
 
-def _require_supported_installation(executable: str) -> None:
-    """Refuse an executable that is not provably the pinned version: the tool-less plugin list is that version's.
+def _private_tmp(home: DshHome) -> str:
+    """A temporary directory inside the run's home: DSH's spill storage would otherwise create one in the shared
+    system temporary directory, outside what Looper removes."""
+    path = home.root / "home" / ".tmp"
+    _private_dir(path, root=home.root)
+    return str(path)
+
+
+# Variables that change which program runs or what it loads: a tool-less launch takes none from its settings or its
+# provider, because its installation was checked and its configuration assumes that exact code.
+_TOOL_LESS_FORBIDDEN_ENV = frozenset({"PATH", "TMPDIR", "TMP", "TEMP"})
+_TOOL_LESS_FORBIDDEN_ENV_PREFIXES = ("NODE_", "LD_", "DYLD_")
+
+
+def _require_tool_less_environment(launch: Launch) -> None:
+    names = {*(name for name, _ in launch.env), *dict(launch.profile.provider.env)}
+    refused = sorted(name for name in names if name in _TOOL_LESS_FORBIDDEN_ENV
+                     or name.startswith(_TOOL_LESS_FORBIDDEN_ENV_PREFIXES))
+    if refused:
+        raise RuntimeUnsupported("a tool-less DSH run takes no settings or provider variable that selects "
+                                 f"its program or code: {', '.join(refused)}")
+
+
+def _require_role_matches_tools(launch: Launch) -> None:
+    """A role that reads other people's content never gets a tool-bearing DSH launch, whatever its access level."""
+    from ..agent_settings import NO_HARNESS_ROLES
+
+    if launch.role in NO_HARNESS_ROLES and not launch.no_tools:
+        raise RuntimeUnsupported(f"the {launch.role.value} role runs only without tools")
+
+
+def _require_supported_installation(executable: str) -> Path:
+    """The one resolved executable of a tool-less launch, or a refusal unless it is provably the pinned version
+    (the tool-less plugin list is that version's), with the packages the configuration relies on.
 
     Unlike the runner's gate, a missing or unreadable package is a refusal here, never a skip."""
     try:
-        root = Path(shutil.which(executable) or executable).resolve(strict=True).parent
+        anchor = Path(shutil.which(executable) or executable).resolve(strict=True)
     except OSError:
         raise RuntimeUnsupported("a tool-less DSH run requires an installed DSH executable") from None
-    version = None
-    for _depth in range(9):
+    refusal = RuntimeUnsupported(f"a tool-less DSH run requires {_PACKAGE} {SUPPORTED_VERSION} and its "
+                                 "dsh-base and dsh-headless packages")
+
+    def version(root: Path, name: str) -> Any:
         try:
             data = json.loads((root / "package.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            data = None
-        if isinstance(data, dict) and data.get("name") == _PACKAGE:
-            version = data.get("version")
+            return None
+        return data.get("version") if isinstance(data, dict) and data.get("name") == name else None
+
+    root = anchor.parent
+    for _depth in range(9):
+        if version(root, _PACKAGE) is not None:
             break
         if root.parent == root:
-            break
+            raise refusal
         root = root.parent
-    if version != SUPPORTED_VERSION:
-        raise RuntimeUnsupported(f"a tool-less DSH run requires {_PACKAGE} {SUPPORTED_VERSION}")
+    else:
+        raise refusal
+    if version(root, _PACKAGE) != SUPPORTED_VERSION:
+        raise refusal
+    for name in ("dsh-base", "dsh-headless"):
+        package = f"@deepseek-ai/{name}"
+        for base in (root, *root.parents):
+            if (found := version(base / "node_modules" / package, package)) is not None:
+                if found != SUPPORTED_VERSION:
+                    raise refusal
+                break
+        else:
+            raise refusal
+    return anchor
 
 
 def _launch_patch(launch: Launch, cwd: str | Path) -> list[dict[str, Any]]:
@@ -907,8 +968,10 @@ def _tool_less_patch(rows: list[dict[str, Any]], launch: Launch) -> list[dict[st
 
 
 def _output_limit(launch: Launch) -> int | None:
-    """One request is the whole run, so the most it can spend is its output: cap the output the spend cap buys
-    (at least 1,024 tokens). Without a cap or a price DSH's default stays."""
+    """One request is the whole run. Cap its output at what the spend cap buys (at least 1,024 tokens); without a
+    cap or a price DSH's default stays. The input is not deducted, because the turn is not known at launch: the most
+    a run can cost is therefore its one request's input plus this output, which can pass the cap by the input's
+    cost. The recorder's soft cap sees the real usage afterwards."""
     cap, price = launch.max_budget_usd, launch.price
     output = price.model_price(launch.model).output_usd_per_mtok if price is not None else None
     if not cap or not output:
@@ -1259,6 +1322,8 @@ def environment(launch: Launch, home: DshHome) -> dict[str, str]:
 
 
 def _launch_environment(launch: Launch) -> dict[str, str]:
+    if launch.no_tools:
+        _require_tool_less_environment(launch)
     _web_search(launch)
     binding = bind_provider(launch.profile.provider, launch.model, launch.effort)
     visible = _external_environment({**child_env.inherited(), **dict(launch.env)})
