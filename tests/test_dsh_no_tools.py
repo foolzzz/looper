@@ -13,6 +13,7 @@ import dataclasses
 import hashlib
 import json
 import re
+import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -354,7 +355,8 @@ def test_a_tool_less_run_reports_complete_usage(tmp_path):
 # The settings and provider variables that choose the program or the code it loads are refused.
 
 @pytest.mark.parametrize("name", ["PATH", "NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS", "LD_PRELOAD",
-                                  "DYLD_INSERT_LIBRARIES", "TMPDIR"])
+                                  "DYLD_INSERT_LIBRARIES", "TMPDIR", "OPENSSL_CONF", "OPENSSL_MODULES",
+                                  "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SOME_SETTING"])
 def test_g6_a_settings_variable_that_selects_the_program_or_its_code_is_refused(tmp_path, name):
     launch = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR)
     other = tmp_path / "other"
@@ -365,7 +367,7 @@ def test_g6_a_settings_variable_that_selects_the_program_or_its_code_is_refused(
     with pytest.raises(RuntimeUnsupported, match=name):
         refused.environment()
     assert not (tmp_path / "cwd" / ".dsh").exists()
-    harmless = replace(launch, settings=replace(launch.settings, env=(("SOME_SETTING", "1"),)))
+    harmless = replace(launch, settings=replace(launch.settings, env=(("LANG", "C"), ("TZ", "UTC"))))
     assert _command(tmp_path, harmless)[-2:] == ["--json", "-"]
 
 
@@ -439,6 +441,72 @@ def test_g4_a_working_directory_others_can_enter_is_refused(tmp_path):
         dsh.DshRuntime().run_command(_installation(tmp_path), cwd=shared, prompt_file=_prompt(tmp_path),
                                      launch=launch)
     assert not (shared / ".dsh").exists()
+
+
+# The directory chain of a private working directory: each ancestor is checked, not only the leaf.
+
+UID, OTHER = 501, 502
+S = 0o1000
+
+
+def _chain(*levels):
+    return [(Path(f"/level{index}"), owner, mode) for index, (owner, mode) in enumerate(levels)]
+
+
+@pytest.mark.parametrize("levels, refused", [
+    pytest.param([(0, 0o40755), (UID, 0o40700)], None, id="root parent, private leaf"),
+    pytest.param([(0, 0o40755), (UID, 0o40777), (UID, 0o40700)], "can be changed", id="parent 0777 without sticky"),
+    pytest.param([(0, 0o40755), (UID, 0o41777), (UID, 0o40700)], None, id="sticky parent, leaf is the user's"),
+    pytest.param([(0, 0o41777), (UID, 0o40700)], None, id="system temporary directory"),
+    pytest.param([(0, 0o41777), (OTHER, 0o40700), (UID, 0o40700)], "can be changed|belongs", id="below sticky: other's"),
+    pytest.param([(0, 0o40755), (OTHER, 0o40755), (UID, 0o40700)], "belongs to another", id="middle level of another uid"),
+    pytest.param([(0, 0o40755), (UID, 0o40775), (UID, 0o40700)], "can be changed", id="middle level group-writable"),
+    pytest.param([(0, 0o40755), (UID, 0o40700)], None, id="private parent"),
+    pytest.param([(0, 0o40755), (UID, 0o40755)], "not private", id="leaf readable by others"),
+    pytest.param([(0, 0o40755), (OTHER, 0o40700)], "not private", id="leaf of another uid"),
+])
+def test_g4_the_whole_directory_chain_decides_whether_a_working_directory_is_private(levels, refused):
+    reason = dsh._workspace_refusal(_chain(*levels), UID)
+    if refused is None:
+        assert reason is None
+    else:
+        assert reason is not None and re.search(refused, reason), reason
+
+
+def test_g4_the_ancestors_below_a_sticky_directory_must_be_the_users():
+    # A sticky parent protects only the entry directly below it: that entry must be the user's.
+    chain = _chain((0, 0o41777), (OTHER, 0o40755), (UID, 0o40700))
+    assert dsh._workspace_refusal(chain, UID)
+    assert dsh._workspace_refusal(_chain((0, 0o41777), (UID, 0o40755), (UID, 0o40700)), UID) is None
+
+
+def test_g4_a_writable_parent_refuses_a_real_directory_before_any_file_is_written(tmp_path):
+    launch = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR)
+    parent = tmp_path / "shared-parent"
+    parent.mkdir()
+    parent.chmod(0o777)
+    cwd = parent / "private"
+    cwd.mkdir(mode=0o700)
+    with pytest.raises(RuntimeUnsupported, match="can be changed"):
+        dsh.DshRuntime().run_command(_installation(tmp_path), cwd=cwd, prompt_file=_prompt(tmp_path), launch=launch)
+    assert list(cwd.iterdir()) == []
+    parent.chmod(0o1777)  # sticky and the leaf is ours: the system temporary directory's shape
+    assert dsh.DshRuntime().run_command(_installation(tmp_path), cwd=cwd, prompt_file=_prompt(tmp_path),
+                                        launch=launch)[-2:] == ["--json", "-"]
+
+
+def test_g4_the_default_system_temporary_directory_is_accepted(tmp_path):
+    import tempfile
+
+    launch = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR)
+    cwd = Path(tempfile.mkdtemp(prefix="looper-tool-less-"))  # created as the launch's caller does: private, 0700
+    try:
+        command = dsh.DshRuntime().run_command(_installation(tmp_path), cwd=cwd, prompt_file=_prompt(tmp_path),
+                                               launch=launch)
+        home = next(item.split("=", 1)[1] for item in command if item.startswith("DSH_HOME="))
+        assert Path(home).parent == cwd.resolve() / ".dsh"
+    finally:
+        shutil.rmtree(cwd, ignore_errors=True)
 
 
 # The accepted set of "disabled" values: only the boolean true disables a plugin; a platform-gated expression

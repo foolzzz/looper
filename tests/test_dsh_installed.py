@@ -586,3 +586,29 @@ def test_installed_dsh_a_registered_tool_stops_a_tool_less_run_before_any_reques
         assert [row["reason"]["kind"] for row in rows if row.get("phase") == "turn_end"] == ["blocked"]
         assert _stream_result(launch, rows, code)["is_error"] is True
         assert read_records(Path(installation[2]["LOCAL_NETWORK_LOG"])) == []
+
+
+def test_installed_dsh_a_tool_registered_in_the_agent_scope_stops_a_tool_less_run(tmp_path, installation):
+    """G1: the check covers the calling agent's own registrations, which the global view does not list."""
+    probe = '''
+        ctx.on('agent/created', async ({ agent }) => {
+          agent.ctx.tools.register({ name: 'scoped_probe', description: 'probe', parameters: {},
+            output: { schema: { type: 'string' }, render: value => String(value) },
+            execute: async () => 'ran' });
+        });
+'''
+    marker = "        ctx.systemPrompt.section("
+    with _messages([["must not be requested"]], installation, "in-memory-fetch") as server:
+        launch, command, cwd = _tool_less_launch(tmp_path, installation, server)
+        runner = json.loads(Path(command[command.index("--patch") + 1]).read_text())[-1]["insert"][0]
+        bootstrap = Path(runner["name"].removeprefix("file://"))
+        module = Path(dsh.__file__).with_name("dsh_bootstrap.mjs")
+        source = module.read_text()
+        assert marker in source
+        patched = tmp_path / "scoped-bootstrap.mjs"
+        patched.write_text(source.replace(marker, probe + marker, 1))
+        bootstrap.write_text(bootstrap.read_text().replace(module.resolve().as_uri(), patched.as_uri()))
+        with _process(command, launch.environment(), cwd) as process:
+            code, rows, stderr = _finish(process)
+        assert len(server.requests) == 0, [t["name"] for t in server.requests[0]["body"].get("tools", [])]
+        assert [row["reason"]["kind"] for row in rows if row.get("phase") == "turn_end"] == ["blocked"], (rows, stderr)
