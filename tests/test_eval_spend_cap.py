@@ -7,6 +7,7 @@ import dataclasses
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -289,6 +290,109 @@ def test_a_second_turn_with_its_own_result_settles_at_it(world, monkeypatch):
                                                  {"type": "rate_limit_event"}]))
     assert call(script).returncode == 0
     assert ledger.spent() == pytest.approx(0.03)
+
+
+def launch_rows(ledger: spending.SpendLedger) -> list[dict]:
+    latest: dict[str, dict] = {}
+    for row in ledger.rows:
+        if row.get("kind") == "launch":
+            latest[row["launch"]] = {**latest.get(row["launch"], {}), **row}
+    return list(latest.values())
+
+
+def test_a_resident_session_that_reports_its_cost_and_is_closed_settles_and_the_next_case_starts(world, monkeypatch):
+    """The runner closed the session after it reported a cost: the launch is done at that cost.
+
+    A line after the result keeps a one-shot reservation. A resident session
+    (``--input-format stream-json``) still settles at the cost it reported, so the next case can start.
+    """
+    ledger = open_ledger(world.root / "ledger.jsonl", 1.0)
+    script, scope = wrapper(world, ledger, per_call=0.5)
+    monkeypatch.setenv("FAKE_COST", "0.04")
+    # The same trailing line that keeps a one-shot reservation.
+    monkeypatch.setenv("FAKE_AFTER", json.dumps([{"type": "system", "subtype": "init"}]))
+    assert call(script, "--input-format", "stream-json").returncode == 0
+    scope.settle_closed_resident(0.04)  # the server has stopped
+    scope.settle(0.04, "pass")
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "done" and launch.get("resident") is True
+    assert launch["spent_usd"] == pytest.approx(0.04)
+    assert ledger.spent() == pytest.approx(0.04)
+    script2, scope2 = wrapper(world, ledger, per_call=0.5, name="bin-next", case="next")
+    monkeypatch.setenv("FAKE_COST", "0.03")
+    assert call(script2, "--input-format", "stream-json").returncode == 0
+    scope2.settle_closed_resident(0.03)
+    scope2.settle(0.03, "pass")
+    assert ledger.spent() == pytest.approx(0.07)
+    assert ledger.spent() <= 1.0 + 1e-9
+
+
+def test_the_runner_settles_a_reported_resident_launch_its_wrapper_could_not(world, monkeypatch):
+    """The wrapper was killed after the result: the runner still settles that launch at the reported cost."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 1.0)
+    script, scope = wrapper(world, ledger, per_call=0.5)
+    monkeypatch.setenv("FAKE_COST", "0.04")
+    monkeypatch.setenv("FAKE_STAY", "1")
+    process = subprocess.Popen([str(script), "--print", "--model", "sonnet", "--input-format", "stream-json"],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+    try:
+        while b'"result"' not in (line := process.stdout.readline()):
+            assert line
+        os.killpg(process.pid, signal.SIGKILL)
+        assert process.wait(timeout=60) != 0
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=60)
+    (open_launch,) = launch_rows(ledger)
+    assert open_launch["state"] == "open"
+    scope.settle_closed_resident(0.04)
+    scope.settle(0.04, "pass")
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "done"
+    assert ledger.spent() == pytest.approx(0.04)
+    script2, _ = wrapper(world, ledger, per_call=0.5, name="bin-next", case="next")
+    monkeypatch.setenv("FAKE_COST", "0.02")
+    monkeypatch.delenv("FAKE_STAY")
+    assert call(script2, "--input-format", "stream-json").returncode == 0
+
+
+def test_a_resident_session_killed_without_a_result_keeps_its_reservation(world, monkeypatch):
+    ledger = open_ledger(world.root / "ledger.jsonl", 1.5)
+    script, scope = wrapper(world, ledger, per_call=0.5)
+    monkeypatch.setenv("FAKE_HOLD", "1")  # no result until stdin closes
+    monkeypatch.setenv("FAKE_COST", "0.04")
+    process = subprocess.Popen([str(script), "--print", "--model", "sonnet", "--input-format", "stream-json"],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert process.stdout.readline().startswith(b'{"type": "system"')
+        process.terminate()  # killed with the turn in flight, before any result
+        assert process.wait(timeout=60) != 0
+    finally:
+        process.communicate(timeout=60)
+    scope.settle_closed_resident(0.0)  # the runner closed it; it reported nothing
+    scope.settle(0.0, "error")
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "open"
+    assert ledger.spent() == pytest.approx(0.5 + SONNET)
+
+
+def test_nine_resident_cases_with_small_costs_all_run_under_a_dollar_fifty(world, monkeypatch):
+    """Nine resident cases at a few cents each fit a 1.50 approval once each launch settles at its report."""
+    costs = (0.086, 0.041, 0.055, 0.033, 0.062, 0.028, 0.047, 0.039, 0.051)
+    ledger = open_ledger(world.root / "ledger.jsonl", 1.5)
+    monkeypatch.setenv("FAKE_AFTER", json.dumps([{"type": "system", "subtype": "init"}]))
+    for index, cost in enumerate(costs):
+        script, scope = wrapper(world, ledger, per_call=0.5, name=f"bin{index}", case=f"case{index}")
+        monkeypatch.setenv("FAKE_COST", str(cost))
+        done = call(script, "--input-format", "stream-json")
+        assert done.returncode == 0, done.stderr
+        scope.settle_closed_resident(cost)
+        scope.settle(cost, "pass")
+    assert len(launches(world)) == 9
+    assert ledger.refusals() == []
+    assert ledger.spent() == pytest.approx(sum(costs))
+    assert ledger.spent() <= 1.5 + 1e-9
 
 
 def held_open(script: Path, *args: str) -> subprocess.Popen:

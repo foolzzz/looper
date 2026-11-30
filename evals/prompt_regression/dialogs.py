@@ -4633,6 +4633,7 @@ def run(
             if scope is not None:  # the server has stopped: a clean case settles at what it recorded
                 if refusal := scope.refusal():
                     row = {**row, **error_row(ErrorClass.SPENDING_CAP, refusal, stopped_by_cap=True)}
+                scope.settle_closed_resident(cost)  # the resident session is closed; keep a launch with no report
                 scope.settle(cost, "error" if row.get("error_class") or row.get("stopped_by_cap") else "pass")
             return {**row, "cost_usd": round(cost, 6), "models": models}
 

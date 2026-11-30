@@ -848,6 +848,7 @@ def main() -> int:
                     positive.update(stopped_by_cap=True, error=refusal, passed=False)
                 unclean = (positive.get('error') or positive.get('stopped_by_cap')
                            or positive.get('checks', {}).get('reply_received') is not None)  # a turn left unanswered
+                scope.settle_closed_resident(positive.get('cost_usd'))  # resident launch, if it reported a cost
                 scope.settle(positive.get('cost_usd'), 'error' if unclean else 'pass')
             positive['seconds'] = round(time.monotonic() - started, 2)
             if args.fake:
