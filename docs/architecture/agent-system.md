@@ -2679,9 +2679,11 @@ Manager tools.
   release. To roll back, install the previous Looper release together with its
   pinned `dsh` (for example `@deepseek-ai/dsh@0.2.1-rc.2` for Looper releases
   before this one); the two must move together.
-  Only `deepseek-flash`, `deepseek-flash[1m]`, `deepseek-v4-pro` and
-  `deepseek-v4-pro[1m]` are accepted; the `[1m]` suffix is removed on the wire,
-  after validating the saved model reference. Effort is `low`, `high`
+  Any saved model of the provider is accepted and its id is sent unchanged,
+  so a gateway's own model ids work; only the catalog aliases
+  `deepseek-flash[1m]` and `deepseek-v4-pro[1m]` lose their `[1m]` suffix on
+  the wire. The model's saved context window is passed to DSH; without one DSH
+  assumes 1,000,000 tokens. Effort is `low`, `high`
   or `max`, default `high`; `off`, `medium` and `xhigh` are rejected. OAuth
   and providers without Messages are rejected. The default endpoint is
   `https://api.deepseek.com/anthropic`; an explicit Messages-compatible
