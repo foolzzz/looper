@@ -766,6 +766,21 @@ class RuntimeAdapter(ABC):
         """Why a run failed, from what its runtime reported (``failures``); None when it does not say."""
         return None
 
+    # --- Reading a finished run's result (the defaults are Claude Code's result shape) ---
+
+    def refused(self, result: Mapping[str, Any]) -> bool:
+        """Whether the model refused to answer, as the result says."""
+        return result.get("stop_reason") == "refusal"
+
+    def rate_limited(self, result: Mapping[str, Any]) -> bool:
+        """Whether the model's rate limit or quota stopped the run, as the result says."""
+        return result.get("api_error_status") == 429
+
+    def answered_models(self, result: Mapping[str, Any]) -> tuple[str, ...] | None:
+        """The models that answered, sorted, as the result's usage names them; None when the runtime does not
+        report which model answered (the check that another model answered cannot be made)."""
+        return tuple(sorted(str(name) for name in (result.get("modelUsage") or {})))
+
     # --- Its own login ---
 
     # The models the Agent Profile form suggests with the runtime's own login (any model is taken).

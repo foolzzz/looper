@@ -33,6 +33,7 @@ from .pricing import RunSpend, usage_event
 
 if TYPE_CHECKING:
     from ..claude_cli import CapStop, ResidentTurn
+    from ..failures import Evidence, Failure
     from .cancel import TurnCancel
     from . import StopMethod
     from ..agent_settings import Launch
@@ -512,6 +513,32 @@ class DshRuntime(RuntimeAdapter):
 
     def cost(self, usage: Usage, provider: ProviderSpec) -> RunCost:
         return RunCost(usage, self.cost_source(provider))
+
+    # --- A finished run's result: the turn's end reason is ``stop_reason`` (``{"kind": "error", "error": {...}}``) ---
+
+    @staticmethod
+    def _stop_error(result: Mapping[str, Any]) -> Mapping[str, Any]:
+        reason = result.get("stop_reason")
+        error = reason.get("error") if isinstance(reason, Mapping) and reason.get("kind") == "error" else None
+        return error if isinstance(error, Mapping) else {}
+
+    def refused(self, result: Mapping[str, Any]) -> bool:
+        return self._stop_error(result).get("code") == "CONTENT_REFUSED"
+
+    def rate_limited(self, result: Mapping[str, Any]) -> bool:
+        error = self._stop_error(result)
+        return error.get("status") == 429 or error.get("code") == "RATE_LIMIT"
+
+    def answered_models(self, result: Mapping[str, Any]) -> tuple[str, ...] | None:
+        """DSH names the model it asked for, never the one the provider answered with."""
+        return None
+
+    def failure_signal(self, result_event: dict[str, Any] | None, evidence: Evidence) -> Failure | None:
+        from ..failures import Failure, FailureCause
+
+        if result_event is not None and result_event.get("is_error") is True and self.rate_limited(result_event):
+            return Failure(FailureCause.RATE_LIMIT)
+        return None
 
     def budget_error(self, result_event: dict[str, Any] | None) -> str | None:
         from ..claude_cli import SOFT_CAP, budget_error
