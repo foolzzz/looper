@@ -1249,6 +1249,16 @@ def _skill_inspect(agent: str, home: Path, packaged: Path) -> dict[str, Any]:
     return entry
 
 
+def _skill_inside(root: Path, item: Path) -> None:
+    """Raise unless every directory from ``item``'s parent up to ``root`` is a real directory (no link)."""
+    for parent in (item.parent, *item.parent.parents):
+        if parent.is_symlink():
+            raise CliError(f"{parent} is a link; nothing was written or removed through it")
+        if parent == root:
+            return
+    raise CliError(f"{item} is outside {root}; nothing was written or removed")
+
+
 def _skill_clear(path: Path) -> None:
     """Remove the files install wrote and the marker, starting from what is actually in the directory.
 
@@ -1265,13 +1275,7 @@ def _skill_clear(path: Path) -> None:
             key = str(item.relative_to(path))
             if key != SKILL_MARKER and key not in manifest:
                 continue
-            for parent in (item.parent, *item.parent.parents):  # lstat each level up to the skill directory
-                if parent.is_symlink():
-                    raise CliError(f"{parent} is a link; stopped without removing more")
-                if parent == path:
-                    break
-            else:
-                raise CliError(f"{item} is outside {path}; stopped without removing more")
+            _skill_inside(path, item)
             with contextlib.suppress(OSError):
                 item.unlink()
         if base != path and str(base.relative_to(path)) in ours and not base.is_symlink():
@@ -1281,8 +1285,14 @@ def _skill_clear(path: Path) -> None:
         path.rmdir()
 
 
+def _skill_check_write(directory: Path, packaged: Path) -> None:
+    for key in _skill_files(packaged):
+        _skill_inside(directory, directory / key)
+
+
 def _skill_write_copy(directory: Path, packaged: Path) -> None:
     files = _skill_files(packaged)
+    _skill_check_write(directory, packaged)  # all of them first, so a refusal writes nothing
     for key in files:
         (directory / key).parent.mkdir(parents=True, exist_ok=True)
         (directory / key).unlink(missing_ok=True)
@@ -1301,6 +1311,8 @@ def _skill_place(path: Path, packaged: Path, copy: bool) -> None:
         except OSError as exc:
             raise CliError(f"cannot create {skills}: {exc.strerror}") from exc
     if path.is_dir() and not path.is_symlink():  # a forced copy over a changed copy that holds files of its own
+        if not copy:
+            raise CliError(f"{path} still exists; a link was not made")
         _skill_write_copy(path, packaged)
         return
     if not copy:
@@ -1330,6 +1342,9 @@ def _skill_install_one(entry: dict[str, Any], packaged: Path, copy: bool, force:
         path.unlink()
     elif state == "copied":
         _skill_clear(path)  # ours and unchanged, just the other kind or out of date
+        if path.exists():
+            entry.update(action="refused", message=f"{path} could not be removed; nothing more was changed")
+            return
     elif state == "other":
         if not force:
             entry.update(action="refused", message=f"other content present ({entry['detail']}); "
@@ -1343,7 +1358,12 @@ def _skill_install_one(entry: dict[str, Any], packaged: Path, copy: bool, force:
                 entry.update(action="refused", message=f"{path} holds files install did not write "
                              f"({', '.join(extra)}); they are kept, so it cannot become a link")
                 return
+            if copy:
+                _skill_check_write(path, packaged)
             _skill_clear(path)
+            if path.exists() and not copy:  # something could not be removed: say so, never end up as a copy
+                entry.update(action="refused", message=f"{path} could not be emptied; it was not turned into a link")
+                return
         else:
             entry.update(action="refused", message=f"other content present ({entry['detail']}); "
                          "it is not ours to replace; move it away yourself")

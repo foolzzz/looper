@@ -395,3 +395,46 @@ def test_a_manifest_key_through_a_linked_subdirectory_is_not_followed(
     assert _sentinels(tmp_path) == guard
     assert code == 0 and not (destination / "SKILL.md").exists()
     assert (destination / "sub").is_symlink()  # a link we did not write is left where it is
+
+
+def test_a_copy_is_never_written_through_a_linked_subdirectory(
+        home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    packaged = tmp_path / "packaged"
+    (packaged / "sub").mkdir(parents=True)
+    (packaged / "SKILL.md").write_text("---\nname: looper-skill\ndescription: d\n---\n")
+    (packaged / "sub" / "more.md").write_text("more")
+    monkeypatch.setattr(loopercli, "_skill_directory", lambda: packaged)
+    (home / ".codex").mkdir()
+    assert run(capsys, "install", "--agent", "codex", "--copy")[0] == 0
+    destination = target(home, "codex")
+    assert (destination / "sub" / "more.md").read_text() == "more"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    (destination / "sub" / "more.md").unlink()
+    (destination / "sub").rmdir()
+    (destination / "sub").symlink_to(outside, target_is_directory=True)
+    before = (destination / "SKILL.md").read_text()
+    for args in (("install", "--copy", "--force"), ("install", "--copy")):
+        code, _, err = run(capsys, *args, "--agent", "codex")
+        assert code == 1 and "error:" in err, args
+        assert sorted(p.name for p in outside.iterdir()) == ["keep.txt"]
+        assert (destination / "SKILL.md").read_text() == before
+
+
+def test_a_link_request_that_cannot_empty_the_copy_is_refused_not_turned_into_a_copy(
+        home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (home / ".codex").mkdir()
+    run(capsys, "install", "--agent", "codex", "--copy")
+    destination = target(home, "codex")
+    (destination / "SKILL.md").unlink()  # a copy that only lacks a file
+    destination.chmod(0o500)  # nothing in it can be removed
+    try:
+        code, out, err = run(capsys, "install", "--agent", "codex", "--force")
+        assert code == 1 and "linked" not in out and "could not" in err
+        assert not destination.is_symlink() and (destination / MARKER).is_file()
+    finally:
+        destination.chmod(0o700)
+    # when it can be removed, the result is a link, and the report says so
+    code, out, _ = run(capsys, "install", "--agent", "codex", "--force")
+    assert code == 0 and destination.is_symlink() and "linked" in out
