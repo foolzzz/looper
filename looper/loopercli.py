@@ -1117,19 +1117,195 @@ def _skill_directory() -> Path:
     return directory
 
 
+SKILL_NAME = "looper-skill"
+SKILL_MARKER = ".looper-skill-installed"  # in a copy made by ``skill install --copy``: how uninstall knows it is ours
+SKILL_AGENTS = ("claude", "codex", "dsh", "agents")
+_SKILL_HOSTS = ("claude", "codex", "dsh")  # what ``install --agent all`` covers; ``agents`` is the shared directory
+_SKILL_STATES = {"not_installed": "not installed", "linked": "linked", "copied": "copied",
+                 "other": "other content present", "agent_missing": "agent home missing"}
+
+
 def _skill_arguments(parser: Parser) -> None:
     operations = parser.add_subparsers(dest="skill_operation", required=True, metavar="OPERATION")
     operations.add_parser("path", help="print the directory of the packaged skill")
     operations.add_parser("show", help="print the skill's SKILL.md")
+    for name, text in (("install", "link (or --copy) the packaged skill into host agents' skill directories"),
+                       ("status", "show where the skill is installed and whether a copy is stale"),
+                       ("uninstall", "remove the link or copy that install made")):
+        sub = operations.add_parser(name, help=text)
+        sub.add_argument("--agent", choices=(*SKILL_AGENTS, "all"), default="all",
+                         help="claude: $CLAUDE_CONFIG_DIR or ~/.claude; codex: $CODEX_HOME or ~/.codex; "
+                              "dsh: $DSH_HOME or ~/.dsh; agents: the shared $DSH_AGENTS_HOME or ~/.agents. "
+                              "'all' is claude, codex and dsh for install and all four for status and uninstall")
+        if name == "install":
+            sub.add_argument("--copy", action="store_true", help="copy the skill instead of linking it")
+            sub.add_argument("--force", action="store_true",
+                             help="replace a link, or a previous copy of this skill, that install would refuse")
+
+
+def _skill_home(variable: str, default: str) -> Path:
+    value = os.environ.get(variable)
+    if not value:
+        return Path(os.path.expanduser("~")) / default
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise CliError(f"{variable} must be an absolute path, got {value!r}")
+    return path
+
+
+def _skill_homes() -> dict[str, Path]:
+    return {"claude": _skill_home("CLAUDE_CONFIG_DIR", ".claude"), "codex": _skill_home("CODEX_HOME", ".codex"),
+            "dsh": _skill_home("DSH_HOME", ".dsh"), "agents": _skill_home("DSH_AGENTS_HOME", ".agents")}
+
+
+def _skill_files(directory: Path) -> dict[str, bytes]:
+    return {str(item.relative_to(directory)): item.read_bytes()
+            for item in sorted(directory.rglob("*")) if item.is_file() and item.name != SKILL_MARKER}
+
+
+def _skill_name(directory: Path) -> str | None:
+    try:
+        text = (directory / "SKILL.md").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    match = re.match(r"---\n(.*?)\n---\n", text, re.DOTALL)
+    for line in match.group(1).splitlines() if match else ():
+        key, _, value = line.partition(":")
+        if key.strip() == "name":
+            return value.strip()
+    return None
+
+
+def _skill_inspect(agent: str, home: Path, packaged: Path) -> dict[str, Any]:
+    """The state of one target. A directory is a copy of ours only when it carries the marker."""
+    path = home / "skills" / SKILL_NAME
+    entry: dict[str, Any] = {"agent": agent, "path": str(path), "state": "not_installed", "stale": False,
+                             "previous_copy": False}
+    if path.is_symlink():
+        if path.resolve() == packaged.resolve():
+            entry["state"] = "linked"
+        else:
+            entry.update(state="other", detail=f"a link to {os.readlink(path)}")
+    elif path.is_dir():
+        if (path / SKILL_MARKER).is_file():
+            entry.update(state="copied", stale=_skill_files(path) != _skill_files(packaged))
+        else:
+            previous = _skill_name(path) == SKILL_NAME
+            entry.update(state="other", previous_copy=previous,
+                         detail="a directory that looks like a manual copy of this skill" if previous
+                         else "a directory that is not this skill")
+    elif path.exists():
+        entry.update(state="other", detail="a file")
+    elif not home.is_dir():
+        entry["state"] = "agent_missing"
+    return entry
+
+
+def _skill_remove(path: Path, packaged: Path) -> bool:
+    """Remove a link, or a copy that holds nothing but the packaged files and the marker; false when it holds more."""
+    if path.is_symlink():
+        path.unlink()
+        return True
+    allowed = {*_skill_files(packaged), SKILL_MARKER}
+    items = sorted(path.rglob("*"), key=lambda item: len(item.parts), reverse=True)
+    if any(not item.is_dir() and str(item.relative_to(path)) not in allowed for item in items):
+        return False
+    for item in items:
+        item.rmdir() if item.is_dir() else item.unlink()
+    path.rmdir()
+    return True
+
+
+def _skill_place(path: Path, packaged: Path, copy: bool) -> None:
+    skills = path.parent
+    if not skills.is_dir():
+        skills.mkdir(mode=0o700)  # never its parent, the agent's own home
+    if not copy:
+        path.symlink_to(packaged, target_is_directory=True)
+        return
+    staging = skills / f".{SKILL_NAME}.{os.getpid()}.tmp"
+    staging.mkdir(mode=0o700)
+    try:
+        for relative, content in _skill_files(packaged).items():
+            (staging / relative).parent.mkdir(parents=True, exist_ok=True)
+            (staging / relative).write_bytes(content)
+        (staging / SKILL_MARKER).write_text(f"installed by loopercli skill install {__version__}\n", encoding="utf-8")
+        staging.rename(path)
+    except BaseException:
+        _skill_remove(staging, packaged)
+        raise
+
+
+def _skill_install_one(entry: dict[str, Any], packaged: Path, copy: bool, force: bool) -> None:
+    path = Path(entry["path"])
+    state = entry["state"]
+    if state == "agent_missing":
+        entry.update(action="skipped", message=f"agent not found: {path.parent.parent} does not exist")
+        return
+    wanted = "copied" if copy else "linked"
+    if state == wanted and not entry["stale"]:
+        entry.update(action="unchanged", message="already installed")
+        return
+    if state in ("linked", "copied"):
+        # Ours, but the other kind or out of date: refreshed without --force, unless the copy holds extra files.
+        if not _skill_remove(path, packaged):
+            entry.update(action="refused", message="a copy that holds files of its own is not ours to remove")
+            return
+    elif state == "other":
+        replaceable = path.is_symlink() or entry["previous_copy"]
+        if not (force and replaceable and _skill_remove(path, packaged)):
+            hint = ("use --force to replace it" if replaceable and not force
+                    else "it is not ours to remove; move it away yourself")
+            entry.update(action="refused", message=f"other content present ({entry['detail']}); {hint}")
+            return
+    _skill_place(path, packaged, copy)
+    entry.update(action=wanted, state=wanted, stale=False, message=wanted)
+
+
+def _skill_uninstall_one(entry: dict[str, Any], packaged: Path) -> None:
+    if entry["state"] in ("not_installed", "agent_missing"):
+        entry.update(action="unchanged", message="not installed")
+    elif entry["state"] == "other" or not _skill_remove(Path(entry["path"]), packaged):
+        entry.update(action="refused", message="other content present; it is not ours to remove")
+    else:
+        entry.update(action="removed", state="not_installed", stale=False, message="removed")
 
 
 def _skill(args: argparse.Namespace, ctx: Context) -> int:
-    directory = _skill_directory()
-    if args.skill_operation == "path":
-        print(directory)
-    else:
-        sys.stdout.write((directory / "SKILL.md").read_text(encoding="utf-8"))
-    return EXIT_OK
+    packaged = _skill_directory().resolve()
+    operation = args.skill_operation
+    if operation == "path":
+        print(packaged)
+        return EXIT_OK
+    if operation == "show":
+        sys.stdout.write((packaged / "SKILL.md").read_text(encoding="utf-8"))
+        return EXIT_OK
+    homes = _skill_homes()
+    install = operation == "install"
+    agents = (_SKILL_HOSTS if install else SKILL_AGENTS) if args.agent == "all" else (args.agent,)
+    entries = [_skill_inspect(agent, homes[agent], packaged) for agent in agents]
+    if install:
+        for entry in entries:
+            _skill_install_one(entry, packaged, args.copy, args.force)
+    elif operation == "uninstall":
+        for entry in entries:
+            _skill_uninstall_one(entry, packaged)
+    if ctx.as_json:
+        print(json.dumps({"targets": entries}, ensure_ascii=False, indent=2))
+    for entry in entries:
+        if ctx.as_json:
+            continue
+        words = entry.get("message") or _SKILL_STATES[entry["state"]]
+        if operation == "status":
+            words = _SKILL_STATES[entry["state"]] + (f" ({entry['detail']})" if entry.get("detail") else "")
+            words += "; stale: differs from the packaged skill, run install again" if entry["stale"] else ""
+        print(f"{entry['agent']:<7} {entry['path']}  {words}")
+    # A refusal is an error; a missing agent is one only when the user named that agent.
+    problems = [entry for entry in entries if operation != "status"
+                and (entry["action"] == "refused" or (entry["action"] == "skipped" and args.agent != "all"))]
+    if problems and not ctx.as_json:
+        print("error: " + "; ".join(f"{entry['agent']}: {entry['message']}" for entry in problems), file=sys.stderr)
+    return EXIT_ERROR if problems else EXIT_OK
 
 
 HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
@@ -1150,7 +1326,7 @@ HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
     HandCommand("wait", "Wait until a task needs you, ends, or the timeout passes (exit 6)", _wait_arguments, _wait),
     HandCommand("schedule-log", "Print a command schedule run's log as it was written (--tail N: its last N lines)",
                 _schedule_log_arguments, _schedule_log),
-    HandCommand("skill", "Print the directory (path) or the text (show) of the skill packaged with Looper",
+    HandCommand("skill", "Print (path, show), install, check (status) or remove (uninstall) the packaged skill",
                 _skill_arguments, _skill),
 )}
 

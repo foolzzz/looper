@@ -20,7 +20,7 @@
 
 - 不对网络开放：客户端令牌只在回环连接上有效（D4）。
 - 不做 MCP 包装（以后有不带 shell 的客户端再在同一个 API 上包一层）。
-- Looper 不写任何用户的 agent 配置（skill 由用户自己装，第 13 节）。
+- Looper 不自行改动用户的 agent 配置：只有用户明确执行 `loopercli skill install` 时，才往 agent 的 skill 目录里放一个链接或副本（D11，第 13 节）。
 - 客户端不能管理客户端令牌，也碰不到操作者的凭据：令牌只在 Settings 里由操作者创建和吊销，操作者密码只由操作者设置和清除；客户端令牌无论经哪条路径都换不到操作者会话（D3，第 6 节）。
 - 阶段 1 不把关卡和进度推进客户端的对话（第 11 节）。
 - 阶段 1 不迁移控制台的请求，不改任何现有路由的行为。
@@ -65,7 +65,7 @@
 | D8 | `loopercli chat` 走现有聊天实现：消息经 `WebChannelAdapter` 进管家，`channel_context.client` 由服务端按令牌填写；管家的渠道行写明是 loopercli 和客户端名字；对话默认新开线程，线程归这个客户端，别的客户端和控制台的线程都不能用 |
 | D9 | 客户端对话里建的任务（默认管家也一样）记 `origin_thread`，接受和结束写回这个对话 |
 | D10 | `loopercli`：`looper/loopercli.py`，只用标准库和 `looper.__version__`；运行时取文档生成子命令；地址和令牌在 `~/.config/looper/client.json`（0600，每次调用读）|
-| D11 | `looper-skill`：一个 `SKILL.md`，规范副本随包发布（`looper/skill/looper-skill/SKILL.md`），仓库里的 Claude Code 插件目录放一份由测试保证一致的副本；Looper 不写用户的 agent 配置 |
+| D11 | `looper-skill`：一个 `SKILL.md`，规范副本随包发布（`looper/skill/looper-skill/SKILL.md`），仓库里的 Claude Code 插件目录放一份由测试保证一致的副本；Looper 不自行改动用户的 agent 配置，只在用户明确执行 `loopercli skill install` 时往 skill 目录放一个链接或副本 |
 | D12 | 管家的提示词和工具一字不改；唯一的模型可见改动是客户端消息前的渠道行（第 17 节）|
 | D13 | 阶段 2 把其余 HTTP 路由描述进 v1，`config export/import` 搬到 API 和 `loopercli`（`doctor` 和密码重设另有 API 操作，同时留在 `looper` 作离线救援），重复实现合并，控制台改用 v1；阶段 3 做任务附件 |
 
@@ -231,10 +231,20 @@
 7. **管理 Profile：** `agent-profiles list|create|update|delete`；`delete` 和改动都按第 3 条先问用户；待确认的直接操作用 `loopercli confirm`。
 8. **不做的：** 不用 curl 或直接读写 Looper 的文件和数据库；不把令牌写进任何命令、文件或消息；不发 `/new`，除非用户要求。
 
-**安装（Looper 不写任何人的 agent 配置）：**
+**安装（用户明确执行才写，Looper 不自行改动任何 agent 配置）：**
 
-- **Claude Code：** 仓库里有插件 `plugins/looper/`（`.claude-plugin/plugin.json`、`skills/looper-skill/SKILL.md`）和仓库根的 `.claude-plugin/marketplace.json`。用户自己执行 `claude plugin marketplace add foolzzz/looper`、`claude plugin install looper@looper`，或开发时 `claude --plugin-dir plugins/looper`。命令形式「需要验证」：以实现时安装的 Claude Code 版本的帮助为准。
-- **Codex、OMP：** `loopercli skill path` 打印随包安装的 `looper-skill` 目录，`loopercli skill show` 打印 `SKILL.md`。用户把这个目录复制或链接到自己的 skill 目录（Codex 的 `$CODEX_HOME/skills/`、OMP 的 skill 目录），或在自己的 `AGENTS.md` 里引用它；各自的目录位置「需要验证」，README 按实测写。
+- **Claude Code、Codex、DSH：** `loopercli skill install [--agent claude|codex|dsh|agents|all]`（默认 `all`，即 claude、codex、dsh），`skill status`、`skill uninstall` 同参数（`status` 和 `uninstall` 的 `all` 含 `agents`）。默认在目标 skill 目录里放一个指向随包 `looper-skill` 目录的符号链接，升级 Looper 后 skill 随之更新；`--copy` 改为复制（目录里留一个 `.looper-skill-installed` 标记文件）。目标目录：
+
+  | `--agent` | 目录 | 环境变量 | 依据 |
+  |---|---|---|---|
+  | `claude` | `~/.claude/skills/looper-skill` | `CLAUDE_CONFIG_DIR` | 默认目录是 Claude Code 的文档约定；`CLAUDE_CONFIG_DIR` 下的 `skills` 是按「该变量指定配置目录」推定，未在真实 Claude Code 上验证（它没有离线的 skill 列表命令，验证需要模型请求） |
+  | `codex` | `$CODEX_HOME/skills/looper-skill`（默认 `~/.codex/skills`） | `CODEX_HOME` | codex-cli 0.172.0 的 `codex debug prompt-input`（不请求模型）在只装了这个目录时列出 `looper-skill` |
+  | `dsh` | `$DSH_HOME/skills/looper-skill`（默认 `~/.dsh/skills`），只有 DSH 读 | `DSH_HOME` | `@deepseek-ai/dsh-skill-filesystem` 的 README 与源码（user-dsh，rank 400）；用该包真实的 `FileSystemSkillProvider.list()` 在临时 HOME 里发现了符号链接和副本两种安装 |
+  | `agents` | `$DSH_AGENTS_HOME/skills/looper-skill`（默认 `~/.agents/skills`），共享目录 | `DSH_AGENTS_HOME` | DSH 扫描它（user-agents，rank 500，同上实测）；Codex 0.172.0 也扫描 `~/.agents/skills`（只装这个目录时 `debug prompt-input` 列出了 skill）；Claude Code 不读它，其二进制里该路径只出现在从 Cursor 导入配置的代码中（推断，未实测）。装它会让 Codex 和 DSH 都看到，所以 `all` 不含它，避免在 `~/.codex` 与 `~/.agents` 重复 |
+
+  规则：目标是已有的真实目录、文件，或指向别处的链接时一律不覆盖也不删，报告并以退出码 1 结束；`--force` 只替换指向别处的符号链接，或 `SKILL.md` 的 `name` 同为 `looper-skill` 的无标记目录，且该目录里只有随包文件，多出任何文件仍拒绝。`uninstall` 只删指向随包目录的链接，或带标记且只有随包文件的副本。只创建 `skills` 子目录（新建为 0700），不创建 agent 自己的主目录：主目录不存在时该目标报「agent not found」，`all` 下跳过不算错，明确指定单个 agent 时退出码 1。`status` 逐目标给出路径、状态（not installed / linked / copied / other content present / agent home missing）以及副本是否已过期（与随包 `SKILL.md` 不同，再运行 `install` 即刷新），`--json` 输出同样内容。Claude Code 也可以用下面的插件。
+- **Claude Code 插件：** 仓库里有插件 `plugins/looper/`（`.claude-plugin/plugin.json`、`skills/looper-skill/SKILL.md`）和仓库根的 `.claude-plugin/marketplace.json`。用户自己执行 `claude plugin marketplace add foolzzz/looper`、`claude plugin install looper@looper`，或开发时 `claude --plugin-dir plugins/looper`。命令形式「需要验证」：以实现时安装的 Claude Code 版本的帮助为准。
+- **OMP 和其他 agent：** `loopercli skill path` 打印随包安装的 `looper-skill` 目录，`loopercli skill show` 打印 `SKILL.md`；在自己的 `AGENTS.md` 里引用它。OMP 的 skill 目录位置没有确认，不提供 `--agent omp`。
 - 插件里的副本与随包的副本由测试保证逐字节一致；skill 里提到的每个 `loopercli` 命令都由测试对照手写命令和文档检查存在。
 
 ## 14. 任务附件（阶段 3）
