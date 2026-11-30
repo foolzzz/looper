@@ -63,3 +63,51 @@ def test_the_switch_off_check_holds_the_pinned_contracts_and_would_see_the_advis
     assert digest == acceptance.pinned_off_digest()
     assert acceptance.ADVISOR_WORDS.search(reply_contract(3, advisor=True))
     assert not any(acceptance.ADVISOR_WORDS.search(text) for text in contracts.values())
+
+
+class _Roles:
+    """The server's role layers and registry, as far as choosing a profile for a role goes: ``refuses`` names the
+    roles whose layer refuses a DSH profile, as the real settings do."""
+
+    def __init__(self, refuses=("processor",)):
+        self.layers: dict[str, str] = {}
+        self.posts: list[tuple[str, dict]] = []
+        self.refuses = refuses
+
+    def post(self, path, body):
+        self.posts.append((path, body))
+        if path == "/api/v1/agent_settings/update_role":
+            if body["role"] in self.refuses:
+                raise acceptance.runner.ApiError(f"POST {path} answered 400: cannot run the {body['role']}",
+                                                 status=400, body=None)
+            self.layers[body["role"]] = body["values"]["profile_id"]
+            return {"status": "ok", "result": {}}
+        assert path == "/api/v1/agent_settings/get"
+        return {"status": "ok", "result": {"roles": {role: {"values": {"profile_id": profile}}
+                                                     for role, profile in self.layers.items()}}}
+
+
+def test_a_dsh_choice_goes_to_the_advisor_and_its_judge_only_and_the_processor_refuses_it(monkeypatch) -> None:
+    api = _Roles()
+    monkeypatch.setattr(acceptance.runner, "register_agent", lambda api, spec: {"profile_id": "agent-1", "name": "dsh/x"})
+    chosen = acceptance.choose_dsh(api, {"runtime": {"type": "dsh"}})
+    assert [(body["role"], body["values"]) for path, body in api.posts] == [
+        ("advisor", {"profile_id": "agent-1"}), ("advice_check", {"profile_id": "agent-1"})]
+    read = acceptance.read_back_dsh(api, chosen)
+    assert read["chosen"] is True and "cannot run the processor" in read["processor_refusal"]
+    assert "processor" not in api.layers
+
+
+def test_a_dsh_choice_that_the_processor_accepts_is_reported_as_not_refused() -> None:
+    """The check can fail: a server that took the processor's choice shows no refusal, and the report fails."""
+    api = _Roles(refuses=())
+    api.layers.update(advisor="agent-1", advice_check="agent-1")
+    read = acceptance.read_back_dsh(api, {"profile_id": "agent-1", "name": "dsh/x"})
+    assert read["processor_refusal"] is None
+
+
+def test_only_a_dsh_spec_can_be_chosen_for_the_advisor() -> None:
+    import pytest
+
+    with pytest.raises(acceptance.runner.EvalError, match="runtime type is dsh"):
+        acceptance.choose_dsh(_Roles(), {"runtime": {"type": "claude-code"}})

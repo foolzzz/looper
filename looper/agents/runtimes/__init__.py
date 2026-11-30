@@ -544,6 +544,13 @@ class RuntimeAdapter(ABC):
     # Claude Code's does (``--max-budget-usd``); a runtime that reports its cost only when a run ends has no cap.
     runtime_cost_capped: ClassVar[bool] = True
     can_replace_system_prompt: ClassVar[bool] = False
+    # Whether its usage never splits cache writes by duration and its writes have one price (DSH): a cost at its
+    # provider's prices is then exact without the split. False for every other runtime.
+    cache_writes_untimed: ClassVar[bool] = False
+    # Whether a launch with no tool (``Launch.no_tools``) replaces the system prompt although a launch with tools
+    # cannot: the runtime's own prompt describes tools the run does not have. A narrower claim than
+    # ``can_replace_system_prompt``, which also decides a Manager's, Planner's or Worker's mode (``can_replace_for``).
+    replaces_prompt_without_tools: ClassVar[bool] = False
     # Its runs load the operator's personal configuration (they keep the operator's HOME), and nothing turns that off.
     loads_operator_config: ClassVar[bool] = False
     # How its resident sessions run. A runtime with ACP falls back to a process per turn when it cannot serve one.
@@ -836,6 +843,12 @@ def room_push(launch: Launch) -> RoomPush:
 def waits_without_turns(runtime: RuntimeAdapter) -> bool:
     """Whether a run can stay idle between turns and wake on input or background work."""
     return runtime.run_input and Capability.AUTONOMOUS_TURNS in runtime.capabilities
+
+
+def can_replace_for(adapter: RuntimeAdapter, launch: Launch) -> bool:
+    """Whether ``launch`` replaces ``adapter``'s default system prompt: the runtime can in every launch, or only in
+    one without tools (``replaces_prompt_without_tools``)."""
+    return adapter.can_replace_system_prompt or (launch.no_tools and adapter.replaces_prompt_without_tools)
 
 
 def replace_refusal(adapter: RuntimeAdapter) -> str | None:

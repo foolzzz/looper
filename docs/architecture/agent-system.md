@@ -2693,12 +2693,28 @@ Manager tools.
   persisted owner Sessions, an MCP bootstrap for Looper tools and read-only
   snapshots for consults. Catalog skills and external MCP are available on
   that path; root usage alone does not establish complete auxiliary billing.
-  Looper's prompt is appended literally to DSH's built-in prompt; replace is
-  unavailable. Private homes under the runtime root import no operator login.
+  In a launch with tools, Looper's prompt is appended literally to DSH's
+  built-in prompt; replace is unavailable there (`can_replace_system_prompt` is
+  false, so a Manager, Planner, Worker or Reviewer on DSH appends whatever its
+  role's mode says). Private homes under the runtime root import no operator
+  login.
 
   The adapter can also build a tool-less launch (`Launch.no_tools`), always on
   that CLI path (the runner mode delegates it) and only for the pinned version.
-  No role can select it yet: DSH does not declare `no_tools`. The launch
+  Two roles select it: the advisor and its judge (`advice_check`). A DSH
+  profile is refused, where it is chosen and again where the run launches
+  (`RuntimeAdapter.roles`, checked by `check_roles`, `spawn` and the processor),
+  for every other tool-less role (the processor, the leads check, the outbound
+  check and the two memory roles); the roles it served before keep working,
+  the task Manager included. Only this launch replaces the system prompt
+  (`replaces_prompt_without_tools`, read through `runtimes.can_replace_for`):
+  Looper's text is then the whole system prompt and DSH adds no section. The
+  provider's answer does not name the model that gave it, so a DSH run cannot
+  prove which model answered: its record says `models_verified: false`, and the
+  only evidence is that its one request names the configured model. The
+  built-in DSH runtime's stored capabilities are refreshed when it is probed at
+  the supported version; a runtime an operator registered is probed again to get
+  `no_tools`. The launch
   guarantees that a request carries no tool definition, that a model's tool
   call executes nothing and ends the run after one request, that the system
   prompt is exactly Looper's text and the user turn exactly Looper's turn, that
@@ -2706,6 +2722,25 @@ Manager tools.
   nothing but the configured base URL is contacted. A launch that cannot get
   the whole configuration is refused before any model request, never
   downgraded:
+  - the one request is also checked where it is sent, whatever the installed
+    plugins do: the bootstrap wraps the process's `fetch` and lets through only
+    a request to the configured Messages endpoint, for the configured model,
+    whose body has no field outside a fixed set (so never `tools`) and is one
+    user turn of text blocks under a text system prompt (no image, document or
+    URL source; a cache mark only as the default ephemeral one, never with a
+    lifetime; no more output than the run's spend cap buys), and only the
+    first. Each request it lets through writes one audit record to the output
+    stream; the stream reader requires exactly that one, and
+    without it or with more is a failed run. Below the request gate, every TCP or TLS
+    connection must go to the configured endpoint's `host:port` (an IPv6
+    literal in Node's short form; a zone id is refused), or to the proxy named
+    in the environment the run starts with, in which case the connection gate
+    holds the proxy's address and the request gate holds the destination. The
+    run also cannot start a process, a thread or a datagram socket through the
+    built-in modules. This is not a sandbox: a reference taken before the
+    bootstrap ran is not reached; name resolution is not covered either (a direct DNS call is not
+    gated); the rc.5 tool-less run is observed to resolve only the configured
+    host name, which is behaviour, not a guarantee of the gate;
   - it runs one resolved executable that was checked together with its
     `dsh-base` and `dsh-headless` packages (another version, a missing package
     or a kept session directory is refused);
@@ -2713,7 +2748,8 @@ Manager tools.
     and the web-search switch variables, and names every other one in the
     refusal (`PATH`, `NODE_*`, `LD_*`, `OPENSSL_*`, certificate and proxy
     variables included). The service process's own environment is still
-    inherited, so a proxy set there applies to the run;
+    inherited, so a proxy set there applies to the run, except `SSH_AUTH_SOCK`,
+    `GIT_SSH_COMMAND` and `PYTHONPATH`, which are removed;
   - its working directory is resolved once and must be empty and private: the
     leaf belongs to the user and is closed to others, and every ancestor belongs
     to root or the user and cannot be changed by others (a sticky system
@@ -3373,7 +3409,7 @@ which wins over the built-in value; the task's `agents` view gives each role's e
 appends, and the Manager has no task level. Only a role layer takes it: the shared defaults, a project and a role in a
 project refuse it (400). An Agent Profile has no mode of its own. A runtime whose adapter cannot replace (the typed
 `can_replace_system_prompt` capability, exposed by `/api/registry` with `replace_system_prompt_refusal`) always gets
-`append`; today all five adapters can replace. `Launch.system_prompt_mode` is the role's value on any runtime (append with
+`append`, except that DSH, which cannot replace in a launch with tools, replaces in one without (`replaces_prompt_without_tools`). `Launch.system_prompt_mode` is the role's value on any runtime (append with
 no role). Configuration export and import carry the role layers' `system_prompt_mode`. A profile that still has that field is skipped as an unknown field. A historical release copied a replacing Worker or Reviewer mode onto the role layer and then dropped `agent_profiles.system_prompt_mode`. This binary does not replay that write. The Manager and the Planner were not copied: their built-in value is `replace`, so a Manager or Planner profile that appended on Codex, Grok or OMP replaces unless its role layer says `append`.
 
 | Runtime | Append | Replace |

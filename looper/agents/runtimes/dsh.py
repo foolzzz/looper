@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -21,6 +22,7 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ... import child_env
@@ -77,6 +79,13 @@ NO_TOOLS_EPHEMERAL = ("session-persistence-jsonl", "session-checkpoint-policy", 
                       "working-directory", "llm-retry")
 # Configuration of plugins the tool-less launch disables: dropped, so a disabled plugin has no enabled-looking row.
 _NO_TOOLS_DROPPED_CONFIG = frozenset({"compaction-basic", "tool-web", "skill-filesystem"})
+# The one request of a tool-less run may carry only these top-level fields. The bootstrap checks every request before
+# it is sent (a field outside this set, or `tools`, stops it unsent) and reports it with ``NO_TOOLS_AUDIT``.
+NO_TOOLS_REQUEST_KEYS = ("max_tokens", "messages", "model", "output_config", "stream", "system", "thinking")
+NO_TOOLS_AUDIT = "looper_request_audit"
+# Variables of the service process a tool-less run does not need: they reach an agent socket, a command or a module
+# path of whatever the checked installation starts.
+_TOOL_LESS_UNSET_ENV = ("SSH_AUTH_SOCK", "GIT_SSH_COMMAND", "PYTHONPATH")
 DSH_MAX_OUTPUT_TOKENS = 256_000  # DSH's own per-request output default
 NO_TOOLS_MIN_OUTPUT_TOKENS = 1024
 # The private paths and provider overlay are authoritative, even over explicit settings/provider env.
@@ -124,6 +133,7 @@ class DshStream:
     _startup_rejected: bool = field(default=False, init=False)
     _tool_calls: dict[str, dict[str, Any]] = field(default_factory=dict, init=False)
     _permission_denials: list[dict[str, str]] = field(default_factory=list, init=False)
+    _audits: list[Mapping[str, Any]] = field(default_factory=list, init=False)
 
     _DIAGNOSTIC_LIMIT: ClassVar[int] = 8
     _DIAGNOSTIC_BYTES: ClassVar[int] = 2048
@@ -267,6 +277,10 @@ class DshStream:
                      "model": self.model, "cwd": raw.get("cwd")}]
         if kind in ("text", "thinking") and isinstance(raw.get("text"), str):
             return self._assistant({"type": kind, "thinking" if kind == "thinking" else "text": raw["text"]}, flags)
+        if kind == NO_TOOLS_AUDIT and self.no_tools:
+            # The bootstrap's own line, never part of the model's text: it is a top-level record of the stream.
+            self._audits.append(raw)
+            return []
         if kind == "tool_call" and self.no_tools:
             self._error("DSH reported a tool call in a tool-less run")
         if kind == "tool_call" and isinstance(raw.get("callId"), str) and isinstance(raw.get("tool"), str):
@@ -292,8 +306,22 @@ class DshStream:
         # Bounded ordinary records may legitimately retain only their type and truncated flag.
         return self._diagnostic(raw, limited=kind not in ("session", "text", "thinking", "tool_call", "tool_result"))
 
+    def _audit_error(self) -> str | None:
+        """Why a tool-less run's request audit is not exactly the one expected line, or None."""
+        if len(self._audits) != 1:
+            return f"a tool-less DSH run must send exactly one audited request, not {len(self._audits)}"
+        audit = self._audits[0]
+        keys = audit.get("keys")
+        if (set(audit) != {"type", "seq", "path", "keys", "model"} or audit["seq"] != 1
+                or not isinstance(audit["path"], str) or not isinstance(audit["model"], str)
+                or not isinstance(keys, list) or not set(keys) <= set(NO_TOOLS_REQUEST_KEYS)):
+            return "a tool-less DSH run's request audit is not the expected one"
+        return None
+
     def _result(self, returncode: int | None) -> dict[str, Any]:
         errors = list(self._errors)
+        if self.no_tools and (problem := self._audit_error()):
+            errors.append(problem)
         if self._cancelled:
             errors.append("DSH run was cancelled")
         if returncode is None:
@@ -326,7 +354,12 @@ class DshRuntime(RuntimeAdapter):
     label = "DSH"
     streams_usage = True
     default_executable = "dsh"
-    capabilities = frozenset({Capability.RUN, Capability.MCP, Capability.RESIDENT_SESSION, Capability.RESUME})
+    capabilities = frozenset({Capability.RUN, Capability.MCP, Capability.RESIDENT_SESSION, Capability.RESUME,
+                              Capability.NO_TOOLS})
+    # The roles it serves: every one it served before its tool-less launch (the task Manager is named for
+    # ``check_roles``), then those opened one stage at a time. The other tool-less roles stay refused.
+    roles = frozenset({"manager", "task_manager", "planner", "worker", "explorer", "reviewer",
+                       "advisor", "advice_check"})
     protocols = frozenset({ApiProtocol.ANTHROPIC_MESSAGES})
     auth_kinds = frozenset({AuthKind.API_KEY})
     effort_levels = EFFORT_LEVELS
@@ -335,6 +368,10 @@ class DshRuntime(RuntimeAdapter):
     run_input = False
     resident_transport = ResidentTransport.PER_TURN
     can_replace_system_prompt = False
+    # Only a launch with no tool replaces the prompt (Looper's text is then the whole system prompt); a launch with
+    # tools appends to DSH's own, as before.
+    replaces_prompt_without_tools = True
+    cache_writes_untimed = True
     read_only = ReadOnly.PERMISSIONS
 
     def capabilities_for(self, version: str | None) -> frozenset[Capability]:
@@ -1216,11 +1253,45 @@ def _bootstrap_files(executable: str, text: str, launch: Launch) -> dict[str, st
     options = json.dumps({"executable": str(anchor), "text": text,
                           "mcp": mcp.servers if mcp else [], "readOnly": launch.read_only,
                           "omissions": mcp.omissions if mcp else [],
-                          **({"noTools": True} if launch.no_tools else {})},
+                          **({"noTools": True, "messagesUrl": _messages_url(launch),
+                              "model": validate_provider(launch.profile.provider, launch.model, launch.effort).model,
+                              "requestKeys": list(NO_TOOLS_REQUEST_KEYS),
+                              "connect": _connect_places(launch),
+                              "maxTokens": _output_limit(launch)} if launch.no_tools else {})},
                          ensure_ascii=False)
     return {"looper-bootstrap.mjs": f"import {{ createBootstrap }} from {json.dumps(module)};\n"
             f"export const {{ name, Config, inject, apply, platformTools, diagnostics }} = "
             f"await createBootstrap({options});\n"}
+
+
+def _messages_url(launch: Launch) -> str:
+    """The one URL a tool-less run's request goes to: DSH's Messages path under the configured base URL (its root
+    gets ``/v1`` unless it ends with it already)."""
+    base = validate_provider(launch.profile.provider, launch.model, launch.effort).base_url.rstrip("/")
+    return f"{base if urlsplit(base).path.endswith('/v1') else base + '/v1'}/messages"
+
+
+def _connect_places(launch: Launch) -> list[str]:
+    """The only ``host:port`` a tool-less run may connect to: its base URL's, and the proxy of the environment it runs
+    in, if one is set (a connection then goes to the proxy, not the endpoint)."""
+    def place(url: str) -> str | None:
+        parts = urlsplit(url if "://" in url else f"http://{url}")
+        host = parts.hostname
+        if not host:
+            return None
+        if "%" in host:
+            raise RuntimeUnsupported("a tool-less DSH run cannot connect to an address with a zone id")
+        try:  # Node names an IPv6 address in its short form, without brackets
+            host = ipaddress.ip_address(host).compressed
+        except ValueError:
+            pass
+        return f"{host.lower()}:{parts.port or (443 if parts.scheme == 'https' else 80)}"
+
+    policy = validate_provider(launch.profile.provider, launch.model, launch.effort)
+    environment = {**child_env.inherited(), **dict(launch.env)}
+    proxies = (environment.get(name) for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+                                                  "ALL_PROXY", "all_proxy"))
+    return sorted({found for url in (policy.base_url, *proxies) if url and (found := place(url))})
 
 
 def bootstrap_entry(home: DshHome) -> dict[str, str]:
@@ -1375,6 +1446,8 @@ def _launch_environment(launch: Launch) -> dict[str, str]:
     _web_search(launch)
     binding = bind_provider(launch.profile.provider, launch.model, launch.effort)
     visible = _external_environment({**child_env.inherited(), **dict(launch.env)})
+    if launch.no_tools:
+        visible = {k: v for k, v in visible.items() if k not in _TOOL_LESS_UNSET_ENV}
     mcp = _mcp(launch)
     return {**{k: v for k, v in visible.items() if k not in binding.unset}, **dict(binding.env),
             **(mcp.env if mcp else {})}

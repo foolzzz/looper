@@ -2,7 +2,7 @@
 
 A child run is one fresh process that cannot change anything: an advisor's (``SpawnKind.ADVISOR``) has no tool at
 all (``Access.ADVISOR``), its system prompt replaced, in an empty private directory under the system's temporary
-directory (``looper-advisor/<run_id>``, a path with no user name in it, since the runtime may send its working
+directory (``looper-advisor-<run_id>``, directly under it: a path with no user name in it, since the runtime may send its working
 directory with its requests), removed afterwards. It is built on what the room consult and the processor already
 do:
 
@@ -10,7 +10,8 @@ do:
   exit, the process tree ended however it ends; the per-run cap (``--max-budget-usd`` for a runtime whose own figure
   is the run's cost), then the run's recorded cost (else its runtime's own figure) checked against it. A cap the run
   reached, a cost over it or a cost still unknown gives no output; so does a cost at provider prices whose cache
-  writes do not say how long they last (``run_usage.cache_split_known``), since it is not exact. Since that cap is soft (the request that crosses
+  writes do not say how long they last (``run_usage.cache_split_known``), since it is not exact (a runtime that has
+  one write price and no split, ``cache_writes_untimed``, is exempt). Since that cap is soft (the request that crosses
   it is already paid, and its answer dropped), a run with less than ``MIN_RUN_USD`` left does not start.
 - **Refusals.** A run that cannot start says why before any process starts (``ChildFailure.UNAVAILABLE``): its
   settings or Agent Profile cannot run, its runtime has no mode without tools or cannot replace its system prompt,
@@ -158,14 +159,25 @@ class SpawnOutcome:
 
 
 def _directory(kind: SpawnKind, run_id: str) -> Path:
-    return Path(tempfile.gettempdir()) / _KINDS[kind][2] / run_id
+    """The run's own directory, directly under the system's temporary directory: no intermediate level that another
+    user could create first, or that a permissive umask would leave open to a group."""
+    return Path(tempfile.gettempdir()) / f"{_KINDS[kind][2]}-{run_id}"
 
 
-def _problem(settings: AgentSettings, launch: Launch) -> str | None:
-    """Why ``launch`` cannot run as a child: its settings, its runtime's modes, its model's price or its route."""
+def _create_directory(kind: SpawnKind, run_id: str) -> Path:
+    """Create it, closed to everyone but the user; one that already exists (a name another user took first, a link)
+    fails the run instead of being used."""
+    directory = _directory(kind, run_id)
+    directory.mkdir(mode=0o700)
+    return directory
+
+
+def _problem(settings: AgentSettings, launch: Launch, role: str) -> str | None:
+    """Why ``launch``, for ``role``, cannot run as a child: its settings, its runtime's roles and modes, its model's
+    price or its route."""
     from .llmrec.gateway import translated
     from .profile_registry import cost_basis
-    from .runtimes import ADAPTERS, Capability
+    from .runtimes import ADAPTERS, Capability, can_replace_for
 
     if settings.error:
         return settings.error
@@ -175,7 +187,10 @@ def _problem(settings: AgentSettings, launch: Launch) -> str | None:
     if adapter is None or (not launch.explore and Capability.NO_TOOLS not in adapter.capabilities):
         return (f"Agent Profile {settings.profile.name!r} cannot run a spawned run: its runtime "
                 f"{settings.profile.runtime.type!r} has no mode without tools")
-    if not launch.explore and not adapter.can_replace_system_prompt:
+    if adapter.roles is not None and role not in adapter.roles:
+        return (f"Agent Profile {settings.profile.name!r} cannot run the {role}: its runtime "
+                f"{settings.profile.runtime.type!r} runs only the {', '.join(sorted(adapter.roles))}")
+    if not launch.explore and not can_replace_for(adapter, launch):
         return (f"Agent Profile {settings.profile.name!r} cannot run a spawned run: its runtime "
                 f"{settings.profile.runtime.type!r} cannot replace its system prompt")
     if translated(launch):
@@ -228,15 +243,17 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
         return ChildResult(None, failure=ChildFailure.BUDGET,
                            detail=f"{cap:.2f} USD is left, less than the {MIN_RUN_USD:.2f} USD a run needs to start")
     launch = Launch(replace(settings, max_budget_usd=cap), role=child.role, access=access)
-    if problem := _problem(settings, launch):
+    if problem := _problem(settings, launch, child.role.value if child.role is not None else run_kind):
         return ChildResult(None, failure=ChildFailure.UNAVAILABLE, detail=problem)
     if child.kind is SpawnKind.EXPLORER and cwd is None:
         return ChildResult(None, failure=ChildFailure.UNAVAILABLE, detail="explorers require a read-only working directory")
     if child.kind is not SpawnKind.EXPLORER and cwd is not None:
         raise ValueError("only explorers may read a spawner's working directory")
-    directory = cwd if cwd is not None else _directory(child.kind, child.run_id)
-    if cwd is None:
-        directory.mkdir(mode=0o700, parents=True)
+    try:
+        directory = cwd if cwd is not None else _create_directory(child.kind, child.run_id)
+    except OSError as exc:  # the name is taken (by another user, or a link): the run never starts, nothing is used
+        return ChildResult(None, failure=ChildFailure.UNAVAILABLE,
+                           detail=f"its working directory cannot be created: {type(exc).__name__}")
     session_dir = runtime_root / ".local" / "explorer-homes" / child.agent_id if launch.explore else None
     from . import admission
 
@@ -331,7 +348,8 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
         failed = ChildFailure.BUDGET, f"it reached its spend cap of {cap:g} USD"
     elif (why := single_run.unsuccessful(result)) is not None:
         failed = ChildFailure.RUNTIME, why
-    elif launch.cost_source is CostSource.PROVIDER_PRICE and not cache_split_known(result):
+    elif (launch.cost_source is CostSource.PROVIDER_PRICE and not launch.runtime.cache_writes_untimed
+          and not cache_split_known(result)):
         failed = ChildFailure.BUDGET, ("its cache writes do not say how long they last, so its cost at its "
                                        f"provider's prices is not exact and its cap of {cap:g} USD cannot be checked")
     elif cost_status(cost) is CostStatus.UNKNOWN:

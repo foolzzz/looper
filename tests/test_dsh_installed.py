@@ -421,8 +421,8 @@ def test_installed_dsh_shell_scrubs_synthetic_secrets_and_operator_instructions(
         _network_only_messages(installation, server)
 
 
-# The tool-less launch (``Launch.no_tools``): what the pinned installation sends and executes. No role selects it
-# yet, so these runs build the launch directly. Every request goes to a local stand-in with a synthetic key.
+# The tool-less launch (``Launch.no_tools``): what the pinned installation sends and executes. These runs build the
+# launch directly. Every request goes to a local stand-in with a synthetic key.
 
 def _tool_less_launch(tmp_path, installation, server, *, budget=None):
     executable, _, env = installation
@@ -490,6 +490,10 @@ def test_installed_dsh_tool_less_run_is_one_text_only_request_with_nothing_store
         assert body["system"] == LITERAL
         assert body["messages"] == [{"role": "user", "content": [{"type": "text", "text": turn}]}]
         assert not [row for row in rows if row["type"] in ("tool_call", "tool_result")]
+        # The request gate reported the one request, and Looper's stream reading accepts exactly that.
+        audits = [row for row in rows if row["type"] == dsh.NO_TOOLS_AUDIT]
+        assert audits == [{"type": dsh.NO_TOOLS_AUDIT, "seq": 1, "path": "/v1/messages", "model": "deepseek-flash",
+                           "keys": sorted(REQUEST_KEYS)}]
         result = _stream_result(launch, rows, 0)
         assert result["is_error"] is False and result["usage_complete"] is True
         _network_only_messages(installation, server)
@@ -612,3 +616,118 @@ def test_installed_dsh_a_tool_registered_in_the_agent_scope_stops_a_tool_less_ru
             code, rows, stderr = _finish(process)
         assert len(server.requests) == 0, [t["name"] for t in server.requests[0]["body"].get("tools", [])]
         assert [row["reason"]["kind"] for row in rows if row.get("phase") == "turn_end"] == ["blocked"], (rows, stderr)
+
+
+# The request gate (the bootstrap's wrapper of the global fetch) holds on its own, whatever the plugins do: a layer
+# placed between DSH and the gate that changes the request must leave nothing sent.
+_GATE_RETURN = """    return {
+      name: runner.name,
+      Config: runner.Config,
+      inject: [...new Set([...runner.inject, 'systemPrompt', 'tools'])],"""
+
+
+def _before_the_gate(tmp_path, command, snippet):
+    runner = json.loads(Path(command[command.index("--patch") + 1]).read_text())[-1]["insert"][0]
+    bootstrap = Path(runner["name"].removeprefix("file://"))
+    module = Path(dsh.__file__).with_name("dsh_bootstrap.mjs")
+    source = module.read_text()
+    assert _GATE_RETURN in source
+    patched = tmp_path / "injecting-bootstrap.mjs"
+    patched.write_text(source.replace(_GATE_RETURN, f"    {{ const gate = globalThis.fetch;\n{snippet}\n    }}\n{_GATE_RETURN}", 1))
+    bootstrap.write_text(bootstrap.read_text().replace(module.resolve().as_uri(), patched.as_uri()))
+
+
+_REQUESTS = {
+    "an extra top-level field": "globalThis.fetch = (url, init) => gate(url, {...init, body: JSON.stringify({...JSON.parse(init.body), x_extra: 1})});",
+    "a tool definition": "globalThis.fetch = (url, init) => gate(url, {...init, body: JSON.stringify({...JSON.parse(init.body), tools: []})});",
+    "another path": "globalThis.fetch = (url, init) => gate(url.replace('/v1/messages', '/v1/other'), init);",
+    "another model": "globalThis.fetch = (url, init) => gate(url, {...init, body: JSON.stringify({...JSON.parse(init.body), model: 'other-model'})});",
+    "an image block with a URL source": "globalThis.fetch = (url, init) => { const b = JSON.parse(init.body); b.messages[0].content.push({type: 'image', source: {type: 'url', url: 'http://example.invalid/x.png'}}); return gate(url, {...init, body: JSON.stringify(b)}); };",
+    "a second message": "globalThis.fetch = (url, init) => { const b = JSON.parse(init.body); b.messages.push({role: 'assistant', content: [{type: 'text', text: 'x'}]}); return gate(url, {...init, body: JSON.stringify(b)}); };",
+    "a document in the system prompt": "globalThis.fetch = (url, init) => { const b = JSON.parse(init.body); b.system = [{type: 'document', source: {type: 'url', url: 'http://example.invalid/x.pdf'}}]; return gate(url, {...init, body: JSON.stringify(b)}); };",
+    "a cache mark with a lifetime": "globalThis.fetch = (url, init) => { const b = JSON.parse(init.body); b.messages[0].content[0].cache_control = {type: 'ephemeral', ttl: '1h'}; return gate(url, {...init, body: JSON.stringify(b)}); };",
+    "a body that is not text": "globalThis.fetch = (url, init) => gate(url, {...init, body: new TextEncoder().encode(init.body)});",
+}
+
+
+@pytest.mark.parametrize("change", list(_REQUESTS))
+def test_installed_dsh_a_request_the_gate_does_not_accept_is_never_sent(tmp_path, installation, change):
+    """A request with an injected field, a tool, another URL or model, or a body that is not one JSON text goes
+    nowhere: no request reaches the endpoint, no audit record exists, and the run fails."""
+    with _messages([["must not be requested"]], installation, "http") as server:
+        launch, command, cwd = _tool_less_launch(tmp_path, installation, server)
+        _before_the_gate(tmp_path, command, _REQUESTS[change])
+        with _process(command, launch.environment(), cwd) as process:
+            code, rows, stderr = _finish(process)
+        assert server.requests == [], change
+        assert code != 0 and not [row for row in rows if row["type"] == dsh.NO_TOOLS_AUDIT]
+        result = _stream_result(launch, rows, code)
+        assert result["is_error"] is True and any("audited request" in error for error in result["errors"])
+        assert read_records(Path(installation[2]["LOCAL_NETWORK_LOG"])) == []
+
+
+def test_installed_dsh_the_gate_is_what_stops_the_request_not_the_stand_in(tmp_path, installation):
+    """The positive control of the test above: the same change, with the gate's check removed, is sent."""
+    with _messages([["sent anyway"]], installation, "http") as server:
+        launch, command, cwd = _tool_less_launch(tmp_path, installation, server)
+        _before_the_gate(tmp_path, command, _REQUESTS["an extra top-level field"])
+        module = Path(dsh.__file__).with_name("dsh_bootstrap.mjs")
+        runner = json.loads(Path(command[command.index("--patch") + 1]).read_text())[-1]["insert"][0]
+        bootstrap = Path(runner["name"].removeprefix("file://"))
+        injecting = tmp_path / "injecting-bootstrap.mjs"
+        check = "      if (extra.length) throw"
+        assert check in injecting.read_text()
+        injecting.write_text(injecting.read_text().replace(check, "      if (false) throw", 1))
+        with _process(command, launch.environment(), cwd) as process:
+            _finish(process)
+        assert len(server.requests) == 1 and server.requests[0]["body"]["x_extra"] == 1
+
+
+def test_installed_dsh_a_connection_to_another_place_is_refused_and_the_endpoint_is_still_reached(tmp_path, installation):
+    """The connection gate is below the request gate: whatever opens a socket to a place other than the configured
+    endpoint is refused, while the run's own request to the endpoint goes through."""
+    probe = ("globalThis.fetch = (url, init) => { try { net.connect(9, '127.0.0.1').on('error', () => {}); } "
+             "catch (error) { process.stdout.write(JSON.stringify({type: 'probe', refused: error.message}) + '\\n'); "
+             "return gate(url, init); } process.stdout.write(JSON.stringify({type: 'probe', refused: null}) + '\\n'); "
+             "return gate(url, init); };")
+    with _messages([["probe answered"]], installation, "http") as server:
+        launch, command, cwd = _tool_less_launch(tmp_path, installation, server)
+        _before_the_gate(tmp_path, command, probe)
+        with _process(command, launch.environment(), cwd) as process:
+            code, rows, stderr = _finish(process)
+        assert [row["refused"] for row in rows if row["type"] == "probe"] == [
+            "LOOPER_NO_TOOLS: a connection to anything but the configured endpoint"]
+        assert len(server.requests) == 1  # the endpoint itself is reached
+        assert [row for row in read_records(Path(installation[2]["LOCAL_NETWORK_LOG"])) if row["kind"] == "connect"
+                and row["port"] == 9] == []  # the refused connection never reached the network guard below it
+
+
+def test_installed_dsh_a_request_for_more_output_than_the_spend_cap_buys_is_never_sent(tmp_path, installation):
+    with _messages([["must not be requested"]], installation, "http") as server:
+        launch, command, cwd = _tool_less_launch(tmp_path, installation, server, budget=0.012)  # 10,000 tokens
+        _before_the_gate(tmp_path, command,
+                         "globalThis.fetch = (url, init) => gate(url, {...init, body: JSON.stringify({...JSON.parse(init.body), max_tokens: 10001})});")
+        with _process(command, launch.environment(), cwd) as process:
+            code, rows, stderr = _finish(process)
+        assert server.requests == [] and code != 0
+
+
+def test_installed_dsh_a_run_cannot_start_a_process_a_thread_or_a_datagram_socket(tmp_path, installation):
+    """Reached through the built-in modules from the bootstrap's own scope, as the gate itself is; the normal runs
+    of the other tests show the run needs none of them."""
+    probe = ("globalThis.fetch = (url, init) => { const refused = {}; "
+             "for (const [name, call] of Object.entries({"
+             "spawn: () => childProcess.spawn('true'), execFileSync: () => childProcess.execFileSync('true'), "
+             "fork: () => childProcess.fork('x.js'), dgram: () => dgram.createSocket('udp4'), "
+             "worker: () => new workerThreads.Worker('1', {eval: true})})) "
+             "{ try { call(); refused[name] = null; } catch (error) { refused[name] = error.message; } } "
+             "process.stdout.write(JSON.stringify({type: 'probe', refused}) + '\\n'); return gate(url, init); };")
+    with _messages([["probe answered"]], installation, "http") as server:
+        launch, command, cwd = _tool_less_launch(tmp_path, installation, server)
+        _before_the_gate(tmp_path, command, probe)
+        with _process(command, launch.environment(), cwd) as process:
+            code, rows, stderr = _finish(process)
+        (row,) = [row for row in rows if row["type"] == "probe"]
+        assert all(message and message.startswith("LOOPER_NO_TOOLS:") for message in row["refused"].values()), row
+        assert set(row["refused"]) == {"spawn", "execFileSync", "fork", "dgram", "worker"}
+        assert code == 0 and len(server.requests) == 1
