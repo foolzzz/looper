@@ -117,6 +117,13 @@ def test_api_messages_records_against_the_endpoint_root(base_url, monkeypatch):
     assert launch.runtime.llmrec_upstream(launch) == base_url.rstrip("/").removesuffix("/v1")
 
 
+@pytest.mark.parametrize("base_url", ["https://model.example.invalid/v1", "https://model.example.invalid/v1/",
+                                      "https://model.example.invalid"])
+def test_api_openai_recording_upstream_keeps_the_saved_base_url(base_url, monkeypatch):
+    launch = launch_for("api", monkeypatch, base_url=base_url)
+    assert launch.runtime.llmrec_upstream(launch) == base_url
+
+
 @pytest.mark.parametrize("runtime_type,oauth,launcher,detail", [
     ("codex", True, Launcher.NATIVE, "codex picks request details from the endpoint URL; "
      "recording through the proxy would change its requests"),

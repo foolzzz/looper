@@ -436,6 +436,24 @@ def test_route_proxy_bypass_and_explicit_empty_environment(tmp_path, monkeypatch
     asyncio.run(asyncio.wait_for(check(), 5))
 
 
+def test_root_upstream_receives_the_messages_codec_path(tmp_path):
+    """The api runtime's Messages codec requests <route>/v1/messages; an upstream saved as the root gets /v1/messages."""
+    async def check():
+        async with FakeModelAPI([ResponseScript(events=events())]) as upstream:
+            value = route(tmp_path, upstream.base_url.removesuffix('/v1'))
+            proxy = Proxy(tmp_path, sink=Sink(), connect_s=0.2)
+            await proxy.start()
+            try:
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    response = await client.post(f'http://127.0.0.1:{proxy.port}/r/{value.id}/v1/messages',
+                                                headers={'authorization': 'Bearer test-key'}, json={})
+                assert response.status_code == 200
+                assert [request.path for request in upstream.requests] == ['/v1/messages']
+            finally:
+                await proxy.close(grace_s=0)
+    asyncio.run(asyncio.wait_for(check(), 5))
+
+
 def test_messages_path_stays_data_only_without_the_messages_sdk_header():
     """A /messages path is not Anthropic SSE. The Messages SDK names events itself."""
     async def check():

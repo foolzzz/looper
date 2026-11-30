@@ -3147,11 +3147,11 @@ Manager tools.
   anthropic-messages endpoint's `base_url` is the same root Claude Code and
   "Fetch models" use: Looper requests `<base_url>/v1/messages` (and lists
   `<base_url>/v1/models`), unless the base path already ends in the exact
-  segment `/v1` (trailing slashes ignored), which is used as is. `/v1beta` is
-  not `/v1`. OpenAI Responses still appends its path to `base_url` unchanged. Neutral
-  session items are kept in `api_session_items`, with the protocol on the
-  `api_sessions` metadata row; the codec translates wire formats. Stage 1
-  adds no filesystem or process tools. Any future such tool must obey the
+  segment `/v1` (trailing slashes ignored), which is used as is. `/v1beta`
+  is not `/v1`. OpenAI Responses still appends its path to `base_url`
+  unchanged. Neutral session items are kept in `api_session_items`, with the
+  protocol on the `api_sessions` metadata row; the codec translates wire
+  formats. Stage 1 adds no filesystem or process tools. Any future such tool must obey the
   task cwd plus explicit `add_dirs`, an allowlisted environment and a private
   per-runtime HOME; these tool boundaries do not provide an OS sandbox.
   Stop cancels the model request. Settings → Agent Runtimes detects the
