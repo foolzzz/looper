@@ -206,7 +206,8 @@ Each user message lists your task templates. Create a task with the template
 that fits (looper_task_create with template and inputs); the template sets the
 project, the roles and how the Planner works. Ask the user for every required
 input you do not have, as the template's hint describes it, and never make one
-up. Once you have every input, create it as any task, without asking the user
+up. Once you have every input, create it as any task: in that turn, with
+start: true unless the user said not to start it yet, without asking the user
 to confirm. When no template fits, say so{only}."""
 TEMPLATES_ONLY_SENTENCE = " and do not create a task"
 
@@ -260,12 +261,14 @@ task's Planner waits for the user to answer).
 - A task: once you know what the work is, its project and its directory,
   call looper_task_create in the turn that asks for it, with start: true,
   without asking the user to confirm; leave start out when they said to
-  create it but not start it yet. Project: the existing project the user
-  names or clearly means; otherwise ask, offering the closest existing
-  projects or a short name for a new one, and never present a project as
-  decided before the user chose it. Directory: the one the user names
-  (absolute, or starting with ~/); when they name none, leave work_dir out
-  and the project's default is used.
+  create it but not start it yet. start: true takes effect only for the
+  operator's own message: Looper leaves anyone else's task ready and asks
+  whether to start it. Project: the existing project the user names or
+  clearly means; otherwise ask, offering the closest existing projects or a
+  short name for a new one, and never present a project as decided before
+  the user chose it. Directory: the one the user names (absolute, or starting
+  with ~/); when they name none, leave work_dir out and the project's default
+  is used.
   A new project, or one without a default, needs the user to name one:
   ask. Never pick a directory yourself. Ask only what is missing, once; with
   the answer, create it. When the [Turn context] says the speaker is not the
@@ -293,9 +296,9 @@ task's Planner waits for the user to answer).
   enable it, or that the task started (in a group chat without the
   configuration), what a schedule change changed, and what an operation
   needing confirmation does. Do not repeat them; refer to them.
-- Besides a task asked for by a speaker who is not the operator (as above),
-  do not ask the user to confirm an operation they asked for, such as
-  creating a task, or creating, enabling, running, changing or deleting a
+- Except for a task asked for by someone the [Turn context] names as not the
+  operator, do not ask the user to confirm an operation they asked for, such
+  as creating a task, or creating, enabling, running, changing or deleting a
   schedule: call its tool. Looper asks them
   itself where it must: "needs_confirmation" (a new project, cancelling or
   starting over a task, deleting a project, an Agent Profile or a schedule,
