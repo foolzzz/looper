@@ -3,9 +3,11 @@ directories (RFC ``looper-client-skill`` §13). Every test runs against a tempor
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -438,3 +440,372 @@ def test_a_link_request_that_cannot_empty_the_copy_is_refused_not_turned_into_a_
     # when it can be removed, the result is a link, and the report says so
     code, out, _ = run(capsys, "install", "--agent", "codex", "--force")
     assert code == 0 and destination.is_symlink() and "linked" in out
+
+
+# --- nothing is half done: check first, report what failed, keep the marker ---
+
+
+def _snapshot(root: Path) -> dict[str, str]:
+    return {str(p.relative_to(root)): f"link:{os.readlink(p)}" if p.is_symlink()
+            else p.read_text() if p.is_file() else "dir" for p in sorted(root.rglob("*"))}
+
+
+@contextlib.contextmanager
+def read_only(directory: Path):
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory permissions")
+    mode = directory.stat().st_mode & 0o777
+    directory.chmod(0o500)
+    try:
+        yield
+    finally:
+        directory.chmod(mode)
+
+
+@pytest.fixture
+def packaged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A packaged skill the test may change, with a file in a subdirectory."""
+    root = tmp_path / "packaged"
+    (root / "sub").mkdir(parents=True)
+    (root / "SKILL.md").write_text("---\nname: looper-skill\ndescription: d\n---\n")
+    (root / "sub" / "more.md").write_text("more")
+    monkeypatch.setattr(loopercli, "_skill_directory", lambda: root)
+    return root
+
+
+def copied(home: Path, capsys: pytest.CaptureFixture[str], agent: str = "codex") -> Path:
+    (home / f".{agent}").mkdir(exist_ok=True)
+    assert run(capsys, "install", "--agent", agent, "--copy")[0] == 0
+    return target(home, agent)
+
+
+def one(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict]:
+    code, out, _ = run(capsys, *args, "--json")
+    return code, json.loads(out)["result"]["targets"][0]
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex", "dsh"])
+def test_a_stale_copy_is_refreshed_in_place_even_when_the_skills_directory_is_read_only(
+        agent: str, home: Path, packaged: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    destination = copied(home, capsys, agent)
+    (packaged / "SKILL.md").write_text("new release")
+    (packaged / "sub" / "more.md").unlink()
+    (packaged / "sub" / "other.md").write_text("other")
+    inode = destination.stat().st_ino
+    with read_only(destination.parent):
+        code, entry = one(capsys, "install", "--agent", agent, "--copy")
+    assert code == 0 and entry["action"] == "copied"
+    assert destination.stat().st_ino == inode
+    assert (destination / "SKILL.md").read_text() == "new release"
+    assert tree(destination) == [MARKER, "SKILL.md", "sub", "sub/other.md"]
+    code, entry = one(capsys, "status", "--agent", agent)
+    assert entry["state"] == "copied" and entry["stale"] is False
+
+
+@pytest.mark.parametrize("args", [("uninstall",), ("uninstall", "--force"), ("install",)])
+def test_a_directory_that_cannot_be_removed_leaves_the_copy_intact(
+        args: tuple[str, ...], home: Path, packaged: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    destination = copied(home, capsys)
+    before = _snapshot(destination)
+    with read_only(destination.parent):
+        code, out, err = run(capsys, *args, "--agent", "codex")
+        assert code == 1 and "could not" in err and str(destination.parent) in err, out
+        assert _snapshot(destination) == before
+    code, entry = one(capsys, "status", "--agent", "codex")
+    assert entry["state"] == "copied"
+
+
+def test_a_directory_kept_for_the_users_files_does_not_need_a_writable_skills_directory(
+        home: Path, packaged: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    destination = copied(home, capsys)
+    (destination / "notes.txt").write_text("mine")
+    with read_only(destination.parent):
+        code, entry = one(capsys, "uninstall", "--agent", "codex", "--force")
+    assert code == 0 and entry["action"] == "removed" and "other files" in entry["message"]
+    assert tree(destination) == ["notes.txt"]
+
+
+@pytest.mark.parametrize("locked", [".", "sub"])
+@pytest.mark.parametrize("args", [("uninstall",), ("install",), ("install", "--copy")])
+def test_a_read_only_directory_in_the_copy_is_reported_and_nothing_is_changed(
+        locked: str, args: tuple[str, ...], home: Path, packaged: Path,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    destination = copied(home, capsys)
+    (packaged / "SKILL.md").write_text("new release")  # so install --copy has something to do
+    before = _snapshot(destination)
+    with read_only(destination / locked):
+        code, entry = one(capsys, *args, "--agent", "codex")
+        assert code == 1 and entry["action"] == "refused" and "could not" in entry["message"]
+        assert _snapshot(destination) == before
+
+
+@pytest.mark.parametrize("args", [("uninstall",), ("uninstall", "--force"), ("install",)])
+def test_a_link_in_a_read_only_skills_directory_is_refused_cleanly(
+        args: tuple[str, ...], home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (home / ".codex").mkdir()
+    run(capsys, "install", "--agent", "codex")
+    link = target(home, "codex")
+    extra = ("--copy",) if args == ("install",) else ()
+    with read_only(link.parent):
+        code, entry = one(capsys, *args, *extra, "--agent", "codex")
+        assert code == 1 and entry["action"] == "refused" and entry["state"] == "linked"
+        assert link.is_symlink()
+
+
+def _fail(monkeypatch: pytest.MonkeyPatch, method: str, victim: Path) -> None:
+    """A failure no check can foresee: ``Path.<method>`` raises for ``victim`` only."""
+    real = getattr(Path, method)
+
+    def broken(self: Path, *args: object, **kwargs: object):
+        if self == victim:
+            raise PermissionError(1, "Operation not permitted", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, broken)
+
+
+@pytest.mark.parametrize("victim", ["SKILL.md", "sub/more.md", "sub", MARKER, "."])
+@pytest.mark.parametrize("operation", ["uninstall", "install"])
+def test_an_item_that_fails_to_be_removed_is_reported_and_the_marker_is_kept(
+        operation: str, victim: str, home: Path, packaged: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    destination = copied(home, capsys)
+    item = destination / victim
+    with monkeypatch.context() as patch:
+        _fail(patch, "rmdir" if victim in ("sub", ".") else "unlink", item)
+        code, out, err = run(capsys, operation, "--agent", "codex", "--json")
+    entry = json.loads(out)["result"]["targets"][0]
+    assert code == 1 and entry["action"] == "failed" and entry["state"] != "not_installed"
+    assert str(item) in entry["message"] and str(item) in err
+    assert json.loads(out)["error"]["code"] == "skill_failed"
+    assert (destination / MARKER).is_file() and not destination.is_symlink()
+    code, entry = one(capsys, "status", "--agent", "codex")
+    assert entry["owned"] is True  # still recognised, so it can be finished
+    assert run(capsys, "uninstall", "--agent", "codex", "--force")[0] == 0
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("victim", ["SKILL.md", "sub/new.md", "sub/more.md"])
+def test_a_refresh_that_fails_midway_is_reported_and_the_copy_stays_ours(
+        victim: str, home: Path, packaged: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    destination = copied(home, capsys)
+    (packaged / "SKILL.md").write_text("new release")
+    (packaged / "sub" / "new.md").write_text("new")
+    if victim == "sub/more.md":
+        (packaged / "sub" / "more.md").unlink()  # obsolete: the removal is what fails
+    with monkeypatch.context() as patch:
+        _fail(patch, "unlink" if victim == "sub/more.md" else "write_bytes", destination / victim)
+        code, entry = one(capsys, "install", "--agent", "codex", "--copy")
+    assert code == 1 and entry["action"] == "failed" and str(destination / victim) in entry["message"]
+    assert entry["owned"] is True and (destination / MARKER).is_file()
+    assert run(capsys, "install", "--agent", "codex", "--copy", "--force")[0] == 0
+    assert one(capsys, "status", "--agent", "codex")[1]["state"] == "copied"
+    assert run(capsys, "uninstall", "--agent", "codex")[0] == 0
+    assert not destination.exists()
+
+
+def test_a_first_copy_that_fails_leaves_nothing_behind(home: Path, packaged: Path, monkeypatch: pytest.MonkeyPatch,
+                                                       capsys: pytest.CaptureFixture[str]) -> None:
+    (home / ".codex").mkdir()
+    real = Path.write_bytes
+
+    def broken(self: Path, data: bytes) -> int:
+        if self.name == "more.md" and home in self.parents:
+            raise OSError(28, "No space left on device", str(self))
+        return real(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", broken)
+    code, entry = one(capsys, "install", "--agent", "codex", "--copy")
+    assert code == 1 and entry["action"] == "failed" and "more.md" in entry["message"]
+    assert entry["state"] == "not_installed" and list(target(home, "codex").parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("case", ["directory_for_file", "file_for_directory", "empty_directory_for_file"])
+def test_a_file_and_directory_mismatch_is_refused_before_anything_changes(
+        case: str, home: Path, packaged: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    destination = copied(home, capsys)
+    if case == "file_for_directory":
+        (destination / "sub" / "more.md").unlink()
+        (destination / "sub").rmdir()
+        (destination / "sub").write_text("mine")
+    else:
+        (destination / "SKILL.md").unlink()
+        (destination / "SKILL.md").mkdir()
+        if case == "directory_for_file":
+            (destination / "SKILL.md" / "mine.txt").write_text("mine")
+    before = _snapshot(destination)
+    code, entry = one(capsys, "install", "--agent", "codex", "--copy", "--force")
+    assert code == 1 and entry["action"] == "refused" and "could not" in entry["message"]
+    assert _snapshot(destination) == before and (destination / MARKER).is_file()
+
+
+def test_a_release_may_turn_a_file_into_a_directory_and_back(home: Path, packaged: Path,
+                                                             capsys: pytest.CaptureFixture[str]) -> None:
+    destination = copied(home, capsys)
+    (packaged / "sub" / "more.md").unlink()
+    (packaged / "sub").rmdir()
+    (packaged / "sub").write_text("now a file")
+    assert run(capsys, "install", "--agent", "codex", "--copy")[0] == 0
+    assert (destination / "sub").read_text() == "now a file"
+    (packaged / "sub").unlink()
+    (packaged / "sub").mkdir()
+    (packaged / "sub" / "more.md").write_text("a directory again")
+    assert run(capsys, "install", "--agent", "codex", "--copy")[0] == 0
+    assert (destination / "sub" / "more.md").read_text() == "a directory again"
+    assert one(capsys, "status", "--agent", "codex")[1]["state"] == "copied"
+
+
+def test_a_users_file_where_a_release_adds_one_is_not_overwritten(home: Path, packaged: Path,
+                                                                  capsys: pytest.CaptureFixture[str]) -> None:
+    destination = copied(home, capsys)
+    (destination / "added.md").write_text("mine")
+    (packaged / "added.md").write_text("from the release")
+    before = _snapshot(destination)
+    code, entry = one(capsys, "install", "--agent", "codex", "--copy", "--force")
+    assert code == 1 and entry["action"] == "refused" and "added.md" in entry["message"]
+    assert _snapshot(destination) == before
+
+
+@pytest.mark.parametrize("how", ["refused", "raises"])
+def test_all_reports_every_target_when_one_cannot_be_changed(
+        how: str, home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    for agent in ("claude", "codex", "dsh"):
+        (home / f".{agent}").mkdir()
+    run(capsys, "install")
+    broken = target(home, "codex")
+    with monkeypatch.context() as patch:
+        if how == "raises":
+            _fail(patch, "unlink", broken)
+            code, out, err = run(capsys, "uninstall", "--json")
+        else:
+            with read_only(broken.parent):
+                code, out, err = run(capsys, "uninstall", "--json")
+    targets = {entry["agent"]: entry for entry in json.loads(out)["result"]["targets"]}
+    assert code == 1 and "codex" in err and "Traceback" not in err
+    assert targets["claude"]["action"] == targets["dsh"]["action"] == "removed"
+    assert targets["codex"]["action"] in ("refused", "failed") and targets["codex"]["state"] == "linked"
+    assert broken.is_symlink() and not target(home, "claude").exists() and not target(home, "dsh").exists()
+
+
+def test_all_still_reports_its_changes_when_an_untouched_target_cannot_be_looked_at(
+        home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    (home / ".codex").mkdir()
+    monkeypatch.setenv("DSH_AGENTS_HOME", "relative")  # install --agent all does not write there
+    code, out, _ = run(capsys, "install")
+    assert code == 0 and "linked" in out and target(home, "codex").is_symlink()
+
+
+@pytest.mark.parametrize("copy", [(), ("--copy",)])
+def test_a_linked_skills_directory_is_followed(copy: tuple[str, ...], home: Path, tmp_path: Path, packaged: Path,
+                                               capsys: pytest.CaptureFixture[str]) -> None:
+    (home / ".codex").mkdir()
+    dotfiles = tmp_path / "dotfiles"
+    dotfiles.mkdir()
+    (home / ".codex" / "skills").symlink_to(dotfiles, target_is_directory=True)
+    assert run(capsys, "install", "--agent", "codex", *copy)[0] == 0
+    assert (dotfiles / "looper-skill" / "SKILL.md").is_file()
+    (packaged / "SKILL.md").write_text("new release")
+    assert run(capsys, "install", "--agent", "codex", *copy)[0] == 0
+    assert (dotfiles / "looper-skill" / "SKILL.md").read_text() == "new release"
+    assert run(capsys, "uninstall", "--agent", "codex")[0] == 0
+    assert list(dotfiles.iterdir()) == [] and (home / ".codex" / "skills").is_symlink()
+
+
+def test_a_linked_directory_below_the_skill_is_refused(home: Path, tmp_path: Path, packaged: Path,
+                                                       capsys: pytest.CaptureFixture[str]) -> None:
+    destination = copied(home, capsys)
+    moved = tmp_path / "moved"
+    (destination / "sub").rename(moved)
+    (destination / "sub").symlink_to(moved, target_is_directory=True)
+    (packaged / "sub" / "more.md").write_text("new release")
+    before = _snapshot(destination)
+    code, entry = one(capsys, "install", "--agent", "codex", "--copy", "--force")
+    assert code == 1 and entry["action"] == "refused" and "is a link" in entry["message"]
+    assert _snapshot(destination) == before and (moved / "more.md").read_text() == "more"
+
+
+@pytest.mark.skipif(not hasattr(os, "chflags"), reason="file flags are a BSD and macOS feature")
+def test_an_immutable_file_is_found_before_anything_is_removed(home: Path, packaged: Path,
+                                                               capsys: pytest.CaptureFixture[str]) -> None:
+    destination = copied(home, capsys)
+    before = _snapshot(destination)
+    os.chflags(destination / "sub" / "more.md", stat.UF_IMMUTABLE)
+    try:
+        code, entry = one(capsys, "uninstall", "--agent", "codex")
+        assert code == 1 and entry["action"] == "refused" and "more.md" in entry["message"]
+        assert _snapshot(destination) == before
+    finally:
+        os.chflags(destination / "sub" / "more.md", 0)
+
+
+def test_a_marker_that_cannot_be_replaced_is_reported_and_leaves_no_temporary_file(
+        home: Path, packaged: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    destination = copied(home, capsys)
+    (packaged / "SKILL.md").write_text("new release")
+
+    def broken(source: object, destination: object) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(loopercli.os, "replace", broken)
+        code, entry = one(capsys, "install", "--agent", "codex", "--copy")
+    assert code == 1 and entry["action"] == "failed" and MARKER in entry["message"]
+    assert tree(destination) == [MARKER, "SKILL.md", "sub", "sub/more.md"]
+
+
+@pytest.mark.parametrize("before", [(), ("--copy",)])
+def test_a_failure_after_the_old_install_was_removed_says_so(
+        before: tuple[str, ...], home: Path, packaged: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    (home / ".codex").mkdir()
+    run(capsys, "install", "--agent", "codex", *before)
+    with monkeypatch.context() as patch:
+        if before:  # copy to link
+            _fail(patch, "symlink_to", target(home, "codex"))
+            code, entry = one(capsys, "install", "--agent", "codex")
+        else:  # link to copy
+            _fail(patch, "mkdir", target(home, "codex").parent / f".looper-skill.{os.getpid()}.tmp")
+            code, entry = one(capsys, "install", "--agent", "codex", "--copy")
+    assert code == 1 and entry["action"] == "failed" and entry["state"] == "not_installed"
+    assert "was removed" in entry["message"]
+
+
+def test_a_first_install_into_a_read_only_skills_directory_is_refused(
+        home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    skills = home / ".codex" / "skills"
+    skills.mkdir(parents=True)
+    with read_only(skills):
+        code, entry = one(capsys, "install", "--agent", "codex")
+    assert code == 1 and entry["action"] == "refused" and list(skills.iterdir()) == []
+
+
+@pytest.mark.parametrize("key", ["SKILL.md", "added.md"])
+def test_a_link_inside_the_copy_is_handled_as_a_file(key: str, home: Path, tmp_path: Path, packaged: Path,
+                                                    capsys: pytest.CaptureFixture[str]) -> None:
+    destination = copied(home, capsys)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (destination / key).unlink(missing_ok=True)
+    (destination / key).symlink_to(outside, target_is_directory=True)
+    (packaged / "added.md").write_text("from the release")
+    code, entry = one(capsys, "install", "--agent", "codex", "--copy", "--force")
+    if key == "SKILL.md":  # one install wrote: replaced, as a link, never followed
+        assert code == 0 and not (destination / key).is_symlink()
+    else:  # the user's own: kept
+        assert code == 1 and entry["action"] == "refused" and (destination / key).is_symlink()
+    assert list(outside.iterdir()) == []
+
+
+def test_a_first_copy_whose_marker_cannot_be_written_leaves_nothing_behind(
+        home: Path, packaged: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    (home / ".codex").mkdir()
+
+    def broken(source: object, destination: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(loopercli.os, "replace", broken)
+        code, entry = one(capsys, "install", "--agent", "codex", "--copy")
+    assert code == 1 and entry["action"] == "failed" and MARKER in entry["message"]
+    assert list(target(home, "codex").parent.iterdir()) == []
