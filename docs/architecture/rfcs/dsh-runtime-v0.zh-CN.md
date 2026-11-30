@@ -106,9 +106,9 @@ patch 根据实测 composition 的 **entry id** 写，替换 config 时重述需
 
 ### 提示词与 bootstrap
 
-`can_replace_system_prompt=False`：由既有 `Launch.system_prompt_mode` 得到有效 append，UI 用 `replace_refusal` 显示原因；不改其他运行时/角色保存的 replace 默认值。
+`can_replace_system_prompt=False`：带工具的启动由既有 `Launch.system_prompt_mode` 得到有效 append，UI 用 `replace_refusal` 显示原因；不改其他运行时/角色保存的 replace 默认值。不带工具的启动（`Launch.no_tools`，现在是 advisor 和 advice_check）例外：适配器的窄属性 `replaces_prompt_without_tools=True`，经 `runtimes.can_replace_for` 判断，Looper 文本就是完整的系统提示，DSH 不加任何一段。
 
-不能直接把任意 Looper 文本塞进 `personaSuffix`：其中的 `{{...}}` 会被当模板变量。新增一个很小的 Looper bootstrap ESM 模块，以 `systemPrompt.section({name:'looper',order:20000,text,interpolate:false})` 追加字面文本。它依次加入 Profile custom prompt、必要的 runtime notes、受管项目指令、Looper 既有分层 prompt，契约仍在 Looper 段最后；不声称覆盖 dsh 内建系统段。`prompt_blocks` 与真实写入共用 builder，预览显示 dsh 内建段不可展开、有效 append、注入文本和哈希。[D5,D13]
+不能直接把任意 Looper 文本塞进 `personaSuffix`：其中的 `{{...}}` 会被当模板变量。新增一个很小的 Looper bootstrap ESM 模块，以 `systemPrompt.section({name:'looper',order:20000,text,interpolate:false})` 追加字面文本。它依次加入 Profile custom prompt、必要的 runtime notes、受管项目指令、Looper 既有分层 prompt，契约仍在 Looper 段最后；带工具的启动不声称覆盖 dsh 内建系统段；无工具的启动用 complete 段替换（见上）。`prompt_blocks` 与真实写入共用 builder，预览显示 dsh 内建段不可展开、有效 append、注入文本和哈希。[D5,D13]
 
 runtime notes 明确 Worker/Reviewer 的最终报告才会释放后续评审或决策；工作完成后应结束本轮，不能留在 room 等尚未启动的 Reviewer 或离线 consult 提问。Manager/WorkerPool 的存活检查依据消息监听循环，不依赖未被该 Profile 选择的 Claude 可执行文件，避免仅安装 dsh 时被监督器误重启并取消在途运行。
 
