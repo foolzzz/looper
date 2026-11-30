@@ -417,3 +417,130 @@ def test_installed_dsh_shell_scrubs_synthetic_secrets_and_operator_instructions(
         assert marker not in json.dumps(server.requests)
         assert KEY not in json.dumps(rows)
         _network_only_messages(installation, server)
+
+
+# The tool-less launch (``Launch.no_tools``): what the pinned installation sends and executes. No role selects it
+# yet, so these runs build the launch directly. Every request goes to a local stand-in with a synthetic key.
+
+def _tool_less_launch(tmp_path, installation, server, *, budget=None):
+    executable, _, env = installation
+    env["LOCAL_MESSAGES_PORT"] = str(server.port)
+    runtime = dsh.DshRuntime()
+    provider = ProviderSpec("offline", "Local synthetic Messages", AuthKind.API_KEY,
+                            frozenset({ApiProtocol.ANTHROPIC_MESSAGES}), base_url=server.url, api_key=KEY)
+    profile = resolved_profile("offline", "Offline", RuntimeSpec("offline", "DSH", "dsh", executable,
+                               runtime.capabilities), provider, "deepseek-flash", "high")
+    launch = Launch(AgentSettings(profile=profile, max_budget_usd=budget), AgentLibrary(),
+                    role=AgentType.ADVISOR, access=Access.ADVISOR)
+    assert launch.no_tools
+    cwd = tmp_path / "private-cwd"
+    cwd.mkdir()
+    prompt = tmp_path / ".local" / "prompts" / "system.md"
+    prompt.parent.mkdir(parents=True, exist_ok=True)
+    prompt.write_text(LITERAL)
+    return launch, runtime.run_command(executable, cwd=cwd, prompt_file=prompt, launch=launch), cwd
+
+
+def _stream_result(launch, rows, code):
+    stream = dsh.DshStream(model=launch.model, require_session=True, no_tools=True, root_only=True)
+    for row in rows:
+        list(stream.translate(row))
+    return stream._result(code)
+
+
+REQUEST_KEYS = {"model", "max_tokens", "stream", "messages", "system", "thinking", "output_config"}
+# Every plugin rc.5 leaves enabled under the tool-less configuration: infrastructure and commands, which headless
+# mode never interprets. None registers a model-facing tool, and no name starts with tool- except the registry.
+TOOL_LESS_ENABLED = {
+    "agent", "agent-default-model", "agent-loop", "approval", "attachment-local", "command-feedback",
+    "commands", "deepseek-llm-api-extensions", "fs-sandbox", "headless-runner", "headless-startup",
+    "image-offload", "jobs", "llm", "llm-deepseek", "permission", "remote-access", "sandbox", "sandbox-policy",
+    "session", "session-projection", "session-query-sqlite", "shell-env", "spill-local", "spill-policy",
+    "storage", "storage-domain", "storage-json", "subprocess", "system-prompt", "timeout-policy", "timer",
+    "token-meter", "tool-executor-native", "tool-result-pruner", "tools", "typert", "typert-gateway",
+    "typert-loader", "user-questions",
+}
+
+
+@pytest.mark.parametrize("transport", ["http", "in-memory-fetch"])
+def test_installed_dsh_tool_less_run_is_one_text_only_request_with_nothing_stored(tmp_path, installation, transport):
+    """G1, G3, G4, G5: one request, no tool definitions, Looper's text and turn only, no session on disk."""
+    with _messages([["tool-less advice"], ["unexpected second request"]], installation, transport) as server:
+        launch, command, cwd = _tool_less_launch(tmp_path, installation, server)
+        with _process(command, launch.environment(), cwd, "the user turn") as process:
+            rows = _success(process, "tool-less advice")
+        assert len(server.requests) == 1
+        body = server.requests[0]["body"]
+        assert set(body) == REQUEST_KEYS and "tools" not in body
+        assert body["model"] == "deepseek-flash"
+        assert body["system"] == LITERAL
+        assert body["messages"] == [{"role": "user", "content": [{"type": "text", "text": "the user turn"}]}]
+        assert not [row for row in rows if row["type"] in ("tool_call", "tool_result")]
+        result = _stream_result(launch, rows, 0)
+        assert result["is_error"] is False and result["usage_complete"] is True
+        _network_only_messages(installation, server)
+        stored = {path.relative_to(cwd).parts[:3] for path in cwd.rglob("*")}
+        assert not [parts for parts in stored if {"sessions", "storages"} & set(parts)], sorted(stored)
+
+
+def _marker_command(path):
+    return tool("bash", {"description": "Disposable canary", "command": f"touch {path}"})
+
+
+@pytest.mark.parametrize("transport", ["http", "in-memory-fetch"])
+def test_installed_dsh_a_tool_call_runs_with_tools_and_never_in_a_tool_less_run(tmp_path, installation, transport):
+    """G2: the positive control proves the stand-in's tool call executes; the tool-less run must not execute it."""
+    control_marker, marker = tmp_path / "control-marker", tmp_path / "tool-less-marker"
+    with _messages([[_marker_command(control_marker)], ["control done"]], installation, transport) as server:
+        launch, command = _launch(tmp_path, installation, server)
+        with _process(command, launch.environment(), tmp_path) as process:
+            _success(process, "control done")
+    assert control_marker.exists()
+    Path(installation[2]["LOCAL_NETWORK_LOG"]).unlink()  # the tool-less run is counted on its own
+    with _messages([[_marker_command(marker)], ["must not be requested"]], installation, transport) as server:
+        launch, command, cwd = _tool_less_launch(tmp_path, installation, server)
+        with _process(command, launch.environment(), cwd) as process:
+            code, rows, stderr = _finish(process)
+        assert len(server.requests) == 1 and "tools" not in server.requests[0]["body"]
+        assert not marker.exists()
+        assert not [row for row in rows if row["type"] == "tool_result" and row.get("status") == "completed"]
+        result = _stream_result(launch, rows, code)
+        assert result["is_error"] is True
+        _network_only_messages(installation, server)
+
+
+def test_installed_dsh_without_the_guard_an_unregistered_tool_is_still_unknown(tmp_path, installation):
+    """G2, the first layer on its own: with the execution guard removed, no tool exists to run."""
+    marker = tmp_path / "unguarded-marker"
+    with _messages([[_marker_command(marker)], ["must not be requested"]], installation, "in-memory-fetch") as server:
+        launch, command, cwd = _tool_less_launch(tmp_path, installation, server)
+        runner = json.loads(Path(command[command.index("--patch") + 1]).read_text())[-1]["insert"][0]
+        bootstrap = Path(runner["name"].removeprefix("file://"))
+        module = Path(dsh.__file__).with_name("dsh_bootstrap.mjs")
+        source = module.read_text()
+        guard = "        ctx.tools.guard(execution => `LOOPER_NO_TOOLS: ${execution.name} is not available in a tool-less run`);\n"
+        assert guard in source
+        unguarded = tmp_path / "unguarded-bootstrap.mjs"
+        unguarded.write_text(source.replace(guard, ""))
+        bootstrap.write_text(bootstrap.read_text().replace(module.resolve().as_uri(), unguarded.as_uri()))
+        with _process(command, launch.environment(), cwd) as process:
+            code, rows, stderr = _finish(process)
+        results = [row for row in rows if row["type"] == "tool_result"]
+        assert results and all(row["status"] == "error" and "unknown tool" in row["result"].lower() for row in results), rows
+        assert not marker.exists() and len(server.requests) == 1
+
+
+def test_installed_dsh_tool_less_configuration_enables_only_the_pinned_entries(tmp_path, installation):
+    """G1: a version change that adds a plugin fails here instead of silently widening the run."""
+    server = SimpleNamespace(url="http://127.0.0.1:1", port=1)
+    launch, command, cwd = _tool_less_launch(tmp_path, installation, server)
+    env = launch.environment()
+    env.pop("DEEPSEEK_API_KEY")
+    entries = _dump(cwd, installation, command, env)
+    enabled = {row["id"] for row in entries if not row.get("disabled")}
+    assert enabled == TOOL_LESS_ENABLED, sorted(enabled ^ TOOL_LESS_ENABLED)
+    by_id = {row["id"]: row for row in entries}
+    assert by_id["system-prompt"]["config"] == {"includeHarnessIdentity": False, "includeRuntimeContext": False,
+                                                 "personaPrefix": "", "personaSuffix": ""}
+    assert {name for name in enabled if name.startswith(("tool-", "mcp"))} == {"tool-executor-native", "tool-result-pruner"}
+    assert read_records(Path(installation[2]["LOCAL_NETWORK_LOG"])) == []
