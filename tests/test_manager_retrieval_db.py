@@ -161,7 +161,7 @@ def test_manager_tool_listings_are_unchanged(tool, digest):
 
 @pytest.mark.parametrize("contract,digest", [
     (manager_vault.VAULT_CONTRACT, "74b2f963f8942792b5d9243c397bf040742aa358f61bddbd8f5426194d157c01"),
-    (ops_leads.LEADS_CONTRACT, "e25ebcbdaaa0675e8f69afa2fa36e51188414dbebf4adc9db0fd4bb926cb06db"),
+    (ops_leads.LEADS_CONTRACT, "d4d5d54bcd14e52489ce586d8e87fd48c0cd39f27938ee000ae6af1a6f58b442"),
 ])
 def test_manager_retrieval_contracts_are_unchanged(contract, digest):
     assert hashlib.sha256(contract.encode()).hexdigest() == digest

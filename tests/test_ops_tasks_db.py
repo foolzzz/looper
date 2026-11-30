@@ -20,6 +20,7 @@ import pytest
 from looper.agents.bus import MessageBus
 from looper.agents.message import MessageEnvelope, MessageType, channel_address
 from looper.agents.ops import Turn
+from looper.agents.chat_scopes import Principal, PrincipalKind, ScopeAudience
 from looper.agents.turn_context import SpeakerKind
 from looper.agents.ops.service import ManagerOps, Platform
 from looper.agents.ops.tasks import GROUP_START_QUESTION, START_QUESTION
@@ -165,8 +166,8 @@ CONVERSATIONS = {
 
 
 @contextlib.asynccontextmanager
-async def _turn_in(conversation: str, ops: ManagerOps,
-                   speaker: SpeakerKind = SpeakerKind.OPERATOR) -> AsyncIterator[Turn]:
+async def _turn_in(conversation: str, ops: ManagerOps, speaker: SpeakerKind | None = SpeakerKind.OPERATOR,
+                   **fields: Any) -> AsyncIterator[Turn]:
     """A turn of ``conversation``, its calls made while the context is open."""
     channel, channel_id, chat, sender, group = CONVERSATIONS[conversation]
     context = {"chat_id": chat, **({"session_id": chat} if channel == "web" else {}),
@@ -177,7 +178,7 @@ async def _turn_in(conversation: str, ops: ManagerOps,
                                       payload={"text": "确认", "channel_context": context},
                                       metadata={"origin_channel_id": channel_id})
     turn = Turn(channel=channel, chat=chat, message_id=envelope.message_id, envelope=envelope, sender=sender,
-                group=group, channel_id=channel_id, speaker=speaker)
+                group=group, channel_id=channel_id, speaker=speaker, **fields)
     ops.begin_turn(turn)
     try:
         yield turn
@@ -233,10 +234,11 @@ def test_a_group_chat_is_asked_whether_to_start_a_task_without_its_configuration
     run_db(test, monkeypatch)
 
 
-def _ops(tmp_path: Path) -> tuple[ManagerOps, MessageBus]:
+def _ops(tmp_path: Path, session: str | None = None) -> tuple[ManagerOps, MessageBus]:
     bus = MessageBus(runtime_root=tmp_path)
-    return ManagerOps(Platform(bus=bus, task_router=SimpleNamespace(has_planner=lambda task_id: False)),
-                      url="http://127.0.0.1:9", token="tok"), bus
+    manager = SimpleNamespace(current_session_id=session) if session else None
+    return ManagerOps(Platform(bus=bus, task_router=SimpleNamespace(has_planner=lambda task_id: False),
+                               manager=manager), url="http://127.0.0.1:9", token="tok"), bus
 
 
 def _starts(bus: MessageBus) -> list[str]:
@@ -249,13 +251,18 @@ def _starts(bus: MessageBus) -> list[str]:
 
 
 _CREATE_AND_START = {"requirement": "build a calculator", "title": "计算器", "project": "calc", "start": True}
-# Who asks to create and start a task: (conversation, speaker, the bot's operator id, why it is left ready).
+_SHARED = Principal(ScopeAudience.SHARED, PrincipalKind.PERSON, "scope-synthetic", 1)
+# Who asks to create and start a task: (conversation, speaker, the bot's operator id, why it is left ready, more of
+# the turn).
 START_SPEAKERS = {
-    "dashboard": ("dashboard", SpeakerKind.OPERATOR, None, None),
-    "operator direct": ("lark direct", SpeakerKind.OPERATOR, "ou_1", None),
-    "operator in a group": ("lark group", SpeakerKind.OPERATOR, "ou_1", None),
-    "allowed sender direct": ("lark direct", SpeakerKind.ALLOWED, "ou_operator", "not_operator"),
-    "group member": ("lark group", SpeakerKind.MEMBER, "ou_operator", "not_operator"),
+    "dashboard": ("dashboard", SpeakerKind.OPERATOR, None, None, {}),
+    "operator direct": ("lark direct", SpeakerKind.OPERATOR, "ou_1", None, {}),
+    "operator in a group": ("lark group", SpeakerKind.OPERATOR, "ou_1", None, {}),
+    "allowed sender direct": ("lark direct", SpeakerKind.ALLOWED, "ou_operator", "not_operator", {}),
+    "group member": ("lark group", SpeakerKind.MEMBER, "ou_operator", "not_operator", {}),
+    "unclassified group speaker": ("lark group", None, "ou_1", "not_operator", {}),
+    "routed group session": ("lark group", SpeakerKind.OPERATOR, "ou_1", "not_operator", {"principal": _SHARED}),
+    "API client": ("dashboard", SpeakerKind.CLIENT, None, "not_operator", {"client_id": "client-synthetic"}),
 }
 
 
@@ -267,13 +274,13 @@ def test_a_task_starts_as_it_is_created_only_for_the_operators_own_message(
     from looper.agents.ops.tasks import GROUP_STARTED, STARTED_HEAD
     from looper.db import tasks
 
-    conversation, speaker, operator, held = START_SPEAKERS[case]
+    conversation, speaker, operator, held, fields = START_SPEAKERS[case]
     monkeypatch.setattr(service, "operator_sender_id", lambda channel_id: _resolved(operator))
 
     async def test(pool: Any) -> None:
         await _project(pool)
         ops, bus = _ops(tmp_path)
-        async with _turn_in(conversation, ops, speaker) as turn:
+        async with _turn_in(conversation, ops, speaker, **fields) as turn:
             created = await ops.call("looper_task_create", _CREATE_AND_START)
         assert created["status"] == "ok", created
         result, group = created["result"], CONVERSATIONS[conversation][-1]
@@ -304,13 +311,16 @@ async def _resolved(value: Any) -> Any:
     return value
 
 
-@pytest.mark.parametrize("case", ["new_project", "shared_in_place", "refused", "failed", "autonomous"])
+@pytest.mark.parametrize("case", ["new_project", "new_project_made_meanwhile", "shared_in_place", "refused", "failed",
+                                  "leads_session", "leads_this_turn", "repeated", "autonomous"])
 def test_a_task_asked_to_start_is_left_ready_when_it_cannot_start(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str,
 ) -> None:
-    """The operator's own message on the dashboard, each time: a new project still asks first and is not started
-    once confirmed; a start that would overwrite a running in-place task's files, or that fails after the creation,
-    leaves the task ready and says why; a turn no user started creates nothing."""
+    """The operator's own message on the dashboard, each time: a new project still asks first and its confirmed task
+    is not started, also when the project was made meanwhile; a task that takes message leads (found in this session
+    or read in this turn) is marked before the call answers and left ready; the same create again in a turn is not
+    started; a start that would overwrite a running in-place task's files, or that fails after the creation, leaves
+    the task ready and says why; a turn no user started creates nothing."""
     from looper.agents import projects as project_ops
     from looper.agents.projects import HTTP_409, RequestError
     from looper.db import tasks
@@ -320,8 +330,12 @@ def test_a_task_asked_to_start_is_left_ready_when_it_cannot_start(
         monkeypatch.setattr(project_ops, "start_ready_task", lambda *args, **kwargs: _raise(failure))
 
     async def test(pool: Any) -> None:
+        from looper.db import agent_sessions, projects
+
         project = await _project(pool)
-        ops, bus = _ops(tmp_path)
+        ops, bus = _ops(tmp_path, session="sess-synthetic" if case == "leads_session" else None)
+        if case == "leads_session":
+            await agent_sessions.set_leads_session("manager", "sess-synthetic", pool=pool)
         arguments = dict(_CREATE_AND_START)
         if case == "autonomous":
             turn = Turn(channel="web", chat="sess-1")
@@ -333,25 +347,40 @@ def test_a_task_asked_to_start_is_left_ready_when_it_cannot_start(
             return
         if case == "shared_in_place":
             await _task(pool, "task-busy", "running", project)
-        if case == "new_project":
+        first = None
+        if case.startswith("new_project"):
             arguments.update(project="Tetris", work_dir="/srv/tetris")
             async with _turn_in("dashboard", ops):
                 asked = await ops.call("looper_task_create", arguments)
             assert asked["status"] == "needs_confirmation"
+            if case == "new_project_made_meanwhile":
+                await projects.create_project(name="Tetris", work_dir="/srv/tetris", pool=pool)
             async with _turn_in("dashboard", ops) as turn:
                 created = await ops.call("looper_confirm", {"confirmation_id": asked["confirmation_id"]})
+            assert created["result"]["project_created"] is (case == "new_project")
         else:
             async with _turn_in("dashboard", ops) as turn:
+                if case == "leads_this_turn":
+                    turn.outside.append(("leads", "[]"))
+                if case == "repeated":
+                    first = await ops.call("looper_task_create", arguments)
+                    assert first["result"]["status"] == "started", first
                 created = await ops.call("looper_task_create", arguments)
         assert created["status"] == "ok", created
         result = created["result"]
-        held = "start_failed" if case in ("refused", "failed") else case
+        held = {"refused": "start_failed", "failed": "start_failed", "new_project_made_meanwhile": "new_project",
+                "leads_session": "untrusted_inputs", "leads_this_turn": "untrusted_inputs"}.get(case, case)
         assert result["status"] == "ready" and result["not_started"]["reason"] == held, result
-        detail = {"refused": "(the start was refused)", "failed": "(RuntimeError: bus down)"}.get(case, "")
+        detail = {"refused": "(the start was refused)", "failed": "(RuntimeError: bus down)",
+                  "leads_session": "(leads)", "leads_this_turn": "(leads)",
+                  "repeated": f"({first['result']['task_id']})" if first else ""}.get(case, "")
         assert detail in result["not_started"]["message"]
-        assert _starts(bus) == []
+        assert _starts(bus) == ([first["result"]["task_id"]] if first else [])
         assert (await tasks.get_task(result["task_id"], pool=pool))["status"] == "init"
         assert turn.blocks[-1].endswith(f"\n\n{START_QUESTION}")
+        # A task that takes leads is marked by the time the call answers, before anyone can start it.
+        marked = await tasks.untrusted_inputs(result["task_id"], pool=pool)
+        assert marked == (("leads",) if case == "leads_session" else ())
 
     run_db(test, monkeypatch)
 
