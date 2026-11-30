@@ -2704,16 +2704,32 @@ Manager tools.
   prompt is exactly Looper's text and the user turn exactly Looper's turn, that
   no session is stored outside the run's private working directory, and that
   nothing but the configured base URL is contacted. A launch that cannot get
-  the whole configuration (another version, a non-empty working directory, a
-  kept session directory) is refused before any model request, never
-  downgraded: the launch runs one resolved executable that was checked with its
-  `dsh-base` and `dsh-headless` packages, takes no settings or provider variable
-  that selects a program or code (`PATH`, `NODE_*`, `LD_*`, `DYLD_*`, temporary
-  directories), keeps its temporary files inside the run's directory, and stops
-  before its request if any tool is registered. Its spend is the root step's:
-  one request, no compaction, no retry of DSH's own, and a per-request output
-  limit the spend cap buys; the input is not deducted, so one request can pass
-  the cap by its input cost.
+  the whole configuration is refused before any model request, never
+  downgraded:
+  - it runs one resolved executable that was checked together with its
+    `dsh-base` and `dsh-headless` packages (another version, a missing package
+    or a kept session directory is refused);
+  - it takes from its settings and its provider only locale, time zone, colour
+    and the web-search switch variables, and names every other one in the
+    refusal (`PATH`, `NODE_*`, `LD_*`, `OPENSSL_*`, certificate and proxy
+    variables included). The service process's own environment is still
+    inherited, so a proxy set there applies to the run;
+  - its working directory is resolved once and must be empty and private: the
+    leaf belongs to the user and is closed to others, and every ancestor belongs
+    to root or the user and cannot be changed by others (a sticky system
+    temporary directory is accepted when the entry below it is the user's);
+  - its temporary files stay inside that directory;
+  - before its request it stops the run if any tool is registered, globally or
+    for the calling agent.
+
+  Its spend is the root step's: one request, no compaction, no retry of DSH's
+  own, and a per-request output limit the spend cap buys (never below 1,024
+  tokens). The input is not deducted, so one request can pass the cap by its
+  input cost. The 1,024-token floor raises the bound only when the cap is below
+  1,024 output tokens' price; a spawned run's minimum budget (`MIN_RUN_USD`,
+  0.10 USD) buys that at any price up to about 97 USD per million tokens, above
+  every built-in price (the highest is 50), so it matters only for a custom
+  price above that or a launch with a smaller cap.
 
   SDK runner pools place new leases on the member with the most free slots.
   Each lease keeps its bridge for prompts, steering, cancellation and close;
