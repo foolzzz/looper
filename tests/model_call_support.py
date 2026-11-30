@@ -76,6 +76,7 @@ def golden_cli(monkeypatch: Any, root: Path, *, runs: list[dict[str, Any]],
     fixed_uuid = SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=f"{next(sequence):012x}" + "0" * 20))
     for module in (processor, spawn, *uuid_modules):
         monkeypatch.setattr(module, "uuid", fixed_uuid)
+    (root / "system-temp").mkdir(mode=0o700, exist_ok=True)  # a run's directory is created directly in it
     monkeypatch.setattr(spawn, "tempfile", SimpleNamespace(gettempdir=lambda: str(root / "system-temp")))
     monkeypatch.setattr(claude_cli, "_clock", lambda: 10.0)
     monkeypatch.setattr(model_call, "time", SimpleNamespace(monotonic=lambda: 10.0))

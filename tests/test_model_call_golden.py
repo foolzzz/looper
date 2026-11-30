@@ -93,6 +93,7 @@ def test_tool_less_call_preserves_launch_prompt_and_rows(
     fixed_uuid = SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=f"{next(sequence):012x}" + "0" * 20))
     for module in (advisor, processor, spawn):
         monkeypatch.setattr(module, "uuid", fixed_uuid)
+    (tmp_path / "system-temp").mkdir(mode=0o700, exist_ok=True)  # a run's directory is created directly in it
     monkeypatch.setattr(spawn, "tempfile", SimpleNamespace(gettempdir=lambda: str(tmp_path / "system-temp")))
     monkeypatch.setattr(claude_cli, "_clock", lambda: 10.0)
     for module in (outbound, sys.modules.get("looper.agents.model_call")):

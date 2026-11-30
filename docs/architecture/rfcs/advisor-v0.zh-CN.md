@@ -75,7 +75,7 @@
 | D6 | `advisor_advice` 不依赖 M1：存 `task_id`、`step_id` 和尝试编号（由现有的 `task_steps.retries` 算出），另留一个可空的 `attempt_id`，由 M1 填写并加约束 | M1 的 `step_attempts` 还没有 |
 | D7 | 第一期不设次数和总预算上限，先看效果。每步、每任务的次数上限，每任务、每天的预算上限，配置项都保留，默认为空。代码只强制两件事：每次请教 1 美元（每轮的 `--max-budget-usd` 取这次请教剩下的），以及「再请教要有新证据」（D20）。告警：全局每天的 advisor 花费超过阈值（默认 30 美元），请教率过高（第 15 节）。告警只提醒，不拦截 | 维护者决定先看实际效果再定上限 |
 | D8 | 第一期没有 explorer：代码给规划者最多 8,000 字的本地素材，只给规划者看、不外发。PR 里写明这个缺口 | explorer 需要 M4 的派生工具 |
-| D9 | 启动：工作目录是 `tempfile.gettempdir()` 下的空目录 `looper-advisor/<run_id>`，路径里没有用户名，用完删掉；系统提示整段替换为 advisor 合同；不带工具；复用现有的隔离参数；每轮回问都是新进程 | 请求里的 `# Environment` 消息会带上工作目录的绝对路径（第 18 节） |
+| D9 | 启动：工作目录是 `tempfile.gettempdir()` 下的空目录 `looper-advisor-<run_id>`（直接放在系统临时目录下，不再多一层），路径里没有用户名，用完删掉；系统提示整段替换为 advisor 合同；不带工具；复用现有的隔离参数；每轮回问都是新进程 | 请求里的 `# Environment` 消息会带上工作目录的绝对路径（第 18 节） |
 | D10 | 三道检查按顺序跑：格式 → 代码 → 判别。没过就通过现有的「回复不合格，请重答」路径退回规划者，并写明要改什么；退回 2 次后这次请教记为 `blocked`，算一次失败（D17）。拦截只记类别和位置，不记命中的内容。判别的整个回复必须是契约里那一个 JSON 对象，类型全部校验，其余一律判别失败；判别的运行记录不存请教包的文字 | 设计文档的方案 B：两类问题都有兜底。判别的回复和记录都可能被请教包里的内容利用（PR2 评审） |
 | D11 | advisor 的回答按 AdviceResponse v1 解析，解析不了或校验不过，这次请教就是 `failed`；不用 `--json-schema` | `--json-schema` 会加一个 `StructuredOutput` 工具，运行也会多一轮（第 18 节） |
 | D12 | 拿到回答后的那次决定必须带 `advice_adoption`（每条的表态和理由），否则代码拒收。规划者用自己的话把采纳的部分写进 `retry` 或 `proceed` 的 `feedback`；原始回答不转给执行者，执行者的运行记录里记下请教的 id | 建议落到任务上由规划者负责，数据要能统计。执行者看不到被拒绝的建议，抽象名也要由规划者换回真实名称 |
@@ -249,7 +249,7 @@ async def spawn(kind: SpawnKind, parent: SpawnParent, brief: Mapping[str, Any], 
 async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSettings, cap_usd: float) -> ChildResult: ...
 ```
 
-- **`run_child`** 跑一个新进程，跑完就结束。它把 consult 和 processor 现有的机制合在一处：`Launch(access=Access.ADVISOR)`；一个私有的空目录（advisor 的放在 `tempfile.gettempdir()/looper-advisor/<run_id>`，权限 700，用完删掉）；`system_prompt.write_file` 写系统提示；运行时的 `run_command`；`ClaudeRunRecorder` 带 `whole_process=True`，并写入 `run_kind` 和 `parent_record_id`；`single_run.run_once` 给一个截止时间，结束时回收进程树；按记录的花费检查上限，回退到运行时自报的数（`processor.run_cost`）；`budget_error`、`unsuccessful`、拒答（第 10.3 节）都转成类型化的失败。它不碰数据库里的 `agent_spawns`；
+- **`run_child`** 跑一个新进程，跑完就结束。它把 consult 和 processor 现有的机制合在一处：`Launch(access=Access.ADVISOR)`；一个私有的空目录（advisor 的放在 `tempfile.gettempdir()/looper-advisor-<run_id>`，权限 700，创建时不跟随已存在的同名目录或链接，用完删掉）；`system_prompt.write_file` 写系统提示；运行时的 `run_command`；`ClaudeRunRecorder` 带 `whole_process=True`，并写入 `run_kind` 和 `parent_record_id`；`single_run.run_once` 给一个截止时间，结束时回收进程树；按记录的花费检查上限，回退到运行时自报的数（`processor.run_cost`）；`budget_error`、`unsuccessful`、拒答（第 10.3 节）都转成类型化的失败。它不碰数据库里的 `agent_spawns`；
 - **`spawn`** 建一行 `agent_spawns`（直接进入 `asking`），调一次 `run_child`，把结果写回这一行，返回结果。M4 的 explorer 就用它。advisor 的请教要先过检查、再跑最多 3 轮，所以 `AdvisorService`（PR2）直接用 `db/agent_spawns` 的迁移函数和 `run_child`，不走 `spawn` 这个一步到位的入口；
 - **拒绝启动的情况**（不起进程，直接返回失败）：Profile 解析出错；运行时没有 `no_tools` 能力；系统提示不能替换；模型按服务商价格计费却没有完整价格（`budget_unavailable`）；模型要走本地网关（网关会记录请求）；剩下的预算低于一轮的下限（0.10 美元，因为 `--max-budget-usd` 是软上限，见第 18 节）。
 
@@ -266,7 +266,7 @@ claude --print --verbose --output-format stream-json --include-partial-messages 
   --system-prompt-file <advisor 合同> --system-prompt-snapshot off
   --permission-mode manual --permission-prompts none --tools "" --disable-slash-commands --no-session-persistence
   --model claude-fable-5-2 --effort high --max-budget-usd <这次请教剩下的预算> --max-turns 2
-# 工作目录：tempfile.gettempdir()/looper-advisor/<run_id>，空目录，路径里没有用户名，跑完删掉
+# 工作目录：tempfile.gettempdir()/looper-advisor-<run_id>，空目录，路径里没有用户名，跑完删掉
 ```
 
   设计文档里的每个参数都在安装的 CLI 上核对过（第 18 节）：`--system-prompt-file` 和 `--max-turns` 在 `--help` 里没有列出，但 CLI 接受，实测有效；不加 `--json-schema`（D11）；不加 `--fallback-model`，以免拒答后悄悄换成别的模型来回答。
