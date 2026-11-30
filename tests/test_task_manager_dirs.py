@@ -5,6 +5,7 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -20,7 +21,7 @@ from looper.agents.task_manager_dirs import (
     inspect,
     trusted_paths,
 )
-from looper.agents import task_manager_dirs, task_manager_safety
+from looper.agents import task_manager_dirs, task_manager_readback, task_manager_safety, task_manager_tmpdir
 from looper.agents.tiers import task_manager as tm
 from looper.ops_config import FILE
 
@@ -136,6 +137,54 @@ def test_ancestors_of_trusted_configuration_are_refused_and_a_sibling_passes(tmp
         assert _real(work_dir) in problem.text
     sibling = _repo(tmp_path / "sibling")
     assert check(_IN_PLACE, str(sibling), environment=environment, runtime_root=runtime, live=[]) is None
+
+
+# Paths that exist nowhere under the temporary directory, so no other check can answer for the temporary roots.
+_ELSEWHERE = {"HOME": "/nonexistent-looper-test/home"}
+
+
+def _temp_check(work_dir: str) -> Problem | None:
+    return check(_IN_PLACE, work_dir, environment=_ELSEWHERE,
+                 runtime_root=Path("/nonexistent-looper-test/runtime"), live=[])
+
+
+def _temporary_refusal(place: str, root: str) -> Problem:
+    return Problem(
+        Reason.WORKSPACE_CONTAINS_TRUSTED_CONFIG, None,
+        f"{place} contains the temporary directory {root} that Claude Code or Looper uses for sessions. "
+        f"Open the task on a repository that does not contain {root}.")
+
+
+@pytest.mark.parametrize("spelling", ("/tmp", os.path.realpath("/tmp")))
+@pytest.mark.parametrize("name", ("claude", "lpr"))
+def test_a_directory_that_is_a_session_temporary_root_is_refused(name: str, spelling: str) -> None:
+    work_dir = f"{spelling}/{name}-{os.getuid()}"
+    root = _real(work_dir)
+    assert _temp_check(work_dir) == _temporary_refusal(root, root)
+
+
+@pytest.mark.parametrize("spelling", ("/tmp", os.path.realpath("/tmp")))
+def test_a_directory_that_contains_the_session_temporary_roots_is_refused(spelling: str) -> None:
+    place = _real(spelling)
+    assert _temp_check(spelling) == _temporary_refusal(place, f"{place}/claude-{os.getuid()}")
+
+
+@pytest.mark.parametrize("name", ("claude", "lpr"))
+def test_each_temporary_root_alone_refuses_a_repository_that_contains_it(
+        name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _repo(tmp_path / "repo")
+    inside = repo / f"{name}-{os.getuid()}"  # missing: containing the path is enough
+    if name == "claude":
+        monkeypatch.setattr(task_manager_readback, "shared_temp_root", lambda uid: f"{inside}/")
+    else:
+        monkeypatch.setattr(task_manager_tmpdir, "BASE", str(repo))
+    assert _check(tmp_path, repo) == _temporary_refusal(_real(repo), _real(inside))
+
+
+def test_an_ordinary_repository_under_the_temporary_directory_is_admitted(tmp_path: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix=f"claude-{os.getuid()}-", dir="/tmp") as scratch:  # a look-alike name
+        repo = _repo(Path(scratch) / "repo")
+        assert _temp_check(str(repo)) is None
 
 
 def test_default_config_locations_are_protected_when_the_environment_does_not_override_them(tmp_path: Path) -> None:

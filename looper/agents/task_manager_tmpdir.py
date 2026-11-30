@@ -69,10 +69,15 @@ def _own_private(fd: int, path: str, uid: int) -> os.stat_result:
     return found
 
 
+def parent_path(uid: int, base: str | None = None) -> str:
+    """The directory that holds every launch's private temporary directory of this user."""
+    return f"{BASE if base is None else base}/lpr-{uid}"
+
+
 def create(*, uid: int | None = None, base: str = BASE) -> PrivateTmpdir:
     """A new, empty private temporary directory for one launch, or ``Unusable``."""
     uid = os.getuid() if uid is None else uid
-    parent = f"{base}/lpr-{uid}"
+    parent = parent_path(uid, base)
     name = secrets.token_hex(3)
     path = f"{parent}/{name}"
     root = f"{path}/claude-{uid}"

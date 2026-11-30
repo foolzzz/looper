@@ -2,8 +2,8 @@
 
 A direct session starts only for an in-place task whose directory is its own
 non-bare git repository root, is not the operator's home or a system directory,
-does not contain trusted configuration, and does not overlap another live
-direct session. Comparisons use the directory's device and inode, so two
+does not contain trusted configuration or a session temporary root, and does not
+overlap another live direct session. Comparisons use the directory's device and inode, so two
 spellings of one directory are the same directory. The lock file lives under
 the runtime root, outside the task directory and outside the directory the
 session may write. Its name is ``<device>-<inode>.lock``. The descriptor is
@@ -141,6 +141,17 @@ def trusted_paths(environment: Mapping[str, str], runtime_root: Path) -> tuple[P
         _claude_dir(environment),  # the whole Claude configuration directory
         _config_home(environment),  # XDG_CONFIG_HOME, or the operator's .config
     ))
+
+
+def temporary_roots(uid: int) -> tuple[Path, ...]:
+    """The temporary root every Claude Code session of the user shares, and the parent of Looper's private ones.
+
+    The session may write its whole task directory, so a task directory that contains one of these would let it
+    write what other sessions keep there. Missing paths are returned too.
+    """
+    from . import task_manager_readback, task_manager_tmpdir
+
+    return _dedupe((Path(task_manager_readback.shared_temp_root(uid)), Path(task_manager_tmpdir.parent_path(uid))))
 
 
 def _identity(path: Path) -> tuple[int, int] | None:
@@ -345,6 +356,12 @@ def check(task: Mapping[str, Any], work_dir: str, *, environment: Mapping[str, s
                 Reason.WORKSPACE_CONTAINS_TRUSTED_CONFIG, None,
                 f"{place} contains trusted configuration {entry}. "
                 f"Open the task on a repository that does not contain {entry}.")
+    for root in temporary_roots(os.getuid()):
+        if _contains(place, root):
+            return Problem(
+                Reason.WORKSPACE_CONTAINS_TRUSTED_CONFIG, None,
+                f"{place} contains the temporary directory {root} that Claude Code or Looper uses for sessions. "
+                f"Open the task on a repository that does not contain {root}.")
     marker = _git_marker(place, strict=True)
     if marker == "link":
         return Problem(
