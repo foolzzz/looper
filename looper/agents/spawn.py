@@ -196,7 +196,7 @@ def _refusal(result: Mapping[str, Any], model: str, runtime: RuntimeAdapter | No
     runtime = runtime or adapter("claude-code")
     if runtime.refused(result):
         return "its model refused to answer"
-    if answered := runtime.answered_models(result):
+    if isinstance(result.get("modelUsage"), Mapping) and (answered := runtime.answered_models(result)):
         expected = base_model(CLAUDE_CODE_ALIASES.get(base_model(model), model))  # an alias, as the model it runs
         others = sorted(name for name in answered if base_model(name) != expected)
         if others:

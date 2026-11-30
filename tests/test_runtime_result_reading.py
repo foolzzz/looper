@@ -62,6 +62,9 @@ def test_the_default_models_are_the_model_usage_keys_sorted(result: dict[str, An
     ("opus", {"modelUsage": {"claude-sonnet-5-5": {}}}, "another model answered (claude-sonnet-5-5)"),
     ("haiku", {"modelUsage": {"claude-haiku-5-5": {}, "claude-opus-5-5": {}}}, "another model answered (claude-opus-5-5)"),
     ("claude-opus-5-5", {"stop_reason": "end_turn"}, None),
+    # a usage that is not a mapping never says another model answered (the record keeps what it always kept)
+    ("claude-opus-5-5", {"modelUsage": ["x"]}, None),
+    ("claude-opus-5-5", {"modelUsage": "abc"}, None),
 ])
 def test_spawn_reads_claude_code_results_as_before(model: str, result: dict[str, Any], why: str | None) -> None:
     assert _refusal(result, model, CLAUDE) == why
