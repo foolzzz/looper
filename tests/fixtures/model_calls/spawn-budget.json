@@ -15,7 +15,7 @@
         "",
         "--strict-mcp-config",
         "--settings",
-        "{\"autoMemoryEnabled\":false,\"claudeMdExcludes\":[\"/model-call-test/system-temp/looper-advisor/CLAUDE.md\",\"/model-call-test/system-temp/looper-advisor/.claude/CLAUDE.md\",\"/model-call-test/system-temp/looper-advisor/.claude/rules/**\",\"/model-call-test/system-temp/looper-advisor/AGENTS.md\",\"/model-call-test/system-temp/looper-advisor/.claude/AGENTS.md\",\"/model-call-test/system-temp/CLAUDE.md\",\"/model-call-test/system-temp/.claude/CLAUDE.md\",\"/model-call-test/system-temp/.claude/rules/**\",\"/model-call-test/system-temp/AGENTS.md\",\"/model-call-test/system-temp/.claude/AGENTS.md\",\"/model-call-test/CLAUDE.md\",\"/model-call-test/.claude/CLAUDE.md\",\"/model-call-test/.claude/rules/**\",\"/model-call-test/AGENTS.md\",\"/model-call-test/.claude/AGENTS.md\",\"/CLAUDE.md\",\"/.claude/CLAUDE.md\",\"/.claude/rules/**\",\"/AGENTS.md\",\"/.claude/AGENTS.md\",\"/model-call-user/.claude/CLAUDE.md\",\"/model-call-user/.claude/rules/**\",\"/model-call-user/.claude/AGENTS.md\"],\"crossSessionInbound\":\"refuse\",\"disableAllHooks\":true}",
+        "{\"autoMemoryEnabled\":false,\"claudeMdExcludes\":[\"/model-call-test/system-temp/CLAUDE.md\",\"/model-call-test/system-temp/.claude/CLAUDE.md\",\"/model-call-test/system-temp/.claude/rules/**\",\"/model-call-test/system-temp/AGENTS.md\",\"/model-call-test/system-temp/.claude/AGENTS.md\",\"/model-call-test/CLAUDE.md\",\"/model-call-test/.claude/CLAUDE.md\",\"/model-call-test/.claude/rules/**\",\"/model-call-test/AGENTS.md\",\"/model-call-test/.claude/AGENTS.md\",\"/CLAUDE.md\",\"/.claude/CLAUDE.md\",\"/.claude/rules/**\",\"/AGENTS.md\",\"/.claude/AGENTS.md\",\"/model-call-user/.claude/CLAUDE.md\",\"/model-call-user/.claude/rules/**\",\"/model-call-user/.claude/AGENTS.md\"],\"crossSessionInbound\":\"refuse\",\"disableAllHooks\":true}",
         "--system-prompt-file",
         "<test-root>/runtime/.local/prompts/d094f11bd5ab63a3e068d9b48d95b2b3ae088b3e1e513976bcbcc4aee56b9b16.md",
         "--system-prompt-snapshot",
@@ -35,7 +35,7 @@
         "--max-turns",
         "2"
       ],
-      "cwd": "<test-root>/system-temp/looper-advisor/000000000001",
+      "cwd": "<test-root>/system-temp/looper-advisor-000000000001",
       "files": [],
       "stdin": "{\"type\": \"user\", \"message\": {\"role\": \"user\", \"content\": \"Which execution strategy bounds CPU concurrency?\"}}\n",
       "system_prompt": "Answer from the request alone."
@@ -280,7 +280,7 @@
             "",
             "--strict-mcp-config",
             "--settings",
-            "{\"autoMemoryEnabled\":false,\"claudeMdExcludes\":[\"/model-call-test/system-temp/looper-advisor/CLAUDE.md\",\"/model-call-test/system-temp/looper-advisor/.claude/CLAUDE.md\",\"/model-call-test/system-temp/looper-advisor/.claude/rules/**\",\"/model-call-test/system-temp/looper-advisor/AGENTS.md\",\"/model-call-test/system-temp/looper-advisor/.claude/AGENTS.md\",\"/model-call-test/system-temp/CLAUDE.md\",\"/model-call-test/system-temp/.claude/CLAUDE.md\",\"/model-call-test/system-temp/.claude/rules/**\",\"/model-call-test/system-temp/AGENTS.md\",\"/model-call-test/system-temp/.claude/AGENTS.md\",\"/model-call-test/CLAUDE.md\",\"/model-call-test/.claude/CLAUDE.md\",\"/model-call-test/.claude/rules/**\",\"/model-call-test/AGENTS.md\",\"/model-call-test/.claude/AGENTS.md\",\"/CLAUDE.md\",\"/.claude/CLAUDE.md\",\"/.claude/rules/**\",\"/AGENTS.md\",\"/.claude/AGENTS.md\",\"/model-call-user/.claude/CLAUDE.md\",\"/model-call-user/.claude/rules/**\",\"/model-call-user/.claude/AGENTS.md\"],\"crossSessionInbound\":\"refuse\",\"disableAllHooks\":true}",
+            "{\"autoMemoryEnabled\":false,\"claudeMdExcludes\":[\"/model-call-test/system-temp/CLAUDE.md\",\"/model-call-test/system-temp/.claude/CLAUDE.md\",\"/model-call-test/system-temp/.claude/rules/**\",\"/model-call-test/system-temp/AGENTS.md\",\"/model-call-test/system-temp/.claude/AGENTS.md\",\"/model-call-test/CLAUDE.md\",\"/model-call-test/.claude/CLAUDE.md\",\"/model-call-test/.claude/rules/**\",\"/model-call-test/AGENTS.md\",\"/model-call-test/.claude/AGENTS.md\",\"/CLAUDE.md\",\"/.claude/CLAUDE.md\",\"/.claude/rules/**\",\"/AGENTS.md\",\"/.claude/AGENTS.md\",\"/model-call-user/.claude/CLAUDE.md\",\"/model-call-user/.claude/rules/**\",\"/model-call-user/.claude/AGENTS.md\"],\"crossSessionInbound\":\"refuse\",\"disableAllHooks\":true}",
             "--system-prompt-file",
             "<test-root>/runtime/.local/prompts/d094f11bd5ab63a3e068d9b48d95b2b3ae088b3e1e513976bcbcc4aee56b9b16.md",
             "--system-prompt-snapshot",
@@ -300,7 +300,7 @@
             "--max-turns",
             "2"
           ],
-          "cwd": "<test-root>/system-temp/looper-advisor/000000000001",
+          "cwd": "<test-root>/system-temp/looper-advisor-000000000001",
           "llm_model": {
             "model_id": "model-84f4b69e-12a7-5fd7-b665-a9b7d01568eb",
             "name": "opus",

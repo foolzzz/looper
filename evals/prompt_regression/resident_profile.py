@@ -13,6 +13,7 @@ from typing import Any
 from looper.agents.operator_profile import HEADING
 
 from . import dialogs, runner
+from .spend import SpendLedger
 
 NOTE = """## Name
 Mira Vale
@@ -317,7 +318,7 @@ def reported_models(database_url: str) -> list[str]:
 def run(*, mode: str, admin_url: str, out_dir: Path, claude_bin: str | None = None,
         reps: tuple[int, int] = (2, 1), total_cap_usd: float = 12,
         sonnet_cap_usd: float = .5, opus_cap_usd: float = 1,
-        timeout: float | None = None) -> tuple[dict[str, Any], Path]:
+        timeout: float | None = None, ledger: SpendLedger | None = None) -> tuple[dict[str, Any], Path]:
     if mode not in ("fake", "real") or len(reps) != 2 or reps[0] < 1 or reps[1] != 1:
         raise ValueError("use fake/real mode and --reps SONNET,1; Opus retries only its first failed cases")
     for value, ceiling in ((total_cap_usd, 12), (sonnet_cap_usd, .5), (opus_cap_usd, 1)):
@@ -341,7 +342,7 @@ def run(*, mode: str, admin_url: str, out_dir: Path, claude_bin: str | None = No
             model=model, manager_model=model, manager_effort="xhigh" if model == "opus" else None,
             stable_context=True, reps=count, claude_bin=claude_bin, timeout=timeout,
             max_budget_usd=sonnet_cap_usd if model == "sonnet" else opus_cap_usd,
-            total_cap_usd=total_cap_usd - spent)
+            total_cap_usd=total_cap_usd - spent, ledger=ledger)
         for row in result["dialogs"]:
             rows.append({**row, "requested_model": model, "effort": "xhigh" if model == "opus" else None,
                          "attempt": attempt})

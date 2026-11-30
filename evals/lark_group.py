@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import importlib.util
 import json
 import os
@@ -211,6 +212,7 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
              session: Any = None) -> dict[str, Any]:
     import asyncpg
     from evals.prompt_regression import runner
+    from evals.prompt_regression.spend import SpendScope
     from looper.agents.serve import seed_channel_configs
     from looper.db import connection
 
@@ -227,7 +229,9 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
     (bin_dir / "lark-cli").write_text(f"#!/bin/sh\nexec {shlex.join([sys.executable, str(script)])} \"$@\"\n")
     (bin_dir / "lark-cli").chmod(0o755)
     if session is None:
-        runner.install_claude(bin_dir, mode="real", real_claude=args.claude, max_budget_usd=args.max_budget_usd)
+        ledger = getattr(args, "spend_ledger", None)
+        runner.install_claude(bin_dir, mode="real", real_claude=args.claude, max_budget_usd=args.max_budget_usd,
+                              spend=None if ledger is None else SpendScope.open(ledger, conversation, 1, args.model))
     else:
         session.install(bin_dir, root)
     with runner.fresh_database(args.pg_url) as (database_url, _):
@@ -314,11 +318,20 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
                 return now["event"]["ended"]
             return notice or not now["has_events"] or time.monotonic() - ended > NO_EVENT_SECONDS
 
-        with runner.running_server(database_url=database_url, runtime_root=runtime, bin_dir=bin_dir,
-                                   log_path=root / "serve.log",
-                                   **({"home": root / "home"} if session is not None and args.fake else {})) as api:
-            if session is not None:
-                return session.run(api, database_url, world_file, log, world, work)
+        on_ledger = (getattr(session, "scope", None) if session is not None
+                     else getattr(args, "spend_ledger", None)) is not None
+        server = functools.partial(
+            runner.running_server, database_url=database_url, runtime_root=runtime, bin_dir=bin_dir,
+            log_path=root / "serve.log",
+            **({"home": root / "home"} if session is not None and args.fake else {}),
+            **({"turn_wait": runner.TURN_SETTLE_SEC} if on_ledger else {}))
+        if session is not None:
+            with server() as api:
+                row = session.run(api, database_url, world_file, log, world, work)
+            if on_ledger:  # the server has stopped: every run it recorded is in
+                row["cost_usd"] = max(row["cost_usd"], runner.recorded_spend(database_url))
+            return row
+        with server() as api:
             runner.select_agent(api, agent=None, model=args.model)
             if args.manager_model:
                 from evals.prompt_regression.dialogs import _manager_profile
@@ -417,6 +430,8 @@ def main() -> int:
                              "(completion: both), vault-direct, vault-group (vault: both)")
     parser.add_argument("--max-budget-usd", type=float, default=2.0, help="each Claude Code run's cap")
     parser.add_argument("--claude", default=shutil.which("claude"), help="the Claude Code binary")
+    parser.add_argument("--ledger", type=Path, help="real mode: required; the approval's one spend ledger")
+    parser.add_argument("--total-cap-usd", type=float, help="real mode: required; the approved amount")
     parser.add_argument("--timeout", type=float, default=900, help="seconds a conversation waits for its task's end")
     parser.add_argument("--pg-url", default=os.environ.get("LOOPER_EVAL_DATABASE_URL"))
     parser.add_argument("--port", type=int, default=0)
@@ -433,6 +448,13 @@ def main() -> int:
         parser.error(f"--conversations: choose from {', '.join(CHATS)}")
     if args.checkout:
         sys.path.insert(0, str(Path(args.checkout).resolve()))
+    from evals.prompt_regression import spend as spending
+
+    try:
+        args.spend_ledger = spending.open_ledger(args.ledger, args.total_cap_usd)
+        spending.preflight(args.spend_ledger, [args.manager_model, args.model], None)
+    except spending.BudgetRefusal as exc:
+        parser.error(str(exc))
     sys.path.insert(1, str(HERE / "tests"))
     spec = importlib.util.spec_from_file_location("lark_cli_stand_in", HERE / "tests" / "lark_cli_stand_in.py")
     stand_in = importlib.util.module_from_spec(spec)

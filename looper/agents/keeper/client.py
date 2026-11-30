@@ -4,6 +4,7 @@ import asyncio
 import base64
 import inspect
 import logging
+import os
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -14,9 +15,44 @@ from .protocol import (MAX_FRAME_BYTES, MAX_STREAM_BYTES, PROTOCOL_VERSIONS, Kee
 
 logger = logging.getLogger(__name__)
 
+# Far more than a socket buffers; bounds the final read if the peer is still sending.
+_MAX_ARRIVED_BYTES = 4 * MAX_FRAME_BYTES
+
 
 class KeeperGone(ConnectionError):
     """The peer disappeared, or its stream could no longer be consumed safely."""
+
+
+class _Protocol(asyncio.StreamReaderProtocol):
+    """A failed connection keeps what had already arrived.
+
+    Writing to a peer that has closed fails the transport, which would discard
+    the frames not yet read, the child's exit among them.
+    """
+
+    def __init__(self, reader):
+        super().__init__(reader)
+        self._frames = reader
+
+    def connection_made(self, transport):
+        self._socket = transport.get_extra_info("socket")
+        super().connection_made(transport)
+
+    def connection_lost(self, exc):
+        if exc is not None:
+            # The transport closes its socket only after this callback returns.
+            self._read_arrived()
+        # An error would make the reader drop its buffer; end the stream instead.
+        super().connection_lost(None)
+
+    def _read_arrived(self):
+        remaining = _MAX_ARRIVED_BYTES
+        try:
+            while remaining > 0 and (data := os.read(self._socket.fileno(), MAX_STREAM_BYTES)):
+                self._frames.feed_data(data)
+                remaining -= len(data)
+        except OSError:
+            pass  # Nothing more has arrived.
 
 
 @dataclass
@@ -53,8 +89,11 @@ class KeeperClient:
     async def connect(self, socket_path, *, run_dir=None, timeout=10):
         await self.close()
         await self.wait_closed()
-        reader, self._writer = await asyncio.wait_for(
-            asyncio.open_unix_connection(socket_path, limit=MAX_FRAME_BYTES), timeout)
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader(limit=MAX_FRAME_BYTES, loop=loop)
+        transport, protocol = await asyncio.wait_for(
+            loop.create_unix_connection(lambda: _Protocol(reader), str(socket_path)), timeout)
+        self._writer = asyncio.StreamWriter(transport, protocol, reader, loop)
         self._offsets.clear()
         self._run_dir = Path(run_dir) if run_dir is not None else Path(socket_path).parent
         self._queued_bytes = 0

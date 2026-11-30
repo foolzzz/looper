@@ -1079,23 +1079,97 @@ them.
 - **Ref reports.** In an in-place direct session the model's Bash writes the real `.git`, so a turn
   can move a branch, delete a tag or switch `HEAD`. `task_manager_refs` records `refs/heads`,
   `refs/tags` and `HEAD` before every turn in the running turn's memory (the sandbox cannot reach it;
-  `refs/remotes` and anything else are never read, and packed refs, `gc` and reflogs show no change
+  nothing else is listed, and packed refs, `gc` and reflogs show no change
   because values are compared, not files), compares them after, and says what changed in the task
-  conversation with one restore command per ref (`git update-ref --no-deref`, or `git symbolic-ref` for a
-  symbolic ref). Names are shown with control and format characters written as `\uXXXX`. It never restores anything and
+  conversation with one restore command per entry. Commands are given only where the repository keeps its refs in
+  files. **On a reftable repository the report is informational only:** it lists the changes Looper sees, each with
+  no command and `ref_backend_unsupported` (an entry that was not read keeps `ref_file_unreadable`), and the
+  conversation says so. Looper decides this from `extensions.refStorage`, where git records the backend: it is read
+  from the repository's own config, without includes, the way git reads it. The file is read through the same
+  descriptors as ref files (never a link) and git parses those bytes. Only an absent key or `files` counts, before and after git reads the refs, in
+  both of the turn's snapshots; any other value, or a `config` that is linked, has another hard link, is over 1 MiB
+  or cannot be read or parsed, is treated like reftable. The rules below about commands apply to the files backend.
+  A symbolic ref is recorded hop by hop: the direct target
+  of every link (`git symbolic-ref --no-recurse`), dangling links included (git does not list those, so their
+  names come from the loose ref files; a reftable repository has none, and a link newly made dangling there is
+  not seen), and every ref its chain goes through outside branches and tags (a `refs/remotes` ref is read only
+  as such a hop). A change of what any hop holds is a change, also when the commit it resolves to stays.
+  A ref no symbolic ref ties to another keeps a plain `git update-ref --no-deref` command that applies only while
+  the ref still reads the reported value. Refs that chains tie together share one command, listed under each of
+  them: one `git update-ref --stdin` transaction that puts back every hop that changed to its value before the
+  turn and checks every other hop it reads through, so it applies completely or not at all and needs running
+  once; the order of commands does not matter. Two checks a transaction cannot make are the shell's, ahead of
+  it: that a ref which was not symbolic when the turn ended still is not, and the direct target of a link the
+  command turns back into a direct ref. A ref outside branches and tags that only the chains after the turn read has
+  no recorded earlier value: it is checked, never written. When no such command can be built, the entry has no
+  command but `not_restorable`: `too_many_symrefs` (more than 200 symbolic refs), `git_too_old` (older than
+  git 2.46), `chain_outside_refs` (a chain through a name such as `HEAD`), `chain_unreadable` (git could not
+  read a hop), `ref_file_unreadable` (below), `overlapping_turn` (below), `other_task_branch` (an `info` entry,
+  below) or `ref_backend_unsupported` (above); the conversation says why in text the dashboard writes. The command that creates a deleted ref again
+  names the zero object id as the expected value, so it refuses once the name exists again. A missing command never hides a change: where git is not asked for direct targets or cannot read
+  one, a link whose own file, or the file of a hop outside branches and tags, spells another target is still listed
+  (a reftable repository has no such files, so there a retarget that leaves the end of the chain is not seen in
+  that state). Two in-place turns of different tasks on one repository (linked worktrees included) that run at the
+  same time cannot be told apart by comparing values, so each of their reports lists its changes with no command
+  (`overlapping_turn`, unless another reason already applies), also for refs the other turn never touched; the
+  windows are kept in the server's memory. Not covered: a ref changed during a turn by anything else (a Worker, a
+  worktree session, the operator, a background process) is still reported, with a command, as part of that turn. When
+  only one of a turn's two snapshots has direct targets, an unchanged dangling link that reads through a link outside
+  branches and tags may be listed (without a command). The 2.46
+  floor is for the transaction's symbolic-ref lines; Looper runs the `git` on the server's `PATH`, and with an
+  older one each such entry reads, in the conversation,
+  `<ref> <change>（<old> → <new>） 不能给出恢复命令：本机的 git 版本低于 2.46，无法核对并改写符号引用；请自己检查这个引用。`
+  (the server logs `task Manager refs: this git cannot restore symbolic refs; their direct targets are not read`);
+  direct refs that no chain ties keep their commands.
+  Looper's own reading of ref files goes through descriptors under the git directory (`safe_read`): each directory
+  is opened one component at a time and listed through its descriptor, never through a link, and a file is read only
+  when it is a regular one with a single hard link and at most 4 KiB (the old symlink spelling of a symbolic ref
+  counts only when the link text is a ref name). git itself does follow links there, so the files are read before
+  and again after git, and a refused ref, directory or file, with every link that reads through it, is dropped from
+  what git said: its entry is `unreadable` with no new value, no command and `ref_file_unreadable`, in every report
+  while it stays so, and "needs you" like any change. git also opens a symbolic ref's target outside `refs/`
+  (`x/y`, a single word, `worktrees/<name>/y`). Looper reads none of those but `HEAD` and the other root refs
+  (upper-case names), so every other such target is refused the same way, whether or not such a file exists. A `HEAD` or `packed-refs` that is not a file of its own
+  refuses the whole snapshot, and where the chain from `HEAD` is refused, the branch named is the one `HEAD` itself
+  holds. Not covered: a link put in place after Looper's first read and removed again before its second one, while
+  git runs between them.
+  Names are shown with control and format
+  characters written as `\uXXXX`. Looper never restores anything and
   raises no alert: a ref change is not an invariant violation. The `ref_report` event carries
   `report_id`, `changes`, `info`, `head`, `own_commits` and `needs_you`. A fast-forward of the task
-  branch is the Manager's own commits (`own_commits`) and is not listed; a reset, rewrite or delete of it
-  is listed but not "needs you" by itself. A change to any other branch or tag is stored in
+  branch is the Manager's own commits (`own_commits`) and is not listed, and no command undoes it; a reset,
+  rewrite or delete of it, or a change of what it links to, is listed but not "needs you" by itself. When this
+  turn turned the task branch into a symbolic ref, its command makes it a direct ref again (on the new commit
+  after a fast-forward, else on the old one). A change to any other branch or tag is stored in
   `task_manager_ref_reports` and listed in the needs-you section `task_manager_refs` until the
   operator resolves it (`tasks.task_manager_ref_report_resolve`, which changes nothing in git); a change
-  under `refs/heads/looper/<other task>/` while that task exists and is unfinished is `info` only. The
+  under `refs/heads/looper/<other task>/` while that task exists and is unfinished is `info` only, with no
+  command (`other_task_branch`, unless another reason applies): it would undo that task's work. Such a branch may
+  have been made a symbolic ref by hand, so no command is given that would write the branch or any name it reads
+  through before or after the turn (without direct targets, the recorded end of its chain), whether or not the branch
+  itself changed; names are matched ignoring case and Unicode normalization. A command that would write one, or that
+  covers a change to the branch itself, is withheld from every entry it is listed under: those in `changes` stay
+  there and count for "needs you", with `overlapping_turn` (unless another reason applies). What the branch reads
+  through is known only when every target in its chain, before and after the turn, is an existing branch under
+  `refs/heads/` that is no symbolic ref. Otherwise (a further link; another namespace, per-worktree ones such as
+  `refs/worktree/` included; a root ref or another name outside `refs/`; a missing, refused or unreadable ref), when
+  the branch is a symbolic ref whose target neither git (not asked, or no answer) nor a ref file gives, or
+  when its own ref file or a directory holding it is refused,
+  the report has no command at all, and so do later turns' reports while that lasts. Not covered: a link
+  swapped and swapped back between two reads (the `config` too), and a branch linked after the report was made; in a
+  reftable repository a dangling link is not listed. The
   task branch is recorded once, at the first enablement (`task_manager_branches`, with a
   `sandbox_notice` event that the real checkout is edited directly); a detached `HEAD` then refuses the
   first turn (`head_detached`), and every later turn refuses while `HEAD` is not on that branch
   (`head_moved`) until it is checked out again or the operator runs `tasks.task_manager_branch_set`.
   A fast-forward is decided from the raw commit objects (grafts and replace refs are not honoured) and
-  anything undecidable is reported as a rewrite. A ref listing Looper cannot read safely (a name with a
+  a walk that cannot decide (a commit limit, an unreadable object) is reported as
+  `fast_forward_unverified` ("could not verify that this is a fast-forward"): still listed with the same restore
+  command, but it does not claim a reset happened. An intact symbolic ref other than the task branch is
+  listed only when a ref its chain reads outside `refs/heads`/`refs/tags` changed (reported as moved, or deleted,
+  with a command that puts that ref back); a change among branches and tags is reported under the changed ref's
+  own name. The task branch is judged on its commits even when it is an intact link: a rewrite
+  or an unverified move is listed under its name too. A ref listing Looper cannot read safely (a name with a
   line-break character, a repeated name, a failed read) refuses the turn at its start; at its end it emits a
   `sandbox_notice` with notice `refs_unreadable` instead of a report. A task directory that is not a git
   repository is refused before the session starts (see Directory checks below).
@@ -2605,9 +2679,11 @@ Manager tools.
   release. To roll back, install the previous Looper release together with its
   pinned `dsh` (for example `@deepseek-ai/dsh@0.2.1-rc.2` for Looper releases
   before this one); the two must move together.
-  Only `deepseek-flash`, `deepseek-flash[1m]`, `deepseek-v4-pro` and
-  `deepseek-v4-pro[1m]` are accepted; the `[1m]` suffix is removed on the wire,
-  after validating the saved model reference. Effort is `low`, `high`
+  Any saved model of the provider is accepted and its id is sent unchanged,
+  so a gateway's own model ids work; only the catalog aliases
+  `deepseek-flash[1m]` and `deepseek-v4-pro[1m]` lose their `[1m]` suffix on
+  the wire. The model's saved context window is passed to DSH; without one DSH
+  assumes 1,000,000 tokens. Effort is `low`, `high`
   or `max`, default `high`; `off`, `medium` and `xhigh` are rejected. OAuth
   and providers without Messages are rejected. The default endpoint is
   `https://api.deepseek.com/anthropic`; an explicit Messages-compatible
@@ -2617,8 +2693,79 @@ Manager tools.
   persisted owner Sessions, an MCP bootstrap for Looper tools and read-only
   snapshots for consults. Catalog skills and external MCP are available on
   that path; root usage alone does not establish complete auxiliary billing.
-  Looper's prompt is appended literally to DSH's built-in prompt; replace is
-  unavailable. Private homes under the runtime root import no operator login.
+  In a launch with tools, Looper's prompt is appended literally to DSH's
+  built-in prompt; replace is unavailable there (`can_replace_system_prompt` is
+  false, so a Manager, Planner, Worker or Reviewer on DSH appends whatever its
+  role's mode says). Private homes under the runtime root import no operator
+  login.
+
+  The adapter can also build a tool-less launch (`Launch.no_tools`), always on
+  that CLI path (the runner mode delegates it) and only for the pinned version.
+  Two roles select it: the advisor and its judge (`advice_check`). A DSH
+  profile is refused, where it is chosen and again where the run launches
+  (`RuntimeAdapter.roles`, checked by `check_roles`, `spawn` and the processor),
+  for every other tool-less role (the processor, the leads check, the outbound
+  check and the two memory roles); the roles it served before keep working,
+  the task Manager included. Only this launch replaces the system prompt
+  (`replaces_prompt_without_tools`, read through `runtimes.can_replace_for`):
+  Looper's text is then the whole system prompt and DSH adds no section. The
+  provider's answer does not name the model that gave it, so a DSH run cannot
+  prove which model answered: its record says `models_verified: false`, and the
+  only evidence is that its one request names the configured model. The
+  built-in DSH runtime's stored capabilities are refreshed when it is probed at
+  the supported version; a runtime an operator registered is probed again to get
+  `no_tools`. The launch
+  guarantees that a request carries no tool definition, that a model's tool
+  call executes nothing and ends the run after one request, that the system
+  prompt is exactly Looper's text and the user turn exactly Looper's turn, that
+  no session is stored outside the run's private working directory, and that
+  nothing but the configured base URL is contacted. A launch that cannot get
+  the whole configuration is refused before any model request, never
+  downgraded:
+  - the one request is also checked where it is sent, whatever the installed
+    plugins do: the bootstrap wraps the process's `fetch` and lets through only
+    a request to the configured Messages endpoint, for the configured model,
+    whose body has no field outside a fixed set (so never `tools`) and is one
+    user turn of text blocks under a text system prompt (no image, document or
+    URL source; a cache mark only as the default ephemeral one, never with a
+    lifetime; no more output than the run's spend cap buys), and only the
+    first. Each request it lets through writes one audit record to the output
+    stream; the stream reader requires exactly that one, and
+    without it or with more is a failed run. Below the request gate, every TCP or TLS
+    connection must go to the configured endpoint's `host:port` (an IPv6
+    literal in Node's short form; a zone id is refused), or to the proxy named
+    in the environment the run starts with, in which case the connection gate
+    holds the proxy's address and the request gate holds the destination. The
+    run also cannot start a process, a thread or a datagram socket through the
+    built-in modules. This is not a sandbox: a reference taken before the
+    bootstrap ran is not reached; name resolution is not covered either (a direct DNS call is not
+    gated); the rc.5 tool-less run is observed to resolve only the configured
+    host name, which is behaviour, not a guarantee of the gate;
+  - it runs one resolved executable that was checked together with its
+    `dsh-base` and `dsh-headless` packages (another version, a missing package
+    or a kept session directory is refused);
+  - it takes from its settings and its provider only locale, time zone, colour
+    and the web-search switch variables, and names every other one in the
+    refusal (`PATH`, `NODE_*`, `LD_*`, `OPENSSL_*`, certificate and proxy
+    variables included). The service process's own environment is still
+    inherited, so a proxy set there applies to the run, except `SSH_AUTH_SOCK`,
+    `GIT_SSH_COMMAND` and `PYTHONPATH`, which are removed;
+  - its working directory is resolved once and must be empty and private: the
+    leaf belongs to the user and is closed to others, and every ancestor belongs
+    to root or the user and cannot be changed by others (a sticky system
+    temporary directory is accepted when the entry below it is the user's);
+  - its temporary files stay inside that directory;
+  - before its request it stops the run if any tool is registered, globally or
+    for the calling agent.
+
+  Its spend is the root step's: one request, no compaction, no retry of DSH's
+  own, and a per-request output limit the spend cap buys (never below 1,024
+  tokens). The input is not deducted, so one request can pass the cap by its
+  input cost. The 1,024-token floor raises the bound only when the cap is below
+  1,024 output tokens' price; a spawned run's minimum budget (`MIN_RUN_USD`,
+  0.10 USD) buys that at any price up to about 97 USD per million tokens, above
+  every built-in price (the highest is 50), so it matters only for a custom
+  price above that or a launch with a smaller cap.
 
   SDK runner pools place new leases on the member with the most free slots.
   Each lease keeps its bridge for prompts, steering, cancellation and close;
@@ -3067,10 +3214,15 @@ Manager tools.
   through the `openai` Python SDK on OpenAI Responses. Its platform tools run
   in-process with the same confirmation and audit as the CLI runtimes. Its
   turn loop is a Python port of Norma behind `AgentLoop`, with OpenAI
-  Responses as the first codec; there is only one `api` runtime kind. Neutral
-  session items are kept in `api_session_items`, with the protocol on the
-  `api_sessions` metadata row; the codec translates wire formats. Stage 1
-  adds no filesystem or process tools. Any future such tool must obey the
+  Responses as the first codec; there is only one `api` runtime kind. An
+  anthropic-messages endpoint's `base_url` is the same root Claude Code and
+  "Fetch models" use: Looper requests `<base_url>/v1/messages` (and lists
+  `<base_url>/v1/models`), unless the base path already ends in the exact
+  segment `/v1` (trailing slashes ignored), which is used as is. `/v1beta`
+  is not `/v1`. OpenAI Responses still appends its path to `base_url`
+  unchanged. Neutral session items are kept in `api_session_items`, with the
+  protocol on the `api_sessions` metadata row; the codec translates wire
+  formats. Stage 1 adds no filesystem or process tools. Any future such tool must obey the
   task cwd plus explicit `add_dirs`, an allowlisted environment and a private
   per-runtime HOME; these tool boundaries do not provide an OS sandbox.
   Stop cancels the model request. Settings → Agent Runtimes detects the
@@ -3257,7 +3409,7 @@ which wins over the built-in value; the task's `agents` view gives each role's e
 appends, and the Manager has no task level. Only a role layer takes it: the shared defaults, a project and a role in a
 project refuse it (400). An Agent Profile has no mode of its own. A runtime whose adapter cannot replace (the typed
 `can_replace_system_prompt` capability, exposed by `/api/registry` with `replace_system_prompt_refusal`) always gets
-`append`; today all five adapters can replace. `Launch.system_prompt_mode` is the role's value on any runtime (append with
+`append`, except that DSH, which cannot replace in a launch with tools, replaces in one without (`replaces_prompt_without_tools`). `Launch.system_prompt_mode` is the role's value on any runtime (append with
 no role). Configuration export and import carry the role layers' `system_prompt_mode`. A profile that still has that field is skipped as an unknown field. A historical release copied a replacing Worker or Reviewer mode onto the role layer and then dropped `agent_profiles.system_prompt_mode`. This binary does not replay that write. The Manager and the Planner were not copied: their built-in value is `replace`, so a Manager or Planner profile that appended on Codex, Grok or OMP replaces unless its role layer says `append`.
 
 | Runtime | Append | Replace |

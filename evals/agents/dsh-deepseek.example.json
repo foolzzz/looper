@@ -1,0 +1,23 @@
+{
+  "runtime": {
+    "type": "dsh"
+  },
+  "provider": {
+    "name": "eval-deepseek-messages",
+    "api_key_env": "LOOPER_EVAL_API_KEY",
+    "vendor_type": "custom",
+    "endpoints": [
+      {
+        "protocol": "anthropic-messages",
+        "base_url": "https://api.deepseek.com/anthropic"
+      }
+    ]
+  },
+  "model": {
+    "name": "deepseek-flash",
+    "protocol": "anthropic-messages"
+  },
+  "agent": {
+    "name": "dsh/deepseek/deepseek-flash"
+  }
+}

@@ -155,7 +155,7 @@ def test_anthropic_saved_url_is_used_by_runs_and_listing(tmp_path, monkeypatch, 
             async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
                 result = await model_listing.fetch_provider_models(pid, client=client)
             assert all(entry["state"] == "listed" for entry in result["listings"])
-            assert sorted(requests) == [("anthropic", "/v1/v1/models"),
+            assert sorted(requests) == [("anthropic", "/v1/models"),
                                         ("openai", "/v1/models")]
     run_db(run, monkeypatch, timeout=30)
 
@@ -183,7 +183,7 @@ def test_api_preserves_anthropic_gateway_path_for_listing(tmp_path, monkeypatch)
             async with httpx.AsyncClient(transport=httpx.MockTransport(answer_listing)) as client:
                 result = await model_listing.fetch_provider_models(pid, client=client)
             assert result["listings"][0]["state"] == "listed"
-            assert requests == ["/gateway/v1/v1/models"]
+            assert requests == ["/gateway/v1/models"]
 
     run_db(run, monkeypatch, timeout=30)
 
