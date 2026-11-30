@@ -16,7 +16,7 @@ from ...chat_scopes import LaunchMode
 from ...llmrec import LlmrecRoute, no_proxy
 from .. import (
     ApiProtocol, AuthKind, Capability, CostSource, Launcher, Probe, PromptBlock, ProviderBinding,
-    RunCost, RuntimeAdapter, RuntimeUnsupported, runtime_prompt_text,
+    RunCost, RuntimeAdapter, RuntimeUnsupported, anthropic_root, runtime_prompt_text,
 )
 
 if TYPE_CHECKING:
@@ -133,7 +133,11 @@ class ApiRuntime(RuntimeAdapter):
         return env
 
     def llmrec_upstream(self, launch: Launch) -> str | None:
-        return launch.profile.provider.base_url
+        base_url = launch.profile.provider.base_url
+        # The proxy appends the codec's request path to the upstream, and Messages adds /v1/messages itself.
+        if launch.profile.resolved_model.model.protocol is ApiProtocol.ANTHROPIC_MESSAGES:
+            return anthropic_root(base_url)
+        return base_url
 
     def resident_command(self, executable: str, *, cwd: str | Path, prompt_file: Path, launch: Launch,
                          max_turns: int = 0) -> list[str]:

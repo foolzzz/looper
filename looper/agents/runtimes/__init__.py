@@ -65,6 +65,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
 
 from ..chat_scopes import LaunchMode
@@ -94,6 +95,20 @@ class ApiFamily(str, Enum):
     @property
     def label(self) -> str:
         return {self.ANTHROPIC: "Anthropic", self.OPENAI: "OpenAI"}[self]
+
+
+def anthropic_root(base_url: str) -> str:
+    """The endpoint root without a trailing ``/v1``: the form Claude Code and the presets save.
+
+    Only the exact last path segment ``v1`` is dropped; ``/v1beta`` and ``/api/v1x`` stay.
+    """
+    root = base_url.rstrip("/")
+    return root[:-3].rstrip("/") if root.rsplit("/", 1)[-1] == "v1" and urlsplit(root).path else root
+
+
+def anthropic_url(base_url: str, resource: str) -> str:
+    """``<root>/v1/<resource>`` for an anthropic-messages endpoint, whether or not the saved base_url ends in /v1."""
+    return f"{anthropic_root(base_url)}/v1/{resource}"
 
 
 class ApiProtocol(str, Enum):
