@@ -313,3 +313,85 @@ def test_a_relative_environment_override_is_refused(home: Path, monkeypatch: pyt
     monkeypatch.setenv("CODEX_HOME", "relative/codex")
     code, _, err = run(capsys, "install", "--agent", "codex")
     assert code == 1 and "CODEX_HOME" in err and not os.path.exists("relative")
+
+
+# --- a marker is data from the user's disk: it never decides which paths are touched ---
+
+
+def _make_sentinels(tmp_path: Path) -> None:
+    victim = tmp_path / "victim"
+    (victim / "deep").mkdir(parents=True)
+    (victim / "f").write_text("f")
+    (victim / "deep" / "g").write_text("g")
+    (tmp_path / "outside.txt").write_text("outside")
+
+
+def _sentinels(tmp_path: Path) -> dict[str, str]:
+    return {str(p.relative_to(tmp_path)): p.read_text() if p.is_file() else "dir"
+            for p in sorted(tmp_path.rglob("*")) if "home" not in p.relative_to(tmp_path).parts}
+
+
+def _tamper(destination: Path, files: object, **extra: object) -> None:
+    (destination / MARKER).write_text(json.dumps({"files": files, **extra}))
+
+
+@pytest.mark.parametrize("case", ["dotdot", "absolute", "via_link", "link_entry", "wrong_types", "bad_digest",
+                                  "list", "empty_segment", "number"])
+def test_a_tampered_marker_never_reaches_outside_the_skill_directory(
+        case: str, home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (home / ".codex").mkdir()
+    run(capsys, "install", "--agent", "codex", "--copy")
+    destination = target(home, "codex")
+    digest = hashlib.sha256(b"x").hexdigest()
+    victim = tmp_path / "victim"
+    _make_sentinels(tmp_path)
+    guard = _sentinels(tmp_path)
+    valid = json.loads((destination / MARKER).read_text())["files"]
+    if case == "dotdot":
+        _tamper(destination, {**valid, "../../victim/f": digest})
+    elif case == "absolute":
+        _tamper(destination, {**valid, str(victim / "f"): digest})
+    elif case == "via_link":
+        (destination / "sub").symlink_to(victim, target_is_directory=True)
+        _tamper(destination, {**valid, "sub/f": digest, "sub/deep/g": digest})
+    elif case == "link_entry":
+        (destination / "extra.txt").symlink_to(tmp_path / "outside.txt")
+        _tamper(destination, {**valid, "extra.txt": digest})
+    elif case == "wrong_types":
+        _tamper(destination, {"SKILL.md": 5})
+    elif case == "bad_digest":
+        _tamper(destination, {**valid, "other": "not-a-hash"})
+    elif case == "list":
+        _tamper(destination, ["SKILL.md"])
+    elif case == "empty_segment":
+        _tamper(destination, {**valid, "a//b": digest, "./x": digest})
+    else:
+        (destination / MARKER).write_text("3")
+    for args in (("uninstall",), ("uninstall", "--force"), ("install", "--force"), ("install", "--copy", "--force")):
+        run(capsys, *args, "--agent", "codex")
+        assert _sentinels(tmp_path) == guard, (case, args)
+        assert (victim / "f").read_text() == "f" and (victim / "deep" / "g").read_text() == "g"
+        assert (tmp_path / "outside.txt").read_text() == "outside"
+    if case == "link_entry":
+        # a link entry the manifest names is removed as a link, never followed
+        assert (tmp_path / "outside.txt").is_file()
+    elif case not in ("via_link",):
+        # an invalid marker makes the directory someone else's: refused, files kept
+        assert run(capsys, "uninstall", "--force", "--agent", "codex")[0] == 1
+        assert (destination / "SKILL.md").is_file()
+
+
+def test_a_manifest_key_through_a_linked_subdirectory_is_not_followed(
+        home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (home / ".codex").mkdir()
+    run(capsys, "install", "--agent", "codex", "--copy")
+    destination = target(home, "codex")
+    _make_sentinels(tmp_path)
+    guard = _sentinels(tmp_path)
+    (destination / "sub").symlink_to(tmp_path / "victim", target_is_directory=True)
+    valid = json.loads((destination / MARKER).read_text())["files"]
+    _tamper(destination, {**valid, "sub/f": hashlib.sha256(b"f").hexdigest()})
+    code, _, err = run(capsys, "uninstall", "--force", "--agent", "codex")
+    assert _sentinels(tmp_path) == guard
+    assert code == 0 and not (destination / "SKILL.md").exists()
+    assert (destination / "sub").is_symlink()  # a link we did not write is left where it is

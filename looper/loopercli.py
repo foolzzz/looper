@@ -1189,13 +1189,26 @@ def _skill_files(packaged: Path) -> dict[str, str]:
     return {key: value for key, value in _skill_walk(packaged).items() if value != "dir"}
 
 
+_SKILL_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def _skill_key_ok(key: object) -> bool:
+    """A manifest key is a plain relative path inside the skill directory: no '..', '.', empty or absolute parts."""
+    if not isinstance(key, str) or not key or key.startswith("/") or "\\" in key or "\0" in key:
+        return False
+    return all(part not in ("", ".", "..") for part in key.split("/")) and key != SKILL_MARKER
+
+
 def _skill_manifest(path: Path) -> dict[str, str] | None:
+    """The marker's files, or None when the marker is missing, not JSON, or has any key or digest of a wrong form."""
     try:
         data = json.loads((path / SKILL_MARKER).read_text(encoding="utf-8"))
         files = data["files"]
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    if not isinstance(files, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
+    if not isinstance(files, dict) or not files:
+        return None
+    if not all(_skill_key_ok(k) and isinstance(v, str) and _SKILL_DIGEST.fullmatch(v) for k, v in files.items()):
         return None
     return files
 
@@ -1237,15 +1250,33 @@ def _skill_inspect(agent: str, home: Path, packaged: Path) -> dict[str, Any]:
 
 
 def _skill_clear(path: Path) -> None:
-    """Remove the files install wrote (and the marker), links as files; the directory only when nothing is left."""
+    """Remove the files install wrote and the marker, starting from what is actually in the directory.
+
+    The manifest only says which actual entries are ours; it never builds a path. Links are removed as files and never
+    followed, every parent is checked not to be a link, and a directory goes only when it is empty afterwards."""
     manifest = _skill_manifest(path) or {}
-    for key in (*manifest, SKILL_MARKER):
-        with contextlib.suppress(OSError):
-            (path / key).unlink(missing_ok=True)
-    for key in sorted({str(parent) for name in manifest for parent in Path(name).parents if str(parent) != "."},
-                      key=len, reverse=True):
-        with contextlib.suppress(OSError):
-            (path / key).rmdir()
+    ours = {str(parent) for key in manifest for parent in Path(key).parents if str(parent) != "."}
+    if path.is_symlink() or not path.is_dir():
+        raise CliError(f"{path} is not a directory install made; nothing was removed")
+    for current, directories, files in os.walk(path, topdown=False, followlinks=False):
+        base = Path(current)
+        for name in (*files, *(d for d in directories if (base / d).is_symlink())):
+            item = base / name
+            key = str(item.relative_to(path))
+            if key != SKILL_MARKER and key not in manifest:
+                continue
+            for parent in (item.parent, *item.parent.parents):  # lstat each level up to the skill directory
+                if parent.is_symlink():
+                    raise CliError(f"{parent} is a link; stopped without removing more")
+                if parent == path:
+                    break
+            else:
+                raise CliError(f"{item} is outside {path}; stopped without removing more")
+            with contextlib.suppress(OSError):
+                item.unlink()
+        if base != path and str(base.relative_to(path)) in ours and not base.is_symlink():
+            with contextlib.suppress(OSError):
+                base.rmdir()
     with contextlib.suppress(OSError):
         path.rmdir()
 
