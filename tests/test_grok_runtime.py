@@ -902,3 +902,13 @@ def test_resolved_grok_launch_keeps_transport_and_session_on_model_id_change(
             await session.stop()
 
     asyncio.run(asyncio.wait_for(run(), 20))
+
+
+@pytest.mark.parametrize("effort", ["max", "minimal"])
+def test_a_profile_with_an_unsupported_grok_effort_is_refused_when_saved(effort: str) -> None:
+    from looper.agents.profile_registry import RegistryError, RuntimeSpec, _effort
+
+    runtime = RuntimeSpec("rt-grok", "grok", "grok")
+    with pytest.raises(RegistryError, match="Grok effort must be one of low, medium, high, xhigh"):
+        _effort(effort, runtime)
+    assert _effort("xhigh", runtime) == "xhigh" and _effort("", runtime) is None

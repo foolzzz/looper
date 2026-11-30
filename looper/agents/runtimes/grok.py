@@ -138,6 +138,8 @@ class GrokRuntime(RuntimeAdapter):
     protocols = frozenset({ApiProtocol.OPENAI_RESPONSES})
     # Its own login only (``grok_login``).
     auth_kinds = frozenset({AuthKind.OAUTH})
+    # Declared, so a Profile with another level is refused when it is saved, not when its run starts.
+    effort_levels = ("low", "medium", "high", "xhigh")
     login_models = grok_login.SUGGESTED_MODELS
     isolation_id = HOME_LAYOUT_ID
     # Set by the binding and the run's home: a provider's own variables cannot set them.
@@ -200,8 +202,9 @@ class GrokRuntime(RuntimeAdapter):
             raise RuntimeUnsupported("Grok requires the exact openai-responses model protocol")
         if len(provider.catalog) != 1 or provider.catalog[0].name != model:
             raise RuntimeUnsupported("Grok requires one resolved model matching the launch model")
-        if effort and effort not in ("low", "medium", "high", "xhigh"):
-            raise RuntimeUnsupported(f"Grok does not support effort {effort!r}; use one of: low, medium, high, xhigh")
+        if effort and effort not in self.effort_levels:
+            raise RuntimeUnsupported(f"Grok does not support effort {effort!r}; "
+                                     f"use one of: {', '.join(self.effort_levels)}")
         return ProviderBinding(args=("-m", model, *(("--effort", effort) if effort else ())), env=provider.env,
                                unset=(*DIRECTORY_VARS, *RESTORED_VARS[1:], *grok_login.ENV_UNSET))
 
