@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -1255,7 +1256,8 @@ def _bootstrap_files(executable: str, text: str, launch: Launch) -> dict[str, st
                           **({"noTools": True, "messagesUrl": _messages_url(launch),
                               "model": validate_provider(launch.profile.provider, launch.model, launch.effort).model,
                               "requestKeys": list(NO_TOOLS_REQUEST_KEYS),
-                              "connect": _connect_places(launch)} if launch.no_tools else {})},
+                              "connect": _connect_places(launch),
+                              "maxTokens": _output_limit(launch)} if launch.no_tools else {})},
                          ensure_ascii=False)
     return {"looper-bootstrap.mjs": f"import {{ createBootstrap }} from {json.dumps(module)};\n"
             f"export const {{ name, Config, inject, apply, platformTools, diagnostics }} = "
@@ -1274,9 +1276,16 @@ def _connect_places(launch: Launch) -> list[str]:
     in, if one is set (a connection then goes to the proxy, not the endpoint)."""
     def place(url: str) -> str | None:
         parts = urlsplit(url if "://" in url else f"http://{url}")
-        if not parts.hostname:
+        host = parts.hostname
+        if not host:
             return None
-        return f"{parts.hostname.lower()}:{parts.port or (443 if parts.scheme == 'https' else 80)}"
+        if "%" in host:
+            raise RuntimeUnsupported("a tool-less DSH run cannot connect to an address with a zone id")
+        try:  # Node names an IPv6 address in its short form, without brackets
+            host = ipaddress.ip_address(host).compressed
+        except ValueError:
+            pass
+        return f"{host.lower()}:{parts.port or (443 if parts.scheme == 'https' else 80)}"
 
     policy = validate_provider(launch.profile.provider, launch.model, launch.effort)
     environment = {**child_env.inherited(), **dict(launch.env)}

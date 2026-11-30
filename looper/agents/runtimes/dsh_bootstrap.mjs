@@ -1,10 +1,14 @@
 import { realpathSync } from 'node:fs';
+import childProcess from 'node:child_process';
+import dgram from 'node:dgram';
 import net from 'node:net';
+import { syncBuiltinESMExports } from 'node:module';
+import workerThreads from 'node:worker_threads';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
 // The required runner is the single startup boundary for Looper's contributions.
-export async function createBootstrap({ executable, text, mcp = [], readOnly = false, omissions = [], noTools = false, messagesUrl, model, requestKeys = [], connect = [] }) {
+export async function createBootstrap({ executable, text, mcp = [], readOnly = false, omissions = [], noTools = false, messagesUrl, model, requestKeys = [], connect = [], maxTokens = null }) {
   const require = createRequire(realpathSync(executable));
   const load = name => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href);
   const runner = await load('dsh-headless');
@@ -24,7 +28,7 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
       throw new Error('A tool-less DSH run needs its request gate');
     }
     // The lowest gate: a connection goes only to the configured endpoint (or, when the service runs behind one, its
-    // proxy), whatever asks for it. Every way to open a socket ends in Socket.prototype.connect.
+    // proxy), whatever asks for it. TCP and TLS connections end in Socket.prototype.connect.
     const places = new Set(connect);
     const connectTo = net.Socket.prototype.connect;
     net.Socket.prototype.connect = function gatedConnect(...args) {
@@ -34,6 +38,15 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
       if (place === undefined || !places.has(place)) throw new Error('LOOPER_NO_TOOLS: a connection to anything but the configured endpoint');
       return connectTo.apply(this, args);
     };
+    // A run starts no process, thread or datagram socket either. The gates replace the properties of the built-in
+    // modules (and sync the named ESM exports); a reference taken before this module ran is not reached.
+    const refuse = what => function refused() { throw new Error(`LOOPER_NO_TOOLS: ${what} is not available in a tool-less run`); };
+    for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
+      childProcess[name] = refuse(`child_process.${name}`);
+    }
+    dgram.createSocket = refuse('a datagram socket');
+    workerThreads.Worker = refuse('a worker thread');
+    syncBuiltinESMExports();
     const allowed = new Set(requestKeys);
     const send = globalThis.fetch;
     let sent = 0;
@@ -51,12 +64,18 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
       // The prompt is text: one user turn of text blocks, and a system of text only. No image, document or URL source.
       const texts = blocks => Array.isArray(blocks) && blocks.length > 0 && blocks.every(block =>
         block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string' &&
-        Object.keys(block).every(key => ['type', 'text', 'cache_control'].includes(key)));
+        Object.keys(block).every(key => ['type', 'text', 'cache_control'].includes(key)) &&
+        // Only the default (five-minute) ephemeral mark, never a lifetime: DSH writes no cache priced by its duration.
+        (block.cache_control === undefined || (block.cache_control !== null && typeof block.cache_control === 'object' &&
+          Object.keys(block.cache_control).length === 1 && block.cache_control.type === 'ephemeral')));
       const turn = Array.isArray(body.messages) && body.messages.length === 1 ? body.messages[0] : undefined;
       if (turn === undefined || turn.role !== 'user' || Object.keys(turn).some(key => !['role', 'content'].includes(key)) ||
           !(typeof turn.content === 'string' || texts(turn.content)) ||
           !(typeof body.system === 'string' || texts(body.system))) {
         throw new Error('LOOPER_NO_TOOLS: a request that is not one user turn of text under a text system prompt');
+      }
+      if (maxTokens !== null && !(Number.isInteger(body.max_tokens) && body.max_tokens >= 1 && body.max_tokens <= maxTokens)) {
+        throw new Error('LOOPER_NO_TOOLS: a request that asks for more output than the run may pay for');
       }
       if (body.model !== model) throw new Error('LOOPER_NO_TOOLS: a request for another model than the configured one');
       if (sent > 0) throw new Error('LOOPER_NO_TOOLS: a second request');

@@ -2727,11 +2727,18 @@ Manager tools.
     a request to the configured Messages endpoint, for the configured model,
     whose body has no field outside a fixed set (so never `tools`) and is one
     user turn of text blocks under a text system prompt (no image, document or
-    URL source), and only the first. Below it, every socket the run opens must
-    go to the configured endpoint's `host:port` (or the proxy named in the
-    environment the run starts with, if any); any other connection is refused; Each request it lets through writes one audit record to the
-    output stream; the stream reader requires exactly that one, and a run
-    without it or with more is a failed run;
+    URL source; a cache mark only as the default ephemeral one, never with a
+    lifetime; no more output than the run's spend cap buys), and only the
+    first. Each request it lets through writes one audit record to the output
+    stream; the stream reader requires exactly that one, and
+    without it or with more is a failed run. Below the request gate, every TCP or TLS
+    connection must go to the configured endpoint's `host:port` (an IPv6
+    literal in Node's short form; a zone id is refused), or to the proxy named
+    in the environment the run starts with, in which case the connection gate
+    holds the proxy's address and the request gate holds the destination. The
+    run also cannot start a process, a thread or a datagram socket through the
+    built-in modules. This is not a sandbox: a reference taken before the
+    bootstrap ran is not reached; a name is resolved only for a connection the gate permits;
   - it runs one resolved executable that was checked together with its
     `dsh-base` and `dsh-headless` packages (another version, a missing package
     or a kept session directory is refused);

@@ -342,3 +342,34 @@ def test_a_tool_less_run_may_connect_to_its_endpoint_and_the_proxy_it_runs_behin
     assert dsh._connect_places(launch) == ["gateway.example:443"]
     monkeypatch.setattr(child_env, "inherited", lambda: {"HTTPS_PROXY": "http://proxy.internal:3128", "NO_PROXY": "x"})
     assert dsh._connect_places(launch) == ["gateway.example:443", "proxy.internal:3128"]
+
+
+@pytest.mark.parametrize("base", ["https://[::1]:8443/anthropic", "http://[0:0:0:0:0:0:0:1]:80", "http://[2001:DB8::1]",
+                                  "https://API.Example.COM", "http://127.0.0.1:9", "https://gateway.example:443/x/"])
+def test_the_connection_gate_names_the_host_as_node_does(tmp_path, base):
+    """The gate compares ``host:port`` with what Node passes to connect: its URL parser's host, an IPv6 address
+    short and without brackets, a host in lower case, the scheme's port by default."""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("GAP: node is required to name the host as Node does")
+    launch = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR)
+    provider = replace(launch.profile.resolved_model.endpoint, base_url=base)
+    profile = replace(launch.profile, resolved_model=replace(launch.profile.resolved_model, endpoint=provider))
+    launch = replace(launch, settings=replace(launch.settings, profile=profile))
+    known = subprocess.run([node, "-e", "const u = new URL(process.argv[1]); "
+                            "console.log(u.hostname.replace(/^\\[|\\]$/g, '') + ':' + (u.port || (u.protocol === 'https:' ? 443 : 80)))",
+                            base], capture_output=True, text=True, check=True).stdout.strip()
+    assert dsh._connect_places(launch) == [known]
+
+
+def test_an_address_with_a_zone_id_is_refused_at_launch(tmp_path):
+    from looper.agents.runtimes import RuntimeUnsupported
+
+    launch = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR)
+    provider = replace(launch.profile.resolved_model.endpoint, base_url="http://[fe80::1%25en0]:80")
+    profile = replace(launch.profile, resolved_model=replace(launch.profile.resolved_model, endpoint=provider))
+    with pytest.raises(RuntimeUnsupported, match="zone id"):
+        dsh._connect_places(replace(launch, settings=replace(launch.settings, profile=profile)))

@@ -645,6 +645,7 @@ _REQUESTS = {
     "an image block with a URL source": "globalThis.fetch = (url, init) => { const b = JSON.parse(init.body); b.messages[0].content.push({type: 'image', source: {type: 'url', url: 'http://example.invalid/x.png'}}); return gate(url, {...init, body: JSON.stringify(b)}); };",
     "a second message": "globalThis.fetch = (url, init) => { const b = JSON.parse(init.body); b.messages.push({role: 'assistant', content: [{type: 'text', text: 'x'}]}); return gate(url, {...init, body: JSON.stringify(b)}); };",
     "a document in the system prompt": "globalThis.fetch = (url, init) => { const b = JSON.parse(init.body); b.system = [{type: 'document', source: {type: 'url', url: 'http://example.invalid/x.pdf'}}]; return gate(url, {...init, body: JSON.stringify(b)}); };",
+    "a cache mark with a lifetime": "globalThis.fetch = (url, init) => { const b = JSON.parse(init.body); b.messages[0].content[0].cache_control = {type: 'ephemeral', ttl: '1h'}; return gate(url, {...init, body: JSON.stringify(b)}); };",
     "a body that is not text": "globalThis.fetch = (url, init) => gate(url, {...init, body: new TextEncoder().encode(init.body)});",
 }
 
@@ -699,3 +700,34 @@ def test_installed_dsh_a_connection_to_another_place_is_refused_and_the_endpoint
         assert len(server.requests) == 1  # the endpoint itself is reached
         assert [row for row in read_records(Path(installation[2]["LOCAL_NETWORK_LOG"])) if row["kind"] == "connect"
                 and row["port"] == 9] == []  # the refused connection never reached the network guard below it
+
+
+def test_installed_dsh_a_request_for_more_output_than_the_spend_cap_buys_is_never_sent(tmp_path, installation):
+    with _messages([["must not be requested"]], installation, "http") as server:
+        launch, command, cwd = _tool_less_launch(tmp_path, installation, server, budget=0.012)  # 10,000 tokens
+        _before_the_gate(tmp_path, command,
+                         "globalThis.fetch = (url, init) => gate(url, {...init, body: JSON.stringify({...JSON.parse(init.body), max_tokens: 10001})});")
+        with _process(command, launch.environment(), cwd) as process:
+            code, rows, stderr = _finish(process)
+        assert server.requests == [] and code != 0
+
+
+def test_installed_dsh_a_run_cannot_start_a_process_a_thread_or_a_datagram_socket(tmp_path, installation):
+    """Reached through the built-in modules from the bootstrap's own scope, as the gate itself is; the normal runs
+    of the other tests show the run needs none of them."""
+    probe = ("globalThis.fetch = (url, init) => { const refused = {}; "
+             "for (const [name, call] of Object.entries({"
+             "spawn: () => childProcess.spawn('true'), execFileSync: () => childProcess.execFileSync('true'), "
+             "fork: () => childProcess.fork('x.js'), dgram: () => dgram.createSocket('udp4'), "
+             "worker: () => new workerThreads.Worker('1', {eval: true})})) "
+             "{ try { call(); refused[name] = null; } catch (error) { refused[name] = error.message; } } "
+             "process.stdout.write(JSON.stringify({type: 'probe', refused}) + '\\n'); return gate(url, init); };")
+    with _messages([["probe answered"]], installation, "http") as server:
+        launch, command, cwd = _tool_less_launch(tmp_path, installation, server)
+        _before_the_gate(tmp_path, command, probe)
+        with _process(command, launch.environment(), cwd) as process:
+            code, rows, stderr = _finish(process)
+        (row,) = [row for row in rows if row["type"] == "probe"]
+        assert all(message and message.startswith("LOOPER_NO_TOOLS:") for message in row["refused"].values()), row
+        assert set(row["refused"]) == {"spawn", "execFileSync", "fork", "dgram", "worker"}
+        assert code == 0 and len(server.requests) == 1
