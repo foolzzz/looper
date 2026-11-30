@@ -1,7 +1,8 @@
 """The DSH tool-less launch: what it guarantees, and that every other DSH launch is unchanged.
 
 The tool-less configuration is a security boundary: these runs read content other people wrote, and the model's
-only output may be text. Each test names the guarantee it proves (G1..G6, see docs/architecture/agent-system.md).
+only output may be text. Each test names the guarantee it proves: G1 no tool definition or side model call, G2 a tool call executes nothing,
+G3 the model sees only Looper's text, G4 nothing is stored, G5 no other network, G6 failure is closed.
 No role selects this mode yet; the launches here are built directly.
 """
 
