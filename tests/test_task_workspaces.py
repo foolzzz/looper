@@ -751,7 +751,9 @@ def test_an_unreadable_object_format_is_not_reported_as_a_missing_base(
     for base in (tip, other):
         with pytest.raises(TaskWorkspaceError, match="could not check") as raised:
             run(tw.check(str(repo), mode=WORKTREE, base=base))
-        assert "is not a branch, tag or commit" not in str(raised.value)
+        text = str(raised.value)
+        assert "is not a branch, tag or commit" not in text
+        assert "object format could not be read" in text
 
 
 def _timeout_after_format(monkeypatch: pytest.MonkeyPatch, which: str) -> dict[str, int]:
@@ -793,4 +795,80 @@ def test_a_lookup_timeout_after_the_format_was_read_is_not_a_missing_base(
     assert seen[which] >= 1
     text = str(raised.value)
     assert "is not a branch, tag or commit" not in text
-    assert "object format could not be read" in text
+    assert "object format could not be read" not in text
+    assert "did not finish checking that name" in text
+
+
+def _timeout_one_git_call(monkeypatch: pytest.MonkeyPatch, which: str) -> dict[str, int]:
+    """The object format is read. Then one later ``git_safe.run`` call times out.
+
+    ``which`` is ``check-ref-format``, ``symbolic-ref`` or ``head-commit`` (``rev-parse`` of ``HEAD^{commit}``).
+    """
+    from looper.agents import git_safe
+
+    original = git_safe.run
+    seen = {"hits": 0}
+
+    def run(directory: str | Path, *args: str, **kwargs: Any) -> Any:
+        hit = False
+        if which == "check-ref-format" and args and args[0] == "check-ref-format":
+            hit = True
+        elif which == "symbolic-ref" and args and args[0] == "symbolic-ref":
+            hit = True
+        elif which == "head-commit" and args and args[0] == "rev-parse" and "HEAD^{commit}" in args:
+            hit = True
+        if hit:
+            seen["hits"] += 1
+            raise subprocess.TimeoutExpired(["git"], 10)
+        return original(directory, *args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", run)
+    return seen
+
+
+@pytest.mark.parametrize(("which", "base", "detach"), [
+    ("check-ref-format", "main", False),
+    ("symbolic-ref", "HEAD", False),
+    ("head-commit", "HEAD", True),
+])
+def test_a_naming_timeout_after_the_format_was_read_is_not_a_missing_base(
+        repo: Path, store: Store, monkeypatch: pytest.MonkeyPatch, which: str, base: str, detach: bool) -> None:
+    """A timeout of check-ref-format, symbolic-ref or HEAD^{commit}, after the format was read, is could-not-check.
+
+    Git did not say the name is absent. The message does not claim the object format could not be read.
+    """
+    if detach:
+        git(repo, "checkout", "-q", "--detach")
+    tip = git(repo, "rev-parse", "HEAD")
+    assert run(tw.check(str(repo), mode=WORKTREE, base=base))["git"]["base_commit"] == tip
+
+    seen = _timeout_one_git_call(monkeypatch, which)
+    with pytest.raises(TaskWorkspaceError, match="could not check") as raised:
+        run(tw.check(str(repo), mode=WORKTREE, base=base))
+    assert seen["hits"] >= 1
+    text = str(raised.value)
+    assert "is not a branch, tag or commit" not in text
+    assert "object format could not be read" not in text
+    assert "did not finish checking that name" in text
+
+
+def test_a_final_rev_parse_timeout_after_the_name_was_resolved_is_not_a_missing_base(
+        repo: Path, store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The rev-parse that turns a resolved name into a commit, timing out, is the same could-not-check error."""
+    tip = git(repo, "rev-parse", "HEAD")
+    assert run(tw.check(str(repo), mode=WORKTREE, base="main"))["git"]["base_commit"] == tip
+
+    original = ws._git
+
+    async def rev_parse_times_out(cwd: str | Path, *args: str, **kwargs: Any) -> Any:
+        if "--end-of-options" in args and any(str(arg).endswith("^{commit}") for arg in args):
+            raise ws.GitError(f"git rev-parse timed out after {ws.GIT_TIMEOUT_SEC}s")
+        return await original(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(ws, "_git", rev_parse_times_out)
+    with pytest.raises(TaskWorkspaceError, match="could not check") as raised:
+        run(tw.check(str(repo), mode=WORKTREE, base="main"))
+    text = str(raised.value)
+    assert "is not a branch, tag or commit" not in text
+    assert "object format could not be read" not in text
+    assert "did not finish checking that name" in text

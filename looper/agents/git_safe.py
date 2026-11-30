@@ -103,14 +103,19 @@ _ALTERNATES = ("alternates", "http-alternates")
 class ObjectFormatUnread(Exception):
     """A revision was not checked, so the caller must not treat the name as absent.
 
-    Raised when the object format cannot be read, and when ``show-ref`` or ``--disambiguate`` times out after
-    that format was read. Callers leave the question open instead of refusing the name, and they do not assume
-    a full object id is 40 hex digits.
+    Raised when the object format cannot be read, and when any git call inside ``unambiguous_revision`` times
+    out after that format was read. ``format_read`` is true only in the second case. Callers leave the question
+    open instead of refusing the name, and they do not assume a full object id is 40 hex digits.
     """
 
-    def __init__(self, directory: str | Path):
-        super().__init__(f"could not read the object format of {directory}")
+    def __init__(self, directory: str | Path, *, format_read: bool = False) -> None:
         self.directory = str(directory)
+        self.format_read = format_read
+        if format_read:
+            detail = f"could not finish checking a name in {directory}"
+        else:
+            detail = f"could not read the object format of {directory}"
+        super().__init__(detail)
 
 
 class RepositoryRefused(subprocess.SubprocessError):
@@ -650,13 +655,10 @@ def _ref_object(directory: str | Path, ref: str, length: int) -> str | None:
 
     ``show-ref --verify`` does not dwim a missing ref into another prefix, and it does not parse a describe
     form. ``rev-parse --verify`` does both, so a branch named ``fix-1-g<hex>`` would resolve to that hex.
-    A timeout raises ``ObjectFormatUnread``: git did not say the ref is absent.
+    A timeout is not None: ``unambiguous_revision`` maps it, because git did not say the ref is absent.
     """
-    try:
-        done = run(directory, "show-ref", "--verify", "--hash", "--", ref, capture_output=True, check=False,
-                   timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        raise ObjectFormatUnread(directory) from None
+    done = run(directory, "show-ref", "--verify", "--hash", "--", ref, capture_output=True, check=False,
+               timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
     text = _git_text(done)
     if text is not None and _hex_digits(text, length, length):
         return text
@@ -690,12 +692,9 @@ def _head_revision(directory: str | Path, length: int) -> str | None:
 def _unique_object_id(directory: str | Path, prefix: str, length: int) -> str | None:
     """The one object whose name starts with ``prefix``, as its full id. ``--disambiguate`` reads the object
     store, not a file in the git directory. Two matches (a commit and a blob) are not one object. A timeout
-    raises ``ObjectFormatUnread``: git did not say how many objects match."""
-    try:
-        done = run(directory, "rev-parse", f"--disambiguate={prefix}", capture_output=True, check=False,
-                   timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        raise ObjectFormatUnread(directory) from None
+    is not None: ``unambiguous_revision`` maps it, because git did not say how many objects match."""
+    done = run(directory, "rev-parse", f"--disambiguate={prefix}", capture_output=True, check=False,
+               timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
     if done.returncode != 0:
         return None
     lines = [line for line in done.stdout.decode("utf-8", "surrogateescape").splitlines() if line]
@@ -717,10 +716,18 @@ def unambiguous_revision(directory: str | Path, name: str) -> str | None:
     hex prefix that names one object is that object's full id. The object id is what the caller passes on, not
     the name. None when ``name`` is none of those: the caller refuses it and does not pass the text through.
     Raises ``ObjectFormatUnread`` when the format cannot be read (git timed out, the repository was refused, or
-    git did not say ``sha1`` or ``sha256``), and when ``show-ref`` or ``--disambiguate`` times out after the
-    format was read. That is not None, and a full id is not assumed to be 40 hex digits.
+    git did not say ``sha1`` or ``sha256``). Any later git call in this function that times out — naming the
+    branch, reading ``HEAD``, ``show-ref`` or ``--disambiguate`` — raises the same error with ``format_read``
+    set, including a call added later. That is not None, and a full id is not assumed to be 40 hex digits.
     The caller puts ``--end-of-options`` before the result.
     """
+    try:
+        return _unambiguous_revision(directory, name)
+    except subprocess.TimeoutExpired:
+        raise ObjectFormatUnread(directory, format_read=True) from None
+
+
+def _unambiguous_revision(directory: str | Path, name: str) -> str | None:
     length = object_id_length(directory)
     if length is None:
         raise ObjectFormatUnread(directory)
