@@ -38,12 +38,15 @@ from dataclasses import dataclass, field, replace
 from contextlib import nullcontext
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..db import agent_spawns
 from ..db.agent_spawns import SpawnState
 from .agent_settings import Access, AgentSettings, AgentType, Launch
 from .system_prompt import SystemPrompt
+
+if TYPE_CHECKING:
+    from .runtimes import RuntimeAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -132,12 +135,18 @@ class ChildResult:
     cost_usd: float | None = None
     failure: ChildFailure | None = None
     detail: str = ""
-    models: tuple[str, ...] = ()
+    # None: its runtime does not say which model answered (not checked, never "no model").
+    models: tuple[str, ...] | None = ()
+
+    @property
+    def models_verified(self) -> bool:
+        return self.models is not None
 
     def round(self) -> dict[str, Any]:
         """The run as one round of a spawn's ``result.rounds``: typed fields only, never its output."""
-        return {"record_id": self.record_id, "cost_usd": self.cost_usd, "models": list(self.models),
-                "failure": self.failure.value if self.failure is not None else None}
+        return {"record_id": self.record_id, "cost_usd": self.cost_usd, "models": list(self.models or ()),
+                "failure": self.failure.value if self.failure is not None else None,
+                **({} if self.models_verified else {"models_verified": False})}
 
 
 @dataclass(frozen=True)
@@ -178,16 +187,18 @@ def _problem(settings: AgentSettings, launch: Launch) -> str | None:
     return None
 
 
-def _refusal(result: Mapping[str, Any], model: str) -> str | None:
-    """Why ``result`` is not the answer of ``model``: the model refused, or another model answered."""
+def _refusal(result: Mapping[str, Any], model: str, runtime: RuntimeAdapter | None = None) -> str | None:
+    """Why ``result`` is not the answer of ``model``: the model refused, or another model answered (checked only
+    when the runtime says which models answered). ``runtime`` defaults to Claude Code's reading."""
+    from .runtimes import adapter
     from .runtimes.pricing import CLAUDE_CODE_ALIASES, base_model
 
-    if result.get("stop_reason") == "refusal":
+    runtime = runtime or adapter("claude-code")
+    if runtime.refused(result):
         return "its model refused to answer"
-    usage = result.get("modelUsage")
-    if isinstance(usage, Mapping) and usage:
+    if isinstance(result.get("modelUsage"), Mapping) and (answered := runtime.answered_models(result)):
         expected = base_model(CLAUDE_CODE_ALIASES.get(base_model(model), model))  # an alias, as the model it runs
-        others = sorted(name for name in usage if base_model(str(name)) != expected)
+        others = sorted(name for name in answered if base_model(name) != expected)
         if others:
             return f"another model answered ({', '.join(others)})"
     return None
@@ -306,15 +317,15 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
     except Exception:
         logger.warning("cannot read the cost of %s run %s", child.kind.value, record_id, exc_info=True)
     cost = run_cost(recorded, result, launch.cost_source)
-    models = tuple(sorted(str(name) for name in ((result or {}).get("modelUsage") or {})))
+    models = launch.runtime.answered_models(result) if result is not None else ()
     failed: tuple[ChildFailure, str] | None = None
     if finished.timed_out:
         failed = ChildFailure.TIMEOUT, f"no output within {child.timeout_s:g} s"
     elif result is None:
         failed = ChildFailure.RUNTIME, "its run ended without a result"
-    elif result.get("api_error_status") == 429:
+    elif launch.runtime.rate_limited(result):
         failed = ChildFailure.RATE_LIMITED, "its model's rate limit or quota stopped it"
-    elif (refused := _refusal(result, launch.model)) is not None:
+    elif (refused := _refusal(result, launch.model, launch.runtime)) is not None:
         failed = ChildFailure.REFUSED, refused
     elif launch.runtime.budget_error(result) is not None:
         failed = ChildFailure.BUDGET, f"it reached its spend cap of {cap:g} USD"
