@@ -431,6 +431,33 @@ def test_a_spawn_whose_child_refused_or_overspent_keeps_no_output(
     run_db(test, monkeypatch)
 
 
+def test_a_runtime_that_cannot_say_which_model_answered_is_not_checked_and_the_round_says_so(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A DSH-shaped reading (its answering models are not observable) through run_child into the spawn's rounds,
+    on a child whose result names another model: it is not refused, and the round is marked not verified."""
+    from dataclasses import replace
+
+    from looper.agents import runtimes
+    from looper.agents.agent_settings import load_agent_settings
+    from looper.agents.profile_registry import builtin_resolved_profile
+
+    async def test(pool: Any) -> None:
+        monkeypatch.setattr(type(runtimes.ADAPTERS["claude-code"]), "answered_models", lambda self, result: None)
+        settings = await load_agent_settings("worker")
+        profile = builtin_resolved_profile()
+        resolved = replace(profile.resolved_model, model=replace(profile.resolved_model.model, name="claude-opus-5-5"))
+        settings = replace(settings, profile=replace(profile, resolved_model=resolved))
+        outcome, _, _ = await _spawn(pool, tmp_path, monkeypatch, mode="other_model", settings=settings, budget=0.2)
+        assert outcome.child.failure is None and outcome.child.models is None
+        assert outcome.row["state"] == "answered"
+        row = await pool.fetchrow("SELECT result FROM agent_spawns WHERE id = $1", outcome.row["id"])
+        (round_,) = json.loads(row["result"])["rounds"]
+        assert round_["models"] == [] and round_["models_verified"] is False and round_["failure"] is None
+
+    run_db(test, monkeypatch)
+
+
 def test_a_spawn_with_too_little_budget_left_starts_no_process(monkeypatch: pytest.MonkeyPatch,
                                                                tmp_path: Path) -> None:
     async def test(pool: Any) -> None:

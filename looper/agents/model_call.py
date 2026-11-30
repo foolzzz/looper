@@ -44,13 +44,18 @@ class Execution:
     cost_usd: float | None = None
     failure: CallFailure | None = None
     reason: str = ""
-    models: tuple[str, ...] = ()
+    models: tuple[str, ...] | None = ()  # None: the runtime does not say which model answered (not checked)
     profile: Mapping[str, Any] | None = None
     engine_failure: Failure | None = None
 
+    @property
+    def models_verified(self) -> bool:
+        return self.models is not None
+
     def round(self) -> dict[str, Any]:
-        return {"record_id": self.record_id, "cost_usd": self.cost_usd, "models": list(self.models),
-                "failure": self.failure.value if self.failure is not None else None}
+        return {"record_id": self.record_id, "cost_usd": self.cost_usd, "models": list(self.models or ()),
+                "failure": self.failure.value if self.failure is not None else None,
+                **({} if self.models_verified else {"models_verified": False})}
 
 
 @dataclass(frozen=True)
