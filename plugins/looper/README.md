@@ -32,16 +32,16 @@ loopercli skill status
 loopercli skill uninstall --agent codex
 ```
 
-`install` links the packaged skill directory into the agent's user-level skill directory, so upgrading Looper updates the skill; `--copy` copies it instead (`status` flags a stale copy, and `install` refreshes it). It runs only when you ask, creates only the `skills` directory (never the agent's own home: an agent that is not installed is reported and skipped), and never overwrites or removes anything that is not its own link or copy; `--force` replaces only a link pointing elsewhere or a previous plain copy of this skill.
+`install` links the packaged skill directory into the agent's user-level skill directory, so upgrading Looper in place updates the skill (after moving Looper to a new install location, run `install --force` again to repoint the link); `--copy` copies it instead (`status` flags a stale copy, and `install` refreshes it). It runs only when you ask, creates only the `skills` directory (never the agent's own home: an agent that is not installed is reported and skipped), and never overwrites or removes anything that is not its own link or copy. A copy carries a manifest of the files it wrote: if you edited one or added files, `install` and `uninstall` refuse and name them, and with `--force` only the files install wrote are replaced or removed (yours stay). `--force` also replaces a link pointing elsewhere.
 
 | `--agent` | Directory | Override |
 |---|---|---|
 | `claude` | `~/.claude/skills/looper-skill` | `CLAUDE_CONFIG_DIR` (not verified on a real Claude Code) |
 | `codex` | `~/.codex/skills/looper-skill` | `CODEX_HOME` |
 | `dsh` | `~/.dsh/skills/looper-skill` (read by DSH only) | `DSH_HOME` |
-| `agents` | `~/.agents/skills/looper-skill` (shared: read by DSH and by Codex, not by Claude Code) | `DSH_AGENTS_HOME` |
+| `agents` | `~/.agents/skills/looper-skill` (shared: read by DSH and by Codex) | `DSH_AGENTS_HOME` |
 
-`--agent all` installs claude, codex and dsh; the shared `agents` directory is for when you want one copy for Codex and DSH instead. Verified with codex-cli 0.172.0 (`codex debug prompt-input` lists the skill from `$CODEX_HOME/skills` and from `~/.agents/skills`) and with the DSH skill provider (`@deepseek-ai/dsh-skill-filesystem`, both `~/.dsh/skills` and `~/.agents/skills`). Claude Code's directory follows its documented convention; it has no offline skill listing, so the discovery itself was not run on a real Claude Code.
+`--agent all` installs claude, codex and dsh. The shared `agents` directory is for when you want one copy for Codex and DSH instead; installing both gives them two copies, and `status` warns about it. Verified with codex-cli 0.172.0 (`codex debug prompt-input` lists the skill from `$CODEX_HOME/skills` and from `~/.agents/skills`) and with the DSH skill provider (`@deepseek-ai/dsh-skill-filesystem`, both `~/.dsh/skills` and `~/.agents/skills`). On Claude Code 2.1.327 a symlinked skill directory under `~/.claude/skills` was observed to be discovered; `CLAUDE_CONFIG_DIR` for skills and whether Claude Code reads `~/.agents/skills` are not verified.
 
 **OMP and others**
 

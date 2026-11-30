@@ -152,6 +152,6 @@ def test_skill_install_runs_as_a_command_and_stays_inside_home(tmp_path: Path) -
     assert proc.returncode == 0, proc.stderr
     assert (tmp_path / ".codex" / "skills" / "looper-skill").resolve() == CANONICAL.parent.resolve()
     proc = _loopercli(tmp_path, "skill", "status", "--json")
-    assert proc.returncode == 0 and [t["agent"] for t in json.loads(proc.stdout)["targets"]] == [
+    assert proc.returncode == 0 and [t["agent"] for t in json.loads(proc.stdout)["result"]["targets"]] == [
         "claude", "codex", "dsh", "agents"]
     assert sorted(p.name for p in tmp_path.iterdir()) == [".codex"]

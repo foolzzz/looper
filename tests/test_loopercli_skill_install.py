@@ -3,6 +3,7 @@ directories (RFC ``looper-client-skill`` §13). Every test runs against a tempor
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -114,12 +115,14 @@ def test_foreign_content_is_refused_and_untouched(home: Path, tmp_path: Path,
     (home / ".dsh" / "skills" / "looper-skill").write_text("a file")
     for agent in ("claude", "codex", "dsh"):
         code, out, err = run(capsys, "install", "--agent", agent)
-        assert code == 1 and "other content present" in out + err
-        code, _, _ = run(capsys, "install", "--agent", agent, "--force")
-        assert code == 1 or agent == "codex"
+        assert code == 1 and "other content present" in out + err and "error:" in err
+    # even with --force, a real directory and a file are not ours to replace
+    assert run(capsys, "install", "--agent", "claude", "--force")[0] == 1
+    assert run(capsys, "install", "--agent", "dsh", "--force")[0] == 1
+    # --force replaces a link that points elsewhere, and nothing it pointed at
+    assert run(capsys, "install", "--agent", "codex", "--force")[0] == 0
     assert (skills / "looper-skill" / "SKILL.md").read_text().startswith("---\nname: other")
     assert (home / ".dsh" / "skills" / "looper-skill").read_text() == "a file"
-    # --force replaces a link that points elsewhere, and nothing it pointed at
     link = home / ".codex" / "skills" / "looper-skill"
     assert link.resolve() == PACKAGED.resolve() and elsewhere.is_dir()
     # uninstall leaves the foreign content alone too
@@ -136,10 +139,14 @@ def test_copy_marks_detects_stale_and_uninstalls(home: Path, capsys: pytest.Capt
     assert code == 0 and not destination.is_symlink() and (destination / MARKER).is_file()
     assert (destination / "SKILL.md").read_bytes() == (PACKAGED / "SKILL.md").read_bytes()
     code, out, _ = run(capsys, "status", "--agent", "codex", "--json")
-    entry = json.loads(out)["targets"][0]
+    entry = json.loads(out)["result"]["targets"][0]
     assert entry["state"] == "copied" and entry["stale"] is False
+    # an older release's copy: its files and its manifest agree, but differ from the packaged skill
     (destination / "SKILL.md").write_text("old")
-    entry = json.loads(run(capsys, "status", "--agent", "codex", "--json")[1])["targets"][0]
+    marker = json.loads((destination / MARKER).read_text())
+    marker["files"]["SKILL.md"] = hashlib.sha256(b"old").hexdigest()
+    (destination / MARKER).write_text(json.dumps(marker))
+    entry = json.loads(run(capsys, "status", "--agent", "codex", "--json")[1])["result"]["targets"][0]
     assert entry["stale"] is True
     assert "stale" in run(capsys, "status", "--agent", "codex")[1]
     # a stale copy is refreshed without --force; a re-run of an up-to-date copy is a no-op
@@ -150,28 +157,114 @@ def test_copy_marks_detects_stale_and_uninstalls(home: Path, capsys: pytest.Capt
     assert not destination.exists() and destination.parent.is_dir()
 
 
-def test_a_copy_with_extra_files_is_never_removed(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    (home / ".codex").mkdir()
-    run(capsys, "install", "--agent", "codex", "--copy")
-    destination = target(home, "codex")
-    (destination / "notes.txt").write_text("mine")
-    assert run(capsys, "uninstall", "--agent", "codex")[0] == 1
-    assert run(capsys, "install", "--agent", "codex", "--force")[0] == 1
-    assert (destination / "notes.txt").read_text() == "mine"
+def test_a_hand_made_marker_does_not_make_a_directory_ours(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (home / ".claude").mkdir()
+    mine = target(home, "claude")
+    mine.mkdir(parents=True)
+    (mine / "SKILL.md").write_text("---\nname: looper-skill\ndescription: mine\n---\nmy words\n")
+    (mine / loopercli.SKILL_MARKER).write_text("")
+    entry = json.loads(run(capsys, "status", "--agent", "claude", "--json")[1])["result"]["targets"][0]
+    assert entry["state"] == "other" and entry["owned"] is False
+    for args in (("install",), ("install", "--force"), ("install", "--copy", "--force"), ("uninstall",),
+                 ("uninstall", "--force")):
+        code, _, err = run(capsys, *args, "--agent", "claude")
+        assert code == 1 and "error:" in err, args
+    assert (mine / "SKILL.md").read_text().endswith("my words\n")
 
 
-def test_force_replaces_an_unmarked_previous_copy_of_this_skill(home: Path,
-                                                                capsys: pytest.CaptureFixture[str]) -> None:
+def test_an_unmarked_directory_named_like_this_skill_is_never_replaced(home: Path,
+                                                                      capsys: pytest.CaptureFixture[str]) -> None:
     (home / ".claude").mkdir()
     old = target(home, "claude")
     old.mkdir(parents=True)
     (old / "SKILL.md").write_text("---\nname: looper-skill\ndescription: old\n---\nold text\n")
-    entry = json.loads(run(capsys, "status", "--agent", "claude", "--json")[1])["targets"][0]
-    assert entry["state"] == "other" and entry["previous_copy"] is True
-    assert run(capsys, "install", "--agent", "claude")[0] == 1
-    assert run(capsys, "uninstall", "--agent", "claude")[0] == 1 and old.is_dir()
-    assert run(capsys, "install", "--agent", "claude", "--force")[0] == 0
-    assert old.is_symlink() and old.resolve() == PACKAGED.resolve()
+    assert run(capsys, "install", "--agent", "claude", "--force")[0] == 1
+    assert (old / "SKILL.md").read_text().endswith("old text\n") and not old.is_symlink()
+
+
+def test_a_copy_the_user_changed_is_refused_then_only_its_install_files_are_replaced(
+        home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (home / ".codex").mkdir()
+    run(capsys, "install", "--agent", "codex", "--copy")
+    destination = target(home, "codex")
+    (destination / "SKILL.md").write_text("edited by the user")
+    (destination / "notes.txt").write_text("mine")
+    status = json.loads(run(capsys, "status", "--agent", "codex", "--json")[1])["result"]["targets"][0]
+    assert status["state"] == "other" and status["owned"] is True
+    assert status["problems"] == ["SKILL.md (changed)", "notes.txt (not written by install)"]
+    for args in (("install", "--copy"), ("install",), ("uninstall",)):
+        code, out, err = run(capsys, *args, "--agent", "codex")
+        assert code == 1 and "SKILL.md" in err and "notes.txt" in err, args
+    assert (destination / "SKILL.md").read_text() == "edited by the user"
+    # a link cannot replace a directory that still holds the user's file
+    code, _, err = run(capsys, "install", "--agent", "codex", "--force")
+    assert code == 1 and "notes.txt" in err and (destination / "notes.txt").read_text() == "mine"
+    assert (destination / "SKILL.md").read_text() == "edited by the user"  # a refusal changes nothing
+    # --copy --force rewrites only the files install wrote and keeps the rest
+    assert run(capsys, "install", "--agent", "codex", "--copy", "--force")[0] == 0
+    assert (destination / "SKILL.md").read_bytes() == (PACKAGED / "SKILL.md").read_bytes()
+    assert (destination / "notes.txt").read_text() == "mine"
+    (destination / "SKILL.md").write_text("edited again")
+    assert run(capsys, "uninstall", "--agent", "codex", "--force")[0] == 0
+    assert [p.name for p in destination.iterdir()] == ["notes.txt"]
+
+
+def test_a_copy_that_gained_a_linked_directory_is_not_followed_or_half_removed(
+        home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (home / ".codex").mkdir()
+    run(capsys, "install", "--agent", "codex", "--copy")
+    destination = target(home, "codex")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    (destination / "extra").symlink_to(outside, target_is_directory=True)
+    assert run(capsys, "uninstall", "--agent", "codex")[0] == 1
+    assert (destination / "SKILL.md").is_file()
+    assert run(capsys, "uninstall", "--agent", "codex", "--force")[0] == 0
+    assert (outside / "keep.txt").read_text() == "keep" and (destination / "extra").is_symlink()
+    assert not (destination / "SKILL.md").exists()
+
+
+def test_a_skills_path_that_is_a_broken_link_or_a_file_is_an_error_not_a_traceback(
+        home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (home / ".claude").mkdir()
+    (home / ".codex").mkdir()
+    (home / ".claude" / "skills").symlink_to(home / "nowhere")
+    (home / ".codex" / "skills").write_text("a file")
+    for agent in ("claude", "codex"):
+        code, _, err = run(capsys, "install", "--agent", agent)
+        assert code == 1 and "not a directory" in err and "Traceback" not in err
+
+
+def test_only_the_chosen_agents_variable_is_read(home: Path, monkeypatch: pytest.MonkeyPatch,
+                                                  capsys: pytest.CaptureFixture[str]) -> None:
+    (home / ".claude").mkdir()
+    monkeypatch.setenv("DSH_HOME", ".")
+    assert run(capsys, "install", "--agent", "claude")[0] == 0
+    code, _, err = run(capsys, "install", "--agent", "dsh")
+    assert code == 1 and "DSH_HOME" in err
+
+
+def test_a_relative_home_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                    capsys: pytest.CaptureFixture[str]) -> None:
+    for name in ("CODEX_HOME", "DSH_HOME", "DSH_AGENTS_HOME", "CLAUDE_CONFIG_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", "relative-home")
+    monkeypatch.chdir(tmp_path)
+    code, _, err = run(capsys, "install", "--agent", "codex")
+    assert code == 1 and "HOME" in err and not (tmp_path / "relative-home").exists()
+
+
+def test_the_shared_directory_next_to_a_host_is_flagged(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    for name in (".codex", ".agents"):
+        (home / name).mkdir()
+    run(capsys, "install", "--agent", "agents")
+    assert "note:" not in run(capsys, "status")[1]
+    code, out, _ = run(capsys, "install")
+    assert code == 0 and "note:" in out and "two copies" in out
+    result = json.loads(run(capsys, "status", "--json")[1])["result"]
+    assert len(result["notes"]) == 1
+    assert target(home, "agents").is_symlink()  # nothing is uninstalled for the user
 
 
 def test_status_reports_every_state_and_its_json_shape(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -180,7 +273,7 @@ def test_status_reports_every_state_and_its_json_shape(home: Path, capsys: pytes
     run(capsys, "install", "--agent", "codex")
     code, out, _ = run(capsys, "status", "--json")
     assert code == 0
-    targets = {entry["agent"]: entry for entry in json.loads(out)["targets"]}
+    targets = {entry["agent"]: entry for entry in json.loads(out)["result"]["targets"]}
     assert list(targets) == ["claude", "codex", "dsh", "agents"]
     assert targets["claude"]["state"] == "not_installed"
     assert targets["codex"]["state"] == "linked" and targets["codex"]["stale"] is False
@@ -207,8 +300,9 @@ def test_install_json_shape_and_nothing_outside_home(home: Path, tmp_path: Path,
     (home / ".claude").mkdir()
     before = tree(tmp_path)
     code, out, _ = run(capsys, "install", "--agent", "claude", "--json")
-    entry = json.loads(out)["targets"][0]
-    assert code == 0 and entry["agent"] == "claude" and entry["action"] == "linked"
+    entry = json.loads(out)["result"]["targets"][0]
+    assert code == 0 and json.loads(out)["status"] == "ok"
+    assert entry["agent"] == "claude" and entry["action"] == "linked"
     assert entry["path"] == str(target(home, "claude"))
     assert [p for p in tree(tmp_path) if p not in before and not p.startswith("home/")] == []
     assert not (tmp_path / ".config").exists()

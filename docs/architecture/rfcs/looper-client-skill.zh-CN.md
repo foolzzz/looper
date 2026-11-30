@@ -237,12 +237,18 @@
 
   | `--agent` | 目录 | 环境变量 | 依据 |
   |---|---|---|---|
-  | `claude` | `~/.claude/skills/looper-skill` | `CLAUDE_CONFIG_DIR` | 默认目录是 Claude Code 的文档约定；`CLAUDE_CONFIG_DIR` 下的 `skills` 是按「该变量指定配置目录」推定，未在真实 Claude Code 上验证（它没有离线的 skill 列表命令，验证需要模型请求） |
+  | `claude` | `~/.claude/skills/looper-skill` | `CLAUDE_CONFIG_DIR` | 已在 Claude Code 2.1.327 上观察到 `~/.claude/skills` 下的符号链接目录被发现；`CLAUDE_CONFIG_DIR` 下的 `skills` 未验证（推断） |
   | `codex` | `$CODEX_HOME/skills/looper-skill`（默认 `~/.codex/skills`） | `CODEX_HOME` | codex-cli 0.172.0 的 `codex debug prompt-input`（不请求模型）在只装了这个目录时列出 `looper-skill` |
   | `dsh` | `$DSH_HOME/skills/looper-skill`（默认 `~/.dsh/skills`），只有 DSH 读 | `DSH_HOME` | `@deepseek-ai/dsh-skill-filesystem` 的 README 与源码（user-dsh，rank 400）；用该包真实的 `FileSystemSkillProvider.list()` 在临时 HOME 里发现了符号链接和副本两种安装 |
-  | `agents` | `$DSH_AGENTS_HOME/skills/looper-skill`（默认 `~/.agents/skills`），共享目录 | `DSH_AGENTS_HOME` | DSH 扫描它（user-agents，rank 500，同上实测）；Codex 0.172.0 也扫描 `~/.agents/skills`（只装这个目录时 `debug prompt-input` 列出了 skill）；Claude Code 不读它，其二进制里该路径只出现在从 Cursor 导入配置的代码中（推断，未实测）。装它会让 Codex 和 DSH 都看到，所以 `all` 不含它，避免在 `~/.codex` 与 `~/.agents` 重复 |
+  | `agents` | `$DSH_AGENTS_HOME/skills/looper-skill`（默认 `~/.agents/skills`），共享目录 | `DSH_AGENTS_HOME` | DSH 扫描它（user-agents，rank 500，同上实测）；Codex 0.172.0 也扫描 `~/.agents/skills`（只装这个目录时 `debug prompt-input` 列出了 skill）；Claude Code 是否读它未确认（其二进制里该路径只见于从 Cursor 导入配置的代码，推断不读，未实测）。Codex 和 DSH 都读它，所以 `all` 不含它，避免它们看到两份；先装了 `agents` 再装 `all` 时 `status` 和 `install` 会提示重复，不自动卸载 |
 
-  规则：目标是已有的真实目录、文件，或指向别处的链接时一律不覆盖也不删，报告并以退出码 1 结束；`--force` 只替换指向别处的符号链接，或 `SKILL.md` 的 `name` 同为 `looper-skill` 的无标记目录，且该目录里只有随包文件，多出任何文件仍拒绝。`uninstall` 只删指向随包目录的链接，或带标记且只有随包文件的副本。只创建 `skills` 子目录（新建为 0700），不创建 agent 自己的主目录：主目录不存在时该目标报「agent not found」，`all` 下跳过不算错，明确指定单个 agent 时退出码 1。`status` 逐目标给出路径、状态（not installed / linked / copied / other content present / agent home missing）以及副本是否已过期（与随包 `SKILL.md` 不同，再运行 `install` 即刷新），`--json` 输出同样内容。Claude Code 也可以用下面的插件。
+  规则：
+  - 链接指向随包目录；原地升级 Looper 后 skill 随之更新。换了安装位置（新 venv、新检出）后，旧链接指向别处，`install` 会拒绝，重跑 `install --force` 即可。
+  - 副本的标记文件 `.looper-skill-installed` 是安装时每个文件的 sha256 清单。只有无标记、标记不是清单，或名字相同的目录都算他人内容，一律不动，即使 `--force` 也不动。
+  - 副本里有文件与清单不符，或有清单之外的文件，`install`（刷新）和 `uninstall` 拒绝并点名文件，退出码 1；加 `--force` 后也只替换或删除清单内的文件（符号链接当文件处理，不跟进），清单外的文件原样保留，目录只在空了之后才删；有清单外的文件时副本不能改成链接。
+  - 目标是真实目录、文件，或指向别处的链接时不覆盖也不删，报告并退出码 1；`--force` 只替换指向别处的符号链接。
+  - 只创建 `skills` 子目录（新建为 0700），不创建 agent 自己的主目录：主目录不存在时该目标报「agent not found」，`all` 下跳过不算错，明确指定单个 agent 时退出码 1。`skills` 本身是文件或悬空链接时报错并退出码 1。环境变量和 HOME 必须是绝对路径，且只解析所选 agent 的变量。
+  - `status` 逐目标给出路径、状态（not installed / linked / copied / other content present / agent home missing）以及副本是否已过期（清单与随包文件不同，再运行 `install` 即刷新）。`--json` 与既有约定一致：`{"status": "ok"|"error", "result": {"targets": […], "notes": […]}}`，拒绝时 `error` 带说明，stderr 也有一句。
 - **Claude Code 插件：** 仓库里有插件 `plugins/looper/`（`.claude-plugin/plugin.json`、`skills/looper-skill/SKILL.md`）和仓库根的 `.claude-plugin/marketplace.json`。用户自己执行 `claude plugin marketplace add foolzzz/looper`、`claude plugin install looper@looper`，或开发时 `claude --plugin-dir plugins/looper`。命令形式「需要验证」：以实现时安装的 Claude Code 版本的帮助为准。
 - **OMP 和其他 agent：** `loopercli skill path` 打印随包安装的 `looper-skill` 目录，`loopercli skill show` 打印 `SKILL.md`；在自己的 `AGENTS.md` 里引用它。OMP 的 skill 目录位置没有确认，不提供 `--agent omp`。
 - 插件里的副本与随包的副本由测试保证逐字节一致；skill 里提到的每个 `loopercli` 命令都由测试对照手写命令和文档检查存在。
