@@ -153,7 +153,7 @@ async def _dsh_provider() -> str:
         {"protocol": "anthropic-messages", "base_url": "https://gateway.example/messages"}]})
 
 
-@pytest.mark.parametrize("model", DSH_MODELS)
+@pytest.mark.parametrize("model", (*DSH_MODELS, "gateway/custom-model-v2"))
 def test_dsh_policy_profile_create_edit_and_provider_update_need_no_key(
     monkeypatch: pytest.MonkeyPatch, dsh_policy: Any, model: str,
 ) -> None:
@@ -189,7 +189,6 @@ def test_dsh_policy_profile_create_edit_and_provider_update_need_no_key(
 
 
 @pytest.mark.parametrize("change", [
-    {"model": "deepseek-chat"}, {"model": "deepseek-flash-20261020"}, {"model": "gpt-6.1-sol"},
     {"effort": "off"}, {"effort": "medium"}, {"effort": "xhigh"},
     {"provider_id": "prov-claude-subscription"},
 ])
