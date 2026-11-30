@@ -3,13 +3,31 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
 // The required runner is the single startup boundary for Looper's contributions.
-export async function createBootstrap({ executable, text, mcp = [], readOnly = false, omissions = [] }) {
+export async function createBootstrap({ executable, text, mcp = [], readOnly = false, omissions = [], noTools = false }) {
   const require = createRequire(realpathSync(executable));
   const load = name => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href);
   const runner = await load('dsh-headless');
   if (runner.name !== 'headless-runner' || !runner.Config ||
       !Array.isArray(runner.inject) || typeof runner.apply !== 'function') {
     throw new Error('Unsupported DSH headless exports: expected Config, inject and apply');
+  }
+  if (noTools) {
+    // A tool-less run: no MCP client, every execution refused, one model request, and Looper's text as the
+    // only system section. A launch that still carries a server is a bug upstream: refuse it, never ignore it.
+    if (mcp.length) throw new Error('A tool-less DSH run cannot have MCP servers');
+    return {
+      name: runner.name,
+      Config: runner.Config,
+      inject: [...new Set([...runner.inject, 'systemPrompt', 'tools'])],
+      platformTools: new Set(),
+      diagnostics: [],
+      apply(ctx, config) {
+        ctx.tools.guard(execution => `LOOPER_NO_TOOLS: ${execution.name} is not available in a tool-less run`);
+        ctx.on('agent/pre-step', async (payload, next) => payload.step > 1 ? { kind: 'reject' } : next());
+        ctx.systemPrompt.section({ name: 'looper', order: 20000, text, interpolate: false, complete: true });
+        return runner.apply(ctx, config);
+      },
+    };
   }
   const client = mcp.length ? await load('dsh-mcp-client') : undefined;
   if (client && (!client.Config || !Array.isArray(client.inject) || typeof client.apply !== 'function')) {
