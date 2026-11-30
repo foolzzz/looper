@@ -423,7 +423,9 @@ def test_dsh_effective_append_preserves_saved_replace_and_other_runtime_defaults
     settings = replace(resolve(role, {}), profile=launch.profile, system_prompt_mode=SystemPromptMode.REPLACE)
     launch = replace(launch, settings=settings, role=role)
     assert not launch.runtime.can_replace_system_prompt
-    assert launch.system_prompt_mode is SystemPromptMode.APPEND
+    # A launch with tools appends whatever it saved; only one without tools (the processor's) replaces.
+    assert launch.system_prompt_mode is (SystemPromptMode.REPLACE if launch.no_tools else SystemPromptMode.APPEND)
+    assert launch.no_tools is (role is AgentType.PROCESSOR)
     assert settings.system_prompt_mode is SystemPromptMode.REPLACE
     assert replace_refusal(launch.runtime) == "the DSH runtime cannot replace its default system prompt"
     assert BUILTIN_SYSTEM_PROMPT_MODE == original

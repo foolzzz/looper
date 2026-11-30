@@ -3,7 +3,7 @@
 The tool-less configuration is a security boundary: these runs read content other people wrote, and the model's
 only output may be text. Each test names the guarantee it proves: G1 no tool definition or side model call, G2 a tool call executes nothing,
 G3 the model sees only Looper's text, G4 nothing is stored, G5 no other network, G6 failure is closed.
-No role selects this mode yet; the launches here are built directly.
+The advisor and its judge select this mode (tests/test_dsh_advisor_roles.py); the launches here are built directly.
 """
 
 from __future__ import annotations
@@ -148,13 +148,16 @@ def _result(launch: Launch, rows: list[dict], returncode: int = 0) -> dict:
     return stream._result(returncode)
 
 
+# The record the bootstrap's request gate writes for the one request that passes it.
+AUDIT = {"type": dsh.NO_TOOLS_AUDIT, "seq": 1, "path": "/v1/messages", "model": "deepseek-flash",
+         "keys": ["max_tokens", "messages", "model", "stream", "system"]}
 STEP = {"type": "status", "phase": "step_end", "turn": 1, "step": 1,
         "usage": {"inputTokens": 5, "outputTokens": 2, "cacheReadTokens": 0, "cacheWriteTokens": 0}}
 
 
 def test_g2_a_tool_call_in_a_tool_less_stream_fails_the_run(tmp_path):
     launch = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR)
-    answered = [{"type": "session", "sessionId": "s"}, STEP, {"type": "final", "text": "advice"},
+    answered = [{"type": "session", "sessionId": "s"}, AUDIT, STEP, {"type": "final", "text": "advice"},
                 {"type": "status", "phase": "turn_end", "reason": {"kind": "completed"}}]
     assert _result(launch, answered)["is_error"] is False  # positive control: the same stream without a tool call
     called = [answered[0], {"type": "tool_call", "callId": "c1", "tool": "bash", "input": {"command": "id"}},
@@ -331,7 +334,7 @@ def test_a_tool_less_run_reports_complete_usage(tmp_path):
     record = launch.runtime.launch_record(launch)
     assert record["usage_complete"] is True and record["system_prompt_mode"] == "replace"
     assert record["web_search"] is False
-    events = [{"type": "session", "sessionId": "s"}, STEP, {"type": "final", "text": "ok"},
+    events = [{"type": "session", "sessionId": "s"}, AUDIT, STEP, {"type": "final", "text": "ok"},
               {"type": "status", "phase": "turn_end", "reason": {"kind": "completed"}}]
     assert _result(launch, events)["usage_complete"] is True
     assert _result(_run_launch(tmp_path), events)["usage_complete"] is False  # a Worker's is not

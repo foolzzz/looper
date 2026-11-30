@@ -1490,9 +1490,10 @@ def test_dsh_is_registered_with_only_implemented_capabilities():
     runtime = runtimes.adapter("dsh")
     assert isinstance(runtime, DshRuntime)
     assert runtime.default_executable == "dsh"
-    assert runtime.capabilities == frozenset({Capability.RUN, Capability.MCP,
-                                              Capability.RESIDENT_SESSION, Capability.RESUME})
+    assert runtime.capabilities == frozenset({Capability.RUN, Capability.MCP, Capability.RESIDENT_SESSION,
+                                              Capability.RESUME, Capability.NO_TOOLS})
     assert not runtime.run_input and not runtime.can_replace_system_prompt
+    assert runtime.replaces_prompt_without_tools
     assert runtime.resident_transport is ResidentTransport.PER_TURN
     from looper.agents.runtimes.dsh import ResidentDsh
     assert isinstance(runtime.resident_session("owner"), ResidentDsh)

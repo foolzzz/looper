@@ -335,6 +335,17 @@ def _connection_closed(conn: Any) -> bool:
         return True
 
 
+def _bridge_chat_files(directory: Path) -> list[Path] | None:
+    """The bridge's chat files, or None when the chats directory is absent.
+
+    Scanning the directory is synchronous. Callers run this off the event-loop thread.
+    """
+    chats = directory / "chats"
+    if not chats.is_dir():
+        return None
+    return sorted(chats.glob("*.ndjson"))
+
+
 async def _pass(source: Mapping[str, Any], directory: Path, mode: str, trigger: str, days: int | None, dry_run: bool,
                 own_apps: Collection[str], now: datetime, conn: Any, retention_days: int | None) -> PassReport:
     report = PassReport(status="running")
@@ -345,14 +356,12 @@ async def _pass(source: Mapping[str, Any], directory: Path, mode: str, trigger: 
                                                        "manual" if days is not None else trigger, now=now)
     names = (_load_names(directory / "chats.json"), _load_names(directory / "users.json"))
     import_since = now - timedelta(days=days) if days is not None else None
-    files: list[Path] = []
-    if (directory / "chats").is_dir():
-        files = sorted((directory / "chats").glob("*.ndjson"))
-    else:
-        report.error = "the bridge directory has no chats directory"
     failures: list[str] = []
     try:
-        for path in files:
+        files = await asyncio.to_thread(_bridge_chat_files, directory)
+        if files is None:
+            report.error = "the bridge directory has no chats directory"
+        for path in files or ():
             report.files += 1
             try:
                 report.file_reports.append(await _ingest_file(

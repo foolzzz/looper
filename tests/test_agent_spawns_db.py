@@ -368,7 +368,7 @@ def test_a_spawn_runs_one_child_with_no_tools_in_an_empty_temporary_directory_an
                                             "models": ["claude-opus-5-5"], "failure": None}]
         (seen,) = _seen(tmp_path)
         # Its directory: empty, under the system's temporary directory, named for the run, and gone afterwards.
-        directory = Path(tempfile.gettempdir()) / "looper-advisor" / child.run_id
+        directory = Path(tempfile.gettempdir()) / f"looper-advisor-{child.run_id}"
         assert Path(seen["cwd"]).resolve() == directory.resolve() and seen["files"] == []
         assert not directory.exists()
         argv = seen["argv"]
@@ -474,7 +474,7 @@ def test_a_spawn_over_its_deadline_is_ended_with_its_directory_removed(monkeypat
     async def test(pool: Any) -> None:
         outcome, child, _ = await _spawn(pool, tmp_path, monkeypatch, mode="hang", timeout=2)
         assert (outcome.row["state"], outcome.child.failure.value) == ("failed", "timeout")
-        assert not (Path(tempfile.gettempdir()) / "looper-advisor" / child.run_id).exists()
+        assert not (Path(tempfile.gettempdir()) / f"looper-advisor-{child.run_id}").exists()
 
     run_db(test, monkeypatch, timeout=60)
 
