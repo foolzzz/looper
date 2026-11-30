@@ -44,10 +44,10 @@ PROVIDER_ID = "deepseek-official"
 KEY_ENV = "DEEPSEEK_API_KEY"
 DEFAULT_BASE_URL = "https://api.deepseek.com/anthropic"
 EFFORT_LEVELS = ("low", "high", "max")
+# Catalog aliases whose wire id differs. Any other model id is sent unchanged:
+# DSH passes ids through, so a gateway's own models need no entry here.
 MODEL_MAP = {
-    "deepseek-flash": "deepseek-flash",
     "deepseek-flash[1m]": "deepseek-flash",
-    "deepseek-v4-pro": "deepseek-v4-pro",
     "deepseek-v4-pro[1m]": "deepseek-v4-pro",
 }
 
@@ -302,7 +302,6 @@ class DshRuntime(RuntimeAdapter):
     capabilities = frozenset({Capability.RUN, Capability.MCP, Capability.RESIDENT_SESSION, Capability.RESUME})
     protocols = frozenset({ApiProtocol.ANTHROPIC_MESSAGES})
     auth_kinds = frozenset({AuthKind.API_KEY})
-    supported_models = frozenset(MODEL_MAP)
     effort_levels = EFFORT_LEVELS
     isolation_id = HOME_LAYOUT_ID
     provider_env_owned = frozenset({KEY_ENV, *_DIRECTORY_VARS})
@@ -759,6 +758,8 @@ def _launch_patch(launch: Launch, cwd: str | Path) -> list[dict[str, Any]]:
     """Complete 0.2.2 configs: a patch replaces each config, rather than merging its fields."""
     policy = validate_provider(launch.profile.provider, launch.model, launch.effort)
     search = _web_search(launch) and not _root_only_consult(launch)
+    # Without a saved window DSH assumes 1,000,000 tokens, too large for many gateway models.
+    window = launch.settings.resolved_model.model.context_window
     catalog = materialize(launch.library, launch.profile.runtime.executable or "dsh")
     disabled = ("hmr", "settings", "config-editor", "plugin-manager", "tool-plugin-manager", "credentials",
                 "authorization", "deepseek-account", "llm-deepseek-account", "llm-pi-ai", "otel",
@@ -766,7 +767,7 @@ def _launch_patch(launch: Launch, cwd: str | Path) -> list[dict[str, Any]]:
     config = {
         "agent-default-model": {"provider": policy.route, "model": policy.model},
         "llm-deepseek": {"apiKeyEnv": KEY_ENV, "baseURL": policy.base_url, "reasoningEffort": policy.effort,
-                         "models": [{"id": policy.model}]},
+                         "models": [{"id": policy.model, **({"contextWindow": window} if window else {})}]},
         "sandbox-policy": {"mode": "danger-full-access", "workspaceRoot": str(Path(cwd).absolute())},
         "approval": {"policy": "never"},
         "skill-filesystem": {"includeDefaultRoots": False, "customSkillDirs": list(catalog.skill_dirs), "watch": False},
@@ -1254,8 +1255,8 @@ def validate_provider(provider: ProviderSpec, model: str, effort: str | None = N
     # grant membership to the corresponding raw model (or vice versa).
     if provider.models and model not in provider.models:
         raise RuntimeUnsupported(f"model {model!r} is not in provider {provider.name!r}'s catalog")
-    if model not in MODEL_MAP:
-        raise RuntimeUnsupported(f"DSH supports only {', '.join(MODEL_MAP)}; got {model!r}")
+    if not model.strip():
+        raise RuntimeUnsupported("DSH requires a model id")
     if effort not in (None, "", *EFFORT_LEVELS):
         raise RuntimeUnsupported("DSH effort must be low, high or max, or empty for high")
     try:
@@ -1264,7 +1265,7 @@ def validate_provider(provider: ProviderSpec, model: str, effort: str | None = N
         raise RuntimeUnsupported(str(exc)) from None
     # DSH appends the Messages path itself. Preserve explicit gateway roots,
     # including /v1 and trailing slashes, rather than rewriting a Chat endpoint.
-    return DshProviderPolicy(MODEL_MAP[model], effort or "high", provider.base_url or DEFAULT_BASE_URL)
+    return DshProviderPolicy(MODEL_MAP.get(model, model), effort or "high", provider.base_url or DEFAULT_BASE_URL)
 
 
 def bind_provider(provider: ProviderSpec, model: str, effort: str | None = None) -> ProviderBinding:

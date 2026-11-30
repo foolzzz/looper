@@ -70,7 +70,7 @@ owner 数据位于 `<runtime_root>/.local/dsh/owners/<opaque-owner>/`，其下�
 现有 `ProviderSpec` 没有厂商字段。这里“DeepSeek only”明确为 **DeepSeek 模型白名单 + API key + Messages 协议 + 固定 dsh DeepSeek route**，不以 provider 的展示名、id 或 URL 子串猜厂商，也不把任意 OpenAI 协议 provider 当 DeepSeek。允许 provider 指向显式 Messages-compatible 网关；这不证明网关实际供应商，最终请求对象需真实验收。
 
 - `auth=API_KEY` 且含 `ANTHROPIC_MESSAGES`；纯 `OPENAI_CHAT`、Responses、OAuth 拒绝。
-- 精确模型映射：`deepseek-flash` / `deepseek-flash[1m]` → `deepseek-flash`；`deepseek-v4-pro` / `deepseek-v4-pro[1m]` → `deepseek-v4-pro`。保留原 provider catalog 的成员校验。其他别名直接拒绝，不做前缀或日期后缀猜测。
+- 精确模型映射：`deepseek-flash` / `deepseek-flash[1m]` → `deepseek-flash`；`deepseek-v4-pro` / `deepseek-v4-pro[1m]` → `deepseek-v4-pro`。保留原 provider catalog 的成员校验。其他别名直接拒绝，不做前缀或日期后缀猜测。（已取代：现在接受 provider 下保存的任何模型，模型 id 原样发送，只有两个 `[1m]` 别名在发送时去掉后缀；registry view 的 DSH `supported_models` 为 null。）
 - effort：未设则采用 dsh 默认 `high`；dsh 包本身接受 `off / low / high / max`，但 Looper 当前设置入口没有 `off`，v0 对外仅接受 `low / high / max`；拒绝 `off/medium/xhigh`，不静默映射，也不扩大共享 effort 枚举。
 - `baseURL` 取绑定 provider 的 `base_url`，为空才用 `https://api.deepseek.com/anthropic`。沿用 URL 校验；传给 dsh 由其追加 `/v1/messages`，已有最终 `/v1` 不重复。不能把 OpenAI `/v1/chat/completions` 根改写成 Messages 根。[D8]
 

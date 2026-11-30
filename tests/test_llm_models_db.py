@@ -112,7 +112,6 @@ def test_runtime_type_offers_only_its_effort_levels(runtime_type, levels):
 @pytest.mark.parametrize("runtime_type,protocol,model,effort,error", [
     ("pi", "openai-responses", "gpt-6.1-sol", "extreme", "pi effort"),
     ("dsh", "anthropic-messages", "deepseek-flash", "medium", "DSH effort"),
-    ("dsh", "anthropic-messages", "gpt-6.1-sol", "high", "DSH supports only"),
     ("pi", "anthropic-messages", "deepseek-flash", None, "exact protocol"),
     ("dsh", "openai-chat", "deepseek-flash", None, "exact protocol"),
 ])
