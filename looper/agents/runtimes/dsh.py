@@ -851,18 +851,38 @@ def _mcp(launch: Launch) -> DshMcpConfig | None:
 _WORKSPACE_HOME = ".dsh"
 
 
+def _workspace_refusal(chain: Sequence[tuple[Path, int, int]], uid: int) -> str | None:
+    """Why a directory chain (the filesystem root first, the working directory last, each as path, owner and mode)
+    cannot hold a private tool-less run, or None. The leaf must be the user's and closed to everyone else. Every
+    ancestor must belong to root or the user and must not be writable by others, because whoever can write a parent
+    can swap the leaf for a link after it was checked. A sticky directory (a system temporary directory) is allowed
+    only when the entry just below it is the user's: stickiness stops others renaming or removing that entry."""
+    *parents, (leaf, leaf_uid, leaf_mode) = chain
+    if leaf_uid != uid or leaf_mode & 0o077:
+        return f"{leaf} is not private to this user"
+    for index, (path, owner, mode) in enumerate(parents):
+        if owner not in (0, uid):
+            return f"{path} belongs to another user"
+        if mode & 0o022:
+            below = chain[index + 1][1]
+            if not (mode & stat.S_ISVTX and below == uid):
+                return f"{path} can be changed by other users"
+    return None
+
+
 def _private_workspace(cwd: str | Path) -> Path:
-    """The tool-less run's working directory, resolved once: a real directory of this user that nobody else can enter,
-    holding nothing but this run's home. Everything later uses the resolved path, so a symlinked spelling of a
-    private directory (a system temporary root often is one) works and a directory reached through a link another
-    user controls does not."""
+    """The tool-less run's working directory, resolved once and private (``_workspace_refusal``), holding nothing
+    but this run's home. Everything later uses the resolved path, so a symlinked spelling of a private directory (a
+    system temporary root often is one) works and a path through a link another user controls does not."""
     try:
         root = Path(cwd).resolve(strict=True)
-        status = root.stat()
+        chain = [(path, (info := path.stat()).st_uid, info.st_mode) for path in (*reversed(root.parents), root)]
     except OSError:
         raise RuntimeUnsupported("a tool-less DSH run needs its own private working directory") from None
-    if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
+    if not stat.S_ISDIR(chain[-1][2]):
         raise RuntimeUnsupported("a tool-less DSH run needs its own private working directory")
+    if reason := _workspace_refusal(chain, os.getuid()):
+        raise RuntimeUnsupported(f"a tool-less DSH run needs its own private working directory: {reason}")
     if any(entry.name != _WORKSPACE_HOME for entry in root.iterdir()):
         raise RuntimeUnsupported("a tool-less DSH run needs an empty private working directory")
     return root
@@ -876,19 +896,20 @@ def _private_tmp(home: DshHome) -> str:
     return str(path)
 
 
-# Variables that change which program runs or what it loads: a tool-less launch takes none from its settings or its
-# provider, because its installation was checked and its configuration assumes that exact code.
-_TOOL_LESS_FORBIDDEN_ENV = frozenset({"PATH", "TMPDIR", "TMP", "TEMP"})
-_TOOL_LESS_FORBIDDEN_ENV_PREFIXES = ("NODE_", "LD_", "DYLD_")
+# A tool-less launch takes from its settings and its provider only these variables: locale and time zone and colour
+# (how text is rendered, never what runs or loads), and the web-search switch DSH launches already read, which a
+# tool-less run forces off. Everything else is refused by name: a variable that selects a program, a library path, a
+# crypto configuration, a certificate store or a proxy changes what the checked installation does, and the
+# installation's own environment (the service process's, which includes any proxy it sets) stays the operator's.
+_TOOL_LESS_ENV = frozenset({"LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TZ", "NO_COLOR", "DSH_ALLOW_WEB_SEARCH"})
 
 
 def _require_tool_less_environment(launch: Launch) -> None:
     names = {*(name for name, _ in launch.env), *dict(launch.profile.provider.env)}
-    refused = sorted(name for name in names if name in _TOOL_LESS_FORBIDDEN_ENV
-                     or name.startswith(_TOOL_LESS_FORBIDDEN_ENV_PREFIXES))
+    refused = sorted(names - _TOOL_LESS_ENV)
     if refused:
-        raise RuntimeUnsupported("a tool-less DSH run takes no settings or provider variable that selects "
-                                 f"its program or code: {', '.join(refused)}")
+        raise RuntimeUnsupported("a tool-less DSH run takes only these settings and provider variables: "
+                                 f"{', '.join(sorted(_TOOL_LESS_ENV))}; refused: {', '.join(refused)}")
 
 
 def _require_role_matches_tools(launch: Launch) -> None:

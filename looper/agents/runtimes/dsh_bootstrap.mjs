@@ -24,9 +24,11 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
       apply(ctx, config) {
         ctx.tools.guard(execution => `LOOPER_NO_TOOLS: ${execution.name} is not available in a tool-less run`);
         // The configuration lists what to disable, so a plugin it does not know could still register a tool. Before
-        // the one request, require the registry to be empty: anything registered stops the run unsent.
+        // the one request, require both the global registry and the calling agent's own view (where an agent-scoped
+        // registration lives) to be empty: anything registered stops the run unsent.
+        const registered = agent => ctx.tools.view().visible.size + (agent ? ctx.tools.view(agent).visible.size : 0);
         ctx.on('agent/pre-step', async (payload, next) =>
-          payload.step > 1 || ctx.tools.view().visible.size > 0 ? { kind: 'reject' } : next());
+          payload.step > 1 || registered(payload.agent) > 0 ? { kind: 'reject' } : next());
         ctx.systemPrompt.section({ name: 'looper', order: 20000, text, interpolate: false, complete: true });
         return runner.apply(ctx, config);
       },
