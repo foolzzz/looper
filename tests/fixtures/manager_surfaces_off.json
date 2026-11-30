@@ -23,7 +23,7 @@
     "each": {
       "looper_overview": "b66b6b674b84ec043dc284f37c383c66e09de07921c3e4adba1a3cbf69a017b4",
       "looper_tasks": "1cf607f175ac55fc3452401a16147d2c01edd0f6a7da64db217bbb95cc853bed",
-      "looper_task_create": "63b72865eba116705ca7c54253f63c2ce511bc2cc57a8c336ce8db95178fa3cd",
+      "looper_task_create": "f0183113162f22b0751b7c6276920d7f6dcb51e36dbc7bb5f7706f7788aadb48",
       "looper_task_control": "929529095cc681d332e59987a66f9fc6d149145375bd8456ea2f19f42867ac04",
       "looper_task_instruct": "6f9b7ead812d7731b80c92d238a487f808b6c656dfcac5af7e03dd1e36ed2242",
       "looper_task_gate_reply": "17b377d2be0ad1c2f18b1138ce5c5ef8a0757f44ded045be4573a321c3eeeb7a",
@@ -56,10 +56,10 @@
         "## How you work": "356f22d139234fea9cc08fb8f90aedd902a21c5eb1bb8e40fb2f02ceb5413332",
         "## Boundaries": "78af0c3efdd33717323b0a4ce317082fa02c5234801ebf5a8d784f99acdb59e0",
         "## Communication": "5f9d1a1513a47892c74be6c8692a6251ab9e1cc67212109c73af4e65590bb7a9",
-        "## Your Role": "09e102c197c5f80fe08505fe5a76bdb4d81b68fd7412ebd455382b918ed95d38",
-        "## Task Creation Flow (IMPORTANT)": "ffe0ba0742d7b7dc601ddeb736829ee13dc5918125b6bba59d5ea018dfd06212",
-        "## Rules": "9dd8099718cbaa9fcc2f1eb1de3c24bdbe227970d8766104601087671c94e4d3",
-        "## Looper's tools (required)": "1e090fdc5192bb832cae52a6bf4f74033ad21c8d22bd3ab1cd533c6705090609"
+        "## Your Role": "5827abd17a853608c3f1260dfbf7868637c708744e180bca6b715a2236ce8b02",
+        "## Task Creation Flow (IMPORTANT)": "6e98b445ca288094814f41b49f04d68b8d0d0c641587ba07462c8143bef37168",
+        "## Rules": "68e7a0ecb3578b547657091f8a265a944a824016b44b6561c5559a7d4df70c2b",
+        "## Looper's tools (required)": "2f73d7cbc1f6333cd197e6b486f0d67e13e20941a223655c798eefb546ce6fa7"
       }
     },
     "stable_context": {
@@ -77,10 +77,10 @@
         "## How you work": "356f22d139234fea9cc08fb8f90aedd902a21c5eb1bb8e40fb2f02ceb5413332",
         "## Boundaries": "78af0c3efdd33717323b0a4ce317082fa02c5234801ebf5a8d784f99acdb59e0",
         "## Communication": "5f9d1a1513a47892c74be6c8692a6251ab9e1cc67212109c73af4e65590bb7a9",
-        "## Your Role": "09e102c197c5f80fe08505fe5a76bdb4d81b68fd7412ebd455382b918ed95d38",
-        "## Task Creation Flow (IMPORTANT)": "ffe0ba0742d7b7dc601ddeb736829ee13dc5918125b6bba59d5ea018dfd06212",
-        "## Rules": "9dd8099718cbaa9fcc2f1eb1de3c24bdbe227970d8766104601087671c94e4d3",
-        "## Looper's tools (required)": "1e090fdc5192bb832cae52a6bf4f74033ad21c8d22bd3ab1cd533c6705090609",
+        "## Your Role": "5827abd17a853608c3f1260dfbf7868637c708744e180bca6b715a2236ce8b02",
+        "## Task Creation Flow (IMPORTANT)": "6e98b445ca288094814f41b49f04d68b8d0d0c641587ba07462c8143bef37168",
+        "## Rules": "68e7a0ecb3578b547657091f8a265a944a824016b44b6561c5559a7d4df70c2b",
+        "## Looper's tools (required)": "2f73d7cbc1f6333cd197e6b486f0d67e13e20941a223655c798eefb546ce6fa7",
         "## Looper state": "0f98950d4b8d52483c448b87a9eaea26d43d0a00f3dbc75721dc30ffa6f45548"
       }
     }

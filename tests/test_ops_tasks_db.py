@@ -9,6 +9,7 @@ disposable database.
 from __future__ import annotations
 
 import contextlib
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -164,7 +165,8 @@ CONVERSATIONS = {
 
 
 @contextlib.asynccontextmanager
-async def _turn_in(conversation: str, ops: ManagerOps) -> AsyncIterator[Turn]:
+async def _turn_in(conversation: str, ops: ManagerOps,
+                   speaker: SpeakerKind = SpeakerKind.OPERATOR) -> AsyncIterator[Turn]:
     """A turn of ``conversation``, its calls made while the context is open."""
     channel, channel_id, chat, sender, group = CONVERSATIONS[conversation]
     context = {"chat_id": chat, **({"session_id": chat} if channel == "web" else {}),
@@ -175,7 +177,7 @@ async def _turn_in(conversation: str, ops: ManagerOps) -> AsyncIterator[Turn]:
                                       payload={"text": "确认", "channel_context": context},
                                       metadata={"origin_channel_id": channel_id})
     turn = Turn(channel=channel, chat=chat, message_id=envelope.message_id, envelope=envelope, sender=sender,
-                group=group, channel_id=channel_id, speaker=SpeakerKind.OPERATOR)
+                group=group, channel_id=channel_id, speaker=speaker)
     ops.begin_turn(turn)
     try:
         yield turn
@@ -208,6 +210,10 @@ def test_a_group_chat_is_asked_whether_to_start_a_task_without_its_configuration
                 started = await ops.call("looper_task_control", {"task_id": task_id, "action": "start"})
                 assert started["status"] == "ok", started
         shown = created["result"]["shown_to_user"]
+        # A call without start answers as it always has.
+        assert list(created["result"]) == ["task_id", "name", "status", "project", "project_created", "work_dir",
+                                           "workspace_mode", "shown_to_user"]
+        assert created["result"]["status"] == "ready"
         if group:
             assert turn.blocks == ([] if start else [GROUP_START_QUESTION])
             assert shown == ("In this group chat Looper adds only the question whether to start it now after your "
@@ -225,6 +231,133 @@ def test_a_group_chat_is_asked_whether_to_start_a_task_without_its_configuration
         assert (await tasks.get_task(task_id, pool=pool))["chat_group"] is group
 
     run_db(test, monkeypatch)
+
+
+def _ops(tmp_path: Path) -> tuple[ManagerOps, MessageBus]:
+    bus = MessageBus(runtime_root=tmp_path)
+    return ManagerOps(Platform(bus=bus, task_router=SimpleNamespace(has_planner=lambda task_id: False)),
+                      url="http://127.0.0.1:9", token="tok"), bus
+
+
+def _starts(bus: MessageBus) -> list[str]:
+    queue, started = bus.get_queue("task-router"), []
+    while not queue.empty():
+        envelope = queue.get_nowait()
+        if envelope.message_type is MessageType.TASK_START:
+            started.append(envelope.payload["task_id"])
+    return started
+
+
+_CREATE_AND_START = {"requirement": "build a calculator", "title": "计算器", "project": "calc", "start": True}
+# Who asks to create and start a task: (conversation, speaker, the bot's operator id, why it is left ready).
+START_SPEAKERS = {
+    "dashboard": ("dashboard", SpeakerKind.OPERATOR, None, None),
+    "operator direct": ("lark direct", SpeakerKind.OPERATOR, "ou_1", None),
+    "operator in a group": ("lark group", SpeakerKind.OPERATOR, "ou_1", None),
+    "allowed sender direct": ("lark direct", SpeakerKind.ALLOWED, "ou_operator", "not_operator"),
+    "group member": ("lark group", SpeakerKind.MEMBER, "ou_operator", "not_operator"),
+}
+
+
+@pytest.mark.parametrize("case", list(START_SPEAKERS))
+def test_a_task_starts_as_it_is_created_only_for_the_operators_own_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str,
+) -> None:
+    from looper.agents.ops import service
+    from looper.agents.ops.tasks import GROUP_STARTED, STARTED_HEAD
+    from looper.db import tasks
+
+    conversation, speaker, operator, held = START_SPEAKERS[case]
+    monkeypatch.setattr(service, "operator_sender_id", lambda channel_id: _resolved(operator))
+
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        ops, bus = _ops(tmp_path)
+        async with _turn_in(conversation, ops, speaker) as turn:
+            created = await ops.call("looper_task_create", _CREATE_AND_START)
+        assert created["status"] == "ok", created
+        result, group = created["result"], CONVERSATIONS[conversation][-1]
+        task_id = result["task_id"]
+        (block,) = turn.blocks
+        if held is None:
+            assert result["status"] == "started" and "not_started" not in result
+            assert _starts(bus) == [task_id]
+            if group:
+                assert block == GROUP_STARTED
+            else:
+                assert block.startswith(f"{STARTED_HEAD}\n- 任务：计算器（{task_id}）\n- 项目：calc（已有）\n- 目录：/w\n")
+                assert START_QUESTION not in block and "Ready — not started" not in block
+            assert turn.created_task_blocks == {}
+        else:
+            assert result["status"] == "ready" and result["not_started"]["reason"] == held, result
+            assert _starts(bus) == []
+            assert block == GROUP_START_QUESTION if group else block.endswith(f"\n\n{START_QUESTION}")
+        # The trail keeps why it did not start.
+        recorded = json.loads(await pool.fetchval("SELECT result FROM manager_actions WHERE task_id = $1", task_id))
+        assert recorded.get("not_started", {}).get("reason") == held
+        assert (await tasks.get_task(task_id, pool=pool))["status"] == "init"  # the TaskRouter starts it
+
+    run_db(test, monkeypatch)
+
+
+async def _resolved(value: Any) -> Any:
+    return value
+
+
+@pytest.mark.parametrize("case", ["new_project", "shared_in_place", "refused", "failed", "autonomous"])
+def test_a_task_asked_to_start_is_left_ready_when_it_cannot_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str,
+) -> None:
+    """The operator's own message on the dashboard, each time: a new project still asks first and is not started
+    once confirmed; a start that would overwrite a running in-place task's files, or that fails after the creation,
+    leaves the task ready and says why; a turn no user started creates nothing."""
+    from looper.agents import projects as project_ops
+    from looper.agents.projects import HTTP_409, RequestError
+    from looper.db import tasks
+
+    if case in ("refused", "failed"):
+        failure = RequestError(HTTP_409, "the start was refused") if case == "refused" else RuntimeError("bus down")
+        monkeypatch.setattr(project_ops, "start_ready_task", lambda *args, **kwargs: _raise(failure))
+
+    async def test(pool: Any) -> None:
+        project = await _project(pool)
+        ops, bus = _ops(tmp_path)
+        arguments = dict(_CREATE_AND_START)
+        if case == "autonomous":
+            turn = Turn(channel="web", chat="sess-1")
+            ops.begin_turn(turn)
+            answer = await ops.call("looper_task_create", arguments)
+            ops.end_turn(turn)
+            assert _error(answer) == "needs_user_turn"
+            assert await pool.fetchval("SELECT count(*) FROM tasks") == 0 and _starts(bus) == []
+            return
+        if case == "shared_in_place":
+            await _task(pool, "task-busy", "running", project)
+        if case == "new_project":
+            arguments.update(project="Tetris", work_dir="/srv/tetris")
+            async with _turn_in("dashboard", ops):
+                asked = await ops.call("looper_task_create", arguments)
+            assert asked["status"] == "needs_confirmation"
+            async with _turn_in("dashboard", ops) as turn:
+                created = await ops.call("looper_confirm", {"confirmation_id": asked["confirmation_id"]})
+        else:
+            async with _turn_in("dashboard", ops) as turn:
+                created = await ops.call("looper_task_create", arguments)
+        assert created["status"] == "ok", created
+        result = created["result"]
+        held = "start_failed" if case in ("refused", "failed") else case
+        assert result["status"] == "ready" and result["not_started"]["reason"] == held, result
+        detail = {"refused": "(the start was refused)", "failed": "(RuntimeError: bus down)"}.get(case, "")
+        assert detail in result["not_started"]["message"]
+        assert _starts(bus) == []
+        assert (await tasks.get_task(result["task_id"], pool=pool))["status"] == "init"
+        assert turn.blocks[-1].endswith(f"\n\n{START_QUESTION}")
+
+    run_db(test, monkeypatch)
+
+
+async def _raise(exc: Exception) -> Any:
+    raise exc
 
 
 def test_explicit_current_notification_targets_keep_who_they_tell(monkeypatch: pytest.MonkeyPatch) -> None:

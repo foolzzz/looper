@@ -259,10 +259,9 @@ async def test_run_is_recorded_under_its_id(agent_db: Any, monkeypatch: pytest.M
 
 
 @pytest.mark.parametrize("policy", [TaskPolicy.FREE, TaskPolicy.TEMPLATES_ONLY])
-def test_templates_section_waits_for_confirmation(policy: TaskPolicy) -> None:
-    # An operator's prompt such as "create the task" must not read as leave to create it at once: with every
-    # input given, the Manager still restates the task and creates it only once the user confirms.
+def test_templates_section_creates_once_every_input_is_given(policy: TaskPolicy) -> None:
+    # With every input given, a template's task is created as any task: no question whether to create it first.
     contract = " ".join(scope_contract(_definition(task_policy=policy), has_templates=True).split())
-    assert "restate the task with its template and inputs" in contract
-    assert "create it only after the user confirms" in contract
+    assert "Once you have every input, create it as any task, without asking the user to confirm." in contract
+    assert "restate the task" not in contract
     assert all(len(line) < 80 for line in scope_contract(_definition(task_policy=policy), has_templates=True).splitlines())

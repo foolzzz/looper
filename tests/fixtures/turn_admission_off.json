@@ -164,7 +164,7 @@
       "envelopes": []
     },
     "manager_user": {
-      "system_prompt_sha256": "5872b0ea1d2e1cffaa0ff1e9669a58c0bba8886ab416582dd67941f7187b1df7",
+      "system_prompt_sha256": "cb1d61d8d774cc5b30c6b6413a8e280348939bb30d4db4af2c2355e073cc9fdf",
       "turn_text": "Inspect the synthetic task",
       "command": [
         "claude",
@@ -238,7 +238,7 @@
       ]
     },
     "manager_completion": {
-      "system_prompt_sha256": "5872b0ea1d2e1cffaa0ff1e9669a58c0bba8886ab416582dd67941f7187b1df7",
+      "system_prompt_sha256": "cb1d61d8d774cc5b30c6b6413a8e280348939bb30d4db4af2c2355e073cc9fdf",
       "turn_text": "[COMPLETION] Looper reports tasks that ended.",
       "command": [
         "claude",

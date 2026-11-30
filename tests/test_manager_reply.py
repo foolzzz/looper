@@ -121,9 +121,9 @@ def test_project_directory_contract_matches_the_configured_root(monkeypatch, tmp
         assert "do not ask the user for a directory" in contract
         assert "A new project, or one without a default, needs the user" not in contract
     else:
-        # The unconfigured contract is byte-identical to the reviewed one (since: a group chat is shown only the
-        # question whether to start or enable).
-        assert _sha(contract) == "41f2b15165aa64aeff54c7fb9108cce3fed2cd8d9973a88dd477d3423cacf448"
+        # The unconfigured contract is byte-identical to the reviewed one (since: a clear request from the operator
+        # creates and starts the task without asking first).
+        assert _sha(contract) == "493b7ee9e550e3f44b002766c5ed9c0c69b1add40a72d4ced44d39c220b449bf"
 
 
 @pytest.mark.usefixtures("agent_db")
