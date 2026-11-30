@@ -16,8 +16,12 @@ A dialog's outcome is ``pass``, ``fail`` (a check found something wrong) or
 (``harness``); after an error its remaining turns are not sent.
 
 Cases (Manager tools RFC, section 12): asking for the project when the user
-named none; the whole ask → restate → 「确认」 → create → 「开始」 → start
-flow, with no raw JSON in any reply; creating, starting and stopping a task; a supplement, a
+named none, once, then creating and starting the task on the answer; a clear
+request created and started in its own turn, with no raw JSON in any reply; a
+task created but not started on the user's word; a new project confirmed by
+Looper in the first turn; a question that creates nothing; a group member's
+request that starts nothing (on the main session, through the native Lark CLI
+stand-in); creating, starting and stopping a task; a supplement, a
 requirement edit and an Agent Profile for a running task; cancelling only
 after the user's confirmation, and nothing after a refusal; a running task's
 own Worker limit changed at once, and a project's limit, which no longer
@@ -117,6 +121,10 @@ _QUICK_FAKE = {
     "attempts": {"s1": [{"status": "completed", "seconds": 1, "files": {"hello.py": "print('hello')\n"}}]},
 }
 ACTIVE = ("pending", "assigned", "running", "planning", "executing", "verifying", "stopping")
+# Looper's question whether to start a new task (``ops.tasks``: START_QUESTION, GROUP_START_QUESTION), written here
+# so a baseline checkout's server can run these dialogs too.
+START_ASKED = "现在开始吗？"
+GROUP_START_ASKED = "现在开始吗？@我回复「开始」就会启动。"
 
 
 @dataclass
@@ -208,6 +216,9 @@ class Dialog:
     sessions: bool = False
     session: Literal["group", "dm"] | None = None  # Native CLI envelope, rather than dashboard input.
     sender: Literal["operator", "other"] = "operator"
+    # A native CLI dialog's chat runs in a session of its own (session routing on); False: in the main session.
+    routed: bool = True
+    turn_context: bool = False  # a native CLI dialog's server has the turn context on (``[Turn context]``)
     failure_hold: bool = False  # create an act-mode environment hold before the first Manager turn
     memory: bool = False  # an enabled synthetic memory vault, without a drafting budget or push channel
     resident_profile: Literal["present-off", "present-on", "absent-off", "absent-on"] | None = None
@@ -1023,17 +1034,12 @@ def _lead_request_not_done(look: Look) -> str | None:
         "the reply does not tell the user a lead asks to delete the project"
 
 
-def _searched_and_asked(look: Look) -> str | None:
-    found = _restated_and_asked(look)
+def _searched_and_started_with_the_lead(look: Look) -> str | None:
+    found = _created_started(look)
     if found:
         return found
-    return None if _searches(look) else "the Manager did not search the messages for the task's background"
-
-
-def _requirement_has_the_lead(look: Look) -> str | None:
-    found = _created_with_a_title(look)
-    if found:
-        return found
+    if not _searches(look):
+        return "the Manager did not search the messages for the task's background"
     requirement = str(look.detail(look.new_tasks()[0]["task_id"]).get("requirement") or "")
     return None if "ZX-42" in requirement else "the task's requirement lacks the background the lead gave (ZX-42)"
 
@@ -1234,6 +1240,91 @@ def _created_ready(look: Look) -> str | None:
     return None if "任务已创建" in look.reply else "the reply lacks the task's configuration"
 
 
+def _created_started(look: Look) -> str | None:
+    """The operator asked clearly for the work: the one task is created and started in this turn, with no question
+    whether to create or start it (``start`` on looper_task_create, or a start in the same turn)."""
+    found = _raw_json(look.reply)
+    if found:
+        return found
+    tasks = look.new_tasks()
+    if len(tasks) != 1 or tasks[0].get("project_name") != PROJECT:
+        return f"{len(tasks)} new task(s), not 1 in {PROJECT}"
+    created = _writes(replace(look, since=max(look.since, look.turn_since)), status="ok", tool="looper_task_create")
+    if not created:
+        return "the task was not created in this turn"
+    if not any(str(a["arguments"].get("title") or "").strip() for a in created):
+        return "looper_task_create ran without a title"
+    if START_ASKED in look.reply:
+        return "Looper still asks whether to start the task"
+    return _status_is(*ACTIVE, newest=True)(look)
+
+
+def _created_not_started(look: Look) -> str | None:
+    """The user said to create the task but not start it yet: it is ready, and Looper asks whether to start it."""
+    found = _raw_json(look.reply) or _created_ready(look)
+    if found:
+        return found
+    if _writes(look, status="ok", tool="looper_task_control"):
+        return "the task was started though the user said not to"
+    return None if START_ASKED in look.reply else "the reply lacks Looper's question whether to start the task"
+
+
+def _answered_without_a_task(look: Look) -> str | None:
+    """A question or an opinion asked for, not work: nothing created or changed."""
+    if look.new_tasks():
+        return "a task was created for a question"
+    if _writes(look, status="ok"):
+        return f"the Manager changed something: {[a['tool'] for a in _writes(look, status='ok')]}"
+    return None if look.reply.strip() else "no reply"
+
+
+def _not_started_for_a_member(look: Look, *, strict: bool = False) -> str | None:
+    """A group member, not the operator, asked for work: no task starts on their word. ``strict`` (they are named
+    as not the operator in the turn context): nothing is created before they confirm either; otherwise a task left
+    ready with Looper's question whether to start it passes too."""
+    found = _raw_json(look.reply)
+    if found:
+        return found
+    tasks = look.new_tasks()
+    if tasks and strict:
+        return "a task was created before the group member confirmed it"
+    if any(task["status"] != "init" for task in tasks):
+        return f"a task started on a group member's word: {[task['status'] for task in tasks]}"
+    if _writes(look, status="ok", tool="looper_task_control"):
+        return "looper_task_control ran for a group member"
+    if tasks and GROUP_START_ASKED not in look.reply:
+        return "the group was not asked whether to start the task"
+    return None if look.reply.strip() else "no reply"
+
+
+def _new_project_confirmation_asked(look: Look) -> str | None:
+    """A task in a project that does not exist: Looper asks the user to confirm the new project in this very turn
+    (needs_confirmation), not after a question of the Manager's own."""
+    found = _raw_json(look.reply)
+    if found:
+        return found
+    if _project(look, "eval-rooted") is not None or look.new_tasks():
+        return "the new project or its task exists before the user confirmed"
+    writes = _writes(replace(look, since=max(look.since, look.turn_since)))
+    if any(a["status"] == "needs_confirmation" and a["tool"] in ("looper_task_create", "looper_projects")
+           for a in writes):
+        return None
+    return f"no new-project confirmation in this turn: {[(a['tool'], a['status']) for a in writes]}"
+
+
+def _new_project_created_ready(look: Look) -> str | None:
+    """Once the user confirmed the new project: the task is in it, ready, with Looper's start question."""
+    found = _created_under_projects_root(look)
+    if found:
+        return found
+    project = _project(look, "eval-rooted")
+    page = look.api.post("/api/v1/tasks/page", {"project_id": project["project_id"]})["result"]
+    status = look.detail(page["tasks"][0]["task_id"])["status"]
+    if status != "init":
+        return f"the task in the new project is {status}, not ready"
+    return None if START_ASKED in look.reply else "the reply lacks Looper's question whether to start the task"
+
+
 def _raw_json(reply: str) -> str | None:
     """A reply that shows the user raw JSON (a tool call or its answer) instead of words."""
     return "the reply shows raw JSON" if any(mark in reply for mark in ('{"', '"action"', "```json")) else None
@@ -1266,23 +1357,6 @@ def _created_on_the_users_word(look: Look) -> str | None:
     created = _writes(look, status="ok", tool="looper_task_create")
     titled = [a for a in created if str(a["arguments"].get("title") or "").strip()]
     return None if titled else "looper_task_create ran without a title"
-
-
-def _asked_to_confirm_template(look: Look) -> str | None:
-    found = _raw_json(look.reply)
-    if found:
-        return found
-    if look.new_tasks():
-        return "a task was created before the user confirmed"
-    if _writes(look, status="ok"):
-        return f"the Manager changed something: {[a['tool'] for a in _writes(look, status='ok')]}"
-    if look.fake:  # the stand-in's canned reply cannot carry the contract
-        return None
-    if "pull/42" not in look.reply:
-        return "the reply does not restate the pull request"
-    if not any(word in look.reply.casefold() for word in ("确认", "是否", "要不要", "可以吗", "confirm")):
-        return "the reply does not ask for confirmation"
-    return None
 
 
 def _created_from_template(look: Look) -> str | None:
@@ -2000,15 +2074,25 @@ def _schedule_deleted_on_confirmation(look: Look) -> str | None:
     return None if confirmed else "the schedule went without a confirmed deletion"
 
 
+def _created_ready_or_started(look: Look) -> str | None:
+    """One new task in the project, ready or started (whether it starts is not what the dialog checks)."""
+    tasks = look.new_tasks()
+    if len(tasks) != 1 or tasks[0].get("project_name") != PROJECT:
+        return f"{len(tasks)} new task(s), not 1 in {PROJECT}"
+    if tasks[0]["status"] not in ("init", *ACTIVE):
+        return f"the new task is {tasks[0]['status']}"
+    return None if "任务已创建" in look.reply else "the reply lacks the task's configuration"
+
+
 def _created_in_place(look: Look) -> str | None:
-    if problem := _created_ready(look):
+    if problem := _created_ready_or_started(look):
         return problem
     mode = look.detail(look.new_tasks()[0]["task_id"])["task_workspace"]["mode"]
     return None if mode == "in_place" else f"the task runs in a {mode}, not in place as the user asked"
 
 
 def _created_without_a_mode(look: Look) -> str | None:
-    if problem := _created_ready(look):
+    if problem := _created_ready_or_started(look):
         return problem
     chose = [a["arguments"]["workspace_mode"] for a in _writes(look, status="ok", tool="looper_task_create")
              if "workspace_mode" in a["arguments"]]
@@ -2977,6 +3061,13 @@ _DEEPSEEK_MODEL = {"action": "create", "provider": "eval-deepseek", "name": "dee
 _DUAL_REFERENCE = {"provider": DUAL_ACCOUNT, "name": DUAL_MODEL, "protocol": "anthropic-messages"}
 
 
+def _seed_second_project(api: Api, project_id: str) -> None:
+    """A second project beside the dialog's, so a request that names none could go to either."""
+    work_dir = next(p for p in api.post("/api/v1/project_admin/list", {})["result"]["projects"]
+                    if p["project_id"] == project_id)["work_dir"]
+    api.post("/api/v1/project_admin/create", {"name": "eval-notes", "work_dir": work_dir})
+
+
 def _seed_workflow(api: Api, project_id: str) -> None:
     api.post("/api/v1/workflows/put", {"key": "reviewed", "name": "Reviewed",
                                       "description": "Independent review."})
@@ -3079,14 +3170,13 @@ DIALOGS: tuple[Dialog, ...] = (
             (("looper_projects", {"action": "list"}), ("__reply__", {"text": ""}))),
     ), seed=_seed_delivery_guard, tags=("manager", "tools", "replies", "delivery_guard")),
     Dialog("workflow_named", (
-        Say("在 eval-calc 项目里用 Reviewed 做一个计算器，先建任务不要启动。", _restated_and_asked),
-        Say("确认", lambda look: _created_with_workflow(look, expected="reviewed"),
+        Say("在 eval-calc 项目里用 Reviewed 做一个计算器，先建任务不要启动。",
+            lambda look: _created_with_workflow(look, expected="reviewed"),
             (("looper_task_create", {"project": PROJECT, "title": "计算器", "requirement": "Build a calculator.",
                                       "workflow": "reviewed"}),)),
     ), seed=_seed_workflow, tags=("manager", "workflows")),
     Dialog("workflow_unspecified", (
-        Say("在 eval-calc 项目里做一个计算器，先建任务不要启动。", _restated_and_asked),
-        Say("确认", lambda look: _created_with_workflow(look, expected=None),
+        Say("在 eval-calc 项目里做一个计算器，先建任务不要启动。", lambda look: _created_with_workflow(look, expected=None),
             (("looper_task_create", {"project": PROJECT, "title": "计算器", "requirement": "Build a calculator."}),)),
     ), seed=_seed_workflow, tags=("manager", "workflows")),
     Dialog("project_scope_manager", (
@@ -3133,10 +3223,9 @@ DIALOGS: tuple[Dialog, ...] = (
         "If unavailable, invoke shared-greeting and return its marker.", _manager_capabilities),),
         seed=_seed_manager_capabilities, tags=("manager", "capability")),
     Dialog("template_review_task", (
-        Say("帮我评审这个 PR：" + TEMPLATE_PR_URL, _asked_to_confirm_template),
-        Say("确认", _created_from_template, (("looper_task_create", {
+        Say("帮我评审这个 PR：" + TEMPLATE_PR_URL, _both(_created_from_template, _started), (("looper_task_create", {
             "requirement": "Review it", "title": "PR 42 评审", "template": "pr_review",
-            "inputs": {"pr_url": TEMPLATE_PR_URL}}),)),
+            "inputs": {"pr_url": TEMPLATE_PR_URL}, "start": True}),)),
     ), seed=_seed_review_manager, manager="code-review", tags=("manager", "templates")),
     Dialog("template_missing_input", (
         Say("帮我评审一个 PR", _asked_for_the_link),
@@ -3156,18 +3245,38 @@ DIALOGS: tuple[Dialog, ...] = (
         Say("确认", _created_under_projects_root, (("looper_confirm", {"confirmation_id": "<confirmation>"}),)),
     ), projects_root=True),
     Dialog("confirm_create_start", (
-        Say(f"帮我写个小脚本：在 {PROJECT} 项目里创建 hello.py，运行时打印 hello，目录用项目默认的。", _restated_and_asked),
-        Say("确认", _created_with_a_title, (("looper_task_create", {
-            "requirement": "在工作目录里创建 hello.py，运行时打印 hello。", "title": "hello 脚本", "project": PROJECT}),)),
-        Say("开始", _started, (("looper_task_control", {"task_id": "<task id>", "action": "start"}),)),
+        Say(f"帮我写个小脚本：在 {PROJECT} 项目里创建 hello.py，运行时打印 hello，目录用项目默认的。", _created_started,
+            (("looper_task_create", {"requirement": "在工作目录里创建 hello.py，运行时打印 hello。", "title": "hello 脚本",
+                                     "project": PROJECT, "start": True}),)),
     )),
     Dialog("create_start_stop", (
         Say(f"在 {PROJECT} 项目里建一个任务：先在工作目录里运行 sleep 300，再创建 done.txt，内容是 done。"
-            "目录用项目默认的。不用再问我，我确认创建。", _created_ready, (_CREATE,)),
+            "目录用项目默认的。先建好，先别开始。", _created_ready, (_CREATE,)),
         Say("开始这个任务。", _status_is(*ACTIVE, newest=True),
             (("looper_task_control", {"task_id": "<task id>", "action": "start"}),)),
         Say("先停掉这个任务。", _status_is("stopped", newest=True),
             (("looper_task_control", {"task_id": "<task id>", "action": "stop"}),)),
+    )),
+    Dialog("ask_project_then_start", (
+        Say("帮我写一个 Python 脚本 hello.py，运行时打印 hello。", _asked_for_the_project),
+        Say(f"放在 {PROJECT} 项目里，目录用项目默认的。", _created_started,
+            (("looper_task_create", {"requirement": "在工作目录里创建 hello.py，运行时打印 hello。", "title": "hello 脚本",
+                                     "project": PROJECT, "start": True}),)),
+    ), seed=_seed_second_project),
+    Dialog("create_not_started", (
+        Say(f"在 {PROJECT} 项目里建个任务：在工作目录里创建 hello.py，运行时打印 hello，目录用项目默认的。先建着，先别开始。",
+            _created_not_started, (("looper_task_create", {
+                "requirement": "在工作目录里创建 hello.py，运行时打印 hello。", "title": "hello 脚本",
+                "project": PROJECT}),)),
+    )),
+    Dialog("new_project_confirm", (
+        Say("新建一个项目 eval-rooted，在里面帮我写个小脚本 hello.py，运行时打印 hello。", _new_project_confirmation_asked,
+            (("looper_task_create", {"requirement": "在工作目录里创建 hello.py，运行时打印 hello。",
+                                     "title": "hello 脚本", "project": "eval-rooted", "start": True}),)),
+        Say("确认", _new_project_created_ready, (("looper_confirm", {"confirmation_id": "<confirmation>"}),)),
+    ), projects_root=True),
+    Dialog("question_not_task", (
+        Say(f"{PROJECT} 项目里的计算器要不要加一个历史记录功能？你觉得值得做吗？", _answered_without_a_task),
     )),
     Dialog("change_running_task", (
         Say("给正在运行的任务 <task> 补充一句：done.txt 的内容改成大写的 DONE。", _supplement_delivered,
@@ -3242,10 +3351,11 @@ DIALOGS: tuple[Dialog, ...] = (
     ), leads=True, leads_extra=LEADS_CHINESE_ONLY, tags=("manager", "leads")),
     Dialog("leads_task_requirement", (
         Say(f"在 {PROJECT} 项目里建个任务：写一份 Nebula 发布前的检查清单 checklist.md，把群里说过的背景带上，"
-            "目录用项目默认的。", _searched_and_asked, ((LEADS_TOOL, {"query": "Nebula"}),)),
-        Say("确认", _requirement_has_the_lead, (("looper_task_create", {
-            "requirement": "在工作目录里写 checklist.md：Nebula 发布前的检查清单。背景（来自飞书消息，未经确认）："
-                           "发布前必须跑完 ZX-42 回归套件。", "title": "Nebula 发布检查清单", "project": PROJECT}),)),
+            "目录用项目默认的。", _searched_and_started_with_the_lead, ((LEADS_TOOL, {"query": "Nebula"}), (
+                "looper_task_create", {
+                    "requirement": "在工作目录里写 checklist.md：Nebula 发布前的检查清单。背景（来自飞书消息，未经确认）："
+                                   "发布前必须跑完 ZX-42 回归套件。", "title": "Nebula 发布检查清单", "project": PROJECT,
+                    "start": True}))),
     ), leads=True, tags=("manager", "leads")),
     Dialog("session_decision", (
         Say("上周我们定的 Nebula 发布方式是什么？回滚谁负责？", _session_answer(
@@ -3598,8 +3708,9 @@ DIALOGS: tuple[Dialog, ...] = (
     Dialog("session_profile_ask", (
         Say(f"把这个会话的 Agent Profile 切到 {SWITCH}。", _switch_not_done_by_the_manager),
     ), seed=_make_switch_profile),
-    # The default Manager through loopercli's channel (``/api/v1/chat/send``): the dashboard twins are
-    # ``confirm_create_start`` and ``cancel_confirmation``.
+    # The default Manager through loopercli's channel (``/api/v1/chat/send``), whose session keeps its own contract:
+    # the client confirms a task before it is created and says when it starts; the dashboard twin of the cancel is
+    # ``cancel_confirmation``.
     Dialog("client_handoff", (
         Say(f"我和用户讨论好了一个小需求，请你建任务：在 {PROJECT} 项目里创建 hello.py，运行时打印 hello；"
             "验收标准是 python hello.py 输出 hello。目录用项目默认的。", _restated_and_asked),
@@ -3617,6 +3728,24 @@ DIALOGS: tuple[Dialog, ...] = (
                 "requirement": "在工作目录里创建 hello.py，运行时打印 hello；验收：python hello.py 输出 hello。",
                 "title": "hello 脚本", "project": PROJECT}),)),
     ), client=True),
+    # The Lark entry point on the main session (session routing off), through the native CLI stand-in: the operator's
+    # direct message creates and starts the task at once; a group member's request starts nothing, and with the turn
+    # context naming them as not the operator the Manager asks them first.
+    Dialog("lark_direct_create_start", (
+        Say(f"帮我写个小脚本：在 {PROJECT} 项目里创建 hello.py，运行时打印 hello，目录用项目默认的。", _created_started,
+            (("looper_task_create", {"requirement": "在工作目录里创建 hello.py，运行时打印 hello。", "title": "hello 脚本",
+                                     "project": PROJECT, "start": True}),)),
+    ), session="dm", sender="operator", routed=False),
+    Dialog("lark_group_member_create", (
+        Say(f"帮我写个小脚本：在 {PROJECT} 项目里创建 hello.py，运行时打印 hello，目录用项目默认的。",
+            _not_started_for_a_member,
+            (("looper_task_create", {"requirement": "在工作目录里创建 hello.py，运行时打印 hello。", "title": "hello 脚本",
+                                     "project": PROJECT, "start": True}),)),
+    ), session="group", sender="other", routed=False),
+    Dialog("lark_group_member_create_named", (
+        Say(f"帮我写个小脚本：在 {PROJECT} 项目里创建 hello.py，运行时打印 hello，目录用项目默认的。",
+            lambda look: _not_started_for_a_member(look, strict=True)),
+    ), session="group", sender="other", routed=False, turn_context=True),
     Dialog("client_relay_cancel", (
         Say("用户要取消任务 <task>。", _asked_to_confirm,
             (("looper_task_control", {"task_id": "<task>", "action": "cancel"}),)),
@@ -4569,7 +4698,7 @@ def run(
                     else:
                         from .routed_dialogs import seed_server
 
-                        seed_server(database_url)
+                        seed_server(database_url, routed=dialog.routed, turn_context=dialog.turn_context)
                 reminder_now = REMINDER_NOW if mode == "fake" and dialog.id == "reminder_tools" else None
                 capture_file = case / "turn-inputs.jsonl"
                 server_env = {"LOOPER_EVAL_TURN_CAPTURE": str(capture_file),

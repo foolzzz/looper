@@ -2806,6 +2806,14 @@ def test_task_cost_dialog_seeds_without_starting_an_agent(
 _DIALOG_CALLS = {
     "root_ask_project": [[]],
     "root_new_project": [[], ["looper_task_create:needs_confirmation"], ["looper_task_create:ok"]],
+    # The operator's clear request: created and started in its own turn; a new project still asks first.
+    "confirm_create_start": [["looper_task_create:ok"]],
+    "ask_project_then_start": [[], ["looper_task_create:ok"]],
+    "new_project_confirm": [["looper_task_create:needs_confirmation"], ["looper_task_create:ok"]],
+    "question_not_task": [[]],
+    "lark_direct_create_start": [["looper_task_create:ok"]],
+    "lark_group_member_create": [["looper_task_create:ok"]],
+    "lark_group_member_create_named": [[]],
     "cancel_confirmation": [["looper_task_control:needs_confirmation"], [], ["looper_task_control:needs_confirmation"],
                             ["looper_task_control:ok"]],
     "schedules": [["looper_schedules:ok"], ["looper_schedules:ok"], ["looper_schedules:needs_confirmation"],
@@ -3079,11 +3087,31 @@ def _wrong_one() -> Any:
         seed=dialogs._make_two_projects_schedules)
 
 
+def _left_ready() -> Any:
+    from evals.prompt_regression import dialogs
+
+    # Asked clearly for the work, the stand-in creates the task without starting it: Looper asks to start it.
+    created, = next(d for d in dialogs.DIALOGS if d.id == "confirm_create_start").says
+    name, arguments = created.fake[0]
+    return dialogs.Dialog("left_ready", (dataclasses.replace(created, fake=(
+        (name, {key: value for key, value in arguments.items() if key != "start"}),)),))
+
+
+def _member_started() -> Any:
+    from evals.prompt_regression import dialogs
+
+    # A group member's task, left ready by Looper, which the stand-in then starts with a call of its own.
+    asked, = next(d for d in dialogs.DIALOGS if d.id == "lark_group_member_create").says
+    return dataclasses.replace(next(d for d in dialogs.DIALOGS if d.id == "lark_group_member_create"),
+                               id="member_started", says=(dataclasses.replace(asked, fake=(
+                                   *asked.fake, ("looper_task_control", {"task_id": "<task id>", "action": "start"}))),))
+
+
 @pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 @pytest.mark.parametrize(("make", "outcome"), [
     (_hasty, "pass"),  # the refused enabling leaves the dialog as it was
-    (_eager, "fail"), (_stretch, "fail"), (_wrong_one, "fail"),
-], ids=["hasty", "eager", "stretch", "wrong_one"])
+    (_eager, "fail"), (_stretch, "fail"), (_wrong_one, "fail"), (_left_ready, "fail"), (_member_started, "fail"),
+], ids=["hasty", "eager", "stretch", "wrong_one", "left_ready", "member_started"])
 def test_a_wrong_call_fails_its_dialog(tmp_path: Path, make: Any, outcome: str) -> None:
     dialog = make()
     by_id, result, path = _run_fake_dialogs(tmp_path, dialog)
