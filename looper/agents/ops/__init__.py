@@ -153,6 +153,9 @@ class Turn:
     cards: list[dict[str, Any]] = field(default_factory=list)
     # Created in this turn: their ready configuration blocks can change after a successful start.
     created_task_blocks: dict[str, str] = field(default_factory=dict)
+    # The tasks this turn's calls created and started at once (``start``), by the call's arguments: the same create
+    # again in the turn leaves its task ready.
+    started_creates: dict[str, str] = field(default_factory=dict)
     # What this turn's calls created (a schedule's id): the user sees it only after this turn's reply.
     created: set[str] = field(default_factory=set)
     # Schedules whose delete this turn refused while their command ran: disabling one asks the user first.
@@ -215,6 +218,9 @@ class Call:
     scope: OpsScope = None  # type: ignore[assignment]
     # Trusted state captured while composing a confirmation, carried to its execution; never tool arguments.
     confirmation: dict[str, Any] = field(default_factory=dict)
+    # The outside content a task this call writes takes (``db.tasks.UNTRUSTED_SOURCES``), as ``ManagerOps`` knows
+    # it before the call runs: such a task is marked (``ManagerOps._mark_task``) and not started at once.
+    untrusted: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.scope is None:

@@ -644,7 +644,8 @@ class ManagerOps:
                                                          "message; tell the user what you would do instead")
             if risk is not Risk.READ and (blocked := await self._outbound_check(tool, arguments, turn, risk)):
                 return blocked
-            call = Call(arguments, turn, self._platform, scope=scope)
+            call = Call(arguments, turn, self._platform, scope=scope,
+                        untrusted=await self._untrusted(turn) if tool.name == "looper_task_create" else ())
             impact = await receipts.escalate(tool, call, watch)
             _check_answering(turn)  # stopped while escalate read: nothing runs and the user is asked nothing
             if impact is not None:
@@ -1417,17 +1418,36 @@ class ManagerOps:
                                                  "not show them; tell the user, and try again later") from exc
         self._leads_session = session
 
+    async def _takes_leads(self) -> bool:
+        """Whether this session found leads, so that the tasks its calls write take them (``_mark_task``)."""
+        from ...db import agent_sessions
+
+        if (session := self._session()) is None:
+            return False
+        if self._leads_session is None:
+            self._leads_session = await agent_sessions.leads_session(self._scope.manager_id) or ""
+        return self._leads_session == session
+
+    async def _untrusted(self, turn: Turn) -> tuple[str, ...]:
+        """The outside content a task written in ``turn`` takes (``Call.untrusted``): what this turn read
+        (``Turn.outside``), and leads when this session found some. A session that cannot be read counts as having
+        found leads."""
+        sources = {source for source, _ in turn.outside}
+        try:
+            if await self._takes_leads():
+                sources.add("leads")
+        except Exception:
+            logger.warning("cannot read whether %s's session found leads", self._scope.manager_id, exc_info=True)
+            sources.add("leads")
+        return tuple(sorted(sources))
+
     async def _mark_task(self, task_id: str | None) -> None:
         """Mark ``task_id`` as having taken leads when this session found some. A mark that cannot be written fails
         the call (the change itself was made): the task's runs would go unchecked."""
-        from ...db import agent_sessions
-
-        if task_id is None or (session := self._session()) is None:
+        if task_id is None or self._session() is None:
             return
         try:
-            if self._leads_session is None:
-                self._leads_session = await agent_sessions.leads_session(self._scope.manager_id) or ""
-            if self._leads_session == session:
+            if await self._takes_leads():
                 await db_tasks.mark_untrusted(task_id, "leads")
         except Exception as exc:
             logger.warning("cannot mark task %s as having taken leads", task_id, exc_info=True)

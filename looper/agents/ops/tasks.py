@@ -3,16 +3,18 @@
 Each tool calls the code the dashboard's API calls (``projects``, the
 TaskRouter's messages, ``db.task_changes``), so the two check alike. A task
 the Manager creates is ready, not started, unless the call asks to start it
-(``start``) and Looper may: the operator's own message, in an existing project
-(``StartHeld`` says why not). Looper adds its configuration and the question
-whether to start it, or that it started, to the Manager's reply (in a group
-chat without the configuration: it is the operator's). A new project, and
+(``start``) and nothing holds the start (``StartHeld``: not the operator's own
+message, a new project, leads going into it, ...). Looper adds its
+configuration and the question whether to start it, or that it started, to the
+Manager's reply (in a group chat without the configuration: it is the
+operator's). A new project, and
 cancelling a task, are ``high``: the user confirms them first.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 import operator
 import re
@@ -61,10 +63,13 @@ GROUP_STARTED = "任务已创建并启动。"
 
 
 class StartHeld(str, Enum):
-    """Why a task asked to start as it was created (``start``) was left ready instead."""
+    """Why a task asked to start as it was created (``start``) was left ready, and the start asked about instead.
+    None of them is an authorization boundary: ``looper_task_control`` ``start`` checks no speaker."""
 
     NOT_OPERATOR = "not_operator"  # not the operator's own message (``_operators_own``)
-    NEW_PROJECT = "new_project"  # its project was created with it
+    NEW_PROJECT = "new_project"  # its project was created with it, or the call went through that confirmation
+    UNTRUSTED_INPUTS = "untrusted_inputs"  # outside content goes into it (``Call.untrusted``): leads
+    REPEATED = "repeated"  # this turn already created and started a task with the same arguments
     SHARED_IN_PLACE = "shared_in_place"  # it would run in place in the files of an in-place task in progress
     START_FAILED = "start_failed"  # the start was refused or failed after the task was created
 
@@ -72,6 +77,8 @@ class StartHeld(str, Enum):
 _HELD = {
     StartHeld.NOT_OPERATOR: "only the operator's own message starts a task as it is created",
     StartHeld.NEW_PROJECT: "a task in a project created with it is not started at once",
+    StartHeld.UNTRUSTED_INPUTS: "this session read outside content that goes into the task",
+    StartHeld.REPEATED: "this turn already created and started a task with the same arguments",
     StartHeld.SHARED_IN_PLACE: "another task in progress runs in place in the same directory, and this one would "
                                "change the same files",
     StartHeld.START_FAILED: "it could not be started",
@@ -359,6 +366,7 @@ async def _new_project(call: Call) -> str | None:
     await _profile_choices(call.arguments.get("profiles"), clearing=False)
     if placement.project is not None:
         return None
+    call.confirmation["new_project"] = True  # its confirmed creation does not start the task either
     name, work_dir = placement.name, placement.work_dir
     if not work_dir:
         work_dir = f"由 {project_ops.projects_root()} 自动分配"
@@ -461,8 +469,8 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
         raise _request_error(exc) from None
     task_id, shown = result["task_id"], result["name"]
     project, created = result["project"], result["project_created"]
-    held = await _start_created(call, task_id, created, result["workspace"]) if arguments.get("start") is True \
-        else None
+    held = await _start_created(call, task_id, created or call.confirmation.get("new_project") is True,
+                                result["workspace"]) if arguments.get("start") is True else None
     started = arguments.get("start") is True and held is None
     if turn.group or origin_session is not None:
         if started:
@@ -519,6 +527,11 @@ async def _start_created(call: Call, task_id: str, created_project: bool,
         return StartHeld.NOT_OPERATOR, ""
     if created_project:
         return StartHeld.NEW_PROJECT, ""
+    if call.untrusted:
+        return StartHeld.UNTRUSTED_INPUTS, "、".join(call.untrusted)
+    key = json.dumps(dict(call.arguments), sort_keys=True, ensure_ascii=False)
+    if key in call.turn.started_creates:
+        return StartHeld.REPEATED, call.turn.started_creates[key]
     shared = next((warning.get("tasks") or [] for warning in check.get("warnings") or ()
                    if warning.get("kind") == task_workspaces.WarningKind.SHARED.value), [])
     if task_workspaces.overwrites(check.get("mode") or "in_place", shared):
@@ -531,6 +544,7 @@ async def _start_created(call: Call, task_id: str, created_project: bool,
     except Exception as exc:  # created already: the call answers ok, with the task ready
         logger.warning("could not start task %s as it was created", task_id, exc_info=True)
         return StartHeld.START_FAILED, f"{type(exc).__name__}: {exc}"
+    call.turn.started_creates[key] = task_id
     return None
 
 
