@@ -1255,7 +1255,7 @@ def validate_provider(provider: ProviderSpec, model: str, effort: str | None = N
     # grant membership to the corresponding raw model (or vice versa).
     if provider.models and model not in provider.models:
         raise RuntimeUnsupported(f"model {model!r} is not in provider {provider.name!r}'s catalog")
-    if not isinstance(model, str) or not model.strip():
+    if not model.strip():
         raise RuntimeUnsupported("DSH requires a model id")
     if effort not in (None, "", *EFFORT_LEVELS):
         raise RuntimeUnsupported("DSH effort must be low, high or max, or empty for high")

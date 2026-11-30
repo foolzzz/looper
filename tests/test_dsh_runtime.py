@@ -949,7 +949,7 @@ def _run_launch(tmp_path, *, budget=None, role="worker", model="deepseek-flash")
                   AgentLibrary(mcp_config=str(source), role=role), role=AgentType(role))
 
 
-@pytest.mark.parametrize("window", [200_000, None])
+@pytest.mark.parametrize("window", [200_000, 100_000, None])
 def test_dsh_cli_launch_sends_a_gateway_model_id_base_url_and_window(tmp_path, window):
     from looper.agents.runtimes import dsh
 
@@ -958,7 +958,7 @@ def test_dsh_cli_launch_sends_a_gateway_model_id_base_url_and_window(tmp_path, w
     resolved = profile.resolved_model
     profile = replace(profile, resolved_model=replace(
         resolved, model=replace(resolved.model, context_window=window),
-        provider=replace(resolved.provider), endpoint=replace(resolved.endpoint, base_url="https://gateway.example/llm/v1")))
+        endpoint=replace(resolved.endpoint, base_url="https://gateway.example/llm/v1")))
     launch = replace(launch, settings=replace(launch.settings, profile=profile))
     configs = {row["id"]: row["config"] for row in dsh._launch_patch(launch, tmp_path) if "config" in row}
     assert configs["agent-default-model"] == {"provider": "deepseek-official", "model": "gateway/custom-model-v2"}
