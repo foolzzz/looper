@@ -941,6 +941,7 @@ def type_view(adapter: runtimes.RuntimeAdapter) -> dict[str, Any]:
             "supported_models": sorted(adapter.supported_models) if adapter.supported_models is not None else None,
             "effort_levels": list(adapter.effort_levels) if adapter.effort_levels is not None else None,
             "can_replace_system_prompt": adapter.can_replace_system_prompt,
+            "replaces_prompt_without_tools": adapter.replaces_prompt_without_tools,
             "loads_operator_config": adapter.loads_operator_config,
             "can_interrupt": adapter.can_interrupt,
             "replace_system_prompt_refusal": runtimes.replace_refusal(adapter),
@@ -1369,7 +1370,7 @@ async def _detect(adapter: runtimes.RuntimeAdapter, launcher: Launcher = Launche
 async def register_found_runtimes() -> list[str]:
     """Register a built-in runtime for each runtime type other than Claude Code whose default executable is on
     PATH; existing rows retain their operator fields. Cursor's and Claude Code's built-in capabilities are refreshed
-    from their adapters (Claude Code's built-in runtime comes with the schema, and an installation from before one of
+    from their adapters, DSH's when its row was probed at the supported version (Claude Code's built-in runtime comes with the schema, and an installation from before one of
     its capabilities gets it here). Probe concurrently, then write in adapter/launcher order. Returns the names
     registered."""
     from ..db import profile_registry as db
@@ -1377,6 +1378,12 @@ async def register_found_runtimes() -> list[str]:
     started = time.monotonic()
     for owned in (runtimes.adapter("cursor-agent"), runtimes.CLAUDE_CODE):
         await db.refresh_builtin_capabilities(builtin_runtime_id(owned), sorted(c.value for c in owned.capabilities))
+    # DSH's depend on the installed version: refresh them only for a row probed at the version they are verified for
+    # (an unsupported one keeps its empty capabilities until it is probed again).
+    dsh = runtimes.ADAPTERS.get("dsh")
+    stored = await db.get_runtime(builtin_runtime_id(dsh)) if dsh is not None else None
+    if stored is not None and (found := dsh.capabilities_for(stored["version"])):
+        await db.refresh_builtin_capabilities(builtin_runtime_id(dsh), sorted(c.value for c in found))
     pairs = [(adapter, launcher) for adapter in runtimes.ADAPTERS.values()
              for launcher in sorted(adapter.launchers, key=lambda item: item.value)
              if adapter.type != "acp" and not (adapter is runtimes.CLAUDE_CODE and launcher is Launcher.NATIVE)]

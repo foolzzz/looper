@@ -39,7 +39,12 @@ def test_no_key_sends_no_authentication():
 
 
 @pytest.mark.parametrize("base_url,path", [("https://example.invalid", "/v1/models"),
-                                          ("https://example.invalid/v1/", "/v1/v1/models")])
+                                          ("https://example.invalid/", "/v1/models"),
+                                          ("https://example.invalid/v1", "/v1/models"),
+                                          ("https://example.invalid/v1/", "/v1/models"),
+                                          ("https://gw.example/anthropic", "/anthropic/v1/models"),
+                                          ("https://gw.example/anthropic/v1", "/anthropic/v1/models"),
+                                          ("https://example.invalid/v1beta", "/v1beta/v1/models")])
 def test_anthropic_pages_use_own_path_headers_and_cursor(base_url, path):
     def answer(request):
         assert request.url.path == path

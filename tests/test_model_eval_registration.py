@@ -17,7 +17,7 @@ class RegistryApi:
     def __init__(self):
         self.registry = {
             "runtimes": [{"runtime_id": f"rt-{name}", "name": name, "type": name, "builtin": True}
-                         for name in ("claude-code", "omp", "codex", "pi")],
+                         for name in ("claude-code", "omp", "codex", "pi", "dsh")],
             "providers": [{"provider_id": "prov-claude-subscription", "name": "subscription",
                            "vendor_type": "claude-subscription", "auth": "oauth",
                            "oauth_runtime_type": "claude-code", "env": [],
@@ -169,7 +169,8 @@ def test_current_spec_can_reference_saved_login_account(api):
 @pytest.mark.parametrize("filename,protocol,model", [
     ("omp-deepseek.example.json", "openai-chat", "deepseek-flash"),
     ("pi-cpa.example.json", "openai-responses", "gpt-6.1-sol"),
-    ("pi-deepseek.example.json", "openai-chat", "deepseek-flash")])
+    ("pi-deepseek.example.json", "openai-chat", "deepseek-flash"),
+    ("dsh-deepseek.example.json", "anthropic-messages", "deepseek-flash")])
 def test_current_examples_register_and_read_back(api, monkeypatch, filename, protocol, model):
     monkeypatch.setenv("LOOPER_EVAL_API_KEY", "synthetic-example-secret")
     spec = json.loads((runner.REPO_ROOT / "evals/agents" / filename).read_text())

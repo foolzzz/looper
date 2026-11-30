@@ -359,6 +359,7 @@ export function AgentProfileForm({
         <p className="text-[11px] text-muted-foreground sm:col-span-2" data-testid="prompt-mode-per-role">
           The system prompt mode (append to the runtime&apos;s default or replace it) is set per role in Settings → Roles.
           {type?.replace_system_prompt_refusal && <> {type.replace_system_prompt_refusal}.</>}
+          {type?.replaces_prompt_without_tools && <> A run without tools replaces it.</>}
         </p>
         {type?.type === "grok" && (
           <div className="space-y-1 sm:col-span-2">

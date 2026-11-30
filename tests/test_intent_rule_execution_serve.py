@@ -115,6 +115,7 @@ def test_execution_commit_restart_quota_and_revoke_on_real_serve(monkeypatch,tmp
             assert read('SELECT status FROM tasks') == 'init'
             assert read('SELECT used FROM intent_rule_project_days') == 1
             assert read("SELECT count(*) FROM intent_rule_notices WHERE kind='created'") == 1
+            wait_for("SELECT state FROM intent_rule_notices WHERE kind='created'",'sent')
         hold.unlink()
         with runner.running_server(**options) as api:
             def post(action,body):

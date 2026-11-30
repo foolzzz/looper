@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -325,6 +326,75 @@ def test_a_lost_keeper_fails_only_that_run(tmp_path: Path) -> None:
             await eventually(lambda: not live(child))
             assert handle.state is KeptRunState.LOST
             assert not (tmp_path / 'runtime' / proc_tree.RECORDS_DIR / f'{child}.json').exists()
+
+    exercise(run())
+
+
+LEAVING = """\
+import json, os, pathlib, signal, time
+while not pathlib.Path('leave').exists():
+    time.sleep(0.02)
+print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'left'}), flush=True)
+if pathlib.Path('by-signal').exists():
+    os.kill(os.getpid(), signal.SIGKILL)
+raise SystemExit(7)
+"""
+
+
+def _leave_while_the_loop_is_held(handle: KeptRun, cwd: Path) -> None:
+    """Synchronous on purpose: the keeper finishes before the loop reads anything from it."""
+    pid = keeper.read_json(handle.run_dir / keeper.STATE)['keeper_pid']
+    (cwd / 'leave').touch()
+    deadline = time.monotonic() + 20
+    # The keeper writes its record again after removing its socket, so wait for the process itself.
+    while live(pid):
+        assert time.monotonic() < deadline, 'the keeper did not exit'
+        time.sleep(0.02)
+
+
+@pytest.mark.parametrize('by_signal', [False, True])
+@pytest.mark.parametrize('noticed', ['stdin_close', 'end', 'dropped'])
+def test_an_exit_the_keeper_reported_survives_a_late_loop(tmp_path: Path, noticed: str, by_signal: bool) -> None:
+    async def run() -> None:
+        if by_signal:
+            (tmp_path / 'by-signal').touch()
+        async with opened(tmp_path, LEAVING) as handle:
+            _leave_while_the_loop_is_held(handle, tmp_path)
+            if noticed == 'stdin_close':
+                with pytest.raises(KeeperGone):
+                    await handle._client.stdin_close()
+            elif noticed == 'end':
+                await handle.end()
+            else:
+                # The connection goes away with the keeper's last frames still unread.
+                handle._client._writer.transport.abort()
+            assert await asyncio.wait_for(handle.wait(), 5) == (-signal.SIGKILL if by_signal else 7)
+            assert handle.state is not KeptRunState.LOST
+            output = await asyncio.wait_for(handle._process.stdout.read(), 5)
+            assert json.loads(output)['session_id'] == 'left'
+            assert await asyncio.wait_for(handle._process.stdout.read(), 5) == b''
+
+    exercise(run())
+
+
+@pytest.mark.parametrize('recorded', [
+    {'state': 'running'},
+    {'state': 'exited', 'exit_code': None, 'signal': None},
+    None,
+])
+def test_a_dropped_connection_without_a_recorded_exit_is_lost(tmp_path: Path, recorded) -> None:
+    async def run() -> None:
+        async with opened(tmp_path, LEAVING) as handle:
+            _leave_while_the_loop_is_held(handle, tmp_path)
+            path = handle.run_dir / keeper.STATE
+            if recorded is None:
+                path.write_text('not json')
+            else:
+                keeper.write_json(path, {**keeper.read_json(path), **recorded, 'child_pid': None})
+            handle._client._writer.transport.abort()
+            with pytest.raises(KeeperLost, match="the run's keeper process ended unexpectedly"):
+                await asyncio.wait_for(handle.wait(), 5)
+            assert handle.state is KeptRunState.LOST
 
     exercise(run())
 

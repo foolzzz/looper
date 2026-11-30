@@ -10,7 +10,7 @@ import os
 import time
 
 from ... import log_redaction, model_names
-from .. import ApiProtocol, RuntimeUnsupported
+from .. import ApiProtocol, RuntimeUnsupported, anthropic_url
 from .loop import (
     CodecDone, CodecError, ErrorKind, MessageItem, ReasoningItem, ReplayState,
     RequestLimitReached, RequestRecord, RequestUsage, TextDelta, ToolCall, ToolCallItem, ToolResultItem,
@@ -142,9 +142,9 @@ class MessagesCodec:
                 stream = self._active.get()
                 if stream.attempts >= stream.max_attempts:
                     raise RequestLimitReached()
-                # The SDK hardcodes /v1/messages; Profile endpoints already
-                # own their version prefix (including compatibility proxies).
-                request.url = httpx2.URL(stream.target.base_url.rstrip('/') + '/messages')
+                # The saved base_url is the endpoint root Claude Code uses; one that
+                # already ends in /v1 is used as is.
+                request.url = httpx2.URL(anthropic_url(stream.target.base_url, 'messages'))
                 stream.attempts += 1
 
             async def response_hook(response):

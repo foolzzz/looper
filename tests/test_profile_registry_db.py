@@ -26,6 +26,9 @@ from tests.db_support import DSN, run_db
 from tests.test_catalog_db import _Writer, _global_settings_request
 from tests.test_dsh_runtime import MODELS as DSH_MODELS, dsh_policy as dsh_policy
 from tests.role_support import EVERY_ROLE, ROLES_WITH_TOOLS, RUN_ONLY_ROLES
+
+# What a DSH profile serves: the roles with tools, and the advisor and its judge, which run without tools.
+DSH_ROLES = [*ROLES_WITH_TOOLS, "advisor", "advice_check"]
 from tests.builtin_support import BUILTIN_PROFILES, FROZEN_PROFILES, FROZEN_PROVIDERS, builtin_providers
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -153,7 +156,7 @@ async def _dsh_provider() -> str:
         {"protocol": "anthropic-messages", "base_url": "https://gateway.example/messages"}]})
 
 
-@pytest.mark.parametrize("model", DSH_MODELS)
+@pytest.mark.parametrize("model", (*DSH_MODELS, "gateway/custom-model-v2"))
 def test_dsh_policy_profile_create_edit_and_provider_update_need_no_key(
     monkeypatch: pytest.MonkeyPatch, dsh_policy: Any, model: str,
 ) -> None:
@@ -189,7 +192,6 @@ def test_dsh_policy_profile_create_edit_and_provider_update_need_no_key(
 
 
 @pytest.mark.parametrize("change", [
-    {"model": "deepseek-chat"}, {"model": "deepseek-flash-20261020"}, {"model": "gpt-6.1-sol"},
     {"effort": "off"}, {"effort": "medium"}, {"effort": "xhigh"},
     {"provider_id": "prov-claude-subscription"},
 ])
@@ -915,7 +917,7 @@ def test_dsh_path_registration_is_once_and_redetect_updates_the_persisted_probe(
         assert (runtime["runtime_id"], runtime["builtin"], runtime["executable"], runtime["version"],
                 runtime["probe_error"], runtime["path"], runtime["roles"]) == (
             "rt-dsh", True, "", SUPPORTED_VERSION, None, str(tmp_path / "dsh"),
-            ROLES_WITH_TOOLS)
+            DSH_ROLES)
         assert set(runtime["capabilities"]) == {c.value for c in DshRuntime.capabilities}
         original = await db.get_runtime("rt-dsh")
         assert await register_found_runtimes() == []
@@ -962,7 +964,7 @@ def test_dsh_profile_and_all_four_role_selections_round_trip_through_api_and_dat
             "model_id": await _model_id(provider_id, "deepseek-flash"), "effort": "high",
         }))["profile"]
         profile_id = profile["profile_id"]
-        assert profile["roles"] == ROLES_WITH_TOOLS
+        assert profile["roles"] == DSH_ROLES
         for role in profile["roles"]:
             await _ok("PUT", f"/api/agent-settings/roles/{role}", {"profile_id": profile_id})
         view = await _ok("GET", "/api/agent-settings")

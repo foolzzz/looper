@@ -1466,6 +1466,30 @@ uv run --extra test python -m evals.advisor_acceptance \
 `--cases` runs some of the cases; `PLAYWRIGHT_CORE` and `CHROMIUM` point the screenshots at a playwright-core
 module and a browser.
 
+**On a DSH profile.** `--dsh-agent SPEC.json` (`evals/agents/dsh-deepseek.example.json`; the key comes from the
+spec's `api_key_env`, `LOOPER_EVAL_API_KEY` in the example, and `dsh` must be on `PATH` at the pinned version) registers
+that DSH profile in the eval's database and makes it the profile of the advisor and its judge (`advice_check`); every
+other role, the Planner and the Workers included, still runs Claude Code on `--model`. The stand-ins sit in the
+`claude` binary, which a DSH advisor does not use, so with `--dsh-agent` only `diagnose` and `switch_off` run (the
+report's `not_run_on_dsh` names the others). The report's `dsh` entry holds the read-back of the choice and the
+processor's refusal of the same profile (a DSH profile serves the advisor and its judge, not the processor).
+`--dsh-plumbing` stops after that read-back: no task starts and no model request is made, so it costs nothing and
+shows the flags and the spec work. The answering model of a DSH run is not observable (its consult records say
+`models_verified: false`), so the comparison with the Claude baseline describes the advisor's answers and the judge's
+verdicts and does not attribute a difference to the runtime.
+
+```bash
+# Wiring only, no spend:
+uv run --extra test python -m evals.advisor_acceptance --pg-url postgresql://postgres:<password>@127.0.0.1:<port>/postgres \
+  --claude ~/.local/bin/claude --dsh-agent evals/agents/dsh-deepseek.example.json --dsh-plumbing
+# What the DSH consult costs at the built-in prices (nothing runs); subtract the Worker's retry, which every group pays:
+uv run python -m evals.advisor_compare estimate --problems 1 --reps 1 --advisor-model deepseek-flash --judge-model deepseek-flash
+# The real-model run (a paid DeepSeek advisor and judge, and Claude for every other role):
+LOOPER_EVAL_API_KEY=... uv run --extra test python -m evals.advisor_acceptance --pg-url postgresql://postgres:<password>@127.0.0.1:<port>/postgres \
+  --claude ~/.local/bin/claude --dsh-agent evals/agents/dsh-deepseek.example.json --cases diagnose \
+  --total-cap-usd 3 --max-run-usd 1
+```
+
 ## Lark group chats (`evals/lark_group.py`)
 
 What a Lark group chat and a direct chat see of a task they ask for, on the real path: the same stand-in
