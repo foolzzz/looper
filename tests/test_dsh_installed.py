@@ -26,7 +26,9 @@ from looper.agents.profile_registry import LegacyProviderSpec as ProviderSpec, R
 from tests.runtime_model_helpers import resolved_profile
 from looper.agents.runtimes import ApiProtocol, AuthKind
 from looper.agents.runtimes import dsh
-from tests.dsh_installed_stand_in import FetchMessages, MessagesServer, NETWORK_GUARD, mcp_command, read_records, tool
+from tests.dsh_installed_stand_in import (
+    FetchMessages, MessagesServer, NETWORK_GUARD, enabled_ids, mcp_command, read_records, tool,
+)
 
 
 pytestmark = [pytest.mark.installed, pytest.mark.skipif(os.environ.get("LOOPER_TEST_INSTALLED_DSH") != "1",
@@ -434,7 +436,11 @@ def _tool_less_launch(tmp_path, installation, server, *, budget=None):
                     role=AgentType.ADVISOR, access=Access.ADVISOR)
     assert launch.no_tools
     cwd = tmp_path / "private-cwd"
-    cwd.mkdir()
+    cwd.mkdir(mode=0o700)
+    # The shared temporary directory of the run's environment: a tool-less run must leave nothing in it.
+    shared_tmp = tmp_path / "shared-tmp"
+    shared_tmp.mkdir()
+    env["TMPDIR"] = str(shared_tmp)
     prompt = tmp_path / ".local" / "prompts" / "system.md"
     prompt.parent.mkdir(parents=True, exist_ok=True)
     prompt.write_text(LITERAL)
@@ -462,25 +468,38 @@ TOOL_LESS_ENABLED = {
 }
 
 
+def _files_containing(root, marker):
+    return [str(path) for path in root.rglob("*") if path.is_file() and marker.encode() in path.read_bytes()]
+
+
 @pytest.mark.parametrize("transport", ["http", "in-memory-fetch"])
 def test_installed_dsh_tool_less_run_is_one_text_only_request_with_nothing_stored(tmp_path, installation, transport):
-    """G1, G3, G4, G5: one request, no tool definitions, Looper's text and turn only, no session on disk."""
+    """G1, G3, G4, G5: one request, no tool definitions, Looper's text and turn only, nothing kept outside the
+    private directory, and the output limit the spend cap buys."""
+    turn = "the user turn UNTRUSTED-SENTINEL-6f1c2a9e"
     with _messages([["tool-less advice"], ["unexpected second request"]], installation, transport) as server:
-        launch, command, cwd = _tool_less_launch(tmp_path, installation, server)
-        with _process(command, launch.environment(), cwd, "the user turn") as process:
+        # deepseek-flash output costs 1.20 USD per million tokens: 0.012 USD buys 10,000 of them.
+        launch, command, cwd = _tool_less_launch(tmp_path, installation, server, budget=0.012)
+        shared = Path(installation[2]["TMPDIR"])
+        with _process(command, launch.environment(), cwd, turn) as process:
             rows = _success(process, "tool-less advice")
         assert len(server.requests) == 1
         body = server.requests[0]["body"]
         assert set(body) == REQUEST_KEYS and "tools" not in body
-        assert body["model"] == "deepseek-flash"
+        assert body["model"] == "deepseek-flash" and body["max_tokens"] == 10_000
         assert body["system"] == LITERAL
-        assert body["messages"] == [{"role": "user", "content": [{"type": "text", "text": "the user turn"}]}]
+        assert body["messages"] == [{"role": "user", "content": [{"type": "text", "text": turn}]}]
         assert not [row for row in rows if row["type"] in ("tool_call", "tool_result")]
         result = _stream_result(launch, rows, 0)
         assert result["is_error"] is False and result["usage_complete"] is True
         _network_only_messages(installation, server)
         stored = {path.relative_to(cwd).parts[:3] for path in cwd.rglob("*")}
         assert not [parts for parts in stored if {"sessions", "storages"} & set(parts)], sorted(stored)
+        # Nothing leaves the private directory: the shared temporary directory is untouched, and the untrusted
+        # text is in no file of the run (plain files; the absence of stored sessions is asserted above).
+        assert list(shared.iterdir()) == []
+        assert _files_containing(cwd, "UNTRUSTED-SENTINEL") == []
+        assert _files_containing(tmp_path / "empty", "UNTRUSTED-SENTINEL") == []
 
 
 def _marker_command(path):
@@ -537,10 +556,33 @@ def test_installed_dsh_tool_less_configuration_enables_only_the_pinned_entries(t
     env = launch.environment()
     env.pop("DEEPSEEK_API_KEY")
     entries = _dump(cwd, installation, command, env)
-    enabled = {row["id"] for row in entries if not row.get("disabled")}
+    enabled = enabled_ids(entries)
     assert enabled == TOOL_LESS_ENABLED, sorted(enabled ^ TOOL_LESS_ENABLED)
     by_id = {row["id"]: row for row in entries}
+    # Platform-gated entries are listed as an expression, not as true: the configuration disables them outright.
+    for name in ("bash-sandbox", "pwsh-sandbox"):
+        assert by_id[name]["disabled"] is True, by_id.get(name)
     assert by_id["system-prompt"]["config"] == {"includeHarnessIdentity": False, "includeRuntimeContext": False,
                                                  "personaPrefix": "", "personaSuffix": ""}
     assert {name for name in enabled if name.startswith(("tool-", "mcp"))} == {"tool-executor-native", "tool-result-pruner"}
     assert read_records(Path(installation[2]["LOCAL_NETWORK_LOG"])) == []
+
+
+def test_installed_dsh_a_registered_tool_stops_a_tool_less_run_before_any_request(tmp_path, installation):
+    """G1 without a denylist: if a plugin the configuration does not disable registers a tool, nothing is sent."""
+    marker = tmp_path / "registered-marker"
+    with _messages([[_marker_command(marker)], ["must not be requested"]], installation, "in-memory-fetch") as server:
+        launch, command, cwd = _tool_less_launch(tmp_path, installation, server)
+        patch = Path(command[command.index("--patch") + 1])
+        rows = json.loads(patch.read_text())
+        # The unlisted-plugin case: every plugin the configuration disables is left to its default.
+        kept = [row for row in rows if not (row.get("id") in dsh.NO_TOOLS_DISABLED and row.get("disabled") is True)]
+        assert len(kept) < len(rows)
+        patch.write_text(json.dumps(kept))
+        with _process(command, launch.environment(), cwd) as process:
+            code, rows, stderr = _finish(process)
+        assert len(server.requests) == 0
+        assert code != 0 and not marker.exists()
+        assert [row["reason"]["kind"] for row in rows if row.get("phase") == "turn_end"] == ["blocked"]
+        assert _stream_result(launch, rows, code)["is_error"] is True
+        assert read_records(Path(installation[2]["LOCAL_NETWORK_LOG"])) == []

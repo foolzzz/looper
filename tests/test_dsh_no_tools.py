@@ -12,30 +12,44 @@ import asyncio
 import dataclasses
 import hashlib
 import json
-import shutil
+import re
 import sys
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 from types import SimpleNamespace
 
 import pytest
 
 from looper.agents.agent_settings import NO_HARNESS_ROLES, Access, AgentType, Launch
-from looper.agents.library import EMPTY_LIBRARY
+from looper import child_env
+from looper.agents.library import EMPTY_LIBRARY, AgentLibrary
 from looper.agents.runtimes import RuntimeUnsupported, dsh, dsh_runner
-from tests.test_dsh_runtime import _node, _run_launch
+from tests.dsh_installed_stand_in import enabled_ids
+from looper.agents.profile_registry import RuntimeSpec
+from tests.runtime_model_helpers import resolved_profile
+from tests.test_dsh_runtime import PROVIDER, _node, _run_launch
 
 LOOPER_TEXT = 'Looper literal {{unknown}} / {{ secrets }} 中文 ${value}'
 ROLES = [pytest.param(role, None if role is AgentType.PROCESSOR else Access.ADVISOR, id=role.value)
          for role in NO_HARNESS_ROLES]
 
 
-def _installation(tmp_path: Path, version: str | None = dsh.SUPPORTED_VERSION) -> str:
-    """A stand-in installation: an executable inside a package of the pinned version."""
+def _installation(tmp_path: Path, version: str | None = dsh.SUPPORTED_VERSION, *,
+                  dependencies: dict[str, str | None] | None = None) -> str:
+    """A stand-in installation: an executable inside a package of the pinned version, with the two packages the
+    tool-less configuration relies on (a dependency given as None is left out)."""
     root = tmp_path / "installation"
     (root / "bin").mkdir(parents=True, exist_ok=True)
     if version is not None:
         (root / "package.json").write_text(json.dumps({"name": "@deepseek-ai/dsh", "version": version}))
+    for name, wanted in {"dsh-base": dsh.SUPPORTED_VERSION, "dsh-headless": dsh.SUPPORTED_VERSION,
+                         **(dependencies or {})}.items():
+        package = root / "node_modules" / "@deepseek-ai" / name
+        package.mkdir(parents=True, exist_ok=True)
+        if wanted is not None:
+            (package / "package.json").write_text(json.dumps({
+                "name": f"@deepseek-ai/{name}", "version": wanted, "type": "module", "exports": "./runner.mjs"}))
     executable = root / "bin" / "dsh"
     executable.write_text("#!/bin/sh\nexit 0\n")
     executable.chmod(0o755)
@@ -60,7 +74,7 @@ def _prompt(tmp_path: Path, text: str = LOOPER_TEXT) -> Path:
 
 def _command(tmp_path: Path, launch: Launch, *, cwd: Path | None = None, runtime=None, **kwargs) -> list[str]:
     cwd = cwd if cwd is not None else tmp_path / "cwd"
-    cwd.mkdir(exist_ok=True)
+    cwd.mkdir(mode=0o700, exist_ok=True)
     runtime = runtime or dsh.DshRuntime()
     return runtime.run_command(_installation(tmp_path), cwd=cwd, prompt_file=_prompt(tmp_path), launch=launch,
                                **kwargs)
@@ -84,8 +98,8 @@ def test_g1_patch_disables_every_tool_surface_for_every_tool_less_role(tmp_path,
     assert required <= _disabled(rows)
     # A disabled plugin also carries no configuration that could be read as an enabled one.
     assert not [row for row in rows if row["id"] in required and "config" in row]
-    for name in ("tool-bash", "tool-fs", "tool-web", "tool-subagent", "tool-skill", "mcp-resources",
-                 "compaction-basic", "session-title"):
+    for name in ("tool-bash", "bash-sandbox", "pwsh-sandbox", "tool-fs", "tool-web", "tool-subagent", "tool-skill",
+                 "mcp-resources", "compaction-basic", "session-title"):
         assert name in _disabled(rows)
     system = [row for row in rows if row["id"] == "system-prompt"]
     assert system == [{"id": "system-prompt", "config": {
@@ -169,23 +183,22 @@ def test_g3_the_prompt_is_the_looper_text_with_no_runtime_notes_or_project_files
 
 def test_g3_the_bootstrap_registers_the_text_as_the_only_system_section(tmp_path):
     launch = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR)
+    executable = _installation(tmp_path)
     package = tmp_path / "installation" / "node_modules" / "@deepseek-ai" / "dsh-headless"
-    package.mkdir(parents=True)
-    (package / "package.json").write_text(json.dumps({"type": "module", "exports": "./runner.mjs"}))
     (package / "runner.mjs").write_text('''
 export const name = 'headless-runner';
 export const Config = {};
 export const inject = ['agents'];
 export function apply(ctx, config) { ctx.started++; return 'delegated'; }
 ''')
-    executable = _installation(tmp_path)
     home = dsh.write_home(tmp_path / "local", dsh._bootstrap_files(executable, LOOPER_TEXT, launch))
     done = _node(tmp_path, '''
 import assert from 'node:assert/strict';
 const plugin = await import(process.argv[2]);
 assert.deepEqual(plugin.inject, ['agents', 'systemPrompt', 'tools']);
 const guards = [], handlers = {}, sections = [];
-const ctx = {started: 0, tools: {guard: fn => guards.push(fn)}, on: (event, fn) => { handlers[event] = fn; },
+const visible = new Map();
+const ctx = {started: 0, tools: {guard: fn => guards.push(fn), view: () => ({visible})}, on: (event, fn) => { handlers[event] = fn; },
              systemPrompt: {section: section => sections.push(section)}};
 assert.equal(plugin.apply(ctx, {}), 'delegated');
 assert.equal(ctx.started, 1);
@@ -202,6 +215,10 @@ const next = () => { proceeded++; return 'next'; };
 assert.equal(await handlers['agent/pre-step']({step: 1}, next), 'next');
 assert.deepEqual(await handlers['agent/pre-step']({step: 2}, next), {kind: 'reject'});
 assert.equal(proceeded, 1);
+// A registered tool, whatever its name, stops the run before its request.
+visible.set('anything', {});
+assert.deepEqual(await handlers['agent/pre-step']({step: 1}, next), {kind: 'reject'});
+assert.equal(proceeded, 1);
 ''', dsh.bootstrap_entry(home)["name"], json.dumps(LOOPER_TEXT))
     assert done.returncode == 0, done.stderr
 
@@ -209,8 +226,6 @@ assert.equal(proceeded, 1);
 def test_g3_g6_the_bootstrap_refuses_mcp_servers_in_a_tool_less_run(tmp_path):
     executable = _installation(tmp_path)
     package = tmp_path / "installation" / "node_modules" / "@deepseek-ai" / "dsh-headless"
-    package.mkdir(parents=True)
-    (package / "package.json").write_text(json.dumps({"type": "module", "exports": "./runner.mjs"}))
     (package / "runner.mjs").write_text(
         "export const name = 'headless-runner', Config = {}, inject = [], apply = () => 0;")
     options = json.dumps({"executable": executable, "text": "x", "noTools": True,
@@ -232,6 +247,7 @@ def test_g4_the_owner_home_is_inside_the_private_working_directory(tmp_path):
     command = _command(tmp_path, launch, cwd=cwd)
     env = dict(item.split("=", 1) for item in command[1:command.index(_installation(tmp_path))])
     assert Path(env["DSH_HOME"]).parent == cwd.absolute() / ".dsh"
+    assert Path(env["TMPDIR"]) == cwd.absolute() / ".dsh" / "home" / ".tmp" and Path(env["TMPDIR"]).is_dir()
     assert {*dsh.NO_TOOLS_EPHEMERAL} <= _disabled(_rows(command))
     # Preparing the same directory again is allowed; anything else in it is not.
     _command(tmp_path, launch, cwd=cwd)
@@ -335,12 +351,124 @@ def test_a_tool_less_run_reports_complete_usage(tmp_path):
     assert done["usage_complete"] is True and done["is_error"] is False
 
 
-# Every other DSH launch is byte-identical to origin/main: the hashes were taken from it before this change.
+# The settings and provider variables that choose the program or the code it loads are refused.
+
+@pytest.mark.parametrize("name", ["PATH", "NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS", "LD_PRELOAD",
+                                  "DYLD_INSERT_LIBRARIES", "TMPDIR"])
+def test_g6_a_settings_variable_that_selects_the_program_or_its_code_is_refused(tmp_path, name):
+    launch = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR)
+    other = tmp_path / "other"
+    other.mkdir()
+    refused = replace(launch, settings=replace(launch.settings, env=((name, str(other)),)))
+    with pytest.raises(RuntimeUnsupported, match=name):
+        _command(tmp_path, refused)
+    with pytest.raises(RuntimeUnsupported, match=name):
+        refused.environment()
+    assert not (tmp_path / "cwd" / ".dsh").exists()
+    harmless = replace(launch, settings=replace(launch.settings, env=(("SOME_SETTING", "1"),)))
+    assert _command(tmp_path, harmless)[-2:] == ["--json", "-"]
+
+
+def test_g6_a_provider_variable_that_selects_the_program_is_refused(tmp_path):
+    base = _run_launch(tmp_path)
+    provider = replace(PROVIDER, env=(("PATH", str(tmp_path)),))
+    profile = resolved_profile("dsh-test", "DSH test", RuntimeSpec("dsh-test", "DSH", "dsh", "",
+                               base.runtime.capabilities), provider, "deepseek-flash", "high")
+    launch = Launch(replace(base.settings, profile=profile), EMPTY_LIBRARY, role=AgentType.ADVISOR,
+                    access=Access.ADVISOR)
+    assert dict(launch.profile.provider.env) == {"PATH": str(tmp_path)}
+    with pytest.raises(RuntimeUnsupported, match="PATH"):
+        _command(tmp_path, launch)
+
+
+def test_g6_the_checked_executable_is_the_one_in_the_argv_and_the_bootstrap(tmp_path):
+    launch = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR)
+    real = Path(_installation(tmp_path))
+    link = tmp_path / "linked-dsh"
+    link.symlink_to(real)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir(mode=0o700)
+    command = dsh.DshRuntime().run_command(str(link), cwd=cwd, prompt_file=_prompt(tmp_path), launch=launch)
+    program = next(item for item in command[1:] if "=" not in item)
+    assert program == str(real.resolve()) and Path(program).is_absolute()
+    bootstrap = Path(command[command.index("--patch") + 1]).with_name("looper-bootstrap.mjs")
+    assert json.dumps(program) in bootstrap.read_text() or str(real.resolve()) in bootstrap.read_text()
+
+
+@pytest.mark.parametrize("dependencies", [{"dsh-base": None}, {"dsh-headless": None},
+                                          {"dsh-base": "0.2.2-rc.4"}, {"dsh-headless": "0.2.2"}])
+def test_g6_the_packages_the_configuration_relies_on_must_be_the_pinned_version(tmp_path, dependencies):
+    launch = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR)
+    executable = _installation(tmp_path, dependencies=dependencies)
+    with pytest.raises(RuntimeUnsupported, match="dsh-base and dsh-headless"):
+        dsh.DshRuntime().run_command(executable, cwd=tmp_path / "cwd", prompt_file=_prompt(tmp_path), launch=launch)
+
+
+@pytest.mark.parametrize("role", [role for role in NO_HARNESS_ROLES if role is not AgentType.PROCESSOR])
+def test_g6_a_tool_less_role_never_gets_a_tool_bearing_launch(tmp_path, role):
+    base = _run_launch(tmp_path)
+    launch = Launch(base.settings, base.library, role=role, access=Access.FULL)
+    assert not launch.no_tools
+    with pytest.raises(RuntimeUnsupported, match=role.value):
+        dsh.DshRuntime().run_command(_installation(tmp_path), cwd=tmp_path, prompt_file=_prompt(tmp_path),
+                                     launch=launch)
+
+
+# A system temporary directory is usually reached through a link; the run uses the real directory.
+
+def test_g4_a_private_directory_reached_through_a_symlink_is_resolved_once(tmp_path):
+    launch = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR)
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    command = _command(tmp_path, launch, cwd=link)
+    env = dict(item.split("=", 1) for item in command[1:command.index(_installation(tmp_path))])
+    assert Path(env["DSH_HOME"]).parent == real.resolve() / ".dsh" and not Path(env["DSH_HOME"]).is_relative_to(link)
+    assert next(row for row in _rows(command) if row["id"] == "sandbox-policy")["config"]["workspaceRoot"] == str(
+        real.resolve())
+    assert not (real / "link").exists() and (real / ".dsh").is_dir()
+
+
+def test_g4_a_working_directory_others_can_enter_is_refused(tmp_path):
+    launch = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    with pytest.raises(RuntimeUnsupported, match="private"):
+        dsh.DshRuntime().run_command(_installation(tmp_path), cwd=shared, prompt_file=_prompt(tmp_path),
+                                     launch=launch)
+    assert not (shared / ".dsh").exists()
+
+
+# The accepted set of "disabled" values: only the boolean true disables a plugin; a platform-gated expression
+# is an enabled plugin on the platforms where it is true.
+
+def test_g1_a_disabled_value_other_than_true_counts_as_enabled():
+    entries = [{"id": "off", "disabled": True}, {"id": "on"}, {"id": "gated", "disabled": "!!js process.platform === 'win32'"},
+               {"id": "falsy", "disabled": False}, {"id": "text", "disabled": "true"}]
+    assert enabled_ids(entries) == {"on", "gated", "falsy", "text"}
+
+
+# Every other DSH launch is byte-identical to the previous release: the expected hashes were taken from main before
+# this change, from the same function (``golden_actual``) run against that tree.
 
 GOLDEN = {
     "worker": {
         "patch": "013b70a2eab350c70bb1cd0428d7d1b830fe510fa7fa4c04544015902f1d99bf",
         "bootstrap": "9ea7a7c32ffe3b20af97bc5952350d3aa5ac63ba03ca9ef1d6737b3596bdf9d7",
+        "argv": "ff833491225e9243d86c0850958380e461a51b72dec40e415a82ee013e1acad0",
+        "env": "d06a348e70e7c6bc257635c8223a5d689361f6bdd3a93ff0ff64342c71fb32af",
+        "record": "1e47386138cbc7f5d1fc742faddb13869705e0fd71b0b52a7d314c4ad6c6a567",
+        "blocks": "e9803cfa5800c9b7b87a410c34aff7c743c6c57b3322d27d18c2dbed85860322",
+        "runner_record": "c4a42847ff21416e27da34ec045fa33268d2f5c86251adab328ff5885412fc3a",
+        "runner_blocks": "9515a54f8b279ff5cabb6220479ec651e69a4b738eaaec4ca2b07351dee18793",
+    },
+    "worker_without_bridge": {
+        "patch": "013b70a2eab350c70bb1cd0428d7d1b830fe510fa7fa4c04544015902f1d99bf",
+        "bootstrap": "6b3cd272e9ed8dd68ddc691f1eb76f5370a8dabdfa835bf865988b1a7d620c39",
+        "argv": "ff833491225e9243d86c0850958380e461a51b72dec40e415a82ee013e1acad0",
+        "env": "90fd8803f6b7e633129b71a577a2d2ed4b057e1408939732308612828f11dc97",
         "record": "1e47386138cbc7f5d1fc742faddb13869705e0fd71b0b52a7d314c4ad6c6a567",
         "blocks": "e9803cfa5800c9b7b87a410c34aff7c743c6c57b3322d27d18c2dbed85860322",
         "runner_record": "c4a42847ff21416e27da34ec045fa33268d2f5c86251adab328ff5885412fc3a",
@@ -349,6 +477,8 @@ GOLDEN = {
     "consult": {
         "patch": "421685770eb211cf1d2b229fc43fc36d114f53d8871d177a93c1f508ad97de44",
         "bootstrap": "1fcc89ebefe9cc2b0b924c269e0bc6fb93712033513da9e90b7cca74298bfcc7",
+        "argv": "ff833491225e9243d86c0850958380e461a51b72dec40e415a82ee013e1acad0",
+        "env": "90fd8803f6b7e633129b71a577a2d2ed4b057e1408939732308612828f11dc97",
         "record": "c52bc2d745fca152cae5ab326750651efcdc188464977d4224f2939cd0b5b297",
         "blocks": "e9803cfa5800c9b7b87a410c34aff7c743c6c57b3322d27d18c2dbed85860322",
         "runner_record": "c4a42847ff21416e27da34ec045fa33268d2f5c86251adab328ff5885412fc3a",
@@ -361,32 +491,50 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-@pytest.mark.parametrize("name", ["worker", "consult"])
-def test_existing_launches_are_byte_identical_to_the_previous_release(tmp_path, name):
-    cwd = tmp_path / "cwd"
+def golden_actual(tmp_path: Path, name: str) -> dict[str, str]:
+    base = tmp_path.resolve()
+    cwd = base / "cwd"
     cwd.mkdir()
-    executable = tmp_path / "dsh"
+    executable = base / "dsh"
     executable.write_text("#!/bin/sh\n")
     executable.chmod(0o755)
-    worker = _run_launch(tmp_path)
-    launch = worker if name == "worker" else Launch(worker.settings, EMPTY_LIBRARY, role=AgentType.WORKER,
-                                                    access=Access.CONSULT)
-    assert not launch.no_tools
-    bootstrap = dsh._bootstrap_files(str(executable), "Looper {{literal}} 中文", launch)["looper-bootstrap.mjs"]
-    bootstrap = (bootstrap.replace(str(executable.resolve()), "<EXE>").replace(sys.executable, "<PYTHON>")
-                 .replace(Path(dsh.__file__).with_name("dsh_bootstrap.mjs").resolve().as_uri(), "<MODULE>"))
-    runner = _runner()
+    worker = _run_launch(base)
+    launch = {
+        "worker": worker,
+        "worker_without_bridge": Launch(worker.settings, AgentLibrary(role="worker"), role=AgentType.WORKER),
+        "consult": Launch(worker.settings, EMPTY_LIBRARY, role=AgentType.WORKER, access=Access.CONSULT),
+    }[name]
+
+    def normal(text: str) -> str:
+        text = text.replace(str(base), "<TMP>").replace(sys.executable, "<PYTHON>")
+        text = text.replace(Path(dsh.__file__).with_name("dsh_bootstrap.mjs").resolve().as_uri(), "<MODULE>")
+        return re.sub(r"configs/[0-9a-f]{64}", "configs/<H>", text)
 
     def blocks(runtime):
         return _sha(json.dumps([list(dataclasses.astuple(block)) for block in
                                 runtime.prompt_blocks(launch, "Looper {{literal}}", cwd=cwd)], ensure_ascii=False))
 
-    actual = {
+    prompt = base / ".local" / "prompts" / "system.md"
+    prompt.parent.mkdir(parents=True)
+    prompt.write_text("Looper {{literal}} 中文")
+    runner = _runner()
+    with mock.patch.object(child_env, "inherited", lambda: {"PATH": "/usr/bin"}):
+        argv = launch.runtime.run_command(str(executable), cwd=cwd, prompt_file=prompt, launch=launch,
+                                          session_dir=base / "owner")
+        environment = launch.environment()
+    bootstrap = dsh._bootstrap_files(str(executable), "Looper {{literal}} 中文", launch)["looper-bootstrap.mjs"]
+    return {
         "patch": _sha(json.dumps(dsh._launch_patch(launch, "/work/cwd"), ensure_ascii=False)),
-        "bootstrap": _sha(bootstrap),
+        "bootstrap": _sha(normal(bootstrap.replace(str(executable.resolve()), "<EXE>"))),
+        "argv": _sha(normal(json.dumps(argv, ensure_ascii=False))),
+        "env": _sha(normal(json.dumps(environment, sort_keys=True, ensure_ascii=False))),
         "record": _sha(json.dumps(launch.runtime.launch_record(launch), sort_keys=True)),
         "blocks": blocks(launch.runtime),
         "runner_record": _sha(json.dumps(runner.launch_record(launch), sort_keys=True)),
         "runner_blocks": blocks(runner),
     }
-    assert actual == GOLDEN[name]
+
+
+@pytest.mark.parametrize("name", ["worker", "worker_without_bridge", "consult"])
+def test_existing_launches_are_byte_identical_to_the_previous_release(tmp_path, name):
+    assert golden_actual(tmp_path, name) == GOLDEN[name]
