@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
 // The required runner is the single startup boundary for Looper's contributions.
-export async function createBootstrap({ executable, text, mcp = [], readOnly = false, omissions = [], noTools = false }) {
+export async function createBootstrap({ executable, text, mcp = [], readOnly = false, omissions = [], noTools = false, messagesUrl, model, requestKeys = [] }) {
   const require = createRequire(realpathSync(executable));
   const load = name => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href);
   const runner = await load('dsh-headless');
@@ -15,6 +15,34 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
     // A tool-less run: no MCP client, every execution refused, one model request, and Looper's text as the
     // only system section. A launch that still carries a server is a bug upstream: refuse it, never ignore it.
     if (mcp.length) throw new Error('A tool-less DSH run cannot have MCP servers');
+    // The second, version-independent gate: whatever the installed plugins register, the one request that leaves is
+    // checked here, where it is sent. Its destination is the configured Messages endpoint, its body has only the
+    // fields of the audited set (so never `tools`), and it is the first and only one. Each request that passes is
+    // reported as one record of the output stream; the Python side requires exactly that one.
+    if (typeof messagesUrl !== 'string' || typeof model !== 'string' || !Array.isArray(requestKeys)) {
+      throw new Error('A tool-less DSH run needs its request gate');
+    }
+    const allowed = new Set(requestKeys);
+    const send = globalThis.fetch;
+    let sent = 0;
+    globalThis.fetch = async function gatedFetch(input, init) {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : undefined;
+      if (url !== messagesUrl) throw new Error('LOOPER_NO_TOOLS: a request to anything but the configured Messages endpoint');
+      let body;
+      try { body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined; } catch { body = undefined; }
+      if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+        throw new Error('LOOPER_NO_TOOLS: a request body that is not one JSON object');
+      }
+      const keys = Object.keys(body).sort();
+      const extra = keys.filter(key => !allowed.has(key));
+      if (extra.length) throw new Error(`LOOPER_NO_TOOLS: a request with fields outside the allowed set: ${extra.join(', ')}`);
+      if (body.model !== model) throw new Error('LOOPER_NO_TOOLS: a request for another model than the configured one');
+      if (sent > 0) throw new Error('LOOPER_NO_TOOLS: a second request');
+      sent += 1;
+      process.stdout.write(`${JSON.stringify({ type: 'looper_request_audit', seq: sent,
+        path: new URL(url).pathname, keys, model: body.model })}\n`);
+      return send.call(globalThis, input, init);
+    };
     return {
       name: runner.name,
       Config: runner.Config,
