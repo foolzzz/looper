@@ -373,3 +373,38 @@ def test_an_address_with_a_zone_id_is_refused_at_launch(tmp_path):
     profile = replace(launch.profile, resolved_model=replace(launch.profile.resolved_model, endpoint=provider))
     with pytest.raises(RuntimeUnsupported, match="zone id"):
         dsh._connect_places(replace(launch, settings=replace(launch.settings, profile=profile)))
+
+
+def test_startup_without_dsh_installed_registers_nothing_for_it_and_changes_no_row(monkeypatch, tmp_path):
+    """No dsh on PATH and no stored row: startup registers the runtimes it finds, adds no rt-dsh row and does not
+    fail; an unsupported stored row keeps its empty capabilities."""
+    from looper.agents.profile_registry import register_found_runtimes
+    from tests.db_support import run_db
+
+    async def test(pool):
+        monkeypatch.setenv("PATH", str(tmp_path))
+        assert "DSH" not in await register_found_runtimes()
+        assert await pool.fetchval("SELECT count(*) FROM agent_runtimes WHERE type = 'dsh'") == 0
+        await pool.execute("INSERT INTO agent_runtimes (id, name, type, version, capabilities, probe_error, builtin) "
+                           "VALUES ('rt-dsh', 'DSH', 'dsh', '0.1.0', '{}', 'Unsupported DSH version', true)")
+        await register_found_runtimes()
+        row = await pool.fetchrow("SELECT version, capabilities, probe_error FROM agent_runtimes WHERE id = 'rt-dsh'")
+        assert (row["version"], list(row["capabilities"]), row["probe_error"]) == ("0.1.0", [], "Unsupported DSH version")
+
+    run_db(test, monkeypatch)
+
+
+def test_startup_registration_does_not_need_a_dsh_adapter(monkeypatch):
+    """A registry of adapters without DSH (a test's, or a build without it) is not an error."""
+    import asyncio
+    from unittest import mock
+
+    from looper.agents import profile_registry
+    from looper.db import profile_registry as db
+
+    only = {name: found for name, found in profile_registry.runtimes.ADAPTERS.items() if name != "dsh"}
+    monkeypatch.setattr(profile_registry.runtimes, "ADAPTERS", only)
+    monkeypatch.setattr(db, "refresh_builtin_capabilities", mock.AsyncMock())
+    monkeypatch.setattr(db, "get_runtime", mock.AsyncMock(side_effect=AssertionError("DSH row read")))
+    monkeypatch.setattr(profile_registry, "_detected_runtime", mock.AsyncMock(return_value=None))
+    assert asyncio.run(profile_registry.register_found_runtimes()) == []

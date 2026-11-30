@@ -1380,8 +1380,8 @@ async def register_found_runtimes() -> list[str]:
         await db.refresh_builtin_capabilities(builtin_runtime_id(owned), sorted(c.value for c in owned.capabilities))
     # DSH's depend on the installed version: refresh them only for a row probed at the version they are verified for
     # (an unsupported one keeps its empty capabilities until it is probed again).
-    dsh = runtimes.adapter("dsh")
-    stored = await db.get_runtime(builtin_runtime_id(dsh))
+    dsh = runtimes.ADAPTERS.get("dsh")
+    stored = await db.get_runtime(builtin_runtime_id(dsh)) if dsh is not None else None
     if stored is not None and (found := dsh.capabilities_for(stored["version"])):
         await db.refresh_builtin_capabilities(builtin_runtime_id(dsh), sorted(c.value for c in found))
     pairs = [(adapter, launcher) for adapter in runtimes.ADAPTERS.values()
