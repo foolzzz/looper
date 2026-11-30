@@ -30,13 +30,13 @@ ROUTE = LlmrecRoute("abcdefghijklmnopqrstuv", "http://127.0.0.1:12345/r/abcdefgh
 UNRECORDED = ("codex", "omp", "pi", "pi-runner", "dsh", "dsh-runner")
 
 
-def launch_for(case, monkeypatch, *, role=AgentType.MANAGER, base_url=UPSTREAM):
+def launch_for(case, monkeypatch, *, role=AgentType.MANAGER, base_url=UPSTREAM, protocol=None):
     runtime = {"codex": CodexRuntime, "omp": OmpRuntime, "pi": PiRuntime, "dsh": DshRuntime,
                "api": ApiRuntime, "pi-runner": lambda: PiRunnerRuntime(None, pi=None),
                "dsh-runner": lambda: DshRunnerRuntime(None, dsh=None)}[case]()
     monkeypatch.setitem(runtimes.ADAPTERS, runtime.type, runtime)
     model = "deepseek-flash" if case.startswith("dsh") else "test-model"
-    api = ApiProtocol.ANTHROPIC_MESSAGES if case.startswith("dsh") else ApiProtocol.OPENAI_RESPONSES
+    api = protocol or (ApiProtocol.ANTHROPIC_MESSAGES if case.startswith("dsh") else ApiProtocol.OPENAI_RESPONSES)
     provider = LegacyProviderSpec("test-provider", "Test provider", AuthKind.API_KEY, frozenset({api}),
                                   base_url=base_url, api_key="test-model-key",
                                   catalog=(CatalogModel(model, context_window=128000),))
@@ -106,6 +106,22 @@ def test_api_routed_environment_keeps_the_binding(tmp_path, monkeypatch):
     for name in ("NO_PROXY", "no_proxy"):
         assert "127.0.0.1" in routed.environment()[name].split(",")
     assert "LOOPER_LLMREC_BASE_URL" not in launch.environment()
+
+
+@pytest.mark.parametrize("base_url", ["https://model.example.invalid/v1", "https://model.example.invalid/v1/",
+                                      "https://model.example.invalid", "https://gw.example/anthropic"])
+def test_api_messages_records_against_the_endpoint_root(base_url, monkeypatch):
+    # The runtime appends /v1/messages to the recording route, and the proxy appends that to the upstream, so the
+    # upstream is the root: a /v1 base must not reach the provider as /v1/v1/messages.
+    launch = launch_for("api", monkeypatch, base_url=base_url, protocol=ApiProtocol.ANTHROPIC_MESSAGES)
+    assert launch.runtime.llmrec_upstream(launch) == base_url.rstrip("/").removesuffix("/v1")
+
+
+@pytest.mark.parametrize("base_url", ["https://model.example.invalid/v1", "https://model.example.invalid/v1/",
+                                      "https://model.example.invalid"])
+def test_api_openai_recording_upstream_keeps_the_saved_base_url(base_url, monkeypatch):
+    launch = launch_for("api", monkeypatch, base_url=base_url)
+    assert launch.runtime.llmrec_upstream(launch) == base_url
 
 
 @pytest.mark.parametrize("runtime_type,oauth,launcher,detail", [
