@@ -6,6 +6,7 @@ import asyncio
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -15,6 +16,7 @@ import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
@@ -56,6 +58,27 @@ HOME_LAYOUT_ID = "dsh-home/v1"
 SUPPORTED_VERSION = "0.2.2-rc.5"
 READ_ONLY_DENIAL = "Error: LOOPER_READ_ONLY: tool is not allowed in a read-only run"
 _PROBE_TIMEOUT_SEC = 10.0
+_PACKAGE = "@deepseek-ai/dsh"
+# A tool-less launch (``Launch.no_tools``) is configured for exactly this version: the plugin ids below are its.
+# Every model-facing tool package of the headless composition, then the services and out-of-band model calls behind
+# them (compaction, titles, goals, subagents, web). The model cannot reach what no plugin registers.
+NO_TOOLS_DISABLED = (
+    "tool-bash", "tool-pwsh", "bash-sandbox", "pwsh-sandbox", "tool-jobs", "tool-fs", "tool-fs-search", "tool-skill", "tool-working-directory",
+    "tool-agent-team", "tool-subagent", "tool-subagent-fork", "tool-subagent-control", "tool-workflow",
+    "tool-todo", "tool-goal", "tool-web", "mcp-resources", "plan-mode",
+    "skill", "skill-filesystem", "subagent", "agent-team", "subagent-spawn-in-process", "subagent-fork-in-process",
+    "workflow-ptc", "ptc-runtime", "web", "web-search-deepseek", "web-deepseek-api", "web-fetch-http",
+    "compaction-basic", "command-compact", "goal", "goal-round-driver", "command-goal", "session-title",
+    "repeat-tool-reminder",
+)
+# Nothing of the run is persisted: no session log, checkpoint or projection cache, and no working-directory block
+# in the user turn. DSH's own request retry goes too: a rate limit is Looper's to retry, not six requests.
+NO_TOOLS_EPHEMERAL = ("session-persistence-jsonl", "session-checkpoint-policy", "session-projection-cache",
+                      "working-directory", "llm-retry")
+# Configuration of plugins the tool-less launch disables: dropped, so a disabled plugin has no enabled-looking row.
+_NO_TOOLS_DROPPED_CONFIG = frozenset({"compaction-basic", "tool-web", "skill-filesystem"})
+DSH_MAX_OUTPUT_TOKENS = 256_000  # DSH's own per-request output default
+NO_TOOLS_MIN_OUTPUT_TOKENS = 1024
 # The private paths and provider overlay are authoritative, even over explicit settings/provider env.
 _DIRECTORY_VARS = frozenset({
     "HOME", *child_env.RUNTIMES,
@@ -86,7 +109,8 @@ class DshStream:
     session_id: str | None = None
     process: asyncio.subprocess.Process | None = field(default=None, repr=False)
     require_session: bool = False
-    root_only: bool = False  # Only for a consult launched with auxiliary model calls disabled.
+    root_only: bool = False  # Only for a consult or tool-less run launched with auxiliary model calls disabled.
+    no_tools: bool = False  # A tool-less run: any tool call is an error, whatever the configuration did.
     usage: Usage = field(default_factory=Usage, init=False)
     _steps: set[tuple[int, int]] = field(default_factory=set, init=False)
     _open_steps: set[tuple[int, int] | None] = field(default_factory=set, init=False)
@@ -196,7 +220,7 @@ class DshStream:
         self._root_usage_complete = self._root_usage_complete and complete
         self.usage = self.usage.plus(tokens)
         # Ordinary runs may also spend on compaction, children and search. Only a tool-free
-        # consult whose launch disables those paths can treat complete root usage as its total.
+        # consult or tool-less run whose launch disables those paths can treat complete root usage as its total.
         return [usage_event(self.model, tokens, **self._base(), turn=raw.get("turn"), step=raw.get("step"),
                             raw_usage=reported, usage_complete=self.root_only and complete, root_usage_complete=complete,
                             cost_basis="observed", **({"truncated": True} if raw.get("truncated") is True else {}))]
@@ -243,6 +267,8 @@ class DshStream:
                      "model": self.model, "cwd": raw.get("cwd")}]
         if kind in ("text", "thinking") and isinstance(raw.get("text"), str):
             return self._assistant({"type": kind, "thinking" if kind == "thinking" else "text": raw["text"]}, flags)
+        if kind == "tool_call" and self.no_tools:
+            self._error("DSH reported a tool call in a tool-less run")
         if kind == "tool_call" and isinstance(raw.get("callId"), str) and isinstance(raw.get("tool"), str):
             if "input" in raw or flags:
                 self._tool_calls[raw["callId"]] = {"tool_name": raw["tool"], "tool_use_id": raw["callId"],
@@ -369,6 +395,19 @@ class DshRuntime(RuntimeAdapter):
 
     def run_command(self, executable: str, *, cwd: str | Path, prompt_file: Path, launch: Launch,
                     max_turns: int = 0, session_dir: Path | None = None) -> list[str]:
+        if launch.no_tools:
+            # The run's home lives inside its private working directory, which its caller removes; no session
+            # directory is kept. Every check precedes any file this launch writes.
+            if session_dir is not None:
+                raise RuntimeUnsupported("a tool-less DSH run keeps no session directory")
+            _require_tool_less_environment(launch)
+            # Resolve the executable once: the version checked, the bootstrap anchor and the argv are this one file,
+            # never a name another PATH could resolve differently.
+            anchor = _require_supported_installation(executable)
+            cwd = _private_workspace(cwd)
+            directory = cwd / _WORKSPACE_HOME
+            return self._command(str(anchor), cwd=cwd, prompt_file=prompt_file, launch=launch,
+                                 owner=str(directory), directory=directory)
         owner = str(Path(session_dir).absolute()) if session_dir is not None else uuid4().hex
         return self._command(executable, cwd=cwd, prompt_file=prompt_file, launch=launch, owner=owner,
                              directory=session_dir)
@@ -378,6 +417,10 @@ class DshRuntime(RuntimeAdapter):
         self.bind_provider(launch.profile.provider, launch.model, launch.effort)
         if launch.read_only and launch.read_only_mode is ReadOnly.CHECK:
             raise RuntimeUnsupported("DSH read-only runs require the execution guard")
+        _require_role_matches_tools(launch)
+        if launch.no_tools and not Path(owner).is_relative_to(Path(cwd).absolute() / _WORKSPACE_HOME):
+            # Only run_command prepares a tool-less launch; a resident or consult path has no such home.
+            raise RuntimeUnsupported("a tool-less DSH run is launched only as a one-shot run")
         local = Path(prompt_file).absolute().parent.parent
         text = _prompt_text(Path(prompt_file).read_text(encoding="utf-8"), launch, cwd=cwd)
         files = _bootstrap_files(executable, text, launch)
@@ -396,7 +439,8 @@ class DshRuntime(RuntimeAdapter):
         home = write_home(local, {**files, "looper.yml": patch_text,
                                  "launch-record.json": json.dumps(record, ensure_ascii=False)}, owner=owner,
                           directory=directory)
-        return ["env", *(f"{name}={value}" for name, value in home.paths.items()), executable,
+        paths = {**home.paths, **({"TMPDIR": _private_tmp(home)} if launch.no_tools else {})}
+        return ["env", *(f"{name}={value}" for name, value in paths.items()), executable,
                 *self.launch_args(launch), "--patch", str(home.config / "looper.yml"), "--json", "-"]
 
     def kept_session_dir(self, command: Sequence[str]) -> Path | None:
@@ -430,7 +474,7 @@ class DshRuntime(RuntimeAdapter):
     def consult_command(self, executable: str, *, cwd: str | Path, prompt_file: Path, launch: Launch,
                         session_id: str, session_dir: Path | None, fork_dir: Path, max_turns: int = 0) -> list[str]:
         """Adopt the ended root Session only inside an opaque copy; never rewrite its id or durable log."""
-        if not launch.consult or not launch.read_only:
+        if launch.no_tools or not launch.consult or not launch.read_only:
             raise RuntimeUnsupported("DSH session consult requires a read-only consult launch")
         if not session_id or session_dir is None:
             raise RuntimeUnsupported("the run kept no DSH snapshot to resume")
@@ -496,7 +540,8 @@ class DshRuntime(RuntimeAdapter):
                       ) -> AsyncIterator[dict[str, Any]]:
         assert process.stdout is not None
         return DshStream(model=model, process=process, require_session=True,
-                         root_only=launch is not None and _root_only_consult(launch)).events(process.stdout)
+                         root_only=launch is not None and _root_only(launch),
+                         no_tools=launch is not None and launch.no_tools).events(process.stdout)
 
     def tool_summary(self, tool_name: str, tool_input: dict[str, Any]) -> str:
         # Headless may report malformed tool input as a string; never let activity rendering kill the run.
@@ -550,8 +595,14 @@ class DshRuntime(RuntimeAdapter):
         return _web_search(launch)
 
     def launch_record(self, launch: Launch) -> dict[str, Any]:
-        mcp = mcp_config(launch.library, role=launch.role.value if launch.role else None,
-                         read_only=launch.read_only, consult=launch.consult or launch.explore)
+        if launch.no_tools:
+            return {"model": launch.model,
+                    "runtime_limits": {"max_turns": "one model request: a second step is rejected before it is sent"},
+                    "usage_complete": True, "cost_basis": "observed", "isolation": HOME_LAYOUT_ID,
+                    "system_prompt_mode": "replace", "web_search": False,
+                    "usage_limits": "Tool-less run: one root step, no auxiliary model calls",
+                    "runtime_catalog": {"runtime": self.type, "skill_dirs": [], "loaded": [], "skipped": []}}
+        mcp = _mcp(launch)
         catalog = materialize(launch.library, launch.profile.runtime.executable or self.default_executable)
         # The configured model, kept verbatim: the patch carries only the normalized API model, and usage is priced
         # by the configured one (``deepseek-v4-pro[1m]`` can cost differently from ``deepseek-v4-pro``).
@@ -566,6 +617,9 @@ class DshRuntime(RuntimeAdapter):
                                     "skipped": [*catalog.skipped, *(mcp.omissions if mcp else ())]}}
 
     def prompt_blocks(self, launch: Launch, looper_prompt: str, *, cwd: str | Path | None = None) -> list[PromptBlock]:
+        if launch.no_tools:
+            return [PromptBlock("Looper instructions", "looper", looper_prompt,
+                                "the complete system prompt: DSH adds no section of its own")]
         return [PromptBlock("Default prompt", "runtime", None, "DSH's default prompt (not shown; append only)"),
                 PromptBlock("Looper instructions", "looper", _prompt_text(looper_prompt, launch, cwd=cwd),
                             "literal system prompt section (order 20000)")]
@@ -695,7 +749,7 @@ class DshChannel:
 
     def __init__(self, runtime: DshRuntime, process: asyncio.subprocess.Process, *, launch: Launch) -> None:
         self._runtime, self._process = runtime, process
-        self._stream = DshStream(model=launch.model, root_only=_root_only_consult(launch))
+        self._stream = DshStream(model=launch.model, root_only=_root_only(launch), no_tools=launch.no_tools)
         self._spend = RunSpend(launch.price, launch.model, launch.max_budget_usd)
         self._session_lock = None
 
@@ -781,13 +835,142 @@ def _root_only_consult(launch: Launch) -> bool:
     return (launch.consult or launch.explore) and launch.library == EMPTY_LIBRARY
 
 
+def _root_only(launch: Launch) -> bool:
+    """Whether the root steps are the run's whole bill: no compaction, child or search model call can happen."""
+    return launch.no_tools or _root_only_consult(launch)
+
+
+def _mcp(launch: Launch) -> DshMcpConfig | None:
+    """The run's MCP configuration; a tool-less run has none, whatever its library holds."""
+    if launch.no_tools:
+        return DshMcpConfig((), {})
+    return mcp_config(launch.library, role=launch.role.value if launch.role else None,
+                      read_only=launch.read_only, consult=launch.consult or launch.explore)
+
+
+_WORKSPACE_HOME = ".dsh"
+
+
+def _workspace_refusal(chain: Sequence[tuple[Path, int, int]], uid: int) -> str | None:
+    """Why a directory chain (the filesystem root first, the working directory last, each as path, owner and mode)
+    cannot hold a private tool-less run, or None. The leaf must be the user's and closed to everyone else. Every
+    ancestor must belong to root or the user and must not be writable by others, because whoever can write a parent
+    can swap the leaf for a link after it was checked. A sticky directory (a system temporary directory) is allowed
+    only when the entry just below it is the user's: stickiness stops others renaming or removing that entry."""
+    *parents, (leaf, leaf_uid, leaf_mode) = chain
+    if leaf_uid != uid or leaf_mode & 0o077:
+        return f"{leaf} is not private to this user"
+    for index, (path, owner, mode) in enumerate(parents):
+        if owner not in (0, uid):
+            return f"{path} belongs to another user"
+        if mode & 0o022:
+            below = chain[index + 1][1]
+            if not (mode & stat.S_ISVTX and below == uid):
+                return f"{path} can be changed by other users"
+    return None
+
+
+def _private_workspace(cwd: str | Path) -> Path:
+    """The tool-less run's working directory, resolved once and private (``_workspace_refusal``), holding nothing
+    but this run's home. Everything later uses the resolved path, so a symlinked spelling of a private directory (a
+    system temporary root often is one) works and a path through a link another user controls does not."""
+    try:
+        root = Path(cwd).resolve(strict=True)
+        chain = [(path, (info := path.stat()).st_uid, info.st_mode) for path in (*reversed(root.parents), root)]
+    except OSError:
+        raise RuntimeUnsupported("a tool-less DSH run needs its own private working directory") from None
+    if not stat.S_ISDIR(chain[-1][2]):
+        raise RuntimeUnsupported("a tool-less DSH run needs its own private working directory")
+    if reason := _workspace_refusal(chain, os.getuid()):
+        raise RuntimeUnsupported(f"a tool-less DSH run needs its own private working directory: {reason}")
+    if any(entry.name != _WORKSPACE_HOME for entry in root.iterdir()):
+        raise RuntimeUnsupported("a tool-less DSH run needs an empty private working directory")
+    return root
+
+
+def _private_tmp(home: DshHome) -> str:
+    """A temporary directory inside the run's home: DSH's spill storage would otherwise create one in the shared
+    system temporary directory, outside what Looper removes."""
+    path = home.root / "home" / ".tmp"
+    _private_dir(path, root=home.root)
+    return str(path)
+
+
+# A tool-less launch takes from its settings and its provider only these variables: locale and time zone and colour
+# (how text is rendered, never what runs or loads), and the web-search switch DSH launches already read, which a
+# tool-less run forces off. Everything else is refused by name: a variable that selects a program, a library path, a
+# crypto configuration, a certificate store or a proxy changes what the checked installation does, and the
+# installation's own environment (the service process's, which includes any proxy it sets) stays the operator's.
+_TOOL_LESS_ENV = frozenset({"LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TZ", "NO_COLOR", "DSH_ALLOW_WEB_SEARCH"})
+
+
+def _require_tool_less_environment(launch: Launch) -> None:
+    names = {*(name for name, _ in launch.env), *dict(launch.profile.provider.env)}
+    refused = sorted(names - _TOOL_LESS_ENV)
+    if refused:
+        raise RuntimeUnsupported("a tool-less DSH run takes only these settings and provider variables: "
+                                 f"{', '.join(sorted(_TOOL_LESS_ENV))}; refused: {', '.join(refused)}")
+
+
+def _require_role_matches_tools(launch: Launch) -> None:
+    """A role that reads other people's content never gets a tool-bearing DSH launch, whatever its access level."""
+    from ..agent_settings import NO_HARNESS_ROLES
+
+    if launch.role in NO_HARNESS_ROLES and not launch.no_tools:
+        raise RuntimeUnsupported(f"the {launch.role.value} role runs only without tools")
+
+
+def _require_supported_installation(executable: str) -> Path:
+    """The one resolved executable of a tool-less launch, or a refusal unless it is provably the pinned version
+    (the tool-less plugin list is that version's), with the packages the configuration relies on.
+
+    Unlike the runner's gate, a missing or unreadable package is a refusal here, never a skip."""
+    try:
+        anchor = Path(shutil.which(executable) or executable).resolve(strict=True)
+    except OSError:
+        raise RuntimeUnsupported("a tool-less DSH run requires an installed DSH executable") from None
+    refusal = RuntimeUnsupported(f"a tool-less DSH run requires {_PACKAGE} {SUPPORTED_VERSION} and its "
+                                 "dsh-base and dsh-headless packages")
+
+    def version(root: Path, name: str) -> Any:
+        try:
+            data = json.loads((root / "package.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data.get("version") if isinstance(data, dict) and data.get("name") == name else None
+
+    root = anchor.parent
+    for _depth in range(9):
+        if version(root, _PACKAGE) is not None:
+            break
+        if root.parent == root:
+            raise refusal
+        root = root.parent
+    else:
+        raise refusal
+    if version(root, _PACKAGE) != SUPPORTED_VERSION:
+        raise refusal
+    for name in ("dsh-base", "dsh-headless"):
+        package = f"@deepseek-ai/{name}"
+        for base in (root, *root.parents):
+            if (found := version(base / "node_modules" / package, package)) is not None:
+                if found != SUPPORTED_VERSION:
+                    raise refusal
+                break
+        else:
+            raise refusal
+    return anchor
+
+
 def _launch_patch(launch: Launch, cwd: str | Path) -> list[dict[str, Any]]:
     """Complete 0.2.2 configs: a patch replaces each config, rather than merging its fields."""
     policy = validate_provider(launch.profile.provider, launch.model, launch.effort)
     search = _web_search(launch) and not _root_only_consult(launch)
     # Without a saved window DSH assumes 1,000,000 tokens, too large for many gateway models.
     window = launch.settings.resolved_model.model.context_window
-    catalog = materialize(launch.library, launch.profile.runtime.executable or "dsh")
+    # A tool-less run installs no skill.
+    catalog = (DshCatalog() if launch.no_tools
+               else materialize(launch.library, launch.profile.runtime.executable or "dsh"))
     disabled = ("hmr", "settings", "config-editor", "plugin-manager", "tool-plugin-manager", "credentials",
                 "authorization", "deepseek-account", "llm-deepseek-account", "llm-pi-ai", "otel",
                 "session-log-deepseek", "plugin-package-inventory-deepseek", "session-title-llm", "agent-instructions")
@@ -806,7 +989,7 @@ def _launch_patch(launch: Launch, cwd: str | Path) -> list[dict[str, Any]]:
                              "maxOverflowRetries": 1, "summarizationProvider": policy.route,
                              "summarizationModel": policy.model, "modelPolicies": []},
     }
-    return [*({"id": name, "disabled": True} for name in disabled),
+    rows = [*({"id": name, "disabled": True} for name in disabled),
             *({"id": name, "config": value} for name, value in config.items()),
             {"id": "session-telemetry-otel", "disabled": True},
             *({"id": name, "disabled": not search} for name in ("web-search-deepseek", "web-deepseek-api")),
@@ -814,6 +997,35 @@ def _launch_patch(launch: Launch, cwd: str | Path) -> list[dict[str, Any]]:
             # remaining out-of-band LLM path so this consult can satisfy the strict cost gate.
             *({"id": name, "disabled": True} for name in
               (("compaction-basic", "command-compact") if _root_only_consult(launch) else ()))]
+    return _tool_less_patch(rows, launch) if launch.no_tools else rows
+
+
+def _tool_less_patch(rows: list[dict[str, Any]], launch: Launch) -> list[dict[str, Any]]:
+    """The one configuration of a tool-less launch: no tool plugin, side model call or stored session, and a
+    system prompt that is exactly Looper's text. There is no other branch; a launch that cannot have all of it fails
+    before this point."""
+    rows = [row for row in rows if not ("config" in row and row["id"] in _NO_TOOLS_DROPPED_CONFIG)]
+    limit = _output_limit(launch)
+    if limit is not None:
+        for row in rows:
+            if row["id"] == "llm-deepseek" and "config" in row:
+                row["config"]["models"][0]["maxTokens"] = limit
+    return [*rows, *({"id": name, "disabled": True} for name in (*NO_TOOLS_DISABLED, *NO_TOOLS_EPHEMERAL)),
+            {"id": "system-prompt", "config": {"includeHarnessIdentity": False, "includeRuntimeContext": False,
+                                               "personaPrefix": "", "personaSuffix": ""}}]
+
+
+def _output_limit(launch: Launch) -> int | None:
+    """One request is the whole run. Cap its output at what the spend cap buys (at least 1,024 tokens); without a
+    cap or a price DSH's default stays. The input is not deducted, because the turn is not known at launch: the most
+    a run can cost is therefore its one request's input plus this output, which can pass the cap by the input's
+    cost. The recorder's soft cap sees the real usage afterwards."""
+    cap, price = launch.max_budget_usd, launch.price
+    output = price.model_price(launch.model).output_usd_per_mtok if price is not None else None
+    if not cap or not output:
+        return None
+    affordable = math.floor(Decimal(str(cap)) * 1_000_000 / Decimal(str(output)))
+    return min(DSH_MAX_OUTPUT_TOKENS, max(NO_TOOLS_MIN_OUTPUT_TOKENS, affordable))
 
 
 def _sha256(text: str) -> str:
@@ -975,6 +1187,8 @@ def runtime_notes() -> str:
 
 
 def _prompt_text(looper_prompt: str, launch: Launch, *, cwd: str | Path | None = None) -> str:
+    if launch.no_tools:
+        return looper_prompt  # no runtime notes, no project instruction files: the model sees Looper's text only
     project = (instructions.injected_section(launch.runtime.instruction_files(cwd), launch.runtime.label, cwd)
                if cwd is not None else "")
     return runtime_prompt_text(launch, looper_prompt, runtime_notes(), project, keep_empty=False)
@@ -998,11 +1212,11 @@ def _bootstrap_files(executable: str, text: str, launch: Launch) -> dict[str, st
     except OSError:
         raise RuntimeUnsupported("DSH bootstrap requires an installed executable") from None
     module = Path(__file__).with_name("dsh_bootstrap.mjs").resolve().as_uri()
-    mcp = mcp_config(launch.library, role=launch.role.value if launch.role else None,
-                     read_only=launch.read_only, consult=launch.consult or launch.explore)
+    mcp = _mcp(launch)
     options = json.dumps({"executable": str(anchor), "text": text,
                           "mcp": mcp.servers if mcp else [], "readOnly": launch.read_only,
-                          "omissions": mcp.omissions if mcp else []},
+                          "omissions": mcp.omissions if mcp else [],
+                          **({"noTools": True} if launch.no_tools else {})},
                          ensure_ascii=False)
     return {"looper-bootstrap.mjs": f"import {{ createBootstrap }} from {json.dumps(module)};\n"
             f"export const {{ name, Config, inject, apply, platformTools, diagnostics }} = "
@@ -1156,11 +1370,12 @@ def environment(launch: Launch, home: DshHome) -> dict[str, str]:
 
 
 def _launch_environment(launch: Launch) -> dict[str, str]:
+    if launch.no_tools:
+        _require_tool_less_environment(launch)
     _web_search(launch)
     binding = bind_provider(launch.profile.provider, launch.model, launch.effort)
     visible = _external_environment({**child_env.inherited(), **dict(launch.env)})
-    mcp = mcp_config(launch.library, role=launch.role.value if launch.role else None,
-                     read_only=launch.read_only, consult=launch.consult or launch.explore)
+    mcp = _mcp(launch)
     return {**{k: v for k, v in visible.items() if k not in binding.unset}, **dict(binding.env),
             **(mcp.env if mcp else {})}
 

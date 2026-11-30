@@ -74,7 +74,8 @@ class DshRunnerRuntime(DshRuntime):
         self.supervisor, self.dsh, self.unavailable = supervisor, dsh, unavailable
 
     def environment(self, launch: Launch) -> dict[str, str]:
-        if launch.role not in _ROLES:
+        # A tool-less launch is the CLI path's, whichever role it is for: the runner pool hosts tool-bearing runs.
+        if launch.no_tools or launch.role not in _ROLES:
             return super().environment(launch)
         try:
             provider = launch.profile.provider
@@ -90,7 +91,7 @@ class DshRunnerRuntime(DshRuntime):
                    if not k.startswith(("LOOPER_", "LOOPX_"))}, KEY_ENV: provider.api_key}
 
     def prompt_blocks(self, launch: Launch, looper_prompt: str, *, cwd: str | Path | None = None) -> list[PromptBlock]:
-        if launch.role not in _ROLES:
+        if launch.no_tools or launch.role not in _ROLES:
             return super().prompt_blocks(launch, looper_prompt, cwd=cwd)
         return [PromptBlock("Default prompt", "runtime", None, "DSH's default prompt (not shown; append only)"),
                 PromptBlock("Looper instructions", "looper", _prompt_text(looper_prompt, launch, cwd=cwd),
@@ -127,13 +128,16 @@ class DshRunnerRuntime(DshRuntime):
                          max_turns: int = 0) -> list[str]:
         if self.unavailable:
             raise RuntimeUnsupported(self.unavailable)
-        if launch.role not in _RESIDENT_ROLES:
+        if launch.no_tools or launch.role not in _RESIDENT_ROLES:
             raise RuntimeUnsupported("the DSH runner supports Manager and Planner resident sessions only")
         self._check_executable(executable)
         self.environment(launch)
         return self._descriptor(launch, self._runner_prompt(prompt_file, launch, cwd)).to_argv()
 
     def run_command(self, executable: str, **kwargs) -> list[str]:
+        launch = kwargs.get("launch")
+        if launch is not None and launch.no_tools:
+            return super().run_command(executable, **kwargs)  # never hosted: the CLI path's tool-less launch
         raise RuntimeUnsupported(_NO_CLI)
 
     def steer_command(self, executable: str, **kwargs) -> list[str]:
@@ -147,7 +151,7 @@ class DshRunnerRuntime(DshRuntime):
                    limits: Callable[[], Awaitable[TurnLimits]], fork: Fork | None = None) -> RunnerChannel:
         if self.unavailable:
             raise RuntimeUnsupported(self.unavailable)
-        if launch.role not in (AgentType.WORKER, AgentType.REVIEWER):
+        if launch.no_tools or launch.role not in (AgentType.WORKER, AgentType.REVIEWER):
             raise RuntimeUnsupported("the DSH runner hosts Worker, Reviewer and consult runs only")
         self._check_executable(executable)
         env = launch.environment()  # not the adapter's: the run's marker (LOOPER_AGENT_RUN) is added there
@@ -184,6 +188,8 @@ class DshRunnerRuntime(DshRuntime):
         return "; ".join(errors)[:500] if errors else None
 
     def launch_record(self, launch: Launch) -> dict[str, Any]:
+        if launch.no_tools:
+            return super().launch_record(launch)
         record = {"model": launch.model, "isolation": self.isolation_id, "system_prompt_mode": "append",
                   "web_search": False, "runtime_limits": {"max_requests": "checked before every model request"}}
         skipped = [f"{item.kind.value} {item.name}: the DSH runner loads no catalog skills, plugins or MCP servers"
