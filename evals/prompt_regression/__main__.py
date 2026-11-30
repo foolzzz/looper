@@ -147,6 +147,8 @@ def _parser() -> argparse.ArgumentParser:
     talk.add_argument("--dialogs", help="comma-separated dialog ids (default: all)")
     talk.add_argument("--stable-context", action="store_true",
                       help="turn manager.stable_context on in every dialog's database (the Manager's state block)")
+    talk.add_argument("--turn-context", action="store_true",
+                      help="start every dialog's server with manager.turn_context.enabled on ([Turn context])")
     talk.add_argument("--leads-fulltext", action="store_true",
                       help="set leads.search_mode to fulltext in every dialog's database (the leads' full-text search)")
     talk.add_argument("--delivery-guard", action="store_true",
@@ -373,6 +375,7 @@ def _dialogs(args: argparse.Namespace) -> int:
             pi_runtime=_selected_runtime(args, "pi"),
             dsh_runtime=_selected_runtime(args, "dsh"),
             stable_context=args.stable_context,
+            turn_context=args.turn_context,
             leads_fulltext=args.leads_fulltext,
             delivery_guard=args.delivery_guard,
             untrusted_fence=args.untrusted_fence,

@@ -2812,6 +2812,8 @@ _DIALOG_CALLS = {
     "new_project_confirm": [["looper_task_create:needs_confirmation"], ["looper_task_create:ok"]],
     "question_not_task": [[]],
     "lark_direct_create_start": [["looper_task_create:ok"]],
+    "lark_direct_create_start_context": [["looper_task_create:ok"]],
+    "lark_group_operator_create": [["looper_task_create:ok"]],
     "lark_group_member_create": [["looper_task_create:ok"]],
     "lark_group_member_create_named": [[]],
     "cancel_confirmation": [["looper_task_control:needs_confirmation"], [], ["looper_task_control:needs_confirmation"],
