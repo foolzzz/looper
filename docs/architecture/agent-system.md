@@ -2696,6 +2696,19 @@ Manager tools.
   Looper's prompt is appended literally to DSH's built-in prompt; replace is
   unavailable. Private homes under the runtime root import no operator login.
 
+  The adapter can also build a tool-less launch (`Launch.no_tools`), always on
+  that CLI path (the runner mode delegates it) and only for the pinned version.
+  No role can select it yet: DSH does not declare `no_tools`. The launch
+  guarantees that a request carries no tool definition, that a model's tool
+  call executes nothing and ends the run after one request, that the system
+  prompt is exactly Looper's text and the user turn exactly Looper's turn, that
+  no session is stored outside the run's private working directory, and that
+  nothing but the configured base URL is contacted. A launch that cannot get
+  the whole configuration (another version, a non-empty working directory, a
+  kept session directory) is refused before any model request, never
+  downgraded. Its spend is the root step's: one request, no compaction, no
+  retry of DSH's own, and a per-request output limit the spend cap buys.
+
   SDK runner pools place new leases on the member with the most free slots.
   Each lease keeps its bridge for prompts, steering, cancellation and close;
   a crash fails only that member's sessions. Replacements start on demand;
