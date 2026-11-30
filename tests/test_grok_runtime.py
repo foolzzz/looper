@@ -906,9 +906,13 @@ def test_resolved_grok_launch_keeps_transport_and_session_on_model_id_change(
 
 @pytest.mark.parametrize("effort", ["max", "minimal"])
 def test_a_profile_with_an_unsupported_grok_effort_is_refused_when_saved(effort: str) -> None:
-    from looper.agents.profile_registry import RegistryError, RuntimeSpec, _effort
+    from looper.agents.profile_registry import AgentProfile, RegistryError, RuntimeSpec, check_pairing
 
     runtime = RuntimeSpec("rt-grok", "grok", "grok")
-    with pytest.raises(RegistryError, match="Grok effort must be one of low, medium, high, xhigh"):
-        _effort(effort, runtime)
-    assert _effort("xhigh", runtime) == "xhigh" and _effort("", runtime) is None
+    with pytest.raises(RegistryError, match=f"Grok does not support effort {effort!r}"):
+        check_pairing(runtime, LOGIN.binding_provider(), "grok-4.7", effort)
+    check_pairing(runtime, LOGIN.binding_provider(), "grok-4.7", "xhigh")
+    check_pairing(runtime, LOGIN.binding_provider(), "grok-4.7", None)
+    # A row saved before the check stays readable, so the registry can list it and its effort can be corrected.
+    if effort == "max":
+        assert AgentProfile("agent-old", "old", runtime, "model-grok", effort).effort == effort

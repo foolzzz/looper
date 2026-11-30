@@ -104,7 +104,6 @@ def test_service_runtime_filter_obeys_adapter_pairing(runtime_type, protocols, m
 @pytest.mark.parametrize("runtime_type,levels", [
     ("pi", ["off", "minimal", "low", "medium", "high", "xhigh", "max"]),
     ("dsh", ["low", "high", "max"]),
-    ("grok", ["low", "medium", "high", "xhigh"]),
 ])
 def test_runtime_type_offers_only_its_effort_levels(runtime_type, levels):
     assert service.type_view(service.runtimes.ADAPTERS[runtime_type])["effort_levels"] == levels

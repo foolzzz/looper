@@ -123,6 +123,9 @@ RUN_HOME_IDLE_SEC = 24 * 3600
 READ_ONLY_TOOLS = "read_file,grep,list_dir"
 
 
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh")
+
+
 class GrokRuntime(RuntimeAdapter):
     first_event_known = True
     can_replace_system_prompt = True
@@ -138,8 +141,6 @@ class GrokRuntime(RuntimeAdapter):
     protocols = frozenset({ApiProtocol.OPENAI_RESPONSES})
     # Its own login only (``grok_login``).
     auth_kinds = frozenset({AuthKind.OAUTH})
-    # Declared, so a Profile with another level is refused when it is saved, not when its run starts.
-    effort_levels = ("low", "medium", "high", "xhigh")
     login_models = grok_login.SUGGESTED_MODELS
     isolation_id = HOME_LAYOUT_ID
     # Set by the binding and the run's home: a provider's own variables cannot set them.
@@ -193,6 +194,15 @@ class GrokRuntime(RuntimeAdapter):
         """None: Grok's isolation is its own ``GROK_HOME`` and the config Looper writes there (``config_toml``)."""
         return []
 
+    def check_pairing(self, provider: ProviderSpec, model: str, effort: str | None = None, *,
+                      executable: str | None = None, launcher: Launcher = Launcher.NATIVE) -> None:
+        """Refuse an effort Grok does not take when the Profile is saved, not only when its run starts.
+
+        ``effort_levels`` stays undeclared: it is also enforced when a saved row is read, and a row saved
+        before this check must stay readable so it can be listed and corrected."""
+        if effort and effort not in EFFORT_LEVELS:
+            raise RuntimeUnsupported(f"Grok does not support effort {effort!r}; use one of: {', '.join(EFFORT_LEVELS)}")
+
     def bind_provider(self, provider: ProviderSpec, model: str, effort: str) -> ProviderBinding:
         """The model and the effort as flags, and the provider's own variables; Grok's own login needs no key, and
         what would replace it is removed from the environment."""
@@ -202,9 +212,7 @@ class GrokRuntime(RuntimeAdapter):
             raise RuntimeUnsupported("Grok requires the exact openai-responses model protocol")
         if len(provider.catalog) != 1 or provider.catalog[0].name != model:
             raise RuntimeUnsupported("Grok requires one resolved model matching the launch model")
-        if effort and effort not in self.effort_levels:
-            raise RuntimeUnsupported(f"Grok does not support effort {effort!r}; "
-                                     f"use one of: {', '.join(self.effort_levels)}")
+        self.check_pairing(provider, model, effort)
         return ProviderBinding(args=("-m", model, *(("--effort", effort) if effort else ())), env=provider.env,
                                unset=(*DIRECTORY_VARS, *RESTORED_VARS[1:], *grok_login.ENV_UNSET))
 
