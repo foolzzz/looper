@@ -370,6 +370,7 @@ class DshRuntime(RuntimeAdapter):
     # Only a launch with no tool replaces the prompt (Looper's text is then the whole system prompt); a launch with
     # tools appends to DSH's own, as before.
     replaces_prompt_without_tools = True
+    cache_writes_untimed = True
     read_only = ReadOnly.PERMISSIONS
 
     def capabilities_for(self, version: str | None) -> frozenset[Capability]:
@@ -1253,7 +1254,8 @@ def _bootstrap_files(executable: str, text: str, launch: Launch) -> dict[str, st
                           "omissions": mcp.omissions if mcp else [],
                           **({"noTools": True, "messagesUrl": _messages_url(launch),
                               "model": validate_provider(launch.profile.provider, launch.model, launch.effort).model,
-                              "requestKeys": list(NO_TOOLS_REQUEST_KEYS)} if launch.no_tools else {})},
+                              "requestKeys": list(NO_TOOLS_REQUEST_KEYS),
+                              "connect": _connect_places(launch)} if launch.no_tools else {})},
                          ensure_ascii=False)
     return {"looper-bootstrap.mjs": f"import {{ createBootstrap }} from {json.dumps(module)};\n"
             f"export const {{ name, Config, inject, apply, platformTools, diagnostics }} = "
@@ -1265,6 +1267,22 @@ def _messages_url(launch: Launch) -> str:
     gets ``/v1`` unless it ends with it already)."""
     base = validate_provider(launch.profile.provider, launch.model, launch.effort).base_url.rstrip("/")
     return f"{base if urlsplit(base).path.endswith('/v1') else base + '/v1'}/messages"
+
+
+def _connect_places(launch: Launch) -> list[str]:
+    """The only ``host:port`` a tool-less run may connect to: its base URL's, and the proxy of the environment it runs
+    in, if one is set (a connection then goes to the proxy, not the endpoint)."""
+    def place(url: str) -> str | None:
+        parts = urlsplit(url if "://" in url else f"http://{url}")
+        if not parts.hostname:
+            return None
+        return f"{parts.hostname.lower()}:{parts.port or (443 if parts.scheme == 'https' else 80)}"
+
+    policy = validate_provider(launch.profile.provider, launch.model, launch.effort)
+    environment = {**child_env.inherited(), **dict(launch.env)}
+    proxies = (environment.get(name) for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+                                                  "ALL_PROXY", "all_proxy"))
+    return sorted({found for url in (policy.base_url, *proxies) if url and (found := place(url))})
 
 
 def bootstrap_entry(home: DshHome) -> dict[str, str]:

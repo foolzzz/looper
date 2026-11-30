@@ -10,8 +10,8 @@ do:
   exit, the process tree ended however it ends; the per-run cap (``--max-budget-usd`` for a runtime whose own figure
   is the run's cost), then the run's recorded cost (else its runtime's own figure) checked against it. A cap the run
   reached, a cost over it or a cost still unknown gives no output; so does a cost at provider prices whose cache
-  writes do not say how long they last (``run_usage.cache_split_known``) while the model's price tells the two apart,
-  since it is not exact. Since that cap is soft (the request that crosses
+  writes do not say how long they last (``run_usage.cache_split_known``), since it is not exact (a runtime that has
+  one write price and no split, ``cache_writes_untimed``, is exempt). Since that cap is soft (the request that crosses
   it is already paid, and its answer dropped), a run with less than ``MIN_RUN_USD`` left does not start.
 - **Refusals.** A run that cannot start says why before any process starts (``ChildFailure.UNAVAILABLE``): its
   settings or Agent Profile cannot run, its runtime has no mode without tools or cannot replace its system prompt,
@@ -202,14 +202,6 @@ def _problem(settings: AgentSettings, launch: Launch, role: str) -> str | None:
     return None
 
 
-def _bills_cache_writes_by_duration(launch: Launch) -> bool:
-    """Whether the model's price tells a five-minute cache write from a one-hour one, so a cost at that price needs
-    the split of the writes. A price with one write price counts every write the same: DSH reports no split, and its
-    provider's price has none."""
-    price = launch.price
-    return price is None or price.model_price(launch.model).cache_write_1h_usd_per_mtok is not None
-
-
 def _refusal(result: Mapping[str, Any], model: str, runtime: RuntimeAdapter | None = None) -> str | None:
     """Why ``result`` is not the answer of ``model``: the model refused, or another model answered (checked only
     when the runtime says which models answered). ``runtime`` defaults to Claude Code's reading."""
@@ -257,7 +249,11 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
         return ChildResult(None, failure=ChildFailure.UNAVAILABLE, detail="explorers require a read-only working directory")
     if child.kind is not SpawnKind.EXPLORER and cwd is not None:
         raise ValueError("only explorers may read a spawner's working directory")
-    directory = cwd if cwd is not None else _create_directory(child.kind, child.run_id)
+    try:
+        directory = cwd if cwd is not None else _create_directory(child.kind, child.run_id)
+    except OSError as exc:  # the name is taken (by another user, or a link): the run never starts, nothing is used
+        return ChildResult(None, failure=ChildFailure.UNAVAILABLE,
+                           detail=f"its working directory cannot be created: {type(exc).__name__}")
     session_dir = runtime_root / ".local" / "explorer-homes" / child.agent_id if launch.explore else None
     from . import admission
 
@@ -352,7 +348,7 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
         failed = ChildFailure.BUDGET, f"it reached its spend cap of {cap:g} USD"
     elif (why := single_run.unsuccessful(result)) is not None:
         failed = ChildFailure.RUNTIME, why
-    elif (launch.cost_source is CostSource.PROVIDER_PRICE and _bills_cache_writes_by_duration(launch)
+    elif (launch.cost_source is CostSource.PROVIDER_PRICE and not launch.runtime.cache_writes_untimed
           and not cache_split_known(result)):
         failed = ChildFailure.BUDGET, ("its cache writes do not say how long they last, so its cost at its "
                                        f"provider's prices is not exact and its cap of {cap:g} USD cannot be checked")

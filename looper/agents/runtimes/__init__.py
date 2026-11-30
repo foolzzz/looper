@@ -544,6 +544,9 @@ class RuntimeAdapter(ABC):
     # Claude Code's does (``--max-budget-usd``); a runtime that reports its cost only when a run ends has no cap.
     runtime_cost_capped: ClassVar[bool] = True
     can_replace_system_prompt: ClassVar[bool] = False
+    # Whether its usage never splits cache writes by duration and its writes have one price (DSH): a cost at its
+    # provider's prices is then exact without the split. False for every other runtime.
+    cache_writes_untimed: ClassVar[bool] = False
     # Whether a launch with no tool (``Launch.no_tools``) replaces the system prompt although a launch with tools
     # cannot: the runtime's own prompt describes tools the run does not have. A narrower claim than
     # ``can_replace_system_prompt``, which also decides a Manager's, Planner's or Worker's mode (``can_replace_for``).

@@ -642,6 +642,9 @@ _REQUESTS = {
     "a tool definition": "globalThis.fetch = (url, init) => gate(url, {...init, body: JSON.stringify({...JSON.parse(init.body), tools: []})});",
     "another path": "globalThis.fetch = (url, init) => gate(url.replace('/v1/messages', '/v1/other'), init);",
     "another model": "globalThis.fetch = (url, init) => gate(url, {...init, body: JSON.stringify({...JSON.parse(init.body), model: 'other-model'})});",
+    "an image block with a URL source": "globalThis.fetch = (url, init) => { const b = JSON.parse(init.body); b.messages[0].content.push({type: 'image', source: {type: 'url', url: 'http://example.invalid/x.png'}}); return gate(url, {...init, body: JSON.stringify(b)}); };",
+    "a second message": "globalThis.fetch = (url, init) => { const b = JSON.parse(init.body); b.messages.push({role: 'assistant', content: [{type: 'text', text: 'x'}]}); return gate(url, {...init, body: JSON.stringify(b)}); };",
+    "a document in the system prompt": "globalThis.fetch = (url, init) => { const b = JSON.parse(init.body); b.system = [{type: 'document', source: {type: 'url', url: 'http://example.invalid/x.pdf'}}]; return gate(url, {...init, body: JSON.stringify(b)}); };",
     "a body that is not text": "globalThis.fetch = (url, init) => gate(url, {...init, body: new TextEncoder().encode(init.body)});",
 }
 
@@ -677,3 +680,22 @@ def test_installed_dsh_the_gate_is_what_stops_the_request_not_the_stand_in(tmp_p
         with _process(command, launch.environment(), cwd) as process:
             _finish(process)
         assert len(server.requests) == 1 and server.requests[0]["body"]["x_extra"] == 1
+
+
+def test_installed_dsh_a_connection_to_another_place_is_refused_and_the_endpoint_is_still_reached(tmp_path, installation):
+    """The connection gate is below the request gate: whatever opens a socket to a place other than the configured
+    endpoint is refused, while the run's own request to the endpoint goes through."""
+    probe = ("globalThis.fetch = (url, init) => { try { net.connect(9, '127.0.0.1').on('error', () => {}); } "
+             "catch (error) { process.stdout.write(JSON.stringify({type: 'probe', refused: error.message}) + '\\n'); "
+             "return gate(url, init); } process.stdout.write(JSON.stringify({type: 'probe', refused: null}) + '\\n'); "
+             "return gate(url, init); };")
+    with _messages([["probe answered"]], installation, "http") as server:
+        launch, command, cwd = _tool_less_launch(tmp_path, installation, server)
+        _before_the_gate(tmp_path, command, probe)
+        with _process(command, launch.environment(), cwd) as process:
+            code, rows, stderr = _finish(process)
+        assert [row["refused"] for row in rows if row["type"] == "probe"] == [
+            "LOOPER_NO_TOOLS: a connection to anything but the configured endpoint"]
+        assert len(server.requests) == 1  # the endpoint itself is reached
+        assert [row for row in read_records(Path(installation[2]["LOCAL_NETWORK_LOG"])) if row["kind"] == "connect"
+                and row["port"] == 9] == []  # the refused connection never reached the network guard below it

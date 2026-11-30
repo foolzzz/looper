@@ -1,9 +1,10 @@
 import { realpathSync } from 'node:fs';
+import net from 'node:net';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
 // The required runner is the single startup boundary for Looper's contributions.
-export async function createBootstrap({ executable, text, mcp = [], readOnly = false, omissions = [], noTools = false, messagesUrl, model, requestKeys = [] }) {
+export async function createBootstrap({ executable, text, mcp = [], readOnly = false, omissions = [], noTools = false, messagesUrl, model, requestKeys = [], connect = [] }) {
   const require = createRequire(realpathSync(executable));
   const load = name => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href);
   const runner = await load('dsh-headless');
@@ -22,6 +23,17 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
     if (typeof messagesUrl !== 'string' || typeof model !== 'string' || !Array.isArray(requestKeys)) {
       throw new Error('A tool-less DSH run needs its request gate');
     }
+    // The lowest gate: a connection goes only to the configured endpoint (or, when the service runs behind one, its
+    // proxy), whatever asks for it. Every way to open a socket ends in Socket.prototype.connect.
+    const places = new Set(connect);
+    const connectTo = net.Socket.prototype.connect;
+    net.Socket.prototype.connect = function gatedConnect(...args) {
+      let value = Array.isArray(args[0]) ? args[0][0] : args[0];
+      const options = value !== null && typeof value === 'object' ? value : { port: value, host: typeof args[1] === 'string' ? args[1] : undefined };
+      const place = options.path !== undefined ? undefined : `${String(options.host ?? 'localhost').toLowerCase()}:${Number(options.port)}`;
+      if (place === undefined || !places.has(place)) throw new Error('LOOPER_NO_TOOLS: a connection to anything but the configured endpoint');
+      return connectTo.apply(this, args);
+    };
     const allowed = new Set(requestKeys);
     const send = globalThis.fetch;
     let sent = 0;
@@ -36,6 +48,16 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
       const keys = Object.keys(body).sort();
       const extra = keys.filter(key => !allowed.has(key));
       if (extra.length) throw new Error(`LOOPER_NO_TOOLS: a request with fields outside the allowed set: ${extra.join(', ')}`);
+      // The prompt is text: one user turn of text blocks, and a system of text only. No image, document or URL source.
+      const texts = blocks => Array.isArray(blocks) && blocks.length > 0 && blocks.every(block =>
+        block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string' &&
+        Object.keys(block).every(key => ['type', 'text', 'cache_control'].includes(key)));
+      const turn = Array.isArray(body.messages) && body.messages.length === 1 ? body.messages[0] : undefined;
+      if (turn === undefined || turn.role !== 'user' || Object.keys(turn).some(key => !['role', 'content'].includes(key)) ||
+          !(typeof turn.content === 'string' || texts(turn.content)) ||
+          !(typeof body.system === 'string' || texts(body.system))) {
+        throw new Error('LOOPER_NO_TOOLS: a request that is not one user turn of text under a text system prompt');
+      }
       if (body.model !== model) throw new Error('LOOPER_NO_TOOLS: a request for another model than the configured one');
       if (sent > 0) throw new Error('LOOPER_NO_TOOLS: a second request');
       sent += 1;

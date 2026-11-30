@@ -2725,8 +2725,11 @@ Manager tools.
   - the one request is also checked where it is sent, whatever the installed
     plugins do: the bootstrap wraps the process's `fetch` and lets through only
     a request to the configured Messages endpoint, for the configured model,
-    whose body has no field outside a fixed set (so never `tools`), and only
-    the first. Each request it lets through writes one audit record to the
+    whose body has no field outside a fixed set (so never `tools`) and is one
+    user turn of text blocks under a text system prompt (no image, document or
+    URL source), and only the first. Below it, every socket the run opens must
+    go to the configured endpoint's `host:port` (or the proxy named in the
+    environment the run starts with, if any); any other connection is refused; Each request it lets through writes one audit record to the
     output stream; the stream reader requires exactly that one, and a run
     without it or with more is a failed run;
   - it runs one resolved executable that was checked together with its

@@ -21,10 +21,11 @@ from looper import child_env
 from looper.agents import processor, spawn
 from looper.agents.agent_settings import NO_HARNESS_ROLES, Access, AgentSettings, AgentType, Launch, SystemPromptMode
 from looper.agents.library import EMPTY_LIBRARY
+from looper.agents.system_prompt import SystemPrompt
 from looper.agents.profile_registry import RegistryError, check_roles, servable_roles, type_view
 from looper.agents.runtimes import Capability, adapter, can_replace_for, dsh
 from tests.test_dsh_no_tools import AUDIT, STEP, _result, _tool_less
-from tests.test_dsh_runtime import _run_launch
+from tests.test_dsh_runtime import PROVIDER, _run_launch
 
 DSH = adapter("dsh")
 # What a DSH profile served before its tool-less launch, and the two roles opened with it.
@@ -287,16 +288,57 @@ def test_startup_gives_the_builtin_dsh_row_no_tools_only_when_it_was_probed_at_t
 # --- The cache split of a cost ---------------------------------------------------------------------------------
 
 
-def test_a_dsh_run_that_reports_cache_writes_is_priced_exactly_without_their_duration(tmp_path):
-    """DSH's usage has no one-hour split. Its provider's price has one write price, so the cost is exact; a model
-    whose price tells five-minute writes from one-hour ones still needs the split."""
+def _split_is_required(launch, result) -> bool:
+    """The condition ``spawn.run_child`` fails a run on as over budget for an unknown cache-write split."""
     from looper.agents.run_usage import cache_split_known
+    from looper.agents.runtimes import CostSource
 
-    result = {"modelUsage": {"deepseek-flash": {"inputTokens": 10, "outputTokens": 5, "cacheCreationInputTokens": 7}}}
-    assert not cache_split_known(result)  # the unknown split that used to fail every such run as over budget
-    assert spawn._bills_cache_writes_by_duration(_run_launch(tmp_path)) is False
-    assert spawn._bills_cache_writes_by_duration(_run_launch(tmp_path, model="claude-fable-5-2")) is True
-    launch = _run_launch(tmp_path)
-    assert launch.price.model_price("deepseek-flash").cost(
+    return launch.cost_source is CostSource.PROVIDER_PRICE and not launch.runtime.cache_writes_untimed \
+        and not cache_split_known(result)
+
+
+def test_only_dsh_is_exempt_from_the_cache_split_of_a_provider_priced_cost(tmp_path):
+    """A run with cache writes and no split fails as over budget on a provider's price, as it always did, for
+    Claude Code and every other runtime; DSH's usage has no split and one write price, so it is exact."""
+    from tests.runtime_model_helpers import resolved_profile
+    from looper.agents.profile_registry import RuntimeSpec
+    from looper.agents.runtimes import ADAPTERS, CostSource
+
+    wrote = {"modelUsage": {"glm-5.3": {"inputTokens": 10, "outputTokens": 5, "cacheCreationInputTokens": 7}}}
+    claude = adapter("claude-code")
+    profile = resolved_profile("cc", "Claude Code on a gateway", RuntimeSpec("cc", "Claude Code", "claude-code", "",
+                               claude.capabilities), PROVIDER, "glm-5.3", "high")
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.ADVISOR, access=Access.ADVISOR)
+    assert launch.cost_source is CostSource.PROVIDER_PRICE
+    assert launch.price.model_price("glm-5.3").cache_write_1h_usd_per_mtok is None  # a price with one write price
+    assert _split_is_required(launch, wrote)
+    assert [name for name, found in ADAPTERS.items() if found.cache_writes_untimed] == ["dsh"]
+    dsh_launch = _run_launch(tmp_path)
+    assert dsh_launch.cost_source is CostSource.PROVIDER_PRICE and not _split_is_required(dsh_launch, wrote)
+    assert dsh_launch.price.model_price("deepseek-flash").cost(
         dsh.Usage(input_tokens=10, output_tokens=5, cache_creation_tokens=7)) == pytest.approx(
         (10 * 0.30 + 5 * 1.20 + 7 * 0.30) / 1_000_000)
+
+
+# --- A directory that cannot be created ------------------------------------------------------------------------
+
+
+def test_a_run_directory_that_cannot_be_created_is_an_unavailable_run_not_an_exception(tmp_path, temporary):
+    import asyncio
+
+    child = spawn.ChildRun(spawn.SpawnKind.ADVISOR, SystemPrompt("p", {}), "turn", timeout_s=5,
+                           role=AgentType.ADVISOR, run_id="abc123def456")
+    spawn._directory(spawn.SpawnKind.ADVISOR, "abc123def456").mkdir()  # the name is taken
+    launch = _run_launch(tmp_path)
+    result = asyncio.run(spawn.run_child(child, parent=spawn.SpawnParent(None), settings=launch.settings,
+                                         cap_usd=1.0, runtime_root=tmp_path / "runtime"))
+    assert result.failure is spawn.ChildFailure.UNAVAILABLE and "working directory" in result.detail
+    assert result.output is None and result.record_id is None
+
+
+def test_a_tool_less_run_may_connect_to_its_endpoint_and_the_proxy_it_runs_behind(tmp_path, monkeypatch):
+    launch = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR)
+    monkeypatch.setattr(child_env, "inherited", lambda: {})
+    assert dsh._connect_places(launch) == ["gateway.example:443"]
+    monkeypatch.setattr(child_env, "inherited", lambda: {"HTTPS_PROXY": "http://proxy.internal:3128", "NO_PROXY": "x"})
+    assert dsh._connect_places(launch) == ["gateway.example:443", "proxy.internal:3128"]
