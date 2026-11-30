@@ -459,12 +459,15 @@ class KeptRun:
                 self._stale()
             await self.end()
             message = str(exc)
-            if created and isinstance(exc, KeeperGone):
-                # A failed spawn can close an already connected socket before initialize replies.
-                state = await keeper.read_json_off_loop(self.run_dir / keeper.STATE) or {}
-                message = state.get("error") or message
-            if created:
-                await asyncio.to_thread(self.release)
+            try:
+                if created and isinstance(exc, KeeperGone):
+                    # A failed spawn can close an already connected socket before initialize replies.
+                    state = await keeper.read_json_off_loop(self.run_dir / keeper.STATE) or {}
+                    message = state.get("error") or message
+            finally:
+                # Cancellation of that read must not skip removing the directory.
+                if created:
+                    await asyncio.to_thread(self.release)
             if isinstance(exc, (OSError, KeeperError, KeeperGone, TimeoutError)):
                 raise RunStartError(message) from exc
             raise
@@ -498,26 +501,35 @@ class KeptRun:
                     stream.feed(stream.offset, data)
         stream.feed_eof(stream.offset)
 
-    def _take_exit(self) -> bool:
+    async def _take_exit(self, *, ending: bool = False) -> bool:
         """Settle an exit reported by child/exited or recorded by the keeper.
 
         A lost connection says nothing about the child. Output that was not
-        delivered is read from the log.
+        delivered is read from the log. The state file is read off the loop.
+        A run that is no longer active, whose ending flag changed during that
+        read, or that already has an exit, is left as it is.
         """
         if self._process.returncode is None:
-            state = keeper.read_json(self.run_dir / keeper.STATE) or {}
-            exit_code, sig = state.get("exit_code"), state.get("signal")
-            if (state.get("state") != keeper.KeeperState.EXITED
-                    or (type(exit_code) is not int and type(sig) is not int)):
+            state = await keeper.read_json_off_loop(self.run_dir / keeper.STATE) or {}
+            if not self._active() or self._ending != ending:
                 return False
-            logger.warning("keeper connection lost before an exit arrived for %s; using the keeper's record",
-                           self._label)
-            self._exited(exit_code, sig)
+            if self._process.returncode is None:
+                exit_code, sig = state.get("exit_code"), state.get("signal")
+                if (state.get("state") != keeper.KeeperState.EXITED
+                        or (type(exit_code) is not int and type(sig) is not int)):
+                    return False
+                logger.warning("keeper connection lost before an exit arrived for %s; using the keeper's record",
+                               self._label)
+                self._exited(exit_code, sig)
         self._finish_output((self.run_dir / keeper.STDOUT).stat().st_size)
         return True
 
     async def _closed(self):
-        if not self._active() or self._ending or self._take_exit():
+        if not self._active() or self._ending:
+            return
+        if await self._take_exit():
+            return
+        if not self._active() or self._ending or self._process.returncode is not None:
             return
         self.state = KeptRunState.LOST
         self._process.stdout.feed_eof(self._process.stdout.offset)
@@ -526,14 +538,23 @@ class KeptRun:
         finally:
             self._finished.set()
 
+    def _orphan_fenced(self) -> bool:
+        return self.state in (KeptRunState.FENCED, KeptRunState.DETACHED) or proc_tree.spawns_fenced()
+
     async def _end_orphan(self):
-        if self.state in (KeptRunState.FENCED, KeptRunState.DETACHED):
+        if self._orphan_fenced():
             return
         state = await keeper.read_json_off_loop(self.run_dir / keeper.STATE) or {}
+        if self._orphan_fenced():
+            return
         if state.get("child_pid") and state.get("child_started"):
             await proc_tree.end_orphan(state["child_pid"], state["child_started"], label=self._label)
+            if self._orphan_fenced():
+                return
             path = self._runtime_root / proc_tree.RECORDS_DIR / f"{state['child_pid']}.json"
             record = await keeper.read_json_off_loop(path) or {}
+            if self._orphan_fenced():
+                return
             if record.get("started") == state["child_started"]:
                 path.unlink(missing_ok=True)
 
@@ -614,7 +635,8 @@ class KeptRun:
                     # Deliver the queued notifications before judging the exit.
                     await self._client.close()
                     await self._client.wait_closed()
-                    if self._active() and not self._take_exit():
+                    settled = await self._take_exit(ending=True)
+                    if not settled and self._active() and self._process.returncode is None:
                         self.state = KeptRunState.LOST
                         self._finished.set()
                         await self._end_orphan()

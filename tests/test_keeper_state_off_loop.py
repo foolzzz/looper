@@ -1,15 +1,12 @@
-"""Keeper state reads on the server loop must not stall that loop.
+"""Keeper state reads on the server loop must run on another thread.
 
-A callback is armed before the caller runs, so a synchronous block before the
-coroutine's first await still shows up as a late loop turn. Slowing ``read_json``
-by half a second must leave every gap under 200 ms, and the read must actually
-happen.
-
-The static check looks only at the listed async functions. It does not follow
-helpers, so ``KeeperRecord.read`` and ``_check_owner`` are not named ``read_json``
-there; the stall tests cover those calls. ``asyncio.to_thread(read_json, path)``
-is not a direct call. The status orphan scan already runs off the loop, and the
-drain snapshot does not read the keeper state file; those paths are not listed.
+The static check looks only at the listed functions. It does not follow
+helpers, so ``KeeperRecord.read`` is not named ``read_json`` there; the thread
+checks cover those calls. ``asyncio.to_thread(read_json, path)`` is not a
+direct call. ``KeptRun._take_exit`` is listed because ``_closed`` and ``end``
+reach the state file only through it. The status orphan scan already runs off
+the loop, and the drain snapshot does not read the keeper state file; those
+paths are not listed.
 """
 
 from __future__ import annotations
@@ -19,8 +16,8 @@ import asyncio
 import inspect
 import signal
 import textwrap
-import time
-from collections.abc import Awaitable
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -29,12 +26,14 @@ import pytest
 
 from looper.agents import keeper, kept_dirs, proc_tree
 from looper.agents.agent_settings import AgentType
+from looper.agents.keeper.client import KeeperGone
 from looper.agents.kept_run import (
     AdoptFailure,
     AdoptOutcome,
     AttachError,
     KeeperSettings,
     KeptRun,
+    KeptRunState,
     RunHold,
 )
 from looper.agents.runtimes import CLAUDE_CODE
@@ -43,62 +42,62 @@ from looper.agents.subagents import SpawnService
 from looper.agents.tiers.worker import WorkerConfig, WorkerPool
 from tests.runtime_model_helpers import builtin_launch
 
-_POLL_S = 0.02
-_BOUND_S = 0.2
-_SLOW_S = 0.5
 _FORBIDDEN = frozenset({"read_json"})
+_Reads = dict[str, Any]
 
 
-async def _loop_stall_s(awaitable: Awaitable[Any]) -> float:
-    """Largest gap between loop turns while ``awaitable`` runs."""
-    loop = asyncio.get_running_loop()
-    gaps: list[float] = []
-    last = time.monotonic()
-    armed = True
-    pending: asyncio.Handle | None = None
-
-    def stamp() -> None:
-        nonlocal last, pending
-        now = time.monotonic()
-        gaps.append(now - last)
-        last = now
-        if armed:
-            pending = loop.call_later(_POLL_S, stamp)
-
-    loop.call_soon(stamp)
-    await asyncio.sleep(0)
-    try:
-        await awaitable
-    finally:
-        # Sample before yielding. A coroutine that blocks and then returns
-        # without awaiting cancels an overdue timer on the next turn, so the
-        # timer never records that stall.
-        armed = False
-        now = time.monotonic()
-        gaps.append(now - last)
-        if pending is not None:
-            pending.cancel()
-        await asyncio.sleep(0)
-    return max(gaps, default=0.0)
-
-
-def _install_slow_read(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
-    calls = {"n": 0}
+def _install_thread_read(monkeypatch: pytest.MonkeyPatch) -> _Reads:
+    calls: _Reads = {"n": 0, "idents": [], "loop_id": None}
     original = keeper.read_json
 
-    def slow(path: object) -> dict | None:
+    def probed(path: object) -> dict | None:
         calls["n"] += 1
-        time.sleep(_SLOW_S)
+        calls["idents"].append(threading.get_ident())
         return original(path)
 
-    monkeypatch.setattr(keeper, "read_json", slow)
-    monkeypatch.setattr(kept_dirs, "read_json", slow)
+    monkeypatch.setattr(keeper, "read_json", probed)
+    monkeypatch.setattr(kept_dirs, "read_json", probed)
     return calls
 
 
-def _assert_off_loop(gap: float, calls: dict[str, int], minimum: int) -> None:
+def _assert_off_loop(body: Callable[[], Any], calls: _Reads, minimum: int) -> None:
+    async def wrapped() -> None:
+        calls["loop_id"] = threading.get_ident()
+        await body()
+
+    asyncio.run(wrapped())
     assert calls["n"] >= minimum
-    assert gap < _BOUND_S, f"loop stalled {gap:.3f}s during a keeper state read"
+    assert calls["idents"], "keeper state was not read"
+    assert all(ident != calls["loop_id"] for ident in calls["idents"])
+
+
+def _install_during_read(monkeypatch: pytest.MonkeyPatch, loop: asyncio.AbstractEventLoop,
+                         action: Callable[[], None]) -> _Reads:
+    """The first patched read runs ``action`` on the loop and waits until it returns."""
+    original = keeper.read_json
+    seen: _Reads = {"idents": [], "during": False, "armed": False}
+
+    def read(path: object) -> dict | None:
+        seen["idents"].append(threading.get_ident())
+        if not seen["armed"]:
+            seen["armed"] = True
+            done = threading.Event()
+
+            def act() -> None:
+                try:
+                    action()
+                finally:
+                    done.set()
+
+            loop.call_soon_threadsafe(act)
+            if not done.wait(2):
+                raise AssertionError("the loop did not run during the keeper state read")
+            seen["during"] = True
+        return original(path)
+
+    monkeypatch.setattr(keeper, "read_json", read)
+    monkeypatch.setattr(kept_dirs, "read_json", read)
+    return seen
 
 
 def _starting_state(**overrides: object) -> dict[str, object]:
@@ -162,7 +161,7 @@ def test_startup_adoption_scan_keeps_the_loop_free(tmp_path: Path, monkeypatch: 
     run.mkdir(parents=True)
     keeper.write_json(run / keeper.STATE, _starting_state())
     keeper.write_json(run / keeper.MANIFEST, {"manifest_version": 1})
-    calls = _install_slow_read(monkeypatch)
+    calls = _install_thread_read(monkeypatch)
 
     async def holds(_names: object, pool: object = None) -> dict[str, object]:
         return {}
@@ -175,11 +174,11 @@ def test_startup_adoption_scan_keeps_the_loop_free(tmp_path: Path, monkeypatch: 
     async def body() -> None:
         await kept_dirs.scan_at_start(tmp_path, epoch=1)
 
-    _assert_off_loop(asyncio.run(_loop_stall_s(body())), calls, 4)
+    _assert_off_loop(body, calls, 4)
 
 
 def test_attach_keeps_keeper_file_reads_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _install_slow_read(monkeypatch)
+    calls = _install_thread_read(monkeypatch)
 
     async def body() -> None:
         with pytest.raises(AttachError):
@@ -188,11 +187,11 @@ def test_attach_keeps_keeper_file_reads_off_the_loop(tmp_path: Path, monkeypatch
                 on_stale=lambda _reason: None, label="attach",
             )
 
-    _assert_off_loop(asyncio.run(_loop_stall_s(body())), calls, 3)
+    _assert_off_loop(body, calls, 3)
 
 
 def test_launch_keeps_keeper_state_read_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _install_slow_read(monkeypatch)
+    calls = _install_thread_read(monkeypatch)
     run = tmp_path / ".local" / "runs" / "launch"
     handle = _run(run)
 
@@ -217,12 +216,12 @@ def test_launch_keeps_keeper_state_read_off_the_loop(tmp_path: Path, monkeypatch
         with pytest.raises(RunStartError):
             await handle.launch()
 
-    _assert_off_loop(asyncio.run(_loop_stall_s(body())), calls, 1)
+    _assert_off_loop(body, calls, 1)
 
 
 def test_orphan_cleanup_keeps_keeper_state_read_off_the_loop(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _install_slow_read(monkeypatch)
+    calls = _install_thread_read(monkeypatch)
     run = tmp_path / ".local" / "runs" / "orphan"
     run.mkdir(parents=True)
     handle = _run(run)
@@ -236,11 +235,11 @@ def test_orphan_cleanup_keeps_keeper_state_read_off_the_loop(
     async def body() -> None:
         await handle._end_orphan()
 
-    _assert_off_loop(asyncio.run(_loop_stall_s(body())), calls, 2)
+    _assert_off_loop(body, calls, 2)
 
 
 def test_signal_keeper_keeps_owner_read_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _install_slow_read(monkeypatch)
+    calls = _install_thread_read(monkeypatch)
     run = tmp_path / "run"
     run.mkdir()
     killed: list[tuple[int, int]] = []
@@ -254,12 +253,12 @@ def test_signal_keeper_keeps_owner_read_off_the_loop(tmp_path: Path, monkeypatch
     async def body() -> None:
         await kept_dirs._signal_keeper(_record(), signal.SIGTERM, run)
 
-    _assert_off_loop(asyncio.run(_loop_stall_s(body())), calls, 1)
+    _assert_off_loop(body, calls, 1)
     assert killed == [(424242, signal.SIGTERM)]
 
 
 def test_end_child_keeps_owner_read_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _install_slow_read(monkeypatch)
+    calls = _install_thread_read(monkeypatch)
     run = tmp_path / "run"
     run.mkdir()
 
@@ -276,12 +275,12 @@ def test_end_child_keeps_owner_read_off_the_loop(tmp_path: Path, monkeypatch: py
         await kept_dirs._end_child(
             _record(child_pid=424243, child_started="child", state="running"), run)
 
-    _assert_off_loop(asyncio.run(_loop_stall_s(body())), calls, 1)
+    _assert_off_loop(body, calls, 1)
 
 
 def test_end_candidate_keeps_keeper_record_read_off_the_loop(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _install_slow_read(monkeypatch)
+    calls = _install_thread_read(monkeypatch)
     pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
     run = tmp_path / ".local" / "runs" / "candidate"
     run.mkdir(parents=True)
@@ -292,12 +291,12 @@ def test_end_candidate_keeps_keeper_record_read_off_the_loop(
         with pytest.raises(OSError, match="cannot identify the candidate keeper"):
             await pool._end_candidate(candidate, "not_adopted")
 
-    _assert_off_loop(asyncio.run(_loop_stall_s(body())), calls, 1)
+    _assert_off_loop(body, calls, 1)
 
 
 def test_discard_adoption_keeps_keeper_record_reads_off_the_loop(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _install_slow_read(monkeypatch)
+    calls = _install_thread_read(monkeypatch)
     pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
     pool._keeper = KeeperSettings(epoch=1)
     run = tmp_path / ".local" / "runs" / "discard"
@@ -309,11 +308,11 @@ def test_discard_adoption_keeps_keeper_record_reads_off_the_loop(
     async def body() -> None:
         assert await pool._discard_adoption(run, None, None, AdoptFailure.FILES) is True
 
-    _assert_off_loop(asyncio.run(_loop_stall_s(body())), calls, 2)
+    _assert_off_loop(body, calls, 2)
 
 
 def test_adopt_dir_keeps_manifest_read_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _install_slow_read(monkeypatch)
+    calls = _install_thread_read(monkeypatch)
     pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
     pool._keeper = KeeperSettings(epoch=1)
     run = tmp_path / ".local" / "runs" / "adopt-me"
@@ -325,11 +324,11 @@ def test_adopt_dir_keeps_manifest_read_off_the_loop(tmp_path: Path, monkeypatch:
         assert result.outcome is AdoptOutcome.FAILED
         assert result.failure is AdoptFailure.FILES
 
-    _assert_off_loop(asyncio.run(_loop_stall_s(body())), calls, 2)
+    _assert_off_loop(body, calls, 2)
 
 
 def test_resume_kept_keeps_manifest_read_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _install_slow_read(monkeypatch)
+    calls = _install_thread_read(monkeypatch)
     directory = tmp_path / ".local" / "runs" / "explorer"
     directory.mkdir(parents=True)
     service = SpawnService(tmp_path, pool=object(), keeper=KeeperSettings(epoch=1))
@@ -343,7 +342,193 @@ def test_resume_kept_keeps_manifest_read_off_the_loop(tmp_path: Path, monkeypatc
     async def body() -> None:
         assert await service._resume_kept(row) is False
 
-    _assert_off_loop(asyncio.run(_loop_stall_s(body())), calls, 1)
+    _assert_off_loop(body, calls, 1)
+
+
+def _exited_run(tmp_path: Path) -> KeptRun:
+    run = tmp_path / ".local" / "runs" / "closed"
+    run.mkdir(parents=True)
+    (run / keeper.STDOUT).write_bytes(b"")
+    keeper.write_json(run / keeper.STATE, {"state": "exited", "exit_code": 0, "signal": None})
+    handle = _run(run)
+    handle.state = KeptRunState.ATTACHED
+    return handle
+
+
+def test_closed_reads_the_recorded_exit_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    handle = _exited_run(tmp_path)
+    calls = _install_thread_read(monkeypatch)
+
+    async def body() -> None:
+        await handle._closed()
+        assert handle.state is not KeptRunState.LOST
+        assert handle._process.returncode == 0
+
+    _assert_off_loop(body, calls, 1)
+
+
+def test_a_fence_during_the_recorded_exit_read_does_not_settle_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    handle = _exited_run(tmp_path)
+
+    async def body() -> None:
+        loop = asyncio.get_running_loop()
+        seen = _install_during_read(monkeypatch, loop, handle.fence)
+        await handle._closed()
+        assert seen["during"] is True
+        assert handle.state is KeptRunState.FENCED
+        assert handle._process.returncode is None
+        assert all(ident != threading.get_ident() for ident in seen["idents"])
+
+    asyncio.run(body())
+
+
+def test_a_cancel_during_the_recorded_exit_read_leaves_the_run_unchanged(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    handle = _exited_run(tmp_path)
+    holder: dict[str, asyncio.Task[None]] = {}
+
+    async def body() -> None:
+        loop = asyncio.get_running_loop()
+        seen = _install_during_read(monkeypatch, loop, lambda: holder["task"].cancel())
+        holder["task"] = asyncio.create_task(handle._closed())
+        with pytest.raises(asyncio.CancelledError):
+            await holder["task"]
+        assert seen["during"] is True
+        assert handle.state is KeptRunState.ATTACHED
+        assert handle._process.returncode is None
+
+    asyncio.run(body())
+
+
+def test_a_fence_during_the_owner_read_sends_no_signal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run = tmp_path / "run"
+    run.mkdir()
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(proc_tree, "_spawns_fenced", False)
+
+    async def running(_pid: int, _started: str) -> bool:
+        return True
+
+    monkeypatch.setattr(kept_dirs, "_running", running)
+    monkeypatch.setattr(kept_dirs.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+
+    async def body() -> None:
+        loop = asyncio.get_running_loop()
+        seen = _install_during_read(monkeypatch, loop, proc_tree.fence_spawns)
+        with pytest.raises(OSError, match="fenced"):
+            await kept_dirs._signal_keeper(_record(), signal.SIGTERM, run)
+        assert seen["during"] is True
+        assert all(ident != threading.get_ident() for ident in seen["idents"])
+
+    asyncio.run(body())
+    assert killed == []
+
+
+def test_a_fence_during_the_owner_read_does_not_end_the_child(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run = tmp_path / "run"
+    run.mkdir()
+    ended: list[int] = []
+    monkeypatch.setattr(proc_tree, "_spawns_fenced", False)
+
+    async def running(_pid: int, _started: str) -> bool:
+        return True
+
+    async def end_orphan(pid: int, _started: str, *, label: str) -> None:
+        ended.append(pid)
+
+    monkeypatch.setattr(kept_dirs, "_running", running)
+    monkeypatch.setattr(proc_tree, "end_orphan", end_orphan)
+
+    async def body() -> None:
+        loop = asyncio.get_running_loop()
+        seen = _install_during_read(monkeypatch, loop, proc_tree.fence_spawns)
+        with pytest.raises(OSError, match="fenced"):
+            await kept_dirs._end_child(_record(child_pid=424243, child_started="child", state="running"), run)
+        assert seen["during"] is True
+
+    asyncio.run(body())
+    assert ended == []
+
+
+@pytest.mark.parametrize("kind", ["run", "control"])
+def test_orphan_cleanup_stops_when_fenced_during_the_state_read(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    run = tmp_path / ".local" / "runs" / "orphan"
+    run.mkdir(parents=True)
+    keeper.write_json(run / keeper.STATE, {"child_pid": 424243, "child_started": "child"})
+    handle = _run(run)
+    handle.state = KeptRunState.LOST
+    ended: list[str] = []
+    monkeypatch.setattr(proc_tree, "_spawns_fenced", False)
+
+    async def end_orphan(_pid: int, _started: str, *, label: str) -> None:
+        ended.append(handle.state.value)
+
+    monkeypatch.setattr(proc_tree, "end_orphan", end_orphan)
+
+    def fence() -> None:
+        if kind == "run":
+            handle.fence()
+        else:
+            proc_tree.fence_spawns()
+
+    async def body() -> None:
+        loop = asyncio.get_running_loop()
+        seen = _install_during_read(monkeypatch, loop, fence)
+        await handle._end_orphan()
+        assert seen["during"] is True
+        assert all(ident != threading.get_ident() for ident in seen["idents"])
+
+    asyncio.run(body())
+    assert ended == []
+    if kind == "run":
+        assert handle.state is KeptRunState.FENCED
+
+
+def test_a_cancel_during_the_launch_failure_read_still_releases_the_directory(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run = tmp_path / ".local" / "runs" / "launch"
+    handle = _run(run)
+    holder: dict[str, asyncio.Task[None]] = {}
+
+    class _Process:
+        returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def spawn(*_args: object, **_kwargs: object) -> _Process:
+        return _Process()
+
+    async def connect(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    async def initialize(**_kwargs: object) -> None:
+        raise KeeperGone("spawn failed")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(handle._client, "connect", connect)
+    monkeypatch.setattr(handle._client, "initialize", initialize)
+
+    async def body() -> None:
+        loop = asyncio.get_running_loop()
+        seen = _install_during_read(monkeypatch, loop, lambda: holder["task"].cancel())
+        holder["task"] = asyncio.create_task(handle.launch())
+        with pytest.raises(asyncio.CancelledError):
+            await holder["task"]
+        assert seen["during"] is True
+        assert not run.exists()
+
+    asyncio.run(body())
 
 
 def test_async_keeper_callers_do_not_call_read_json_directly() -> None:
@@ -355,6 +540,7 @@ def test_async_keeper_callers_do_not_call_read_json_directly() -> None:
         "KeptRun.attach": _direct_calls(KeptRun.attach),
         "KeptRun.launch": _direct_calls(KeptRun.launch),
         "KeptRun._end_orphan": _direct_calls(KeptRun._end_orphan),
+        "KeptRun._take_exit": _direct_calls(KeptRun._take_exit),
         "KeptRun._closed": _direct_calls(KeptRun._closed),
         "KeptRun.end": _direct_calls(KeptRun.end),
         "WorkerPool._end_candidate": _direct_calls(WorkerPool._end_candidate),

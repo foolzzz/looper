@@ -165,19 +165,21 @@ async def _running(pid: int, started: str) -> bool:
     return starts.get(pid) == started
 
 
-def _check_owner(record: KeeperRecord, run_dir: Path) -> None:
+def _reject_stale_owner(record: KeeperRecord, current: KeeperRecord | None) -> None:
+    """On the loop, after the state file has been read, with no further await."""
     if proc_tree.spawns_fenced():
         raise OSError("the control plane is fenced")
-    current = KeeperRecord.read(run_dir / STATE)
     if (current is not None and record.controller_epoch is not None and current.controller_epoch is not None
             and current.controller_epoch > record.controller_epoch):
         raise OSError("a newer control plane holds the keeper")
 
 
 async def _signal_keeper(record: KeeperRecord, sig: signal.Signals, run_dir: Path) -> None:
-    # Recheck ownership and identity after the await, immediately before each signal.
+    # Read the state file off the loop, then recheck the fence and epoch on the loop
+    # immediately before the signal. Nothing is awaited between that check and the signal.
     if await _running(record.keeper_pid, record.keeper_started):
-        await asyncio.to_thread(_check_owner, record, run_dir)
+        current = await asyncio.to_thread(KeeperRecord.read, run_dir / STATE)
+        _reject_stale_owner(record, current)
         try:
             os.kill(record.keeper_pid, sig)
         except ProcessLookupError:
@@ -199,7 +201,8 @@ async def end_keeper(record: KeeperRecord, run_dir: Path) -> None:
 async def _end_child(record: KeeperRecord, run_dir: Path) -> None:
     if record.child_pid is not None and record.child_started is not None:
         if await _running(record.child_pid, record.child_started):
-            await asyncio.to_thread(_check_owner, record, run_dir)
+            current = await asyncio.to_thread(KeeperRecord.read, run_dir / STATE)
+            _reject_stale_owner(record, current)
             await proc_tree.end_orphan(record.child_pid, record.child_started, label=f"kept run {run_dir.name}")
 
 
