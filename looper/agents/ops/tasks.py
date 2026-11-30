@@ -2,9 +2,11 @@
 
 Each tool calls the code the dashboard's API calls (``projects``, the
 TaskRouter's messages, ``db.task_changes``), so the two check alike. A task
-the Manager creates is ready, not started; Looper adds its configuration and
-the question whether to start it to the Manager's reply (in a group chat only
-the question: the configuration is the operator's). A new project, and
+the Manager creates is ready, not started, unless the call asks to start it
+(``start``) and Looper may: the operator's own message, in an existing project
+(``StartHeld`` says why not). Looper adds its configuration and the question
+whether to start it, or that it started, to the Manager's reply (in a group
+chat without the configuration: it is the operator's). A new project, and
 cancelling a task, are ``high``: the user confirms them first.
 """
 
@@ -16,6 +18,7 @@ import operator
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +41,7 @@ from ..system_prompt import TASK_REQUIREMENT_LIMIT
 from ..task_notice import notify_target
 from ..tiers.journal import clip
 from ..tiers.task import resolve_work_dir
+from ..turn_context import SpeakerKind
 from . import API_CHANNEL, Call, ErrorCode, OpError, Risk, Tool, Turn
 
 logger = logging.getLogger(__name__)
@@ -50,6 +54,28 @@ PROJECTS_OFFERED = 10
 # What a group chat is shown of a new task instead of its configuration: a member answers by @-mentioning the bot
 # (a Lark group hands over nothing else), and the dashboard's Tasks page is the operator's.
 GROUP_START_QUESTION = "现在开始吗？@我回复「开始」就会启动。"
+# What replaces the configuration's first line, and in a group chat the start question, for a task started as it
+# was created.
+STARTED_HEAD = "任务已创建并启动："
+GROUP_STARTED = "任务已创建并启动。"
+
+
+class StartHeld(str, Enum):
+    """Why a task asked to start as it was created (``start``) was left ready instead."""
+
+    NOT_OPERATOR = "not_operator"  # not the operator's own message (``_operators_own``)
+    NEW_PROJECT = "new_project"  # its project was created with it
+    SHARED_IN_PLACE = "shared_in_place"  # it would run in place in the files of an in-place task in progress
+    START_FAILED = "start_failed"  # the start was refused or failed after the task was created
+
+
+_HELD = {
+    StartHeld.NOT_OPERATOR: "only the operator's own message starts a task as it is created",
+    StartHeld.NEW_PROJECT: "a task in a project created with it is not started at once",
+    StartHeld.SHARED_IN_PLACE: "another task in progress runs in place in the same directory, and this one would "
+                               "change the same files",
+    StartHeld.START_FAILED: "it could not be started",
+}
 # The statuses a task can be run again from: "restart" goes on from its saved plan, as Start on the Tasks page does;
 # "start_over" plans it anew.
 RESTARTABLE = db_tasks.RESTARTABLE_STATUSES
@@ -416,6 +442,7 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
             "workspace_mode": placement.workspace_mode}
     # Names and template constraints are Manager parameters; storage uses the same project shape as the console.
     data.pop("project", None)
+    data.pop("start", None)
     if project is not None:
         data["project_id"] = project["id"]
     else:
@@ -434,22 +461,77 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
         raise _request_error(exc) from None
     task_id, shown = result["task_id"], result["name"]
     project, created = result["project"], result["project_created"]
+    held = await _start_created(call, task_id, created, result["workspace"]) if arguments.get("start") is True \
+        else None
+    started = arguments.get("start") is True and held is None
     if turn.group or origin_session is not None:
-        block = GROUP_START_QUESTION
-        told = ("In this group chat Looper adds only the question whether to start it now after your reply, not the "
-                "task's configuration; do not repeat the question or list the configuration.")
+        if started:
+            block = GROUP_STARTED
+            told = ("In this group chat Looper adds only that the task was started after your reply, not the task's "
+                    "configuration; do not list the configuration.")
+        else:
+            block = GROUP_START_QUESTION
+            told = ("In this group chat Looper adds only the question whether to start it now after your reply, not "
+                    "the task's configuration; do not repeat the question or list the configuration.")
     else:
         block = result["configuration"]
         if fallbacks:
             block = block.replace(f"\n\n{START_QUESTION}",
                                   f"\n- 模板角色回退：{clip('；'.join(fallbacks), 1000)}\n\n{START_QUESTION}")
-        told = ("Looper adds the task's configuration and the question whether to start it now after your reply; "
-                "do not repeat them.")
+        if started:
+            block = f"{STARTED_HEAD}\n" + block.partition("\n")[2].removesuffix(f"\n\n{START_QUESTION}")
+            told = "Looper adds the task's configuration, saying it was started, after your reply; do not repeat it."
+        else:
+            told = ("Looper adds the task's configuration and the question whether to start it now after your "
+                    "reply; do not repeat them.")
     turn.blocks.append(block)
-    turn.created_task_blocks[task_id] = block
-    return {"task_id": task_id, "name": shown, "status": "ready", "project": project["name"],
-            "project_created": created, "work_dir": result["work_dir"], "workspace_mode": result["workspace"]["mode"],
-            "shown_to_user": told}
+    if not started:  # a start later in this turn changes the block (``_control``)
+        turn.created_task_blocks[task_id] = block
+    answer = {"task_id": task_id, "name": shown, "status": "started" if started else "ready",
+              "project": project["name"], "project_created": created, "work_dir": result["work_dir"],
+              "workspace_mode": result["workspace"]["mode"]}
+    if held is not None:
+        reason, detail = held
+        answer["not_started"] = {"reason": reason.value, "message": f"{_HELD[reason]}"
+                                 f"{f' ({detail})' if detail else ''}: it is ready, and Looper asks the user "
+                                 "whether to start it"}
+    answer["shown_to_user"] = told
+    return answer
+
+
+async def _operators_own(turn: Turn) -> bool:
+    """Whether ``turn`` is the operator's own message as code tells it: ``service.operator_call``, or the operator in
+    a group chat (``Turn.speaker``, classified from the channel's sender id, never from the text)."""
+    from .service import operator_call
+
+    if turn.autonomous:
+        return False
+    if await operator_call(turn):
+        return True
+    return turn.group and turn.principal is None and turn.client_id is None and turn.speaker is SpeakerKind.OPERATOR
+
+
+async def _start_created(call: Call, task_id: str, created_project: bool,
+                         check: Mapping[str, Any]) -> tuple[StartHeld, str] | None:
+    """Start the task ``call`` just created (``start``), as ``looper_task_control`` starts a ready task; None once
+    started, else why it was left ready (and the refusal's words). ``check`` is its ``task_workspaces.check``."""
+    if not await _operators_own(call.turn):
+        return StartHeld.NOT_OPERATOR, ""
+    if created_project:
+        return StartHeld.NEW_PROJECT, ""
+    shared = next((warning.get("tasks") or [] for warning in check.get("warnings") or ()
+                   if warning.get("kind") == task_workspaces.WarningKind.SHARED.value), [])
+    if task_workspaces.overwrites(check.get("mode") or "in_place", shared):
+        return StartHeld.SHARED_IN_PLACE, ""
+    from ..projects import start_ready_task
+    try:
+        await start_ready_task(task_id, call.platform.bus, call.manager_address)
+    except RequestError as exc:
+        return StartHeld.START_FAILED, str(exc)
+    except Exception as exc:  # created already: the call answers ok, with the task ready
+        logger.warning("could not start task %s as it was created", task_id, exc_info=True)
+        return StartHeld.START_FAILED, f"{type(exc).__name__}: {exc}"
+    return None
 
 
 async def _profile_choices(raw: Any, *, clearing: bool) -> dict[str, str | None]:
@@ -830,6 +912,19 @@ TOOLS: tuple[Tool, ...] = (
 
 
 _CREATE_TOOL = next(tool for tool in TOOLS if tool.name == "looper_task_create")
+# The Manager's own looper_task_create may also start the task (``start``); the API's task_create keeps its
+# ready-only contract (``loopercli create --start`` starts with a call of its own).
+_MANAGER_CREATE_TOOL = dataclasses.replace(
+    _CREATE_TOOL,
+    description="Create a task; with start, also start it. A project that does not exist is created only after the "
+                "user confirms it (the answer is needs_confirmation). Looper adds the task's configuration to your "
+                "reply, with the question whether to start it when it did not start.",
+    schema={**_CREATE_TOOL.schema, "properties": {
+        **_CREATE_TOOL.schema["properties"],
+        "start": {"type": "boolean",
+                  "description": "true: start it now too. Looper starts it only for the operator's own message, in "
+                                 "an existing project, and not in the files of an in-place task in progress; "
+                                 "otherwise it is created ready and not_started says why."}}})
 
 
 def task_directory_tool(tool: Tool) -> Tool:
@@ -861,9 +956,9 @@ def task_workflow_tool(tool: Tool, workflow_keys: Sequence[str] | None) -> Tool:
 
 
 def task_create_tool(template_keys: Sequence[str], workflow_keys: Sequence[str] = ()) -> Tool:
-    """``looper_task_create`` as a Manager sees it: with templates it also takes ``template`` and ``inputs``, and
-    ``project`` is judged by code; without, the tool itself."""
-    tool = task_workflow_tool(_CREATE_TOOL, workflow_keys)
+    """``looper_task_create`` as a Manager sees it (``start`` too): with templates it also takes ``template`` and
+    ``inputs``, and ``project`` is judged by code."""
+    tool = task_workflow_tool(_MANAGER_CREATE_TOOL, workflow_keys)
     if not template_keys:
         return tool
     schema = {
@@ -879,6 +974,6 @@ def task_create_tool(template_keys: Sequence[str], workflow_keys: Sequence[str] 
         },
     }
     return dataclasses.replace(
-        _CREATE_TOOL, schema=schema,
-        description=_CREATE_TOOL.description + " With a template, give its inputs; the template sets the project "
-                                               "unless it has none.")
+        _MANAGER_CREATE_TOOL, schema=schema,
+        description=_MANAGER_CREATE_TOOL.description + " With a template, give its inputs; the template sets the "
+                                                       "project unless it has none.")
