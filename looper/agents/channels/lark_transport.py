@@ -389,7 +389,7 @@ class CliTransport:
     async def _message(self, argv: list[str], *, return_id: bool, resolve_thread: bool = False) -> str | None:
         """Remember successful thread sends without turning a bookkeeping error into a send retry."""
         if return_id or self.on_thread_activity is not None:
-            answer = await lark_cli.run_json(argv)
+            answer = await lark_cli.run_json(argv, keep_result=True)
             data = answer.get("data", answer)
             if self.on_thread_activity is not None:
                 try:
@@ -408,7 +408,7 @@ class CliTransport:
             if isinstance(data, dict) and data.get("message_id") == lark_cli.sent_message_id(answer):
                 capture_sent(data)
             return lark_cli.sent_message_id(answer) if return_id else None
-        await lark_cli.run(argv)
+        await lark_cli.run(argv, keep_result=True)
         return None
 
     async def edit(self, message_id: str, *, text: str | None = None, markdown: str | None = None) -> None:

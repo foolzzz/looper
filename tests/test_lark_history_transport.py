@@ -21,7 +21,7 @@ def test_history_preserves_authorization_type_without_api_code(monkeypatch, exit
         async def spawn(*args, **kwargs):
             return SimpleNamespace(returncode=exit_code, args=args)
 
-        async def joined(process, timeout):
+        async def joined(process, timeout, **_):
             return (b"", payload) if exit_code else (payload, b"")
 
         monkeypatch.setattr(lark_cli, "_spawn", spawn)

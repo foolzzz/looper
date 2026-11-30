@@ -29,6 +29,7 @@ from looper.agents.channels.lark_cli import (
     LarkCliError, bot_info_command, consume_command, reaction_command, reply_command, search_command, send_command,
     whoami_command, resource_command,
 )
+from looper.agents.channels.lark_inbox import LarkInbox
 from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
 from looper.agents.supervisor import RECANCEL_SEC
 
@@ -590,9 +591,9 @@ def test_a_stop_arriving_as_a_send_finishes_ends_and_records_it_once(
     async def main() -> None:
         sent, release = asyncio.Event(), asyncio.Event()
 
-        async def held(process: Any, timeout: float) -> tuple[bytes, bytes]:
+        async def held(process: Any, timeout: float, **kwargs: Any) -> tuple[bytes, bytes]:
             # Pause on this task, after it received the result, so stop() and the delivery record share a turn.
-            result = await joined(process, timeout)
+            result = await joined(process, timeout, **kwargs)
             if not overtaken and "+messages-send" in getattr(process, "args", ()):
                 sent.set()
                 await release.wait()
@@ -733,6 +734,137 @@ def test_a_send_that_succeeded_as_the_stop_cancelled_it_is_not_replayed(
         assert all("--idempotency-key" not in call for call in sends())
         looked_up = any("om_" in arg and "/messages/" in arg for call in _calls(lark_cli_stand_in) for arg in call)
         assert looked_up or not tracking, _calls(lark_cli_stand_in)
+
+    asyncio.run(main())
+
+
+def _hold_reader(monkeypatch: pytest.MonkeyPatch, pick: Callable[[int], bool]) -> list[Any]:
+    """For the picked call (counted from 1): its child has exited and been read, and the reader hands the result
+    over only once a cancellation has arrived. The returned list holds that child once its result is held."""
+    take = lark_cli._take
+    held: list[Any] = []
+    count = [0]
+
+    def reading(process: Any, timeout: float, cancelled: threading.Event) -> tuple[str, bytes, bytes]:
+        count[0] += 1
+        picked = pick(count[0])
+        result = take(process, timeout, cancelled)
+        if picked:
+            held.append(process)
+            cancelled.wait(30)
+        return result
+
+    monkeypatch.setattr(lark_cli, "_take", reading)
+    return held
+
+
+_OK_ANSWER = ["/bin/echo", '{"ok": true, "data": {"message_id": "om_synthetic_sent"}}']
+
+
+def test_a_stop_during_a_thread_catch_up_read_is_not_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read that finishes as the stop cancels it ends there: its scan asks for no further page."""
+    held = _hold_reader(monkeypatch, lambda number: number == 1)
+    calls: list[str] = []
+
+    async def main() -> None:
+        adapter = _adapter(tmp_path)
+        adapter._inbox = await LarkInbox.open(tmp_path / "inbox.sqlite3")
+
+        async def recent(*_: Any) -> list[str]:
+            return ["omt_synthetic"]
+
+        async def roots(*_: Any, **__: Any) -> dict[str, Any]:
+            return {"roots": [], "has_more": False}
+
+        async def thread(thread_id: str, page_token: str = "") -> dict[str, Any]:
+            calls.append(page_token)
+            await lark_cli.run(_OK_ANSWER if len(calls) == 1 else ["/bin/sleep", "20"])
+            return {"messages": [], "has_more": True, "page_token": page_token + "x", "chat_type": "group"}
+
+        monkeypatch.setattr(adapter._inbox, "recent_threads", recent)
+        adapter._transport.list_threads = roots
+        adapter._transport.list_thread_messages = thread
+        stats = dict.fromkeys(("failures", "threads_scanned", "thread_failures", "thread_roots_capped",
+                               "messages_found", "handled", "duplicates", "too_old"), 0)
+        adapter._running = True
+        adapter._catchup_task = catching = asyncio.create_task(
+            adapter._catchup_threads("oc_synthetic", start=0, end=time.time(), stats=stats))
+        async with asyncio.timeout(10):
+            while not held:
+                await asyncio.sleep(0.01)
+        stopping = asyncio.create_task(adapter.stop())
+        try:
+            done, _ = await asyncio.wait({stopping}, timeout=10)
+            assert done, "stop() is still waiting for the catch-up reads"
+            stopping.result()
+            assert catching.cancelled()
+            assert calls == [""]
+        finally:
+            for task in (stopping, catching):
+                while not task.done():
+                    task.cancel()
+                    await asyncio.wait({task}, timeout=1)
+
+    asyncio.run(main())
+
+
+def test_a_deadline_over_the_name_lookups_expires_on_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The batch lookup fails, and the first single lookup finishes as the deadline expires: no lookup follows."""
+    held = _hold_reader(monkeypatch, lambda number: number == 2)
+    lookups: list[list[str]] = []
+
+    def search(*, open_ids: Any = (), **_: Any) -> list[str]:
+        lookups.append(list(open_ids))
+        if len(lookups) == 1:
+            return ["/usr/bin/false"]
+        return _OK_ANSWER if len(lookups) == 2 else ["/bin/sleep", "20"]
+
+    monkeypatch.setattr(lark_cli, "search_command", search)
+    lark_cli.forget()
+
+    async def main() -> None:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(3):
+                await lark_cli.names([f"ou_synthetic_{number}" for number in range(3)])
+        assert held, "the deadline expired before the lookup under test"
+        assert time.monotonic() - started < 10
+        assert len(lookups) == 2
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("tracking", [False, True], ids=["bare", "thread-tracking"])
+@pytest.mark.parametrize("script", [
+    """echo '{"ok": false, "error": {"message": "synthetic refusal"}}'""",
+    "echo 'not json'",
+    """echo '["not an object"]'""",
+    """echo '{"ok": true}'; exit 1""",
+], ids=["ok-false", "not-json", "not-an-object", "non-zero-exit"])
+def test_a_cancelled_send_that_did_not_succeed_stays_cancelled(
+    monkeypatch: pytest.MonkeyPatch, script: str, tracking: bool,
+) -> None:
+    held = _hold_reader(monkeypatch, lambda number: number == 1)
+    monkeypatch.setattr(lark_cli, "send_command", lambda **_: ["/bin/sh", "-c", script])
+
+    async def main() -> None:
+        transport = lark_transport.CliTransport()
+        if tracking:
+            async def remember(chat_id: str, thread_id: str) -> None:
+                return None
+
+            transport.on_thread_activity = remember
+        sending = asyncio.create_task(transport.send(chat_id="oc_synthetic", text="synthetic"))
+        async with asyncio.timeout(10):
+            while not held:
+                await asyncio.sleep(0.01)
+        sending.cancel()
+        done, _ = await asyncio.wait({sending}, timeout=10)
+        assert done
+        assert sending.cancelled(), repr(sending.exception())
+        assert held[0].returncode is not None  # reaped
 
     asyncio.run(main())
 

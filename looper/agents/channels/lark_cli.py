@@ -430,12 +430,23 @@ def _take(process: subprocess.Popen[bytes], timeout: float, cancelled: threading
         return "done", stdout or b"", stderr or b""
 
 
-async def _joined(process: subprocess.Popen[bytes], timeout: float) -> tuple[bytes, bytes]:
+def _answered_ok(stdout: bytes) -> bool:
+    """Whether ``stdout`` is an answer ``run_json`` accepts: a JSON object that does not say ``ok: false``."""
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return False
+    return isinstance(data, dict) and data.get("ok") is not False
+
+
+async def _joined(process: subprocess.Popen[bytes], timeout: float, *,
+                  keep_result: bool = False) -> tuple[bytes, bytes]:
     """``process``'s stdout and stderr, read off the loop.
 
     ``asyncio.TimeoutError`` when it outlives ``timeout`` (the process is already killed and reaped). A
     cancellation tells that thread to kill and reap it, then waits ``_REAP_SECONDS`` for the thread to finish.
-    A call found to have exited 0 by then returns its output instead of raising the cancellation.
+    With ``keep_result`` (a send), a call found by then to have exited 0 with a successful answer returns its
+    output instead of raising the cancellation.
     The same thread owns every ``Popen`` call: ``kill`` from the loop while this thread is in ``communicate``
     is not safe. A reader that ignores the cancellation does not keep the process alive (``_off_loop``).
     """
@@ -454,9 +465,11 @@ async def _joined(process: subprocess.Popen[bytes], timeout: float) -> tuple[byt
     except asyncio.CancelledError:
         cancelled.set()
         await _off_loop(finished.wait, _REAP_SECONDS)
-        # A call that already succeeded returns its result: a send nobody records is sent again after a restart.
+        # A send that already succeeded returns its result: one nobody records is sent again after a restart.
         # The cancellation is dropped here, and a stop that is still waiting cancels again (``cancel_and_wait``).
-        if not (box and box[0][0] == "done" and process.returncode == 0):
+        # Reads never ask for this: a dropped cancellation would outlive a deadline or a stop.
+        if not (keep_result and box and box[0][0] == "done" and process.returncode == 0
+                and _answered_ok(box[0][1])):
             raise
     kind, stdout, stderr = box[0]
     if kind == "timeout":
@@ -466,8 +479,10 @@ async def _joined(process: subprocess.Popen[bytes], timeout: float) -> tuple[byt
     return stdout, stderr
 
 
-async def run(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS, cwd: Path | None = None) -> bytes:
-    """Run a lark-cli call; its stdout, or ``LarkCliError`` with lark-cli's reason."""
+async def run(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS, cwd: Path | None = None,
+              keep_result: bool = False) -> bytes:
+    """Run a lark-cli call; its stdout, or ``LarkCliError`` with lark-cli's reason. ``keep_result`` is for sends
+    only (``_joined``)."""
     try:
         process = await _spawn(
             *argv, env=environment(), cwd=cwd, stdin=subprocess.DEVNULL,
@@ -475,7 +490,7 @@ async def run(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS, cwd: Pa
     except OSError as exc:
         raise LarkCliError(f"lark-cli could not start: {exc}", not_sent=True) from None
     try:
-        stdout, stderr = await _joined(process, timeout)
+        stdout, stderr = await _joined(process, timeout, keep_result=keep_result)
     except asyncio.TimeoutError:
         raise LarkCliError(f"lark-cli did not answer within {timeout:g} s", error_type=TIMEOUT) from None
     if process.returncode != 0:
@@ -489,8 +504,8 @@ async def run(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS, cwd: Pa
 
 
 async def run_json(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS,
-                   cwd: Path | None = None) -> dict[str, Any]:
-    out = await run(argv, timeout=timeout, cwd=cwd)
+                   cwd: Path | None = None, keep_result: bool = False) -> dict[str, Any]:
+    out = await run(argv, timeout=timeout, cwd=cwd, keep_result=keep_result)
     try:
         data = json.loads(out)
     except ValueError:
