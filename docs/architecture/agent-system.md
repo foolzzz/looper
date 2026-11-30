@@ -2738,7 +2738,9 @@ Manager tools.
     holds the proxy's address and the request gate holds the destination. The
     run also cannot start a process, a thread or a datagram socket through the
     built-in modules. This is not a sandbox: a reference taken before the
-    bootstrap ran is not reached; a name is resolved only for a connection the gate permits;
+    bootstrap ran is not reached; name resolution is not covered either (a direct DNS call is not
+    gated); the rc.5 tool-less run is observed to resolve only the configured
+    host name, which is behaviour, not a guarantee of the gate;
   - it runs one resolved executable that was checked together with its
     `dsh-base` and `dsh-headless` packages (another version, a missing package
     or a kept session directory is refused);
