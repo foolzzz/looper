@@ -18,6 +18,25 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.47] - 2026-11-30
+
+Frozen at `2f302d14c` (the merge of [#1939](https://github.com/foolzzz/looper/pull/1939)): everything merged to main after v2.15.46's freeze `d7b909b6a`, up to that commit. Tag this release PR's own head after merge if main has moved beyond the freeze. The release body is [docs/releases/v2.15.47.md](docs/releases/v2.15.47.md). No database migration and no dependency change. Read Before you upgrade in the release body first.
+
+### Changed
+
+- **DSH accepts any saved model id** ([#1938](https://github.com/foolzzz/looper/pull/1938)). A DSH Agent Profile no longer has to use one of four DeepSeek names: any model saved for a Messages-compatible provider is accepted and its id is sent unchanged (only `deepseek-flash[1m]` and `deepseek-v4-pro[1m]` lose the suffix). The registry's DSH `supported_models` is now `null`, and the CLI path passes the model's saved context window.
+- **A Grok Profile with an unsupported effort is refused when it is saved** ([#1939](https://github.com/foolzzz/looper/pull/1939)). Only `low`, `medium`, `high` and `xhigh` are accepted. Profiles saved earlier with another effort stay readable; while one exists, updating its model or provider is refused until its effort is changed.
+- **Task Manager ref report, off by default** ([#1894](https://github.com/foolzzz/looper/pull/1894)): symbolic refs are followed hop by hop, an undecided fast-forward walk is reported as `fast_forward_unverified`, a report entry has a restore command or a typed `not_restorable` reason, and restore commands are given only where the repository keeps its refs in files (a reftable repository gets an informational report).
+- **Browser system settings, default off** ([#1919](https://github.com/foolzzz/looper/pull/1919)): `browser.enabled`, `browser.user_chrome`, `browser.desktop` and `browser.retention_days` are stored and read; nothing consumes them yet, so prompts, tool lists, launch arguments and the OpenAPI document do not change.
+
+### Fixed
+
+- **A kept run whose child exited keeps its reported exit when the connection fails** ([#1933](https://github.com/foolzzz/looper/pull/1933)): the frames that had already arrived are delivered first, and the verdict falls back to the exit the keeper recorded, so the run is no longer recorded as lost and retried.
+
+### Internal
+
+- A spending cap for real-mode evaluations ([#1927](https://github.com/foolzzz/looper/pull/1927); `evals/` and `examples/`, outside the wheel); a test wait for the created intent-rule notice ([#1935](https://github.com/foolzzz/looper/pull/1935)).
+
 ## [2.15.46] - 2026-11-28
 
 Frozen at `d7b909b6a` (the merge of [#1931](https://github.com/foolzzz/looper/pull/1931)): everything merged to main after v2.15.45's freeze `946876e38`, up to that commit. Tag this release PR's own head after merge if main has moved beyond the freeze. The release body is [docs/releases/v2.15.46.md](docs/releases/v2.15.46.md). No database migration and no dependency change. Read Before you upgrade in the release body first.
