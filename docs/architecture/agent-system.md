@@ -457,9 +457,12 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   dashboard chat all, each with its chat. The code-owned `TOOLS_CONTRACT`, appended to the editable
   system prompt, says how to use the tools: read freely; change things only
   when the user's message asks, in the turn answering it; never ask for, take
-  or repeat a key, token or password; before creating a
-  task, know its project (never presented as decided before the user chose
-  it) and its directory (never picked by Claude); a task under way gets what
+  or repeat a key, token or password; once it knows a task's project (never
+  presented as decided before the user chose it) and its directory (never
+  picked by Claude), create the task in the turn that asks for it, with
+  `start` unless the user said not to start it yet, without asking the user to
+  confirm (only a speaker the turn context names as not the operator is asked
+  first, and the task is then created without `start`); a task under way gets what
   the user adds as a supplement; the user's answer to an open gate goes to it
   with `looper_task_gate_reply`, which sends the user's own message (asking
   first which gate when it could be more than one), and nothing else does; refer to what Looper writes itself instead
@@ -685,10 +688,13 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   See the [operator profile RFC](rfcs/operator-profile-v0.zh-CN.md) for the original compiler design.
 - The reply is Claude's words, then what Looper itself writes to the user in
   that turn (`Turn.blocks`): a new task's configuration with the question
-  whether to start it, and what an operation needing confirmation does. In a
-  group chat (`Turn.group`) a new task or schedule adds only the question
+  whether to start it (headed 「任务已创建并启动：」 instead, without the question,
+  when the creating call started it), and what an operation needing
+  confirmation does. In a group chat (`Turn.group`) a new task or schedule adds
+  only the question
   (「现在开始吗？@我回复「开始」就会启动。」, 「要启用吗？@我回复「启用」就启用…」),
-  and nothing once the turn started the task: the configuration (directories,
+  「任务已创建并启动。」 for a task its creating call started, and nothing once a
+  later call of the turn started the task: the configuration (directories,
   profiles, caps) is the operator's, and the tool's `shown_to_user` says so. A
   turn that fails still shows what a tool did before it failed
 - A new task is named by the tool's required `title`: a few words in the
@@ -6376,7 +6382,7 @@ contract 5.3 KB (5,309 bytes of `TOOLS_CONTRACT`).
 |---|---|---|
 | `looper_overview` | Task counts by group, the running tasks (with their own Worker and Reviewer limits, when set) and step runs, each active project's load against its limits, today's spend, unhealthy components | read |
 | `looper_tasks` | `list` (newest first; by `query` words in the id, name, requirement or project, by `group`, by `project`; at most `limit`) or `get` one task: status, phase, directory, requirement, steps, supplements (delivered or not), latest progress note, result, cost, and its Worker and Reviewer concurrency limits with their source (as `GET /api/tasks/:id` gives them) | read |
-| `looper_task_create` | Create a ready task: `requirement`, `title`, `project` (matched by name ignoring case), `work_dir` (its workspace; else the project's default; a new project, or one without a default, needs one), `workspace_mode` and `base` (only when the user asks: [Task workspaces](#task-workspaces)), `goal_id`, `profiles` (an Agent Profile by id or name for some roles), and `workflow` (a preset key, or `none` to disable the project default). The task records the chat it came from (its progress, and in Telegram or Lark its end notice) and whether it is a group chat. Looper adds the configuration block (how the task runs in its directory and each warning, the settings in effect for the task, with the layer each came from, the project's review policy, spend cap, lessons setting and the task's Worker and Reviewer limits) and the start question; in a group chat only the start question | write; a new project is high |
+| `looper_task_create` | Create a ready task: `requirement`, `title`, `project` (matched by name ignoring case), `work_dir` (its workspace; else the project's default; a new project, or one without a default, needs one), `workspace_mode` and `base` (only when the user asks: [Task workspaces](#task-workspaces)), `goal_id`, `profiles` (an Agent Profile by id or name for some roles), and `workflow` (a preset key, or `none` to disable the project default). With `start` (the Manager's own tool only; the API's `task_create` stays ready-only) the call also starts the task as `looper_task_control` `start` does, only for the operator's own message (`service.operator_call`, or the operator in a group chat by the classified `Turn.speaker`) in an existing project, and not when it would run in place in the files of an in-place task in progress; otherwise the task stays ready and the answer's `not_started` names why (`StartHeld`: `not_operator`, `new_project`, `shared_in_place`, `start_failed`), also after a confirmed new project. The task records the chat it came from (its progress, and in Telegram or Lark its end notice) and whether it is a group chat. Looper adds the configuration block (how the task runs in its directory and each warning, the settings in effect for the task, with the layer each came from, the project's review policy, spend cap, lessons setting and the task's Worker and Reviewer limits) and the start question, or for a task the call started the block headed 「任务已创建并启动：」; in a group chat only the start question, or 「任务已创建并启动。」 | write; a new project is high |
 | `looper_task_control` | `start` a ready task (`TASK_START`); `stop` a running one; `restart` a stopped, failed or cancelled one, going on from its saved plan (`TASK_RESTART` `continue`); `start_over` one, planned anew with its steps, plan and Planner session deleted (`start_over`; the confirmation says how many accepted steps it deletes); `cancel` a running one | write; start_over and cancel are high |
 | `looper_task_instruct` | Add the user's words to a running task as a supplement (`via` `manager:<channel>`), delivered to its Planner like any ([Changes to a task](#changes-to-a-task)) | write |
 | `looper_task_gate_reply` | Add the user's message this turn answers to a user gate waiting for them (`task_id`, `gate`, `end` to end the discussion), as the task page does: Looper sends the message itself, or the `excerpt` of it the model names, which must be in it word for word; a turn that answers no message is refused. The channel message it is is kept, so the Planner's reply goes under it when it came from the gate's chat ([User gates](#user-gates)) | write |
@@ -6747,7 +6753,7 @@ Project Execution settings select `default_workflow`. The task form preselects
 it, summarizes the preset and displays its fixed Profiles read-only; task
 details show the immutable workflow. The Manager lists workflow keys and names
 only when presets exist, offers those keys and `none` in its creation tool,
-and names the selected workflow in the creation confirmation. It uses a preset
+and names the selected workflow in the new task's configuration block. It uses a preset
 only when requested or supplied by the project default. `looper_projects`
 can update `dependency_conditions`; get and list return its stored value.
 
