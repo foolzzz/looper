@@ -1,5 +1,5 @@
 {
-  "baseline_revision": "39f329ac444f0f6d9783011b258626dc3679095d",
+  "baseline_revision": "5151c4b70771a4dbeca67b7d121bf6f2d5cce91f",
   "database_items": {
     "bridge": {
       "attention/catchup": "47b1dc6cc54a92fd9d3c765072ce50d580ec0153b9f5c8343fcbfd599ad694ab",
@@ -74,7 +74,7 @@
     "argv/worker": "c903ae16a5d0b58174843f7c7006520d8a32cc4946089059daf5388fcf710462",
     "channel/lark/post": "2818b2bf3825d14a3c7c6921dbc945087c22271807e5236f04ce82ad4abbb31a",
     "channel/lark/reply": "b2d7bf7f266ef848bdc7c4439eeeb38ddc7f9cd6f1d926fb869e8b0dc6027e14",
-    "contract/manager": "1e090fdc5192bb832cae52a6bf4f74033ad21c8d22bd3ab1cd533c6705090609",
+    "contract/manager": "bddccb2026cd2c25cfd3084b2e612db55796357aea55611b12a44acde26d9bc4",
     "contract/planner": "4c2a6d52d9f3f4669e805e40508afc1890248279926132b22d2e1c8ab29b5a2a",
     "contract/processor": "ac8ee55d5326176cf8d4f44e5d3dc0f9aa91ad0d101313b7dc3ea7b72c50db5f",
     "contract/reviewer": "d29f6db51b8b38be0b0bcb7de00e9a31440b4ec28f224895603a069670dbf189",
@@ -100,12 +100,12 @@
     "operation/message_stream.status/description": "46a5321307040b14764fbb6b41e9e61f5912bcc9cb54532e2bf320e4887ec04a",
     "operation/message_stream.status/request": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
     "operation/message_stream.status/result": "fbc37a38fbd3f33444b041b012145b43dc69315b3e84b1529ad72a29f2a72823",
-    "process/manager": "5972719fbd3f64ee703ac0403696b87ebf979b32a93e4888c7b75499eddd815c",
+    "process/manager": "ac95298c379d3577652c9e8448192207c09092cef9140f3723c13cbda866baf5",
     "process/planner": "793dc787a0929b49a19da4d291100f9bf280b287b7e22e4bac2134f4d7c19fbf",
     "process/processor": "3c49048dbe8cb48c20bba1c75638a0b73a585f43beaecb91e647ca3d3a7feb20",
     "process/reviewer": "4c8279d6d2a663c84bac58d93b199c3605dc785da0b69dea1486d8650ef11034",
     "process/worker": "0d99d8a894810640b995d10b06ab1073ce06551c65da60061e02c49335b5796c",
-    "prompt/manager": "7d14661d728105ddd57740dc865754ac93a3a509613d185b65ec5a9adea55ebf",
+    "prompt/manager": "d4c8fb34164cfa3607b9841c7535da18c6a4e28586f1ec66fa886499333f64b2",
     "prompt/planner": "6465e90f2384c7f968d86b10c4f2c7b2f39cbdc547c64dd3f28e81f6ae07ec71",
     "prompt/processor": "a206d33dde54ae64f95474d75fce3b9e4422fff9a5655e00f54771028477d20e",
     "prompt/reviewer": "41c2df9357c6c1b68a170fdb6f0bf7c6e960812cc47590219caaab374c8878c3",
