@@ -264,13 +264,14 @@ async def recent_conversations(
 ) -> list[dict[str, Any]]:
     """Manager ``manager_id``'s (default: the default Manager's; a thread without a ``chat_threads`` row is the
     default's) most recently active chat sessions, newest first, each with its last ``messages``
-    messages, oldest first: ``[{"session_id", "messages": [{"role", "content", "created_at", "delivery_failure"}]}]``
+    messages, oldest first:
+    ``[{"session_id", "messages": [{"role", "content", "channel", "created_at", "delivery_failure"}]}]``
     (``delivery_failure`` set for an answer its channel could not send). Planner threads and task conversations
     are left out, and so are the threads of API clients, unless ``client_id`` names one: then only that client's."""
     pool = pool or get_pool()
     rows = await pool.fetch(
         """
-        SELECT r.session_id, m.role, m.content, m.created_at, m.delivery_failure
+        SELECT r.session_id, m.role, m.content, m.channel, m.created_at, m.delivery_failure
         FROM (
             SELECT c.session_id, max(c.id) AS last_id FROM chat_messages c
             LEFT JOIN chat_threads t ON t.session_id = c.session_id
@@ -280,7 +281,7 @@ async def recent_conversations(
             GROUP BY c.session_id ORDER BY max(c.id) DESC LIMIT $1
         ) r
         CROSS JOIN LATERAL (
-            SELECT c.id, c.role, c.content, c.created_at, c.delivery_failure FROM chat_messages c
+            SELECT c.id, c.role, c.content, c.channel, c.created_at, c.delivery_failure FROM chat_messages c
             WHERE c.session_id = r.session_id ORDER BY c.id DESC LIMIT $2
         ) m
         ORDER BY r.last_id DESC, m.id ASC
@@ -290,8 +291,8 @@ async def recent_conversations(
     conversations: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         conversations.setdefault(row["session_id"], []).append(
-            {"role": row["role"], "content": row["content"], "created_at": row["created_at"],
-             "delivery_failure": row["delivery_failure"]})
+            {"role": row["role"], "content": row["content"], "channel": row["channel"],
+             "created_at": row["created_at"], "delivery_failure": row["delivery_failure"]})
     return [{"session_id": session_id, "messages": items} for session_id, items in conversations.items()]
 
 

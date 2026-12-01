@@ -37,8 +37,8 @@ to ``call``.
 
 from __future__ import annotations
 
-import hashlib
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -100,7 +100,7 @@ BINDINGS_KEPT = 64
 TAINTING_TOOLS = frozenset({"looper_task_create", "looper_task_instruct", "looper_task_gate_reply",
                             "looper_task_update"})
 # The calls that start a task: they are judged by what the turn and its session read (``Call.untrusted``).
-STARTING_TOOLS = frozenset({"looper_task_create", "looper_task_control"})
+STARTING_TOOLS = frozenset({"looper_task_create", "looper_task_control", "looper_chat_task_control"})
 CALLS_KEPT = 4096  # the tool_use ids the hook can place in their turn
 CONFIRMATION_SECONDS = 600
 # How long a write call waits for the tool_use of its turn's stream that it matches (the event may trail the call).
@@ -744,7 +744,8 @@ class ManagerOps:
                 if await self._outbound_check(tool, arguments, turn, risk):
                     raise OpError(ErrorCode.BLOCKED, session_tools.SESSION_ERRORS[ErrorCode.BLOCKED])
             call = Call(arguments, turn, self._platform, scope=self._scope,
-                        confirmation={"session_key": session_key})
+                        confirmation={"session_key": session_key},
+                        untrusted=await self._takes_outside(turn) if tool.name in STARTING_TOOLS else ())
             if tool.escalate is not None and await tool.escalate(call) is not None:
                 risk = Risk.HIGH
                 raise OpError(ErrorCode.FORBIDDEN, session_tools.HIGH_REFUSAL)
@@ -755,7 +756,9 @@ class ManagerOps:
             message = str(exc) if isinstance(exc, _OperatorOnly) or str(exc) == session_tools.HIGH_REFUSAL else (
                 session_tools.SESSION_ERRORS[exc.code])
             await self._record(turn, tool, arguments, risk, "error", error_code=exc.code.value,
-                               result={"reason": "operator_only"} if isinstance(exc, _OperatorOnly) else {"message": message})
+                               result={"reason": "operator_only"} if isinstance(exc, _OperatorOnly)
+                               else {"not_started": exc.not_started} if isinstance(exc, StartRefused)
+                               else {"message": message})
             return _error(exc.code, message)
         except Exception:
             logger.exception("session task tool failed: %s", name)
@@ -1444,6 +1447,27 @@ class ManagerOps:
             await agent_sessions.add_untrusted_read(self._scope.manager_id, session, str(source))
             self._kept.add((session, source))
 
+    async def hand_over(self, handoff: str) -> None:
+        """The running session wrote ``handoff`` for the next one: what it read is stored with that text
+        (``take_handoff``), where it outlives a restart as the waiting handoff does."""
+        from ...db import agent_sessions
+
+        for source in await self._takes_outside(Turn(channel=None, chat=None)):
+            await agent_sessions.add_untrusted_read(self._scope.manager_id, _handoff_key(handoff), source)
+
+    async def take_handoff(self, handoff: str) -> None:
+        """A new session starts with ``handoff``: it takes what the session that wrote it had read."""
+        from ...db import agent_sessions
+
+        try:
+            sources = await agent_sessions.untrusted_reads(self._scope.manager_id, _handoff_key(handoff))
+        except Exception:
+            logger.warning("cannot read what the session before %s's handoff read", self._scope.manager_id,
+                           exc_info=True)
+            sources = {UntrustedInput.UNKNOWN}
+        if sources:
+            self.note_input(None, *sources)
+
     async def _keep_read(self, turn: Turn) -> None:
         """A call of this turn read content from elsewhere. A record that cannot be written fails the call: what it
         read is not handed on unrecorded."""
@@ -1743,6 +1767,11 @@ def _check_answering(turn: Turn) -> None:
 def tools_down_reply(problem: str) -> str:
     """What the user gets when the Manager's tools do not work: nothing was done, whatever Claude says."""
     return f"平台工具不可用，没有执行任何操作：{problem}。请检查 looper serve 的日志，或先在控制台里操作。"
+
+
+def _handoff_key(handoff: str) -> str:
+    """Where ``manager_untrusted_reads`` keeps what went into ``handoff``, in place of a session id."""
+    return f"handoff:{hashlib.sha256(handoff.encode()).hexdigest()}"
 
 
 def _digest(pending: _Pending) -> str:

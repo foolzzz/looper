@@ -43,6 +43,13 @@ async def note_direct_thread(session_id: str, channel_id: str, sender_id: str, *
         "ON CONFLICT (session_id) DO NOTHING", session_id, channel_id, sender_id)
 
 
+async def direct_thread_sender(session_id: str, *, db: Db | None = None) -> tuple[str, str] | None:
+    """(bot, sender id) a direct chat was recorded with; None for a chat without a record."""
+    row = await _db(db).fetchrow(
+        "SELECT channel_id, sender_id FROM chat_direct_threads WHERE session_id = $1", session_id)
+    return (row["channel_id"], row["sender_id"]) if row else None
+
+
 async def direct_thread_channels(*, db: Db | None = None) -> list[str]:
     """The bots with a recorded direct chat."""
     return [row["channel_id"] for row in await _db(db).fetch(
