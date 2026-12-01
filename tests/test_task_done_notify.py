@@ -422,6 +422,9 @@ def _run_a_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, planner_claude:
     monkeypatch.setattr(db_tasks, "get_task", AsyncMock(side_effect=lambda task_id: (
         {**agent_db.store.ready[task_id], "status": db_tasks.READY} if task_id in agent_db.store.ready else None)))
 
+    # A sender no operator id vouches for: the task is marked with what their messages brought.
+    monkeypatch.setattr(db_tasks, "mark_untrusted", AsyncMock())
+
     async def main() -> dict[str, NotifyTarget | None]:
         h = Harness(tmp_path, claude, always(WORK_OK))
         agent_db.find_project_by_name.return_value = {"id": "proj-1", "name": "calc", "description": "",

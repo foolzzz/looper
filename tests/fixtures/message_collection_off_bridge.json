@@ -74,7 +74,7 @@
     "argv/worker": "c903ae16a5d0b58174843f7c7006520d8a32cc4946089059daf5388fcf710462",
     "channel/lark/post": "2818b2bf3825d14a3c7c6921dbc945087c22271807e5236f04ce82ad4abbb31a",
     "channel/lark/reply": "b2d7bf7f266ef848bdc7c4439eeeb38ddc7f9cd6f1d926fb869e8b0dc6027e14",
-    "contract/manager": "bddccb2026cd2c25cfd3084b2e612db55796357aea55611b12a44acde26d9bc4",
+    "contract/manager": "1e090fdc5192bb832cae52a6bf4f74033ad21c8d22bd3ab1cd533c6705090609",
     "contract/planner": "4c2a6d52d9f3f4669e805e40508afc1890248279926132b22d2e1c8ab29b5a2a",
     "contract/processor": "ac8ee55d5326176cf8d4f44e5d3dc0f9aa91ad0d101313b7dc3ea7b72c50db5f",
     "contract/reviewer": "d29f6db51b8b38be0b0bcb7de00e9a31440b4ec28f224895603a069670dbf189",
