@@ -517,8 +517,7 @@ class Session:
         self.scenarios = root / 'scenarios.json'
         self.scenarios.write_text('{"manager": {}}')
         runner.install_claude(bin_dir, mode='fake' if self.args.fake else 'real', scenarios=self.scenarios,
-                              real_claude=self.args.claude, max_budget_usd=self.cap, spend=self.scope,
-                              resident=True)
+                              real_claude=self.args.claude, max_budget_usd=self.cap, spend=self.scope)
 
     def run(self, api: Any, database_url: str, world_file: Path, log: Path, world: dict[str, Any], work: Path) -> dict[str, Any]:
         import asyncpg

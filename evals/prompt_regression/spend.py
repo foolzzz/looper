@@ -22,17 +22,16 @@ subagent). The output limit is: the launcher pins ``CLAUDE_CODE_MAX_OUTPUT_TOKEN
 source the CLI takes its environment from and refuses the launch, before anything is reserved, when one sets another
 limit, a model alias, the subagent model or a context-window variable, or cannot be read.
 
-A one-shot process's reservation is replaced by a real figure only on that process's own evidence: a final
+Every launch's reservation is replaced by a real figure only on that process's own evidence: a final
 ``result`` whose ``total_cost_usd`` is read from its output, no input written to it and no turn event after that
-result, and its exit (plus one allowance unless it exited 0). A long-lived session is one the runner marked when
-it opened the session (``resident`` on the launch), not one whose arguments contain ``--input-format stream-json``:
-a one-shot ``run_command`` carries that flag too. The marked session is settled at the ``total_cost_usd`` it
-reported only when that same final result says the last turn is done, with no added allowance. Input written after
-the result, or a turn event after it, keeps the reservation (the cap plus one allowance) on exit 0, a non-zero
-exit and SIGTERM. The runner does not settle a launch: a case total is not a cost the process reported, and a
-dead wrapper can leave the child running. A process that ends without a reported cost keeps its reservation. The
-reservation is still taken before the process starts, and it is replaced only by a cost the process reported, so
-an unreported launch cannot be spent twice. A case's settlement, whatever its verdict, adds the reservation of
+result, and its exit (plus one allowance unless it exited 0). Arguments are not read to choose another rule.
+Input written after the result, or a turn event after it, keeps the reservation (the cap plus one allowance) on
+exit 0, a non-zero exit and SIGTERM. When the reservation stays open, the launch records why: the type names of
+the stream events after the last result, whether any input was written after that result, and the exit code or
+signal. The record has no message text. The runner does not settle a launch: a case total is not a cost the
+process reported, and a dead wrapper can leave the child running. A process that ends without a reported cost
+keeps its reservation. The reservation is still taken before the process starts, and it is replaced only by a
+cost the process reported, so an unreported launch cannot be spent twice. A case's settlement, whatever its verdict, adds the reservation of
 every process still open, running or dead, to what the case recorded. An interrupted or errored case also keeps
 what it held.
 """
@@ -297,9 +296,9 @@ class SpendLedger:
                       **({"refusal": kind.value} if kind else {})})
 
     def reserve_launch(self, run: str, requested: float | None, model: str | None, allowance: float,
-                       pid: int, *, resident: bool = False) -> tuple[str, float]:
+                       pid: int) -> tuple[str, float]:
         """The id and cap of one CLI process of case ``run``, reserved on the ledger; ``BudgetRefusal`` when it may
-        not start. ``resident`` marks a long-lived session, settled at its reported cost when it ends."""
+        not start. Every launch is settled by the same rule."""
         with self.locked():
             rows = self.rows
             held = self._runs(rows)[run]
@@ -320,8 +319,6 @@ class SpendLedger:
             row = {"kind": "launch", "run": run, "launch": launch, "model": model, "cap_usd": cap,
                    "allowance_usd": round(allowance, 6), "spent_usd": round(cap + allowance, 6),
                    "state": "open", "pid": pid, "at": _now()}
-            if resident:
-                row["resident"] = True
             self._append(row)
         return launch, cap
 
@@ -330,30 +327,16 @@ class SpendLedger:
             self._append({"kind": "launch", "run": run, "launch": launch, "spent_usd": round(spent, 6),
                           "state": "done", "at": _now()})
 
-    def settle_closed_resident(self, run: str, reported: float | None, *, launch: str | None = None) -> None:
-        """Replace one open resident launch with the cost its own process reported.
-
-        Only the launcher calls this, with that launch's id, after the process has exited and its final result
-        says no later turn started. ``reported`` is that process's ``total_cost_usd``. A missing launch id is the
-        runner: a case total is not the process's own record, and a dead wrapper can leave the child running, so
-        nothing is released. Nothing is released when the figure is missing or not positive, or the launch is not
-        an open resident one. A process that died without a result keeps its reservation.
-        """
-        if launch is None or reported is None:
-            return
-        try:
-            figure = float(reported)
-        except (TypeError, ValueError):
-            return
-        if not math.isfinite(figure) or figure <= 0:
-            return
+    def note_open_launch(self, run: str, launch: str, *, tail_types: list[str], input_after_result: bool,
+                         code: int) -> None:
+        """Record why an open launch was not settled. Type names, one boolean and the exit; no stream text."""
+        reason = {"tail_types": list(tail_types), "input_after_result": bool(input_after_result),
+                  "exit_code": code if code >= 0 else None, "signal": -code if code < 0 else None}
         with self.locked():
-            launches = self._runs(self.rows).get(run, {}).get("launches", {})
-            row = launches.get(launch)
-            if row is None or row.get("state") != "open" or not row.get("resident"):
+            row = self._runs(self.rows).get(run, {}).get("launches", {}).get(launch)
+            if row is None or row.get("state") != "open":
                 return
-            self._append({"kind": "launch", "run": run, "launch": launch, "spent_usd": round(figure, 6),
-                          "state": "done", "at": _now()})
+            self._append({**row, "open_because": reason, "at": _now()})
 
 
 class SpendScope:
@@ -374,27 +357,27 @@ class SpendScope:
         self.ledger.settle(self.run, float(spent or 0.0), outcome if spent is not None else "unknown")
 
     def settle_closed_resident(self, reported: float | None) -> None:
-        """The runner has stopped this case's server. It does not settle: it has no launch id and no verified exit."""
-        self.ledger.settle_closed_resident(self.run, reported)
+        """The runner has stopped this case's server. It does not settle a launch.
+
+        ``reported`` is not a cost the process recorded on its own final result, and a dead wrapper can leave the
+        child running, so nothing is released.
+        """
+        return
 
 
 def launcher_config(scope: SpendScope | None, *, command: list[str], env: Mapping[str, str],
-                    per_call: float | None, resident: bool = False) -> dict[str, Any]:
+                    per_call: float | None) -> dict[str, Any]:
     """The wrapper's settings; without a ``scope`` there is no ledger, and every model call is refused.
 
-    ``resident`` is set by the runner when this ``claude`` is a long-lived session. It is not read from the
-    arguments: a one-shot ``run_command`` carries the same ``--input-format``.
+    Every launch is settled by the same rule. The arguments are not read to choose another one.
     """
     if scope is None:
         return {"ledger": None, "command": command, "env": dict(env)}
     table, default = allowance_table()
-    config = {"ledger": str(scope.ledger.path), "total_cap": scope.ledger.total_cap, "run": scope.run,
-              "per_call": per_call, "launch_limit": scope.launch_limit, "allowances": table,
-              "default_allowance": default, "command": command, "env": dict(env),
-              "managed": [str(path) for path in MANAGED_SETTINGS]}
-    if resident:
-        config["resident"] = True
-    return config
+    return {"ledger": str(scope.ledger.path), "total_cap": scope.ledger.total_cap, "run": scope.run,
+            "per_call": per_call, "launch_limit": scope.launch_limit, "allowances": table,
+            "default_allowance": default, "command": command, "env": dict(env),
+            "managed": [str(path) for path in MANAGED_SETTINGS]}
 
 
 def open_ledger(path: Path | None, total_cap: float | None) -> SpendLedger:
@@ -597,9 +580,17 @@ def split_budget(args: list[str]) -> tuple[list[str], float | None, str | None]:
 BETWEEN_TURNS = frozenset({"control_response", "keep_alive", "rate_limit_event"})
 
 
+_TYPE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
+_TAIL_LIMIT = 64  # type names kept after the last result; the rest are dropped, and no text is kept
+
+
 class TurnState:
     """What a process's own streams show about its spend. ``cost`` is the highest ``total_cost_usd`` of its results;
-    ``finished`` holds only while the last of them has had no input and no turn event after it."""
+    ``finished`` holds only while the last of them has had no input and no turn event after it.
+
+    ``tail_types`` names stream events after that last result. ``input_after_result`` is whether any input was written
+    after it. Neither keeps message text.
+    """
 
     def __init__(self) -> None:
         self.cost: float | None = None
@@ -610,13 +601,26 @@ class TurnState:
         self._waiting: set[str] = set()
         self._echoes = False
         self._lock = threading.Lock()
+        self._saw_result = False
+        self._tail_types: list[str] = []
+        self._input_after_result = False
 
     @property
     def finished(self) -> bool:
         return self._finished and not (self._echoes and self._waiting)
 
+    def open_facts(self) -> tuple[list[str], bool]:
+        with self._lock:
+            return list(self._tail_types), self._input_after_result
+
+    def _remember(self, kind: object) -> None:
+        if isinstance(kind, str) and _TYPE_NAME.fullmatch(kind) and len(self._tail_types) < _TAIL_LIMIT:
+            self._tail_types.append(kind)
+
     def written(self, data: bytes) -> None:
         with self._lock:
+            if data and self._saw_result:
+                self._input_after_result = True
             self._finished = False
             *lines, self._partial = (self._partial + data).split(b"\n")
             for line in lines:
@@ -638,12 +642,21 @@ class TurnState:
         with self._lock:
             if kind == "result":
                 reported = event.get("total_cost_usd")
-                self._finished = (isinstance(reported, (int, float)) and not isinstance(reported, bool)
-                                  and reported >= 0)
-                if self._finished:
+                valid = (isinstance(reported, (int, float)) and not isinstance(reported, bool)
+                         and reported >= 0)
+                self._finished = valid
+                if valid:
                     self.cost = max(self.cost or 0.0, float(reported))
-            elif kind not in BETWEEN_TURNS:
-                self._finished = False
+                    self._saw_result = True
+                    self._tail_types = []
+                    self._input_after_result = False
+                elif self._saw_result:
+                    self._remember(kind)
+            else:
+                if kind not in BETWEEN_TURNS:
+                    self._finished = False
+                if self._saw_result:
+                    self._remember(kind)
             if kind == "user" and str(event.get("uuid")) in self._waiting:
                 self._waiting.remove(str(event.get("uuid")))
                 self._echoes = True
@@ -712,9 +725,7 @@ def launch(config_path: str, args: list[str]) -> int:
         requested = own if own is not None else config["per_call"]
         if config["launch_limit"] is not None:
             requested = min(requested, config["launch_limit"]) if requested is not None else config["launch_limit"]
-        resident = config.get("resident") is True
-        launch_id, cap = ledger.reserve_launch(config["run"], requested, model, allowance, os.getpid(),
-                                               resident=resident)
+        launch_id, cap = ledger.reserve_launch(config["run"], requested, model, allowance, os.getpid())
     except (BudgetRefusal, ValueError, IndexError, KeyError, OSError) as exc:
         print(f"eval spending cap: {exc}", file=sys.stderr, flush=True)
         return REFUSED_EXIT
@@ -741,17 +752,19 @@ def launch(config_path: str, args: list[str]) -> int:
     code = child.wait()
     ended.set()
     relay.join(timeout=5)
-    # Its own evidence. Both shapes need a final result with no input and no turn event after it. A one-shot
-    # whose exit was cut off keeps one more allowance. A resident session settles at the total it reported, with
-    # no added allowance. A later turn, or no reported cost, keeps the reservation.
+    # Its own evidence. A final result with no input and no turn event after it settles at the reported cost, plus
+    # one allowance unless the exit was 0. Anything else keeps the reservation and records why, with no message text.
     if not relay.is_alive() and state.cost is not None and state.finished:
-        if resident:
-            ledger.settle_closed_resident(config["run"], state.cost, launch=launch_id)
-        else:
-            ledger.settle_launch(config["run"], launch_id, state.cost if code == 0 else state.cost + allowance)
-    if code < 0:  # end the way the process did
-        signal.signal(-code, signal.SIG_DFL)
-        os.kill(os.getpid(), -code)
+        ledger.settle_launch(config["run"], launch_id, state.cost if code == 0 else state.cost + allowance)
+    else:
+        tail, wrote = state.open_facts()
+        ledger.note_open_launch(config["run"], launch_id, tail_types=tail, input_after_result=wrote, code=code)
+    if code < 0:  # end the way the process did; SIGKILL cannot be caught or handled
+        try:
+            signal.signal(-code, signal.SIG_DFL)
+            os.kill(os.getpid(), -code)
+        except OSError:
+            return 128 - code
     return code if code >= 0 else 128 - code
 
 

@@ -75,11 +75,10 @@ def spent_before(ledger: spending.SpendLedger, usd: float) -> None:
     ledger.settle(ledger.reserve("earlier", 1, "sonnet"), usd, "pass")
 
 
-def wrapper(world, ledger, *, per_call=1.0, name="bin", case="case",
-            resident: bool = False) -> tuple[Path, spending.SpendScope]:
+def wrapper(world, ledger, *, per_call=1.0, name="bin", case="case") -> tuple[Path, spending.SpendScope]:
     scope = spending.SpendScope.open(ledger, case, 1, "sonnet")
     script = runner.install_claude(world.root / name, mode="real", real_claude=str(world.claude),
-                                   max_budget_usd=per_call, spend=scope, resident=resident)
+                                   max_budget_usd=per_call, spend=scope)
     return script, scope
 
 
@@ -315,35 +314,23 @@ def test_a_resident_session_that_ends_after_its_last_result_settles_and_the_next
     A between-turns line may follow that result. The runner closing the case does not change the figure.
     """
     ledger = open_ledger(world.root / "ledger.jsonl", 1.0)
-    script, scope = wrapper(world, ledger, per_call=0.5, resident=True)
+    script, scope = wrapper(world, ledger, per_call=0.5)
     monkeypatch.setenv("FAKE_COST", "0.04")
     monkeypatch.setenv("FAKE_AFTER", json.dumps([{"type": "rate_limit_event"}]))
     assert call(script).returncode == 0
     (launch,) = launch_rows(ledger)
-    assert launch["state"] == "done" and launch.get("resident") is True
+    assert launch["state"] == "done" and launch.get("resident") is not True
+    assert "open_because" not in launch
     assert launch["spent_usd"] == pytest.approx(0.04)
     scope.settle_closed_resident(0.04)  # the server stopped; this is not a second settlement
     scope.settle(0.04, "pass")
     assert ledger.spent() == pytest.approx(0.04)
-    script2, scope2 = wrapper(world, ledger, per_call=0.5, name="bin-next", case="next", resident=True)
+    script2, scope2 = wrapper(world, ledger, per_call=0.5, name="bin-next", case="next")
     monkeypatch.setenv("FAKE_COST", "0.03")
     assert call(script2).returncode == 0
     scope2.settle(0.03, "pass")
     assert ledger.spent() == pytest.approx(0.07)
     assert ledger.spent() <= 1.0 + 1e-9
-
-
-def test_a_resident_session_that_exits_nonzero_after_its_last_result_settles_at_the_report(world, monkeypatch):
-    """A finished resident result is the launch's cost. A one-shot with the same arguments would add an allowance."""
-    ledger = open_ledger(world.root / "ledger.jsonl", 1.0)
-    script, _ = wrapper(world, ledger, per_call=0.5, resident=True)
-    monkeypatch.setenv("FAKE_COST", "0.04")
-    monkeypatch.setenv("FAKE_EXIT", "1")
-    assert call(script).returncode == 1
-    (launch,) = launch_rows(ledger)
-    assert launch["state"] == "done" and launch.get("resident") is True
-    assert launch["spent_usd"] == pytest.approx(0.04)
-    assert ledger.spent() == pytest.approx(0.04)
 
 
 @pytest.mark.parametrize("how, ending", [
@@ -355,7 +342,7 @@ def test_a_resident_session_that_exits_nonzero_after_its_last_result_settles_at_
 def test_a_resident_turn_in_flight_when_the_process_ends_keeps_the_reservation(world, monkeypatch, how, ending):
     """Turn 2 has started after turn 1's 0.04. Exit 0, a non-zero exit and SIGTERM all keep the 0.86 reservation."""
     ledger = open_ledger(world.root / "ledger.jsonl", 1.0)
-    script, scope = wrapper(world, ledger, per_call=0.5, resident=True)
+    script, scope = wrapper(world, ledger, per_call=0.5)
     monkeypatch.setenv("FAKE_COST", "0.04")
     if how == "event":
         monkeypatch.setenv("FAKE_AFTER", json.dumps([{"type": "assistant"}]))
@@ -387,9 +374,21 @@ def test_a_resident_turn_in_flight_when_the_process_ends_keeps_the_reservation(w
         assert done.returncode == (1 if ending == "exit1" else 0), done.stderr
     scope.settle_closed_resident(0.04)  # the runner must not replace the reservation with turn 1's cost
     (launch,) = launch_rows(ledger)
-    assert launch["state"] == "open" and launch.get("resident") is True
+    assert launch["state"] == "open" and launch.get("resident") is not True
     assert launch["spent_usd"] == pytest.approx(0.5 + SONNET)
     assert ledger.spent() == pytest.approx(0.5 + SONNET)
+    reason = launch["open_because"]
+    if how == "event":
+        assert reason["tail_types"] == ["assistant"]
+        assert reason["input_after_result"] is False
+    else:
+        assert reason["tail_types"] == []
+        assert reason["input_after_result"] is True
+        assert b'{"type": "user"}' not in (world.root / "ledger.jsonl").read_bytes()
+    if ending == "sigterm":
+        assert reason["exit_code"] is None and reason["signal"] == signal.SIGTERM
+    else:
+        assert reason["exit_code"] == (1 if ending == "exit1" else 0) and reason["signal"] is None
 
 
 @pytest.mark.parametrize("extra", [
@@ -416,7 +415,7 @@ def test_a_one_shot_with_the_real_argv_settles_by_the_one_shot_rule(world, monke
 def test_killing_only_the_wrapper_while_its_child_lives_keeps_the_reservation(world, monkeypatch):
     """The runner must not settle a launch whose child is still alive, even when the wrapper is gone."""
     ledger = open_ledger(world.root / "ledger.jsonl", 1.0)
-    script, scope = wrapper(world, ledger, per_call=0.5, resident=True)
+    script, scope = wrapper(world, ledger, per_call=0.5)
     gate, pidfile = world.root / "child-go", world.root / "child.pid"
     world.claude.write_text(f"""#!{sys.executable}
 import json, os, sys, time
@@ -469,9 +468,9 @@ def test_the_runner_does_not_settle_an_unreported_launch_from_the_case_total(wor
     """A case total a millionth above an already settled launch must not close the next open launch at 0.000001."""
     ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
     scope = spending.SpendScope.open(ledger, "case", 1, "sonnet")
-    first, _ = ledger.reserve_launch(scope.run, 0.5, "sonnet", SONNET, os.getpid(), resident=True)
+    first, _ = ledger.reserve_launch(scope.run, 0.5, "sonnet", SONNET, os.getpid())
     ledger.settle_launch(scope.run, first, 0.04)
-    second, _ = ledger.reserve_launch(scope.run, 0.5, "sonnet", SONNET, os.getpid(), resident=True)
+    second, _ = ledger.reserve_launch(scope.run, 0.5, "sonnet", SONNET, os.getpid())
     scope.settle_closed_resident(0.040001)
     rows = {row["launch"]: row for row in launch_rows(ledger)}
     assert rows[first]["state"] == "done" and rows[first]["spent_usd"] == pytest.approx(0.04)
@@ -482,7 +481,7 @@ def test_the_runner_does_not_settle_an_unreported_launch_from_the_case_total(wor
 
 def test_a_resident_session_killed_without_a_result_keeps_its_reservation(world, monkeypatch):
     ledger = open_ledger(world.root / "ledger.jsonl", 1.5)
-    script, scope = wrapper(world, ledger, per_call=0.5, resident=True)
+    script, scope = wrapper(world, ledger, per_call=0.5)
     monkeypatch.setenv("FAKE_HOLD", "1")  # no result until stdin closes
     monkeypatch.setenv("FAKE_COST", "0.04")
     process = subprocess.Popen([str(script), "--print", "--model", "sonnet", *ONE_SHOT_ARGV],
@@ -497,25 +496,73 @@ def test_a_resident_session_killed_without_a_result_keeps_its_reservation(world,
     scope.settle(0.0, "error")
     (launch,) = launch_rows(ledger)
     assert launch["state"] == "open"
+    reason = launch["open_because"]
+    assert reason["tail_types"] == [] and reason["input_after_result"] is False
+    assert reason["exit_code"] is None and reason["signal"] == signal.SIGTERM
     assert ledger.spent() == pytest.approx(0.5 + SONNET)
 
 
-def test_nine_resident_cases_at_the_measured_costs_fit_under_a_dollar_fifty(world, monkeypatch):
-    """Nine cases alternating the two measured resident-profile costs fit a 1.50 approval once each settles."""
-    measured = (0.0858, 0.0406)
-    costs = tuple(measured[index % 2] for index in range(9))
-    assert sum(costs) == pytest.approx(0.5914)
-    ledger = open_ledger(world.root / "ledger.jsonl", 1.5)
-    for index, cost in enumerate(costs):
-        script, scope = wrapper(world, ledger, per_call=0.5, name=f"bin{index}", case=f"case{index}", resident=True)
-        monkeypatch.setenv("FAKE_COST", str(cost))
-        done = call(script)
-        assert done.returncode == 0, done.stderr
-        scope.settle(cost, "pass")
-    assert len(launches(world)) == 9
-    assert ledger.refusals() == []
-    assert ledger.spent() == pytest.approx(sum(costs))
-    assert ledger.spent() <= 1.5 + 1e-9
+def test_a_one_shot_that_exits_nonzero_after_its_result_settles_with_the_allowance(world, monkeypatch):
+    """A stale resident flag on the wrapper does not drop the allowance.
+
+    A one-shot that exits non-zero after its result settles at the reported cost plus one allowance.
+    """
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    config_path = world.root / "bin" / "claude-spend.json"
+    config = json.loads(config_path.read_text())
+    config["resident"] = True
+    config_path.write_text(json.dumps(config))
+    monkeypatch.setenv("FAKE_COST", "0.04")
+    monkeypatch.setenv("FAKE_EXIT", "1")
+    done = call(script)
+    assert done.returncode == 1, done.stderr
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "done" and launch.get("resident") is not True
+    assert "open_because" not in launch
+    assert launch["spent_usd"] == pytest.approx(0.04 + SONNET)
+    assert ledger.spent() == pytest.approx(0.04 + SONNET)
+
+
+def test_a_trailing_event_keeps_the_reservation_and_records_its_type(world, monkeypatch):
+    """A turn event after the result keeps cap plus allowance, and the launch records that event's type only."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, scope = wrapper(world, ledger, per_call=0.5)
+    monkeypatch.setenv("FAKE_COST", "0.04")
+    monkeypatch.setenv("FAKE_AFTER", json.dumps([
+        {"type": "assistant", "message": {"content": "secret-tail-text"}},
+        {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"text": "secret-delta"}}},
+    ]))
+    done = call(script)
+    assert done.returncode == 0, done.stderr
+    scope.settle(0.04, "pass")
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "open"
+    assert launch["spent_usd"] == pytest.approx(0.5 + SONNET)
+    reason = launch["open_because"]
+    assert reason["tail_types"] == ["assistant", "stream_event"]
+    assert reason["input_after_result"] is False
+    assert reason["exit_code"] == 0 and reason["signal"] is None
+    blob = (world.root / "ledger.jsonl").read_text()
+    assert "secret-tail-text" not in blob and "secret-delta" not in blob
+    assert ledger.spent() == pytest.approx(0.04 + 0.5 + SONNET)
+
+
+def test_a_child_sigkill_after_its_result_settles_with_the_allowance(world, monkeypatch):
+    """SIGKILL cannot be handled. The wrapper still settles a finished non-zero exit and returns."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    world.claude.write_text(f"""#!{sys.executable}
+import json, os, signal
+print(json.dumps({{"type": "result", "total_cost_usd": 0.04}}), flush=True)
+os.kill(os.getpid(), signal.SIGKILL)
+""")
+    world.claude.chmod(0o755)
+    done = call(script)
+    assert done.returncode == 128 + signal.SIGKILL, done.stderr
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "done" and "open_because" not in launch
+    assert launch["spent_usd"] == pytest.approx(0.04 + SONNET)
 
 
 def held_open(script: Path, *args: str) -> subprocess.Popen:
@@ -537,6 +584,16 @@ def test_input_written_after_a_result_keeps_the_reservation(world, monkeypatch, 
     process.communicate(written, timeout=60)
     assert process.returncode == 0
     assert ledger.spent() == pytest.approx(0.01 if settled else 0.3 + SONNET)
+    (launch,) = launch_rows(ledger)
+    if settled:
+        assert "open_because" not in launch
+    else:
+        assert launch["state"] == "open"
+        reason = launch["open_because"]
+        assert reason["input_after_result"] is True
+        assert reason["exit_code"] == 0 and reason["signal"] is None
+        if len(written) > 1:
+            assert written.decode() not in (world.root / "ledger.jsonl").read_text()
 
 
 def test_input_the_process_never_read_keeps_the_reservation(world, monkeypatch):

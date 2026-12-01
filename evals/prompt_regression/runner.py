@@ -326,8 +326,7 @@ def uses_role_shim(tasks: Iterable[EvalTask]) -> bool:
 def install_claude(bin_dir: Path, *, mode: str, scenarios: Path | None = None,
                    max_budget_usd: float | None = None, real_claude: str | None = None,
                    real_reviewer: bool = False, failure_injection: bool = False,
-                   spend: SpendScope | Literal["stand-in"] | None = None,
-                   resident: bool = False) -> Path | None:
+                   spend: SpendScope | Literal["stand-in"] | None = None) -> Path | None:
     """Put the ``claude`` the server runs in ``bin_dir``: the stand-in, or real Claude Code with a budget (none when
     no agent runs it: ``real_claude`` None). With ``real_reviewer`` installs the role-selective stand-in in real
     mode. Each task script chooses real Reviewers, a real Planner, or a scripted Planner
@@ -336,8 +335,8 @@ def install_claude(bin_dir: Path, *, mode: str, scenarios: Path | None = None,
     A real ``claude`` is started only through the spending gate (``spend``): ``max_budget_usd`` is then what each call
     asks for, and the gate gives it that or less (``spend.launch_cap``). Without a ``spend`` scope the installed
     ``claude`` refuses every call that could reach a model; ``"stand-in"`` declares that ``real_claude`` is a
-    scripted program that spends nothing. ``resident`` marks a long-lived session the runner opened; the gate does
-    not infer that from the arguments."""
+    scripted program that spends nothing. Every launch is settled by the same rule; the gate does not read the
+    arguments to choose another one."""
     bin_dir.mkdir(parents=True, exist_ok=True)
     env: dict[str, str] = {}
     if mode == "fake":
@@ -358,7 +357,7 @@ def install_claude(bin_dir: Path, *, mode: str, scenarios: Path | None = None,
     if mode == "real" and spend != "stand-in":
         config = bin_dir / "claude-spend.json"
         config.write_text(json.dumps(spending.launcher_config(spend, command=target, env=env,
-                                                              per_call=max_budget_usd, resident=resident)))
+                                                              per_call=max_budget_usd)))
         script.write_text("#!/bin/sh\nexec " + " ".join(shlex.quote(part) for part in (
             sys.executable, "-I", str(Path(spending.__file__)), "launch", str(config))) + ' "$@"\n')
     else:
