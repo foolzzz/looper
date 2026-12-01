@@ -4008,6 +4008,29 @@ The tools are Looper's MCP tools, the same on every runtime.
   directory removed, a folder turned into a link out of it) is `problem`, and
   every tool refuses with it. It is a local path, so the configuration export
   leaves it out; the project's `vault` goes with the project.
+- **The obs-srv backend** (optional; `backend` defaults to `files`, which is
+  everything above and unchanged, and is not stored). `backend: "obs-srv"` points
+  the same three tools at an [obs-srv](https://github.com/foolzzz/obs-srv)
+  service instead of a local directory: `obs_srv_url` (http or https, no
+  credentials) and `obs_srv_token_file` (an absolute path to a file holding the
+  bearer token; the token itself is never stored, returned or logged, and the
+  setting view shows only `token_configured`). `path` and `worktree_root` are
+  not accepted; `writable`, `rules_file`, `manager_read` and `profile_source`
+  keep their meaning, and `writable` is Looper's own policy on top of obs-srv's
+  zones. Search maps to `/v1/search` (same `limit` 1 to 30; `words` is obs-srv's
+  matched terms, `matches` its total, `truncated` when there are more), read to
+  `/v1/read` (first 64 KiB, `sha256` of the whole file as obs-srv reports it) and
+  write to one `/v1/apply` `write` op (`expected_sha256` null is obs-srv's
+  `sha256: ""`, `reason` is the commit reason). obs-srv makes the commit, so
+  Looper runs no git, worktree or fast-forward for it. A 409 is `conflict`, 403
+  `forbidden`, 400 `invalid`, 404 `not_found`, 429 `rate_limited`; 401, other
+  statuses, network errors and the 15 s timeout are `unavailable` with a clear
+  message. Writes are never retried. Notes obs-srv marks untrusted, and
+  `inbox/`, are fenced like imported material. Features that need a local
+  directory (memory, the operator profile, project `knowledge_dir`) report
+  that the vault does not use the `files` backend and stay off. The dashboard
+  form edits the `files` settings only; saving it there switches back to
+  `files`, so set obs-srv through the API or the Manager's settings action.
 - **Who gets the tools.** A task's Planner, Workers and Reviewers, when the
   task's project has `vault` on and the setting holds. The default Manager gets
   `looper_vault_search` and `looper_vault_read`, never a write, when the
