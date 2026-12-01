@@ -1,8 +1,10 @@
 """Where Looper calls a model, and the Agent Profile that applies there.
 
 The registry is the list. ``layers`` is derived from ``agent_settings._chain`` so it cannot drift from
-resolution. This module only reads: it does not change a profile, a setting, or the order those layers
-resolve in.
+resolution. Explorer and task_manager report that chain, including layers ``resolve`` ignores; override
+counts use the subset ``resolve`` applies. This module only reads: it does not change a profile, a setting,
+or the order those layers resolve in. The read applies ``profile_problem`` and the same launch refusals a
+run would hit. It does not start a login check or read an API key.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from enum import Enum
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
-from .agent_settings import AgentSettings, AgentType, Layer, _chain, load_agent_settings
+from .agent_settings import SPAWN_ROLES, AgentSettings, AgentType, Launch, Layer, _chain, load_agent_settings
 from .profile_registry import AgentProfile, RegistryError, ResolvedAgentProfile
 
 # Every current AgentType calls a model. Morning brief, the status card, reminders, skill proposals,
@@ -71,6 +73,7 @@ class Incompatibility(str, Enum):
     RUNTIME_EXCLUDES_ROLE = "runtime_excludes_role"
     RUNTIME_UNKNOWN = "runtime_unknown"
     BINDING_INVALID = "binding_invalid"
+    PROVIDER_DISABLED = "provider_disabled"
 
 
 @dataclass(frozen=True)
@@ -88,7 +91,11 @@ class ModelUse:
 
     @property
     def layers(self) -> tuple[Layer, ...]:
-        """The layers ``_chain`` applies to this use's role, including a project's layers."""
+        """The layers ``_chain`` names for this use's role, including a project's layers.
+
+        Explorer and task_manager include layers ``resolve`` ignores. Override counts use
+        ``profile_override_layers``, the subset ``resolve`` applies.
+        """
         return chain_layers(self.role)
 
 
@@ -111,7 +118,7 @@ REGISTRY: tuple[ModelUse, ...] = (
          "A manager turn that runs while the session is idle.", Requirement.RESIDENT_SESSION,
          follows=Follows.MANAGER),
     _use("manager.handoff", AgentType.MANAGER, Group.CONVERSATION,
-         "The turn that continues a manager session from the profile that session already has.",
+         "The turn the current manager session writes before it switches to another profile.",
          Requirement.RESIDENT_SESSION, follows=Follows.PREVIOUS_SESSION),
     _use("planner", AgentType.PLANNER, Group.TASK_EXECUTION,
          "Plans a task and keeps its resident session.", Requirement.RESIDENT_SESSION),
@@ -121,7 +128,7 @@ REGISTRY: tuple[ModelUse, ...] = (
          "Reviews one step of a task.", side_effects=(SideEffect.RUNNING_STEPS_KEEP_OLD,)),
     _use("consult", AgentType.WORKER, Group.TASK_EXECUTION,
          "A read-only question answered as the worker or reviewer seat it follows.",
-         Requirement.READ_ONLY_ENFORCED, Requirement.NOT_GATEWAY_TRANSLATED, follows=Follows.SEAT),
+         Requirement.READ_ONLY_ENFORCED, follows=Follows.SEAT),
     _use("explorer", AgentType.EXPLORER, Group.TASK_EXECUTION,
          "Reads a project without changing it.",
          Requirement.READ_ONLY_ENFORCED, Requirement.NOT_GATEWAY_TRANSLATED),
@@ -218,6 +225,10 @@ _BUCKET = {
 
 
 def _matches(role: AgentType, row: StoredOverride) -> bool:
+    # A schedule stores a profile for planner, worker and reviewer and copies it onto the task. Resolution
+    # applies that layer only for the processor, so the count is not ``profile_override_layers``.
+    if row.layer is Layer.SCHEDULE:
+        return row.role == role.value
     if row.layer not in profile_override_layers(role):
         return False
     if row.layer is Layer.PROJECT:
@@ -306,13 +317,18 @@ def _requirement_reasons(profile: AgentProfile, requires: frozenset[Requirement]
 
 def incompatibilities(use: ModelUse, profile: AgentProfile) -> tuple[Incompatibility, ...]:
     """Why ``profile`` cannot run ``use``. A seat is compatible when either seat role can run it."""
+    from .profile_registry import disabled_problem
+
     if use.follows is Follows.SEAT:
         worker = _role_reasons(profile, AgentType.WORKER)
         reviewer = _role_reasons(profile, AgentType.REVIEWER)
         role_reasons = worker if worker and reviewer else ()
     else:
         role_reasons = _role_reasons(profile, use.role)
-    return _dedupe((*role_reasons, *_requirement_reasons(profile, use.requires)))
+    disabled = ()
+    if isinstance(profile, ResolvedAgentProfile) and disabled_problem(profile.resolved_model.provider):
+        disabled = (Incompatibility.PROVIDER_DISABLED,)
+    return _dedupe((*role_reasons, *_requirement_reasons(profile, use.requires), *disabled))
 
 
 def _profile_view(settings: AgentSettings) -> dict[str, Any]:
@@ -338,12 +354,47 @@ def _global_layer(settings: AgentSettings) -> str | None:
     return None
 
 
-def _runnable(settings: AgentSettings) -> bool:
-    return settings.profile_error is None and settings.error is None
-
-
-def _problem(settings: AgentSettings) -> str | None:
+def _settings_problem(settings: AgentSettings) -> str | None:
     return settings.profile_error or settings.error
+
+
+def _launch_stop(use: ModelUse, settings: AgentSettings) -> str | None:
+    """The refusal a launch of ``use`` returns after the profile checks, or None.
+
+    Processor runs and the leads check share ``unrecorded_run_problem`` with ``processor._run_once`` (the leads
+    check launches through ``processor.run``). The other spawned roles share it with ``spawn._problem``. Consult
+    refuses only a missing full price, through ``price_blocks_cap``, the predicate consult itself uses. The list
+    has no caller budget, so a processor cap is named without a number. Login is not one of these checks.
+    """
+    from .llmrec.gateway import price_blocks_cap, unrecorded_run_problem
+    from .processor import _named
+
+    if use.role in (AgentType.PROCESSOR, AgentType.LEADS_CHECK):
+        return unrecorded_run_problem(
+            Launch(settings, role=use.role), subject=_named(use.role), cap_clause="the run's cap cannot hold")
+    if use.role in SPAWN_ROLES:
+        return unrecorded_run_problem(
+            Launch(settings, role=use.role), subject="a spawned run", cap_clause="no spend cap can hold")
+    if use.id == "consult" and price_blocks_cap(settings.profile):
+        return ("its model has no full price with its provider, so room_consult_budget_usd cannot hold")
+    return None
+
+
+def _incompatibility_problem(use: ModelUse, settings: AgentSettings) -> str | None:
+    reasons = incompatibilities(use, settings.profile)
+    if not reasons:
+        return None
+    return "the profile is incompatible with this use: " + ", ".join(reason.value for reason in reasons)
+
+
+def _stated_problem(use: ModelUse, *loaded: AgentSettings) -> str | None:
+    """Why ``use`` cannot run. Settings errors first, then the launch refusal, then a compatibility code."""
+    for settings in loaded:
+        if found := _settings_problem(settings):
+            return found
+    if found := _launch_stop(use, loaded[0]):
+        return found
+    return _incompatibility_problem(use, loaded[0])
 
 
 def _effective(use: ModelUse, settings: Mapping[AgentType, AgentSettings],
@@ -354,10 +405,11 @@ def _effective(use: ModelUse, settings: Mapping[AgentType, AgentSettings],
         if _identity(worker) != _identity(reviewer):
             return None, None, None, None
         layer = _global_layer(worker) if worker.profile_source == reviewer.profile_source else None
-        return (_profile_view(worker), layer, _runnable(worker) and _runnable(reviewer),
-                _problem(worker) or _problem(reviewer))
+        problem = _stated_problem(use, worker, reviewer)
+        return _profile_view(worker), layer, problem is None, problem
     chosen = settings[use.role]
-    return _profile_view(chosen), _global_layer(chosen), _runnable(chosen), _problem(chosen)
+    problem = _stated_problem(use, chosen)
+    return _profile_view(chosen), _global_layer(chosen), problem is None, problem
 
 
 def _compatible(use: ModelUse, catalog: Sequence[tuple[str, str, AgentProfile | None]]) -> list[dict[str, Any]]:
@@ -455,11 +507,15 @@ async def _stored_overrides() -> tuple[StoredOverride, ...]:
 
 
 async def list_uses() -> dict[str, Any]:
-    """Every registered use with the global profile that applies now. Read only."""
+    """Every registered use with the global profile that applies now. Read only.
+
+    The load is static: ``profile_problem`` and the launch refusals above, never a login check, an API key
+    or a filesystem path.
+    """
     loaded: dict[AgentType, AgentSettings] = {}
     for role in dict.fromkeys(use.role for use in REGISTRY):
         loaded[role] = await load_agent_settings(
-            role, manager_session=False, manager_id="manager", wait=False)
+            role, manager_session=False, manager_id="manager", wait=False, static=True)
     catalog = await _catalog()
     overrides = await _stored_overrides()
     return {"uses": [assemble_use(use, loaded, catalog, overrides) for use in REGISTRY]}

@@ -54,7 +54,7 @@ _REQUIRES = {
     "manager.handoff": frozenset({Requirement.RESIDENT_SESSION}),
     "planner": frozenset({Requirement.RESIDENT_SESSION}),
     "worker": frozenset(), "reviewer": frozenset(),
-    "consult": frozenset({Requirement.READ_ONLY_ENFORCED, Requirement.NOT_GATEWAY_TRANSLATED}),
+    "consult": frozenset({Requirement.READ_ONLY_ENFORCED}),
     "explorer": frozenset({Requirement.READ_ONLY_ENFORCED, Requirement.NOT_GATEWAY_TRANSLATED}),
     "task_manager": frozenset({Requirement.CLAUDE_CODE_SANDBOX}),
     "processor.subscription": _NO_TOOLS, "processor.extraction": _NO_TOOLS,
@@ -185,7 +185,8 @@ def test_override_counts_are_distinct_places_resolve_would_apply() -> None:
     zeros = {"project": 0, "task": 0, "schedule": 0, "manager": 0, "conversation": 0}
     assert assemble_use(_BY_ID["worker"], _settings(), (), rows)["overrides"] == {
         **zeros, "project": 1, "task": 1}
-    assert assemble_use(_BY_ID["planner"], _settings(), (), rows)["overrides"]["project"] == 2
+    planner_overrides = assemble_use(_BY_ID["planner"], _settings(), (), rows)["overrides"]
+    assert planner_overrides["project"] == 2 and planner_overrides["schedule"] == 1
     assert assemble_use(_BY_ID["explorer"], _settings(), (), rows)["overrides"] == {**zeros, "project": 1}
     assert assemble_use(_BY_ID["task_manager"], _settings(), (), rows)["overrides"] == {**zeros, "task": 1}
     assert assemble_use(_BY_ID["processor.subscription"], _settings(), (), rows)["overrides"] == {
@@ -271,6 +272,128 @@ def test_the_list_shape_matches_the_operation_schema() -> None:
                            (("p", "codex/m", broken), ("", "", None)), ())
     assert refused["compatible_profiles"][0]["reasons"] == [Incompatibility.BINDING_INVALID.value]
     assert refused["compatible_profiles"][1]["compatible"] is False
+
+
+def _resolved(protocol: ApiProtocol, model_name: str, *, enabled: bool = True):
+    """A Claude Code profile whose pairing checks pass and whose key stays unset."""
+    from looper.agents.profile_registry import Endpoint, ModelSpec, ProviderSpec, ResolvedAgentProfile, ResolvedModel
+    from looper.agents.runtimes import VendorType, adapter
+
+    runtime = adapter("claude-code")
+    provider = ProviderSpec("provider", "gateway", VendorType.CUSTOM, AuthKind.API_KEY, api_key=None,
+                            enabled=enabled)
+    model = ModelSpec("model-test", provider.id, model_name, protocol)
+    resolved = ResolvedModel(model, provider, Endpoint(provider.id, protocol, "https://example.invalid/v1"))
+    return ResolvedAgentProfile(
+        "profile", "gateway-profile",
+        RuntimeSpec("runtime", "test", "claude-code", capabilities=runtime.capabilities),
+        model.id, resolved_model=resolved)
+
+
+def _installed(profile, *roles: AgentType) -> dict:
+    settings = _settings()
+    for role in roles:
+        settings[role] = replace(settings[role], profile=profile)
+    return settings
+
+
+def test_schedule_overrides_count_where_a_schedule_stores_them() -> None:
+    rows = (
+        StoredOverride(Layer.SCHEDULE, "planner", "s-planner"),
+        StoredOverride(Layer.SCHEDULE, "worker", "s-worker"),
+        StoredOverride(Layer.SCHEDULE, "reviewer", "s-reviewer"),
+        StoredOverride(Layer.SCHEDULE, "processor", "s-processor"),
+    )
+    assert assemble_use(_BY_ID["planner"], _settings(), (), rows)["overrides"]["schedule"] == 1
+    assert assemble_use(_BY_ID["worker"], _settings(), (), rows)["overrides"]["schedule"] == 1
+    assert assemble_use(_BY_ID["reviewer"], _settings(), (), rows)["overrides"]["schedule"] == 1
+    assert assemble_use(_BY_ID["gate"], _settings(), (), rows)["overrides"]["schedule"] == 1
+    assert assemble_use(_BY_ID["processor.subscription"], _settings(), (), rows)["overrides"]["schedule"] == 1
+    assert Layer.SCHEDULE not in profile_override_layers(AgentType.PLANNER)
+    assert Layer.SCHEDULE not in profile_override_layers(AgentType.WORKER)
+    assert Layer.SCHEDULE not in profile_override_layers(AgentType.REVIEWER)
+
+
+def test_handoff_is_the_turn_the_current_session_writes_before_a_switch() -> None:
+    handoff = _BY_ID["manager.handoff"]
+    assert handoff.purpose == "The turn the current manager session writes before it switches to another profile."
+    assert handoff.follows is Follows.PREVIOUS_SESSION
+
+
+def test_a_gateway_profile_is_refused_where_the_launch_refuses_it_and_consult_can_run_it() -> None:
+    from looper.agents.agent_settings import Launch, profile_problem
+    from looper.agents.llmrec.gateway import unrecorded_run_problem
+    from looper.agents.processor import _named
+
+    profile = _resolved(ApiProtocol.OPENAI_CHAT, "glm-5")
+    catalog = ((profile.id, profile.name, profile),)
+    assert profile_problem(profile, AgentType.PROCESSOR) is None
+    assert profile_problem(profile, AgentType.ADVISOR) is None
+    assert Incompatibility.GATEWAY_TRANSLATED not in incompatibilities(_BY_ID["consult"], profile)
+    assert incompatibilities(_BY_ID["processor.subscription"], profile) == (Incompatibility.GATEWAY_TRANSLATED,)
+    cases = (
+        ("processor.subscription", AgentType.PROCESSOR, _named(AgentType.PROCESSOR), "the run's cap cannot hold"),
+        ("leads_check", AgentType.LEADS_CHECK, _named(AgentType.LEADS_CHECK), "the run's cap cannot hold"),
+        ("advisor", AgentType.ADVISOR, "a spawned run", "no spend cap can hold"),
+    )
+    for use_id, role, subject, cap_clause in cases:
+        settings = _installed(profile, role)
+        view = assemble_use(_BY_ID[use_id], settings, catalog, ())
+        expected = unrecorded_run_problem(
+            Launch(settings[role], role=role), subject=subject, cap_clause=cap_clause)
+        assert expected and view["runnable"] is False and view["problem"] == expected
+        assert view["compatible_profiles"][0]["compatible"] is False
+        assert Incompatibility.GATEWAY_TRANSLATED.value in view["compatible_profiles"][0]["reasons"]
+    seat = _installed(profile, AgentType.WORKER, AgentType.REVIEWER)
+    consult = assemble_use(_BY_ID["consult"], seat, catalog, ())
+    assert consult["runnable"] is True and consult["problem"] is None
+    assert consult["compatible_profiles"][0]["compatible"] is True
+    assert consult["compatible_profiles"][0]["reasons"] == []
+
+
+def test_a_model_with_no_full_price_is_not_runnable_where_the_launch_refuses_it() -> None:
+    from looper.agents.agent_settings import Launch, profile_problem
+    from looper.agents.llmrec.gateway import price_blocks_cap, unrecorded_run_problem
+    from looper.agents.processor import _named
+
+    profile = _resolved(ApiProtocol.ANTHROPIC_MESSAGES, "claude-haiku-5-5")
+    catalog = ((profile.id, profile.name, profile),)
+    assert price_blocks_cap(profile) is True
+    assert profile_problem(profile, AgentType.PROCESSOR) is None
+    assert profile_problem(profile, AgentType.ADVISOR) is None
+    processor = _installed(profile, AgentType.PROCESSOR)
+    processor_view = assemble_use(_BY_ID["processor.subscription"], processor, catalog, ())
+    assert processor_view["problem"] == unrecorded_run_problem(
+        Launch(processor[AgentType.PROCESSOR], role=AgentType.PROCESSOR),
+        subject=_named(AgentType.PROCESSOR), cap_clause="the run's cap cannot hold")
+    assert processor_view["runnable"] is False and "no full price" in processor_view["problem"]
+    advisor = _installed(profile, AgentType.ADVISOR)
+    advisor_view = assemble_use(_BY_ID["advisor"], advisor, catalog, ())
+    assert advisor_view["problem"] == unrecorded_run_problem(
+        Launch(advisor[AgentType.ADVISOR], role=AgentType.ADVISOR),
+        subject="a spawned run", cap_clause="no spend cap can hold")
+    assert advisor_view["runnable"] is False
+    seat = _installed(profile, AgentType.WORKER, AgentType.REVIEWER)
+    consult = assemble_use(_BY_ID["consult"], seat, catalog, ())
+    assert consult["runnable"] is False
+    assert consult["problem"] == ("its model has no full price with its provider, so "
+                                  "room_consult_budget_usd cannot hold")
+
+
+def test_a_disabled_provider_is_incompatible_and_not_runnable() -> None:
+    from looper.agents.agent_settings import profile_problem
+
+    profile = _resolved(ApiProtocol.ANTHROPIC_MESSAGES, "glm-5", enabled=False)
+    message = profile_problem(profile, AgentType.PROCESSOR)
+    assert message and "disabled" in message
+    assert Incompatibility.PROVIDER_DISABLED in incompatibilities(_BY_ID["processor.subscription"], profile)
+    settings = _installed(profile, AgentType.PROCESSOR)
+    settings[AgentType.PROCESSOR] = replace(settings[AgentType.PROCESSOR], profile_error=message)
+    view = assemble_use(_BY_ID["processor.subscription"], settings,
+                        ((profile.id, profile.name, profile),), ())
+    assert view["runnable"] is False and view["problem"] == message
+    assert view["compatible_profiles"][0]["compatible"] is False
+    assert Incompatibility.PROVIDER_DISABLED.value in view["compatible_profiles"][0]["reasons"]
 
 
 def test_model_uses_list_is_a_generated_command() -> None:

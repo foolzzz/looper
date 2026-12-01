@@ -788,6 +788,7 @@ async def load_agent_settings(
     role: AgentType | str, project_id: str | None = None, task_id: str | None = None, step_id: str | None = None,
     task_role: tuple[str, int] | None = None, manager_session: bool = True, manager_id: str = "manager",
     *, profile_id: str | None = None, wait: bool = True, schedule_id: str | None = None,
+    static: bool = False,
 ) -> AgentSettings:
     """``role``'s settings in ``project_id`` (or outside any project) and, with ``task_id``, the profile that task
     and its Planner chose for it (with ``step_id``, the Planner's choice for that step too; with ``task_role``, a
@@ -796,7 +797,9 @@ async def load_agent_settings(
     ``manager_session`` is False, the profile chosen for its session; the processor's, with ``schedule_id``, the
     profile that schedule chose for it. ``profile_id`` pins an existing run's
     recorded profile when adopting it, ahead of the current selection. Views pass ``wait=False`` to use cached
-    login checks; launches wait for a current answer by default."""
+    login checks; launches wait for a current answer by default. ``static`` reports only ``profile_problem``
+    after the layers and the memory_retro rule resolve: it does not start a login check, read an API key or
+    refresh prices, and it ignores ``wait``."""
     from ..db import agent_setting_layers, profile_registry
 
     extra: dict[str, Any] = {}
@@ -844,6 +847,8 @@ async def load_agent_settings(
             return replace(settings, profile=builtin_resolved_profile(),
                            profile_error=f"cannot read the built-in model binding ({type(exc).__name__})")
         settings = replace(settings, profile=profile)
+    if static:
+        return replace(settings, profile_error=profile_problem(settings.profile, AgentType(role)))
     return await _check_profile_settings(settings, AgentType(role), wait=wait)
 
 

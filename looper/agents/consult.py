@@ -343,10 +343,9 @@ class ConsultService:
         budget = min(limits.consult_budget_usd, settings.max_budget_usd or limits.consult_budget_usd)
         launch = Launch(replace(settings, max_budget_usd=budget), role=agent, access=Access.CONSULT)
         launch = await llmrec.attach(launch, agent_id=run_id, task_id=task_id)
-        from .profile_registry import cost_basis
+        from .llmrec.gateway import price_blocks_cap
 
-        basis = cost_basis(launch.profile)
-        if basis["source"] == "provider_price" and launch.model in basis["unpriced"]:
+        if price_blocks_cap(launch.profile):
             raise _Failed(FallbackReason.BUDGET_UNAVAILABLE, "its model has no full price with its provider, so "
                                                          "room_consult_budget_usd cannot hold")
         runtime = launch.runtime
