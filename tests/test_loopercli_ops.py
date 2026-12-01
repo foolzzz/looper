@@ -93,6 +93,21 @@ def test_auth_operator_token_sources(tmp_path, monkeypatch, capsys, source, acti
         server.close()
 
 
+def test_auth_sign_out_everywhere_sends_the_operator_token_only(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("operator-token\n"))
+    def respond(handler, request):
+        _send(handler, 200, api_v1.document() if request[1].endswith("openapi.json")
+              else {"status": "ok", "result": {"signed_out": True}})
+    server = Server(respond)
+    try:
+        assert loopercli.main(["auth", "sign-out-everywhere", "--url", server.url]) == 0
+        assert server.requests[-1][1] == "/api/v1/auth/sign_out_everywhere" and server.requests[-1][3] == {}
+        assert server.requests[-1][2]["authorization"] == "Bearer operator-token"
+        assert "operator-token" not in "".join(capsys.readouterr())
+    finally:
+        server.close()
+
+
 def test_auth_mismatch_does_not_send_password(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO("operator-token\n"))
     passwords = iter(["first-password", "second-password"])

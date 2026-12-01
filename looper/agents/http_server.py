@@ -290,7 +290,7 @@ class AgentHTTPServer:
         # The CLI's credential. Browsers use sessions, from a password or a one-time sign-in link.
         self._operator_token = operator_token
         self._dashboard_url = dashboard_url
-        self._sessions = operator_auth.Sessions()
+        self._sessions = operator_auth.Sessions(runtime_root, token=operator_token)
         self._sign_in_codes = operator_auth.SignInCodes()
         self._login_limiter = operator_auth.LoginLimiter()
         self._sign_in_lock = asyncio.Lock()
@@ -337,6 +337,7 @@ class AgentHTTPServer:
         api_v1.find("GET", f"{api_v1.PREFIX}/openapi.json")
         if self._config_imports:
             self._config_imports.clear()  # what a previous server left pending
+        self._sessions.prune()
         self._server = await asyncio.start_server(
             self._handle_connection, self._host, self._port
         )
@@ -1009,9 +1010,13 @@ class AgentHTTPServer:
                             raise OpError(ErrorCode.INVALID, "invalid credential request")
                         await asyncio.to_thread(operator_auth.set_password, self._runtime_root, user, data["password"])
                         result = {"user": user, "password_set": True}
-                    else:
+                    elif name == "auth.clear_password":
                         result = {"removed": await asyncio.to_thread(operator_auth.clear_password, self._runtime_root)}
-                    self._revoke_sign_ins()
+                    else:
+                        await asyncio.to_thread(self._sessions.clear)
+                        result = {"signed_out": True}
+                    # The password functions end the stored sessions; unused sign-in links end here.
+                    self._sign_in_codes = operator_auth.SignInCodes()
                     self._password_key = None
                 return api_v1.OK, {"status": "ok", "result": result}
             if name == "system.check":
@@ -1999,11 +2004,6 @@ class AgentHTTPServer:
             return False
         return record is not None and self._sessions.valid(session_id, record.hash)
 
-    def _revoke_sign_ins(self) -> None:
-        """End every session and unused sign-in link."""
-        self._sessions = operator_auth.Sessions()
-        self._sign_in_codes = operator_auth.SignInCodes()
-
     def _session_cookie(self, session_id: str) -> str:
         return (f"{self._session_cookie_name()}={session_id}; Path=/; HttpOnly; SameSite=Strict; "
                 f"Max-Age={operator_auth.SESSION_TTL_SECONDS}")
@@ -2068,6 +2068,10 @@ class AgentHTTPServer:
                 ".error{color:#b3261e}@media(prefers-color-scheme:dark){:root{background:#18191b;color:#eee}"
                 ".error{color:#ffb4ab}}</style><h1>Looper</h1>" + content + "</html>")
 
+    async def _session_not_saved(self, writer: asyncio.StreamWriter, exc: Exception) -> None:
+        logger.error("sign-in failed: %s", exc)
+        await self._login_page(writer, HTTP_503, "the server could not save the session; see the server log")
+
     async def _handle_sign_in(self, method: str, path: str, query: Mapping[str, str], headers: Mapping[str, str],
                               body: bytes, peer_host: str | None, writer: asyncio.StreamWriter) -> None:
         if method == "GET" and path == "/login":
@@ -2077,7 +2081,11 @@ class AgentHTTPServer:
             if (code is not None and not signed_in and self._operator_token
                     and operator_auth.direct_loopback(headers, peer_host=peer_host)
                     and self._sign_in_codes.redeem(code)):
-                session_id = self._sessions.create("operator", operator_auth.LINK_SESSION)
+                try:
+                    session_id = self._sessions.create(operator_auth.LINK_SESSION)
+                except operator_auth.OperatorTokenError as exc:
+                    await self._session_not_saved(writer, exc)
+                    return
                 logger.info("sign-in from %s with a link succeeded", peer_host)
                 # A page of this server moves on, not a redirect: whoever opened the link (a file, another program),
                 # the next request then starts here and carries the SameSite=Strict cookie.
@@ -2107,7 +2115,17 @@ class AgentHTTPServer:
             await self._sign_in_response(writer, HTTP_403)
             return
         if path == "/logout":
-            self._sessions.end(operator_auth.cookie(headers, self._session_cookie_name()) or "")
+            try:
+                record = self._password_record()
+            except operator_auth.OperatorTokenError:
+                record = None
+            try:
+                self._sessions.end(operator_auth.cookie(headers, self._session_cookie_name()) or "",
+                                   record.hash if record else None)
+            except operator_auth.OperatorTokenError as exc:
+                logger.error("sign-out failed: %s", exc)
+                await self._login_page(writer, HTTP_503, "could not sign out; see the server log")
+                return
             cookies = tuple(operator_auth.expired_cookie(name) for name in (
                 self._session_cookie_name(), operator_auth.token_cookie_name(self._port)))
             await self._sign_in_response(writer, HTTP_303, headers={"Location": "/login"}, cookies=cookies)
@@ -2146,8 +2164,12 @@ class AgentHTTPServer:
                 await self._login_page(writer, HTTP_401, "wrong user name or password")
                 return
             self._login_limiter.success(peer_host)
+            try:
+                session_id = self._sessions.create(record.hash)
+            except operator_auth.OperatorTokenError as exc:
+                await self._session_not_saved(writer, exc)
+                return
             logger.info("sign-in from %s succeeded", peer_host)
-            session_id = self._sessions.create(record.user, record.hash)
             cookie = self._session_cookie(session_id)
             if (self._dashboard_url or "").startswith("https://"):
                 cookie += "; Secure"

@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import enum
+import fcntl
 import hashlib
 import json
+import logging
 import math
 import errno
 import hmac
@@ -20,11 +23,13 @@ import secrets
 import stat
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from .request_guard import hostname, is_loopback
+
+logger = logging.getLogger(__name__)
 
 TOKEN_FILE = "operator-token"
 # Non-blocking, so a FIFO in the file's place can't hang the start before fstat refuses it.
@@ -34,6 +39,9 @@ PASSWORD_FILE = "operator-password"
 USER_PATTERN = r"[A-Za-z0-9._-]{1,64}"
 PASSWORD_MIN_CHARS = 8
 SESSION_TTL_SECONDS = 7 * 24 * 3600
+SESSIONS_FILE = "operator-sessions"
+SESSION_LIMIT = 100
+_SESSIONS_MAX_BYTES = 64 * 1024
 SIGN_IN_PATHS = frozenset({"/login", "/logout"})
 SIGN_IN_LINK_PATH = "/api/sign_in_link"
 SIGN_IN_CODE_TTL_SECONDS = 60
@@ -54,6 +62,8 @@ def token_path(runtime_root: Path) -> Path:
 
 
 def _remedy(path: Path) -> str:
+    if path.name == SESSIONS_FILE:
+        return f"delete it, or run looper auth sign-out-everywhere: {path}"
     if path.name == TOKEN_FILE:
         return f"delete it and start looper serve again to make a new one: {path}"
     return f"delete it and run looper auth set-password to make a new one: {path}"
@@ -78,9 +88,9 @@ def _open_root(runtime_root: Path) -> int:
     return fd
 
 
-def _read_private(dir_fd: int, name: str, path: Path) -> bytes | None:
+def _read_private(dir_fd: int, name: str, path: Path, limit: int = 4096) -> bytes | None:
     remedy = _remedy(path)
-    kind = "token" if name == TOKEN_FILE else "password record"
+    kind = {TOKEN_FILE: "token", SESSIONS_FILE: "session store"}.get(name, "password record")
     fd = None
     try:
         try:
@@ -94,11 +104,11 @@ def _read_private(dir_fd: int, name: str, path: Path) -> bytes | None:
             raise OperatorTokenError(f"operator credential {path} is owned by uid {info.st_uid}, not you; {remedy}")
         if stat.S_IMODE(info.st_mode) != 0o600:
             raise OperatorTokenError(f"operator credential {path} must have mode 0600 (chmod 600 {path})")
-        if info.st_size > 4096:
+        if info.st_size > limit:
             raise OperatorTokenError(f"operator credential is not a {kind}; {remedy}")
         data = b""
-        while len(data) <= 4096:
-            chunk = os.read(fd, 4097 - len(data))
+        while len(data) <= limit:
+            chunk = os.read(fd, limit + 1 - len(data))
             if not chunk:
                 return data
             data += chunk
@@ -127,6 +137,31 @@ def _write_private(dir_fd: int, name: str, data: bytes) -> None:
             os.unlink(tmp, dir_fd=dir_fd)
         except FileNotFoundError:
             pass
+
+
+@contextlib.contextmanager
+def _locked_root(runtime_root: Path) -> Iterator[int]:
+    """The runtime root, locked against another writer of the sessions or the password (the CLI beside a server)."""
+    fd = _open_root(runtime_root)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            raise OperatorTokenError(f"cannot lock runtime root {runtime_root}: {exc}") from None
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _drop_sessions(dir_fd: int, runtime_root: Path) -> None:
+    """Remove the session store: every browser session ends. The caller holds the lock."""
+    try:
+        os.unlink(SESSIONS_FILE, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        path = runtime_root / SESSIONS_FILE
+        raise OperatorTokenError(f"cannot end the browser sessions in {path}: {exc}") from None
 
 
 def ensure_token(runtime_root: Path) -> str:
@@ -185,26 +220,25 @@ def set_password(runtime_root: Path, user: str, password: str) -> None:
     record = {"user": user, "scheme": "scrypt", "n": 32768, "r": 8, "p": 1,
               "salt": base64.urlsafe_b64encode(salt).decode(),
               "hash": base64.urlsafe_b64encode(_hash(password, salt=salt, n=32768, r=8, p=1)).decode()}
-    fd = _open_root(runtime_root)
-    try:
-        _write_private(fd, PASSWORD_FILE, (json.dumps(record) + "\n").encode())
-    except OSError as exc:
-        path = runtime_root / PASSWORD_FILE
-        raise OperatorTokenError(f"cannot write operator credential {path}: {exc}; {_remedy(path)}") from None
-    finally:
-        os.close(fd)
+    with _locked_root(runtime_root) as fd:
+        # First, so no session outlives the change.
+        _drop_sessions(fd, runtime_root)
+        try:
+            _write_private(fd, PASSWORD_FILE, (json.dumps(record) + "\n").encode())
+        except OSError as exc:
+            path = runtime_root / PASSWORD_FILE
+            raise OperatorTokenError(f"cannot write operator credential {path}: {exc}; {_remedy(path)}") from None
 
 
 def clear_password(runtime_root: Path) -> bool:
-    fd = _open_root(runtime_root)
-    try:
+    """Remove the password and end every browser session; False when no password was set."""
+    with _locked_root(runtime_root) as fd:
+        _drop_sessions(fd, runtime_root)
         try:
             os.unlink(PASSWORD_FILE, dir_fd=fd)
         except FileNotFoundError:
             return False
         return True
-    finally:
-        os.close(fd)
 
 
 def load_password(runtime_root: Path) -> PasswordRecord | None:
@@ -238,26 +272,157 @@ def verify(record: PasswordRecord, user: str, password: str) -> bool:
     return user_matches and hash_matches
 
 
-class Sessions:
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
-        self._clock = clock
-        self._sessions: dict[str, tuple[str, bytes, float]] = {}
+class SessionSource(enum.Enum):
+    LINK = "link"
+    PASSWORD = "password"
 
-    def create(self, user: str, record_hash: bytes) -> str:
+
+@dataclass(frozen=True)
+class _Session:
+    digest: str
+    source: SessionSource
+    created: int
+    expires: int
+
+
+def _parse_sessions(data: bytes) -> list[_Session]:
+    value = json.loads(data)
+    if set(value) != {"version", "sessions"} or value["version"] != 1 or not isinstance(value["sessions"], list):
+        raise ValueError
+    sessions = []
+    for item in value["sessions"]:
+        if set(item) != {"digest", "source", "created", "expires"}:
+            raise ValueError
+        digest, created, expires = item["digest"], item["created"], item["expires"]
+        if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or type(created) is not int or type(expires) is not int
+                or not 0 < expires - created <= SESSION_TTL_SECONDS):
+            raise ValueError
+        sessions.append(_Session(digest, SessionSource(item["source"]), created, expires))
+    if len(sessions) > SESSION_LIMIT:
+        raise ValueError
+    return sessions
+
+
+class Sessions:
+    """Browser sessions, kept in a 0600 file of the runtime root so that they last across restarts (in memory
+    without a runtime root). The file never holds a session id or the operator token: an entry's digest is keyed
+    with the token and bound to what signed in (``LINK_SESSION`` or the password record's hash), so a new token
+    or password matches nothing. Every check reads the file, so a sign-out or a change made by the CLI counts at
+    once. A file that can't be trusted means no session.
+    """
+
+    def __init__(self, runtime_root: Path | None = None, *, token: str | None = None,
+                 clock: Callable[[], float] = time.time) -> None:
+        self._root = runtime_root
+        self._key = (token or "").encode()
+        self._clock = clock
+        self._memory: list[_Session] = []
+        self._reported: str | None = None
+
+    def _digest(self, session_id: str, binding: bytes) -> str:
+        message = b"looper-session-v1\0" + binding + b"\0" + session_id.encode("utf-8", "surrogatepass")
+        return hmac.new(self._key, message, hashlib.sha256).hexdigest()
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[int | None]:
+        if self._root is None:
+            yield None
+        else:
+            with _locked_root(self._root) as fd:
+                yield fd
+
+    def _read(self) -> list[_Session] | None:
+        """The stored sessions, or None when the store can't be trusted (logged once per reason)."""
+        if self._root is None:
+            return list(self._memory)
+        path = self._root / SESSIONS_FILE
+        try:
+            fd = _open_root(self._root)
+            try:
+                data = _read_private(fd, SESSIONS_FILE, path, _SESSIONS_MAX_BYTES)
+            finally:
+                os.close(fd)
+            sessions = [] if data is None else _parse_sessions(data)
+        except (OperatorTokenError, OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+            reason = str(exc) if isinstance(exc, (OperatorTokenError, OSError)) else (
+                f"operator credential {path} is not a session store; {_remedy(path)}")
+            if reason != self._reported:
+                logger.error("no browser session is accepted until this is fixed or someone signs in again: %s",
+                             reason)
+                self._reported = reason
+            return None
+        self._reported = None
+        return sessions
+
+    def _write(self, dir_fd: int | None, sessions: list[_Session]) -> None:
+        if dir_fd is None:
+            self._memory = sessions
+            return
+        value = {"version": 1, "sessions": [{"digest": s.digest, "source": s.source.value, "created": s.created,
+                                             "expires": s.expires} for s in sessions]}
+        try:
+            _write_private(dir_fd, SESSIONS_FILE, (json.dumps(value) + "\n").encode())
+        except OSError as exc:
+            raise OperatorTokenError(f"cannot write {self._root / SESSIONS_FILE}: {exc}") from None
+
+    def _live(self, sessions: list[_Session]) -> list[_Session]:
         now = self._clock()
-        self._sessions = {key: value for key, value in self._sessions.items() if value[2] > now}
-        if len(self._sessions) >= 100:
-            del self._sessions[next(iter(self._sessions))]
+        return [s for s in sessions if s.expires > now]
+
+    def create(self, binding: bytes) -> str:
         session_id = secrets.token_urlsafe(32)
-        self._sessions[session_id] = (user, record_hash, now + SESSION_TTL_SECONDS)
+        source = SessionSource.LINK if binding == LINK_SESSION else SessionSource.PASSWORD
+        with self._locked() as fd:
+            # An untrusted store is replaced; nothing in it comes back.
+            kept = self._live(self._read() or [])[-(SESSION_LIMIT - 1):]
+            created = int(self._clock())
+            self._write(fd, [*kept, _Session(self._digest(session_id, binding), source, created,
+                                             created + SESSION_TTL_SECONDS)])
         return session_id
 
-    def valid(self, session_id: str, current_record_hash: bytes) -> bool:
-        session = self._sessions.get(session_id)
-        return bool(session and session[2] > self._clock() and hmac.compare_digest(session[1], current_record_hash))
+    def valid(self, session_id: str, binding: bytes) -> bool:
+        digest = self._digest(session_id, binding)
+        return any(hmac.compare_digest(s.digest, digest) for s in self._live(self._read() or []))
 
-    def end(self, session_id: str) -> None:
-        self._sessions.pop(session_id, None)
+    def end(self, session_id: str, record_hash: bytes | None = None) -> None:
+        """Sign one session out. Without the password record to match, every password session ends."""
+        if not session_id:
+            return
+        digests = {self._digest(session_id, binding) for binding in (LINK_SESSION, record_hash) if binding}
+        with self._locked() as fd:
+            stored = self._read()
+            if stored is not None:
+                kept = [s for s in self._live(stored) if s.digest not in digests
+                        and (record_hash is not None or s.source is not SessionSource.PASSWORD)]
+                if kept == stored:
+                    return
+                try:
+                    self._write(fd, kept)
+                    return
+                except OperatorTokenError as exc:
+                    logger.error("%s; ending every browser session instead", exc)
+            # What can't be read or rewritten is removed, so a signed-out session never comes back.
+            if fd is not None:
+                _drop_sessions(fd, self._root)
+
+    def prune(self) -> None:
+        """Drop expired entries, and say at start when the store is unusable. Never raises."""
+        try:
+            with self._locked() as fd:
+                stored = self._read()
+                if stored is not None and (kept := self._live(stored)) != stored:
+                    self._write(fd, kept)
+        except OperatorTokenError as exc:
+            logger.error("cannot prune the browser sessions: %s", exc)
+
+    def clear(self) -> None:
+        """Sign every browser out."""
+        with self._locked() as fd:
+            if fd is None:
+                self._memory = []
+            else:
+                _drop_sessions(fd, self._root)
 
 
 class SignInCodes:

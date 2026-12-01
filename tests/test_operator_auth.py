@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import os
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -19,7 +21,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from looper.agents import operator_auth
+from looper import cli
+from looper.agents import auth_commands, operator_auth
 from looper.agents.http_server import AgentHTTPServer
 
 TOKEN = "operator_" + "a" * 32
@@ -200,7 +203,7 @@ async def _link(server: AgentHTTPServer, headers: dict[str, str] | None = None, 
 
 def link_session(server: AgentHTTPServer) -> dict[str, str]:
     """The cookie header of a session like the one a sign-in link makes, without the exchange."""
-    session_id = server._sessions.create("operator", operator_auth.LINK_SESSION)
+    session_id = server._sessions.create(operator_auth.LINK_SESSION)
     return {"Cookie": f"{server._session_cookie_name()}={session_id}"}
 
 
@@ -510,10 +513,10 @@ def transport() -> str:
 
 
 @asynccontextmanager
-async def _login_server(tmp_path: Path, transport: str) -> AsyncIterator[AgentHTTPServer]:
+async def _login_server(tmp_path: Path, transport: str, token: str = TOKEN) -> AsyncIterator[AgentHTTPServer]:
     (tmp_path / "index.html").write_text("<html>dashboard</html>")
     server = AgentHTTPServer(
-        port=0, operator_token=TOKEN, static_dir=tmp_path, runtime_root=tmp_path,
+        port=0, operator_token=token, static_dir=tmp_path, runtime_root=tmp_path,
         web_adapter=SimpleNamespace(), task_router=SimpleNamespace(), supervisor=SimpleNamespace(),
         manager_ops=ManagerOps(), dashboard_url="http://dashboard.example",
     )
@@ -919,18 +922,19 @@ def test_private_write_cleans_up_after_failure(tmp_path: Path, monkeypatch: pyte
 def test_sessions_expire_invalidate_end_and_keep_only_100() -> None:
     now = [10.0]
     sessions = operator_auth.Sessions(clock=lambda: now[0])
-    issued = [sessions.create(USER, b"hash") for _ in range(101)]
-    assert len(sessions._sessions) == 100
+    issued = [sessions.create(b"hash") for _ in range(101)]
+    assert len(sessions._memory) == 100
     assert not sessions.valid(issued[0], b"hash")
     assert all(sessions.valid(value, b"hash") for value in issued[1:])
     assert re.fullmatch(r"[A-Za-z0-9_-]{43}", issued[-1])
     assert not sessions.valid(issued[-1], b"changed")
-    sessions.end(issued[-1])
+    sessions.end(issued[-1], b"hash")
     assert not sessions.valid(issued[-1], b"hash")
+    assert sessions.valid(issued[-2], b"hash")
     now[0] += 604800
     assert not sessions.valid(issued[1], b"hash")
-    sessions.create(USER, b"hash")
-    assert len(sessions._sessions) == 1
+    sessions.create(b"hash")
+    assert len(sessions._memory) == 1
 
 
 def test_limiter_doubles_caps_resets_and_slides() -> None:
@@ -1418,17 +1422,224 @@ def test_logout_foreign_origin_leaves_session_valid(tmp_path: Path, transport: s
     asyncio.run(run())
 
 
-def test_sessions_do_not_survive_restart(tmp_path: Path, transport: str) -> None:
+async def _both_sessions(server: AgentHTTPServer) -> list[dict[str, str]]:
+    """The cookie headers of a sign-in link session and a password session, under this server's cookie name."""
+    _, headers, _ = await _password_login(server)
+    return [await _sign_in(server), {"Cookie": headers["set-cookie"].split(";", 1)[0]}]
+
+
+def _on_port(server: AgentHTTPServer, credential: dict[str, str]) -> dict[str, str]:
+    """A restarted test server listens on another port, and the cookie's name carries the port."""
+    return {"Cookie": f"{server._session_cookie_name()}={credential['Cookie'].split('=', 1)[1]}"}
+
+
+async def _statuses(server: AgentHTTPServer, sessions: list[dict[str, str]]) -> list[int]:
+    """404 for a session the operator gate accepts, 401 for one it refuses."""
+    return [(await _send(server, "GET /api/nothing-here", _on_port(server, s)))[0] for s in sessions]
+
+
+def test_sessions_survive_a_restart(tmp_path: Path, transport: str) -> None:
     operator_auth.set_password(tmp_path, USER, PASSWORD)
 
     async def run() -> None:
         async with _login_server(tmp_path, transport) as server:
-            _, headers, _ = await _password_login(server)
-            credential = {"Cookie": headers["set-cookie"].split(";", 1)[0]}
-            assert (await _send(server, "GET /api/nothing-here", credential))[0] == 404
-            server._sessions = operator_auth.Sessions()
-            assert (await _send(server, "GET /api/nothing-here", credential))[0] == 401
+            sessions = await _both_sessions(server)
+            assert await _statuses(server, sessions) == [404, 404]
+        async with _login_server(tmp_path, transport) as server:
+            assert await _statuses(server, sessions) == [404, 404]
+
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["sign-out", "expiry", "api-set", "api-clear", "api-everywhere", "cli-set",
+                                    "cli-clear", "cli-everywhere", "token"])
+def test_an_ended_session_stays_ended_after_a_restart(tmp_path: Path, transport: str, change: str) -> None:
+    operator_auth.set_password(tmp_path, USER, PASSWORD)
+
+    async def run() -> None:
+        token = TOKEN
+        now = [time.time()]
+        async with _login_server(tmp_path, transport) as server:
+            server._sessions = operator_auth.Sessions(tmp_path, token=TOKEN, clock=lambda: now[0])
+            sessions = await _both_sessions(server)
+            assert await _statuses(server, sessions) == [404, 404]
+            if change == "sign-out":
+                for session in sessions:
+                    status, _, _ = await _send(server, "POST /logout", {
+                        **session, "Origin": f"http://127.0.0.1:{server._port}"})
+                    assert status == 303
+            elif change == "expiry":
+                now[0] += operator_auth.SESSION_TTL_SECONDS
+            elif change.startswith("api-"):
+                action = {"api-set": "set_password", "api-clear": "clear_password",
+                          "api-everywhere": "sign_out_everywhere"}[change]
+                unused = await _path(server)
+                body = {"password": "replacement-password"} if action == "set_password" else {}
+                status, _, answer = await _send(server, f"POST /api/v1/auth/{action}",
+                                                {"Authorization": f"Bearer {TOKEN}"}, json.dumps(body))
+                assert status == 200, answer
+                assert (await _send(server, f"GET {unused}"))[0] == 401
+            elif change == "cli-set":
+                assert auth_commands.set_password(tmp_path, read_password=lambda _: "replacement-password") == 0
+            elif change == "cli-clear":
+                assert auth_commands.clear_password(tmp_path) == 0
+            elif change == "cli-everywhere":
+                assert cli.main(["auth", "sign-out-everywhere", "--runtime-root", str(tmp_path)]) == 0
+            else:
+                token = "rotated_" + "c" * 32
+            if change != "token":
+                # The running server sees it at once.
+                assert await _statuses(server, sessions) == [401, 401]
+        async with _login_server(tmp_path, transport, token) as server:
+            if change == "expiry":
+                server._sessions = operator_auth.Sessions(tmp_path, token=TOKEN, clock=lambda: now[0])
+            assert await _statuses(server, sessions) == [401, 401]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["set", "clear"])
+def test_a_password_change_does_not_bring_an_ended_link_session_back(tmp_path: Path, change: str) -> None:
+    sessions = operator_auth.Sessions(tmp_path, token=TOKEN)
+    session = sessions.create(operator_auth.LINK_SESSION)
+    if change == "set":
+        operator_auth.set_password(tmp_path, USER, PASSWORD)
+        operator_auth.clear_password(tmp_path)
+    else:
+        assert not operator_auth.clear_password(tmp_path)  # none was set: the sessions end all the same
+    assert not sessions.valid(session, operator_auth.LINK_SESSION)
+
+
+def test_the_session_store_holds_digests_only(tmp_path: Path) -> None:
+    sessions = operator_auth.Sessions(tmp_path, token=TOKEN, clock=lambda: 1000.5)
+    link = sessions.create(operator_auth.LINK_SESSION)
+    password = sessions.create(b"h" * 32)
+    path = tmp_path / operator_auth.SESSIONS_FILE
+    text = path.read_text()
+    for secret in (link, password, TOKEN, "h" * 32, (b"h" * 32).hex(),
+                   hashlib.sha256(TOKEN.encode()).hexdigest()):
+        assert secret not in text
+    stored = json.loads(text)
+    assert stored["version"] == 1
+    assert [set(item) for item in stored["sessions"]] == [{"digest", "source", "created", "expires"}] * 2
+    assert [item["source"] for item in stored["sessions"]] == ["link", "password"]
+    assert all(item["created"] == 1000 and item["expires"] == 1000 + operator_auth.SESSION_TTL_SECONDS
+               and re.fullmatch(r"[0-9a-f]{64}", item["digest"]) for item in stored["sessions"])
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert sorted(p.name for p in tmp_path.iterdir()) == [operator_auth.SESSIONS_FILE]
+
+
+def _break_store(path: Path, damage: str) -> None:
+    good = path.read_text()
+    if damage in ("mode", "symlink"):
+        if damage == "mode":
+            path.chmod(0o644)
+        else:
+            path.rename(path.with_name("elsewhere"))
+            path.symlink_to(path.with_name("elsewhere"))
+        return
+    value = json.loads(good)
+    if damage == "version":
+        value["version"] = 2
+    elif damage == "one-bad-entry":
+        value["sessions"].append({**value["sessions"][0], "source": "other"})
+    elif damage == "too-long-lived":
+        value["sessions"][0]["expires"] += 1
+    path.write_text({"empty": "", "truncated": good[:-10], "not-utf8": good, "nested": "[" * 50000,
+                     "oversized": good + " " * 70000, "list": "[]"}.get(damage, json.dumps(value)))
+    if damage == "not-utf8":
+        path.write_bytes(b"\xff\xfe\xff")
+
+
+@pytest.mark.parametrize("damage", ["empty", "truncated", "not-utf8", "nested", "oversized", "list", "version",
+                                    "one-bad-entry", "too-long-lived", "mode", "symlink"])
+def test_an_unusable_session_store_accepts_no_session_and_the_server_starts(
+        tmp_path: Path, transport: str, damage: str, caplog: pytest.LogCaptureFixture) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            session = await _sign_in(server)
+        _break_store(tmp_path / operator_auth.SESSIONS_FILE, damage)
+        caplog.clear()
+        async with _login_server(tmp_path, "socket") as server:
+            assert "no browser session is accepted" in caplog.text  # said at start
+            assert await _statuses(server, [session, session]) == [401, 401]
+            assert caplog.text.count("no browser session is accepted") == 1
+            assert session["Cookie"].split("=", 1)[1] not in caplog.text and TOKEN not in caplog.text
+            assert (await _send(server, "GET /api/nothing-here", {"Authorization": f"Bearer {TOKEN}"}))[0] == 404
+            # A new sign-in replaces the store; the old session does not come back with it.
+            fresh = await _sign_in(server)
+            assert await _statuses(server, [session, fresh]) == [401, 404]
+
+    asyncio.run(run())
+
+
+def test_signing_out_of_an_unusable_store_removes_it(tmp_path: Path) -> None:
+    sessions = operator_auth.Sessions(tmp_path, token=TOKEN)
+    session = sessions.create(operator_auth.LINK_SESSION)
+    path = tmp_path / operator_auth.SESSIONS_FILE
+    path.chmod(0o644)
+    sessions.end(session)
+    assert not path.exists()
+
+
+def test_a_sign_out_that_cannot_rewrite_the_store_ends_every_session(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions = operator_auth.Sessions(tmp_path, token=TOKEN)
+    first, second = (sessions.create(operator_auth.LINK_SESSION) for _ in range(2))
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("cannot replace")
+
+    monkeypatch.setattr(operator_auth.os, "replace", fail)
+    sessions.end(first)
+    assert not sessions.valid(first, operator_auth.LINK_SESSION)
+    assert not sessions.valid(second, operator_auth.LINK_SESSION)
+
+
+def test_a_sign_out_without_the_password_record_ends_the_password_sessions(tmp_path: Path) -> None:
+    sessions = operator_auth.Sessions(tmp_path, token=TOKEN)
+    link = sessions.create(operator_auth.LINK_SESSION)
+    password = sessions.create(b"h" * 32)
+    sessions.end(password, None)
+    assert not sessions.valid(password, b"h" * 32)
+    assert sessions.valid(link, operator_auth.LINK_SESSION)
+
+
+def test_a_session_that_cannot_be_saved_is_not_signed_in(
+        tmp_path: Path, transport: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    operator_auth.set_password(tmp_path, USER, PASSWORD)
+
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            link = await _path(server)
+
+            def fail(*args: object, **kwargs: object) -> None:
+                raise OSError("cannot replace")
+
+            monkeypatch.setattr(operator_auth.os, "replace", fail)
+            for status, headers, _ in (await _send(server, f"GET {link}"), await _password_login(server)):
+                assert status == 503 and "set-cookie" not in headers
+
+    asyncio.run(run())
+
+
+def test_expired_sessions_are_pruned_at_start_and_on_sign_in(tmp_path: Path) -> None:
+    path = tmp_path / operator_auth.SESSIONS_FILE
+    old = operator_auth.Sessions(tmp_path, token=TOKEN, clock=lambda: 1000.0)
+    old.create(operator_auth.LINK_SESSION)
+
+    def entries() -> list:
+        return json.loads(path.read_text())["sessions"]
+
+    async def run() -> None:
+        assert len(entries()) == 1
+        async with _login_server(tmp_path, "socket"):
+            assert entries() == []
+
+    asyncio.run(run())
+    old.create(operator_auth.LINK_SESSION)
+    operator_auth.Sessions(tmp_path, token=TOKEN).create(operator_auth.LINK_SESSION)
+    assert len(entries()) == 1
 
 
 DASHBOARD_POLICY = (

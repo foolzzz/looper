@@ -21,7 +21,7 @@ REFUSE = [
     ("ledger", "list", []), ("ledger", "show", ["L-1"]), ("leads", "search", []),
     ("memory", "list", []), ("memory", "show", ["M-1"]), ("memory", "lessons", []),
     ("serve", None, []), ("doctor", None, []), ("config", "init-ops", []),
-    ("auth", "set-password", []), ("auth", "clear-password", []),
+    ("auth", "set-password", []), ("auth", "clear-password", []), ("auth", "sign-out-everywhere", []),
     *(("service", sub, []) for sub in ("install", "probe", "restart", "upgrade", "status", "uninstall")),
     ("claude-code", "install", []), ("claude-code", "uninstall", []),
     ("ledger", "add", ["--kind", "pending", "--title", "A task"]),
@@ -70,6 +70,7 @@ def dispatches(monkeypatch, tmp_path):
         "dashboard": "looper.agents.dashboard_commands.run",
         "auth-set": "looper.agents.auth_commands.set_password",
         "auth-clear": "looper.agents.auth_commands.clear_password",
+        "auth-sign-out": "looper.agents.auth_commands.sign_out_everywhere",
         "config": "looper.cli._init_ops", "service": "looper.cli._service",
         "profile": "looper.agents.profile_commands.show", "claude-code": "looper.agents.claude_code_entry.run",
         "mcp-server": "looper.agents.mcp_server.main",
@@ -116,7 +117,8 @@ def test_scope_refusals(monkeypatch, capsys, dispatches, command, sub, extra, al
     elif command == "version":
         assert output.out.startswith("looper ")
     else:
-        target = ("auth-set" if sub == "set-password" else "auth-clear") if command == "auth" else command
+        target = {"set-password": "auth-set", "clear-password": "auth-clear",
+                  "sign-out-everywhere": "auth-sign-out"}[sub] if command == "auth" else command
         dispatches[target].assert_called_once()
         assert sum(mock.call_count for mock in dispatches.values()) == 1
 

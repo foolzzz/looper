@@ -489,7 +489,7 @@ def _operator_arguments(parser: Parser) -> None:
 
 def _auth_arguments(parser: Parser) -> None:
     commands = parser.add_subparsers(dest="auth_command", required=True)
-    for name in ("set-password", "clear-password"):
+    for name in ("set-password", "clear-password", "sign-out-everywhere"):
         sub = commands.add_parser(name)
         _operator_arguments(sub)
         if name == "set-password":
@@ -1653,7 +1653,7 @@ def _skill(args: argparse.Namespace, ctx: Context) -> int:
 
 
 HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
-    HandCommand("auth", "Manage the password using a transient operator token", _auth_arguments, _auth),
+    HandCommand("auth", "Manage the password and browser sessions using a transient operator token", _auth_arguments, _auth),
     HandCommand("clients", "Manage API clients using a transient operator token", _clients_arguments, _clients),
     HandCommand("doctor", "Run the service's self checks, including pg_dump", _doctor_arguments, _doctor),
     HandCommand("config", "Export or preview and apply configuration through the running service",
