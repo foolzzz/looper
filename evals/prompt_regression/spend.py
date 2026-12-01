@@ -25,8 +25,12 @@ limit, a model alias, the subagent model or a context-window variable, or cannot
 Every launch's reservation is replaced by a real figure only on that process's own evidence: a final
 ``result`` whose ``total_cost_usd`` is read from its output, no input written to it and no turn event after that
 result, and its exit (plus one allowance unless it exited 0). Arguments are not read to choose another rule.
-Input written after the result, or a turn event after it, keeps the reservation (the cap plus one allowance) on
-exit 0, a non-zero exit and SIGTERM. When the reservation stays open, the launch records why, with no message
+The exception is a tail of one or more events whose type is exactly ``command_lifecycle`` and nothing else.
+When that final result had a usable cost, no input was written after it, every written input was echoed, and
+the process exited 0 with no signal, the reservation becomes the reported cost, without the allowance. Any
+other type after the result, an input written after it, an unechoed input, a non-zero exit, a signal, or no
+usable cost keeps the reservation (the cap plus one allowance), and so does every other open launch. When the
+reservation stays open, the launch records why, with no message
 text. The record holds: the type names of stream events after the last result (at most 64, each at most 64
 characters, a letter then letters, digits, ``_`` or ``-``; a ``system`` event is ``system:<subtype>`` when the
 subtype fits the same rule and the whole label fits in 64 characters); whether any input was written after that
@@ -638,6 +642,10 @@ def split_budget(args: list[str]) -> tuple[list[str], float | None, str | None]:
 
 # What a stream may say after a result without a turn having started.
 BETWEEN_TURNS = frozenset({"control_response", "keep_alive", "rate_limit_event"})
+# Exact event types that may follow a final usable result and still settle at the reported cost on exit 0.
+# Nothing else may be in the tail. A non-zero exit or a signal keeps the reservation, so this is not
+# BETWEEN_TURNS (those settle with one allowance when the exit is not 0).
+_SETTLED_TAIL = frozenset({"command_lifecycle"})
 
 
 _TYPE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
@@ -665,6 +673,8 @@ def _event_label(event: Mapping[str, Any], kind: object) -> str | None:
 class TurnState:
     """What a process's own streams show about its spend. ``cost`` is the highest ``total_cost_usd`` of its results;
     ``finished`` holds only while the last of them has had no input and no turn event after it.
+    ``command_lifecycle`` after the result does not count as finished: a non-zero exit keeps the reservation.
+    ``reported_cost_for_lifecycle_tail`` is that reported cost only when the tail is exactly that type.
 
     The open-launch facts name stream events after that last result, count lines that were not events, and count
     user inputs written and echoed. They keep no message text.
@@ -683,6 +693,7 @@ class TurnState:
         self._result_seen = False
         self._tail_types: list[str] = []
         self._tail_events = 0
+        self._tail_exact = True
         self._tail_unparsed = 0
         self._tail_truncated = False
         self._input_after_result = False
@@ -692,6 +703,20 @@ class TurnState:
     @property
     def finished(self) -> bool:
         return self._finished and not (self._echoes and self._waiting)
+
+    def reported_cost_for_lifecycle_tail(self, code: int) -> float | None:
+        """The reported cost when exit is 0 and only ``command_lifecycle`` followed the last usable result.
+
+        ``None`` leaves the launch on the existing rule: a clean result, or open at the reservation.
+        """
+        with self._lock:
+            if code != 0 or self.cost is None or not self._saw_result:
+                return None
+            if self._input_after_result or self._inputs_written != self._inputs_echoed:
+                return None
+            if self._tail_unparsed or self._tail_events < 1 or not self._tail_exact:
+                return None
+            return self.cost
 
     def open_facts(self) -> dict[str, Any]:
         with self._lock:
@@ -706,6 +731,8 @@ class TurnState:
         self._tail_events += 1
         if self._tail_events > _TAIL_LIMIT:
             self._tail_truncated = True
+        if kind not in _SETTLED_TAIL:
+            self._tail_exact = False
         label = _event_label(event, kind)
         if label is not None and len(self._tail_types) < _TAIL_LIMIT:
             self._tail_types.append(label)
@@ -714,6 +741,7 @@ class TurnState:
         if self._saw_result:
             self._tail_unparsed += 1
             self._finished = False
+            self._tail_exact = False
 
     def written(self, data: bytes) -> None:
         with self._lock:
@@ -754,6 +782,7 @@ class TurnState:
                     self._saw_result = True
                     self._tail_types = []
                     self._tail_events = 0
+                    self._tail_exact = True
                     self._tail_unparsed = 0
                     self._tail_truncated = False
                     self._input_after_result = False
@@ -863,9 +892,14 @@ def launch(config_path: str, args: list[str]) -> int:
     ended.set()
     relay.join(timeout=5)
     # Its own evidence. A final result with no input and no turn event after it settles at the reported cost, plus
-    # one allowance unless the exit was 0. Anything else keeps the reservation and records why, with no message text.
-    if not relay.is_alive() and state.cost is not None and state.finished:
+    # one allowance unless the exit was 0. A final result followed only by command_lifecycle settles at the
+    # reported cost on exit 0, with no allowance. Anything else keeps the reservation and records why.
+    relay_done = not relay.is_alive()
+    lifecycle_cost = state.reported_cost_for_lifecycle_tail(code) if relay_done else None
+    if relay_done and state.cost is not None and state.finished:
         ledger.settle_launch(config["run"], launch_id, state.cost if code == 0 else state.cost + allowance)
+    elif lifecycle_cost is not None:
+        ledger.settle_launch(config["run"], launch_id, lifecycle_cost)
     else:
         facts = state.open_facts()
         try:
