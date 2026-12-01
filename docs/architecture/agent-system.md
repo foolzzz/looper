@@ -5208,6 +5208,85 @@ evaluation is required before the original schedule requirement is complete.
   an alert/recovery for a `deliverable` schedule, a removed target, or no sender).
   Pre-send refusals retain their reason in `error`; only messages handed to
   the sender are recorded as `sent` or `failed`.
+  An alert and its recovery are one episode of one alert kind of one schedule.
+  `kind` is the family (`failures`, `stale`, `deadline`, `overlap`, `check`,
+  `skip`), not the outbox name and not `run`. The episode opens and closes
+  where the alert's switch flips (`failures_alert_at` and the like), in the same
+  transaction, wherever the notices go. `schedule_notice_episodes` holds the
+  latest number of each `(schedule_id, kind)` and whether it is open; a number
+  is not reused. Each flip creates a row in `schedule_notice_retries`, keyed
+  `(schedule_id, kind, episode, role)` with `role` `alert` or `recovery`, and
+  the notice written afterwards carries the number the flip answered. A row
+  has no due time, and is not sent, until that text is written. A notice that
+  does not go to a chat (no target, `notify=never`, a `deliverable` schedule,
+  an unconfirmed subscription target, a removed target, no sender) settles its
+  row as `dashboard`. A recovery of an alert that started before the episodes
+  were recorded takes a new number with no alert row, and is sent as a plain
+  recovery. Completion notices are not rows of these tables. A failed
+  completion send, whether the sender raised or returned `(False, error)`, is
+  sent again the next time that run ends, because `sent_at` stays empty until a
+  send is accepted. An accepted completion send is not sent twice.
+  A written notice reaches the outbox however its row ends: one record for
+  each send (`failed` also when the send timed out or the process stopped
+  during it, with the stored text), one `failed` record when a due retry is
+  stopped before its send, and one `dashboard` record when it was never to go
+  to a chat or a later switch superseded it before any send. A send's record
+  names the target it went to: the claim writes the schedule's current
+  `channel` and `chat` onto the row. Known limit: the row's state and its
+  outbox record are two writes, except for a superseded notice, where they
+  share a transaction. A process that stops between the two loses that record.
+  Row states are `pending`, `sending`, `sent`, `uncertain`, `gave_up`,
+  `superseded` and `dashboard`. The last five are terminal. They stay until
+  prune, and the rows of each kind's latest episode are not pruned. The
+  scheduler tick does not wait for a send. One background retry task sends due
+  rows, alerts before recoveries, 30 seconds per send, and a drain is checked
+  between rows. A pass that waits for in-flight messages also sends the retries
+  that are due, and only when a sender is configured. The claim (`sending`) is
+  one update, so a second pass does not send the same row; the flip, the claim
+  and the settling of a send lock the episode counter. A refused send is tried
+  again up to 3 times, after 1, then 5, then 15 minutes. The fourth refusal is
+  `gave_up`. A send that raises, times out, or that the channel reports as
+  unknown is `uncertain` and is never sent again. In Telegram's direct mode
+  most network errors are unknown, so they become `uncertain` and a summary
+  line, not another try. The same is true of a multi-part message of which any
+  part already left, and of an outbound send whose result was not readable. A
+  restart leaves `pending` as it is and settles `sending` to `uncertain`; a
+  notice whose text was not yet written when the process stopped is not sent.
+  While the server is draining, due retries wait. If a pending retry's schedule
+  no longer notifies, has no target, keeps the alert on the dashboard, or the
+  chat is off the allowlist, it is `gave_up` without another send. A schedule
+  deleted before the claim is logged and not raised; a send that finishes after
+  the delete updates nothing and does not raise. Dashboard notices are not
+  retried. `ChannelRegistry.notify` still returns `(sent, error)` for every
+  existing caller. Schedule notices go through `notify_outcome`.
+  `proactive_deliveries` records a push decision and does not resend, and
+  `schedule_notifications` stays an append-only outbox (the legacy kind names),
+  so neither table is the claim.
+
+  | Event | Alert of episode e | Recovery of episode e |
+  | --- | --- | --- |
+  | The alert switches on (e opens) | Created `pending`, no due time. Every `pending` row of an earlier episode, alert or recovery, becomes `superseded`; one whose text was written and that no send had tried is recorded as `dashboard` in the outbox, in the switch's transaction | |
+  | The notice is written | `pending`, due now; `dashboard` if it does not go to a chat (also when a later switch had already superseded it). A chat notice already `superseded` stays so, is not sent, and is recorded as `dashboard` in the outbox | The same |
+  | The alert switches off (e closes) | A `pending` alert becomes `superseded` and is not sent, and is recorded as `dashboard` in the outbox if its text was written and no send had tried it. A `sending` alert stays until its result | Created `pending`, no due time |
+  | Due, while `pending` | Claim `sending` and send | Claim `sending` only when the alert is neither `pending` nor `sending`. Otherwise stay `pending`, and do not count a retry |
+  | Send accepted | `sent` | `sent` |
+  | Send refused, fewer than 3 retries | `pending`, after 1, then 5, then 15 minutes; `superseded` if e has closed or a later episode is open | `pending`, on the same backoff; `superseded` if a later episode has opened |
+  | Send refused after 3 retries | `gave_up`; `superseded` in the same cases | `gave_up`; `superseded` in the same case |
+  | Send raised, timed out, or unknown | `uncertain`, never sent again | `uncertain`, never sent again |
+  | A later episode opens | A `pending` alert is `superseded`. A `sending` one stays until its result | A `pending` recovery is `superseded` and is not sent. A `sending` one stays until its result |
+  | The schedule is deleted | The rows go with it. A finished send updates nothing | The rows go with it. A finished send updates nothing |
+  | The process restarts | `pending` stays. `sending` becomes `uncertain` | `pending` stays. `sending` becomes `uncertain` |
+
+  The recovery's supplement is chosen when the recovery is claimed, from that
+  episode's alert. `sent` or `dashboard`, or no alert row, adds nothing.
+  `gave_up` or `superseded` (the chat was to get it and did not) adds
+  `补充：<local time> 的失败告警没有送达，涉及连续 <n> 次运行。` for a failure
+  alert, and the same shape without the streak for another kind. `uncertain`
+  says `可能没有送达` instead. `<n>` is the streak at the latest failure of that
+  episode, not the count when the alert opened. A later episode does not send
+  the previous episode's pending text, and its recovery does not name the
+  previous episode's alert. A recovery that itself fails is retried with the
+  line chosen again at the next claim.
 - **Deleting.** A project with schedules is not deleted (409) until they are.
   Deleting a schedule (the project's Schedules tab, the Schedules page, the
   schedule's page, `POST /api/v1/schedule_admin/delete` with `schedule_id`, the Manager's
@@ -9490,7 +9569,9 @@ PostgreSQL is a hard startup dependency. All data paths:
 | `schedule_profile_overrides` | A schedule's Agent Profile per task role, copied into each task it fires; a profile a schedule chose is not deleted |
 | `schedule_task_limits` | A schedule's `task_limits`: per role (`worker`, `reviewer`), `max_concurrency` (1–64), copied into each task it fires (`task_concurrency_limits`); going with its schedule |
 | `schedule_runs` | Each firing of a schedule: `scheduled_for`, `fired_at`, `trigger` (`scheduled`, `catch_up`, `manual`), `missed`, `status` (`queued`, `gating`, `running`, then once `completed`, `failed`, `stopped`, `cancelled`, `timed_out`, `gate_failed`, or `skipped_overlap`, `skipped_missed`, `skipped_gate`, `skipped_budget`, `skipped_busy`), `task_id` (null when skipped, or once the task is deleted), `summary`, `cost_usd`, `error`, `gate_output`, `run_timeout_seconds` (the timeout it started with; null: none), `carried_from` (the latest run whose unfinished input it was given), `carried_on` (its own unfinished input was handed on to a later run), `finished_at`, `firings` (how many firings it stands for: a repeated skip is counted on one run, from `scheduled_for` to `finished_at`); going with its schedule |
-| `schedule_notifications` | Every message about a schedule: `run_id`, `kind` (`run`, `failures_alert`, `failures_recovered`, `stale_alert`, `stale_recovered`), `channel`, `chat`, `text`, `status` (`sent`, `failed`, `dashboard`), `error`, `manager_event_id` (the completion event that told a run's message: the Manager's reply or its fallback; NULL otherwise; a partial index, built online on an existing database); going with its schedule |
+| `schedule_notifications` | Every message about a schedule: `run_id`, `kind` (`run`, and an `_alert` and a `_recovered` for each of `failures`, `stale`, `deadline`, `overlap`, `check`, `skip`), `channel`, `chat`, `text`, `status` (`sent`, `failed`, `dashboard`), `error`, `manager_event_id` (the completion event that told a run's message: the Manager's reply or its fallback; NULL otherwise; a partial index, built online on an existing database); going with its schedule |
+| `schedule_notice_episodes` | The latest episode of one alert kind of one schedule: `schedule_id`, `kind`, `episode`, `is_open`; goes with its schedule |
+| `schedule_notice_retries` | One episode of one alert kind of one schedule: `schedule_id`, `kind` (`failures`, `stale`, `deadline`, `overlap`, `check`, `skip`; a completion notice is not a row), `episode` (increases when that kind's failure period opens and is not reused), `role` (`alert` or `recovery`), `run_id` (null when the notice has no run), `state` (`pending`, claim `sending`, then `sent`, `uncertain`, `gave_up`, `superseded` or `dashboard`), `retries` (at most 3, backoff 1 then 5 then 15 minutes), `next_attempt_at`, `error`, `failures` (the streak on a failure alert), `text` (the plain body; a recovery's supplement is chosen when the row is claimed), `channel`, `chat` (the target when the text was written, then the target of the latest claimed send), `created_at` (the scheduler clock); unique on `(schedule_id, kind, episode, role)`; goes with its schedule. Terminal rows stay until prune. A restart leaves `pending` and settles `sending` to `uncertain`, which is not sent again. A notice still `sending` is described as maybe not delivered |
 | `system_settings` | Settings shared by the whole system, one value per key (no row = the built-in default), such as the last library import's report and the scheduler's `scheduler.min_interval_seconds` and `scheduler.run_timeout_seconds` |
 | `library_items` | The capability catalog: kind, name, `origin` (`machine`, `upload`, `git`, `ui` or `project`), `modified`, `owner_project_id` (a project-authored item; goes with its project), `description`, source label, declared version, `sha256` of the files, size, file count, `imported_at`, `skill_version` (the current project-skill version; null when the item has none) |
 | `library_files` | Each catalog item's files: relative path, UTF-8 content, sha256, executable bit |
