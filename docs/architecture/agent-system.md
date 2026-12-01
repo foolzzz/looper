@@ -203,6 +203,20 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     dashboard and generated CLI use these operations; `chat_settings` keeps
     only reply stopping, completion turns, research order and the ledger.
     Lark and Telegram need no new configuration command.
+  - With the operator profile on (`manager.profile.enabled`), the default Manager
+    routes whatever the routing switch says (`session_routing.routes`), and a
+    group turn never runs in main. The operator's own group turn
+    (`operator_identity.group_sender`: a person on a bot channel whose sender id
+    equals the bot's `operator_sender_id`) runs in an operator group session of
+    that chat: a full-capability scoped session (`OPERATOR_GROUP_INPUTS`,
+    `OPERATOR_GROUP_CONTRACT`) that holds only that chat, with no profile, persona,
+    handoff or main history, and without the tools that return stored content
+    (`session_visibility.OPERATOR_GROUP_DENIED_TOOLS`). Any other sender's group
+    turn, and group completions, run in the routed group session. A shell in the
+    operator group session can still read what main's shell can (the profile's
+    source note, main's transcripts, the Looper database); closing that is the
+    default-Manager sandbox's read-deny list. Other senders' direct chats also
+    route while the profile is on.
   - A scenario Manager's independent `managers.session_routing` setting is
     `off` by default, `per_chat` or `scoped` (stored but not yet selectable through the operation). The operator-only
     `scenario_session_routing.get` operation takes `{"manager_id": "manager-example"}`;

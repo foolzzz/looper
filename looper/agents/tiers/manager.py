@@ -1159,6 +1159,8 @@ class ManagerAgent:
             route = session.route
             scope = session.scope
             policy = session_visibility.for_session(session.key, manager_id=self.agent_id)
+            if scope is not None and scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
+                policy = session_visibility.inputs_for(scope)  # the operator group session's input allowlist
             await db_manager_sessions.save({
                 "manager_id": self.agent_id, "session_key": session.key, "kind": route.kind.value,
                 "channel_id": route.channel_id, "chat": route.chat, "session_id": session.session_id,
@@ -1312,14 +1314,16 @@ class ManagerAgent:
             origin = _message_origin(envelope)
             channel, chat = origin["channel"], origin["chat"]
             exclude_operator_sessions = False
-            if session_routing.scoped(self.agent_id) and origin["group"]:
-                from ..operator_identity import operator_sender_id
+            if (session_routing.scoped(self.agent_id)
+                    or session_routing.operator_group_sessions(self.agent_id)) and origin["group"]:
+                from ..operator_identity import GroupSender, group_sender, operator_sender_id
 
                 exclude_operator_sessions = True
                 try:
                     operator = await operator_sender_id(origin["channel_id"])
-                    exclude_operator_sessions = not (operator and operator == origin["sender"]
-                                                       and _sender_kind(envelope) is PrincipalKind.PERSON)
+                    exclude_operator_sessions = group_sender(
+                        channel=channel, sender=origin["sender"], operator_id=operator,
+                        person=_sender_kind(envelope) is PrincipalKind.PERSON) is not GroupSender.OPERATOR
                 except Exception:
                     logger.warning("%s: could not resolve /stop sender; protecting operator turns", self._log,
                                    exc_info=True)

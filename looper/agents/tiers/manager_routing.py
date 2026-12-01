@@ -547,8 +547,30 @@ class SessionRouter:
             return session_routing.MAIN_KEY
         if session_routing.scoped(self._agent.agent_id) and origin["group"]:
             return await self._scoped_key(envelope)
+        if session_routing.operator_group_sessions(self._agent.agent_id) and origin["group"] \
+                and not (client_id and origin["channel"] == "web"):
+            return await self._operator_group_key(envelope, origin)
         operator = await self._operator_id(origin["channel_id"]) if not origin["group"] else None
         return session_routing.session_key_for(origin, client_id=client_id, operator_id=operator)
+
+    async def _operator_group_key(self, envelope: MessageEnvelope, origin: dict[str, Any]) -> SessionKey:
+        """The default Manager's group turn while the operator profile is on (never ``main``): the operator's own
+        (``operator_identity.group_sender``) runs in the operator group session of this chat, a full-capability session
+        that holds only this chat; any other sender in the group's routed session (``session_visibility.NON_MAIN_ALLOWLIST``)."""
+        from .. import operator_identity
+        from .manager import _sender_kind
+
+        operator = await self._operator_id(origin["channel_id"])
+        who = operator_identity.group_sender(channel=origin["channel"], sender=origin["sender"], operator_id=operator,
+                                             person=_sender_kind(envelope) is chat_scopes.PrincipalKind.PERSON)
+        if who is not operator_identity.GroupSender.OPERATOR:
+            return session_routing.session_key_for(origin, client_id=None, operator_id=operator)
+        resolved = chat_scopes.Resolved(chat_scopes.FULL, chat_scopes.ScopeAudience.OPERATOR,
+                                        chat_scopes.PrincipalKind.PERSON, False)
+        scope = await self._session_scope(resolved)
+        self._principals[envelope.message_id] = (chat_scopes.Principal(
+            resolved.audience, resolved.principal_kind, resolved.scope_id, scope.version), scope)
+        return SessionKey(SessionKind.GROUP, origin["channel_id"], origin["chat"], scope_fingerprint=scope.fingerprint)
 
     async def completion_operator(self, channel_id: str) -> str | None:
         """Resolve identity before claiming: a failed read leaves the events pending for retry."""

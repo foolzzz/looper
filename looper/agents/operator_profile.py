@@ -603,4 +603,7 @@ async def update_enabled(value: bool | None) -> dict[str, bool]:
     if value is not None and not isinstance(value, bool):
         raise ProfileError("enabled must be true, false or null")
     await db_settings.put_settings({ENABLED_KEY: None if value is None else str(value).lower()})
+    from . import session_routing
+
+    session_routing.set_profile_isolation(value is True)  # the default Manager's groups leave main with the profile
     return await settings_view()

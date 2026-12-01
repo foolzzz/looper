@@ -46,7 +46,10 @@ MAX_RESIDENT_TOTAL_RANGE = (1, 32)
 IDLE_RECLAIM_KEY = "manager.sessions.idle_reclaim_seconds"
 DEFAULT_IDLE_RECLAIM_SECONDS = 1800
 
+PROFILE_KEY = "manager.profile.enabled"  # the operator profile's switch (``operator_profile.ENABLED_KEY``)
+
 _routing_enabled = DEFAULT_ROUTING_ENABLED
+_profile_isolation = False
 _max_resident = DEFAULT_MAX_RESIDENT
 _max_resident_total = DEFAULT_MAX_RESIDENT_TOTAL
 _idle_reclaim_seconds = DEFAULT_IDLE_RECLAIM_SECONDS
@@ -207,11 +210,35 @@ def set_idle_reclaim_seconds(value: int) -> None:
     _idle_reclaim_seconds = checked_idle_reclaim_seconds(value)
 
 
+def profile_isolation() -> bool:
+    return _profile_isolation
+
+
+def set_profile_isolation(value: bool) -> None:
+    """Apply the operator profile's switch in memory (``chat_settings.load`` and ``operator_profile.update_enabled``
+    store and read it; tests use this directly). While it is on, the default Manager never runs a group turn in
+    main: ``routes`` answers True for it."""
+    global _profile_isolation
+    _profile_isolation = bool(value)
+
+
+def operator_group_sessions(manager_id: str) -> bool:
+    """Whether the default Manager's operator keeps the profile in main, so main must not speak in groups: the
+    operator's own group turns then run in an operator group session of their own and every other sender's in the
+    routed group session."""
+    from .managers_api import DEFAULT_MANAGER_ID
+
+    return _profile_isolation and manager_id == DEFAULT_MANAGER_ID
+
+
 def routes(manager_id: str) -> bool:
-    """Default Manager: global switch. Scenario Manager: its independent typed definition setting."""
+    """Default Manager: global switch, or the operator profile being on (``operator_group_sessions``). Scenario
+    Manager: its independent typed definition setting."""
     from .managers_api import DEFAULT_MANAGER_ID  # here: the Managers' definitions import the chat settings
 
-    return _routing_enabled if manager_id == DEFAULT_MANAGER_ID else _scenario_routing.get(manager_id) in ("per_chat", "scoped")
+    if manager_id == DEFAULT_MANAGER_ID:
+        return _routing_enabled or _profile_isolation
+    return _scenario_routing.get(manager_id) in ("per_chat", "scoped")
 
 
 def scoped(manager_id: str) -> bool:
@@ -236,6 +263,7 @@ def set_scenario_routing(manager_id: str, value: str) -> None:
 def apply_stored(stored: Mapping[str, str]) -> None:
     """Apply the stored settings (``system_settings`` rows); a missing or bad value is the default."""
     set_routing_enabled(stored.get(ROUTING_KEY) == "true")
+    set_profile_isolation(stored.get(PROFILE_KEY) == "true")
     try:
         set_max_resident(int(stored.get(MAX_RESIDENT_KEY, DEFAULT_MAX_RESIDENT)))
     except ValueError:

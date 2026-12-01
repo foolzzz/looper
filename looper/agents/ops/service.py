@@ -477,6 +477,8 @@ class ManagerOps:
 
             return [tool.listing() for tool in SESSION_TOOLS if tool.name in policy.tools]
         tools = list((await self.current_scope()).tools.values())
+        if denied := session_visibility.denied_tools(key, manager_id=self._scope.manager_id):
+            tools = [tool for tool in tools if tool.name not in denied]
         if policy is not None:  # an API client's session: the Manager's tools its allowlist names, nothing else
             tools = [tool for tool in tools if tool.name in policy.tools]
         if any(_audience(tool) is Audience.OPERATOR for tool in tools) and not (
@@ -586,6 +588,8 @@ class ManagerOps:
                     return await self._out_of_scope(name, raw, bound or self._session_turns.get(key), key)
             return await self._call_session(name, raw, binding=binding, call_id=call_id, session_key=key,
                                             policy=policy)
+        if name in session_visibility.denied_tools(key, manager_id=self._scope.manager_id):
+            return await self._out_of_scope(name, raw, bound or self._session_turns.get(key), key)
         tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
         if tool is None:
             from .planner import TOOLS as PLANNER_TOOLS
