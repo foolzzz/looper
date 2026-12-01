@@ -196,6 +196,11 @@ class _Store:
         assert query == "SELECT * FROM projects WHERE id = $1 FOR UPDATE"
         return self.projects.get(project_id)
 
+    async def fetchval(self, query: str) -> bool:
+        """No prompt text has stored marks."""
+        assert query == "SELECT EXISTS (SELECT 1 FROM prompt_untrusted_inputs)"
+        return False
+
     @asynccontextmanager
     async def transaction(self) -> Any:
         self.transactions += 1

@@ -473,7 +473,7 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
     task_id, shown = result["task_id"], result["name"]
     project, created = result["project"], result["project_created"]
     # What went into the task: what this call read, and what went into the stored prompts it will run with.
-    taken = tuple(dict.fromkeys((*call.untrusted, *await db_tasks.untrusted_inputs(task_id))))
+    taken = tuple(dict.fromkeys((*call.untrusted, *await task_provenance.taken_inputs(task_id))))
     held = await _start_created(call, task_id, created or call.confirmation.get("new_project") is True,
                                 result["workspace"], taken) if arguments.get("start") is True else None
     # A start held for what went into the task, or for a repeat, is held for the whole turn (``_control``).

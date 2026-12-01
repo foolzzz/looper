@@ -106,16 +106,31 @@ async def write_prompt(provenance: Provenance, texts: Sequence[tuple[str | None,
     return await change()
 
 
+def _database() -> Any:
+    """The database; None where the server has none, which then stores no marks and no tasks."""
+    from ..db.connection import PoolNotInitializedError, get_pool
+
+    try:
+        return get_pool()
+    except PoolNotInitializedError:
+        return None
+
+
+async def taken_inputs(task_id: str) -> tuple[str, ...]:
+    """The outside content that went into the task."""
+    db = _database()
+    return () if db is None else await db_tasks.untrusted_inputs(task_id, pool=db)
+
+
 async def mark_prompt_inputs(task_id: str, project_id: str, *, pool: Any = None) -> None:
     """Mark the task with what went into the stored prompt texts its Planner, Workers and Reviewers get as its
     settings resolve now: its project's background, their harness prompts and boundaries, and the custom prompts of
     their Agent Profiles, those of its own roles and each one's fallback."""
     from ..db import agent_setting_layers
-    from ..db.connection import get_pool
     from .agent_settings import TASK_ROLES, index_layers, resolve
 
-    db = pool or get_pool()
-    if not await db.fetchval("SELECT EXISTS (SELECT 1 FROM prompt_untrusted_inputs)"):
+    db = pool or _database()
+    if db is None or not await db.fetchval("SELECT EXISTS (SELECT 1 FROM prompt_untrusted_inputs)"):
         return
     layers = index_layers(await agent_setting_layers.list_layers(project_id, task_id=task_id, pool=db), project_id)
     settings = [resolve(role, layers, project_id) for role in TASK_ROLES]
