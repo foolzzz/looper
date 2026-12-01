@@ -9117,9 +9117,21 @@ before.
   .local/omp/run-sessions/<task>/<run>` in place of `--no-session`, Pi with
   `--session-dir .local/pi/run-sessions/<task>/<run>` in place of
   `--no-session`. They go
-  when the task is planned anew or deleted, and when the server starts after
-  it ended a week ago (`RUN_SESSIONS_KEPT_DAYS`). Claude Code keeps every
-  run's session itself.
+  when the task is planned anew or deleted. Startup resolves the tasks whose
+  sessions stay and, before HTTP listens and before any task is created or
+  resumed, renames each directory of a task that is gone or that ended more
+  than a week ago (`RUN_SESSIONS_KEPT_DAYS`) into `.pending-delete` under the
+  same `run-sessions` parent. That rename is part of the `run_sessions`
+  startup timing. A background thread then deletes only inside
+  `.pending-delete` after HTTP is listening; the startup timing line does not
+  include that deletion, and the thread does not delete a live session path.
+  A directory left in `.pending-delete` by shutdown or a crash is deleted by
+  the next startup's background sweep. If the keep set cannot be read, nothing
+  is moved and nothing is deleted. Symlinked managed parents and symlinked
+  entries are not followed, on the rename or on the deletion. Shutdown asks
+  the thread to stop after the directory it is already deleting and does not
+  wait for the rest. One sweep runs at a time. Claude Code keeps every run's
+  session itself.
 - **Reading it.** `POST /api/v1/tasks/room_view` (`task_id` required; optional `kind`, `from`, `unanswered`,
   `after`, `limit` in the JSON body) gives the seats with their presence, the messages oldest
   first (with `answered` and `cc_planner`), the counts and each step's (sent,

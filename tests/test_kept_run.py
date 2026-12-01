@@ -698,6 +698,236 @@ def test_fencing_during_end_preserves_the_child_and_run_directory(tmp_path: Path
     exercise(run())
 
 
+def _bare_kept(tmp_path: Path) -> KeptRun:
+    handle = KeptRun(CLAUDE_CODE, ["claude"], launch=builtin_launch(), cwd=tmp_path,
+                     session_dir=None, label="cancel-end", run_dir=tmp_path / "run",
+                     runtime_root=tmp_path / "runtime", epoch=1, on_stale=lambda reason: None)
+    handle.state = KeptRunState.ATTACHED
+    return handle
+
+
+def _park_until_cancelled(entered: asyncio.Event):
+    async def parked(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+        return 0, None
+
+    return parked
+
+
+@pytest.mark.parametrize("point", ["client_end", "state_read", "client_close", "client_wait_closed", "keeper_wait"])
+def test_cancelling_end_before_the_exit_is_known_unblocks_wait(tmp_path: Path, monkeypatch, point: str) -> None:
+    async def run() -> None:
+        handle = _bare_kept(tmp_path)
+        entered = asyncio.Event()
+        parked = _park_until_cancelled(entered)
+        if point == "client_end":
+            handle._client.end = parked
+        elif point == "state_read":
+            async def lost(**kwargs):
+                raise KeeperGone("connection lost before child/end reply")
+
+            handle._client.end = lost
+            monkeypatch.setattr(keeper, "read_json_off_loop", parked)
+        elif point == "client_close":
+            async def lost(**kwargs):
+                raise KeeperGone("connection lost before child/end reply")
+
+            handle._client.end = lost
+            handle._client.close = parked
+        elif point == "client_wait_closed":
+            async def lost(**kwargs):
+                raise KeeperGone("connection lost before child/end reply")
+
+            handle._client.end = lost
+            handle._client.wait_closed = parked
+        else:
+            calls = 0
+
+            async def keeper_wait():
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return 0
+                entered.set()
+                await asyncio.Event().wait()
+
+            handle.state = KeptRunState.STARTING
+            handle._keeper_process = SimpleNamespace(
+                returncode=0, terminate=Mock(), kill=Mock(), wait=keeper_wait)
+        ending = asyncio.create_task(handle.end())
+        await entered.wait()
+        ending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await ending
+        assert handle.state is not KeptRunState.ENDED
+        assert handle._process.returncode is None
+        with pytest.raises(KeeperLost, match="the run's keeper process ended unexpectedly"):
+            async with asyncio.timeout(1):
+                await handle.wait()
+
+    exercise(run())
+
+
+def test_a_later_end_can_finish_a_run_whose_end_was_cancelled(tmp_path: Path) -> None:
+    async def run() -> None:
+        handle = _bare_kept(tmp_path)
+        entered = asyncio.Event()
+        calls = 0
+
+        async def end(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                await asyncio.Event().wait()
+            return 4, None
+
+        handle._client.end = end
+        ending = asyncio.create_task(handle.end())
+        await entered.wait()
+        ending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await ending
+        assert handle.state is KeptRunState.ATTACHED
+        await handle.end()
+        assert handle.state is KeptRunState.ENDED
+        assert calls == 2
+        async with asyncio.timeout(1):
+            assert await handle.wait() == 4
+
+    exercise(run())
+
+
+def test_an_end_that_is_not_cancelled_still_reports_the_exit(tmp_path: Path) -> None:
+    async def run() -> None:
+        handle = _bare_kept(tmp_path)
+
+        async def end(**kwargs):
+            return 0, None
+
+        handle._client.end = end
+        await handle.end()
+        assert handle.state is KeptRunState.ENDED
+        async with asyncio.timeout(1):
+            assert await handle.wait() == 0
+        await handle.end()
+        assert handle.state is KeptRunState.ENDED
+        assert handle._process.returncode == 0
+
+    exercise(run())
+
+
+@pytest.mark.parametrize("state", [KeptRunState.ENDED, KeptRunState.DETACHED, KeptRunState.FENCED])
+def test_end_of_an_already_finished_run_does_not_ask_the_keeper(tmp_path: Path, state: KeptRunState) -> None:
+    async def run() -> None:
+        handle = _bare_kept(tmp_path)
+        handle.state = state
+        handle._client.end = AsyncMock(side_effect=AssertionError("finished run sent child/end"))
+        await handle.end()
+        assert handle.state is state
+        assert not handle._finished.is_set()
+
+    exercise(run())
+
+
+def test_cancelling_end_after_the_run_is_lost_keeps_lost(tmp_path: Path) -> None:
+    async def run() -> None:
+        handle = _bare_kept(tmp_path)
+        entered = asyncio.Event()
+
+        async def lost(**kwargs):
+            raise KeeperGone("connection lost before child/end reply")
+
+        async def orphan():
+            entered.set()
+            await asyncio.Event().wait()
+
+        handle._client.end = lost
+        handle._end_orphan = orphan
+        ending = asyncio.create_task(handle.end())
+        await entered.wait()
+        ending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await ending
+        assert handle.state is KeptRunState.LOST
+        with pytest.raises(KeeperLost, match="the run's keeper process ended unexpectedly"):
+            async with asyncio.timeout(1):
+                await handle.wait()
+
+    exercise(run())
+
+
+def test_pool_stop_reaches_a_run_whose_end_was_cancelled(tmp_path: Path) -> None:
+    async def run() -> None:
+        from datetime import datetime, timezone
+
+        from looper.agents.tiers.worker import WorkerConfig, WorkerPool, WorkerProcess
+
+        handle = _bare_kept(tmp_path)
+        entered = asyncio.Event()
+        calls = 0
+
+        async def end(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                await asyncio.Event().wait()
+            return 5, None
+
+        handle._client.end = end
+        pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
+        pool._active["w1"] = WorkerProcess(
+            worker_id="w1", task_id="step", plan_id="", handle=handle, since=datetime.now(timezone.utc))
+        task = asyncio.create_task(handle.end())
+        pool._tasks["w1"] = task
+        task.add_done_callback(lambda finished: pool._cleanup_worker("w1"))
+        await entered.wait()
+        await pool.stop()
+        assert calls == 2
+        assert handle.state is KeptRunState.ENDED
+        async with asyncio.timeout(1):
+            assert await handle.wait() == 5
+
+    exercise(run())
+
+
+def test_killing_a_worker_reaches_a_run_whose_end_was_cancelled(tmp_path: Path) -> None:
+    async def run() -> None:
+        from datetime import datetime, timezone
+
+        from looper.agents.tiers.worker import WorkerConfig, WorkerPool, WorkerProcess
+
+        handle = _bare_kept(tmp_path)
+        entered = asyncio.Event()
+        calls = 0
+
+        async def end(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                await asyncio.Event().wait()
+            return 6, None
+
+        handle._client.end = end
+        pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
+        pool._active["w1"] = WorkerProcess(
+            worker_id="w1", task_id="step", plan_id="", handle=handle, since=datetime.now(timezone.utc))
+        task = asyncio.create_task(handle.end())
+        pool._tasks["w1"] = task
+        task.add_done_callback(lambda finished: pool._cleanup_worker("w1"))
+        await entered.wait()
+        assert await pool.kill("w1") is True
+        assert calls == 2
+        assert handle.state is KeptRunState.ENDED
+        async with asyncio.timeout(1):
+            assert await handle.wait() == 6
+
+    exercise(run())
+
+
 def test_losing_the_connection_during_end_does_not_leave_wait_blocked(tmp_path: Path) -> None:
     async def run() -> None:
         async with opened(tmp_path, 'import time; time.sleep(60)') as handle:
