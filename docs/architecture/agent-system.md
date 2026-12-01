@@ -1076,10 +1076,11 @@ them.
   task event whose conversation text the dashboard writes from its fields. The event is stored for the
   dashboard and is not part of the model's history. The task page shows the project's effective list
   read-only; editing is in the operations.
-- **Ref reports.** A repository the git directory check below refuses (see the table under `git_safe`) gets no
-  report: the turn is refused before it starts, or after it with no summary. What this item says about linked or
-  hard-linked ref files, a linked `config` and symbolic refs that check does not accept therefore applies only to
-  one placed between the check and git's read.
+- **Ref reports.** A repository the git directory check below refuses gets no
+  report: the turn is refused before it starts, or after it with no summary. For the three layouts that check
+  only warns about, the turn runs, its report is made as this item describes, and its reply ends with one
+  warning. What this item says about a symbolic ref or linked file the check refuses applies only to one placed
+  between the check and git's read.
   In an in-place direct session the model's Bash writes the real `.git`, so a turn
   can move a branch, delete a tag or switch `HEAD`. `task_manager_refs` records `refs/heads`,
   `refs/tags` and `HEAD` before every turn in the running turn's memory (the sandbox cannot reach it;
@@ -4667,8 +4668,11 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   This is an early warning for these locations, not confinement — confinement is the system-level git
   sandbox (separate PR). Anything not in this table is not a promise of this check.
 
-  | Location / check | Refused | When | Typed reason |
+  | Location / check | Found | When | Typed reason |
   | --- | --- | --- | --- |
+  | **Warn:** a file below `refs/` of the repository's own common directory | a symbolic link that leads to a regular file (inside a namespace also one that leads nowhere), or another hard link | every command, full walk | `ref_symlink`, `ref_hardlink` (warning) |
+  | **Warn:** the `config` of the repository's own common directory | a symbolic link that leads to a regular file or nowhere, or another hard link | every command, full walk | `ref_symlink`, `ref_hardlink` (warning) |
+  | **Warn:** a symbolic ref under `refs/heads/` of the repository's own common directory | it names a ref under `refs/` outside the branches (a tag, a remote-tracking ref, a custom namespace), not one under `refs/worktree/`, `refs/bisect/` or `refs/rewritten/` | every command, full walk | `ref_symref_target` (warning) |
   | Git directory and common directory: every entry at the top (`objects` and `hooks` as entries only) and in `info/`; the whole `refs/` and `reftable/` trees; the `logs`, `logs/HEAD` and `logs/refs` entries | a symbolic link; a regular file with another hard link | every command, full walk | `ref_symlink`, `ref_hardlink` |
   | Each entry of `worktrees/`: the entry itself and its `HEAD`, `refs`, `logs`, `gitdir`, `commondir` | a symbolic link; a regular file with another hard link | every command, full walk | `ref_symlink`, `ref_hardlink` |
   | `HEAD` of the git directory and the common directory, and every file under `refs/heads/` | a symbolic ref that names anything but a branch (`refs/heads/`), or is longer than 4 KiB | every command, full walk | `ref_symref_target` |
@@ -4683,6 +4687,11 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   | Any place above that cannot be looked at or read, or lies more than 64 directories deep | always | where that place is looked at | `ref_unchecked` |
   | `extensions.*` in the repository's own configuration (`config.worktree` and included files too; not the user's or the system's) | a key or value outside: `refStorage` (`files`, `reftable`), `objectFormat` (`sha1`, `sha256`), `worktreeConfig`, `preciousObjects`, `relativeWorktrees` (booleans), `partialClone` (a plain remote name) | with the configuration check | `repository_extension` |
 
+  - Every row that is not a **Warn** row refuses. The three **Warn** rows are exceptions to the rows below them:
+    git runs, and the user is told. They never apply to a submodule of the checked repository, a linked worktree's
+    entry, or a git directory apart from the common one. A link that leads to a directory, a link directly in
+    `refs/` that leads nowhere, and a warned file that is a symbolic ref the table refuses are refused. One look
+    keeps at most 20 warnings; a refusal anywhere in the same look still refuses.
   - Every row covers the repository and each checked-out submodule; the reflog row covers a submodule only when
     every reflog is walked.
   - **Every command** is each command `run` and `spawn` start. When git finds no repository, the git directory the
@@ -4713,9 +4722,19 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   - Lock files, `packed-refs.new`, an empty `HEAD`: judged like any other file; an empty one names nothing.
   - A reftable table list that is not there yet: git has no tables to read. git replaces the list by rename.
 
-  A link, a hard link, a symbolic ref that is not accepted and a `commondir` that names another place are refused
-  in these states too. `tests/test_git_safe_ref_links_stress.py` runs ordinary git writes against the check and
+  A link, a hard link, a symbolic ref that is not accepted and a `commondir` that names another place are judged
+  the same way in these states. `tests/test_git_safe_ref_links_stress.py` runs ordinary git writes against the check and
   fails on any refusal; `LOOPER_REF_STRESS_SECONDS=<n>` makes each ref format run that long.
+
+  **Warnings.** `check_repository` returns them with its answer. A direct turn appends one warning naming up to
+  three places to its reply; a Worker step records one `Warning:` activity (kind `error`) on the task when it
+  starts, and one more at its end only for places that appeared during it. Nothing is added to "needs you". Git
+  then does what it does with such a layout: it reads and writes through the link or ref, so what a command prints
+  or Looper records from it (a commit id, a configuration value) can come from outside the repository. The ref
+  report is the exception: it shows no value read through a linked ref file, lists such a ref as unreadable, and
+  with a linked `config` gives no restore command. A branch that points outside the branches can lead on, through
+  further refs the table accepts, to a root ref or per-worktree ref of another worktree, which is walked only by
+  the full walk.
 
   A refusal names the path inside the repository, or the extension's key, never
   what a link, a symbolic ref or a file points at, nor a setting's value. A
@@ -4732,7 +4751,7 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   walked before a command; git's own commands (`checkout`, `switch`, `worktree
   add`, `clone`, `rebase`, `bisect`) leave `HEAD` on a branch or detached, and
   only plumbing (`git symbolic-ref`, `git update-ref --stdin`) writes another
-  target. The checks refuse workspaces that share parts of `.git` through links
+  target. The checks refuse workspaces that share directories of `.git` through links
   (`git-new-workdir` and similar layouts, a linked `.git/hooks` directory, or an
   old `core.preferSymlinkRefs` `HEAD`), and a moved repository whose linked
   worktrees still hold the old absolute path in `commondir`. Their cost grows
