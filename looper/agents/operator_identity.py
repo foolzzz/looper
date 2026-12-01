@@ -32,6 +32,13 @@ def is_operator(*, channel: str | None, group: bool, sender: str | None, client_
     return not group and operator_id is not None and sender is not None and sender == operator_id
 
 
+def is_operator_sender(sender: str | None, operator_id: str | None) -> bool:
+    """The one id comparison behind the operator checks on a sender id: both ids set (non-empty strings) and equal.
+    (Same contract as the shared check of the operator group session change; that one replaces this when both land.)"""
+    return (isinstance(sender, str) and isinstance(operator_id, str) and bool(sender) and bool(operator_id)
+            and sender == operator_id)
+
+
 _DM_LABELS = {"telegram": "Telegram", "lark": "Lark", "lark_bot": "Lark"}
 
 

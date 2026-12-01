@@ -35,9 +35,22 @@ def _db(db: Db | None) -> Db:
     return db if db is not None else get_pool()
 
 
-async def note_direct_thread(session_id: str, channel_id: str, sender_id: str, *, db: Db | None = None) -> None:
+# Stored in place of the sender once a message that is not the sender's own typed text (a forward, a quote, an
+# attachment) came into the chat: nobody's id, so the chat is no longer shown to be the operator's own. It stays.
+OUTSIDE_CONTENT = "outside-content"
+
+
+async def note_direct_thread(session_id: str, channel_id: str, sender_id: str, *, outside: bool = False,
+                             db: Db | None = None) -> None:
     """Record that ``session_id`` is a direct chat of bot ``channel_id`` with ``sender_id`` (the first record
-    stays: a direct chat is always with the same person)."""
+    stays: a direct chat is always with the same person). With ``outside`` (the message held content from
+    elsewhere) the record becomes ``OUTSIDE_CONTENT`` for good."""
+    if outside:
+        await _db(db).execute(
+            "INSERT INTO chat_direct_threads (session_id, channel_id, sender_id) VALUES ($1, $2, $3) "
+            "ON CONFLICT (session_id) DO UPDATE SET sender_id = EXCLUDED.sender_id",
+            session_id, channel_id, OUTSIDE_CONTENT)
+        return
     await _db(db).execute(
         "INSERT INTO chat_direct_threads (session_id, channel_id, sender_id) VALUES ($1, $2, $3) "
         "ON CONFLICT (session_id) DO NOTHING", session_id, channel_id, sender_id)

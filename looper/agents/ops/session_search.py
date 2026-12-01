@@ -5,14 +5,15 @@
 the default Manager's one model session, so a passage found in the user's own chat would stay in the context a group turn reads,
 and no text filter can keep all of it out of what that turn says or writes. So the setting
 ``manager.session_search.enabled`` (operator only, ``session_search.update``) is refused while ``group_sessions()``
-is ``SHARED``, and while it is the tool is never listed and nothing is recorded, whatever the stored row says. Session
+is ``SHARED``, and while it is the tool is never listed, whatever the stored row says. Session
 routing makes ``group_sessions()`` answer ``OWN`` while group isolation is in effect.
 
 Once in effect, only the default Manager has the tool, and it runs only in the user's own turns
 (``Audience.OPERATOR``): the dashboard chat without an API client, or a direct chat from the bot's operator. It reads
 the user's own conversations only (``db.chat_search``), never a group chat or another person's direct chat. To know
 which stored direct chats are the user's own, Looper records who each one is with when one of their messages is
-stored (``note_direct_thread``); a direct chat counts while that sender is the bot's operator. Every passage it
+stored (``note_direct_thread``, whether or not the search is on); a direct chat counts while that sender is the bot's
+operator and no forward, quote or attachment came into it. Every passage it
 returns is fenced as outside content (``untrusted.fence``) and remembered by the group backstop of the leads search
 (``ops.leads.remember``). The audit trail keeps the messages' ids and their count, never their text.
 """
@@ -103,18 +104,18 @@ async def update(value: bool | None) -> dict[str, Any]:
     return await view()
 
 
-async def note_direct_thread(session_id: str | None, origin: Mapping[str, Any]) -> None:
-    """Record a direct chat's sender while session search or idle checks need it. A group, the web chat and a
-    message without a sender record nothing; a failure is logged, never raised."""
+async def note_direct_thread(session_id: str | None, origin: Mapping[str, Any], *, outside: bool = False) -> None:
+    """Record who a direct chat is with, whether or not session search or idle checks are on: the Manager's brief
+    and handoff marking also needs it to tell the operator's own chat from someone else's. A group, the web chat and
+    a message without a sender record nothing; a message with content from elsewhere (``outside``) makes the chat
+    one that is no longer shown to be the operator's own. A failure is logged, never raised."""
     from ...db import chat_search
-    from .. import idle_check_settings
 
     channel, channel_id, sender = origin.get("channel"), origin.get("channel_id"), origin.get("sender")
     if not session_id or origin.get("group") or channel == "web" or not channel_id or not sender:
         return
     try:
-        if await enabled() or await idle_check_settings.enabled():
-            await chat_search.note_direct_thread(session_id, str(channel_id), str(sender))
+        await chat_search.note_direct_thread(session_id, str(channel_id), str(sender), outside=outside)
     except Exception:
         logger.warning("could not record who direct chat %s is with", session_id, exc_info=True)
 

@@ -885,7 +885,9 @@ async def _operators_chat(chat: dict[str, Any], envelope: MessageEnvelope) -> bo
                 channel=origin["channel"], group=origin["group"], sender=origin["sender"],
                 client_id=_message_client(envelope)[0], operator_id=operator):
             return True
-        return await db_chat_search.direct_thread_sender(session_id) == (thread.channel_id, operator)
+        recorded = await db_chat_search.direct_thread_sender(session_id)
+        return recorded is not None and recorded[0] == thread.channel_id and operator_identity.is_operator_sender(
+            recorded[1], operator)
     except Exception:
         logger.warning("cannot tell whether a stored chat is the operator's", exc_info=True)
         return False
@@ -4476,7 +4478,10 @@ class ManagerAgent:
                 **({"manager_session": self._session_now().key, "sender_kind": kind.value if kind else None,
                     "sender_name": context.get("sender_name")} if role == "user" else {}),
             )
-            await ops_sessions.note_direct_thread(key, _message_origin(env))
+            # Only the sender's own typed text keeps a direct chat the operator's: a forward, a quote or an
+            # attachment came from elsewhere.
+            outside = role == "user" and bool(env.payload.get("attachments") or env.payload.get("quote_ref"))
+            await ops_sessions.note_direct_thread(key, _message_origin(env), outside=outside)
         except Exception:
             logger.warning("%s: could not persist a %s chat turn", self._log, channel, exc_info=True)
 

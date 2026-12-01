@@ -320,7 +320,7 @@ def test_a_group_reply_quoting_a_found_passage_is_withheld(monkeypatch: pytest.M
 
 
 @pytest.mark.usefixtures("own_sessions")
-def test_a_direct_chat_is_recorded_when_its_message_is_stored_only_while_the_switch_is_on(
+def test_a_direct_chat_is_recorded_when_its_message_is_stored_whether_or_not_the_switch_is_on(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
@@ -343,7 +343,8 @@ def test_a_direct_chat_is_recorded_when_its_message_is_stored_only_while_the_swi
         finally:
             await manager.stop()
         rows = await pool.fetch("SELECT session_id, channel_id, sender_id FROM chat_direct_threads")
-        assert [tuple(row) for row in rows] == [("lark:oc_dm", "channel-lark", OP)]
+        assert sorted(tuple(row) for row in rows) == [("lark:oc_dm", "channel-lark", OP),
+                                                      ("lark:oc_off", "channel-lark", OP)]
         assert await pool.fetchval("SELECT count(*) FROM chat_messages") == 4  # every message is stored as before
 
     run_with_channel_configs(test, monkeypatch)
@@ -379,7 +380,8 @@ def test_while_group_chats_share_the_session_it_cannot_be_turned_on_or_take_effe
                                    session_search.SESSION_SEARCH_KEY) == 0
         assert (await session_search.update(False))["enabled"] is False
         assert (await session_search.update(None))["enabled"] is False
-        # A row written by hand changes nothing either: not listed, refused, nothing recorded.
+        # A row written by hand changes nothing either: not listed, refused. (Who a direct chat is with is recorded
+        # all the same: the Manager's brief marking needs it.)
         await _operator(pool)
         await _switch(pool)
         await _say(pool, "chat-old", DECISION)
@@ -397,7 +399,7 @@ def test_while_group_chats_share_the_session_it_cannot_be_turned_on_or_take_effe
                                                            "sender_id": OP}}), "hi")
         finally:
             await manager.stop()
-        assert await pool.fetchval("SELECT count(*) FROM chat_direct_threads") == 0
+        assert await pool.fetchval("SELECT count(*) FROM chat_direct_threads") == 1
 
     run_with_channel_configs(test, monkeypatch)
 

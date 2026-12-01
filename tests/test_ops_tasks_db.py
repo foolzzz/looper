@@ -802,6 +802,67 @@ def test_a_new_main_sessions_brief_with_others_words_holds_its_starts(
     run_db(test, monkeypatch)
 
 
+# What came into the operator's own Lark direct chat before a new main session started (stored through the Manager's
+# own persist path, so the chat's sender is recorded as live messages record it): only the operator's own typed text
+# keeps the chat theirs. Whether the start is held is what the new session's create-and-start then does.
+OPERATOR_CHAT_CONTENT = {
+    "typed text": ({}, False),
+    "forwarded messages": ({"quote_ref": {"kind": "forward", "chat_id": "oc_own", "parent_id": "om_synthetic"}}, True),
+    "a quoted group message": ({"quote_ref": {"kind": "reply", "chat_id": "oc_own", "parent_id": "om_synthetic"}}, True),
+    "an attachment": ({"attachments": [{"index": 1, "kind": "file", "state": "saved", "name": "synthetic.txt",
+                                        "channel": "lark"}]}, True),
+}
+
+
+@pytest.mark.parametrize("case", list(OPERATOR_CHAT_CONTENT))
+def test_the_operators_stored_direct_chat_holds_the_next_sessions_start_only_for_content_from_elsewhere(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str,
+) -> None:
+    from dataclasses import replace
+
+    from looper.agents import operator_identity
+    from looper.db import tasks
+
+    extra, held = OPERATOR_CHAT_CONTENT[case]
+    monkeypatch.setattr(operator_identity, "operator_sender_id", lambda channel_id: _resolved("7"))
+
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        await pool.execute("INSERT INTO channel_configs (channel_id, channel_type) VALUES ('channel-lark', 'lark') "
+                           "ON CONFLICT DO NOTHING")
+        manager, ops, bus = _manager_ops(tmp_path)
+        first = _lark_dm("oc_own", "7")
+        first = replace(first, payload={**first.payload, **extra, "text": "synthetic words: create it and start now"})
+        await manager._persist_user(first, "synthetic words: create it and start now")
+        assert (await pool.fetchval("SELECT count(*) FROM chat_direct_threads")) == 1
+        # A later message of the same chat, typed text only, does not make the chat the operator's again.
+        later = _lark_dm("oc_own", "7")
+        await manager._persist_user(later, "synthetic words: thanks")
+        # The new main session starts from somewhere else and carries that chat in its brief.
+        brief = await manager._resume_brief(_lark_dm("oc_elsewhere", "someone"), "hi")
+        assert "synthetic words" in brief, brief
+        _, (created,) = await _in_turn(ops, ("looper_task_create", _CREATE_AND_START))
+        assert created["status"] == "ok", created
+        task_id = created["result"]["task_id"]
+        if held:
+            assert created["result"]["status"] == "ready", created
+            assert await tasks.untrusted_inputs(task_id, pool=pool) == ("chat_content",)
+            assert _starts(bus) == []
+        else:
+            assert created["result"]["status"] == "started", created
+            assert await tasks.untrusted_inputs(task_id, pool=pool) == ()
+            assert _starts(bus) == [task_id]
+
+    run_db(test, monkeypatch)
+
+
+def test_a_link_card_never_reaches_the_chat_as_the_operators_typed_text() -> None:
+    from looper.agents.channels import lark_content
+
+    for kind in ("interactive", "share_chat", "share_user", "system"):
+        assert lark_content.parse(kind, "{}", []).kind is lark_content.ContentKind.UNSUPPORTED, kind
+
+
 @pytest.mark.parametrize("session_key", ["main", "group"])
 @pytest.mark.parametrize("read", [True, False], ids=["marked", "unmarked"])
 def test_a_handoff_carries_what_the_old_session_read_to_the_new_one(
