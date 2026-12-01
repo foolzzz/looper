@@ -1,6 +1,8 @@
 """An API client cannot change a settings layer's environment or a provider's endpoints and environment; the
 operator can, and a model's call asks first for a provider's."""
 
+import json
+
 import pytest
 
 from looper.agents import agent_settings, profile_registry
@@ -90,6 +92,23 @@ def test_client_cannot_change_a_layer_env_and_the_operator_can(tmp_path, monkeyp
             stored = await _layer(pool, operation, project_id)
             assert {e["key"]: e["value"] for e in stored[0]} == {
                 e["key"]: e["value"] for e in ENV_CHANGES[change] or []}
+    run_db(run, monkeypatch, timeout=30)
+
+
+def test_a_staged_settings_change_is_checked_again_when_the_client_confirms(tmp_path, monkeypatch):
+    async def run(pool):
+        await _seed(pool)
+        await agent_settings.update_role("worker", {"env": STORED})
+        async with _configured(tmp_path) as server:
+            # Staged while its env repeats the stored one (so nothing about the env is refused yet).
+            arguments = {"role": "worker", "values": {"env": {"KEPT": "stored"}, "max_concurrency": 3}}
+            status, answer = await _post(server, "ops/settings/set", arguments)
+            assert status == 202 and answer["status"] == "needs_confirmation", answer
+            await agent_settings.update_role("worker", {"env": ENV_CHANGES["change"]})  # the operator changes it meanwhile
+            before = await _state(pool)
+            status, answer = await _post(server, "confirm", {"confirmation_id": answer["confirmation_id"]})
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": LAYER_MESSAGE}, answer
+            assert await _state(pool) == before
     run_db(run, monkeypatch, timeout=30)
 
 
@@ -212,6 +231,7 @@ def test_client_registers_a_provider_on_the_vendors_defaults(tmp_path, monkeypat
 @pytest.mark.parametrize("fields", [
     {"endpoints": [{"protocol": "openai-chat", "base_url": OTHER}]},
     {"env": [{"key": "HTTPS_PROXY", "value": OTHER}], "vendor_type": "deepseek"},
+    {"env": [], "endpoints": [{"protocol": "openai-chat", "base_url": OTHER}]},
 ])
 def test_a_models_provider_registration_with_a_route_asks_first(tmp_path, monkeypatch, fields):
     async def run(pool):
@@ -222,10 +242,35 @@ def test_a_models_provider_registration_with_a_route_asks_first(tmp_path, monkey
         assert asked["status"] == "needs_confirmation", asked
         shown = chat.turns[-1].blocks[0]
         assert "new" in shown, shown
-        assert (OTHER in shown) == ("endpoints" in fields) and ("HTTPS_PROXY" in shown) == ("env" in fields), shown
+        assert (OTHER in shown) == ("endpoints" in fields) and ("HTTPS_PROXY" in shown) == bool(fields.get("env")), shown
         assert await _state(pool) == before
         (done,) = await chat.say("confirm", ("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
         assert done["status"] == "ok" and await _state(pool) != before, done
+        # What was stored is exactly what the confirmation showed.
+        row = await pool.fetchrow("SELECT id, env FROM llm_providers WHERE name = 'new'")
+        urls = [r["base_url"] for r in await pool.fetch(
+            "SELECT base_url FROM llm_provider_endpoints WHERE provider_id = $1", row["id"])]
+        stored_env = json.loads(row["env"]) if isinstance(row["env"], str) else row["env"]
+        assert [entry["key"] for entry in stored_env] == [e["key"] for e in fields.get("env", [])]
+        assert (urls == [e["base_url"] for e in fields["endpoints"]]) if "endpoints" in fields else True, urls
+        assert all(e["base_url"] in shown for e in fields.get("endpoints", [])), shown
+        if fields.get("env") == []:
+            assert "环境变量：无" in shown and "全部去掉" not in shown, shown
+    run_db(run, monkeypatch, timeout=30)
+
+
+@pytest.mark.parametrize("stored, wording", [(STORED, "全部去掉"), ([], "环境变量：无")])
+def test_a_models_empty_env_update_says_what_it_removes(tmp_path, monkeypatch, stored, wording):
+    async def run(pool):
+        await profile_registry.create_provider({
+            "name": "stored", "vendor_type": "custom", "env": stored,
+            "endpoints": [{"protocol": "openai-chat", "base_url": URL}]})
+        chat = _Chat(tmp_path)
+        (asked,) = await chat.say("update", ("looper_providers", {
+            "action": "update", "provider": "stored", "env": []}))
+        assert asked["status"] == "needs_confirmation", asked
+        shown = chat.turns[-1].blocks[0]
+        assert wording in shown and (wording == "全部去掉" or "全部去掉" not in shown), shown
     run_db(run, monkeypatch, timeout=30)
 
 
@@ -258,6 +303,35 @@ def test_a_model_answering_a_clients_chat_is_refused(tmp_path, monkeypatch, call
         answer = await chat.ops.call(*call)
         assert answer["status"] == "error" and answer["error"]["code"] == "forbidden", answer
         assert "need the operator" in answer["error"]["message"], answer
+        assert await _state(pool) == before
+    run_db(run, monkeypatch, timeout=30)
+
+
+@pytest.mark.parametrize("arguments, message", [
+    ({"action": "register", "name": "new", "vendor_type": "custom",
+      "endpoints": [{"protocol": "openai-chat", "base_url": OTHER}]}, "registration with endpoints"),
+    ({"action": "register", "name": "new", "vendor_type": "deepseek",
+      "env": [{"key": "HTTPS_PROXY", "value": OTHER}]}, "registration with env"),
+    ({"action": "update", "provider": "stored", "endpoints": [{"protocol": "openai-chat", "base_url": OTHER}]},
+     "update of the endpoints"),
+    ({"action": "update", "provider": "stored", "env": []}, "update of the env"),
+])
+def test_the_step_that_writes_a_providers_route_refuses_a_client_by_itself(tmp_path, monkeypatch, arguments, message):
+    """Not through the check that runs before the user is asked: the writing step refuses on its own."""
+    async def run(pool):
+        from looper.agents.ops import Call, OpError, Turn
+        from looper.agents.ops.config import _providers
+
+        await _provider(pool)
+        before = await _state(pool)
+        turn = Turn(channel="web", chat="client-chat", message_id="client-message", client_id="client-0123456789ab",
+                    client_name="my agent")
+        given = arguments
+        if given["action"] == "update":
+            given = {**given, "provider": await pool.fetchval("SELECT id FROM llm_providers WHERE name='stored'")}
+        with pytest.raises(OpError) as refused:
+            await _providers(Call(given, turn, None))
+        assert refused.value.code.value == "forbidden" and PROVIDER_MESSAGE in str(refused.value), message
         assert await _state(pool) == before
     run_db(run, monkeypatch, timeout=30)
 

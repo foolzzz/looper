@@ -443,7 +443,7 @@ async def _changing_provider_route(call: Call) -> str | None:
         await answered(env_guard.provider_data(client, fields, None))
         after = await answered(profile_registry.preview_provider_create(fields))
         return "\n".join([f"要登记账户「{after['name']}」并使用下面的连接设置吗？用它的 Agent Profile 的每次运行都按"
-                          "这些设置连接模型：", *_route_lines(arguments, after)])
+                          "这些设置连接模型：", *_route_lines(arguments, after, None)])
     accounts = (await answered(profile_registry.list_providers()))["providers"]
     account = by_id_or_name(accounts, arguments["provider"], id_key="provider_id", what="provider")
     # Refused before the user is asked, as the change itself would be (a credential in env, a bad endpoint).
@@ -454,19 +454,22 @@ async def _changing_provider_route(call: Call) -> str | None:
     after = await answered(profile_registry.preview_provider_update(account["provider_id"], fields))
     call.arguments["provider"] = account["provider_id"]  # the confirmed call changes this account, renamed or not
     lines = [f"要修改账户「{account['name']}」的连接设置吗？用它的 {account['profile_count']} 个 Agent Profile "
-             "之后的每次运行都按新的设置连接模型：", *_route_lines(arguments, after)]
+             "之后的每次运行都按新的设置连接模型：", *_route_lines(arguments, after, account)]
     return "\n".join(lines)
 
 
-def _route_lines(arguments: Mapping[str, Any], after: Mapping[str, Any]) -> list[str]:
-    """The endpoints and the variables' names the call gives, as the user is shown them."""
+def _route_lines(arguments: Mapping[str, Any], after: Mapping[str, Any], before: Mapping[str, Any] | None) -> list[str]:
+    """The endpoints and the variables' names the call gives, as the user is shown them. ``before``: the account
+    being changed (None for a registration, which has nothing to remove)."""
     lines = []
     if "endpoints" in arguments:
+        empty = "全部去掉" if before and before.get("endpoints") else "无"
         lines.append("- endpoint：" + ("；".join(f"{e['protocol']} → {e.get('base_url') or '运行时默认'}"
-                                               for e in after["endpoints"]) or "全部去掉"))
+                                               for e in after["endpoints"]) or empty))
     if "env" in arguments:
         names = [entry["key"] for entry in after["env"]]
-        lines.append("- 环境变量：" + ("、".join(names) + "（值不显示）" if names else "全部去掉"))
+        empty = "全部去掉" if before and before.get("env") else "无"
+        lines.append("- 环境变量：" + ("、".join(names) + "（值不显示）" if names else empty))
     return lines
 
 
