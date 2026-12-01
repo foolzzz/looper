@@ -335,7 +335,8 @@ def install_claude(bin_dir: Path, *, mode: str, scenarios: Path | None = None,
     A real ``claude`` is started only through the spending gate (``spend``): ``max_budget_usd`` is then what each call
     asks for, and the gate gives it that or less (``spend.launch_cap``). Without a ``spend`` scope the installed
     ``claude`` refuses every call that could reach a model; ``"stand-in"`` declares that ``real_claude`` is a
-    scripted program that spends nothing."""
+    scripted program that spends nothing. Every launch is settled by the same rule; the gate does not read the
+    arguments to choose another one."""
     bin_dir.mkdir(parents=True, exist_ok=True)
     env: dict[str, str] = {}
     if mode == "fake":
