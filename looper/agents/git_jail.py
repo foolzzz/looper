@@ -257,10 +257,14 @@ def _validated(target: object, common: str | None = None) -> tuple[str, str]:
 
 
 # The process, Mach, sysctl and ioctl rules of the session's own profile (Claude Code's Bash sandbox on macOS).
+# Process information (a process's arguments and environment among it) is denied, then allowed for the processes of
+# the same sandbox; the deny has to come before that allow. The ``kern.procargs`` sysctl rule is not what enforces this
+# and promises nothing by itself.
 _BASE = """(version 1)
 (deny default)
 (allow process-exec)
 (allow process-fork)
+(deny process-info*)
 (allow process-info* (target same-sandbox))
 (if (defined? 'process-info-listpids) (allow process-info-listpids))
 (allow signal (target same-sandbox))
