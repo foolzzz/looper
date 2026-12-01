@@ -1292,6 +1292,8 @@ chat-scopes schema (#1743) and the pending routing operation; it never falls bac
 The operation will replace the direct scoped write when it supports that value.
 Every client and the disposable ops file must name the isolated server port.
 
+The suite turns create-and-start (`manager.create_and_start.enabled`, off by default) on in every dialog's database.
+
 | dialog | what it checks |
 |---|---|
 | `tools_only_no_text` | the delivery guard recovers a successful tool-only turn with a hidden follow-up; fake mode requires two records in the same session and the recovery annotation |
