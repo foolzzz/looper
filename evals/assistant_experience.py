@@ -517,7 +517,8 @@ class Session:
         self.scenarios = root / 'scenarios.json'
         self.scenarios.write_text('{"manager": {}}')
         runner.install_claude(bin_dir, mode='fake' if self.args.fake else 'real', scenarios=self.scenarios,
-                              real_claude=self.args.claude, max_budget_usd=self.cap, spend=self.scope)
+                              real_claude=self.args.claude, max_budget_usd=self.cap, spend=self.scope,
+                              resident=True)
 
     def run(self, api: Any, database_url: str, world_file: Path, log: Path, world: dict[str, Any], work: Path) -> dict[str, Any]:
         import asyncpg
@@ -848,7 +849,6 @@ def main() -> int:
                     positive.update(stopped_by_cap=True, error=refusal, passed=False)
                 unclean = (positive.get('error') or positive.get('stopped_by_cap')
                            or positive.get('checks', {}).get('reply_received') is not None)  # a turn left unanswered
-                scope.settle_closed_resident(positive.get('cost_usd'))  # resident launch, if it reported a cost
                 scope.settle(positive.get('cost_usd'), 'error' if unclean else 'pass')
             positive['seconds'] = round(time.monotonic() - started, 2)
             if args.fake:

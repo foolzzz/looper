@@ -4544,7 +4544,8 @@ def run(
                      if ledger is not None and real_claude else None)
             install_claude(case / "bin", mode=mode, scenarios=scenarios, spend=scope,
                            max_budget_usd=None if register is not None else max_budget_usd,
-                           real_claude=real_claude, **({"failure_injection": True} if dialog.failure_hold else {}))
+                           real_claude=real_claude, resident=dialog.resident_profile is not None,
+                           **({"failure_injection": True} if dialog.failure_hold else {}))
             if dialog.session:
                 from .fake_lark import install
 
@@ -4633,7 +4634,6 @@ def run(
             if scope is not None:  # the server has stopped: a clean case settles at what it recorded
                 if refusal := scope.refusal():
                     row = {**row, **error_row(ErrorClass.SPENDING_CAP, refusal, stopped_by_cap=True)}
-                scope.settle_closed_resident(cost)  # the resident session is closed; keep a launch with no report
                 scope.settle(cost, "error" if row.get("error_class") or row.get("stopped_by_cap") else "pass")
             return {**row, "cost_usd": round(cost, 6), "models": models}
 

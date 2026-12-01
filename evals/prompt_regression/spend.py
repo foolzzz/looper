@@ -24,13 +24,17 @@ limit, a model alias, the subagent model or a context-window variable, or cannot
 
 A one-shot process's reservation is replaced by a real figure only on that process's own evidence: a final
 ``result`` whose ``total_cost_usd`` is read from its output, no input written to it and no turn event after that
-result, and its exit (plus one allowance unless it exited 0). A long-lived session (``--input-format stream-json``)
-is settled at the ``total_cost_usd`` it reported when its process ends, even if a later line means that one-shot
-rule does not hold. The runner settles that same launch when it closes the session, if the process never wrote the
-row. A process that ends without a reported cost keeps its reservation. The reservation is still taken before the
-process starts, and it is replaced only by a cost the process reported, so an unreported launch cannot be spent
-twice. A case's settlement, whatever its verdict, adds the reservation of every process still open, running or dead,
-to what the case recorded. An interrupted or errored case also keeps what it held.
+result, and its exit (plus one allowance unless it exited 0). A long-lived session is one the runner marked when
+it opened the session (``resident`` on the launch), not one whose arguments contain ``--input-format stream-json``:
+a one-shot ``run_command`` carries that flag too. The marked session is settled at the ``total_cost_usd`` it
+reported only when that same final result says the last turn is done, with no added allowance. Input written after
+the result, or a turn event after it, keeps the reservation (the cap plus one allowance) on exit 0, a non-zero
+exit and SIGTERM. The runner does not settle a launch: a case total is not a cost the process reported, and a
+dead wrapper can leave the child running. A process that ends without a reported cost keeps its reservation. The
+reservation is still taken before the process starts, and it is replaced only by a cost the process reported, so
+an unreported launch cannot be spent twice. A case's settlement, whatever its verdict, adds the reservation of
+every process still open, running or dead, to what the case recorded. An interrupted or errored case also keeps
+what it held.
 """
 
 from __future__ import annotations
@@ -327,17 +331,15 @@ class SpendLedger:
                           "state": "done", "at": _now()})
 
     def settle_closed_resident(self, run: str, reported: float | None, *, launch: str | None = None) -> None:
-        """Replace one open resident launch with the cost its process reported.
+        """Replace one open resident launch with the cost its own process reported.
 
-        Called when that process ends, and again when the runner has closed the session if the launch is still
-        open (the wrapper was killed before it could write). ``reported`` is the process's ``total_cost_usd``, or,
-        from the runner, what the case recorded. Nothing is released when that figure is missing or not positive,
-        when the launch is not a resident one, or when the runner cannot tell which open launch it belongs to
-        (any other launch still open). Already settled launches are subtracted from a runner figure, so a case
-        total is not written onto the resident on top of them. A process that died without a result keeps its
-        reservation.
+        Only the launcher calls this, with that launch's id, after the process has exited and its final result
+        says no later turn started. ``reported`` is that process's ``total_cost_usd``. A missing launch id is the
+        runner: a case total is not the process's own record, and a dead wrapper can leave the child running, so
+        nothing is released. Nothing is released when the figure is missing or not positive, or the launch is not
+        an open resident one. A process that died without a result keeps its reservation.
         """
-        if reported is None:
+        if launch is None or reported is None:
             return
         try:
             figure = float(reported)
@@ -347,22 +349,10 @@ class SpendLedger:
             return
         with self.locked():
             launches = self._runs(self.rows).get(run, {}).get("launches", {})
-            if launch is None:
-                open_rows = [row for row in launches.values() if row.get("state") == "open"]
-                residents = [row for row in open_rows if row.get("resident")]
-                if len(open_rows) != 1 or len(residents) != 1:
-                    return
-                already = sum(float(row["spent_usd"]) for row in launches.values() if row.get("state") == "done")
-                figure = round(figure - already, 6)
-                if figure <= 0:
-                    return
-                launch = residents[0]["launch"]
-            else:
-                row = launches.get(launch)
-                if row is None or row.get("state") != "open" or not row.get("resident"):
-                    return
-                figure = round(figure, 6)
-            self._append({"kind": "launch", "run": run, "launch": launch, "spent_usd": figure,
+            row = launches.get(launch)
+            if row is None or row.get("state") != "open" or not row.get("resident"):
+                return
+            self._append({"kind": "launch", "run": run, "launch": launch, "spent_usd": round(figure, 6),
                           "state": "done", "at": _now()})
 
 
@@ -384,20 +374,27 @@ class SpendScope:
         self.ledger.settle(self.run, float(spent or 0.0), outcome if spent is not None else "unknown")
 
     def settle_closed_resident(self, reported: float | None) -> None:
-        """The runner has stopped this case's server. Settle its resident launch if the process reported a cost."""
+        """The runner has stopped this case's server. It does not settle: it has no launch id and no verified exit."""
         self.ledger.settle_closed_resident(self.run, reported)
 
 
 def launcher_config(scope: SpendScope | None, *, command: list[str], env: Mapping[str, str],
-                    per_call: float | None) -> dict[str, Any]:
-    """The wrapper's settings; without a ``scope`` there is no ledger, and every model call is refused."""
+                    per_call: float | None, resident: bool = False) -> dict[str, Any]:
+    """The wrapper's settings; without a ``scope`` there is no ledger, and every model call is refused.
+
+    ``resident`` is set by the runner when this ``claude`` is a long-lived session. It is not read from the
+    arguments: a one-shot ``run_command`` carries the same ``--input-format``.
+    """
     if scope is None:
         return {"ledger": None, "command": command, "env": dict(env)}
     table, default = allowance_table()
-    return {"ledger": str(scope.ledger.path), "total_cap": scope.ledger.total_cap, "run": scope.run,
-            "per_call": per_call, "launch_limit": scope.launch_limit, "allowances": table,
-            "default_allowance": default, "command": command, "env": dict(env),
-            "managed": [str(path) for path in MANAGED_SETTINGS]}
+    config = {"ledger": str(scope.ledger.path), "total_cap": scope.ledger.total_cap, "run": scope.run,
+              "per_call": per_call, "launch_limit": scope.launch_limit, "allowances": table,
+              "default_allowance": default, "command": command, "env": dict(env),
+              "managed": [str(path) for path in MANAGED_SETTINGS]}
+    if resident:
+        config["resident"] = True
+    return config
 
 
 def open_ledger(path: Path | None, total_cap: float | None) -> SpendLedger:
@@ -561,16 +558,6 @@ def check_sources(args: list[str], env: Mapping[str, str], cwd: Path, managed: l
 FLAG = "--max-budget-usd"
 
 
-def resident_session(args: list[str]) -> bool:
-    """A long-lived session: it idles between turns on ``--input-format stream-json``."""
-    for index, arg in enumerate(args):
-        if arg == "--input-format=stream-json":
-            return True
-        if arg == "--input-format" and index + 1 < len(args) and args[index + 1] == "stream-json":
-            return True
-    return False
-
-
 def spends_nothing(args: list[str]) -> bool:
     """The calls that reach no model: exactly a version or help question, and ``auth status``. A server asks
     ``--version``, ``auth --help`` and ``auth status`` as it starts."""
@@ -725,7 +712,7 @@ def launch(config_path: str, args: list[str]) -> int:
         requested = own if own is not None else config["per_call"]
         if config["launch_limit"] is not None:
             requested = min(requested, config["launch_limit"]) if requested is not None else config["launch_limit"]
-        resident = resident_session(rest)
+        resident = config.get("resident") is True
         launch_id, cap = ledger.reserve_launch(config["run"], requested, model, allowance, os.getpid(),
                                                resident=resident)
     except (BudgetRefusal, ValueError, IndexError, KeyError, OSError) as exc:
@@ -754,11 +741,10 @@ def launch(config_path: str, args: list[str]) -> int:
     code = child.wait()
     ended.set()
     relay.join(timeout=5)
-    # Its own evidence. A one-shot process needs a final result with nothing after it, plus one request if the
-    # exit was cut off. A resident session settles at the total it reported once the process has ended; a close
-    # that leaves a later line, or a non-zero exit, does not keep the reservation and does not add another
-    # allowance. No reported cost: the reservation stays.
-    if not relay.is_alive() and state.cost is not None and (state.finished or resident):
+    # Its own evidence. Both shapes need a final result with no input and no turn event after it. A one-shot
+    # whose exit was cut off keeps one more allowance. A resident session settles at the total it reported, with
+    # no added allowance. A later turn, or no reported cost, keeps the reservation.
+    if not relay.is_alive() and state.cost is not None and state.finished:
         if resident:
             ledger.settle_closed_resident(config["run"], state.cost, launch=launch_id)
         else:
