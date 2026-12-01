@@ -370,6 +370,24 @@ def _turn_on(database_url: str, key: str, value: str = "true") -> None:
     asyncio.run(seed())
 
 
+def _seed_create_and_start(database_url: str) -> None:
+    """``manager.create_and_start.enabled`` on in the dialog's database before its server starts, which reads the switch
+    only then: the suite's task creation dialogs expect the Manager to start what the operator clearly asks for."""
+    import asyncpg
+    from looper.db.connection import ensure_schema
+
+    async def seed() -> None:
+        pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2)
+        try:
+            await ensure_schema(pool)
+            await pool.execute("INSERT INTO system_settings (key, value) VALUES ('manager.create_and_start.enabled', "
+                               "'true') ON CONFLICT (key) DO UPDATE SET value = 'true'")
+        finally:
+            await pool.close()
+
+    asyncio.run(seed())
+
+
 def _seed_turn_context(database_url: str) -> None:
     """``manager.turn_context.enabled`` on in the dialog's database before its server starts, which reads the switch
     only then."""
@@ -4841,6 +4859,7 @@ def run(
                         from .routed_dialogs import seed_server
 
                         seed_server(database_url, routed=dialog.routed)
+                _seed_create_and_start(database_url)
                 if turn_context or dialog.turn_context:
                     _seed_turn_context(database_url)
                 reminder_now = REMINDER_NOW if mode == "fake" and dialog.id == "reminder_tools" else None

@@ -15,7 +15,7 @@ import pytest
 
 from looper.agents.managers_api import ManagerDefinition
 from looper.agents.ops.service import scope_for
-from looper.agents.ops.tasks import TOOLS, _manager_create_tool, task_create_tool
+from looper.agents.ops.tasks import TOOLS, task_create_tool
 from tests.db_support import DSN, run_db
 from tests.test_managers_schema_db import _manager
 from tests.test_ops_tasks_db import _Chat, _error, _project
@@ -74,11 +74,8 @@ async def _refused(pool: Any, chat: _Chat, code: str, message: str, *calls: tupl
 
 
 def test_the_schema_variant_only_for_a_manager_with_templates() -> None:
-    original = _manager_create_tool()
+    original = next(tool for tool in TOOLS if tool.name == "looper_task_create")
     assert task_create_tool([]) is original
-    # Only the Manager's own may start the task it creates; the API's task_create stays ready-only.
-    assert "start" in original.schema["properties"]
-    assert "start" not in next(tool for tool in TOOLS if tool.name == "looper_task_create").schema["properties"]
     tool = task_create_tool(["pr_review", "bugfix"])
     assert tool.schema["required"] == ["requirement", "title"]
     assert tool.schema["properties"]["template"]["enum"] == ["pr_review", "bugfix"]
@@ -94,7 +91,7 @@ def test_listing_of_a_manager_without_templates_is_the_original(monkeypatch: pyt
         await _setup(pool)
         chat = await _chat(pool, tmp_path)
         listed = next(t for t in chat.ops.listing() if t["name"] == "looper_task_create")
-        original = _manager_create_tool().listing()
+        original = next(t for t in TOOLS if t.name == "looper_task_create").listing()
         assert json.dumps(listed, sort_keys=True) == json.dumps(original, sort_keys=True)
         await _template()
         chat = await _chat(pool, tmp_path)

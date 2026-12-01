@@ -2,7 +2,8 @@
 
 Each tool calls the code the dashboard's API calls (``projects``, the
 TaskRouter's messages, ``db.task_changes``), so the two check alike. A task
-the Manager creates is ready, not started, unless the call asks to start it
+the Manager creates is ready, not started, unless the operator turned create-and-start
+on (``chat_settings.create_and_start_enabled``), the call asks to start it
 (``start``) and nothing holds the start (``StartHeld``: not the operator's own
 message, a new project, leads going into it, ...). Looper adds its
 configuration and the question whether to start it, or that it started, to the
@@ -14,7 +15,6 @@ cancelling a task, are ``high``: the user confirms them first.
 from __future__ import annotations
 
 import dataclasses
-import functools
 import json
 import logging
 import operator
@@ -29,7 +29,7 @@ from ...db import agent_setting_layers as db_layers, projects as db_projects
 from ...db import steps as db_steps, tasks as db_tasks
 from ...db import managers as db_managers, user_gates as db_user_gates
 from .. import projects as project_ops
-from .. import task_provenance, task_templates, task_workspaces
+from .. import chat_settings, task_provenance, task_templates, task_workspaces
 from ..managers_api import TaskPolicy
 from ..task_templates import TaskTemplate, TemplateError
 from ..gate_service import origin_chat, post_message as post_gate_message
@@ -474,14 +474,16 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
     project, created = result["project"], result["project_created"]
     # What went into the task: what this call read, and what went into the stored prompts it will run with.
     taken = tuple(dict.fromkeys((*call.untrusted, *await task_provenance.taken_inputs(task_id))))
+    # A call confirmed after the switch went off still carries ``start``: it does not start the task then.
+    asked = arguments.get("start") is True and chat_settings.create_and_start_enabled()
     held = await _start_created(call, task_id, created or call.confirmation.get("new_project") is True,
-                                result["workspace"], taken) if arguments.get("start") is True else None
+                                result["workspace"], taken) if asked else None
     # A start held for what went into the task, or for a repeat, is held for the whole turn (``_control``).
     if taken:
         turn.held_starts[task_id] = (StartHeld.UNTRUSTED_INPUTS, "、".join(taken))
     elif (first := turn.started_creates.get(_create_key(call.arguments))) not in (None, task_id):
         turn.held_starts[task_id] = (StartHeld.REPEATED, first)
-    started = arguments.get("start") is True and held is None
+    started = asked and held is None
     if turn.group or origin_session is not None:
         if started:
             block = GROUP_STARTED
@@ -538,7 +540,7 @@ def _create_key(arguments: Mapping[str, Any]) -> str:
 def _check_start_held(call: Call, task_id: str) -> None:
     """Refuse to start a task this turn created while the turn holds its start: content from elsewhere (read before
     or after the create), or a repeated create. The user's next message can start it."""
-    if task_id not in call.turn.created_task_blocks:
+    if not chat_settings.create_and_start_enabled() or task_id not in call.turn.created_task_blocks:
         return
     held = call.turn.held_starts.get(task_id)
     if held is None and call.untrusted:
@@ -961,22 +963,27 @@ TOOLS: tuple[Tool, ...] = (
 _CREATE_TOOL = next(tool for tool in TOOLS if tool.name == "looper_task_create")
 
 
-@functools.cache
-def _manager_create_tool() -> Tool:
-    """The Manager's own looper_task_create, which may also start the task (``start``); the API's task_create keeps
-    its ready-only contract (``loopercli create --start`` starts with a call of its own). Not a module constant: the
-    module's tools hold one of each name."""
+def start_tool(tool: Tool) -> Tool:
+    """The Manager's own looper_task_create while it may also start the task (``start``,
+    ``chat_settings.create_and_start_enabled``); any other tool, and every tool while that is off, as it is. The API's
+    task_create keeps its ready-only contract (``loopercli create --start`` starts with a call of its own)."""
+    if tool.name != "looper_task_create" or not chat_settings.create_and_start_enabled():
+        return tool
+    properties = tool.schema["properties"]
+    own = _CREATE_TOOL.schema["properties"]  # ``start`` follows the tool's own, before what a Manager's keys add
     return dataclasses.replace(
-        _CREATE_TOOL,
+        tool,
         description="Create a task; with start, also start it. A project that does not exist is created only after "
                     "the user confirms it (the answer is needs_confirmation). Looper adds the task's configuration to "
-                    "your reply, with the question whether to start it when it did not start.",
-        schema={**_CREATE_TOOL.schema, "properties": {
-            **_CREATE_TOOL.schema["properties"],
+                    "your reply, with the question whether to start it when it did not start."
+                    + tool.description.removeprefix(_CREATE_TOOL.description),
+        schema={**tool.schema, "properties": {
+            **{name: value for name, value in properties.items() if name in own},
             "start": {"type": "boolean",
                       "description": "true: start it now too. Looper starts it only for the operator's own message, "
                                      "in an existing project, and not in the files of an in-place task in progress; "
-                                     "otherwise it is created ready and not_started says why."}}})
+                                     "otherwise it is created ready and not_started says why."},
+            **{name: value for name, value in properties.items() if name not in own}}})
 
 
 def task_directory_tool(tool: Tool) -> Tool:
@@ -1008,9 +1015,9 @@ def task_workflow_tool(tool: Tool, workflow_keys: Sequence[str] | None) -> Tool:
 
 
 def task_create_tool(template_keys: Sequence[str], workflow_keys: Sequence[str] = ()) -> Tool:
-    """``looper_task_create`` as a Manager sees it (``start`` too): with templates it also takes ``template`` and
-    ``inputs``, and ``project`` is judged by code."""
-    tool = task_workflow_tool(_manager_create_tool(), workflow_keys)
+    """``looper_task_create`` as a Manager sees it: with templates it also takes ``template`` and ``inputs``, and
+    ``project`` is judged by code; without, the tool itself."""
+    tool = task_workflow_tool(_CREATE_TOOL, workflow_keys)
     if not template_keys:
         return tool
     schema = {
@@ -1025,8 +1032,7 @@ def task_create_tool(template_keys: Sequence[str], workflow_keys: Sequence[str] 
                                                         "as the user gave it)."},
         },
     }
-    base = _manager_create_tool()
     return dataclasses.replace(
-        base, schema=schema,
-        description=base.description + " With a template, give its inputs; the template sets the project unless it "
-                                       "has none.")
+        _CREATE_TOOL, schema=schema,
+        description=_CREATE_TOOL.description + " With a template, give its inputs; the template sets the project "
+                                               "unless it has none.")

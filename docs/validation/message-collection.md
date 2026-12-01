@@ -23,7 +23,7 @@ regressions; the full repository suite was not run locally.
 ## Recorded compatibility
 
 `tests/fixtures/message_collection_off_bridge.json` is pinned to
-`5151c4b70771a4dbeca67b7d121bf6f2d5cce91f`. Its 89 individual surface entries
+`39f329ac444f0f6d9783011b258626dc3679095d`. Its 89 individual surface entries
 cover each role's composed prompt, contract, launch arguments and process
 signature, each existing tool definition, the old message-stream operation
 schemas/descriptions, and bot post/reply arguments. Another 58 entries record

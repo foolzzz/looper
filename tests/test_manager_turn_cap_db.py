@@ -193,11 +193,11 @@ def test_off_does_not_check_or_write_measurements(monkeypatch, tmp_path):
             assert len(constructed) == 1 and constructed[0]._spend is None
             (row,) = await pool.fetch("SELECT metadata, context_tokens, cost_usd FROM llm_records")
             metadata = json.loads(row["metadata"])
-            # Pinned with the same stand-in; excludes host paths and variable timings.
+            # Pinned on origin/main with the same stand-in; excludes host paths and variable timings.
             stable = {key: metadata[key] for key in ("model_choice", "profile", "pricing", "settings_sources")}
             assert hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest() == (
                 "46d17c4049b0bfe6282b1aa947af6be957157270c928c555662b4863dd97d801")
-            assert off_fingerprint(metadata, tmp_path, await pool.fetchval("SELECT input_text FROM llm_records")) == "819ad2a5e5c95fb0cab6da2bbcddd22c66d567d8903a95c882ea071b70dd749a"
+            assert off_fingerprint(metadata, tmp_path, await pool.fetchval("SELECT input_text FROM llm_records")) == "891432884e0127938b8fa46d567139321ca6be83a2ca0afef0e29e8219b84df2"
             assert "session_bound" not in metadata
             assert tuple(await pool.fetchrow("SELECT context_tokens, last_turn_cost_usd FROM agent_sessions")) == (None, None)
     run_db(check, monkeypatch, timeout=30)

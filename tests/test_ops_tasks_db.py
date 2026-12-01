@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from looper.agents import chat_settings
 from looper.agents.bus import MessageBus
 from looper.agents.message import MessageEnvelope, MessageType, channel_address
 from looper.agents.ops import Turn, TurnOrigin
@@ -31,6 +32,12 @@ from tests.builtin_support import BUILTIN_PROFILE_NAMES
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
 LARK = channel_address("lark", "channel-lark")
+
+
+@pytest.fixture(autouse=True)
+def _create_and_start_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These cover the Manager's create-and-start, off by default (``test_create_and_start_default_off``)."""
+    monkeypatch.setattr(chat_settings, "_create_and_start_enabled", True)
 
 
 class _Chat:

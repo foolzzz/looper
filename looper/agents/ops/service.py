@@ -85,7 +85,7 @@ from .manager_vault import TOOLS as VAULT_READ_TOOLS, manager_vault
 from .schedules import TOOLS as SCHEDULE_TOOLS
 from .session_search import TOOL as SESSION_SEARCH, enabled as session_search_on
 from .settings import TOOLS as SETTINGS_TOOLS, engine_tool
-from .tasks import TOOLS as TASK_TOOLS, task_create_tool, task_directory_tool, task_workflow_tool
+from .tasks import TOOLS as TASK_TOOLS, start_tool, task_create_tool, task_directory_tool, task_workflow_tool
 
 logger = logging.getLogger(__name__)
 
@@ -464,7 +464,7 @@ class ManagerOps:
         return adjusted
 
     def listing(self) -> list[dict[str, Any]]:
-        return [task_directory_tool(project_tool(tool)).listing() for tool in self._scope.tools.values()
+        return [task_directory_tool(project_tool(start_tool(tool))).listing() for tool in self._scope.tools.values()
                 if _audience(tool) is Audience.ANY]
 
     async def current_listing(self, turn: Turn | None = None, *, session_key: str | None = None) -> list[dict[str, Any]]:
@@ -486,7 +486,7 @@ class ManagerOps:
         if any(_audience(tool) is Audience.OPERATOR for tool in tools) and not (
                 turn is not None and await _operator_turn(turn)):
             tools = [tool for tool in tools if _audience(tool) is Audience.ANY]
-        return [task_directory_tool(project_tool(tool)).listing() for tool in tools]
+        return [task_directory_tool(project_tool(start_tool(tool))).listing() for tool in tools]
 
     def _session_of(self, turn: Turn | None) -> str:
         return next((key for key, active in self._session_turns.items() if active is turn), MAIN_SESSION)
@@ -614,7 +614,7 @@ class ManagerOps:
         watch = receipts.Watch()
         try:
             scope = await self.current_scope()  # once: this call is judged by it throughout
-            tool = scope.tools.get(name, tool)  # its schema too: a template added since lists in the new one
+            tool = start_tool(scope.tools.get(name, tool))  # its schema too: a template added since lists in the new one
             arguments = check_arguments(tool.schema, raw)
             risk = tool.risk_of(arguments)
             if tool.name != CONFIRM_TOOL:

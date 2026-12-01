@@ -4,7 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 
-BASELINE = "5151c4b70771a4dbeca67b7d121bf6f2d5cce91f"
+BASELINE = "39f329ac444f0f6d9783011b258626dc3679095d"
 
 
 def encoded(value):

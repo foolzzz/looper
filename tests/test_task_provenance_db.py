@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from looper.agents import chat_settings
 from looper.agents.ops import Call, Turn
 from looper.agents.turn_context import SpeakerKind
 from tests.db_support import DSN, run_db
@@ -22,6 +23,12 @@ from tests.test_ops_tasks_db import (_CREATE_AND_START, _PLAIN_CREATE, _Chat, _i
 from looper.agents.task_provenance import DIRECT
 
 needs_db = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
+
+
+@pytest.fixture(autouse=True)
+def _create_and_start_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These cover the Manager's create-and-start, off by default (``test_create_and_start_default_off``)."""
+    monkeypatch.setattr(chat_settings, "_create_and_start_enabled", True)
 
 
 async def _marks(pool: Any, task_id: str) -> tuple[str, ...]:

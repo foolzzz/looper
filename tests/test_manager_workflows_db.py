@@ -18,11 +18,11 @@ from tests.db_support import DSN, run_db
 
 
 @pytest.mark.parametrize("templates,sha", [
-    ((), "c82f3286b818fa7a03df96c977a2deedf4d4571f54266a473504759d2914d9c5"),
-    (("review",), "d0559a1a719930b103c5a0eb74009539d8d16c47a33ae30ef98e8c68efb890d1"),
+    ((), "36c402d6a8ba23436fbeeaefe090970f4906c120ddf8c322447cf656a0d3c50c"),
+    (("review",), "ec9bdb62c97f57544ad3c918d724d78d5e971e04acde574945f11d6730487956"),
 ])
 def test_manager_without_workflows_keeps_legacy_creation_schema(templates, sha):
-    # This pins the Manager's creation schema without workflows (with start), including its template variant.
+    # This pins the legacy Manager schema, including its template variant.
     schema = task_create_tool(templates).schema
     assert hashlib.sha256(json.dumps(schema, sort_keys=True).encode()).hexdigest() == sha
 

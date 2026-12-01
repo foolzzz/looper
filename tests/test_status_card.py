@@ -125,7 +125,7 @@ def test_prompts_tools_and_commands_match_the_catalog_without_the_card(monkeypat
     from looper.agents.tiers.worker import DEFAULT_SYSTEM_PROMPT as WORKER_PROMPT
 
     monkeypatch.setattr(chat_settings, "_stop_enabled", False)
-    assert _sha(MANAGER_PROMPT) == "cb1d61d8d774cc5b"
+    assert _sha(MANAGER_PROMPT) == "5872b0ea1d2e1cff"
     assert _sha(PLANNER_PROMPT) == "35b66a88bdf0b2c3"
     assert _sha(WORKER_PROMPT) == "78e7f6473c3f1424"
     assert _tools_sha(MANAGER_TOOLS) == "15f3a88ebc096521"
