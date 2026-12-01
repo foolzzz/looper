@@ -38,7 +38,7 @@ def test_project_role_system_precedence_and_null_inheritance_readback(tmp_path, 
                 "value": "Project example", "source": "project"}
             status, body = await _post(server, "project_agent_settings/update_role", {"project_id": project_id,
                 "role": "worker", "values": {"harness_prompt": "Project worker", "run_budget_usd": 2,
-                    "env": [{"key": "BASE", "value": None}]}})
+                    "env": [{"key": "BASE", "value": None}]}}, operator=True)
             worker = _result("project_agent_settings.update_role", body)["roles"]["worker"]
             assert status == 200 and worker["effective"]["harness_prompt"] == {
                 "value": "Project worker", "source": "role_project"}
@@ -46,7 +46,7 @@ def test_project_role_system_precedence_and_null_inheritance_readback(tmp_path, 
             assert worker["effective"]["env"] == [{"key": "MODE", "value": "project", "source": "project"}]
             assert worker["effective"]["system_prompt_mode"] == "replace"
             status, body = await _post(server, "project_agent_settings/update_role", {"project_id": project_id,
-                "role": "worker", "values": {"harness_prompt": None, "env": []}})
+                "role": "worker", "values": {"harness_prompt": None, "env": []}}, operator=True)
             worker = _result("project_agent_settings.update_role", body)["roles"]["worker"]
             assert status == 200 and worker["values"]["harness_prompt"] is None
             assert worker["effective"]["harness_prompt"]["source"] == "project"
