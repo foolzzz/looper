@@ -41,8 +41,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import subprocess
+import threading
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -1292,8 +1295,19 @@ def _commit_exists(work_dir: str | None, commit: str) -> bool | None:
 # ``session_dir``); Claude Code keeps every run's session in its own place.
 SESSION_KEEPING_RUNTIMES = ("codex", "omp", "dsh", "pi")
 RUN_SESSIONS = "run-sessions"
-# How long the kept sessions of a task that ended stay (the server's start removes older ones).
+# How long the kept sessions of a task that ended stay. Startup resolves the keep
+# set; the directories are deleted after HTTP is listening.
 RUN_SESSIONS_KEPT_DAYS = 7
+# Shutdown does not wait for the sweep. The worker is a daemon thread, so the
+# event loop's default-executor join does not wait either. Cancel is checked
+# between task directories: the directory already in rmtree may finish, and no
+# later directory starts. The process still exits at the server's 15s shutdown
+# deadline if the rest of shutdown overruns.
+RUN_SESSION_SWEEP_SHUTDOWN_JOIN_SEC = 0.0
+_sweep_guard = threading.Lock()
+_sweep_thread: threading.Thread | None = None
+_sweep_cancel = threading.Event()
+_sweep_files = 0
 
 
 def run_session_dir(runtime_root: Path, runtime_type: str, task_id: str, run: str) -> Path | None:
@@ -1314,22 +1328,83 @@ def remove_run_sessions(runtime_root: Path, task_id: str) -> None:
             shutil.rmtree(directory, ignore_errors=True)
 
 
-def sweep_run_sessions(runtime_root: Path, keep: Iterable[str]) -> list[Path]:
-    """Delete the kept sessions of every task not in ``keep``; the directories removed."""
+def _session_files(directory: Path) -> int:
+    """Files under ``directory``, not following links."""
+    total = 0
+    for _path, _dirs, names in os.walk(directory, followlinks=False):
+        total += len(names)
+    return total
+
+
+def _sweep_run_sessions(runtime_root: Path, keep: Iterable[str], *,
+                        cancel: threading.Event | None) -> tuple[list[Path], int]:
     import shutil
 
     keep = set(keep)
     removed: list[Path] = []
+    files = 0
+    root = runtime_root.absolute()
     for runtime_type in SESSION_KEEPING_RUNTIMES:
-        parent = runtime_root.absolute() / ".local" / runtime_type / RUN_SESSIONS
-        if _linked_session_path(parent, runtime_root.absolute()):
+        parent = root / ".local" / runtime_type / RUN_SESSIONS
+        if _linked_session_path(parent, root) or not parent.is_dir():
             continue
-        for directory in sorted(parent.iterdir()) if parent.is_dir() else []:
+        for directory in sorted(parent.iterdir()):
+            if cancel is not None and cancel.is_set():
+                return removed, files
             if directory.name in keep or directory.is_symlink() or not directory.is_dir():
                 continue
+            files += _session_files(directory)
             shutil.rmtree(directory, ignore_errors=True)
             removed.append(directory)
+    return removed, files
+
+
+def sweep_run_sessions(runtime_root: Path, keep: Iterable[str], *,
+                       cancel: threading.Event | None = None) -> list[Path]:
+    """Delete the kept sessions of every task not in ``keep``; the directories removed.
+
+    ``cancel``, when set, stops the sweep after the directory already being removed.
+    Symlinked managed parents and symlinked entries are not followed.
+    """
+    global _sweep_files
+    removed, _sweep_files = _sweep_run_sessions(runtime_root, keep, cancel=cancel)
     return removed
+
+
+def start_run_session_sweep(runtime_root: Path, keep: Iterable[str]) -> bool:
+    """Delete ended tasks' kept sessions on one daemon thread. False if one is already running."""
+    global _sweep_thread, _sweep_files
+    if not _sweep_guard.acquire(blocking=False):
+        logger.info("kept run-session sweep already running")
+        return False
+    _sweep_cancel.clear()
+    keep_ids = list(keep)
+
+    def run() -> None:
+        global _sweep_files
+        started = time.monotonic()
+        _sweep_files = 0
+        try:
+            removed = sweep_run_sessions(runtime_root, keep_ids, cancel=_sweep_cancel)
+            logger.info("removed %d run-session directories (%d files) in %.1f s",
+                        len(removed or []), _sweep_files, time.monotonic() - started)
+        except Exception:
+            logger.warning("could not remove the kept sessions of ended tasks", exc_info=True)
+        finally:
+            _sweep_guard.release()
+
+    thread = threading.Thread(target=run, name="run-session-sweep", daemon=True)
+    _sweep_thread = thread
+    thread.start()
+    return True
+
+
+def stop_run_session_sweep() -> None:
+    """Ask the sweep to stop after its current directory, and do not wait for the rest."""
+    _sweep_cancel.set()
+    thread = _sweep_thread
+    if thread is not None:
+        thread.join(timeout=RUN_SESSION_SWEEP_SHUTDOWN_JOIN_SEC)
 
 
 def _linked_session_path(path: Path, root: Path) -> bool:

@@ -773,7 +773,7 @@ def test_serve_loads_wait_settings_and_owns_wait_service_lifecycle(
             (ProxyControl, "at_start", None),
         ):
             monkeypatch.setattr(module, name, AsyncMock(return_value=result))
-        monkeypatch.setattr(room, "sweep_run_sessions", lambda *args: None)
+        monkeypatch.setattr(room, "sweep_run_sessions", lambda *args, **kwargs: None)
         # The Manager fleet builds each Manager's tools on the real Platform (a plain record of what they act on).
         for module, name in ((manager_ops, "ManagerOps"), (managers, "ManagerOps"),
                              (planner_ops, "PlannerOps"), (room_ops, "RoomOps"), (room, "RoomService")):
