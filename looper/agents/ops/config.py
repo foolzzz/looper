@@ -28,7 +28,7 @@ from ..agent_settings import SettingsError, SettingsNotFound
 from ..model_names import MODEL_NAME_SCHEMA
 from ..run_usage import CostStatus
 from ..project_execution import ADVISOR_FIELDS, SUBAGENT_FIELDS
-from ..projects import RequestError, project_name
+from ..projects import HTTP_400, RequestError, project_name
 from ..llmrec.dialects import ChatDialect
 from ..runtimes import ApiProtocol, AuthKind, VendorType
 from ..tiers.journal import clip
@@ -244,6 +244,19 @@ def directory_change_impact(project: Mapping[str, Any], change: projects.Directo
     return "\n".join(lines)
 
 
+async def _project_name(raw: Any) -> str:
+    """A new project's name as the write checks it; its refusal is the write's."""
+    try:
+        return project_name(raw)
+    except ValueError as exc:
+        raise RequestError(HTTP_400, str(exc)) from None
+
+
+async def _profile_name(raw: Any) -> str:
+    """A new Agent Profile's name as the write checks it; its refusal is the write's."""
+    return profile_registry.entry_name(raw, "Agent Profile")
+
+
 async def _changing_background(call: Call) -> str | None:
     """What a project's new background changes, for the user to confirm in a turn that holds outside content; None
     otherwise, and for a text the call itself refuses."""
@@ -256,7 +269,9 @@ async def _changing_background(call: Call) -> str | None:
         return None
     if arguments["action"] == "create":
         _required(arguments, "create", "name")
-        project, old, name = None, "", arguments["name"]
+        # The write's own rule, before the page (or any pattern over the name) sees it.
+        name = await answered(_project_name(arguments["name"]))
+        project, old = None, ""
     else:
         _required(arguments, "update", "project")
         f = call.scope.tasks
@@ -441,7 +456,8 @@ async def _changing_custom_prompt(call: Call) -> str | None:
         return None
     if arguments["action"] == "create":
         _required(arguments, "create", "name")
-        profile, old, name = None, "", arguments["name"]
+        name = await answered(_profile_name(arguments["name"]))
+        profile, old = None, ""
     else:
         _required(arguments, "update", "profile")
         profile = _profile(await _registry(call), arguments["profile"])

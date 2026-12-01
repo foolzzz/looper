@@ -757,3 +757,35 @@ def test_tag_characters_are_refused_in_new_text_and_shown_in_removed_text() -> N
             _page("Be brief.", f"Be brief.{ch}")
     page = _page("Be brief.\U000e0041", "Be brief.")
     assert "<U+E0041>" in page and "\U000e0041" not in page, page
+
+
+_LONG_NAME = "n" * 40_000
+_CREATES = (
+    ("project", lambda model: ("looper_projects", {"action": "create", "name": _LONG_NAME, "background": NEW})),
+    ("profile", lambda model: ("looper_agent_profiles", {
+        "action": "create", "name": _LONG_NAME, "runtime": "claude-code", "model": model, "custom_prompt": NEW})),
+)
+
+
+@pytest.mark.parametrize("make", [c[1] for c in _CREATES], ids=[c[0] for c in _CREATES])
+def test_a_create_name_the_write_refuses_is_refused_before_any_page(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make: Callable[[str], tuple[str, dict[str, Any]]],
+) -> None:
+    def never(*args: Any, **kwargs: Any) -> str:
+        raise AssertionError("a page was worked out for a refused name")
+
+    monkeypatch.setattr(prompt_fields, "shown", never)
+    monkeypatch.setattr(prompt_fields, "_line", never)
+
+    async def test(pool: Any) -> None:
+        model = await _setup(pool)
+        chat = _Web(tmp_path, monkeypatch)
+        _, refused = await chat.say(SEARCH, make(model))
+        # The same call in a turn without outside content: its refusal is the one shown.
+        plain = _Web(tmp_path, monkeypatch)
+        (before,) = await plain.say(make(model))
+        assert _error(refused) == "invalid" == _error(before), (refused, before)
+        assert refused["error"]["message"] == before["error"]["message"]
+        assert chat.turns[-1].blocks == []
+
+    run_db(test, monkeypatch)
