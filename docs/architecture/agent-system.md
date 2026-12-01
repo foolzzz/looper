@@ -9423,7 +9423,7 @@ Reading these pages creates no setting or review and starts no classifier.
       goes through one function (`task_provenance.write`) with a typed provenance: the computed reads
       (`Read`), `DIRECT` for the operator's own actions, or nothing computed, which marks `unknown`.
       - Computed: `looper_task_create`, `looper_task_instruct`, `looper_task_gate_reply` and `looper_task_update`
-        with a requirement or a title, in the Manager's own calls, a chat session's `looper_chat_task_create` and
+        with a new requirement (a title alone marks nothing), in the Manager's own calls, a chat session's `looper_chat_task_create` and
         `looper_chat_task_instruct` (with that session's reads), and confirmed calls. A confirmation keeps what
         the asking turn had read, also on its card, and takes it together with the session's reads when it runs;
         one an earlier release stored without it counts as `unknown`.

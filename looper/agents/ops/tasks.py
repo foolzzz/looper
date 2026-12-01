@@ -740,8 +740,7 @@ async def _update(call: Call) -> dict[str, Any]:
     result: dict[str, Any] = {"task_id": task_id}
     if title is not None:
         try:
-            renamed = await task_provenance.write(call.provenance, lambda: rename_task(
-                task_id, {"title": title}, via=_via(call.turn)), task_id=lambda _: task_id)
+            renamed = await rename_task(task_id, {"title": title}, via=_via(call.turn))
         except RequestError as exc:
             raise _request_error(exc) from None
         result["title"] = renamed["title"]

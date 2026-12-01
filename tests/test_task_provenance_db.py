@@ -182,7 +182,7 @@ def test_a_model_call_whose_reads_were_not_computed_marks_unknown_and_holds_the_
 
 
 @needs_db
-@pytest.mark.parametrize("tool", ["instruct", "title", "requirement", "task_manager"])
+@pytest.mark.parametrize("tool", ["instruct", "requirement", "task_manager"])
 def test_a_write_to_a_task_whose_reads_were_not_computed_marks_it_unknown(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tool: str,
 ) -> None:
@@ -277,8 +277,8 @@ def test_a_schedules_tasks_take_what_was_read_when_a_model_wrote_it(
 
 _ROOT = Path(__file__).resolve().parents[1] / "looper"
 # The functions that put content into a task or a schedule, by how a caller names them.
-_WRITERS = {"create_task_core", "add_task_supplement", "add_supplement", "edit_requirement", "rename_task",
-            "post_gate_message", "post_message", "db_tasks.create_task", "tasks.create_task",
+_WRITERS = {"create_task_core", "add_task_supplement", "add_supplement", "edit_requirement", "post_gate_message",
+            "post_message", "db_tasks.create_task", "tasks.create_task",
             "schedules.create_schedule", "schedules.update_schedule"}
 # Callers no model asks through: the operator's own dashboard, API and chat actions, the layers a listed caller goes
 # through, and a Planner's own record. A new caller goes inside ``task_provenance.write``, or here with its reason.
@@ -381,13 +381,11 @@ def test_model_callers_reach_the_inserts_only_through_the_one_function(
         _, answers = await _in_turn(
             ops, ("looper_task_create", _PLAIN_CREATE),
             ("looper_task_instruct", {"task_id": "task-running0001", "text": "synthetic"}),
-            ("looper_task_update", {"task_id": "task-ready000001", "requirement": "synthetic"}),
-            ("looper_task_update", {"task_id": "task-ready000001", "title": "synthetic"}))
-        assert [a["status"] for a in answers] == ["ok"] * 4, answers
+            ("looper_task_update", {"task_id": "task-ready000001", "requirement": "synthetic"}))
+        assert [a["status"] for a in answers] == ["ok"] * 3, answers
         pending = await _asked_new_project(ops, tmp_path)
         await ops._run_confirmed(pending, _press(pending))
-        assert [name for name, _ in reached] == ["create_task", "add_supplement", "edit_requirement",
-                                                 "add_supplement", "create_task"]
+        assert [name for name, _ in reached] == ["create_task", "add_supplement", "edit_requirement", "create_task"]
         assert all(inside for _, inside in reached), reached
 
     run_db(test, monkeypatch)
