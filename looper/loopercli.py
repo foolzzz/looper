@@ -88,14 +88,22 @@ class Unreachable(CliError):
 # --- the client file ---
 
 
-def client_file(override: str | None = None) -> Path:
+def client_dir(environment: Mapping[str, str]) -> Path:
+    """The ``looper`` directory under the configuration base, where the client file is unless one is named."""
+    config = environment.get("XDG_CONFIG_HOME")
+    home = environment.get("HOME")
+    base = Path(config) if config else (Path(home) if home else Path.home()) / ".config"
+    return base / "looper"
+
+
+def client_file(override: str | None = None, environment: Mapping[str, str] | None = None) -> Path:
+    """The client file of ``environment`` (this process's by default); ``override`` is ``--client-file``."""
     if override:
         return Path(override).expanduser()
-    if os.environ.get("LOOPER_CLIENT_FILE"):
-        return Path(os.environ["LOOPER_CLIENT_FILE"]).expanduser()
-    config = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(config) if config else Path.home() / ".config"
-    return base / "looper" / "client.json"
+    environment = os.environ if environment is None else environment
+    if environment.get("LOOPER_CLIENT_FILE"):
+        return Path(environment["LOOPER_CLIENT_FILE"]).expanduser()
+    return client_dir(environment) / "client.json"
 
 
 def check_url(url: str) -> str:

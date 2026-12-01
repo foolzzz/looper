@@ -232,6 +232,7 @@ class DenyEntry:
 def read_deny_entries(environment: Mapping[str, str], runtime_root: Path,
                       config_file: Path | None = None) -> tuple[DenyEntry, ...]:
     """The read deny list as declared, each entry with its class: ``read_deny_paths`` before paths are resolved."""
+    from .. import loopercli
     from .runtimes import coco_login, codex_login, grok_login
 
     home = Path(environment.get("HOME") or Path.home())
@@ -266,7 +267,17 @@ def read_deny_entries(environment: Mapping[str, str], runtime_root: Path,
         home / ".claude.json",  # MCP server definitions with their secrets (inside the directory above when it is set)
         *logins,
     )
+    # The CLI client credential file, as ``loopercli`` finds it: in the session's environment and in the service's own
+    # (a session inherits no ``LOOPER_*`` variable, and a profile may move its configuration base). The directory
+    # under the configuration base, and the file ``LOOPER_CLIENT_FILE`` names.
+    clients = []
+    for source in (environment, os.environ):
+        clients.append(loopercli.client_dir(source))
+        if source.get("LOOPER_CLIENT_FILE"):
+            clients.append(loopercli.client_file(environment=source))
     looper = (
+        *clients,
+        home / ".config" / "looper",  # the default client directory, also when XDG_CONFIG_HOME moves it elsewhere
         home / ".looper",  # the default runtime root, when the active one is elsewhere
         runtime_root,  # Looper's ops file, tokens, generated MCP configs and launch settings
         *([config_file] if config_file is not None else []),  # the ops file, when it lives elsewhere
