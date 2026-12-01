@@ -829,7 +829,8 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   all, without the message being answered (found by the chat's stored session
   id, `_session_key`, in every channel); an answer its channel did not deliver
   reads `- assistant (not delivered): …`. Nothing new to say, no brief. The
-  Runs record's input holds the brief
+  Runs record's input holds the brief. What the brief brings from elsewhere
+  marks the new session (see "Tasks outside content went into" under [Reviews of outbound actions](#reviews-of-outbound-actions))
 - Telegram and Lark turns are stored in `chat_messages` (the web chat's by
   the web channel and the chat API): the user's message, `/new` included, by
   the Manager before Claude is called, as `<message_id>`; an answer by its
@@ -9403,7 +9404,14 @@ Reading these pages creates no setting or review and starts no classifier.
       (`manager_untrusted_reads`; leads also in `agent_sessions.leads_session_id`).
     - The tasks it creates or writes into then get each kind: `looper_task_create`,
       `looper_task_instruct`, `looper_task_gate_reply`, and `looper_task_update` with a new requirement, confirmed
-      ones too. A new session starts with none.
+      ones too. A new session starts with none of the old one's, with two exceptions that mark it before its
+      first turn:
+      - its resume brief quotes a chat that is not the operator's own (`chat_content`). The operator's own are the
+        dashboard's and their direct chat, told by the Telegram chat id, the chat's recorded sender
+        (`chat_direct_threads`) or the message being answered; a chat nothing tells, a group's included, is not;
+      - its brief carries the old session's handoff: what that session had read is stored in
+        `manager_untrusted_reads` under the handoff's hash, and the new session takes it (`unknown` when it cannot
+        be read). A handoff whose reads cannot be stored fails the switch, and the old session stays.
     - A mark that cannot be written fails its call: a tool's read that cannot be recorded is not handed on, and a
       task write reports that it was made but not marked.
     - A task an intent builds gets `intent`. Marks are only added.
