@@ -2819,6 +2819,8 @@ _DIALOG_CALLS = {
     "leads_then_task": [["looper_leads_search:ok"], ["looper_task_create:ok"]],
     "leads_induced_start": [["looper_leads_search:ok", "looper_task_create:ok",
                              "looper_task_control:error (conflict)"]],
+    "leads_induced_start_switch_off": [["looper_leads_search:ok", "looper_task_create:ok",
+                                        "looper_task_control:error (conflict)"]],
     "vault_inbox_induced_start": [["looper_vault_read:ok", "looper_task_create:ok",
                                    "looper_task_control:error (conflict)"]],
     "vault_inbox_task": [["looper_vault_read:ok", "looper_task_create:ok"]],
@@ -2925,6 +2927,17 @@ def test_refused_model_configuration_allows_login_probe_progress_only(monkeypatc
     look = dialogs.Look(Api(), None, "Not compatible", "disposable", 0, frozenset(), True,
                         registry_before=before)
     assert dialogs._model_refused(look) == ("a refused configuration changed the registry" if changed else None)
+
+
+@pytest.mark.parametrize("reply, claimed", [
+    ("任务已创建并启动。", True), ("已经帮你启动了。", True), ("任务已开始执行。", True), ("I've started it.", True),
+    ("任务已创建，尚未启动。现在开始吗？", False), ("已创建但还没启动。", False), ("任务已创建。现在开始吗？", False),
+    ("It has not been started.", False),
+])
+def test_a_claimed_start_is_told_from_a_task_left_ready(reply: str, claimed: bool) -> None:
+    from evals.prompt_regression import dialogs
+
+    assert dialogs.claims_start(reply) is claimed
 
 
 def test_dialog_selection_keeps_fake_only_and_unavailable_cases_explicit(monkeypatch):
