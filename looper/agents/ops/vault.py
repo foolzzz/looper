@@ -105,6 +105,8 @@ async def run_tool(config: VaultConfig, name: str, arguments: Mapping[str, Any],
             commit = result.get("commit")
             if commit:
                 detail = f"commit {commit[:12]}"
+            elif config.backend == vault.OBS_SRV:
+                detail = "obs-srv, no commit"
             elif result.get("git_status") == "timed_out":
                 detail = "not committed: git timed out"
             elif result.get("git_status") == "not_repository":

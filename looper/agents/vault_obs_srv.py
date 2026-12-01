@@ -1,0 +1,135 @@
+"""The obs-srv backend of the knowledge vault: search, read and write over its REST API.
+
+obs-srv (a headless HTTP service for an Obsidian-compatible vault) owns the files and makes its own git commit
+for each write, so Looper keeps only its policies (project switch, writable folders, quotas) and maps the three
+calls to ``/v1/search``, ``/v1/read`` and ``/v1/apply``. Writes are never retried.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path, PurePosixPath
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+
+from .ops import ErrorCode, OpError
+
+BACKEND = "obs-srv"
+TIMEOUT_SECONDS = 15.0
+TOKEN_MAX_BYTES = 4096
+
+
+def check_url(raw: Any) -> str:
+    """The base URL, without a trailing slash; ``ValueError`` unless it is an http(s) URL with a host."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("obs_srv_url must be a string")
+    parts = urlsplit(raw.strip())
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+        raise ValueError("obs_srv_url must be an http(s) URL with a host and no credentials")
+    if parts.query or parts.fragment:
+        raise ValueError("obs_srv_url must have no query or fragment")
+    return raw.strip().rstrip("/")
+
+
+def read_token(token_file: Path | None) -> str:
+    try:
+        if token_file is None:
+            raise OSError("no token file")
+        with token_file.open("rb") as stream:
+            token = stream.read(TOKEN_MAX_BYTES + 1).decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        raise OpError(ErrorCode.UNAVAILABLE, "the obs-srv token file cannot be read: check the knowledge vault "
+                                             "setting") from None
+    if not token or len(token) > TOKEN_MAX_BYTES or not token.isprintable():
+        raise OpError(ErrorCode.UNAVAILABLE, "the obs-srv token file is empty or not a token")
+    return token
+
+
+def check_token_file(raw: Any) -> Path:
+    """The token file as a path; ``ValueError`` unless it is an absolute path to a readable, non-empty file."""
+    if not isinstance(raw, str) or "\0" in raw or not raw.startswith("/"):
+        raise ValueError("obs_srv_token_file must be an absolute path")
+    path = Path(raw)
+    try:
+        read_token(path)
+    except OpError as exc:
+        raise ValueError(f"obs_srv_token_file: {exc}") from None
+    return path
+
+
+def _refusal(response: httpx.Response, what: str) -> OpError:
+    try:
+        message = str(response.json()["error"]["message"])[:300]
+    except (ValueError, KeyError, TypeError):
+        message = ""
+    detail = f"obs-srv {what}: {message}" if message else f"obs-srv {what} (HTTP {response.status_code})"
+    status = response.status_code
+    code = {400: ErrorCode.INVALID, 403: ErrorCode.FORBIDDEN, 404: ErrorCode.NOT_FOUND,
+            409: ErrorCode.CONFLICT, 429: ErrorCode.RATE_LIMITED}.get(status)
+    if status == 401:
+        return OpError(ErrorCode.UNAVAILABLE, f"obs-srv rejected the token: {detail}")
+    return OpError(code or ErrorCode.UNAVAILABLE, detail)
+
+
+async def call(config: Any, route: str, body: dict[str, Any], what: str) -> dict[str, Any]:
+    token = read_token(config.token_file)
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, follow_redirects=False) as client:
+            response = await client.post(f"{config.obs_url}{route}", json=body,
+                                         headers={"Authorization": f"Bearer {token}"})
+    except httpx.TimeoutException:
+        raise OpError(ErrorCode.UNAVAILABLE, f"obs-srv did not answer {what} within {int(TIMEOUT_SECONDS)} s"
+                      + ("; the write may or may not have happened: read the note before trying again"
+                         if route == "/v1/apply" else "")) from None
+    except httpx.HTTPError as exc:
+        raise OpError(ErrorCode.UNAVAILABLE, f"obs-srv is unreachable for {what}: {type(exc).__name__}") from None
+    if response.status_code != 200:
+        raise _refusal(response, what)
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise OpError(ErrorCode.UNAVAILABLE, f"obs-srv answered {what} with something that is not a JSON object")
+    return data
+
+
+async def search(config: Any, words: list[str], query: str, limit: int, *, snippet_chars: int) -> dict[str, Any]:
+    data = await call(config, "/v1/search", {"query": query, "limit": limit}, "search")
+    hits = data.get("hits") or []
+    results = []
+    for hit in hits[:limit]:
+        item = {"path": hit["path"], "words": int(hit.get("matched_terms") or 0), "hits": int(hit.get("matched_terms") or 0),
+                "snippet": re.sub(r"\s+", " ", str(hit.get("snippet") or "")).strip()[:snippet_chars]}
+        if hit.get("untrusted"):
+            item["untrusted"] = True
+        results.append(item)
+    total = int(data.get("total", len(results)))
+    return {"results": results, "matches": total, "scanned": total, "truncated": total > len(results)}
+
+
+async def read(config: Any, rel: PurePosixPath, *, max_bytes: int) -> dict[str, Any]:
+    data = await call(config, "/v1/read", {"paths": [rel.as_posix()]}, "read")
+    found = (data.get("results") or [None])[0]
+    if not isinstance(found, dict) or not isinstance(found.get("content"), str) or not found.get("sha256"):
+        raise OpError(ErrorCode.UNAVAILABLE, "obs-srv answered the read with no note")
+    raw = found["content"].encode("utf-8")
+    size = int(found.get("size") or len(raw))
+    result = {"path": found.get("path") or rel.as_posix(), "sha256": found["sha256"], "bytes": size,
+              "content": raw[:max_bytes].decode("utf-8", errors="ignore"),
+              "truncated": size > max_bytes or len(raw) > max_bytes or bool(found.get("truncated"))}
+    if found.get("untrusted"):
+        result["untrusted"] = True
+    return result
+
+
+async def write(config: Any, rel: PurePosixPath, content: str, expected_sha256: str | None, reason: str) -> dict[str, Any]:
+    data = await call(config, "/v1/apply", {"ops": [{"op": "write", "path": rel.as_posix(), "content": content,
+                                                      "sha256": expected_sha256 or ""}], "reason": reason}, "write")
+    done = (data.get("results") or [None])[0]
+    if not isinstance(done, dict) or not done.get("sha256"):
+        raise OpError(ErrorCode.UNAVAILABLE, "obs-srv answered the write with no result: read the note before "
+                                             "trying again")
+    return {"sha256": done["sha256"], "commit": data.get("commit") or None}

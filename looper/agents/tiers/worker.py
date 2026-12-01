@@ -660,7 +660,7 @@ class ProcessRun:
                 if config != self._launch.acp_reviewer:
                     raise ValueError("acp_reviewer settings changed before launch; retry the review")
                 self._launch._check_binding()
-                vault_config, vault_problem = await vault.load()
+                vault_config, vault_problem = await vault.load_any()
                 if vault_problem:
                     raise ValueError(f"acp_reviewer cannot protect the knowledge vault: {vault_problem}")
                 inherited = self._launch.environment()
