@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from looper.agents import attention, task_manager_refs as refs, task_manager_safety
+from looper.agents import attention, git_safe, task_manager_refs as refs, task_manager_safety
 from looper.agents.tiers import task_manager as tm
 from looper.db import task_chat, task_manager_refs as store, tasks
 from tests.db_support import run_db, v1_api
@@ -37,6 +37,14 @@ def init_repo(path: Path) -> Path:
 @pytest.fixture
 def native(monkeypatch, tmp_path):
     return NativeTaskManager(monkeypatch, tmp_path)
+
+
+@pytest.fixture
+def module_alone(monkeypatch):
+    """What the ref reports do with a link or an unaccepted symbolic ref in the git directory. ``git_safe`` refuses
+    such a repository before every command, so this shows only without that check, as for a link that appears
+    between the check and git's read."""
+    monkeypatch.setattr(git_safe, "_refuse_ref_links", lambda *args: None)
 
 
 async def make_task(native, db, tmp_path, task_id="task-one", **kwargs):
@@ -370,8 +378,10 @@ def test_a_head_on_a_look_alike_name_or_a_non_branch_ref_is_not_the_task_branch(
         with pytest.raises(tm.Refused) as refused:
             await refs.begin_turn({"id": task_id}, directory, sink=sink)
         assert refused.value.reason is tm.RefuseReason.HEAD_MOVED
-        git(directory, "symbolic-ref", "HEAD", "refs/tags/v1")  # not a branch: the same as a detached HEAD
-        assert (await refs.snapshot(directory)).head is None
+        git(directory, "symbolic-ref", "HEAD", "refs/tags/v1")  # not a branch: Looper runs no git there
+        with pytest.raises(tm.Refused) as unread:
+            await refs.snapshot(directory)
+        assert unread.value.reason is tm.RefuseReason.WORKSPACE and ".git/HEAD" in str(unread.value)
     run_db(check, monkeypatch, timeout=60)
 
 
@@ -454,6 +464,7 @@ def test_however_a_pool_turn_ends_its_window_is_closed(monkeypatch, tmp_path, na
     run_db(check, monkeypatch, timeout=60)
 
 
+@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("link", ["symlink", "hard_link"])
 @pytest.mark.parametrize("target", ["x/secret", "secret", "worktrees/w/secret"])
 def test_head_over_a_hop_outside_refs_records_and_names_no_branch_from_outside(monkeypatch, tmp_path, native, caplog,
