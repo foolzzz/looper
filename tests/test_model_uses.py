@@ -210,18 +210,19 @@ def test_a_seat_hides_the_profile_when_the_two_seats_differ() -> None:
     settings[AgentType.REVIEWER] = replace(
         reviewer, profile=replace(reviewer.profile, id="other", name="other/name", model="other-model"))
     view = assemble_use(_BY_ID["consult"], settings, (), ())
-    assert view["profile"] is None and view["layer"] is None and view["runnable"] is None
+    assert view["profile"] is None and view["layer"] is None and view["problem"] is None
+    assert "runnable" not in view
     matched = assemble_use(_BY_ID["consult"], _settings(), (), ())
-    assert (matched["profile"]["name"], matched["profile"]["model"], matched["layer"], matched["runnable"]) == (
-        "claude-code/opus", "opus", "builtin", True)
+    assert (matched["profile"]["name"], matched["profile"]["model"], matched["layer"], matched["problem"]) == (
+        "claude-code/opus", "opus", "builtin", None)
 
 
-def test_a_profile_error_makes_the_use_not_runnable() -> None:
+def test_a_profile_error_is_the_problem() -> None:
     settings = _settings()
     message = "memory_retro requires an explicit profile in Settings → Roles"
     settings[AgentType.MEMORY_RETRO] = replace(settings[AgentType.MEMORY_RETRO], profile_error=message)
     view = assemble_use(_BY_ID["memory_retro"], settings, (), ())
-    assert view["no_default"] is True and view["runnable"] is False and view["problem"] == message
+    assert view["no_default"] is True and "runnable" not in view and view["problem"] == message
     assert (view["profile"]["name"], view["profile"]["model"], view["profile"]["effort"]) == (
         "claude-code/opus", "opus", None)
 
@@ -229,12 +230,13 @@ def test_a_profile_error_makes_the_use_not_runnable() -> None:
 def test_incompatibility_reasons_are_typed() -> None:
     processor = _BY_ID["processor.subscription"]
     codex = _legacy("codex")
-    assert incompatibilities(processor, codex) == (Incompatibility.RUNTIME_LACKS_NO_TOOLS,)
+    assert incompatibilities(processor, codex) == (
+        Incompatibility.RUNTIME_LACKS_NO_TOOLS, Incompatibility.PRICE_BLOCKS_CAP)
     translated = _legacy("claude-code", frozenset({ApiProtocol.OPENAI_CHAT}))
     assert incompatibilities(processor, translated) == (Incompatibility.GATEWAY_TRANSLATED,)
     assert incompatibilities(_BY_ID["task_manager"], codex) == (Incompatibility.NOT_CLAUDE_CODE,)
     assert incompatibilities(_BY_ID["explorer"], _legacy("cursor-agent")) == (
-        Incompatibility.READ_ONLY_NOT_ENFORCED,)
+        Incompatibility.READ_ONLY_NOT_ENFORCED, Incompatibility.PRICE_BLOCKS_CAP)
     unknown = LegacyAgentProfile(
         "p", "missing/m", RuntimeSpec("rt-x", "x", "not-a-runtime", "", frozenset()),
         LegacyProviderSpec("prov", "prov", AuthKind.API_KEY, frozenset()), "m")
@@ -251,7 +253,8 @@ def test_consult_reports_the_worker_reasons_only_when_both_seats_fail(monkeypatc
     monkeypatch.setattr(ADAPTERS["codex"], "roles", frozenset({"worker"}))
     assert Incompatibility.RUNTIME_EXCLUDES_ROLE not in incompatibilities(consult, profile)
     monkeypatch.setattr(ADAPTERS["codex"], "roles", frozenset())
-    assert incompatibilities(consult, profile) == (Incompatibility.RUNTIME_EXCLUDES_ROLE,)
+    assert incompatibilities(consult, profile) == (
+        Incompatibility.RUNTIME_EXCLUDES_ROLE, Incompatibility.PRICE_BLOCKS_CAP)
     empty = _legacy("claude-code", capabilities=frozenset())
     assert incompatibilities(consult, empty) == (Incompatibility.RUNTIME_LACKS_ROLE_CAPABILITIES,)
 
@@ -341,17 +344,17 @@ def test_a_gateway_profile_is_refused_where_the_launch_refuses_it_and_consult_ca
         view = assemble_use(_BY_ID[use_id], settings, catalog, ())
         expected = unrecorded_run_problem(
             Launch(settings[role], role=role), subject=subject, cap_clause=cap_clause)
-        assert expected and view["runnable"] is False and view["problem"] == expected
+        assert expected and "runnable" not in view and view["problem"] == expected
         assert view["compatible_profiles"][0]["compatible"] is False
         assert Incompatibility.GATEWAY_TRANSLATED.value in view["compatible_profiles"][0]["reasons"]
     seat = _installed(profile, AgentType.WORKER, AgentType.REVIEWER)
     consult = assemble_use(_BY_ID["consult"], seat, catalog, ())
-    assert consult["runnable"] is True and consult["problem"] is None
+    assert "runnable" not in consult and consult["problem"] is None
     assert consult["compatible_profiles"][0]["compatible"] is True
     assert consult["compatible_profiles"][0]["reasons"] == []
 
 
-def test_a_model_with_no_full_price_is_not_runnable_where_the_launch_refuses_it() -> None:
+def test_a_model_with_no_full_price_is_a_problem_where_the_launch_refuses_it() -> None:
     from looper.agents.agent_settings import Launch, profile_problem
     from looper.agents.llmrec.gateway import price_blocks_cap, unrecorded_run_problem
     from looper.agents.processor import _named
@@ -361,23 +364,35 @@ def test_a_model_with_no_full_price_is_not_runnable_where_the_launch_refuses_it(
     assert price_blocks_cap(profile) is True
     assert profile_problem(profile, AgentType.PROCESSOR) is None
     assert profile_problem(profile, AgentType.ADVISOR) is None
+    assert profile_problem(profile, AgentType.EXPLORER) is None
     processor = _installed(profile, AgentType.PROCESSOR)
     processor_view = assemble_use(_BY_ID["processor.subscription"], processor, catalog, ())
     assert processor_view["problem"] == unrecorded_run_problem(
         Launch(processor[AgentType.PROCESSOR], role=AgentType.PROCESSOR),
         subject=_named(AgentType.PROCESSOR), cap_clause="the run's cap cannot hold")
-    assert processor_view["runnable"] is False and "no full price" in processor_view["problem"]
+    assert "runnable" not in processor_view and "no full price" in processor_view["problem"]
+    assert processor_view["compatible_profiles"][0]["compatible"] is False
+    assert Incompatibility.PRICE_BLOCKS_CAP.value in processor_view["compatible_profiles"][0]["reasons"]
     advisor = _installed(profile, AgentType.ADVISOR)
     advisor_view = assemble_use(_BY_ID["advisor"], advisor, catalog, ())
     assert advisor_view["problem"] == unrecorded_run_problem(
         Launch(advisor[AgentType.ADVISOR], role=AgentType.ADVISOR),
         subject="a spawned run", cap_clause="no spend cap can hold")
-    assert advisor_view["runnable"] is False
+    assert advisor_view["compatible_profiles"][0]["compatible"] is False
+    explorer = _installed(profile, AgentType.EXPLORER)
+    explorer_view = assemble_use(_BY_ID["explorer"], explorer, catalog, ())
+    assert explorer_view["problem"] == unrecorded_run_problem(
+        Launch(explorer[AgentType.EXPLORER], role=AgentType.EXPLORER),
+        subject="a spawned run", cap_clause="no spend cap can hold")
+    assert "no full price" in explorer_view["problem"]
+    assert explorer_view["compatible_profiles"][0]["compatible"] is False
+    assert Incompatibility.PRICE_BLOCKS_CAP.value in explorer_view["compatible_profiles"][0]["reasons"]
     seat = _installed(profile, AgentType.WORKER, AgentType.REVIEWER)
     consult = assemble_use(_BY_ID["consult"], seat, catalog, ())
-    assert consult["runnable"] is False
     assert consult["problem"] == ("its model has no full price with its provider, so "
                                   "room_consult_budget_usd cannot hold")
+    assert consult["compatible_profiles"][0]["compatible"] is False
+    assert Incompatibility.PRICE_BLOCKS_CAP.value in consult["compatible_profiles"][0]["reasons"]
 
 
 def test_a_disabled_provider_is_incompatible_and_not_runnable() -> None:
@@ -391,7 +406,7 @@ def test_a_disabled_provider_is_incompatible_and_not_runnable() -> None:
     settings[AgentType.PROCESSOR] = replace(settings[AgentType.PROCESSOR], profile_error=message)
     view = assemble_use(_BY_ID["processor.subscription"], settings,
                         ((profile.id, profile.name, profile),), ())
-    assert view["runnable"] is False and view["problem"] == message
+    assert "runnable" not in view and view["problem"] == message
     assert view["compatible_profiles"][0]["compatible"] is False
     assert Incompatibility.PROVIDER_DISABLED.value in view["compatible_profiles"][0]["reasons"]
 
@@ -409,3 +424,83 @@ def test_the_cli_prints_the_uses(capsys: pytest.CaptureFixture[str]) -> None:
     render({"status": "ok", "result": {"uses": [view]}})
     out = capsys.readouterr().out
     assert "id" in out and "manager" in out and "resident session" in out
+    assert "runnable" not in out
+
+
+def test_price_and_key_checks_call_the_launch_functions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Copying a check and changing one condition leaves the patched function's answer unused."""
+    from looper.agents import agent_settings
+    from looper.agents.llmrec import gateway
+
+    profile = _resolved(ApiProtocol.ANTHROPIC_MESSAGES, "claude-haiku-5-5")
+    catalog = ((profile.id, profile.name, profile),)
+    assert gateway.price_blocks_cap(profile) is True
+    monkeypatch.setattr(gateway, "price_blocks_cap", lambda _profile: False)
+    explorer = assemble_use(_BY_ID["explorer"], _installed(profile, AgentType.EXPLORER), catalog, ())
+    assert explorer["problem"] is None
+    assert Incompatibility.PRICE_BLOCKS_CAP.value not in explorer["compatible_profiles"][0]["reasons"]
+    monkeypatch.setattr(agent_settings, "api_key_missing", lambda _profile, _present: True)
+    worker = assemble_use(
+        _BY_ID["worker"], _installed(profile, AgentType.WORKER), catalog, (),
+        present=frozenset({profile.provider.id}))
+    assert worker["problem"] == Incompatibility.API_KEY_MISSING.value
+    assert Incompatibility.API_KEY_MISSING.value in worker["compatible_profiles"][0]["reasons"]
+
+
+def test_a_missing_key_is_reported_without_reading_a_value() -> None:
+    profile = _resolved(ApiProtocol.ANTHROPIC_MESSAGES, "claude-sonnet-5-5")
+    catalog = ((profile.id, profile.name, profile),)
+    present = frozenset({profile.provider.id})
+    held = assemble_use(
+        _BY_ID["worker"], _installed(profile, AgentType.WORKER), catalog, (), present=present)
+    assert held["problem"] is None
+    missing = assemble_use(
+        _BY_ID["worker"], _installed(profile, AgentType.WORKER), catalog, (), present=frozenset())
+    assert missing["problem"] == "api_key_missing"
+    assert missing["compatible_profiles"][0]["compatible"] is False
+    unpriced = _resolved(ApiProtocol.ANTHROPIC_MESSAGES, "claude-haiku-5-5")
+    seat = _installed(unpriced, AgentType.WORKER, AgentType.REVIEWER)
+    consult = assemble_use(
+        _BY_ID["consult"], seat, ((unpriced.id, unpriced.name, unpriced),), (), present=frozenset())
+    assert consult["problem"] == "api_key_missing"
+    assert "no full price" not in consult["problem"]
+
+
+def test_the_presence_query_does_not_select_a_key() -> None:
+    import inspect
+
+    from looper.db import profile_registry as db
+
+    source = inspect.getsource(db.api_keys_set)
+    assert "get_api_key" not in source
+    selected = source.split("SELECT", 1)[1].split("FROM", 1)[0]
+    assert "api_key" not in selected
+
+
+def test_coco_consult_and_a_turned_off_role_are_listed_as_not_evaluated() -> None:
+    import io
+    from contextlib import redirect_stdout
+
+    operation = model_uses_api.OPERATIONS[0]
+    text = operation.description
+    assert text.startswith(operation.summary) and len(operation.summary) <= 120
+    for phrase in (
+        "profile_problem", "api_key_missing", "unrecorded_run_problem", "price_blocks_cap",
+        "signed in", "available on this machine", "turned off", "consult_command",
+        "does not mean a launch will succeed", "Not evaluated",
+    ):
+        assert phrase in text
+    field = operation.result["properties"]["uses"]["items"]["properties"]["problem"]["description"]
+    assert "Not evaluated" in field and "signed in" in field and "consult_command" in field
+    assert "runnable" not in operation.result["properties"]["uses"]["items"]["properties"]
+    buffer = io.StringIO()
+    with redirect_stdout(buffer):
+        with pytest.raises(SystemExit):
+            build_parser(api_v1.document()).parse_args(["model-uses", "list", "--help"])
+    assert "consult_command" in buffer.getvalue() and "turned off" in buffer.getvalue()
+    profile = _legacy("coco")
+    view = assemble_use(
+        _BY_ID["consult"], _installed(profile, AgentType.WORKER, AgentType.REVIEWER),
+        ((profile.id, profile.name, profile),), ())
+    assert "consulted" not in (view["problem"] or "")
+    assert "runnable" not in view

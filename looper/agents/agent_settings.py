@@ -933,6 +933,18 @@ async def _login_problem(profile: AgentProfile, *, wait: bool = True) -> str | N
     return f"Agent Profile {profile.name!r} cannot run: {problem}" if problem else None
 
 
+def api_key_missing(profile: AgentProfile, present: frozenset[str]) -> bool:
+    """Whether ``profile`` authenticates with an API key that ``present`` says is not stored.
+
+    ``present`` is the set of provider ids from ``db.profile_registry.api_keys_set``. This does not read a key value.
+    """
+    resolved = getattr(profile, "resolved_model", None)
+    provider = resolved.provider if resolved is not None else getattr(profile, "provider", None)
+    if provider is None or provider.auth is not AuthKind.API_KEY:
+        return False
+    return provider.id not in present
+
+
 async def _with_api_key(settings: AgentSettings) -> tuple[AgentSettings, str | None]:
     """``settings`` with its profile's provider carrying its API key, read now (the only place a key is read for a
     run); or why the run cannot start without one."""

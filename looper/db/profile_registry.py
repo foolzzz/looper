@@ -167,6 +167,13 @@ async def get_api_key(provider_id: str, *, pool: asyncpg.Pool | asyncpg.Connecti
     return await pool.fetchval("SELECT api_key FROM llm_provider_secrets WHERE provider_id = $1", provider_id)
 
 
+async def api_keys_set(*, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> frozenset[str]:
+    """Provider ids that have a stored API key. Does not read any key value."""
+    pool = pool or get_pool()
+    rows = await pool.fetch("SELECT provider_id FROM llm_provider_secrets")
+    return frozenset(str(row["provider_id"]) for row in rows)
+
+
 _PROVIDER_COLUMNS = ("name", "vendor_type", "auth", "oauth_runtime_type", "env", "max_concurrency", "enabled")
 _JSON_COLUMNS = ("env",)
 
