@@ -10392,6 +10392,7 @@ notify a channel, or call the task-end listener. A task the background is workin
 | `/api/v1/clients/{list,create,revoke}` | POST | `clients.{list,create,revoke}` |
 | `/api/v1/roles/{list,get,update,reset_prompt}` | POST | `roles.{list,get,update,reset_prompt}` |
 | `/api/v1/agent_settings/{get,update_system,update_role}` | POST | `agent_settings.{get,update_system,update_role}` |
+| `/api/v1/model_uses/list` | POST | `model_uses.list` |
 | `/api/v1/models/{get,add_many}` | POST | `models.{get,add_many}` |
 | `/api/v1/profiles/{create,update,delete,prompt_preview}` | POST | `profiles.{create,update,delete,prompt_preview}` |
 | `/api/v1/project_knowledge/{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` | POST | `project_knowledge.{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` |
