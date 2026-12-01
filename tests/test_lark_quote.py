@@ -229,7 +229,7 @@ def launched(monkeypatch: pytest.MonkeyPatch) -> list[_Launch]:
     then. The stand-in's argv log is not that order: the concurrent batch read
     (``/open-apis/im/v1/messages/mget``) can still be in flight and append after a later call."""
     calls: list[_Launch] = []
-    spawn = asyncio.create_subprocess_exec
+    spawn = lark_cli._spawn
 
     async def recording(program: str, *args: str, **kwargs: Any) -> Any:
         running = [call.read for call in calls if _still_running(call)]
@@ -239,7 +239,7 @@ def launched(monkeypatch: pytest.MonkeyPatch) -> list[_Launch]:
         launch.process = await spawn(program, *args, **kwargs)
         return launch.process
 
-    monkeypatch.setattr(lark_cli.asyncio, "create_subprocess_exec", recording)
+    monkeypatch.setattr(lark_cli, "_spawn", recording)
     return calls
 
 

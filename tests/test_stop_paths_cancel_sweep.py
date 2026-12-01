@@ -560,8 +560,14 @@ def handler(signum, frame):
     raise SystemExit(0)
 
 signal.signal(signal.SIGTERM, handler)
-with open(pidfile, "w", encoding="utf-8") as fh:
+# Publish the pid only once the bytes are durable. Opening the destination
+# first would let a reader observe an empty file.
+temporary = pidfile + ".tmp"
+with open(temporary, "w", encoding="utf-8") as fh:
     fh.write(str(os.getpid()))
+    fh.flush()
+    os.fsync(fh.fileno())
+os.replace(temporary, pidfile)
 time.sleep(30)
 """
 
@@ -583,10 +589,18 @@ def test_a_command_check_finishes_its_term_handler_when_the_service_stops(caplog
             pid = None
             try:
                 deadline = asyncio.get_running_loop().time() + 2
-                while asyncio.get_running_loop().time() < deadline and not os.path.exists(pidfile):
-                    await asyncio.sleep(0.02)
-                assert os.path.exists(pidfile)
-                pid = int(open(pidfile, encoding="utf-8").read())
+                while pid is None and asyncio.get_running_loop().time() < deadline:
+                    if os.path.exists(pidfile):
+                        with open(pidfile, encoding="utf-8") as fh:
+                            text = fh.read().strip()
+                        if text:
+                            try:
+                                pid = int(text)
+                            except ValueError:
+                                pid = None
+                    if pid is None:
+                        await asyncio.sleep(0.02)
+                assert pid is not None
                 await asyncio.wait_for(wait_service.WaitService.stop(service), 8)
                 assert os.path.exists(marker)
             finally:

@@ -1295,7 +1295,7 @@ def test_recent_thread_activity_survives_restart_and_recovers_old_thread_once(
         monkeypatch.setattr("looper.agents.channels.lark.time", lambda: clock[0])
         listed = []
 
-        async def run_json(argv):
+        async def run_json(argv, **_):
             cli_calls.append(list(argv))
             metadata = {"chat_id": "oc_synthetic_group", "thread_id": "omt_synthetic_active"}
             if "+messages-reply" in argv or "+messages-send" in argv:
@@ -1403,7 +1403,7 @@ def test_sent_thread_bookkeeping_failure_does_not_retry_successful_send(monkeypa
     async def run():
         sends = []
 
-        async def run_json(argv):
+        async def run_json(argv, **_):
             if "+messages-reply" in argv:
                 sends.append(argv)
                 metadata = {"chat_id": "chat-synthetic", "thread_id": "thread-synthetic"} if failure == "store" else {}

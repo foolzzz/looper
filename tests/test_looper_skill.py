@@ -113,7 +113,8 @@ def test_the_plugin_and_the_marketplace_parse_and_point_at_the_skill() -> None:
 
 def _loopercli(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith(("LOOPER_", "XDG_")) and key != "HOME"}
+           if not key.startswith(("LOOPER_", "XDG_")) and key not in ("HOME", "CODEX_HOME", "DSH_HOME",
+                                                                      "DSH_AGENTS_HOME", "CLAUDE_CONFIG_DIR")}
     env["HOME"] = str(tmp_path)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(REPO_ROOT), os.environ.get("PYTHONPATH"))))
     return subprocess.run([sys.executable, "-m", "looper.loopercli", *args], cwd=tmp_path, env=env,
@@ -143,3 +144,14 @@ def test_skill_without_an_operation_is_a_usage_error(tmp_path: Path) -> None:
 def test_the_wheel_ships_the_skill() -> None:
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert "skill/looper-skill/SKILL.md" in data["tool"]["setuptools"]["package-data"]["looper"]
+
+
+def test_skill_install_runs_as_a_command_and_stays_inside_home(tmp_path: Path) -> None:
+    (tmp_path / ".codex").mkdir()
+    proc = _loopercli(tmp_path, "skill", "install", "--agent", "codex")
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / ".codex" / "skills" / "looper-skill").resolve() == CANONICAL.parent.resolve()
+    proc = _loopercli(tmp_path, "skill", "status", "--json")
+    assert proc.returncode == 0 and [t["agent"] for t in json.loads(proc.stdout)["result"]["targets"]] == [
+        "claude", "codex", "dsh", "agents"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".codex"]
