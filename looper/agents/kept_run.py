@@ -611,6 +611,7 @@ class KeptRun:
         if self._ending:
             return
         self._ending = True
+        interrupted = False
         try:
             if self.state == KeptRunState.STARTING:
                 process = self._keeper_process
@@ -645,18 +646,26 @@ class KeptRun:
             if self._keeper_process is not None:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._keeper_process.wait(), 10)
+        except asyncio.CancelledError:
+            interrupted = True
+            raise
         except Exception:
             logger.exception("could not end %s", self._label)
         finally:
             # Preserve LOST so wait() cannot mistake a missing supervisor for a normal exit.
-            if self.state not in (KeptRunState.LOST, KeptRunState.FENCED, KeptRunState.DETACHED):
+            # A cancellation before the exit is known must not publish ENDED. The next end()
+            # can still stop the child, and wait() must not report an exit that was not observed.
+            preserved = self.state in (KeptRunState.LOST, KeptRunState.FENCED, KeptRunState.DETACHED)
+            if interrupted and self._process.returncode is None and not preserved:
+                self._finished.set()
+            elif not preserved:
                 self.state = KeptRunState.ENDED
             self._process.stdout.feed_eof(self._process.stdout.offset)
             self._ending = False
 
     async def wait(self) -> int:
         await self._finished.wait()
-        if self.state == KeptRunState.LOST:
+        if self.state == KeptRunState.LOST or self._process.returncode is None:
             raise KeeperLost("the run's keeper process ended unexpectedly")
         # The result publisher may release the logs as soon as wait returns.
         # Drain final callbacks and reap the keeper before allowing that removal.
