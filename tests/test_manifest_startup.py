@@ -11,8 +11,8 @@ import pytest
 
 from looper import components, db, ops_config
 from looper.agents import (
-    acceptance_runner, chat_settings, keeper, kept_dirs, lanes_settings, persona, proc_tree, profile_registry,
-    scheduler_settings, serve, session_tools_settings, task_conversations_settings, waits,
+    acceptance_runner, chat_settings, git_confinement, keeper, kept_dirs, lanes_settings, persona, proc_tree,
+    profile_registry, scheduler_settings, serve, session_tools_settings, task_conversations_settings, waits,
 )
 from looper.agents.channels import down_alert_settings
 from looper.agents.http_server import AgentHTTPServer
@@ -49,6 +49,7 @@ def test_startup_warms_manifest_before_kept_scan_without_blocking(monkeypatch, t
                          (chat_settings, "load"), (lanes_settings, "load"), (session_tools_settings, "load"),
                          (persona, "load"), (task_conversations_settings, "load"),
                          (down_alert_settings, "load"), (waits, "load"),
+                         (git_confinement, "load"), (git_confinement, "load_profile_denies"),
                          (proc_tree, "sweep"), (acceptance_runner, "recover")):
         monkeypatch.setattr(module, name, AsyncMock())
     monkeypatch.setattr(db, "init_pool", AsyncMock(return_value=pool))
