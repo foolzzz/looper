@@ -20,7 +20,7 @@ from .. import operator_mcp, outbound_hook, step_workspaces, task_budget, task_c
 from .. import (task_manager_alerts, task_manager_denials, task_manager_dirs, task_manager_edit,
                 task_manager_network, task_manager_project_instructions, task_manager_readback, task_manager_refs,
                 task_manager_safety, task_manager_sandbox, task_manager_settings, task_manager_tmpdir)
-from .. import task_workspaces
+from .. import git_confinement, git_jail, task_workspaces
 from ..agent_settings import Access, Launch
 from ..claude_cli import ClaudeRunRecorder, ResidentClaude
 from ..library import EMPTY_LIBRARY
@@ -393,7 +393,7 @@ class TaskManagerAgent:
                   and reopened.mode is task_workspaces.ReopenMode.WRITE)
         self.mode = "direct" if direct else "orchestrated"
         phase: Literal["launch", "resume"] = "resume" if self.session_id else "launch"
-        if direct and (unsupported := task_manager_sandbox.platform_problem()) is not None:
+        if direct and (unsupported := await asyncio.to_thread(task_manager_sandbox.platform_problem)) is not None:
             task_manager_safety.record_refusal(task_manager_safety.Reason.SANDBOX_UNAVAILABLE, phase)
             raise Refused(RefuseReason.SANDBOX_UNAVAILABLE, unsupported)
         self.project_id, self.allowed_domains = project["id"], ()
@@ -449,14 +449,17 @@ class TaskManagerAgent:
                     if agent is not self and agent.resident.started and agent.mode == "direct"]
 
         if direct:
+            unconfined = await task_manager_dirs.unconfined_places()
             # Filesystem calls run in a thread so a slow mount does not stall the pool's event loop.
             problem, checked = await asyncio.to_thread(
                 task_manager_dirs.inspect, task, reopened.work_dir, environment=launch.runtime.environment(launch),
-                runtime_root=self.pool.runtime_root, live=live_direct())
+                runtime_root=self.pool.runtime_root, live=live_direct(), unconfined=unconfined)
             if problem is not None:
                 task_manager_safety.record_refusal(task_manager_safety.Reason(problem.reason.value), phase)
                 raise Refused(RefuseReason(problem.reason.value), problem.text, problem.kind)
             self.work_dir = reopened.work_dir
+            # Recorded before any process of the session starts: from here on Looper's git there stays confined.
+            await git_confinement.record_direct(reopened.work_dir, project["id"], self.task_id)
         # Query newest summaries directly, so a long-lived task never gets its oldest activity as its brief.
         from ...db.connection import get_pool
         # Denial records are for the operator: the model's brief is unchanged by them.
@@ -478,6 +481,7 @@ class TaskManagerAgent:
             if direct:
                 self.read_deny = task_manager_sandbox.read_deny_paths(launch.runtime.environment(launch),
                                                                       self.pool.runtime_root, self.pool.config_file)
+                git_jail.add_session_denies(self.read_deny)  # Looper's git is denied what this session is
             return (launch.runtime.operator_resident_command(executable, cwd=reopened.work_dir, prompt_file=prompt_file,
                                                              launch=launch, settings_dir=root / "settings",
                                                              allowed_domains=self.allowed_domains,
@@ -514,6 +518,8 @@ class TaskManagerAgent:
                     await asyncio.to_thread(operator_mcp.reset_cwd, self._mcp_cwd())
                 launch = await configure()
                 command = command_for(launch)
+                if direct:  # kept: Looper's git stays denied what this session is, whatever the profile says later
+                    await git_confinement.record_denies(reopened.work_dir, project["id"], self.read_deny)
                 if direct:  # removed by ``_TaskResident.stop``, which every way a session ends goes through
                     try:
                         self.tmpdir = task_manager_tmpdir.create()
@@ -539,7 +545,8 @@ class TaskManagerAgent:
                     # from the path: a same-user writer swapping the path after this point is not detected (RFC 25.5).
                     lock, problem = await task_manager_dirs.admit_off_loop(
                         task, reopened.work_dir, self.task_id, environment=launch.runtime.environment(launch),
-                        runtime_root=self.pool.runtime_root, live=live_direct(), expected=checked)
+                        runtime_root=self.pool.runtime_root, live=live_direct(), expected=checked,
+                        unconfined=unconfined)
                     if problem is not None:
                         task_manager_safety.record_refusal(task_manager_safety.Reason(problem.reason.value), phase)
                         await self.resident.stop(kill=True)
