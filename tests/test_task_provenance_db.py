@@ -533,6 +533,47 @@ def test_a_task_takes_the_prompts_marks_when_it_starts_or_a_schedule_fires(
     run_db(test, monkeypatch)
 
 
+@needs_db
+@pytest.mark.parametrize("how", ["start", "restart"])
+def test_a_start_whose_marking_fails_leaves_the_task_as_it_was_and_says_so(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, how: str,
+) -> None:
+    from looper.agents import projects, task_provenance
+    from looper.agents.bus import MessageBus
+    from looper.agents.message import MessageEnvelope, MessageType, channel_address
+    from looper.agents.tiers.task import TaskRouter
+
+    async def test(pool: Any) -> None:
+        project = await _project(pool, work_dir=str(tmp_path))
+        task_id = (await projects.create_task_core(
+            {"requirement": "synthetic", "project_id": project["id"]}))["task_id"]
+        before = "ready" if how == "start" else "stopped"
+        await pool.execute("UPDATE tasks SET status = $2 WHERE id = $1", task_id, before)
+
+        async def failing(*args: Any, **kwargs: Any) -> None:
+            raise OSError("synthetic: marks unreadable")
+
+        monkeypatch.setattr(task_provenance, "mark_prompt_inputs", failing)
+        router = TaskRouter(runtime_root=tmp_path)
+        router._bus = MessageBus(runtime_root=tmp_path)
+        assigned: list[str] = []
+
+        async def assign(task: Any, envelope: Any) -> None:
+            assigned.append(task.task_id)
+
+        monkeypatch.setattr(router, "_assign_task", assign)
+        source = channel_address("web")
+        kind = MessageType.TASK_START if how == "start" else MessageType.TASK_RESTART
+        await router._handle(MessageEnvelope.create(
+            source=source, target=source, message_type=kind, payload={"task_id": task_id}))
+        assert assigned == []
+        assert await pool.fetchval("SELECT status FROM tasks WHERE id = $1", task_id) == before
+        errors = await pool.fetch("SELECT summary FROM activity WHERE task_id = $1 AND kind = 'error'", task_id)
+        assert len(errors) == 1 and "Not started" in errors[0]["summary"], errors
+
+    run_db(test, monkeypatch)
+
+
 # --- No caller bypasses the one function ---
 
 _ROOT = Path(__file__).resolve().parents[1] / "looper"

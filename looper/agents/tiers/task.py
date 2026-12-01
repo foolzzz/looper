@@ -484,7 +484,8 @@ class TaskRouter:
                 return
             try:
                 # Prompt texts may have changed since it was created: marked before it can run.
-                await task_provenance.mark_prompt_inputs(task_id, snapshot["project_id"])
+                if not await self._marked_for_start(task_id, snapshot["project_id"]):
+                    return
                 row = await db_tasks.start_ready_task(task_id)
             except Exception:
                 logger.exception("failed to start task %s", task_id)
@@ -504,6 +505,22 @@ class TaskRouter:
                 correlation_id=task.correlation_id,
                 metadata={"origin_channel_id": task.origin_channel_id},
             ))
+
+    async def _marked_for_start(self, task_id: str, project_id: str) -> bool:
+        """Mark the task with what went into the prompt texts it will run with. When that fails the task does not
+        start and stays as it was; the failure is an error activity of the task, so it is not silent."""
+        try:
+            await task_provenance.mark_prompt_inputs(task_id, project_id)
+            return True
+        except Exception as exc:
+            logger.exception("cannot mark task %s before it starts; not starting it", task_id)
+            try:
+                await db_activity.insert_activity(
+                    task_id=task_id, worker="planner", kind="error",
+                    summary=f"Not started: its prompt texts' marks could not be recorded ({exc})."[:500])
+            except Exception:
+                logger.warning("cannot record why task %s did not start", task_id, exc_info=True)
+            return False
 
     async def _start(self, task: Task, envelope: MessageEnvelope) -> None:
         """Give ``task`` its Planner now, unless it has one."""
@@ -932,7 +949,8 @@ class TaskRouter:
             if not allowed:
                 return None
             try:
-                await task_provenance.mark_prompt_inputs(task_id, snapshot["project_id"])  # as a start does
+                if not await self._marked_for_start(task_id, snapshot["project_id"]):  # as a start does
+                    return None
                 claimed = await self._claim_restart(task_id, mode)
             except Exception:
                 logger.exception("failed to reset task %s for restart", task_id)

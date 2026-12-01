@@ -4,8 +4,10 @@ marks it.
 A prompt text that goes into later tasks (a project's background, an Agent Profile's custom prompt, a settings
 layer's harness prompt or boundaries) is written inside ``write_prompt``, which keeps the marks with the text. A text
 stored without marks has none. A task takes them when it is created or started (``mark_prompt_inputs``), and again
-where a text is used: each Planner turn, Worker or Reviewer run and helper run of the task marks it with the texts it
-composes (``mark_used_prompts``). A Manager session whose prompt has such a text counts it as a read (``prompt_marks``).
+where a text is used: each Planner turn and each Worker or Reviewer run of the task marks it with the texts it
+composes (``mark_used_prompts``). A helper run (advisor, Explorer) does not mark the task, so a model-written custom
+prompt of a profile only a helper uses marks nothing. A Manager session whose prompt has such a text counts it as a
+read (``prompt_marks``).
 
 Every write a model asks for runs inside ``write`` with the ``Provenance`` of its call: the kinds of content from
 elsewhere (``db.tasks.UntrustedInput``) its turn and session read. A write whose reads nobody computed (None) is
