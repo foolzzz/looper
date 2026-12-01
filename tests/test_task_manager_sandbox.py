@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 import pytest
 
+from looper import loopercli
 from looper.agents import task_manager_sandbox as sandbox
 from looper.agents.task_manager_sandbox import BUILTIN_TOOLS, Check
 
@@ -128,6 +130,31 @@ def test_platform_problem(monkeypatch):
     assert sandbox.platform_problem() is None
     monkeypatch.setattr("sys.platform", "linux")
     assert "macOS" in sandbox.platform_problem()
+
+
+@pytest.mark.parametrize("source", ["session", "service"])
+@pytest.mark.parametrize("variables, denied", [
+    ({}, ["home/.config/looper"]),
+    ({"XDG_CONFIG_HOME": "xdg"}, ["xdg/looper"]),
+    ({"LOOPER_CLIENT_FILE": "elsewhere/credential.json"}, ["elsewhere/credential.json", "home/.config/looper"]),
+], ids=["home", "xdg", "client-file"])
+def test_the_cli_client_credential_file_is_denied_where_loopercli_looks(tmp_path, monkeypatch, source, variables,
+                                                                       denied):
+    env = {"HOME": str(tmp_path / "home")}
+    named = {name: str(tmp_path / value) for name, value in variables.items()}
+    for name in ("XDG_CONFIG_HOME", "LOOPER_CLIENT_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    # The service's own environment is another home unless it is the source under test.
+    monkeypatch.setenv("HOME", str(tmp_path / ("home" if source == "service" else "service-home")))
+    if source == "service":
+        for name, value in named.items():
+            monkeypatch.setenv(name, value)
+    else:
+        env |= named
+    found = sandbox.read_deny_paths(env, tmp_path / "runtime")
+    assert {os.path.realpath(tmp_path / path) for path in denied} <= set(found)
+    read = loopercli.client_file(environment={"HOME": str(tmp_path / "home"), **named})
+    assert any(Path(os.path.realpath(read)).is_relative_to(path) for path in found)
 
 
 def test_an_ops_file_outside_the_runtime_root_is_denied_too(tmp_path):
