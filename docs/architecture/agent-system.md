@@ -10503,8 +10503,13 @@ the token only to that URL and never follows a redirect.
   `loopercli config import --apply IMPORT_ID` requests application; `loopercli confirm CONFIRMATION_ID`
   completes the client confirmation.
 - **Skill.** `looper-skill` teaches a coding agent to use only these commands. `loopercli skill path` and `skill show`
-  print the packaged copy; installing it into Claude Code, Codex or OMP is in
-  [plugins/looper/README.md](../../plugins/looper/README.md). Looper never writes into those tools' directories.
+  print the packaged copy. `loopercli skill install [--agent claude|codex|dsh|agents|all] [--copy] [--force]`,
+  `skill status` and `skill uninstall` link (or copy) it into Claude Code's, Codex's or DSH's skill directory; see
+  [plugins/looper/README.md](../../plugins/looper/README.md). Looper writes there only when you run `skill install`,
+  and never replaces or removes anything that is not its own link or copy. A `skills` directory that is itself a link is
+  followed; links below the skill directory are never followed. Each target is checked before anything in it changes: one
+  that cannot be completed is refused untouched, anything that still fails is listed (the copy keeps its marker), the
+  exit code is non-zero, and every target is reported.
 
 ### Task lifecycle
 
