@@ -33,6 +33,7 @@ REFUSE = [
     ("msgflow", "import", ["--days", "1"]), ("msgflow", "parity", []),
     ("msgflow", "delete", ["--message", "synthetic-message"]), ("msgflow", "leads-backfill", []),
     ("msgflow", "why", ["synthetic-message"]), ("decisions", "replay", ["task-x"]),
+    ("dashboard", None, []),
 ]
 CASES = [(command, sub, extra, allowed) for allowed, entries in ((True, ALLOW + OWN_TASK), (False, REFUSE))
          for command, sub, extra in entries]
@@ -66,6 +67,7 @@ def dispatches(monkeypatch, tmp_path):
     """Replace every dispatch target before invoking main; no service or database is touched."""
     targets = {
         "serve": "looper.agents.serve.serve_agent", "doctor": "looper.agents.self_check.doctor",
+        "dashboard": "looper.agents.dashboard_commands.run",
         "auth-set": "looper.agents.auth_commands.set_password",
         "auth-clear": "looper.agents.auth_commands.clear_password",
         "config": "looper.cli._init_ops", "service": "looper.cli._service",

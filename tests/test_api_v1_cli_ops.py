@@ -8,7 +8,7 @@ import pytest
 
 from looper.agents import api_v1, operator_auth, self_check
 from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clients
-from tests.test_operator_auth import TOKEN
+from tests.test_operator_auth import TOKEN, link_session
 
 
 @pytest.mark.parametrize("action", ["set_password", "clear_password"])
@@ -35,16 +35,16 @@ def test_password_operations_require_operator(tmp_path, clients, action, caplog)
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("identity", ["cookie", "session"])
+@pytest.mark.parametrize("identity", ["link", "session"])
 @pytest.mark.parametrize("action", ["set_password", "clear_password"])
-def test_password_operator_cookie_and_session_clear_sessions(tmp_path, clients, identity, action):
+def test_password_operator_sessions_clear_sessions(tmp_path, clients, identity, action):
     async def run():
         operator_auth.set_password(tmp_path, "admin", "original-password")
         record = operator_auth.load_password(tmp_path)
         async with _serving(tmp_path) as server:
             session = server._sessions.create(record.user, record.hash)
-            headers = {"Cookie": (f"{operator_auth.cookie_name(server._port)}={TOKEN}" if identity == "cookie"
-                                  else f"{server._session_cookie_name()}={session}")}
+            headers = (link_session(server) if identity == "link"
+                       else {"Cookie": f"{server._session_cookie_name()}={session}"})
             status, _, answer = await _send(server, f"POST /api/v1/auth/{action}", headers,
                                            json.dumps({"password": "replacement-password"} if action == "set_password"
                                                       else {}))

@@ -1,6 +1,7 @@
 """The operator's credential for ``looper serve``'s HTTP API. Operator routes require the token from the
-runtime root, as a Bearer header or a browser cookie; dashboard files are public and agent tools keep
-their own tokens. A local browser's page load signs it in without passing the token to an agent.
+runtime root as a Bearer header, or a browser's session cookie; dashboard files are public and agent tools keep
+their own tokens. A browser gets a session with the password, or on the server's machine with a one-time
+sign-in link that only the token's holder can ask for.
 """
 
 from __future__ import annotations
@@ -28,16 +29,20 @@ from .request_guard import hostname, is_loopback
 TOKEN_FILE = "operator-token"
 # Non-blocking, so a FIFO in the file's place can't hang the start before fstat refuses it.
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-COOKIE_PREFIX = "looper_operator_"
+TOKEN_COOKIE_PREFIX = "looper_operator_"  # Not accepted; the server removes it from browsers that still hold one.
 PASSWORD_FILE = "operator-password"
 USER_PATTERN = r"[A-Za-z0-9._-]{1,64}"
 PASSWORD_MIN_CHARS = 8
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 SIGN_IN_PATHS = frozenset({"/login", "/logout"})
-REFUSAL = ("this API answers the operator only: open the dashboard in a browser on the server's machine "
-           "(it signs in on load), or sign in at /login with the user name and password set by "
-           "looper auth set-password; the looper CLI sends the token itself")
-WRONG = ("the operator credential does not match this server's: reload the dashboard, or read the token again")
+SIGN_IN_LINK_PATH = "/api/sign_in_link"
+SIGN_IN_CODE_TTL_SECONDS = 60
+# What a session made from a sign-in link is bound to, in the place of a password record's 32-byte hash.
+LINK_SESSION = b"sign-in-link"
+REFUSAL = ("this API answers the operator only: on the server's machine run looper dashboard to sign a browser in, "
+           "or sign in at /login with the user name and password set by looper auth set-password; "
+           "the looper CLI sends the token itself")
+WRONG = ("the operator credential does not match this server's: sign the browser in again, or read the token again")
 
 
 class OperatorTokenError(RuntimeError):
@@ -255,6 +260,28 @@ class Sessions:
         self._sessions.pop(session_id, None)
 
 
+class SignInCodes:
+    """One-time codes of sign-in links, held in memory as digests."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._codes: dict[bytes, float] = {}
+
+    def create(self) -> str:
+        now = self._clock()
+        self._codes = {key: expires for key, expires in self._codes.items() if expires > now}
+        if len(self._codes) >= 20:
+            del self._codes[next(iter(self._codes))]
+        code = secrets.token_urlsafe(32)
+        self._codes[hashlib.sha256(code.encode()).digest()] = now + SIGN_IN_CODE_TTL_SECONDS
+        return code
+
+    def redeem(self, code: str) -> bool:
+        """True once for a code that has not expired."""
+        expires = self._codes.pop(hashlib.sha256(code.encode()).digest(), None)
+        return expires is not None and expires > self._clock()
+
+
 class LoginLimiter:
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
@@ -279,6 +306,26 @@ class LoginLimiter:
 
     def success(self, client: str | None) -> None:
         self._clients.pop(client, None)
+
+
+def load_token(runtime_root: Path) -> str:
+    """The existing token, from a private file only; never creates one."""
+    path = token_path(runtime_root)
+    if not path.exists():
+        raise OperatorTokenError(f"no operator token in {runtime_root}: start Looper once (looper serve)")
+    return ensure_token(runtime_root)
+
+
+def write_private_file(runtime_root: Path, name: str, data: bytes) -> Path:
+    """Replace ``<runtime root>/<name>`` with a mode-0600 file."""
+    dir_fd = _open_root(runtime_root)
+    try:
+        _write_private(dir_fd, name, data)
+    except OSError as exc:
+        raise OperatorTokenError(f"cannot write {runtime_root / name}: {exc}") from None
+    finally:
+        os.close(dir_fd)
+    return runtime_root / name
 
 
 def read_token(runtime_root: Path) -> str | None:
@@ -316,8 +363,12 @@ def access(path: str) -> Access:
     return next((area.access for area in AREAS if path.startswith(area.prefix)), Access.DASHBOARD)
 
 
-def cookie_name(port: int) -> str:
-    return f"{COOKIE_PREFIX}{port}"
+def token_cookie_name(port: int) -> str:
+    return f"{TOKEN_COOKIE_PREFIX}{port}"
+
+
+def session_cookie_name(port: int) -> str:
+    return f"looper_session_{port}"
 
 
 def _bearer(headers: Mapping[str, str]) -> str | None:
@@ -343,9 +394,7 @@ def retrieval_token(token: str) -> str:
 def is_retrieval(headers: Mapping[str, str], *, token: str | None, peer_host: str | None) -> bool:
     """A memory credential is accepted only as a bearer on a direct loopback connection."""
     credential = bearer(headers)
-    return bool(token and credential and peer_host and is_loopback(peer_host)
-                and is_loopback(hostname(headers.get("host", "")))
-                and "forwarded" not in headers and "x-forwarded-for" not in headers
+    return bool(token and credential and direct_loopback(headers, peer_host=peer_host)
                 and hmac.compare_digest(credential.encode(), retrieval_token(token).encode()))
 
 
@@ -358,23 +407,25 @@ def cookie(headers: Mapping[str, str], name: str) -> str | None:
 
 
 def presented(headers: Mapping[str, str], *, port: int) -> str | None:
-    bearer = _bearer(headers)
-    return bearer if bearer is not None else cookie(headers, cookie_name(port))
+    credential = _bearer(headers)
+    if credential is not None:
+        return credential
+    session = cookie(headers, session_cookie_name(port))
+    return session if session is not None else cookie(headers, token_cookie_name(port))
 
 
-def is_operator(headers: Mapping[str, str], *, token: str | None, port: int) -> bool:
-    return token is not None and any(
-        credential is not None and hmac.compare_digest(credential.encode(), token.encode())
-        for credential in (_bearer(headers), cookie(headers, cookie_name(port)))
-    )
+def is_operator(headers: Mapping[str, str], *, token: str | None) -> bool:
+    """The operator token as a Bearer credential. A browser's session cookie is the server's to check."""
+    credential = _bearer(headers)
+    return bool(token and credential is not None and hmac.compare_digest(credential.encode(), token.encode()))
 
 
-def signs_in(headers: Mapping[str, str], *, peer_host: str | None) -> bool:
-    return (headers.get("sec-fetch-mode") == "navigate" and headers.get("sec-fetch-dest") == "document"
-            and peer_host is not None and is_loopback(peer_host)
-            and is_loopback(hostname(headers.get("host", "")))
-            and "forwarded" not in headers and "x-forwarded-for" not in headers)
+def direct_loopback(headers: Mapping[str, str], *, peer_host: str | None) -> bool:
+    """A loopback peer and Host, with no sign of a proxy in between."""
+    return bool(peer_host is not None and is_loopback(peer_host)
+                and is_loopback(hostname(headers.get("host", "")))
+                and "forwarded" not in headers and "x-forwarded-for" not in headers)
 
 
-def set_cookie(token: str, *, port: int) -> str:
-    return f"{cookie_name(port)}={token}; Path=/; HttpOnly; SameSite=Strict"
+def expired_cookie(name: str) -> str:
+    return f"{name}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"

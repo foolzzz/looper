@@ -98,10 +98,11 @@ def _request(port: int, line: str, headers: dict[str, str] | None = None, body: 
         ("GET /api/nothing-here", None, 401),
         ("GET /api/nothing-here", "wrong", 401),
         ("GET /api/nothing-here", "operator", 404),
-        ("GET /api/nothing-here", "cookie", 404),
+        ("GET /api/nothing-here", "cookie", 401),
+        ("GET /api/nothing-here", "session", 404),
         ("GET /api/nothing-here", "other_port", 401),
         ("GET /api/nothing-here", "agent", 401),
-        ("GET /api/nothing-here", "agent_and_cookie", 404),
+        ("GET /api/nothing-here", "agent_and_session", 404),
         ("GET /api/nothing-here", "mixed_case_bearer", 404),
         ("POST /api/v1/operator_chat/stop", "agent", 401),
         ("POST /api/v1/operator_chat/turn", "agent", 401),
@@ -122,6 +123,7 @@ def test_route_credentials(tmp_path: Path, transport: str, line: str, credential
     async def run() -> None:
         async with _login_server(tmp_path, transport) as server:
             port = server._port
+            session = await _sign_in(server)
             credentials = {
                 None: {},
                 "wrong": {"Authorization": "Bearer wrong"},
@@ -129,9 +131,8 @@ def test_route_credentials(tmp_path: Path, transport: str, line: str, credential
                 "agent": {"Authorization": f"Bearer {AGENT}"},
                 "cookie": {"Cookie": f"other=value; looper_operator_{port}={TOKEN}"},
                 "other_port": {"Cookie": f"looper_operator_{port + 1}={TOKEN}"},
-                "agent_and_cookie": {
-                    "Authorization": f"Bearer {AGENT}", "Cookie": f"looper_operator_{port}={TOKEN}",
-                },
+                "session": session,
+                "agent_and_session": {"Authorization": f"Bearer {AGENT}", **session},
                 "mixed_case_bearer": {"Authorization": f"bEaReR {TOKEN}"},
             }
             body = '{"prompt": "changed"}' if line.startswith("PUT ") else ""
@@ -185,25 +186,245 @@ except urllib.error.HTTPError as error:
     asyncio.run(run())
 
 
-def _assert_cookie(headers: dict[str, str], port: int, *, referrer: str = "same-origin") -> None:
-    cookie, *attributes = headers["set-cookie"].split("; ")
-    assert cookie == f"looper_operator_{port}={TOKEN}"
-    assert set(attributes) == {"Path=/", "HttpOnly", "SameSite=Strict"}
-    assert headers["cache-control"] == "no-store"
-    assert headers["referrer-policy"] == referrer
+def _assert_signed_out(headers: dict[str, str], body: str, port: int) -> None:
+    assert "<html>dashboard</html>" not in body and "looper dashboard" in body
+    assert f"looper_session_{port}=" not in headers.get("set-cookie", "")
+    assert TOKEN not in body and TOKEN not in json.dumps(headers)
 
 
-@pytest.mark.parametrize("path", ["/", "/index.html", "/tasks/task-1"])
-def test_page_navigation_signs_in(tmp_path: Path, transport: str, path: str) -> None:
+async def _link(server: AgentHTTPServer, headers: dict[str, str] | None = None, *, method: str = "POST"
+                ) -> tuple[int, dict[str, str], str]:
+    return await _send(server, f"{method} /api/sign_in_link",
+                       {"Authorization": f"Bearer {TOKEN}"} if headers is None else headers)
+
+
+def link_session(server: AgentHTTPServer) -> dict[str, str]:
+    """The cookie header of a session like the one a sign-in link makes, without the exchange."""
+    session_id = server._sessions.create("operator", operator_auth.LINK_SESSION)
+    return {"Cookie": f"{server._session_cookie_name()}={session_id}"}
+
+
+async def _path(server: AgentHTTPServer) -> str:
+    status, _, body = await _link(server)
+    assert status == 200, body
+    return json.loads(body)["path"]
+
+
+async def _sign_in(server: AgentHTTPServer) -> dict[str, str]:
+    """The cookie header of a browser that followed a sign-in link."""
+    status, headers, _ = await _send(server, f"GET {await _path(server)}")
+    assert status == 200
+    return {"Cookie": next(line for line in headers["set-cookie"].splitlines()
+                           if line.startswith("looper_session_")).split(";", 1)[0]}
+
+
+@pytest.mark.parametrize("path", ["/", "/index.html", "/tasks/task-1", "/login"])
+@pytest.mark.parametrize("headers", [{}, NAVIGATE])
+def test_a_page_load_without_a_session_gets_the_login_page(tmp_path: Path, transport: str, path: str,
+                                                          headers: dict[str, str]) -> None:
     async def run() -> None:
         async with _login_server(tmp_path, transport) as server:
-            port = server._port
-            status, headers, body = await _send(server, f"GET {path}", NAVIGATE)
+            status, response, body = await _send(server, f"GET {path}", headers)
             assert status == 200
-            assert "dashboard" in body
-            _assert_cookie(headers, port)
+            _assert_signed_out(response, body, server._port)
+            assert "set-cookie" not in response
+            _policies(response)
 
     asyncio.run(run())
+
+
+def test_a_sign_in_link_signs_a_local_browser_in_once(tmp_path: Path, transport: str,
+                                                      caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("DEBUG")
+
+    async def run() -> str:
+        async with _login_server(tmp_path, transport) as server:
+            status, headers, body = await _link(server)
+            assert status == 200 and headers["cache-control"] == "no-store"
+            answer = json.loads(body)
+            assert set(answer) == {"path", "expires_in"} and answer["expires_in"] == 60
+            path = answer["path"]
+            assert path.startswith("/login?code=") and TOKEN not in path
+            status, headers, body = await _send(server, f"GET {path}", NAVIGATE)
+            assert status == 200
+            _policies(headers)
+            # A page of this server moves on, so the browser sends the SameSite=Strict cookie whoever opened the link.
+            assert '<meta http-equiv="refresh" content="0;url=/">' in body
+            cookie, *attributes = headers["set-cookie"].split("; ")
+            name, value = cookie.split("=", 1)
+            assert name == f"looper_session_{server._port}"
+            assert set(attributes) == {"Path=/", "HttpOnly", "SameSite=Strict", "Max-Age=604800"}
+            assert value != TOKEN and TOKEN not in json.dumps(headers) + body
+            assert path.split("=", 1)[1] != value
+            session = {"Cookie": cookie}
+            assert (await _send(server, "GET /api/nothing-here", session))[0] == 404
+            status, headers, body = await _send(server, "GET /", session)
+            assert status == 200 and "<html>dashboard</html>" in body and "set-cookie" not in headers
+            assert headers["cache-control"] == "no-store"
+            status, headers, _ = await _send(server, "GET /login", session)
+            assert status == 303 and headers["location"] == "/"
+            # Used up.
+            status, headers, body = await _send(server, f"GET {path}", NAVIGATE)
+            assert status == 401 and "set-cookie" not in headers
+            assert "expired or was already used" in body
+            # A browser already signed in just goes on.
+            status, headers, _ = await _send(server, f"GET {path}", session)
+            assert status == 303 and headers["location"] == "/" and "set-cookie" not in headers
+            return path.split("=", 1)[1]
+
+    code = asyncio.run(run())
+    assert code not in caplog.text and TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["expired", "unknown", "token", "password_set", "restart"])
+def test_a_sign_in_link_stops_working(tmp_path: Path, transport: str, kind: str) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            now = [1.0]
+            server._sign_in_codes = operator_auth.SignInCodes(clock=lambda: now[0])
+            path = await _path(server)
+            if kind == "expired":
+                now[0] += 60
+            elif kind in ("unknown", "token"):
+                path = "/login?code=" + {"unknown": "x" * 43, "token": TOKEN}[kind]
+            elif kind == "password_set":
+                server._revoke_sign_ins()
+            else:
+                server._sign_in_codes = operator_auth.SignInCodes()
+            status, headers, body = await _send(server, f"GET {path}", NAVIGATE)
+            assert status == 401 and "set-cookie" not in headers
+            _assert_signed_out(headers, body, server._port)
+
+    asyncio.run(run())
+
+
+def test_a_sign_in_link_works_until_it_expires(tmp_path: Path, transport: str) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            now = [1.0]
+            server._sign_in_codes = operator_auth.SignInCodes(clock=lambda: now[0])
+            path = await _path(server)
+            now[0] += 59.9
+            assert "set-cookie" in (await _send(server, f"GET {path}"))[1]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["forwarded", "x_forwarded_for", "host", "peer"])
+def test_only_a_direct_local_request_uses_a_sign_in_link(tmp_path: Path, kind: str) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, "memory") as server:
+            server._host = "0.0.0.0"
+            path = await _path(server)
+            headers = {"forwarded": {"Forwarded": "for=10.0.0.8"},
+                       "x_forwarded_for": {"X-Forwarded-For": "10.0.0.8"},
+                       "host": {"Host": "10.0.0.5:1234"}, "peer": {}}[kind]
+            peer = "10.0.0.5" if kind == "peer" else "127.0.0.1"
+            status, response, body = await _send(server, f"GET {path}", headers, peer=peer)
+            assert status == 401 and "set-cookie" not in response
+            _assert_signed_out(response, body, server._port)
+            # Neither can such a request ask for one.
+            status, _, body = await _send(server, "POST /api/sign_in_link",
+                                          {"Authorization": f"Bearer {TOKEN}", **headers}, peer=peer)
+            assert status == 403 and "code=" not in body
+            # The refusal did not use the link up.
+            assert "set-cookie" in (await _send(server, f"GET {path}"))[1]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("credential", "method", "expected"), [
+    ("none", "POST", 401), ("wrong", "POST", 401), ("agent", "POST", 401), ("cookie", "POST", 401),
+    ("memory", "POST", 401), ("session", "POST", 403), ("operator", "GET", 405), ("operator", "POST", 200),
+])
+def test_only_the_operator_token_asks_for_a_sign_in_link(tmp_path: Path, transport: str, credential: str,
+                                                        method: str, expected: int) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            headers = {"none": {}, "wrong": {"Authorization": "Bearer wrong"},
+                       "agent": {"Authorization": f"Bearer {AGENT}"},
+                       "cookie": {"Cookie": f"looper_operator_{server._port}={TOKEN}"},
+                       "memory": {"Authorization": f"Bearer {operator_auth.retrieval_token(TOKEN)}"},
+                       "operator": {"Authorization": f"Bearer {TOKEN}"},
+                       "session": await _sign_in(server) if credential == "session" else {}}[credential]
+            status, _, body = await _link(server, headers, method=method)
+            assert status == expected
+            assert ("code=" in body) is (expected == 200)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("path", ["/", "/login"])
+def test_a_token_cookie_opens_no_page_and_is_removed(tmp_path: Path, transport: str, path: str) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            name = f"looper_operator_{server._port}"
+            status, headers, body = await _send(server, f"GET {path}", {**NAVIGATE, "Cookie": f"{name}={TOKEN}"})
+            assert status == 200
+            _assert_signed_out(headers, body, server._port)
+            assert headers["set-cookie"] == f"{name}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+            status, headers, _ = await _send(server, f"GET {await _path(server)}", {"Cookie": f"{name}={TOKEN}"})
+            assert f"{name}=; Path=/; Max-Age=0" in headers["set-cookie"]
+
+    asyncio.run(run())
+
+
+def test_a_sign_in_link_session_ends_by_expiry_and_sign_out(tmp_path: Path, transport: str) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            now = [1.0]
+            server._sessions = operator_auth.Sessions(clock=lambda: now[0])
+            session = await _sign_in(server)
+            now[0] += 604800
+            assert (await _send(server, "GET /api/nothing-here", session))[0] == 401
+            session = await _sign_in(server)
+            # A dashboard behind an https address still signs this machine's http page out.
+            server._dashboard_url = "https://dashboard.example"
+            status, _, _ = await _send(server, "POST /logout", {
+                **session, "Origin": f"http://127.0.0.1:{server._port}"})
+            assert status == 303
+            assert (await _send(server, "GET /api/nothing-here", session))[0] == 401
+
+    asyncio.run(run())
+
+
+def test_a_forwarded_sign_out_needs_the_dashboards_scheme(tmp_path: Path, transport: str) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            session = await _sign_in(server)
+            server._dashboard_url = "https://dashboard.example"
+            status, _, _ = await _send(server, "POST /logout", {
+                **session, "Origin": f"http://127.0.0.1:{server._port}", "X-Forwarded-For": "10.0.0.8"})
+            assert status == 403
+            assert (await _send(server, "GET /api/nothing-here", session))[0] == 404
+
+    asyncio.run(run())
+
+
+def test_setting_a_password_through_the_api_ends_sign_ins(tmp_path: Path, transport: str) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            session = await _sign_in(server)
+            path = await _path(server)
+            status, _, body = await _send(server, "POST /api/v1/auth/set_password",
+                                          {"Authorization": f"Bearer {TOKEN}"}, '{"password": "synthetic-password"}')
+            assert status == 200, body
+            assert (await _send(server, "GET /api/nothing-here", session))[0] == 401
+            assert (await _send(server, f"GET {path}"))[0] == 401
+
+    asyncio.run(run())
+
+
+def test_sign_in_codes_are_single_use_expire_and_are_capped() -> None:
+    now = [0.0]
+    codes = operator_auth.SignInCodes(clock=lambda: now[0])
+    first = codes.create()
+    assert codes.redeem(first) and not codes.redeem(first)
+    made = [codes.create() for _ in range(21)]
+    assert len(set(made)) == 21 and not codes.redeem(made[0])
+    assert codes.redeem(made[1])
+    now[0] = 60.0
+    assert not codes.redeem(made[2])
 
 
 def test_a_socket_carries_the_same_exchange(tmp_path: Path) -> None:
@@ -214,8 +435,11 @@ def test_a_socket_carries_the_same_exchange(tmp_path: Path) -> None:
             status, _, _ = await _send(server, "GET /api/nothing-here", {"Authorization": f"Bearer {TOKEN}"})
             assert status == 404
             status, headers, body = await _send(server, "GET /", NAVIGATE)
-            assert status == 200 and "dashboard" in body
-            _assert_cookie(headers, server._port)
+            assert status == 200
+            _assert_signed_out(headers, body, server._port)
+            session = await _sign_in(server)
+            status, _, body = await _send(server, "GET /", session)
+            assert status == 200 and "dashboard</html>" in body
 
     asyncio.run(run())
 
@@ -251,9 +475,9 @@ def test_other_requests_do_not_sign_in(tmp_path: Path, transport: str, path: str
         ("127.0.0.1:18834", None, False),
     ],
 )
-def test_sign_in_requires_loopback_host_and_peer(host: str, peer: str | None, expected: bool) -> None:
+def test_a_direct_local_request_has_a_loopback_host_and_peer(host: str, peer: str | None, expected: bool) -> None:
     headers = {"host": host, **{k.lower(): v for k, v in NAVIGATE.items()}}
-    assert operator_auth.signs_in(headers, peer_host=peer) is expected
+    assert operator_auth.direct_loopback(headers, peer_host=peer) is expected
 
 
 class MemoryWriter:
@@ -263,8 +487,10 @@ class MemoryWriter:
     def write(self, data: bytes) -> None:
         self.data.extend(data)
 
+    peer = "127.0.0.1"
+
     def get_extra_info(self, name: str) -> tuple[str, int]:
-        return ("127.0.0.1", 12345)
+        return (self.peer, 12345)
 
     def close(self) -> None:
         pass
@@ -302,8 +528,8 @@ async def _login_server(tmp_path: Path, transport: str) -> AsyncIterator[AgentHT
             await server.stop()
 
 
-async def _send(server: AgentHTTPServer, line: str, headers: dict[str, str] | None = None, body: str = ""
-                ) -> tuple[int, dict[str, str], str]:
+async def _send(server: AgentHTTPServer, line: str, headers: dict[str, str] | None = None, body: str = "", *,
+                peer: str = "127.0.0.1") -> tuple[int, dict[str, str], str]:
     request = _request(server._port, line, headers, body)
     if server._server is not None:
         return await _exchange(server._port, request)
@@ -311,6 +537,7 @@ async def _send(server: AgentHTTPServer, line: str, headers: dict[str, str] | No
     reader.feed_data(request.encode())
     reader.feed_eof()
     writer = MemoryWriter()
+    writer.peer = peer
     await server._handle_connection(reader, writer)
     head, _, body = writer.data.decode().partition("\r\n\r\n")
     lines = head.split("\r\n")
@@ -905,7 +1132,7 @@ def test_logout_ends_session_and_clears_both_cookies(tmp_path: Path, transport: 
     asyncio.run(run())
 
 
-def test_status_says_only_a_password_session_can_sign_out(tmp_path: Path, transport: str) -> None:
+def test_status_says_only_a_signed_in_browser_can_sign_out(tmp_path: Path, transport: str) -> None:
     operator_auth.set_password(tmp_path, USER, PASSWORD)
 
     async def run() -> None:
@@ -915,11 +1142,12 @@ def test_status_says_only_a_password_session_can_sign_out(tmp_path: Path, transp
                 "channel": "web", "healthy": True, "active_sse_streams": 0})
             _, headers, _ = await _password_login(server)
             session = headers["set-cookie"].split(";", 1)[0]
-            token = f"{operator_auth.cookie_name(server._port)}={TOKEN}"
+            token = f"{operator_auth.token_cookie_name(server._port)}={TOKEN}"
             cases = {"password session": ({"Cookie": session}, True),
-                     "token cookie": ({"Cookie": token}, False),
+                     "link session": (await _sign_in(server), True),
+                     "token cookie": ({"Cookie": token, "Authorization": f"Bearer {TOKEN}"}, False),
                      "bearer token": ({"Authorization": f"Bearer {TOKEN}"}, False),
-                     "both cookies": ({"Cookie": f"{session}; {token}"}, False)}
+                     "both cookies": ({"Cookie": f"{session}; {token}"}, True)}
             for name, (credential, expected) in cases.items():
                 status, _, body = await _send(server, "POST /api/v1/system/status", credential, "{}")
                 assert status == 200 and json.loads(body)["result"]["can_sign_out"] is expected, name
@@ -1022,23 +1250,6 @@ def test_password_cache_reloads_on_change_and_refuses_symlink(tmp_path: Path, mo
     path.symlink_to(target)
     with pytest.raises(operator_auth.OperatorTokenError):
         server._password_record()
-
-
-def test_local_navigation_and_token_cookie_still_open_pages(tmp_path: Path, transport: str) -> None:
-    async def run() -> None:
-        async with _login_server(tmp_path, transport) as server:
-            for path in ("/", "/index.html", "/tasks/task-1"):
-                status, headers, body = await _send(server, f"GET {path}", NAVIGATE)
-                assert status == 200 and "dashboard" in body
-                _assert_cookie(headers, server._port)
-                status, _, body = await _send(server, f"GET {path}", {
-                    "Cookie": f"looper_operator_{server._port}={TOKEN}"})
-                assert status == 200 and "dashboard" in body
-            status, headers, _ = await _send(server, "GET /login", NAVIGATE)
-            assert status == 303 and headers["location"] == "/"
-            _assert_cookie(headers, server._port)
-            _policies(headers)
-    asyncio.run(run())
 
 
 def test_login_page_escapes_error(tmp_path: Path) -> None:
@@ -1230,7 +1441,7 @@ DASHBOARD_POLICY = (
 def test_dashboard_responses_restrict_remote_content(tmp_path: Path, transport: str, path: str) -> None:
     async def run() -> None:
         async with _login_server(tmp_path, transport) as server:
-            status, headers, _ = await _send(server, f"GET {path}", {"Authorization": f"Bearer {TOKEN}", **NAVIGATE})
+            status, headers, _ = await _send(server, f"GET {path}", await _sign_in(server))
             assert status == 200
             assert headers["content-security-policy"] == DASHBOARD_POLICY
             assert headers["referrer-policy"] == "same-origin"

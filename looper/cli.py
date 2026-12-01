@@ -46,6 +46,7 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("doctor", None): CommandScope.REFUSE,
     ("auth", "set-password"): CommandScope.REFUSE,
     ("auth", "clear-password"): CommandScope.REFUSE,
+    ("dashboard", None): CommandScope.REFUSE,
     ("config", "init-ops"): CommandScope.REFUSE,
     ("service", "install"): CommandScope.REFUSE,
     ("service", "probe"): CommandScope.REFUSE,
@@ -155,6 +156,14 @@ def build_parser() -> argparse.ArgumentParser:
                                              help="Remove the browser sign-in password.")
     for command in (set_password, clear_password):
         command.add_argument("--runtime-root", help="Override the default ~/.looper state directory.")
+    dashboard = commands.add_parser(
+        "dashboard", allow_abbrev=False, help="Open the dashboard in this machine's browser, signed in.",
+        description="Ask the running server for a one-time sign-in link and open it in the browser. The link works "
+                    "once and expires after a minute; the session it makes lasts 7 days, or until the server "
+                    "restarts or you sign out.")
+    dashboard.add_argument("--print", action="store_true", dest="print_link",
+                           help="Print the link instead of opening a browser.")
+    dashboard.add_argument("--runtime-root", help="Override the default ~/.looper state directory.")
     doctor = commands.add_parser(
         "doctor",
         allow_abbrev=False,
@@ -545,6 +554,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"warning: {warning}", file=sys.stderr)
         return (auth_commands.set_password(root, args.user) if args.auth_command == "set-password"
                 else auth_commands.clear_password(root))
+    if args.command == "dashboard":
+        if os.environ.get(child_env.AGENT_RUN_ENV):
+            print("error: looper dashboard is the operator's own; run it in your own terminal", file=sys.stderr)
+            return 4
+        from .agents import dashboard_commands
+        from .ops_config import runtime_root
+
+        root, warning = runtime_root(args.runtime_root)
+        if warning:
+            print(f"warning: {warning}", file=sys.stderr)
+        return dashboard_commands.run(root, show=args.print_link)
     if args.command == "doctor":
         from .agents.self_check import doctor
 

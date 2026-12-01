@@ -6,7 +6,7 @@ from looper import components
 from looper.agents import api_v1
 from looper.db import api_clients
 from tests.test_api_v1_auth import CLIENT, CLIENT_TOKEN, _bearer, _send, _send_raw, _serving
-from tests.test_operator_auth import TOKEN
+from tests.test_operator_auth import TOKEN, link_session
 
 
 def test_components_require_operator_and_preserve_loaded_snapshot(tmp_path, monkeypatch):
@@ -60,8 +60,7 @@ def test_components_require_operator_and_preserve_loaded_snapshot(tmp_path, monk
             assert updated["result"]["verification"]["web"] != result["verification"]["web"]
             for key in ("version", "loaded_at", "adoption"):
                 assert updated["result"][key] == result[key]
-            status, _, body = await _send_raw(server, "GET /", {
-                "Cookie": f"looper_operator_{server._port}={TOKEN}"})
+            status, _, body = await _send_raw(server, "GET /", link_session(server))
             assert status == 200 and body == "<html>new dashboard</html>"
 
     asyncio.run(run())
