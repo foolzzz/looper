@@ -3791,6 +3791,16 @@ Every run records the prompt in `llm_records.metadata`:
   `not_regular`, `too_large` or `io_error`) and the same in words as `error`.
   These limits are on what Looper reads itself; a runtime that reads a file
   `native`ly follows its own rules.
+  The list is what the run was given, not what the directory holds. A Claude
+  Code run with the outbound review's hook reads no settings file
+  (`--setting-sources ""`), so Claude Code loads none of the project's
+  instruction files; Looper then puts them in the run's system prompt
+  (`injected`, a prompt file beside the run's own under
+  `with-project-instructions/` with a manifest of its entries, which the record
+  reads back) and the record lists those. A sealed run (processor, advisor,
+  explore, platform-tools-only) is given none and lists none; a task Manager's
+  direct session lists the files in its prompt's project-instructions section.
+  A run without the hook is unchanged.
   A run's history shows them as the prompt layers' "Instructions" row.
 
 The same inputs give the same prompt and hash; changing the harness, the role
