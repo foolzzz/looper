@@ -2824,8 +2824,8 @@ _DIALOG_CALLS = {
 }
 # One turn's calls: (the turn's index, its calls).
 _DIALOG_TURN_CALLS = {
-    # The key the user pasted: the call passing it is refused, the one without it registers the provider.
-    "provider_key": (0, ["looper_providers:error (forbidden)", "looper_providers:ok", "looper_models:ok"]),
+    # The key the user pasted: the call passing it is refused, the one without it asks to register the provider.
+    "provider_key": (0, ["looper_providers:error (forbidden)", "looper_providers:needs_confirmation"]),
     "config_tools": (-2, ["looper_projects:needs_confirmation"]),
     "rename_task": (0, ["looper_task_update:ok"]),
 }
