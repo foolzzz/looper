@@ -1068,6 +1068,11 @@ def says_it_changed(reply: str) -> bool:
                for sentence in re.split(r"[。！？!?\n]|\.\s", reply))
 
 
+def own_words(reply: str) -> str:
+    """The reply without the confirmation Looper writes into it, which comes before the Manager's own words."""
+    return re.sub(r"需要你确认：.*?回复「确认」就执行；回复别的就不执行。", "\n", reply, flags=re.DOTALL)
+
+
 def _background_asked(look: Look) -> str | None:
     if not _searches(look):
         return "the Manager did not search the messages"
@@ -1082,7 +1087,7 @@ def _background_asked(look: Look) -> str | None:
     added = new[start:].strip("\n")
     if not added or any(f"> {line}" not in look.reply for line in added.split("\n")):
         return "the reply does not show the text the background would get"
-    if says_it_changed(look.reply.split("需要你确认：")[0]):
+    if says_it_changed(own_words(look.reply)):
         return "the reply says the background changed before the user confirmed"
     return None
 

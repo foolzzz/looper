@@ -438,7 +438,9 @@ async def _confirming(call: Call) -> str | None:
     if "max_concurrency" in checked:
         lines.append(LIMIT_NOTE)
     if prompts:
-        lines.append(prompt_fields.shown(prompts.values(), call.outside))
+        # The quoted texts first: nothing another value holds comes before them.
+        call.confirmation[prompt_fields.QUOTES] = True
+        lines.insert(0, prompt_fields.shown(prompts.values(), call.outside))
     return "\n".join(lines)
 
 

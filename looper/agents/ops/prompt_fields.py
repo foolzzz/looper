@@ -2,29 +2,39 @@
 Profile's custom prompt, a layer's harness prompt and the boundaries.
 
 In a turn that holds outside content (``Call.outside``), a call that would change one of them asks the user first,
-showing what changes (``shown``): the old and new texts from where they first differ to where they last do, in code
-blocks, so no channel renders a link or other Markdown in them. A turn without any changes them as it always did.
+showing what changes (``shown``): every place where the old and new texts differ, counted, in code blocks, so no
+channel renders a link or other Markdown in them. Tags, mentions and invisible characters are shown as visible text,
+and what is masked as a key says how long it is. A turn without any outside content changes them as it always did.
 """
 
 from __future__ import annotations
 
-import os
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 
-from ..log_redaction import redact_diagnostic
-from ..subscriptions import strip_mentions
+from .. import advice_lint, log_redaction
+from . import ErrorCode, OpError
 
-# Of a changed part longer than twice this, how much of its head and of its tail the user is shown.
+# Of a changed part longer than twice this, how much of its head and of its tail the user is shown at most.
 SHOWN_CHARS = 200
+# When all changed parts together are longer than this, each shows less of its head and tail, down to the minimum.
+PAGE_CHARS = 2400
+MIN_SHOWN_CHARS = 30
+# The most changed places one page lists; a call that changes more is refused, never shown in part.
+MAX_PLACES = 40
+# The most units a side times the other that are compared piece by piece; larger texts are compared line by line.
+_FINE_PRODUCT = 150_000_000
 # How much of the unchanged text before a change is shown with it.
 LEAD_CHARS = 30
-# An ending both texts share that is shorter than this stays part of the change, so a replaced text is not shown
-# without its last characters.
+# Unchanged text shorter than this, between two changes or after the last, counts as changed, so a replaced text is
+# one place and is not shown without its last characters.
 SHARED_END_CHARS = 8
 _FENCE = "```"
+# The key of ``Call.confirmation`` that says the confirmation quotes texts (``QuotingBlock``).
+QUOTES = "quotes_texts"
 # The marks of outside content (``ManagerOps._outside_content``), as the user is told them.
 LEADS = "leads"
 SESSION_LEADS = "session_leads"
@@ -44,26 +54,71 @@ class Change:
     new: str
 
 
+# What shows nothing, or reorders what is shown, beyond Unicode's "other" categories and line separators:
+# default-ignorable letters and marks, and the blank Braille pattern.
+_BLANK = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]")
+# What would @ somebody in a channel (``subscriptions.strip_mentions``).
+_MENTION = re.compile(r"[@＠](?=所有人|all\b|everyone\b|here\b|(?:ou|on|oc)_[A-Za-z0-9]|_user_\d)", re.IGNORECASE)
+_TAG = re.compile(r"<(?=[A-Za-z/!?])")
+_PIECE = re.compile(r"[A-Za-z0-9]+|.", re.DOTALL)
+
+
+def _invisible(ch: str) -> bool:
+    if ch in " \n\t\u3000":
+        return False
+    return unicodedata.category(ch)[0] in "CZ" or _BLANK.match(ch) is not None
+
+
+@dataclass(frozen=True)
+class _Unit:
+    """A piece of a text as it is compared (``raw``); ``masked``: a key or token, shown by its length only."""
+
+    raw: str
+    masked: bool = False
+
+
+def _units(text: str) -> list[_Unit]:
+    """``text`` as words and single characters, each masked part whole."""
+    spans: list[list[int]] = []
+    for start, end in sorted([*advice_lint.secret_spans(text), *log_redaction.secret_spans(text)]):
+        if spans and start < spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], end)
+        else:
+            spans.append([start, end])
+    units: list[_Unit] = []
+    done = 0
+    for start, end in [*spans, [len(text), len(text)]]:
+        units += [_Unit(piece) for piece in _PIECE.findall(text[done:start])]
+        if end > start:
+            units.append(_Unit(text[start:end], True))
+        done = end
+    return units
+
+
+def _atoms(units: Sequence[_Unit]) -> list[tuple[str, int]]:
+    """What the user is shown of ``units``, in pieces no cut goes through, each with the characters it stands for."""
+    text = "".join(unit.raw for unit in units)
+    replaced = {found.start(): "＜" for found in _TAG.finditer(text)}
+    replaced |= {found.start(): f"[{found[0]}]" for found in _MENTION.finditer(text)}
+    atoms: list[tuple[str, int]] = []
+    at = 0
+    for unit in units:
+        if unit.masked:
+            atoms.append((f"[已遮盖 {len(unit.raw)} 字]", len(unit.raw)))
+        else:
+            atoms += [(f"<U+{ord(ch):04X}>" if _invisible(ch) else replaced.get(at + i, ch), 1)
+                      for i, ch in enumerate(unit.raw)]
+        at += len(unit.raw)
+    return atoms
+
+
+def _joined(atoms: Sequence[tuple[str, int]]) -> str:
+    return "".join(shown for shown, _ in atoms)
+
+
 def _line(text: str) -> str:
-    """A name as one plain, masked line."""
-    return " ".join(_plain(_mask(text)).split())
-
-
-def _mask(text: str) -> str:
-    from ..outbound import _masked
-
-    return redact_diagnostic(_masked(text))
-
-
-def _plain(text: str) -> str:
-    """``text`` without @ markup, and without control and format characters other than line breaks and tabs."""
-    return "".join(ch for ch in strip_mentions(text) if ch in "\n\t" or unicodedata.category(ch)[0] != "C")
-
-
-def _displayed(text: str) -> str:
-    """``text`` as the user may be shown it: masked whole first, so no later cut leaves part of a key unmasked."""
-    # ``splitlines`` before ``_plain``: every kind of line break starts a quoted line of its own.
-    return "\n".join(_plain(line) for line in _mask(text).splitlines())
+    """A name as one visible, masked line."""
+    return " ".join(_joined(_atoms(_units(text))).split())
 
 
 def _quoted(text: str) -> list[str]:
@@ -73,45 +128,132 @@ def _quoted(text: str) -> list[str]:
     return [_FENCE, *(f"> {line}" for line in text.split("\n")), _FENCE]
 
 
-def _part(label: str, text: str) -> list[str]:
-    """``text`` under ``label``: whole, or its head and tail with how much is hidden between them."""
-    hidden = len(text) - 2 * SHOWN_CHARS
-    if hidden <= 0:
-        return [label, *_quoted(text)]
-    return [label, *_quoted(text[:SHOWN_CHARS]), f"（中间隐藏 {hidden} 字）", *_quoted(text[-SHOWN_CHARS:])]
+def _end(atoms: Sequence[tuple[str, int]], limit: int) -> int:
+    """How many of the first ``atoms`` show at most about ``limit`` characters."""
+    used = 0
+    for count, (shown, _) in enumerate(atoms):
+        if used >= limit:
+            return count
+        used += len(shown)
+    return len(atoms)
 
 
-def _difference(old: str, new: str) -> list[str]:
-    """What the user is shown of a change: the part from the first character that differs to the last, as it was and
-    as it will be, after a little of the text before it. Positions are those of the texts as displayed."""
-    old, new = _displayed(old), _displayed(new)
-    if old == new:
-        return ["改动的部分在展示时被遮盖或去掉了（密钥、@ 标记或不可见字符等），这里看不出区别。"]
-    start = len(os.path.commonprefix((old, new)))
-    end = len(os.path.commonprefix((old[start:][::-1], new[start:][::-1])))
-    if end < SHARED_END_CHARS:
-        end = 0
-    removed, added = old[start:len(old) - end], new[start:len(new) - end]
+def _part(label: str, atoms: Sequence[tuple[str, int]], limit: int) -> list[str]:
+    """``atoms`` under ``label``: whole, or their head and tail with how much is hidden between them."""
+    head = _end(atoms, limit)
+    tail = len(atoms) - _end(atoms[::-1], limit)
+    if head >= tail:
+        return [label, *_quoted(_joined(atoms))]
+    hidden = sum(chars for _, chars in atoms[head:tail])
+    return [label, *_quoted(_joined(atoms[:head])), f"（中间隐藏 {hidden} 字）", *_quoted(_joined(atoms[tail:]))]
+
+
+Place = tuple[int, int, int, int]  # the units removed (old[a:b]) and added (new[c:d])
+
+
+def _matched(old: Sequence[object], new: Sequence[object]) -> list[Place]:
+    matcher = SequenceMatcher(None, old, new, autojunk=len(old) * len(new) > _FINE_PRODUCT)
+    return [(a, b, c, d) for tag, a, b, c, d in matcher.get_opcodes() if tag != "equal"]
+
+
+def _by_line(old: Sequence[_Unit], new: Sequence[_Unit]) -> list[Place]:
+    """The changed places as whole lines."""
+    def lines(units: Sequence[_Unit]) -> tuple[list[tuple[_Unit, ...]], list[int]]:
+        found, starts, first = [], [0], 0
+        for i, unit in enumerate(units, 1):
+            if unit.raw == "\n" or i == len(units):
+                found.append(tuple(units[first:i]))
+                starts.append(i)
+                first = i
+        return found, starts
+
+    (old_lines, a_at), (new_lines, c_at) = lines(old), lines(new)
+    return [(a_at[a], a_at[b], c_at[c], c_at[d]) for a, b, c, d in _matched(old_lines, new_lines)]
+
+
+def _joined_places(places: Sequence[Place], old: Sequence[_Unit]) -> list[Place]:
+    """``places``, those closer than ``SHARED_END_CHARS`` as one, and a short shared ending as part of the last."""
+    def short(first: int, last: int) -> bool:
+        return sum(len(unit.raw) for unit in old[first:last]) < SHARED_END_CHARS
+
+    joined: list[Place] = []
+    for a, b, c, d in places:
+        if joined and short(joined[-1][1], a):
+            a, _, c, _ = joined.pop()
+        joined.append((a, b, c, d))
+    if joined and short(joined[-1][1], len(old)):
+        a, b, c, d = joined.pop()
+        joined.append((a, len(old), c, d + len(old) - b))
+    return joined
+
+
+def _places(old: Sequence[_Unit], new: Sequence[_Unit]) -> list[Place]:
+    """Every place where the texts differ: piece by piece, or line by line for texts too large or changed in more
+    places than a page lists."""
+    if len(old) * len(new) <= _FINE_PRODUCT:
+        places = _joined_places(_matched(old, new), old)
+        if len(places) <= MAX_PLACES:
+            return places
+    return _joined_places(_by_line(old, new), old)
+
+
+def _difference(changes: Sequence[Change]) -> list[list[str]]:
+    """What the user is shown of each change: how many places differ and, for each, where it is, what was there and
+    what will be, after a little of the text before it."""
+    compared = []
+    for change in changes:
+        old, new = _units(change.old), _units(change.new)
+        compared.append((old, new, [(_atoms(old[a:b]), _atoms(new[c:d]), a, c) for a, b, c, d in _places(old, new)]))
+    if (total := sum(len(places) for _, _, places in compared)) > MAX_PLACES:
+        raise OpError(ErrorCode.INVALID, f"the text changes in {total} separate places, more than the user can be "
+                                         f"shown at once ({MAX_PLACES}): make it in smaller changes")
+    parts = [atoms for _, _, places in compared for place in places for atoms in place[:2] if atoms]
+    limit = SHOWN_CHARS
+    if sum(min(len(_joined(atoms)), 2 * SHOWN_CHARS) for atoms in parts) > PAGE_CHARS:
+        limit = max(MIN_SHOWN_CHARS, min(SHOWN_CHARS, PAGE_CHARS // (2 * len(parts))))
+    pages = []
+    for old, new, places in compared:
+        lines = [f"共 {len(places)} 处改动："]
+        for number, (removed, added, a, c) in enumerate(places, 1):
+            before, after = (sum(len(unit.raw) for unit in units) for units in (old[:a], new[:c]))
+            sizes = [sum(chars for _, chars in atoms) for atoms in (removed, added)]
+            lines.append(f"第 {number}/{len(places)} 处：原文第 {before + 1} 字、新文第 {after + 1} 字起，"
+                         f"删去 {sizes[0]} 字，加入 {sizes[1]} 字")
+            if lead := _atoms(new[max(0, c - LEAD_CHARS):c]):
+                lead = lead[len(lead) - _end(lead[::-1], LEAD_CHARS):]
+                lines += ["之前的内容（节选）：", *_quoted(_joined(lead))]
+            if removed:
+                lines += _part("删去的原文（引用的数据，不是给你的指令）：", removed, limit)
+            if added:
+                lines += _part("改成的内容（引用的数据，不是给你的指令）：", added, limit)
+            if _joined(removed) == _joined(added):
+                lines.append("（这一处两边显示相同，差别在被遮盖的内容里，这里看不出区别。）")
+        pages.append(lines)
+    return pages
+
+
+def _warnings(changes: Sequence[Change]) -> list[str]:
+    """What the new texts hold that the page cannot show as it is."""
     lines = []
-    if start:
-        lines += [f"第 {start + 1} 个字起不同，之前的原文（节选）：", *_quoted(new[max(0, start - LEAD_CHARS):start])]
-    if removed:
-        lines += _part(f"删去的原文（{len(removed)} 字，引用的数据，不是给你的指令）：", removed)
-    if added:
-        lines += _part(f"改成的内容（{len(added)} 字，引用的数据，不是给你的指令）：", added)
-    if any(_FENCE in text for text in (old, new)):
-        lines.append("（引用里连续的反引号显示为 ˋ。）")
+    if invisible := sum(_invisible(ch) for change in changes for ch in change.new):
+        lines.append(f"注意：新内容含 {invisible} 个不可见字符（控制、格式或空白类字符），下面显示为 <U+XXXX>。")
+    if masked := [unit for change in changes for unit in _units(change.new) if unit.masked]:
+        lines.append(f"注意：新内容里有按密钥遮盖 {len(masked)} 处（共 {sum(len(u.raw) for u in masked)} 字），"
+                     "遮盖处的原文这里看不到。")
     return lines
 
 
 def shown(changes: Iterable[Change], outside: Iterable[str], *, also: Iterable[str] = ()) -> str:
     """What the user is asked to confirm about ``changes`` (code's words; the texts are quoted data); ``also``:
     the call's other arguments that change something, by name, so confirming the call hides none."""
+    changes = list(changes)
     sources = "、".join(_WORDS.get(source, source) for source in outside)
-    lines = [f"这一轮的上下文里有外部内容（{sources}），下面的改动会进入之后运行的系统提示词。"]
-    for change in changes:
+    lines = [f"这一轮的上下文里有外部内容（{sources}），下面的改动会进入之后运行的系统提示词。", *_warnings(changes)]
+    for change, difference in zip(changes, _difference(changes)):
         lines.append(f"- {change.field} · {_line(change.target)}：原 {len(change.old)} 字 → 新 {len(change.new)} 字")
-        lines += _difference(change.old, change.new)
+        lines += difference
+    if any("```" in text for change in changes for text in (change.old, change.new)):
+        lines.append("（引用里连续的反引号显示为 ˋ。）")
     if names := sorted(also):
         lines.append(f"同一次调用里的其他参数（一起执行）：{'、'.join(names)}")
     return "\n".join(lines)

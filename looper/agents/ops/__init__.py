@@ -132,6 +132,12 @@ class TurnOrigin(str, Enum):
     TRIAGE = "triage"
 
 
+class QuotingBlock(str):
+    """A confirmation among ``Turn.blocks`` that quotes texts. The reply shows it before everything else, so that
+    nothing the model or another line leaves open (a code fence, an HTML block) changes how its quotes are
+    rendered."""
+
+
 @dataclass
 class Turn:
     """The Manager turn calls belong to: the message it answers and its chat, one Claude runs on its own, or a

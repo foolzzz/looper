@@ -266,6 +266,7 @@ async def _changing_background(call: Call) -> str | None:
         return None
     if project is not None:
         call.confirmation["project_id"] = project["id"]
+    call.confirmation[prompt_fields.QUOTES] = True
     target = f"{'项目' if project else '新项目'}「{name}」"
     return prompt_fields.shown([prompt_fields.Change("背景", target, old, new)], call.outside,
                                also=arguments.keys() - {"action", "project", "background"})
@@ -301,7 +302,8 @@ async def _confirming_project(call: Call) -> str | None:
     call.confirmation.update(project_id=project["id"], directory_version=change.version)
     if not change.schedules:
         return background
-    return "\n".join(part for part in (directory_change_impact(project, change, call.arguments), background) if part)
+    # The quoted texts first: nothing a command or a path holds comes before them.
+    return "\n".join(part for part in (background, directory_change_impact(project, change, call.arguments)) if part)
 
 
 # --- looper_agent_profiles and looper_providers ---
@@ -448,6 +450,7 @@ async def _changing_custom_prompt(call: Call) -> str | None:
         return None
     if profile is not None:
         call.confirmation["profile_id"] = profile["profile_id"]
+    call.confirmation[prompt_fields.QUOTES] = True
     target = f"{'Agent Profile' if profile else '新 Agent Profile'}「{name}」"
     return prompt_fields.shown([prompt_fields.Change("custom_prompt", target, old, new)], call.outside,
                                also=arguments.keys() - {"action", "profile", "custom_prompt"})

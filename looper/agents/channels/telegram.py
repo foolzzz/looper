@@ -615,6 +615,7 @@ class TelegramChannelAdapter(ChannelAdapter):
             receipt = await self._channel_outbox.send('send', chat, body, None, part_key, source)
             if formatted and receipt.result == PostOutcome.REJECTED:
                 body.pop('parse_mode')
+                formatted = False  # nor the rest: half of a message rendered as Markdown could hide what it quotes
                 receipt = await self._channel_outbox.send('send', chat, body, None, part_key, source,
                                                          replace_rejected=True)
             sent.extend(receipt.external_ids)

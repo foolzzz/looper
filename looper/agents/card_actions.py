@@ -73,6 +73,10 @@ class Button:
     style: str = "default"  # primary | default | danger
 
 
+# The longest text sent as a card when it must be shown whole (``holds``).
+CARD_CHARS = 3600
+
+
 @dataclass(frozen=True)
 class Card:
     """Code's text and its buttons; ``mention`` is the open_id a Lark group card @-mentions."""
@@ -463,6 +467,12 @@ def lark_answer(answer: Answer) -> dict[str, Any]:
     if answer.card is not None:
         response["card"] = {"type": "raw", "data": lark_card(answer.card)}
     return response
+
+
+def holds(text: str) -> bool:
+    """Whether every channel shows ``text`` whole as one card: Telegram cuts a card at 4000 characters, counted in
+    UTF-16 units, and its settled card adds a line."""
+    return len(text.encode("utf-16-le")) // 2 <= CARD_CHARS
 
 
 def telegram_markup(card: Card) -> Any:

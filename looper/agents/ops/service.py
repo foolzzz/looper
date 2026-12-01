@@ -69,7 +69,8 @@ from .. import session_routing, session_visibility, chat_scopes
 from ..reminders import reminders_on
 from ..tiers.manager_session import MAIN_SESSION, on_session_replaced
 from ..turn_context import SpeakerKind
-from . import API_CHANNEL, Audience, Call, ErrorCode, OpError, RestrictedTool, Risk, Tool, Turn, TurnState, check_arguments
+from . import (API_CHANNEL, Audience, Call, ErrorCode, OpError, QuotingBlock, RestrictedTool, Risk, Tool, Turn, TurnState,
+               check_arguments)
 from .concurrency import TOOLS as CONCURRENCY_TOOLS
 from . import intents_recognize, prompt_fields
 from . import ledger as ledger_tools
@@ -844,6 +845,8 @@ class ManagerOps:
                 return
             token = card_actions.new_token()
             buttons = bool(turn.sender) and card_actions.has_buttons(turn.channel_id)
+            if pending.confirmation.get(prompt_fields.QUOTES) and not card_actions.holds(pending.block):
+                buttons = False  # a channel would cut the card short: the whole page stays in the reply
             card = card_actions.Card(pending.block, (
                 card_actions.Button("确认", card_actions.value(token, "confirm"), "primary"),
                 card_actions.Button("取消", card_actions.value(token, "cancel"))) if buttons else ())
@@ -975,6 +978,8 @@ class ManagerOps:
             turn.blocks.remove(earlier.block)  # asked in this turn too: only the newest stands
             turn.cards[:] = [card for card in turn.cards if card.get("text") != earlier.block]
         block = f"需要你确认：\n{impact}\n回复「确认」就执行；回复别的就不执行。"
+        if confirmation.get(prompt_fields.QUOTES):
+            block = QuotingBlock(block)
         pending = _Pending(id=f"c-{uuid.uuid4().hex[:12]}", tool=tool, arguments=arguments, block=block,
                            asked_in=turn.message_id, at=self._clock(), confirmation=dict(confirmation),
                            asker=turn, impact=impact, session_key=session_key)
