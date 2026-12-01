@@ -21,7 +21,6 @@ looper/agents/channels/lark.py	LarkChannelAdapter._collect	0	plain-timeout
 looper/agents/channels/lark.py	LarkChannelAdapter._sender_name	0	plain-timeout
 looper/agents/channels/lark_bot.py	BotTransport.get_message	0	plain-timeout
 looper/agents/channels/lark_bot.py	BotTransport.get_message	1	plain-timeout
-looper/agents/channels/lark_cli.py	run	0	plain-timeout
 looper/agents/channels/lark_stream.py	stream_events.answer_card	0	stop-or-cancel-path
 looper/agents/channels/lark_stream.py	stream_events.ping	0	stop-or-cancel-path
 looper/agents/channels/lark_stream.py	stream_events.receive	0	stop-or-cancel-path
@@ -105,6 +104,7 @@ looper/agents/runtimes/runner/supervisor.py	RunnerSupervisor._restart_loop	0	pla
 looper/agents/runtimes/runner/turn.py	RunnerTurn.call_tool	0	stop-or-cancel-path
 looper/agents/schedule_gate.py	_end_tree	0	stop-or-cancel-path
 looper/agents/schedule_gate.py	run_gate	0	stop-or-cancel-path
+looper/agents/schedule_notify.py	Notifier.retry_due	0	stop-or-cancel-path
 looper/agents/single_run.py	run_once	0	stop-or-cancel-path
 looper/agents/source_service.py	SourceService._prune_collection_metadata	0	stop-or-cancel-path
 looper/agents/source_service.py	SourceService._launch_collect.perform	0	stop-or-cancel-path
