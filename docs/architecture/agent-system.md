@@ -986,8 +986,9 @@ counter visible in `manager_metrics.get` while work mode is enabled.
 
 #### Task Manager direct session: sandbox
 
-A direct session runs the model's Bash inside Claude Code's sandbox (macOS only for now: elsewhere
-it refuses with `sandbox_unavailable` and starts no process). The task directory is untrusted, so
+A direct session runs the model's Bash inside Claude Code's sandbox (macOS only for now: elsewhere,
+or where the self-check of the sandbox Looper's own git runs in fails, it refuses with
+`sandbox_unavailable` and starts no process). The task directory is untrusted, so
 the boundary is code, not configuration: `task_manager_sandbox` renders the `--settings` file and
 the launch flags, and no `tasks.conversations.*` field, environment variable or project file can loosen
 them.
@@ -1076,7 +1077,12 @@ them.
   task event whose conversation text the dashboard writes from its fields. The event is stored for the
   dashboard and is not part of the model's history. The task page shows the project's effective list
   read-only; editing is in the operations.
-- **Ref reports.** In an in-place direct session the model's Bash writes the real `.git`, so a turn
+- **Ref reports.** A repository the git directory check below refuses gets no
+  report: the turn is refused before it starts, or after it with no summary. For the three layouts that check
+  only warns about, the turn runs, its report is made as this item describes, and its reply ends with one
+  warning. What this item says about a symbolic ref or linked file the check refuses applies only to one placed
+  between the check and git's read.
+  In an in-place direct session the model's Bash writes the real `.git`, so a turn
   can move a branch, delete a tag or switch `HEAD`. `task_manager_refs` records `refs/heads`,
   `refs/tags` and `HEAD` before every turn in the running turn's memory (the sandbox cannot reach it;
   nothing else is listed, and packed refs, `gc` and reflogs show no change
@@ -1175,6 +1181,11 @@ them.
   repository is refused before the session starts (see Directory checks below).
   `ref_report` and the `refs_unreadable` notice carry the turn's `message_id`.
   Every git call goes through `git_safe`; the real-CLI rows are `tests/test_task_manager_refs_probe.py`.
+  A turn also gets the full walk for links in the git directory (above) before anything else runs in the directory
+  and again when it ends. A hit refuses the turn (`ref_symlink`; the other `ref_` reasons are refused as `workspace`), names
+  only the path inside `.git`, and lists it in the needs-you section `task_manager_refs` (one unresolved row per
+  task and path). After a turn, a hit keeps the reply and ends the turn as refused, with no turn summary and no
+  ref report; context maintenance is skipped for that turn.
 
 **Project instructions and editing.** A direct session's fixed instructions
 (`task_manager_brief.instructions`) say what its sandbox allows: Bash is its only built-in
@@ -1215,7 +1226,7 @@ task-branch check, so a turn either of them refuses does not use it up. The reas
 `budget_exhausted` (the 64 KiB total is already spent);
 the notice is a stored conversation event and never part of a model's input.
 
-Directory checks. A direct session starts only for an in-place task whose directory is the root of its own non-bare git repository. A worktree task (`workspace_mode` worktree), a linked worktree, or a submodule (`.git` is a file or a symlink) is refused with `worktree_unsupported`: v1 has no direct mode for a worktree task, and orchestrated mode is unchanged, so the commit-per-turn of worktree tasks (#1848) is not reached in direct mode. The operator's home is `workspace_is_home`. A system directory (`/`, or `/System`, `/Library`, `/usr`, `/bin`, `/sbin`, `/etc`, `/private/etc`, `/dev`, `/Applications`, `/cores`, and anything under those) is `workspace_in_system_dir`. A directory that is, or contains, trusted configuration (credentials, the operator's configuration, the Claude configuration directory, the runtime root, and the ops file) is `workspace_contains_trusted_config`. A subdirectory, a bare repository, or a directory that is not a git repository is `workspace_not_repo_root`. A directory that equals, contains, or is inside another live direct session is `workspace_overlaps_session`. Comparisons use the device and inode of the resolved directory, so two spellings of one directory are the same directory. One directory has one lock, `task-manager-locks/<device>-<inode>.lock` under the runtime root (the directory is mode 0700, the file mode 0600, and the file is never deleted). A second session that finds the lock held gets the same refusal and names the holder. The resident's stop releases the lock. After that lock is taken, still inside admission and before the resident starts, the directory that was opened by path must have the same device and inode as both the checked directory and the directory the lock was actually taken on, and the whole check, including the overlap check, runs again. So a parent directory and a child directory that both passed the earlier check cannot both start, and a directory renamed or replaced in between is refused with `workspace_unavailable` (`kind` `changed_after_check`). An OS error during the checks or the lock (the directory is gone, a permission or I/O error) is the same typed refusal. At `inspect`, a path with no repository (missing, a plain file, an empty directory) is `workspace_not_repo_root` / `not_git` (a subdirectory of a repository stays `subdirectory`, a bare repository `bare`); `not_a_directory` is used only when, at lock time, the directory is gone or no longer a directory, and `io_error` covers a symlink loop, a permission or I/O error, or a runtime root that cannot hold the lock directory), never a generic turn failure, and admission does not report started. The refusal result carries `kind` as a typed field. The checks and the lock run in a worker thread. The session is started from the path, so a same-user writer swapping the path or its `.git` from the identity comparison inside admission until the spawn is not detected (a documented residual risk, outside the v1 threat model). The lock is per runtime root and per exact directory: two Looper processes with different runtime roots, or a parent and a child directory across processes, are not serialized, and a machine-wide lock is not built. The runtime root must be on a local filesystem. The lock descriptor is close-on-exec. If the Looper process dies while the Claude process is still alive, the kernel releases the lock when the Looper process exits, which can be before that Claude process exits. That early release is accepted for v1. These checks run only while `tasks.conversations.manager_answers` is on, which defaults off.
+Directory checks. A direct session starts only for an in-place task whose directory is the root of its own non-bare git repository. A worktree task (`workspace_mode` worktree), a linked worktree, or a submodule (`.git` is a file or a symlink) is refused with `worktree_unsupported`: v1 has no direct mode for a worktree task, and orchestrated mode is unchanged, so the commit-per-turn of worktree tasks (#1848) is not reached in direct mode. The operator's home is `workspace_is_home`. A system directory (`/`, or `/System`, `/Library`, `/usr`, `/bin`, `/sbin`, `/etc`, `/private/etc`, `/dev`, `/Applications`, `/cores`, and anything under those) is `workspace_in_system_dir`. A directory that is, or contains, trusted configuration (credentials, the operator's configuration, the Claude configuration directory, the runtime root, and the ops file) is `workspace_contains_trusted_config`. The same reason, with the refusal's `kind` `vault` or `looper_checkout`, refuses a directory that overlaps (equals, contains or is inside) the knowledge vault or its worktree root, or the checkout Looper runs from (and the repository it is a linked worktree of): Looper runs git there outside its sandbox. A subdirectory, a bare repository, or a directory that is not a git repository is `workspace_not_repo_root`. A directory that equals, contains, or is inside another live direct session is `workspace_overlaps_session`. Comparisons use the device and inode of the resolved directory, so two spellings of one directory are the same directory. One directory has one lock, `task-manager-locks/<device>-<inode>.lock` under the runtime root (the directory is mode 0700, the file mode 0600, and the file is never deleted). A second session that finds the lock held gets the same refusal and names the holder. The resident's stop releases the lock. After that lock is taken, still inside admission and before the resident starts, the directory that was opened by path must have the same device and inode as both the checked directory and the directory the lock was actually taken on, and the whole check, including the overlap check, runs again. So a parent directory and a child directory that both passed the earlier check cannot both start, and a directory renamed or replaced in between is refused with `workspace_unavailable` (`kind` `changed_after_check`). An OS error during the checks or the lock (the directory is gone, a permission or I/O error) is the same typed refusal. At `inspect`, a path with no repository (missing, a plain file, an empty directory) is `workspace_not_repo_root` / `not_git` (a subdirectory of a repository stays `subdirectory`, a bare repository `bare`); `not_a_directory` is used only when, at lock time, the directory is gone or no longer a directory, and `io_error` covers a symlink loop, a permission or I/O error, or a runtime root that cannot hold the lock directory), never a generic turn failure, and admission does not report started. The refusal result carries `kind` as a typed field. The checks and the lock run in a worker thread. The session is started from the path, so a same-user writer swapping the path or its `.git` from the identity comparison inside admission until the spawn is not detected (a documented residual risk, outside the v1 threat model). The lock is per runtime root and per exact directory: two Looper processes with different runtime roots, or a parent and a child directory across processes, are not serialized, and a machine-wide lock is not built. The runtime root must be on a local filesystem. The lock descriptor is close-on-exec. If the Looper process dies while the Claude process is still alive, the kernel releases the lock when the Looper process exits, which can be before that Claude process exits. That early release is accepted for v1. These checks run only while `tasks.conversations.manager_answers` is on, which defaults off.
 
 Readback. A direct session does not trust that Claude Code applied what Looper injected: before the user message
 of a launch or a resume, and before every later turn, `task_manager_readback` asks the running process for its
@@ -4727,9 +4738,235 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   the history as stored. Lazy fetches from a promisor remote are off
   (`GIT_NO_LAZY_FETCH=1`): in a partial clone, objects not yet fetched are
   reported missing by Looper's git calls instead of being fetched.
+  The helper also refuses a repository for what the table below lists, in two
+  families: repository format extensions (`repository_extension`) and, in the
+  git directory, links, symbolic refs and the files that send git elsewhere
+  (`ref_symlink`, `ref_hardlink`, `ref_symref_target`, `ref_unchecked`,
+  `looper/agents/ref_links.py`).
+
+  This is an early warning for these locations, not confinement — confinement is the system-level git
+  sandbox (separate PR). Anything not in this table is not a promise of this check.
+
+  | Location / check | Found | When | Typed reason |
+  | --- | --- | --- | --- |
+  | **Warn:** a file below `refs/` of the repository's own common directory | a symbolic link that leads to a regular file (inside a namespace also one that leads nowhere), or another hard link | every command, full walk | `ref_symlink`, `ref_hardlink` (warning) |
+  | **Warn:** the `config` of the repository's own common directory | a symbolic link that leads to a regular file or nowhere, or another hard link | every command, full walk | `ref_symlink`, `ref_hardlink` (warning) |
+  | **Warn:** a symbolic ref under `refs/heads/` of the repository's own common directory | it names a ref under `refs/` outside the branches (a tag, a remote-tracking ref, a custom namespace), not one under `refs/worktree/`, `refs/bisect/` or `refs/rewritten/` | every command, full walk | `ref_symref_target` (warning) |
+  | Git directory and common directory: every entry at the top (`objects` and `hooks` as entries only) and in `info/`; the whole `refs/` and `reftable/` trees; the `logs`, `logs/HEAD` and `logs/refs` entries | a symbolic link; a regular file with another hard link | every command, full walk | `ref_symlink`, `ref_hardlink` |
+  | Each entry of `worktrees/`: the entry itself and its `HEAD`, `refs`, `logs`, `gitdir`, `commondir` | a symbolic link; a regular file with another hard link | every command, full walk | `ref_symlink`, `ref_hardlink` |
+  | `HEAD` of the git directory and the common directory, and every file under `refs/heads/` | a symbolic ref that names anything but a branch (`refs/heads/`), or is longer than 4 KiB | every command, full walk | `ref_symref_target` |
+  | The other root refs at the top and the other files under `refs/` | a symbolic ref that names neither a valid ref name under `refs/` nor a root ref, or is longer than 4 KiB | every command, full walk | `ref_symref_target` |
+  | `reftable/tables.list` | not a regular file, not readable, over 64 KiB, or a line that is not a plain file name (holds `/` or NUL, or is empty, `.` or `..`) | every command, full walk | `ref_unchecked` |
+  | Reflogs a command writes: this worktree's whole `logs/` tree, and every component of the shared reflogs of `HEAD`'s branch and of the refs the arguments may name (every reflog for `fetch`, `pull`, `remote`, `--stdin`) | a symbolic link; a regular file with another hard link | commands that can write refs | `ref_symlink`, `ref_hardlink` |
+  | Each linked worktree's `commondir` content | when the file has content: not a regular file, not readable, over 4 KiB, or not naming the directory that holds the entry (read as git reads it: relative to the entry, or absolute; no symbolic link on the way). A **missing or empty** file is not refused (see "While git writes") | commands that can read other worktrees, full walk | `ref_unchecked` |
+  | The `packed-refs` and whole `refs/` tree of a linked worktree whose `commondir` is missing or empty (its `reftable` is the row below) | links and symbolic refs as above | commands that can read other worktrees, full walk | `ref_symlink`, `ref_hardlink`, `ref_symref_target`, `ref_unchecked` |
+  | Each linked worktree's `HEAD` content | as for `HEAD` above | commands that can read other worktrees, full walk | `ref_symref_target` |
+  | Each linked worktree's `reftable` entry, the files at that directory's top level, and its table list | a symbolic or hard link; the table list as above | commands that can read other worktrees, full walk | `ref_symlink`, `ref_hardlink`, `ref_unchecked` |
+  | Each linked worktree's root refs, `packed-refs`, and its whole `refs/`, `logs/` and `reftable/` trees; the whole `logs/` trees of the git directory and the common directory | links and symbolic refs as above | full walk only | `ref_symlink`, `ref_hardlink`, `ref_symref_target`, `ref_unchecked` |
+  | Any place above that cannot be looked at or read, or lies more than 64 directories deep | always | where that place is looked at | `ref_unchecked` |
+  | `extensions.*` in the repository's own configuration (`config.worktree` and included files too; not the user's or the system's) | a key or value outside: `refStorage` (`files`, `reftable`), `objectFormat` (`sha1`, `sha256`), `worktreeConfig`, `preciousObjects`, `relativeWorktrees` (booleans), `partialClone` (a plain remote name) | with the configuration check | `repository_extension` |
+
+  - Every row that is not a **Warn** row refuses. The three **Warn** rows are exceptions to the rows below them:
+    git runs, and the user is told. They never apply to a submodule of the checked repository, a linked worktree's
+    entry, or a git directory apart from the common one. A link that leads to a directory and a link directly in
+    `refs/` that leads nowhere are refused. So is a hard-linked ref file that holds a symbolic ref the table
+    refuses. The check does not read what a soft-linked ref file holds: one that holds such a symbolic ref (to a
+    root ref or a per-worktree ref, say) only warns, and git follows it. One look keeps at most 20 warnings; a
+    refusal anywhere in the same look still refuses.
+  - Every row covers the repository and each checked-out submodule; the reflog row covers a submodule only when
+    every reflog is walked.
+  - **Every command** is each command `run` and `spawn` start. When git finds no repository, the git directory the
+    nearest `.git` names, and its common directory, still get that check.
+  - Commands that **can read other worktrees**: one that can write refs, `worktree`, or `--all`.
+  - The **full walk** runs at the start and end of a direct turn and of each Worker step, before a command that reads
+    reflogs (an argument containing `@{`, `-g`, `--reflog`, `--walk-reflogs`, `reflog` or `stash`) or names another
+    worktree's ref (an argument containing `worktrees/`, in any case, that is not an absolute path), and when the
+    process first judges a repository (and again, after a refusal, until a walk that no refusal overlapped passes).
+  - **What is cached:** nothing a `ref_` row reads, inside `cached()` either; the process only remembers which
+    repositories have passed a full walk. The extension row is part of the configuration check, which is reused inside
+    `cached()`, and otherwise for up to two minutes while the files it read are unchanged (never when the
+    configuration includes other files).
+
+  **While git writes.** The check reads directories git is rewriting, and refuses none of the states ordinary git
+  writes leave in between. Each is decided by what git reads in that state, not by looking again:
+
+  - A linked worktree entry without `commondir` (`worktree add` writes it after the entry's first files; `remove`
+    and `prune` delete the files one by one): git takes the shared refs from the entry itself, so the entry is
+    checked as the common directory is.
+  - An empty `commondir` (created, not yet written): git reads nothing through it and fails. The entry is checked
+    the same way.
+  - An entry removed after its `commondir` was read: `../..`, what git writes, names the directory holding the
+    entry by where the entry was opened.
+  - A name that is gone, or a directory that became a file, between listing and opening (a deleted ref, a branch
+    `a` replacing `a/b`, `pack-refs` pruning loose refs, a removed reflog directory): nothing is there for git to
+    read. A file that became a directory is walked. One open decides what a name is.
+  - Lock files, `packed-refs.new`, an empty `HEAD`: judged like any other file; an empty one names nothing.
+  - A reftable table list that is not there yet: git has no tables to read. git replaces the list by rename.
+
+  A link, a hard link, a symbolic ref that is not accepted and a `commondir` that names another place are judged
+  the same way in these states. `tests/test_git_safe_ref_links_stress.py` runs ordinary git writes against the check and
+  fails on any refusal; `LOOPER_REF_STRESS_SECONDS=<n>` makes each ref format run that long.
+
+  **Warnings.** `check_repository` returns them with its answer. A direct turn appends one warning naming up to
+  three places to its reply; a Worker step records one `Warning:` activity (kind `error`) on the task when it
+  starts, and one more at its end only for places that appeared during it. Nothing is added to "needs you". Git
+  then does what it does with such a layout: it reads and writes through the link or ref, so what a command prints
+  or Looper records from it (a commit id, a configuration value) can come from outside the repository. The ref
+  report is the exception: it shows no value read through a linked ref file, lists such a ref as unreadable, and
+  with a linked `config` gives no restore command. A command that writes the configuration (`git config` among them)
+  writes through a soft-linked `config` and, where no sandbox stops it, changes the file it leads to; with a
+  hard-linked one git replaces the file, and the other name keeps the old content. With the sandbox on (confinement, below), a warned link that
+  leads to a denied location makes the git command that reads it fail as `sandbox_denied`, and a direct turn whose
+  snapshot reads it is refused; this is the sandbox, not this check. A branch that points outside the branches can
+  lead on, through further refs the table accepts, to a root ref or per-worktree ref of another worktree, which is
+  walked only by the full walk: a link placed there between two full walks lets a command that reads other
+  worktrees print an object id taken from a file outside the repository, until the next full walk refuses it.
+
+  A refusal names the path inside the repository, or the extension's key, never
+  what a link, a symbolic ref or a file points at, nor a setting's value. A
+  direct session's turn and a Worker step are refused for either family, and it
+  is listed in "needs you": a Worker step whose directory is refused at its start
+  does not run; one refused at its end fails. Where the installed git itself
+  cannot open the repository because of an extension, git's own failure is what
+  is reported. `noop`, `noop-v1`, `compatObjectFormat`, `submodulePathConfig`
+  and extensions a later git adds are refused.
+
+  The branch-only rule is there because git resolves a root ref,
+  `refs/worktree/`, `refs/bisect/` and `refs/rewritten/` inside the git directory
+  of the worktree whose ref it is reading, which for another worktree is not
+  walked before a command; git's own commands (`checkout`, `switch`, `worktree
+  add`, `clone`, `rebase`, `bisect`) leave `HEAD` on a branch or detached, and
+  only plumbing (`git symbolic-ref`, `git update-ref --stdin`) writes another
+  target. The checks refuse workspaces that share directories of `.git` through links
+  (`git-new-workdir` and similar layouts, a linked `.git/hooks` directory, or an
+  old `core.preferSymlinkRefs` `HEAD`), and a moved repository whose linked
+  worktrees still hold the old absolute path in `commondir`. Their cost grows
+  with the number of directories under `refs` and `logs`, and the check before a
+  command also with the number of linked worktrees: tens of milliseconds for a
+  few hundred ref directories on a system where opening a directory is slow
+  (macOS with endpoint security), and several times that for the full walk. Graft
+  files are ignored (`GIT_GRAFT_FILE=/dev/null`).
+
+  **Known race limit:** a check and the command
+  are not atomic, so a process that writes the repository at the same moment can
+  add a link or such a symbolic ref after the check. One placed deeper under
+  `logs`, or among another worktree's own refs and root pseudo-refs, between two full walks is
+  found at the next full walk or at the next command that writes that reflog;
+  reading commands in between do not go through it (revisions passed on
+  standard input do not trigger the full walk), and no command Looper runs names
+  another worktree's root pseudo-refs (`ORIG_HEAD`, ...). The exception is a chain
+  from a warned branch (**Warnings**, above), which reading commands can follow. A direct session
+  checks before and after each turn under the directory lock. In orchestrated
+  mode the risk remains: the Worker is not sandboxed and can already read such
+  files itself, but what a git command that succeeds then prints could still
+  reach Looper's records (a failed command's output does not, below).
   `tests/test_git_safe.py` fails on a direct `git` call elsewhere
-  in `looper/`, except for Looper's own checkout, a fresh clone, and the
-  knowledge vault, each listed there with its reason.
+  in `looper/`, except for Looper's own checkout, a fresh clone, the jail's
+  self-check and the knowledge vault, each listed there with its reason.
+- **Looper's git on project repositories a direct session may have written is
+  confined on macOS** (`looper/agents/git_jail.py`). A task Manager's direct
+  session edits the user's repository itself, and what it leaves in `.git`
+  stays for every later git call there. `looper/agents/git_confinement.py`
+  decides, once as a call of the helper starts, whether it runs under a
+  Seatbelt profile (`sandbox-exec`). It does when
+  `tasks.conversations.manager_answers` is on, or when the directory belongs to
+  the record of direct sessions. Before a direct session's process starts,
+  `looper serve` writes its repository to the `task_manager_direct_roots`
+  table; nothing removes a row (not turning the switch off, deleting the task
+  or restarting), and an upgrade records the in-place tasks that already have a
+  task branch. A session cannot write the record: it has neither the database
+  address nor the ops file, and its sandbox opens no network. A project move
+  records, inside its own transaction and before it renames the directory,
+  what was recorded at, under or around the old path at the new one, with the
+  device and inode, so Looper's git there is confined from the move on. The
+  upgrade stores the device and inode of each directory it records, when the
+  directory can be looked at. A directory
+  belongs to the record when it is inside or around a recorded one (known by
+  path, and by device and inode so a renamed directory still counts), is a
+  linked worktree or submodule of its repository, is a checkout in one of
+  Looper's workspace places, or is registered to a project that has a record
+  (read at start and at each new record). Inside `looper serve` only, an
+  unknown answer confines too: the record not read yet, or, with something
+  recorded, a directory outside the record whose repository cannot be told (no
+  repository there, an unreadable `.git` link, a clone, which names none).
+  Outside `serve` an unknown answer does not confine; a pointer that cannot be
+  read still leaves the places already named to compare. With
+  nothing recorded and the switch off, git runs as it does without the profile:
+  no profile, no extra process. Other platforms are unchanged: direct mode is
+  refused there.
+- **The commands outside `serve`** that run the helper:
+
+  | Command | Where its git runs | What confines it |
+  | --- | --- | --- |
+  | `looper doctor` | the default directory of each project that uses step worktrees | reads the switch and the record from the database before the first such call; with the database unreachable it knows no project and runs no git |
+  | `looper leads eval-export` (both forms) | the existing directory nearest the `--out` file | reads the switch and the record before the check; when they cannot be read it exits 6 and runs no git |
+  | `evals.prompt_regression`, `evals.advisor_acceptance` (operator notes of a task that has them) | a task directory the runner has just made, before any agent runs in it | reads neither, never confined: it is not a project and no session has run there |
+  | `evals.prompt_regression.task_manager_eval`, direct-mode cases and the deny probe (macOS) | a temporary directory the platform self-check makes: one `git config` that reads the operator's and system configuration for filters | not confined: it opens no project repository |
+
+  The two `looper` commands use the server's rules with the ops file's runtime
+  root and denied paths. A database `serve` has not upgraded to the record table
+  has no record. No other command (`loopercli`, `looper mcp-server`,
+  `looper service`, the hooks, the keeper) runs the helper.
+- **Repositories inside Looper's own locations.** The runtime root and
+  `~/.looper` are on the read deny list, so before a confined command or its
+  probes start, Looper reads the repository's own pointers and lets git read
+  that repository, and nothing else of the location: the checkout and, for a
+  linked worktree, the common git directory, which counts only when the
+  worktree's entry in it points back at the checkout's `.git`; for a
+  submodule, its git directory inside the enclosing checkout's git directory.
+  A `.git` or back pointer that is a symbolic link counts for nothing. Such a
+  directory must be strictly inside the runtime root or `~/.looper`, or in the
+  projects root: neither location itself, nor a directory under another denied
+  path inside one, is opened, and a denied path inside the repository stays
+  denied. A directory there that is in no repository is not opened either; a
+  new task in it runs in place. (Up to v2.15.49, with a command confined, a
+  task of a repository in the runtime root, the projects root included, could
+  not finish its worktree, and creating a task in such a directory outside git
+  was refused.)
+- **What a confined command may do.** It reads everything except the direct
+  session's read deny list (the server's, every Agent Profile's provider and
+  settings-layer environment as read at start, and what every recorded
+  session was denied when it was launched: that list is stored with its record
+  and stays denied after the profile changes and across restarts), writes only the repository's work tree and git directories (never the
+  parts of the git directory a session may not write) and the places the
+  command itself names (a worktree, snapshot or clone under Looper's runtime
+  root, a private index in Looper's temporary directory, a moved checkout's
+  `.git` link during a project move, a registered worktree a project move left
+  elsewhere), and has no network. A directory outside the work tree is
+  writable only when it points back (a linked worktree; during a project move
+  also an entry whose recorded path no longer exists) or lies inside an
+  enclosing checkout's repository (a submodule). `git branch -d`/`-D` writes
+  only the refs, their logs, `config` and `config.lock`. A command that reaches
+  outside is killed and refused as `sandbox_denied`, carrying none of its
+  output (git may leave a lock file behind, which the user removes); when the
+  profile cannot be applied the refusal is `sandbox_unavailable`; and direct
+  mode refuses to start unless a self-check finds that a confined read of a
+  synthetic denied file is killed, an allowed read works, git runs, and the
+  operator's own git configuration has no filter that would refuse every
+  confined command (below).
+- **Where confinement stops.** The knowledge vault's git (its commit hooks run
+  by design) and the git of `looper service upgrade` on Looper's own checkout
+  are not confined, so direct mode refuses a task directory that overlaps the
+  vault, its worktree root, or the checkout Looper runs from, and the vault
+  cannot be newly pointed (path or worktree root) at a recorded directory. A
+  record that already overlaps either one (an upgraded installation) is
+  reported as a warning when `serve` starts; Looper's git there stays
+  unconfined. **Known limit,
+  filters:** a filter in the operator's own git configuration that is not
+  `required` would be skipped by git when the profile stops it, storing
+  unfiltered content, so a confined command is refused as `optional_filter`,
+  and the self-check names such a filter as the reason direct mode cannot start.
+  A project that relies on Git LFS or a similar global filter needs
+  `filter.<name>.required = true` for direct mode, and a filter that needs the
+  network or writes outside the repository does not work in a confined
+  repository. **Residuals:** Seatbelt judges paths, so a hard link to a denied
+  file made beforehand by a process outside the sandbox is readable; what
+  Looper reads in its own process (the repository checks above) is not
+  confined; what the sessions recorded by an upgrade were denied is not known;
+  a directory that joins a recorded project, and that no direct
+  session ran in, counts from the next start or record; a copy of a recorded
+  repository made outside Looper is not recognized; and an environment changed
+  after start is denied from the next session that uses it.
 - **Git's output stays inside.** Git's messages can quote file content that
   Looper does not control. A git command that
   fails in a task, step or worktree directory, or in a repository a project move
@@ -4833,7 +5070,8 @@ the design is the [task workspaces RFC](rfcs/task-workspaces-v0.zh-CN.md)):
   worktree, keeping the branch (409, and nothing deleted, when they cannot be
   committed). Starting over keeps the worktree and the branch. At startup the
   server finishes the worktrees of completed tasks and removes directories no
-  task has, committing what they hold on their branch first.
+  task has, committing what they hold on their branch first; a task worktree
+  that cannot be finished is logged and left, and the others still are.
 - **Warnings, never refusals** (`check`): `GET /api/workspaces/check` and the
   create answers (`workspace`) say what the task will run in (its repository,
   branch and base) and warn when a worktree (asked for, or the project's
@@ -5201,6 +5439,85 @@ evaluation is required before the original schedule requirement is complete.
   an alert/recovery for a `deliverable` schedule, a removed target, or no sender).
   Pre-send refusals retain their reason in `error`; only messages handed to
   the sender are recorded as `sent` or `failed`.
+  An alert and its recovery are one episode of one alert kind of one schedule.
+  `kind` is the family (`failures`, `stale`, `deadline`, `overlap`, `check`,
+  `skip`), not the outbox name and not `run`. The episode opens and closes
+  where the alert's switch flips (`failures_alert_at` and the like), in the same
+  transaction, wherever the notices go. `schedule_notice_episodes` holds the
+  latest number of each `(schedule_id, kind)` and whether it is open; a number
+  is not reused. Each flip creates a row in `schedule_notice_retries`, keyed
+  `(schedule_id, kind, episode, role)` with `role` `alert` or `recovery`, and
+  the notice written afterwards carries the number the flip answered. A row
+  has no due time, and is not sent, until that text is written. A notice that
+  does not go to a chat (no target, `notify=never`, a `deliverable` schedule,
+  an unconfirmed subscription target, a removed target, no sender) settles its
+  row as `dashboard`. A recovery of an alert that started before the episodes
+  were recorded takes a new number with no alert row, and is sent as a plain
+  recovery. Completion notices are not rows of these tables. A failed
+  completion send, whether the sender raised or returned `(False, error)`, is
+  sent again the next time that run ends, because `sent_at` stays empty until a
+  send is accepted. An accepted completion send is not sent twice.
+  A written notice reaches the outbox however its row ends: one record for
+  each send (`failed` also when the send timed out or the process stopped
+  during it, with the stored text), one `failed` record when a due retry is
+  stopped before its send, and one `dashboard` record when it was never to go
+  to a chat or a later switch superseded it before any send. A send's record
+  names the target it went to: the claim writes the schedule's current
+  `channel` and `chat` onto the row. Known limit: the row's state and its
+  outbox record are two writes, except for a superseded notice, where they
+  share a transaction. A process that stops between the two loses that record.
+  Row states are `pending`, `sending`, `sent`, `uncertain`, `gave_up`,
+  `superseded` and `dashboard`. The last five are terminal. They stay until
+  prune, and the rows of each kind's latest episode are not pruned. The
+  scheduler tick does not wait for a send. One background retry task sends due
+  rows, alerts before recoveries, 30 seconds per send, and a drain is checked
+  between rows. A pass that waits for in-flight messages also sends the retries
+  that are due, and only when a sender is configured. The claim (`sending`) is
+  one update, so a second pass does not send the same row; the flip, the claim
+  and the settling of a send lock the episode counter. A refused send is tried
+  again up to 3 times, after 1, then 5, then 15 minutes. The fourth refusal is
+  `gave_up`. A send that raises, times out, or that the channel reports as
+  unknown is `uncertain` and is never sent again. In Telegram's direct mode
+  most network errors are unknown, so they become `uncertain` and a summary
+  line, not another try. The same is true of a multi-part message of which any
+  part already left, and of an outbound send whose result was not readable. A
+  restart leaves `pending` as it is and settles `sending` to `uncertain`; a
+  notice whose text was not yet written when the process stopped is not sent.
+  While the server is draining, due retries wait. If a pending retry's schedule
+  no longer notifies, has no target, keeps the alert on the dashboard, or the
+  chat is off the allowlist, it is `gave_up` without another send. A schedule
+  deleted before the claim is logged and not raised; a send that finishes after
+  the delete updates nothing and does not raise. Dashboard notices are not
+  retried. `ChannelRegistry.notify` still returns `(sent, error)` for every
+  existing caller. Schedule notices go through `notify_outcome`.
+  `proactive_deliveries` records a push decision and does not resend, and
+  `schedule_notifications` stays an append-only outbox (the legacy kind names),
+  so neither table is the claim.
+
+  | Event | Alert of episode e | Recovery of episode e |
+  | --- | --- | --- |
+  | The alert switches on (e opens) | Created `pending`, no due time. Every `pending` row of an earlier episode, alert or recovery, becomes `superseded`; one whose text was written and that no send had tried is recorded as `dashboard` in the outbox, in the switch's transaction | |
+  | The notice is written | `pending`, due now; `dashboard` if it does not go to a chat (also when a later switch had already superseded it). A chat notice already `superseded` stays so, is not sent, and is recorded as `dashboard` in the outbox | The same |
+  | The alert switches off (e closes) | A `pending` alert becomes `superseded` and is not sent, and is recorded as `dashboard` in the outbox if its text was written and no send had tried it. A `sending` alert stays until its result | Created `pending`, no due time |
+  | Due, while `pending` | Claim `sending` and send | Claim `sending` only when the alert is neither `pending` nor `sending`. Otherwise stay `pending`, and do not count a retry |
+  | Send accepted | `sent` | `sent` |
+  | Send refused, fewer than 3 retries | `pending`, after 1, then 5, then 15 minutes; `superseded` if e has closed or a later episode is open | `pending`, on the same backoff; `superseded` if a later episode has opened |
+  | Send refused after 3 retries | `gave_up`; `superseded` in the same cases | `gave_up`; `superseded` in the same case |
+  | Send raised, timed out, or unknown | `uncertain`, never sent again | `uncertain`, never sent again |
+  | A later episode opens | A `pending` alert is `superseded`. A `sending` one stays until its result | A `pending` recovery is `superseded` and is not sent. A `sending` one stays until its result |
+  | The schedule is deleted | The rows go with it. A finished send updates nothing | The rows go with it. A finished send updates nothing |
+  | The process restarts | `pending` stays. `sending` becomes `uncertain` | `pending` stays. `sending` becomes `uncertain` |
+
+  The recovery's supplement is chosen when the recovery is claimed, from that
+  episode's alert. `sent` or `dashboard`, or no alert row, adds nothing.
+  `gave_up` or `superseded` (the chat was to get it and did not) adds
+  `补充：<local time> 的失败告警没有送达，涉及连续 <n> 次运行。` for a failure
+  alert, and the same shape without the streak for another kind. `uncertain`
+  says `可能没有送达` instead. `<n>` is the streak at the latest failure of that
+  episode, not the count when the alert opened. A later episode does not send
+  the previous episode's pending text, and its recovery does not name the
+  previous episode's alert. A recovery that itself fails is retried with the
+  line chosen again at the next claim.
 - **Deleting.** A project with schedules is not deleted (409) until they are.
   Deleting a schedule (the project's Schedules tab, the Schedules page, the
   schedule's page, `POST /api/v1/schedule_admin/delete` with `schedule_id`, the Manager's
@@ -7602,7 +7919,8 @@ detail, confidence and source messages (ref, chat, sender, `sent_at`, text). It
 is written only outside any git work tree or where `git check-ignore` matches it
 (`evals/runs/`), both judged on the path with its symbolic links resolved; a
 target that is itself a symbolic link, or anything else, is refused (exit 4)
-before the database is read. It is written through a mode-600 temporary file in
+before any lead is read (only what confines that git is read first, so with the
+database unreachable the command exits 6). It is written through a mode-600 temporary file in
 the resolved directory that replaces the target at once, so a failure (exit 2)
 leaves nothing behind. It prints counts only.
 
@@ -9483,7 +9801,9 @@ PostgreSQL is a hard startup dependency. All data paths:
 | `schedule_profile_overrides` | A schedule's Agent Profile per task role, copied into each task it fires; a profile a schedule chose is not deleted |
 | `schedule_task_limits` | A schedule's `task_limits`: per role (`worker`, `reviewer`), `max_concurrency` (1–64), copied into each task it fires (`task_concurrency_limits`); going with its schedule |
 | `schedule_runs` | Each firing of a schedule: `scheduled_for`, `fired_at`, `trigger` (`scheduled`, `catch_up`, `manual`), `missed`, `status` (`queued`, `gating`, `running`, then once `completed`, `failed`, `stopped`, `cancelled`, `timed_out`, `gate_failed`, or `skipped_overlap`, `skipped_missed`, `skipped_gate`, `skipped_budget`, `skipped_busy`), `task_id` (null when skipped, or once the task is deleted), `summary`, `cost_usd`, `error`, `gate_output`, `run_timeout_seconds` (the timeout it started with; null: none), `carried_from` (the latest run whose unfinished input it was given), `carried_on` (its own unfinished input was handed on to a later run), `finished_at`, `firings` (how many firings it stands for: a repeated skip is counted on one run, from `scheduled_for` to `finished_at`); going with its schedule |
-| `schedule_notifications` | Every message about a schedule: `run_id`, `kind` (`run`, `failures_alert`, `failures_recovered`, `stale_alert`, `stale_recovered`), `channel`, `chat`, `text`, `status` (`sent`, `failed`, `dashboard`), `error`, `manager_event_id` (the completion event that told a run's message: the Manager's reply or its fallback; NULL otherwise; a partial index, built online on an existing database); going with its schedule |
+| `schedule_notifications` | Every message about a schedule: `run_id`, `kind` (`run`, and an `_alert` and a `_recovered` for each of `failures`, `stale`, `deadline`, `overlap`, `check`, `skip`), `channel`, `chat`, `text`, `status` (`sent`, `failed`, `dashboard`), `error`, `manager_event_id` (the completion event that told a run's message: the Manager's reply or its fallback; NULL otherwise; a partial index, built online on an existing database); going with its schedule |
+| `schedule_notice_episodes` | The latest episode of one alert kind of one schedule: `schedule_id`, `kind`, `episode`, `is_open`; goes with its schedule |
+| `schedule_notice_retries` | One episode of one alert kind of one schedule: `schedule_id`, `kind` (`failures`, `stale`, `deadline`, `overlap`, `check`, `skip`; a completion notice is not a row), `episode` (increases when that kind's failure period opens and is not reused), `role` (`alert` or `recovery`), `run_id` (null when the notice has no run), `state` (`pending`, claim `sending`, then `sent`, `uncertain`, `gave_up`, `superseded` or `dashboard`), `retries` (at most 3, backoff 1 then 5 then 15 minutes), `next_attempt_at`, `error`, `failures` (the streak on a failure alert), `text` (the plain body; a recovery's supplement is chosen when the row is claimed), `channel`, `chat` (the target when the text was written, then the target of the latest claimed send), `created_at` (the scheduler clock); unique on `(schedule_id, kind, episode, role)`; goes with its schedule. Terminal rows stay until prune. A restart leaves `pending` and settles `sending` to `uncertain`, which is not sent again. A notice still `sending` is described as maybe not delivered |
 | `system_settings` | Settings shared by the whole system, one value per key (no row = the built-in default), such as the last library import's report and the scheduler's `scheduler.min_interval_seconds` and `scheduler.run_timeout_seconds` |
 | `library_items` | The capability catalog: kind, name, `origin` (`machine`, `upload`, `git`, `ui` or `project`), `modified`, `owner_project_id` (a project-authored item; goes with its project), `description`, source label, declared version, `sha256` of the files, size, file count, `imported_at`, `skill_version` (the current project-skill version; null when the item has none) |
 | `library_files` | Each catalog item's files: relative path, UTF-8 content, sha256, executable bit |
@@ -10332,8 +10652,13 @@ the token only to that URL and never follows a redirect.
   `loopercli config import --apply IMPORT_ID` requests application; `loopercli confirm CONFIRMATION_ID`
   completes the client confirmation.
 - **Skill.** `looper-skill` teaches a coding agent to use only these commands. `loopercli skill path` and `skill show`
-  print the packaged copy; installing it into Claude Code, Codex or OMP is in
-  [plugins/looper/README.md](../../plugins/looper/README.md). Looper never writes into those tools' directories.
+  print the packaged copy. `loopercli skill install [--agent claude|codex|dsh|agents|all] [--copy] [--force]`,
+  `skill status` and `skill uninstall` link (or copy) it into Claude Code's, Codex's or DSH's skill directory; see
+  [plugins/looper/README.md](../../plugins/looper/README.md). Looper writes there only when you run `skill install`,
+  and never replaces or removes anything that is not its own link or copy. A `skills` directory that is itself a link is
+  followed; links below the skill directory are never followed. Each target is checked before anything in it changes: one
+  that cannot be completed is refused untouched, anything that still fails is listed (the copy keeps its marker), the
+  exit code is non-zero, and every target is reported.
 
 ### Task lifecycle
 
