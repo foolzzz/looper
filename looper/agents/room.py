@@ -83,7 +83,9 @@ PLANNER = "planner"
 LOOPER = "looper"
 EVERYONE = "all"
 ROOM_ADDRESS = AgentAddress(agent_type="room", agent_id="room")
-_COMMIT = re.compile(r"[0-9a-fA-F]{4,40}")
+# When the repository's object format is unknown. A known repository uses its own length: 4 to 40 hex in
+# SHA-1 (a 64-hex string is not an id there), 4 to 64 hex in SHA-256.
+_COMMIT_UNKNOWN = re.compile(r"[0-9a-fA-F]{4,40}|[0-9a-fA-F]{64}")
 
 
 class MemberKind(str, Enum):
@@ -700,8 +702,11 @@ class RoomService:
             raise OpError(ErrorCode.INVALID, f"at most {REFS_MAX} files and {REFS_MAX} commits")
         if any(len(ref) > REF_MAX_CHARS for ref in [*files, *commits]):
             raise OpError(ErrorCode.INVALID, f"each reference allows at most {REF_MAX_CHARS} characters")
-        if bad := next((c for c in commits if not _COMMIT.fullmatch(c)), None):
-            raise OpError(ErrorCode.INVALID, f"{bad!r} is not a commit id (4 to 40 hex digits)")
+        length = None
+        if commits and sender.work_dir and Path(sender.work_dir).is_dir():
+            length = await asyncio.to_thread(git_safe.object_id_length, sender.work_dir)
+        if bad := next((c for c in commits if not _commit_id(c, length)), None):
+            raise OpError(ErrorCode.INVALID, _commit_id_error(bad, length))
         refs: list[dict[str, Any]] = [{"file": f, **({"work_dir": sender.work_dir} if sender.work_dir else {})}
                                       for f in files]
         for commit in commits:
@@ -1277,14 +1282,44 @@ def _seat_of(key: str, context: _Context | None, member: Member | None = None) -
     return Seat(key, role, kind, step_key=step or None)
 
 
+def _commit_id(commit: str, length: int | None) -> bool:
+    """Whether ``commit`` is hex of a length this repository accepts as a commit id."""
+    if length == 40:
+        return bool(re.fullmatch(r"[0-9a-fA-F]{4,40}", commit))
+    if length == 64:
+        return bool(re.fullmatch(r"[0-9a-fA-F]{4,64}", commit))
+    return bool(_COMMIT_UNKNOWN.fullmatch(commit))
+
+
+def _commit_id_error(commit: str, length: int | None) -> str:
+    """The refusal, naming the lengths that are accepted."""
+    if length == 40:
+        accepted = "4 to 40 hex digits"
+    elif length == 64:
+        accepted = "4 to 64 hex digits"
+    else:
+        accepted = "4 to 40 hex digits, or 64"
+    return f"{commit!r} is not a commit id ({accepted})"
+
+
 def _commit_exists(work_dir: str | None, commit: str) -> bool | None:
-    """Whether ``commit`` names a commit in ``work_dir``'s repository; None when it cannot be told."""
+    """Whether ``commit`` names a commit in ``work_dir``'s repository; None when it cannot be told.
+
+    A short hex id is expanded to the one object it names before git sees it. A full id is only the
+    repository's object length, so a longer or shorter hex string is not passed through as an object id.
+    Passed through as text, git would read a file of that name in the git directory first.
+    ``--end-of-options`` comes before the revision. None when the object format cannot be read: that is not
+    the same as a name this repository does not have.
+    """
     if not work_dir or not Path(work_dir).is_dir():
         return None
     try:
-        done = git_safe.run(work_dir, "cat-file", "-e", f"{commit}^{{commit}}", capture_output=True,
-                            timeout=GIT_TIMEOUT_SEC, check=False)
-    except (OSError, subprocess.SubprocessError):
+        revision = git_safe.unambiguous_revision(work_dir, commit)
+        if revision is None:
+            return False
+        done = git_safe.run(work_dir, "cat-file", "-e", "--end-of-options", f"{revision}^{{commit}}",
+                            capture_output=True, timeout=GIT_TIMEOUT_SEC, check=False)
+    except (OSError, subprocess.SubprocessError, git_safe.ObjectFormatUnread):
         return None
     return done.returncode == 0
 
