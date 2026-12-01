@@ -18,6 +18,7 @@ from . import chat_settings, server_address, task_manager_project_instructions, 
 from .agent_settings import Launch
 from .claude_cli import ResidentClaude, TurnGuard, mcp_rule
 from .runtimes import CLAUDE_CODE, library_mcp_servers
+from .tiers.manager_session import MAIN_SESSION
 from .system_prompt import SystemPrompt, sha256_text
 
 logger = logging.getLogger(__name__)
@@ -125,7 +126,8 @@ def start_options(launch: Launch) -> dict[str, Any]:
     return {} if box is None else {"guard": guard(box, launch.runtime.environment(launch))}
 
 
-def stale_process(manager_id: str, launch: Launch, *, main_session: bool) -> bool:
+def stale_process(manager: Any, launch: Launch, session: Any) -> bool:
     """Whether a process started with ``launch`` must not run another turn: the switch covers it now, and it has no
-    sandbox."""
-    return applies(manager_id, main_session=main_session) and launch.shell_sandbox is None
+    sandbox. ``manager`` and ``session`` are read only once the switch is on."""
+    return (chat_settings.manager_shell_sandbox_enabled() and launch.shell_sandbox is None
+            and applies(manager.agent_id, main_session=session.key == MAIN_SESSION))

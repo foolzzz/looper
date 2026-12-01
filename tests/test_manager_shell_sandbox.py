@@ -365,12 +365,16 @@ def test_another_runtime_is_refused_not_run_unsandboxed():
 
 
 def test_a_process_without_a_sandbox_is_stale_once_the_switch_is_on(tmp_path):
+    from types import SimpleNamespace
+    from looper.agents.managers_api import DEFAULT_MANAGER_ID
+
+    manager, session = SimpleNamespace(agent_id=DEFAULT_MANAGER_ID), SimpleNamespace(key="main")
     plain = _launch()
-    assert not manager_shell_sandbox.stale_process("manager", plain, main_session=True)
+    assert not manager_shell_sandbox.stale_process(manager, plain, session)
     chat_settings.set_manager_shell_sandbox(True)
-    assert manager_shell_sandbox.stale_process("manager", plain, main_session=True)
+    assert manager_shell_sandbox.stale_process(manager, plain, session)
     assert not manager_shell_sandbox.stale_process(
-        "manager", replace(plain, shell_sandbox=_box(tmp_path)), main_session=True)
+        manager, replace(plain, shell_sandbox=_box(tmp_path)), session)
 
 
 # --- the Manager, with a stand-in CLI ---

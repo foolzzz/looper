@@ -418,7 +418,7 @@ PREPARATION_STEPS: tuple[str, ...] = (
     "classify_speaker",  # reads the bot's operator and allowlist; before ``begin_turn``, which reads the speaker
     "persist_user_message", "attention_enabled", "route_to_gate", "route_ledger", "route_memory", "route_intent", "read_quote", "resident_settlement", "status_thinking", "tools_probe", "turn_lock", "load_db_config",
     "load_session_state", "group_activity", "agent_settings", "templates", "library", "library_server", "outbound_review", "llmrec_attach",
-    "build_user_message", "session_budget",
+    "shell_sandbox", "build_user_message", "session_budget",
     "claude_command", "tool_listing", "switch_session", "claude_stop", "resident_admission", "resume_brief", "recorder_start", "claude_start", "recorder_finish",
     "recorder_annotate",
 )
@@ -3575,8 +3575,7 @@ class ManagerAgent:
         # A process without the outbound review's hook writes no handoff while the review is on.
         if self._claude.started and process is not None and not self._claude.stale(process.signature) \
                 and not (outbound_hook.known_enabled() and process.launch.tool_hook is None) \
-                and not manager_shell_sandbox.stale_process(self.agent_id, process.launch,
-                                                            main_session=session.key == MAIN_SESSION) \
+                and not manager_shell_sandbox.stale_process(self, process.launch, session) \
                 and (session.session_runtime != "api" or api_history):
             # The handoff's prompt is not the user's message: it gets a cancel of its own, requested with the turn's, so
             # that writing it does not make the turn "running" or its message "seen".

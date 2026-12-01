@@ -116,8 +116,7 @@ async def reopen(manager: ManagerAgent, prepared: Prepared, token: TurnToken) ->
     session = prepared.session
     process = session.process
     if prepared.switch.reason is not SwitchReason.SESSION_BOUND or session.claude.started or process is None \
-            or manager_shell_sandbox.stale_process(manager.agent_id, process.launch,
-                                                   main_session=session.key == MAIN_SESSION):
+            or manager_shell_sandbox.stale_process(manager, process.launch, session):
         return
     try:
         command = await asyncio.to_thread(manager._claude_command,
