@@ -1009,6 +1009,8 @@ class Launch:
     llmrec: LlmrecRoute | LlmrecSkip | None = None
     # The outbound review's PreToolUse hook (``outbound_hook.ToolHook``) on a runtime with one; None: no hook.
     tool_hook: Any = None
+    # The default Manager's optional shell sandbox (``task_manager_sandbox.ShellSandbox``); None: not sandboxed.
+    shell_sandbox: Any = None
     # Frozen only for ACP; existing launch signatures and records do not include it.
     acp_reviewer: AcpReviewerSettings | None = None
 

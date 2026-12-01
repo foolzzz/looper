@@ -1037,6 +1037,7 @@ async def _run_agent_system_watched(
             manager_config = ManagerConfig(
                 claude_bin=claude_bin,
                 work_dir=work_dir,
+                ops_file=ops.path,
                 http_ready=asyncio.Event(),
                 dashboard_url=dashboard_url,
             )

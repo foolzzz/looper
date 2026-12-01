@@ -109,6 +109,7 @@ from .manager_session import MAIN_SESSION, ManagerSession, _Process, session_fie
 from . import background_turn, idle_check_turn, manager_budget, triage_background
 from .background_turn import completion_context as _completion_context  # noqa: F401 (router compatibility)
 from .. import lanes, lanes_settings
+from .. import manager_shell_sandbox
 from .manager_routing import RouteOutcome, SessionRouter
 from . import group_session
 from .. import session_routing, cost_guard, cost_hold_routing, cost_manager
@@ -855,6 +856,7 @@ def stopped_reply(partial: str, blocks: list[str]) -> str:
 class ManagerConfig:
     claude_bin: str = "claude"
     work_dir: Path = field(default_factory=lambda: Path.cwd())
+    ops_file: Path | None = None  # Looper's ops file, which the optional shell sandbox keeps unreadable
     max_context_tokens: int = 100_000
     http_ready: asyncio.Event | None = None
     dashboard_url: str = ""  # the dashboard's address, for the task links after a completion turn's reply
@@ -2066,6 +2068,15 @@ class ManagerAgent:
                                                                    launch.library, session_key=self._session_now().key))
         launch = await token.step("llmrec_attach", llmrec.attach(
             launch, agent_id=self.agent_id, task_id=None, reuse=True, cwd=self._session_work_dir()))
+        if manager_shell_sandbox.applies(self.agent_id, main_session=self._session_now().key == MAIN_SESSION):
+            if problem := manager_shell_sandbox.unsupported(launch):
+                raise ProfileUnavailable(problem, agent_settings.profile_source)
+            try:
+                launch = await token.step("shell_sandbox", manager_shell_sandbox.attach(
+                    launch, runtime_root=self._runtime_root, work_dir=self._session_work_dir(),
+                    config_file=self._config.ops_file))
+            except manager_shell_sandbox.SandboxRefused as exc:
+                raise TurnFailed(exc.reply, exc.error) from None
         if ask.turn is not None:
             ask.turn.runtime = launch.runtime.type  # named in what the turn binding logs
         # The turn's own tools: a change of them between turns (a group turn after the user's own) restarts the process.
@@ -2074,6 +2085,9 @@ class ManagerAgent:
         self._memory_contract = ops_memory.contract_for(tools)
         self._research = self._research_sources(tools, launch)
         system_prompt = self._composed_prompt(agent_settings)
+        if launch.shell_sandbox is not None:
+            system_prompt = await token.step("shell_sandbox", asyncio.to_thread(
+                manager_shell_sandbox.with_instructions, system_prompt, self._session_work_dir()))
         try:
             prompt_file = system_prompt.write_file(self._session_root())
         except OSError as exc:
@@ -2186,7 +2200,8 @@ class ManagerAgent:
                 await token.step("resident_admission", self._router.admit(session, envelope))
                 await token.keep("claude_start", self._claude.start(
                     command, cwd=str(self._session_work_dir()), signature=signature, env=self._session_environment(launch),
-                    totals=self._session_totals, price=launch.price), seconds,
+                    totals=self._session_totals, price=launch.price,
+                    **manager_shell_sandbox.start_options(launch)), seconds,
                     undo=lambda: self._claude.stop(kill=True))
             finally:
                 await self._router.release(session)
@@ -2279,6 +2294,9 @@ class ManagerAgent:
                              HANDOFF_TIMEOUT_SEC + 30)
         # A process without the outbound review's hook, replaced by one with it, ends with its whole tree.
         unhooked = launch.tool_hook is not None and (self._process is None or self._process.launch.tool_hook is None)
+        # So does an unsandboxed process replaced by a sandboxed one: what it left running has no sandbox.
+        unhooked = unhooked or launch.shell_sandbox is not None and (
+            self._process is None or self._process.launch.shell_sandbox is None)
         if launch.runtime is not self._claude_runtime:
             # Each runtime type keeps its resident sessions its own way (after the old one's handoff).
             await token.keep("claude_stop", self._stop_replaced_session(whole_tree=unhooked), 30)
@@ -2352,7 +2370,9 @@ class ManagerAgent:
                             command, cwd=str(self._session_work_dir()), signature=signature, env=self._session_environment(launch),
                             totals=self._session_totals if run.resuming else None,
                             autonomous=self._autonomous_turns(command, prepared.system_prompt, launch),
-                            price=launch.price), seconds, undo=lambda: self._claude.stop(kill=True))
+                            price=launch.price,
+                            **manager_shell_sandbox.start_options(launch)),
+                            seconds, undo=lambda: self._claude.stop(kill=True))
                 except TurnStopped:
                     self._process = _Process(self._claude.command or command, signature, prepared.system_prompt, launch,
                                              prepared.signature_components)
@@ -3147,6 +3167,7 @@ class ManagerAgent:
                 await recorder.end_left_open(cancelled, output_text="".join(text_parts) or token.partial or None)
                 raise
             error = (str(exc) if isinstance(exc, TurnBlocked) else
+                     exc.error if isinstance(exc, manager_shell_sandbox.SandboxRefused) else
                      f"Manager stopped reading Claude: {type(exc).__name__}: {exc}")
             await recorder.finish(
                 output_text="".join(text_parts) or None, result_event=None,
@@ -3161,6 +3182,8 @@ class ManagerAgent:
                 except Exception:
                     logger.debug("failed to record manager activity", exc_info=True)
             await self._link_turn_task(recorder, ops_turn)
+            if isinstance(exc, manager_shell_sandbox.SandboxRefused):  # told as it is: why the turn did not run
+                raise TurnFailed(exc.reply, exc.error) from None
             if await failures.typing_mode() is failures.FailureTyping.ACT:
                 found = recorder.failure_signal()
                 if reply := _typed_failure_reply(found):
@@ -3552,6 +3575,8 @@ class ManagerAgent:
         # A process without the outbound review's hook writes no handoff while the review is on.
         if self._claude.started and process is not None and not self._claude.stale(process.signature) \
                 and not (outbound_hook.known_enabled() and process.launch.tool_hook is None) \
+                and not manager_shell_sandbox.stale_process(self.agent_id, process.launch,
+                                                            main_session=session.key == MAIN_SESSION) \
                 and (session.session_runtime != "api" or api_history):
             # The handoff's prompt is not the user's message: it gets a cancel of its own, requested with the turn's, so
             # that writing it does not make the turn "running" or its message "seen".
