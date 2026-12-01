@@ -286,7 +286,7 @@ async def _role(role: AgentType = AgentType.PROCESSOR) -> _Role:
 def _problem(settings: AgentSettings, role: AgentType = AgentType.PROCESSOR) -> str | None:
     """Why ``settings`` cannot run the processor (or ``role``): the layers could not be read (a run never falls back
     to the built-in profile then), the profile cannot run the role, or its runtime's adapter has no tool-less mode."""
-    from .runtimes import ADAPTERS, Capability
+    from .runtimes import ADAPTERS, Capability, can_replace_for
 
     if settings.error:
         return settings.error
@@ -296,7 +296,18 @@ def _problem(settings: AgentSettings, role: AgentType = AgentType.PROCESSOR) -> 
     if adapter is None or Capability.NO_TOOLS not in adapter.capabilities:
         return (f"Agent Profile {settings.profile.name!r} cannot run {_named(role)}: its runtime "
                 f"{settings.profile.runtime.type!r} has no mode without tools")
+    if adapter.roles is not None and role.value not in adapter.roles:
+        return (f"Agent Profile {settings.profile.name!r} cannot run {_named(role)}: its runtime "
+                f"{settings.profile.runtime.type!r} runs only the {', '.join(sorted(adapter.roles))}")
+    if not can_replace_for(adapter, _launch(settings, role)):
+        return (f"Agent Profile {settings.profile.name!r} cannot run {_named(role)}: its runtime "
+                f"{settings.profile.runtime.type!r} cannot replace its system prompt")
     return None
+
+
+def _launch(settings: AgentSettings, role: AgentType) -> Launch:
+    """The launch of a processor run (or ``role``'s): no tool at all."""
+    return Launch(settings, role=role, access=None if role is AgentType.PROCESSOR else Access.ADVISOR)
 
 
 def _check_role(role: AgentType) -> None:
@@ -476,8 +487,7 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
                             detail=f"{'the processor role' if role is AgentType.PROCESSOR else _named(role)} is "
                                    "turned off (Settings → Roles)")
     cap = min(budget_usd, settings.max_budget_usd or budget_usd)
-    launch = Launch(replace(settings, max_budget_usd=cap), role=role,
-                    access=None if role is AgentType.PROCESSOR else Access.ADVISOR)
+    launch = _launch(replace(settings, max_budget_usd=cap), role)
     if translated(launch):
         return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=(
             f"Agent Profile {launch.profile.name!r} runs through the local gateway, which records its requests; "

@@ -65,6 +65,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
 
 from ..chat_scopes import LaunchMode
@@ -94,6 +95,20 @@ class ApiFamily(str, Enum):
     @property
     def label(self) -> str:
         return {self.ANTHROPIC: "Anthropic", self.OPENAI: "OpenAI"}[self]
+
+
+def anthropic_root(base_url: str) -> str:
+    """The endpoint root without a trailing ``/v1``: the form Claude Code and the presets save.
+
+    Only the exact last path segment ``v1`` is dropped; ``/v1beta`` and ``/api/v1x`` stay.
+    """
+    root = base_url.rstrip("/")
+    return root[:-3].rstrip("/") if root.rsplit("/", 1)[-1] == "v1" and urlsplit(root).path else root
+
+
+def anthropic_url(base_url: str, resource: str) -> str:
+    """``<root>/v1/<resource>`` for an anthropic-messages endpoint, whether or not the saved base_url ends in /v1."""
+    return f"{anthropic_root(base_url)}/v1/{resource}"
 
 
 class ApiProtocol(str, Enum):
@@ -529,6 +544,13 @@ class RuntimeAdapter(ABC):
     # Claude Code's does (``--max-budget-usd``); a runtime that reports its cost only when a run ends has no cap.
     runtime_cost_capped: ClassVar[bool] = True
     can_replace_system_prompt: ClassVar[bool] = False
+    # Whether its usage never splits cache writes by duration and its writes have one price (DSH): a cost at its
+    # provider's prices is then exact without the split. False for every other runtime.
+    cache_writes_untimed: ClassVar[bool] = False
+    # Whether a launch with no tool (``Launch.no_tools``) replaces the system prompt although a launch with tools
+    # cannot: the runtime's own prompt describes tools the run does not have. A narrower claim than
+    # ``can_replace_system_prompt``, which also decides a Manager's, Planner's or Worker's mode (``can_replace_for``).
+    replaces_prompt_without_tools: ClassVar[bool] = False
     # Its runs load the operator's personal configuration (they keep the operator's HOME), and nothing turns that off.
     loads_operator_config: ClassVar[bool] = False
     # How its resident sessions run. A runtime with ACP falls back to a process per turn when it cannot serve one.
@@ -751,6 +773,21 @@ class RuntimeAdapter(ABC):
         """Why a run failed, from what its runtime reported (``failures``); None when it does not say."""
         return None
 
+    # --- Reading a finished run's result (the defaults are Claude Code's result shape) ---
+
+    def refused(self, result: Mapping[str, Any]) -> bool:
+        """Whether the model refused to answer, as the result says."""
+        return result.get("stop_reason") == "refusal"
+
+    def rate_limited(self, result: Mapping[str, Any]) -> bool:
+        """Whether the model's rate limit or quota stopped the run, as the result says."""
+        return result.get("api_error_status") == 429
+
+    def answered_models(self, result: Mapping[str, Any]) -> tuple[str, ...] | None:
+        """The models that answered, sorted, as the result's usage names them; None when the runtime does not
+        report which model answered (the check that another model answered cannot be made)."""
+        return tuple(sorted(str(name) for name in (result.get("modelUsage") or {})))
+
     # --- Its own login ---
 
     # The models the Agent Profile form suggests with the runtime's own login (any model is taken).
@@ -806,6 +843,12 @@ def room_push(launch: Launch) -> RoomPush:
 def waits_without_turns(runtime: RuntimeAdapter) -> bool:
     """Whether a run can stay idle between turns and wake on input or background work."""
     return runtime.run_input and Capability.AUTONOMOUS_TURNS in runtime.capabilities
+
+
+def can_replace_for(adapter: RuntimeAdapter, launch: Launch) -> bool:
+    """Whether ``launch`` replaces ``adapter``'s default system prompt: the runtime can in every launch, or only in
+    one without tools (``replaces_prompt_without_tools``)."""
+    return adapter.can_replace_system_prompt or (launch.no_tools and adapter.replaces_prompt_without_tools)
 
 
 def replace_refusal(adapter: RuntimeAdapter) -> str | None:

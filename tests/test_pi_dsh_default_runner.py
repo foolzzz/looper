@@ -616,7 +616,7 @@ def test_executable_removed_after_enable_names_cause_and_opt_out(tmp_path, monke
 
     async def exercise():
         try:
-            launch = SimpleNamespace(role=AgentType(role))
+            launch = SimpleNamespace(role=AgentType(role), no_tools=False)  # a real Launch always has it
             with pytest.raises(RuntimeUnsupported) as caught:
                 if role == "manager":
                     adapter.resident_command(kind, cwd=tmp_path, prompt_file=tmp_path / "absent", launch=launch)

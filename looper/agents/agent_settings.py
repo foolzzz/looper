@@ -1052,10 +1052,10 @@ class Launch:
         # A consult resumes a seat's session and is read-only: it appends, whatever the seat's role.
         if self.role is None or self.consult:
             return SystemPromptMode.APPEND
-        from .runtimes import ADAPTERS
+        from .runtimes import ADAPTERS, can_replace_for
 
         adapter = ADAPTERS.get(self.profile.runtime.type)
-        if adapter is None or not adapter.can_replace_system_prompt:
+        if adapter is None or not can_replace_for(adapter, self):
             return SystemPromptMode.APPEND
         return self.settings.system_prompt_mode
 

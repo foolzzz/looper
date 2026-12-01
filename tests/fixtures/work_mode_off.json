@@ -34,6 +34,7 @@
     "fail_kind": null,
     "goal_id": "frozen-goal",
     "id": "<task>",
+    "initiator": null,
     "manager_id": "manager",
     "origin_channel_id": "",
     "origin_reply_route": null,

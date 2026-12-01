@@ -70,7 +70,7 @@ owner 数据位于 `<runtime_root>/.local/dsh/owners/<opaque-owner>/`，其下�
 现有 `ProviderSpec` 没有厂商字段。这里“DeepSeek only”明确为 **DeepSeek 模型白名单 + API key + Messages 协议 + 固定 dsh DeepSeek route**，不以 provider 的展示名、id 或 URL 子串猜厂商，也不把任意 OpenAI 协议 provider 当 DeepSeek。允许 provider 指向显式 Messages-compatible 网关；这不证明网关实际供应商，最终请求对象需真实验收。
 
 - `auth=API_KEY` 且含 `ANTHROPIC_MESSAGES`；纯 `OPENAI_CHAT`、Responses、OAuth 拒绝。
-- 精确模型映射：`deepseek-flash` / `deepseek-flash[1m]` → `deepseek-flash`；`deepseek-v4-pro` / `deepseek-v4-pro[1m]` → `deepseek-v4-pro`。保留原 provider catalog 的成员校验。其他别名直接拒绝，不做前缀或日期后缀猜测。
+- 精确模型映射：`deepseek-flash` / `deepseek-flash[1m]` → `deepseek-flash`；`deepseek-v4-pro` / `deepseek-v4-pro[1m]` → `deepseek-v4-pro`。保留原 provider catalog 的成员校验。其他别名直接拒绝，不做前缀或日期后缀猜测。（已取代：现在接受 provider 下保存的任何模型，模型 id 原样发送，只有两个 `[1m]` 别名在发送时去掉后缀；registry view 的 DSH `supported_models` 为 null。）
 - effort：未设则采用 dsh 默认 `high`；dsh 包本身接受 `off / low / high / max`，但 Looper 当前设置入口没有 `off`，v0 对外仅接受 `low / high / max`；拒绝 `off/medium/xhigh`，不静默映射，也不扩大共享 effort 枚举。
 - `baseURL` 取绑定 provider 的 `base_url`，为空才用 `https://api.deepseek.com/anthropic`。沿用 URL 校验；传给 dsh 由其追加 `/v1/messages`，已有最终 `/v1` 不重复。不能把 OpenAI `/v1/chat/completions` 根改写成 Messages 根。[D8]
 
@@ -106,9 +106,9 @@ patch 根据实测 composition 的 **entry id** 写，替换 config 时重述需
 
 ### 提示词与 bootstrap
 
-`can_replace_system_prompt=False`：由既有 `Launch.system_prompt_mode` 得到有效 append，UI 用 `replace_refusal` 显示原因；不改其他运行时/角色保存的 replace 默认值。
+`can_replace_system_prompt=False`：带工具的启动由既有 `Launch.system_prompt_mode` 得到有效 append，UI 用 `replace_refusal` 显示原因；不改其他运行时/角色保存的 replace 默认值。不带工具的启动（`Launch.no_tools`，现在是 advisor 和 advice_check）例外：适配器的窄属性 `replaces_prompt_without_tools=True`，经 `runtimes.can_replace_for` 判断，Looper 文本就是完整的系统提示，DSH 不加任何一段。
 
-不能直接把任意 Looper 文本塞进 `personaSuffix`：其中的 `{{...}}` 会被当模板变量。新增一个很小的 Looper bootstrap ESM 模块，以 `systemPrompt.section({name:'looper',order:20000,text,interpolate:false})` 追加字面文本。它依次加入 Profile custom prompt、必要的 runtime notes、受管项目指令、Looper 既有分层 prompt，契约仍在 Looper 段最后；不声称覆盖 dsh 内建系统段。`prompt_blocks` 与真实写入共用 builder，预览显示 dsh 内建段不可展开、有效 append、注入文本和哈希。[D5,D13]
+不能直接把任意 Looper 文本塞进 `personaSuffix`：其中的 `{{...}}` 会被当模板变量。新增一个很小的 Looper bootstrap ESM 模块，以 `systemPrompt.section({name:'looper',order:20000,text,interpolate:false})` 追加字面文本。它依次加入 Profile custom prompt、必要的 runtime notes、受管项目指令、Looper 既有分层 prompt，契约仍在 Looper 段最后；带工具的启动不声称覆盖 dsh 内建系统段；无工具的启动用 complete 段替换（见上）。`prompt_blocks` 与真实写入共用 builder，预览显示 dsh 内建段不可展开、有效 append、注入文本和哈希。[D5,D13]
 
 runtime notes 明确 Worker/Reviewer 的最终报告才会释放后续评审或决策；工作完成后应结束本轮，不能留在 room 等尚未启动的 Reviewer 或离线 consult 提问。Manager/WorkerPool 的存活检查依据消息监听循环，不依赖未被该 Profile 选择的 Claude 可执行文件，避免仅安装 dsh 时被监督器误重启并取消在途运行。
 

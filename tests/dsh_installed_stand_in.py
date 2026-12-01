@@ -16,6 +16,13 @@ def read_records(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+def enabled_ids(entries: list[dict]) -> set[str]:
+    """The plugins a ``--dump-config`` listing leaves enabled. Only the boolean ``true`` disables one: the dump keeps
+    a platform-gated ``disabled: !!js <expression>``, which a YAML parser reads as a non-empty string and which is
+    enabled wherever it evaluates false."""
+    return {row["id"] for row in entries if row.get("disabled") is not True}
+
+
 def tool(name: str, arguments: dict) -> dict:
     return {"type": "tool_use", "name": name, "input": arguments}
 
