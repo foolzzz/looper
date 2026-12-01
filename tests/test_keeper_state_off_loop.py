@@ -87,12 +87,14 @@ def _install_during_read(monkeypatch: pytest.MonkeyPatch, loop: asyncio.Abstract
                 try:
                     action()
                 finally:
+                    # Set this before returning. A cancel wakes the task after this callback,
+                    # and the worker may still be blocked in wait when the test asserts.
+                    seen["during"] = True
                     done.set()
 
             loop.call_soon_threadsafe(act)
             if not done.wait(2):
                 raise AssertionError("the loop did not run during the keeper state read")
-            seen["during"] = True
         return original(path)
 
     monkeypatch.setattr(keeper, "read_json", read)
