@@ -704,7 +704,8 @@ async def _someone_elses(turn: Turn) -> bool:
 async def _operators_chat(chat: dict[str, Any], envelope: MessageEnvelope) -> bool:
     """Whether a stored chat (``db.chat.recent_conversations``) is the operator's own: the dashboard's, or a direct
     chat with the operator, told by its Telegram chat id, its recorded sender (``chat_direct_threads``) or the
-    message being answered. A chat nothing tells, a group's included, counts as someone else's."""
+    message being answered, when that came through the chat's own bot. A chat nothing tells, a group's included,
+    counts as someone else's."""
     if all(item.get("channel") == "web" for item in chat["messages"]):
         return True
     session_id = chat["session_id"]
@@ -718,7 +719,9 @@ async def _operators_chat(chat: dict[str, Any], envelope: MessageEnvelope) -> bo
         if thread.channel_type == "telegram" and thread.chat_id == operator:  # a private chat's id is its user's
             return True
         origin = _message_origin(envelope)
-        if session_id == _session_key(envelope) and operator_identity.is_operator(
+        # A dashboard turn's session key is whatever thread it names: only the thread's own bot vouches for it.
+        own_bot = (origin["channel"], origin["channel_id"]) == (thread.channel_type, thread.channel_id)
+        if own_bot and session_id == _session_key(envelope) and operator_identity.is_operator(
                 channel=origin["channel"], group=origin["group"], sender=origin["sender"],
                 client_id=_message_client(envelope)[0], operator_id=operator):
             return True
