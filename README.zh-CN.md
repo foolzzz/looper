@@ -276,7 +276,7 @@ PostgreSQL 是启动的硬性依赖。空库只运行一次 `looper/db/schema.sq
 
 ### HTTP API
 
-控制台使用操作者认证：在服务所在机器上运行 `looper dashboard`，用一次性链接打开已登录的浏览器；任何浏览器也可以用 `looper auth set-password` 设置的账号和密码登录。程序使用操作者或 API 客户端的 Bearer token；客户端管理仅限操作者。下列已迁移的 v1 操作用 POST 和 JSON 请求体，成功返回 200 `{status: "ok", result: ...}`（`OpOk`），失败返回类型化错误；客户端确认规则见参考文档。主要的路由分组：
+控制台使用操作者认证：在服务所在机器上运行 `looper dashboard`，用一次性链接打开已登录的浏览器；任何浏览器也可以用 `looper auth set-password` 设置的账号和密码登录。登录会话保留 7 天，服务重启后仍然有效；`looper auth sign-out-everywhere` 让所有浏览器登出。程序使用操作者或 API 客户端的 Bearer token；客户端管理仅限操作者。下列已迁移的 v1 操作用 POST 和 JSON 请求体，成功返回 200 `{status: "ok", result: ...}`（`OpOk`），失败返回类型化错误；客户端确认规则见参考文档。主要的路由分组：
 
 | 分组 | 接口 | 用途 |
 |---|---|---|

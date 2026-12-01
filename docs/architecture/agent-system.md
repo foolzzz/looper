@@ -10284,7 +10284,8 @@ password set on the server's machine by
 `looper auth set-password [--user NAME] [--runtime-root DIR]`. The user defaults
 to `admin` and accepts `[A-Za-z0-9._-]{1,64}`; the password needs at least
 8 characters and is read twice without echo, never from an argument.
-`looper auth clear-password [--runtime-root DIR]` removes it. Both commands
+`looper auth clear-password [--runtime-root DIR]` removes it, and
+`looper auth sign-out-everywhere [--runtime-root DIR]` signs every browser out. These commands
 use the same default runtime root as `looper serve`.
 
 `<runtime root>/operator-password` is a mode-0600 JSON file, checked and read
@@ -10311,9 +10312,19 @@ with a server-log pointer. Success redirects to `/` (303) with
 `looper_session_<port>=<id>; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800`;
 `Secure` is added only when `dashboard_url` starts with `https://`.
 The random session ID is not the token. Password and sign-in link sessions share this cookie and store.
-Sessions last 7 days in memory, at most 100 (expired first, then oldest removed); restarting the server ends them,
-and so does setting or clearing the password through the API (a password file changed on disk ends the password
-sessions). `POST /logout` ends the presented session,
+Sign-in sessions persist across restarts: they last 7 days, at most 100 (expired first, then oldest removed), in
+`<runtime root>/operator-sessions`, a mode-0600 file (at most 64 KiB, replaced atomically, writers hold a `flock`
+on the runtime root; no database migration) with the same safety checks as the token. Each entry holds only
+`digest`, `source` (`link` or `password`), `created` and `expires`; the digest is an HMAC-SHA256 keyed with the
+operator token over the session ID and what signed in, so the file holds neither the ID nor the token. Every check
+reads the file. A session ends when it expires or signs out, when the password is set or cleared (API or CLI, even
+if none was set), on sign out everywhere (`looper auth sign-out-everywhere`, or
+`POST /api/v1/auth/sign_out_everywhere`), and when a server starts with a new operator token; a password file
+changed on disk ends the password sessions. The API forms also end unused sign-in links; after a CLI command an
+unused link lasts until it expires (60 seconds at most). Expired entries are pruned at start and on writes. A
+corrupt, oversized or unsafe store accepts no session: the server still starts, logs the reason once, Bearer
+requests are unaffected, and the next sign-in replaces the file. A sign-in that cannot save its session gets 503;
+a sign-out that cannot rewrite the file removes it. `POST /logout` ends the presented session,
 clears both cookies with `Max-Age=0`, and redirects to `/login` (303).
 Other methods on these paths get 405.
 
@@ -10554,8 +10565,9 @@ separate tokens and is not exported to API clients. No unversioned operator rout
   only for the same client and the same session, within 10 minutes. This is the client confirming its own request, not an operator approval: the client that sends the request also sends the confirmation, and Looper does not check that a person saw it (the Manager's chat is different: there only the operator confirms). Pending confirmations live in memory and are lost
   when the server restarts. Operators execute high operations in one request; the dashboard keeps its existing
   confirmation dialogs and never silently confirms a client confirmation.
-- **Credentials are the operator's.** `auth.set_password` and `auth.clear_password` accept only an operator token,
-  cookie or password session; a client token gets 403 `forbidden`, without any credential change. API client
+- **Credentials are the operator's.** `auth.set_password`, `auth.clear_password` and `auth.sign_out_everywhere`
+  accept only an operator token, cookie or password session; a client token gets 403 `forbidden`, without any
+  credential change. API client
   management (`POST /api/v1/clients/{list,create,revoke}`) is also operator-only. A client token never yields an operator session or a cookie.
 - **Local operations over v1.** `system.check` returns the self-check results, including pg_dump. Configuration
   export and import share their implementation with `looper_config_export` and the dashboard;
