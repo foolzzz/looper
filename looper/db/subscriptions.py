@@ -505,11 +505,25 @@ async def check_failures(conn: Db, schedule_id: str, *, limit: int) -> int:
     return next((index for index, row in enumerate(rows) if row["check_status"] != "failed"), len(rows))
 
 
-async def set_check_alert(conn: Db, schedule_id: str, at: datetime | None) -> bool:
-    """Start (``at``) or end (None) the subscription's failed-check alert, once: False when it already was so."""
-    condition = "check_alert_at IS NULL" if at is not None else "check_alert_at IS NOT NULL"
-    return await conn.execute(f"UPDATE subscriptions SET check_alert_at = $2 WHERE schedule_id = $1 AND {condition}",
-                              schedule_id, at) == "UPDATE 1"
+async def set_check_alert(conn: Db, schedule_id: str, at: datetime | None) -> int:
+    """Start (``at``) or end (None) the subscription's failed-check alert, once. Answers the notice episode the
+    switch opened or closed, or 0 when it already was so."""
+    return await _flip_alert(conn, schedule_id, "check", at)
+
+
+async def _flip_alert(conn: Db, schedule_id: str, kind: str, at: datetime | None) -> int:
+    from .schedule_notice_retries import _transaction, flip
+
+    column = f"{kind}_alert_at"
+    condition = f"{column} IS NULL" if at is not None else f"{column} IS NOT NULL"
+    async with _transaction(conn) as tx:
+        # The schedule's row first, as a delete takes it first.
+        await tx.execute("SELECT 1 FROM schedules WHERE id = $1 FOR NO KEY UPDATE", schedule_id)
+        changed = await tx.execute(
+            f"UPDATE subscriptions SET {column} = $2 WHERE schedule_id = $1 AND {condition}", schedule_id, at)
+        if changed != "UPDATE 1":
+            return 0
+        return await flip(tx, schedule_id, kind, opened=at is not None, now=at)
 
 
 async def skip_streak(conn: Db, schedule_id: str, *, limit: int) -> int:
@@ -522,11 +536,10 @@ async def skip_streak(conn: Db, schedule_id: str, *, limit: int) -> int:
     return next((index for index, row in enumerate(rows) if row["outcome"] != "skipped"), len(rows))
 
 
-async def set_skip_alert(conn: Db, schedule_id: str, at: datetime | None) -> bool:
-    """Start (``at``) or end (None) the subscription's skipped-window alert, once: False when it already was so."""
-    condition = "skip_alert_at IS NULL" if at is not None else "skip_alert_at IS NOT NULL"
-    return await conn.execute(f"UPDATE subscriptions SET skip_alert_at = $2 WHERE schedule_id = $1 AND {condition}",
-                              schedule_id, at) == "UPDATE 1"
+async def set_skip_alert(conn: Db, schedule_id: str, at: datetime | None) -> int:
+    """Start (``at``) or end (None) the subscription's skipped-window alert, once. Answers the notice episode the
+    switch opened or closed, or 0 when it already was so."""
+    return await _flip_alert(conn, schedule_id, "skip", at)
 
 
 async def update_run(conn: Db, run_id: str, **fields: Any) -> None:

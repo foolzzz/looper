@@ -357,14 +357,14 @@ def test_pi_and_dsh_manager_models_profiles_and_config_import_share_pairing_rule
         listed = await _tool(chat, "looper_models", action="list", runtime=runtime)
         ids = {m["model_id"] for m in listed["models"]}
         assert model["model_id"] in ids and wrong_protocol["model_id"] not in ids
-        assert (unsupported["model_id"] in ids) == (runtime == "pi")
+        assert unsupported["model_id"] in ids  # neither runtime keeps a model list of its own
         created = await _tool(chat, "looper_agent_profiles", action="create", name="native", runtime=runtime,
                               model=model["model_id"], effort=effort, custom_prompt="Keep this instruction.")
         assert created["profile"]["runtime"] == runtime and created["profile"]["effort"] == effort
         listed_profiles = await _tool(chat, "looper_agent_profiles", action="list")
         kind = next(t for t in listed_profiles["runtime_types"] if t["type"] == runtime)
         assert effort in kind["effort_levels"] and protocol in kind["protocols"]
-        assert kind["supported_models"] is None if runtime == "pi" else model_name in kind["supported_models"]
+        assert kind["supported_models"] is None
         (refused,) = await chat.say("创建不兼容配方", ("looper_agent_profiles", {
             "action": "create", "name": "bad", "runtime": runtime,
             "model": wrong_protocol["model_id"]}))

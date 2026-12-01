@@ -22,7 +22,7 @@ from looper.db import profile_registry as db
 
 from .agent_settings import SettingsError, model_name
 from .profile_registry import CONTEXT_WINDOW_MAX, RegistryNotFound, provider_spec, unset_price_defaults
-from .runtimes import ApiFamily, ApiProtocol, AuthKind
+from .runtimes import ApiFamily, ApiProtocol, AuthKind, anthropic_url
 
 LIST_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 LISTING_BUDGET_S = 15
@@ -89,8 +89,7 @@ async def list_models_at(family: ApiFamily, base_url: str, api_key: str | None, 
                          client: httpx.AsyncClient) -> Listing:
     """Read a bounded model list; never follow redirects or expose the response body."""
     anthropic = family is ApiFamily.ANTHROPIC
-    root = base_url.rstrip("/")
-    url = root + ("/v1/models" if anthropic else "/models")
+    url = anthropic_url(base_url, "models") if anthropic else base_url.rstrip("/") + "/models"
     headers = {"anthropic-version": ANTHROPIC_VERSION} if anthropic else {}
     if api_key:
         headers["x-api-key" if anthropic else "Authorization"] = api_key if anthropic else f"Bearer {api_key}"

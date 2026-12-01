@@ -26,6 +26,7 @@ from typing import Any
 
 import pytest
 
+from evals.prompt_regression import spend as spending
 from evals.prompt_regression import __main__ as cli
 from evals.prompt_regression import compare, fake_claude, metrics, runner
 from evals.prompt_regression import tasks as task_list
@@ -2281,9 +2282,23 @@ def test_a_task_the_harness_cannot_follow_is_cancelled_with_its_cost(tmp_path: P
     assert [path for path, _ in api.posts] == ["/api/v1/tasks/create", "/api/v1/ops/task_control/start", "/api/v1/ops/task_control/cancel"]
 
 
+def _scope(tmp_path: Path) -> spending.SpendScope:
+    ledger = spending.SpendLedger(tmp_path / "spend.jsonl", total_cap=100)
+    ledger.approve()
+    return spending.SpendScope.open(ledger, "case", 1, "sonnet")
+
+
 def test_real_claude_gets_the_per_run_budget(tmp_path: Path) -> None:
-    script = runner.install_claude(tmp_path, mode="real", max_budget_usd=0.25, real_claude="/opt/claude dir/claude")
-    assert script.read_text().splitlines()[-1] == "exec '/opt/claude dir/claude' \"$@\" --max-budget-usd 0.25"
+    scope = _scope(tmp_path)
+    script = runner.install_claude(tmp_path, mode="real", max_budget_usd=0.25, real_claude="/opt/claude dir/claude",
+                                   spend=scope)
+    assert script.read_text().splitlines()[-1].endswith(f"launch {tmp_path / 'claude-spend.json'} \"$@\"")
+    config = json.loads((tmp_path / "claude-spend.json").read_text())
+    assert config["command"] == ["/opt/claude dir/claude"] and config["per_call"] == 0.25
+    unguarded = runner.install_claude(tmp_path / "unguarded", mode="real", max_budget_usd=0.25,
+                                      real_claude=shutil.which("true"))  # never an unguarded real CLI
+    refused = subprocess.run([str(unguarded), "--print"], input="", capture_output=True, text=True, timeout=60)
+    assert refused.returncode == spending.REFUSED_EXIT and "spend ledger" in refused.stderr
     # No `claude` and no Claude Code agent: nothing is installed; a Claude Code agent is refused by require_claude.
     assert runner.install_claude(tmp_path / "none", mode="real", max_budget_usd=0.25, real_claude=None) is None
     with pytest.raises(runner.EvalError):
@@ -2307,8 +2322,9 @@ def test_with_a_real_reviewer_task_the_stand_in_hands_claude_code_every_run_but_
     scenarios.write_text(json.dumps({str(scripted.resolve()): {"real_reviewer": True, "plan": []},
                                      str(other.resolve()): {"plan": []}}))
     script = runner.install_claude(tmp_path / "bin", mode="real", scenarios=scenarios, max_budget_usd=0.25,
-                                   real_claude=str(real), real_reviewer=True)
-    assert script.read_text().splitlines()[-1].startswith(f"LOOPER_EVAL_REAL_CLAUDE={real} exec ")
+                                   real_claude=str(real), real_reviewer=True, spend=_scope(tmp_path))
+    assert json.loads((tmp_path / "bin" / "claude-spend.json").read_text())["env"] == {
+        "LOOPER_EVAL_REAL_CLAUDE": str(real)}
 
     def started(cwd: Path, task_section: str) -> list[list[str]]:
         prompt = tmp_path / "prompt.md"
@@ -2320,7 +2336,7 @@ def test_with_a_real_reviewer_task_the_stand_in_hands_claude_code_every_run_but_
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     review, work = "## Task\nThe step under review: s1\n", "## Task\nYour step: s1\n"
-    budget = ["--max-budget-usd", "0.25"]
+    budget = ["--max-budget-usd", "0.2500"]
     # That task's Reviewer is Claude Code, with every argument; its Worker plays the script.
     assert started(scripted, review) == [["--append-system-prompt-file", str(tmp_path / "prompt.md"), *budget]]
     assert started(scripted, work) == []

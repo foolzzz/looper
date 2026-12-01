@@ -187,7 +187,7 @@ async def _run(child: ChildRun, *, spawn_id: int, brief: Brief, settings: AgentS
     def unknown_cost(result: CallResult[T]) -> CallFailed | None:
         if result.record_id is None or cost_status(result.cost_usd) is CostStatus.KNOWN:
             return None
-        models = ", ".join(result.execution.models) or "unknown"
+        models = ", ".join(result.execution.models or ()) or "unknown"
         logger.warning("models %s: consult budget cannot be verified: cost unknown; no retry or answer", models)
         reason = f"its cost is unknown, so its cap of {cap_usd:g} USD cannot be checked"
         if isinstance(result, CallFailed) and result.failure is not CallFailure.RUNTIME:

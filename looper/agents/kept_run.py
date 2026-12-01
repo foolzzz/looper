@@ -498,11 +498,26 @@ class KeptRun:
                     stream.feed(stream.offset, data)
         stream.feed_eof(stream.offset)
 
+    def _take_exit(self) -> bool:
+        """Settle an exit reported by child/exited or recorded by the keeper.
+
+        A lost connection says nothing about the child. Output that was not
+        delivered is read from the log.
+        """
+        if self._process.returncode is None:
+            state = keeper.read_json(self.run_dir / keeper.STATE) or {}
+            exit_code, sig = state.get("exit_code"), state.get("signal")
+            if (state.get("state") != keeper.KeeperState.EXITED
+                    or (type(exit_code) is not int and type(sig) is not int)):
+                return False
+            logger.warning("keeper connection lost before an exit arrived for %s; using the keeper's record",
+                           self._label)
+            self._exited(exit_code, sig)
+        self._finish_output((self.run_dir / keeper.STDOUT).stat().st_size)
+        return True
+
     async def _closed(self):
-        if not self._active() or self._ending:
-            return
-        if self._process.returncode is not None:
-            self._finish_output((self.run_dir / keeper.STDOUT).stat().st_size)
+        if not self._active() or self._ending or self._take_exit():
             return
         self.state = KeptRunState.LOST
         self._process.stdout.feed_eof(self._process.stdout.offset)
@@ -596,7 +611,10 @@ class KeptRun:
                     exit_code, sig = await self._client.end(timeout=15)
                     self._exited(exit_code, sig)
                 except Exception:
-                    if self._active() and self._process.returncode is None:
+                    # Deliver the queued notifications before judging the exit.
+                    await self._client.close()
+                    await self._client.wait_closed()
+                    if self._active() and not self._take_exit():
                         self.state = KeptRunState.LOST
                         self._finished.set()
                         await self._end_orphan()

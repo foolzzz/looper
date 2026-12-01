@@ -1080,23 +1080,97 @@ them.
 - **Ref reports.** In an in-place direct session the model's Bash writes the real `.git`, so a turn
   can move a branch, delete a tag or switch `HEAD`. `task_manager_refs` records `refs/heads`,
   `refs/tags` and `HEAD` before every turn in the running turn's memory (the sandbox cannot reach it;
-  `refs/remotes` and anything else are never read, and packed refs, `gc` and reflogs show no change
+  nothing else is listed, and packed refs, `gc` and reflogs show no change
   because values are compared, not files), compares them after, and says what changed in the task
-  conversation with one restore command per ref (`git update-ref --no-deref`, or `git symbolic-ref` for a
-  symbolic ref). Names are shown with control and format characters written as `\uXXXX`. It never restores anything and
+  conversation with one restore command per entry. Commands are given only where the repository keeps its refs in
+  files. **On a reftable repository the report is informational only:** it lists the changes Looper sees, each with
+  no command and `ref_backend_unsupported` (an entry that was not read keeps `ref_file_unreadable`), and the
+  conversation says so. Looper decides this from `extensions.refStorage`, where git records the backend: it is read
+  from the repository's own config, without includes, the way git reads it. The file is read through the same
+  descriptors as ref files (never a link) and git parses those bytes. Only an absent key or `files` counts, before and after git reads the refs, in
+  both of the turn's snapshots; any other value, or a `config` that is linked, has another hard link, is over 1 MiB
+  or cannot be read or parsed, is treated like reftable. The rules below about commands apply to the files backend.
+  A symbolic ref is recorded hop by hop: the direct target
+  of every link (`git symbolic-ref --no-recurse`), dangling links included (git does not list those, so their
+  names come from the loose ref files; a reftable repository has none, and a link newly made dangling there is
+  not seen), and every ref its chain goes through outside branches and tags (a `refs/remotes` ref is read only
+  as such a hop). A change of what any hop holds is a change, also when the commit it resolves to stays.
+  A ref no symbolic ref ties to another keeps a plain `git update-ref --no-deref` command that applies only while
+  the ref still reads the reported value. Refs that chains tie together share one command, listed under each of
+  them: one `git update-ref --stdin` transaction that puts back every hop that changed to its value before the
+  turn and checks every other hop it reads through, so it applies completely or not at all and needs running
+  once; the order of commands does not matter. Two checks a transaction cannot make are the shell's, ahead of
+  it: that a ref which was not symbolic when the turn ended still is not, and the direct target of a link the
+  command turns back into a direct ref. A ref outside branches and tags that only the chains after the turn read has
+  no recorded earlier value: it is checked, never written. When no such command can be built, the entry has no
+  command but `not_restorable`: `too_many_symrefs` (more than 200 symbolic refs), `git_too_old` (older than
+  git 2.46), `chain_outside_refs` (a chain through a name such as `HEAD`), `chain_unreadable` (git could not
+  read a hop), `ref_file_unreadable` (below), `overlapping_turn` (below), `other_task_branch` (an `info` entry,
+  below) or `ref_backend_unsupported` (above); the conversation says why in text the dashboard writes. The command that creates a deleted ref again
+  names the zero object id as the expected value, so it refuses once the name exists again. A missing command never hides a change: where git is not asked for direct targets or cannot read
+  one, a link whose own file, or the file of a hop outside branches and tags, spells another target is still listed
+  (a reftable repository has no such files, so there a retarget that leaves the end of the chain is not seen in
+  that state). Two in-place turns of different tasks on one repository (linked worktrees included) that run at the
+  same time cannot be told apart by comparing values, so each of their reports lists its changes with no command
+  (`overlapping_turn`, unless another reason already applies), also for refs the other turn never touched; the
+  windows are kept in the server's memory. Not covered: a ref changed during a turn by anything else (a Worker, a
+  worktree session, the operator, a background process) is still reported, with a command, as part of that turn. When
+  only one of a turn's two snapshots has direct targets, an unchanged dangling link that reads through a link outside
+  branches and tags may be listed (without a command). The 2.46
+  floor is for the transaction's symbolic-ref lines; Looper runs the `git` on the server's `PATH`, and with an
+  older one each such entry reads, in the conversation,
+  `<ref> <change>（<old> → <new>） 不能给出恢复命令：本机的 git 版本低于 2.46，无法核对并改写符号引用；请自己检查这个引用。`
+  (the server logs `task Manager refs: this git cannot restore symbolic refs; their direct targets are not read`);
+  direct refs that no chain ties keep their commands.
+  Looper's own reading of ref files goes through descriptors under the git directory (`safe_read`): each directory
+  is opened one component at a time and listed through its descriptor, never through a link, and a file is read only
+  when it is a regular one with a single hard link and at most 4 KiB (the old symlink spelling of a symbolic ref
+  counts only when the link text is a ref name). git itself does follow links there, so the files are read before
+  and again after git, and a refused ref, directory or file, with every link that reads through it, is dropped from
+  what git said: its entry is `unreadable` with no new value, no command and `ref_file_unreadable`, in every report
+  while it stays so, and "needs you" like any change. git also opens a symbolic ref's target outside `refs/`
+  (`x/y`, a single word, `worktrees/<name>/y`). Looper reads none of those but `HEAD` and the other root refs
+  (upper-case names), so every other such target is refused the same way, whether or not such a file exists. A `HEAD` or `packed-refs` that is not a file of its own
+  refuses the whole snapshot, and where the chain from `HEAD` is refused, the branch named is the one `HEAD` itself
+  holds. Not covered: a link put in place after Looper's first read and removed again before its second one, while
+  git runs between them.
+  Names are shown with control and format
+  characters written as `\uXXXX`. Looper never restores anything and
   raises no alert: a ref change is not an invariant violation. The `ref_report` event carries
   `report_id`, `changes`, `info`, `head`, `own_commits` and `needs_you`. A fast-forward of the task
-  branch is the Manager's own commits (`own_commits`) and is not listed; a reset, rewrite or delete of it
-  is listed but not "needs you" by itself. A change to any other branch or tag is stored in
+  branch is the Manager's own commits (`own_commits`) and is not listed, and no command undoes it; a reset,
+  rewrite or delete of it, or a change of what it links to, is listed but not "needs you" by itself. When this
+  turn turned the task branch into a symbolic ref, its command makes it a direct ref again (on the new commit
+  after a fast-forward, else on the old one). A change to any other branch or tag is stored in
   `task_manager_ref_reports` and listed in the needs-you section `task_manager_refs` until the
   operator resolves it (`tasks.task_manager_ref_report_resolve`, which changes nothing in git); a change
-  under `refs/heads/looper/<other task>/` while that task exists and is unfinished is `info` only. The
+  under `refs/heads/looper/<other task>/` while that task exists and is unfinished is `info` only, with no
+  command (`other_task_branch`, unless another reason applies): it would undo that task's work. Such a branch may
+  have been made a symbolic ref by hand, so no command is given that would write the branch or any name it reads
+  through before or after the turn (without direct targets, the recorded end of its chain), whether or not the branch
+  itself changed; names are matched ignoring case and Unicode normalization. A command that would write one, or that
+  covers a change to the branch itself, is withheld from every entry it is listed under: those in `changes` stay
+  there and count for "needs you", with `overlapping_turn` (unless another reason applies). What the branch reads
+  through is known only when every target in its chain, before and after the turn, is an existing branch under
+  `refs/heads/` that is no symbolic ref. Otherwise (a further link; another namespace, per-worktree ones such as
+  `refs/worktree/` included; a root ref or another name outside `refs/`; a missing, refused or unreadable ref), when
+  the branch is a symbolic ref whose target neither git (not asked, or no answer) nor a ref file gives, or
+  when its own ref file or a directory holding it is refused,
+  the report has no command at all, and so do later turns' reports while that lasts. Not covered: a link
+  swapped and swapped back between two reads (the `config` too), and a branch linked after the report was made; in a
+  reftable repository a dangling link is not listed. The
   task branch is recorded once, at the first enablement (`task_manager_branches`, with a
   `sandbox_notice` event that the real checkout is edited directly); a detached `HEAD` then refuses the
   first turn (`head_detached`), and every later turn refuses while `HEAD` is not on that branch
   (`head_moved`) until it is checked out again or the operator runs `tasks.task_manager_branch_set`.
   A fast-forward is decided from the raw commit objects (grafts and replace refs are not honoured) and
-  anything undecidable is reported as a rewrite. A ref listing Looper cannot read safely (a name with a
+  a walk that cannot decide (a commit limit, an unreadable object) is reported as
+  `fast_forward_unverified` ("could not verify that this is a fast-forward"): still listed with the same restore
+  command, but it does not claim a reset happened. An intact symbolic ref other than the task branch is
+  listed only when a ref its chain reads outside `refs/heads`/`refs/tags` changed (reported as moved, or deleted,
+  with a command that puts that ref back); a change among branches and tags is reported under the changed ref's
+  own name. The task branch is judged on its commits even when it is an intact link: a rewrite
+  or an unverified move is listed under its name too. A ref listing Looper cannot read safely (a name with a
   line-break character, a repeated name, a failed read) refuses the turn at its start; at its end it emits a
   `sandbox_notice` with notice `refs_unreadable` instead of a report. A task directory that is not a git
   repository is refused before the session starts (see Directory checks below).
@@ -2606,9 +2680,11 @@ Manager tools.
   release. To roll back, install the previous Looper release together with its
   pinned `dsh` (for example `@deepseek-ai/dsh@0.2.1-rc.2` for Looper releases
   before this one); the two must move together.
-  Only `deepseek-flash`, `deepseek-flash[1m]`, `deepseek-v4-pro` and
-  `deepseek-v4-pro[1m]` are accepted; the `[1m]` suffix is removed on the wire,
-  after validating the saved model reference. Effort is `low`, `high`
+  Any saved model of the provider is accepted and its id is sent unchanged,
+  so a gateway's own model ids work; only the catalog aliases
+  `deepseek-flash[1m]` and `deepseek-v4-pro[1m]` lose their `[1m]` suffix on
+  the wire. The model's saved context window is passed to DSH; without one DSH
+  assumes 1,000,000 tokens. Effort is `low`, `high`
   or `max`, default `high`; `off`, `medium` and `xhigh` are rejected. OAuth
   and providers without Messages are rejected. The default endpoint is
   `https://api.deepseek.com/anthropic`; an explicit Messages-compatible
@@ -2618,8 +2694,79 @@ Manager tools.
   persisted owner Sessions, an MCP bootstrap for Looper tools and read-only
   snapshots for consults. Catalog skills and external MCP are available on
   that path; root usage alone does not establish complete auxiliary billing.
-  Looper's prompt is appended literally to DSH's built-in prompt; replace is
-  unavailable. Private homes under the runtime root import no operator login.
+  In a launch with tools, Looper's prompt is appended literally to DSH's
+  built-in prompt; replace is unavailable there (`can_replace_system_prompt` is
+  false, so a Manager, Planner, Worker or Reviewer on DSH appends whatever its
+  role's mode says). Private homes under the runtime root import no operator
+  login.
+
+  The adapter can also build a tool-less launch (`Launch.no_tools`), always on
+  that CLI path (the runner mode delegates it) and only for the pinned version.
+  Two roles select it: the advisor and its judge (`advice_check`). A DSH
+  profile is refused, where it is chosen and again where the run launches
+  (`RuntimeAdapter.roles`, checked by `check_roles`, `spawn` and the processor),
+  for every other tool-less role (the processor, the leads check, the outbound
+  check and the two memory roles); the roles it served before keep working,
+  the task Manager included. Only this launch replaces the system prompt
+  (`replaces_prompt_without_tools`, read through `runtimes.can_replace_for`):
+  Looper's text is then the whole system prompt and DSH adds no section. The
+  provider's answer does not name the model that gave it, so a DSH run cannot
+  prove which model answered: its record says `models_verified: false`, and the
+  only evidence is that its one request names the configured model. The
+  built-in DSH runtime's stored capabilities are refreshed when it is probed at
+  the supported version; a runtime an operator registered is probed again to get
+  `no_tools`. The launch
+  guarantees that a request carries no tool definition, that a model's tool
+  call executes nothing and ends the run after one request, that the system
+  prompt is exactly Looper's text and the user turn exactly Looper's turn, that
+  no session is stored outside the run's private working directory, and that
+  nothing but the configured base URL is contacted. A launch that cannot get
+  the whole configuration is refused before any model request, never
+  downgraded:
+  - the one request is also checked where it is sent, whatever the installed
+    plugins do: the bootstrap wraps the process's `fetch` and lets through only
+    a request to the configured Messages endpoint, for the configured model,
+    whose body has no field outside a fixed set (so never `tools`) and is one
+    user turn of text blocks under a text system prompt (no image, document or
+    URL source; a cache mark only as the default ephemeral one, never with a
+    lifetime; no more output than the run's spend cap buys), and only the
+    first. Each request it lets through writes one audit record to the output
+    stream; the stream reader requires exactly that one, and
+    without it or with more is a failed run. Below the request gate, every TCP or TLS
+    connection must go to the configured endpoint's `host:port` (an IPv6
+    literal in Node's short form; a zone id is refused), or to the proxy named
+    in the environment the run starts with, in which case the connection gate
+    holds the proxy's address and the request gate holds the destination. The
+    run also cannot start a process, a thread or a datagram socket through the
+    built-in modules. This is not a sandbox: a reference taken before the
+    bootstrap ran is not reached; name resolution is not covered either (a direct DNS call is not
+    gated); the rc.5 tool-less run is observed to resolve only the configured
+    host name, which is behaviour, not a guarantee of the gate;
+  - it runs one resolved executable that was checked together with its
+    `dsh-base` and `dsh-headless` packages (another version, a missing package
+    or a kept session directory is refused);
+  - it takes from its settings and its provider only locale, time zone, colour
+    and the web-search switch variables, and names every other one in the
+    refusal (`PATH`, `NODE_*`, `LD_*`, `OPENSSL_*`, certificate and proxy
+    variables included). The service process's own environment is still
+    inherited, so a proxy set there applies to the run, except `SSH_AUTH_SOCK`,
+    `GIT_SSH_COMMAND` and `PYTHONPATH`, which are removed;
+  - its working directory is resolved once and must be empty and private: the
+    leaf belongs to the user and is closed to others, and every ancestor belongs
+    to root or the user and cannot be changed by others (a sticky system
+    temporary directory is accepted when the entry below it is the user's);
+  - its temporary files stay inside that directory;
+  - before its request it stops the run if any tool is registered, globally or
+    for the calling agent.
+
+  Its spend is the root step's: one request, no compaction, no retry of DSH's
+  own, and a per-request output limit the spend cap buys (never below 1,024
+  tokens). The input is not deducted, so one request can pass the cap by its
+  input cost. The 1,024-token floor raises the bound only when the cap is below
+  1,024 output tokens' price; a spawned run's minimum budget (`MIN_RUN_USD`,
+  0.10 USD) buys that at any price up to about 97 USD per million tokens, above
+  every built-in price (the highest is 50), so it matters only for a custom
+  price above that or a launch with a smaller cap.
 
   SDK runner pools place new leases on the member with the most free slots.
   Each lease keeps its bridge for prompts, steering, cancellation and close;
@@ -3068,10 +3215,15 @@ Manager tools.
   through the `openai` Python SDK on OpenAI Responses. Its platform tools run
   in-process with the same confirmation and audit as the CLI runtimes. Its
   turn loop is a Python port of Norma behind `AgentLoop`, with OpenAI
-  Responses as the first codec; there is only one `api` runtime kind. Neutral
-  session items are kept in `api_session_items`, with the protocol on the
-  `api_sessions` metadata row; the codec translates wire formats. Stage 1
-  adds no filesystem or process tools. Any future such tool must obey the
+  Responses as the first codec; there is only one `api` runtime kind. An
+  anthropic-messages endpoint's `base_url` is the same root Claude Code and
+  "Fetch models" use: Looper requests `<base_url>/v1/messages` (and lists
+  `<base_url>/v1/models`), unless the base path already ends in the exact
+  segment `/v1` (trailing slashes ignored), which is used as is. `/v1beta`
+  is not `/v1`. OpenAI Responses still appends its path to `base_url`
+  unchanged. Neutral session items are kept in `api_session_items`, with the
+  protocol on the `api_sessions` metadata row; the codec translates wire
+  formats. Stage 1 adds no filesystem or process tools. Any future such tool must obey the
   task cwd plus explicit `add_dirs`, an allowlisted environment and a private
   per-runtime HOME; these tool boundaries do not provide an OS sandbox.
   Stop cancels the model request. Settings → Agent Runtimes detects the
@@ -3258,7 +3410,7 @@ which wins over the built-in value; the task's `agents` view gives each role's e
 appends, and the Manager has no task level. Only a role layer takes it: the shared defaults, a project and a role in a
 project refuse it (400). An Agent Profile has no mode of its own. A runtime whose adapter cannot replace (the typed
 `can_replace_system_prompt` capability, exposed by `/api/registry` with `replace_system_prompt_refusal`) always gets
-`append`; today all five adapters can replace. `Launch.system_prompt_mode` is the role's value on any runtime (append with
+`append`, except that DSH, which cannot replace in a launch with tools, replaces in one without (`replaces_prompt_without_tools`). `Launch.system_prompt_mode` is the role's value on any runtime (append with
 no role). Configuration export and import carry the role layers' `system_prompt_mode`. A profile that still has that field is skipped as an unknown field. A historical release copied a replacing Worker or Reviewer mode onto the role layer and then dropped `agent_profiles.system_prompt_mode`. This binary does not replay that write. The Manager and the Planner were not copied: their built-in value is `replace`, so a Manager or Planner profile that appended on Codex, Grok or OMP replaces unless its role layer says `append`.
 
 | Runtime | Append | Replace |
@@ -5138,6 +5290,85 @@ evaluation is required before the original schedule requirement is complete.
   an alert/recovery for a `deliverable` schedule, a removed target, or no sender).
   Pre-send refusals retain their reason in `error`; only messages handed to
   the sender are recorded as `sent` or `failed`.
+  An alert and its recovery are one episode of one alert kind of one schedule.
+  `kind` is the family (`failures`, `stale`, `deadline`, `overlap`, `check`,
+  `skip`), not the outbox name and not `run`. The episode opens and closes
+  where the alert's switch flips (`failures_alert_at` and the like), in the same
+  transaction, wherever the notices go. `schedule_notice_episodes` holds the
+  latest number of each `(schedule_id, kind)` and whether it is open; a number
+  is not reused. Each flip creates a row in `schedule_notice_retries`, keyed
+  `(schedule_id, kind, episode, role)` with `role` `alert` or `recovery`, and
+  the notice written afterwards carries the number the flip answered. A row
+  has no due time, and is not sent, until that text is written. A notice that
+  does not go to a chat (no target, `notify=never`, a `deliverable` schedule,
+  an unconfirmed subscription target, a removed target, no sender) settles its
+  row as `dashboard`. A recovery of an alert that started before the episodes
+  were recorded takes a new number with no alert row, and is sent as a plain
+  recovery. Completion notices are not rows of these tables. A failed
+  completion send, whether the sender raised or returned `(False, error)`, is
+  sent again the next time that run ends, because `sent_at` stays empty until a
+  send is accepted. An accepted completion send is not sent twice.
+  A written notice reaches the outbox however its row ends: one record for
+  each send (`failed` also when the send timed out or the process stopped
+  during it, with the stored text), one `failed` record when a due retry is
+  stopped before its send, and one `dashboard` record when it was never to go
+  to a chat or a later switch superseded it before any send. A send's record
+  names the target it went to: the claim writes the schedule's current
+  `channel` and `chat` onto the row. Known limit: the row's state and its
+  outbox record are two writes, except for a superseded notice, where they
+  share a transaction. A process that stops between the two loses that record.
+  Row states are `pending`, `sending`, `sent`, `uncertain`, `gave_up`,
+  `superseded` and `dashboard`. The last five are terminal. They stay until
+  prune, and the rows of each kind's latest episode are not pruned. The
+  scheduler tick does not wait for a send. One background retry task sends due
+  rows, alerts before recoveries, 30 seconds per send, and a drain is checked
+  between rows. A pass that waits for in-flight messages also sends the retries
+  that are due, and only when a sender is configured. The claim (`sending`) is
+  one update, so a second pass does not send the same row; the flip, the claim
+  and the settling of a send lock the episode counter. A refused send is tried
+  again up to 3 times, after 1, then 5, then 15 minutes. The fourth refusal is
+  `gave_up`. A send that raises, times out, or that the channel reports as
+  unknown is `uncertain` and is never sent again. In Telegram's direct mode
+  most network errors are unknown, so they become `uncertain` and a summary
+  line, not another try. The same is true of a multi-part message of which any
+  part already left, and of an outbound send whose result was not readable. A
+  restart leaves `pending` as it is and settles `sending` to `uncertain`; a
+  notice whose text was not yet written when the process stopped is not sent.
+  While the server is draining, due retries wait. If a pending retry's schedule
+  no longer notifies, has no target, keeps the alert on the dashboard, or the
+  chat is off the allowlist, it is `gave_up` without another send. A schedule
+  deleted before the claim is logged and not raised; a send that finishes after
+  the delete updates nothing and does not raise. Dashboard notices are not
+  retried. `ChannelRegistry.notify` still returns `(sent, error)` for every
+  existing caller. Schedule notices go through `notify_outcome`.
+  `proactive_deliveries` records a push decision and does not resend, and
+  `schedule_notifications` stays an append-only outbox (the legacy kind names),
+  so neither table is the claim.
+
+  | Event | Alert of episode e | Recovery of episode e |
+  | --- | --- | --- |
+  | The alert switches on (e opens) | Created `pending`, no due time. Every `pending` row of an earlier episode, alert or recovery, becomes `superseded`; one whose text was written and that no send had tried is recorded as `dashboard` in the outbox, in the switch's transaction | |
+  | The notice is written | `pending`, due now; `dashboard` if it does not go to a chat (also when a later switch had already superseded it). A chat notice already `superseded` stays so, is not sent, and is recorded as `dashboard` in the outbox | The same |
+  | The alert switches off (e closes) | A `pending` alert becomes `superseded` and is not sent, and is recorded as `dashboard` in the outbox if its text was written and no send had tried it. A `sending` alert stays until its result | Created `pending`, no due time |
+  | Due, while `pending` | Claim `sending` and send | Claim `sending` only when the alert is neither `pending` nor `sending`. Otherwise stay `pending`, and do not count a retry |
+  | Send accepted | `sent` | `sent` |
+  | Send refused, fewer than 3 retries | `pending`, after 1, then 5, then 15 minutes; `superseded` if e has closed or a later episode is open | `pending`, on the same backoff; `superseded` if a later episode has opened |
+  | Send refused after 3 retries | `gave_up`; `superseded` in the same cases | `gave_up`; `superseded` in the same case |
+  | Send raised, timed out, or unknown | `uncertain`, never sent again | `uncertain`, never sent again |
+  | A later episode opens | A `pending` alert is `superseded`. A `sending` one stays until its result | A `pending` recovery is `superseded` and is not sent. A `sending` one stays until its result |
+  | The schedule is deleted | The rows go with it. A finished send updates nothing | The rows go with it. A finished send updates nothing |
+  | The process restarts | `pending` stays. `sending` becomes `uncertain` | `pending` stays. `sending` becomes `uncertain` |
+
+  The recovery's supplement is chosen when the recovery is claimed, from that
+  episode's alert. `sent` or `dashboard`, or no alert row, adds nothing.
+  `gave_up` or `superseded` (the chat was to get it and did not) adds
+  `补充：<local time> 的失败告警没有送达，涉及连续 <n> 次运行。` for a failure
+  alert, and the same shape without the streak for another kind. `uncertain`
+  says `可能没有送达` instead. `<n>` is the streak at the latest failure of that
+  episode, not the count when the alert opened. A later episode does not send
+  the previous episode's pending text, and its recovery does not name the
+  previous episode's alert. A recovery that itself fails is retried with the
+  line chosen again at the next claim.
 - **Deleting.** A project with schedules is not deleted (409) until they are.
   Deleting a schedule (the project's Schedules tab, the Schedules page, the
   schedule's page, `POST /api/v1/schedule_admin/delete` with `schedule_id`, the Manager's
@@ -9421,7 +9652,9 @@ PostgreSQL is a hard startup dependency. All data paths:
 | `schedule_profile_overrides` | A schedule's Agent Profile per task role, copied into each task it fires; a profile a schedule chose is not deleted |
 | `schedule_task_limits` | A schedule's `task_limits`: per role (`worker`, `reviewer`), `max_concurrency` (1–64), copied into each task it fires (`task_concurrency_limits`); going with its schedule |
 | `schedule_runs` | Each firing of a schedule: `scheduled_for`, `fired_at`, `trigger` (`scheduled`, `catch_up`, `manual`), `missed`, `status` (`queued`, `gating`, `running`, then once `completed`, `failed`, `stopped`, `cancelled`, `timed_out`, `gate_failed`, or `skipped_overlap`, `skipped_missed`, `skipped_gate`, `skipped_budget`, `skipped_busy`), `task_id` (null when skipped, or once the task is deleted), `summary`, `cost_usd`, `error`, `gate_output`, `run_timeout_seconds` (the timeout it started with; null: none), `carried_from` (the latest run whose unfinished input it was given), `carried_on` (its own unfinished input was handed on to a later run), `finished_at`, `firings` (how many firings it stands for: a repeated skip is counted on one run, from `scheduled_for` to `finished_at`); going with its schedule |
-| `schedule_notifications` | Every message about a schedule: `run_id`, `kind` (`run`, `failures_alert`, `failures_recovered`, `stale_alert`, `stale_recovered`), `channel`, `chat`, `text`, `status` (`sent`, `failed`, `dashboard`), `error`, `manager_event_id` (the completion event that told a run's message: the Manager's reply or its fallback; NULL otherwise; a partial index, built online on an existing database); going with its schedule |
+| `schedule_notifications` | Every message about a schedule: `run_id`, `kind` (`run`, and an `_alert` and a `_recovered` for each of `failures`, `stale`, `deadline`, `overlap`, `check`, `skip`), `channel`, `chat`, `text`, `status` (`sent`, `failed`, `dashboard`), `error`, `manager_event_id` (the completion event that told a run's message: the Manager's reply or its fallback; NULL otherwise; a partial index, built online on an existing database); going with its schedule |
+| `schedule_notice_episodes` | The latest episode of one alert kind of one schedule: `schedule_id`, `kind`, `episode`, `is_open`; goes with its schedule |
+| `schedule_notice_retries` | One episode of one alert kind of one schedule: `schedule_id`, `kind` (`failures`, `stale`, `deadline`, `overlap`, `check`, `skip`; a completion notice is not a row), `episode` (increases when that kind's failure period opens and is not reused), `role` (`alert` or `recovery`), `run_id` (null when the notice has no run), `state` (`pending`, claim `sending`, then `sent`, `uncertain`, `gave_up`, `superseded` or `dashboard`), `retries` (at most 3, backoff 1 then 5 then 15 minutes), `next_attempt_at`, `error`, `failures` (the streak on a failure alert), `text` (the plain body; a recovery's supplement is chosen when the row is claimed), `channel`, `chat` (the target when the text was written, then the target of the latest claimed send), `created_at` (the scheduler clock); unique on `(schedule_id, kind, episode, role)`; goes with its schedule. Terminal rows stay until prune. A restart leaves `pending` and settles `sending` to `uncertain`, which is not sent again. A notice still `sending` is described as maybe not delivered |
 | `system_settings` | Settings shared by the whole system, one value per key (no row = the built-in default), such as the last library import's report and the scheduler's `scheduler.min_interval_seconds` and `scheduler.run_timeout_seconds` |
 | `library_items` | The capability catalog: kind, name, `origin` (`machine`, `upload`, `git`, `ui` or `project`), `modified`, `owner_project_id` (a project-authored item; goes with its project), `description`, source label, declared version, `sha256` of the files, size, file count, `imported_at`, `skill_version` (the current project-skill version; null when the item has none) |
 | `library_files` | Each catalog item's files: relative path, UTF-8 content, sha256, executable bit |

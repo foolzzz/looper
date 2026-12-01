@@ -18,7 +18,9 @@ missing suffix from the log files. These are not the reader's prefetched offsets
 The final frame uses the existing bounded socket flush: a peer that remains
 unreadable through that flush, or a broken connection, can still lose it. Without
 stream/eof, callers must check final offsets or fall back to the logs if the
-closing frame is also missing.
+closing frame is also missing. When a connection fails, the client first reads
+the frames that have already arrived. A missing child/exited does not by itself
+mean the exit is unknown: keeper.json records it before delivery starts.
 """
 
 import asyncio
