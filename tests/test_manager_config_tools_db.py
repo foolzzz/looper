@@ -843,7 +843,7 @@ def test_the_shared_defaults_change_only_after_the_user_confirms(
         assert chat.turns[0].blocks[0].splitlines()[1:4] == [
             "要修改共用默认（Settings → Roles → Shared defaults：所有角色都继承，下层设置的除外）吗？",
             "- Agent Profile：未设置（继承上一层） → claude-code/sonnet",
-            "- [共用默认（Settings → Roles → Shared defaults：所有角色都继承，下层设置的除外）] 设置 LOG_LEVEL：新值长度 5，前缀 `de`…",
+            "- [共用默认（Settings → Roles → Shared defaults：所有角色都继承，下层设置的除外）] 设置 LOG_LEVEL：新值长度 5",
         ]
         assert (await _ok("GET", "/api/agent-settings"))["system"]["values"]["profile_id"] is None
         (done,) = await chat.say("确认", ("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))

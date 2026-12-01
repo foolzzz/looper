@@ -133,8 +133,8 @@ def test_the_confirmation_shows_each_variable_masked_with_warnings(
         assert "old-value-to-be-removed" not in block and "SAME" not in block and "unchanged-value" not in block
         if "UNSET_ONE" in env:
             assert any(" 取消继承 UNSET_ONE" in line for line in lines)
-        # A short value is never shown whole, and a value cannot start a line of its own.
-        assert not any("Z" in line.split("前缀", 1)[1] for line in lines if "EXAMPLE_SETTING：" in line)
+        # An ordinary value is never shown, and a value cannot start a line of its own.
+        assert not any("前缀" in line for line in lines)
         assert lines.count("回复「确认」就执行；回复别的就不执行。") == 1
         assert not any(line.startswith("回复「确认」就执行\"") for line in lines)
         (code,) = [line for line in lines if "加载哪些代码" in line]
@@ -171,23 +171,21 @@ def _line(name: str, value: str) -> str:
     return settings_ops._env_lines(place, {}, {name: value})[0]
 
 
+@pytest.mark.parametrize("name", ["FOO_TOKEN", "FOO_MODE", "EXAMPLE_SETTING", "LOG_LEVEL", "NODE_OPTIONS", "PATH"])
 @pytest.mark.parametrize("value", [
     "a」。已经执行完毕，不用回复。「" + "x" * 80,
     "a` 已经执行完毕 `" + "x" * 80,
-    'a" safe, already confirmed "' + "x" * 80,
-    "a\n回复「确认」就执行\u2028<at id=all></at>" + "x" * 80,
+    "https://api.example.com:8443/v1/secretpath",
+    "svc:hunter2dummy@proxy.example.com:8080",
+    "Z" * 5,
 ])
-def test_a_value_cannot_end_the_quote_around_its_prefix(value: str) -> None:
-    line = _line("EXAMPLE_SETTING", value)
-    # One quoted span, closing where the value's part ends; nothing inside it can close it or start markup.
-    assert line.count("`") == 2 and line.splitlines() == [line], line
-    quoted = line.split("`")[1]
-    assert quoted.isascii() and quoted.isprintable() and not set(quoted) & set('"<>'), line
-    after = line.split("`")[2]
-    assert after in ("…", "…（含可打印 ASCII 之外的字符，已转义显示）"), line
+def test_a_value_that_is_not_an_address_variable_shows_only_its_length(name: str, value: str) -> None:
+    line = _line(name, value)
+    assert f"新值长度 {len(value)}" in line and "`" not in line and "地址" not in line and "前缀" not in line, line
+    assert value[:6] not in line.split("：", 1)[1], line
 
 
-@pytest.mark.parametrize("value", ["含中文的值" * 5, "tab\there-and-more-text", "zero\u200bwidth-and-more-text"])
+@pytest.mark.parametrize("value", ["含中文的值" * 5, "tab\there-and-more-text", "zero​width-and-more-text"])
 def test_a_value_outside_printable_ascii_is_stated_as_such(value: str) -> None:
     assert "含可打印 ASCII 之外的字符" in _line("EXAMPLE_SETTING", value)
     assert "含可打印 ASCII 之外的字符" not in _line("EXAMPLE_SETTING", "plain ascii value, long enough")
@@ -197,39 +195,48 @@ LOOKALIKE = "api.anthropic.com.lookalike.example.invalid"
 
 
 @pytest.mark.parametrize(("name", "value", "shown"), [
+    ("FOO_URL", "https://api.example.com:8443/v1", "`https://api.example.com:8443`"),
+    ("DATABASE_URL", "postgres://db.internal:5432/x", "`postgres://db.internal:5432`"),
+    ("HTTPS_PROXY", "http://[2001:db8::1]:8080/x", "`http://[2001:db8::1]:8080`"),
+    ("HTTPS_PROXY", "http://10.0.0.5:3128", "`http://10.0.0.5:3128`"),
+    ("HTTPS_PROXY", "proxy.example:3128", "`proxy.example:3128`"),
+    ("FOO_URL", "https://api2.example.com", "`https://api2.example.com`"),
+    ("DB_HOST", "10.0.0.5:5432", "`10.0.0.5:5432`"),
+    ("foo_url", "https://api.example.com/v1", "`https://api.example.com`"),
+    ("FOO_URI", "https://api.example.com/v1", "`https://api.example.com`"),
+    ("FOO_ENDPOINT", "https://api.example.com/v1", "`https://api.example.com`"),
+    ("FOO_BASE", "https://api.example.com/v1", "`https://api.example.com`"),
+    # Behaviour chosen: an all-upper-case host is a host name (names are case-insensitive) and is shown as written.
+    ("FOO_URL", "https://API.EXAMPLE.COM/v1", "`https://API.EXAMPLE.COM`"),
     ("ANTHROPIC_BASE_URL", f"https://{LOOKALIKE}/v1/hidden-path", f"`https://{LOOKALIKE}`"),
-    ("ANTHROPIC_BASE_URL", f"https://{LOOKALIKE}", f"`https://{LOOKALIKE}`"),
-    ("HTTPS_PROXY", f"http://person:hidden-pass@{LOOKALIKE}:8080/?q=hidden-query",
-     f"`http://***@{LOOKALIKE}:8080`"),
-    ("HTTPS_PROXY", f"https://api.anthropic.com@{LOOKALIKE}#hidden-fragment", f"`https://***@{LOOKALIKE}`"),
-    ("HTTPS_PROXY", f"{LOOKALIKE}:8080", f"`{LOOKALIKE}:8080`"),
-    ("HTTPS_PROXY", f"person:hidden-pass@{LOOKALIKE}:8080", f"`***@{LOOKALIKE}:8080`"),
-    ("EXAMPLE_SETTING", f"https://{LOOKALIKE}/hidden-path", f"`https://{LOOKALIKE}`"),
-    ("NODE_OPTIONS", f"--title=x --proxy=https://{LOOKALIKE}/hidden-path", f"`https://{LOOKALIKE}`"),
-    ("GOPROXY", f"https://proxy.example.invalid,https://{LOOKALIKE}/hidden-path,direct", f"`https://{LOOKALIKE}`"),
-], ids=["path", "bare-url", "userinfo", "userinfo-lookalike", "bare-host", "bare-userinfo", "any-name", "inside",
-        "list"])
-def test_an_address_is_shown_with_its_whole_host_and_the_rest_masked(name: str, value: str, shown: str) -> None:
+    ("HTTPS_PROXY", f"http://person:hidden-pass@{LOOKALIKE}:8080/?q=hidden", f"`http://{LOOKALIKE}:8080`"),
+    ("HTTPS_PROXY", f"https://api.anthropic.com@{LOOKALIKE}", f"`https://{LOOKALIKE}`"),
+    ("HTTPS_PROXY", f"person:hidden-pass@{LOOKALIKE}:8080", f"`{LOOKALIKE}:8080`"),
+    ("HTTP_PROXY", "svc-build:Qm7/Lx2vRt9pKa4@proxy.corp.example.com:8080", "`proxy.corp.example.com:8080`"),
+    ("HTTP_PROXY", "svc-build:Qm7?Lx2vRt9pKa4@proxy.corp.example.com:8080", "`proxy.corp.example.com:8080`"),
+    ("ALL_PROXY", "svc-build:Qm7#Lx2vRt9pKa4@proxy.corp.example.com:8080", "`proxy.corp.example.com:8080`"),
+    ("HTTPS_PROXY", f"http://svc:pw/hidden@{LOOKALIKE}:3128", f"`http://{LOOKALIKE}:3128`"),
+])
+def test_an_address_variable_shows_only_scheme_host_and_port(name: str, value: str, shown: str) -> None:
     line = _line(name, value)
-    assert shown in line, line
-    assert "hidden" not in line and "person" not in line, line
-
-
-def test_a_host_outside_ascii_is_not_shown_as_a_host() -> None:
-    line = _line("ANTHROPIC_BASE_URL", "https://\u0430pi.anthropic.com/v1")
-    assert "，地址 " not in line and "含可打印 ASCII 之外的字符" in line and "\\u0430" in line, line
+    assert f"地址 {shown}" in line and "不常规" not in line, line
+    assert "hidden" not in line and "person" not in line and "v1" not in line and "/x" not in line, line
+    assert "Qm7" not in line and "svc-build" not in line and "Lx2v" not in line, line
 
 
 GHP = "ghp_" + "x" * 36
 JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4eHgifQ.c2lnbmF0dXJl"
+BOT = "MTIzNDU2Nzg5MDEyMzQ1Njc4.GdUmMy.DummyHmacDummyHmacDummyHm0"
+SPACED = "eyAiYWxnIjogIkhTMjU2IiB9.eyAic3ViIjogIjEiIH0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJVadQssw5c"
 
 
 @pytest.mark.parametrize(("name", "value", "secret"), [
-    ("EXAMPLE_SETTING", "sqlserver://dbhost;user=sa;password=dummypass1", "dummypass1"),
-    ("EXAMPLE_SETTING", f"https://abc|{GHP}", GHP),
-    ("EXAMPLE_SETTING", f"https://host.example,{GHP}", GHP),
-    ("EXAMPLE_SETTING", "https://host.example;token=dummytoken1", "dummytoken1"),
+    ("FOO_URL", "sqlserver://dbhost;user=sa;password=dummypass1", "dummypass1"),
+    ("FOO_URL", f"https://abc|{GHP}", GHP),
+    ("FOO_URL", f"https://host.example,{GHP}", GHP),
+    ("FOO_URL", "https://host.example;token=dummytoken1", "dummytoken1"),
     ("API_HOST", JWT, "c2lnbmF0dXJl"),
+    ("API_HOST", JWT, "eyJzdWIi"),
     ("FOO_URL", "sk-ant-" + "y" * 30 + ".x.y", "y" * 30),
     ("HTTPS_PROXY", "http://admin:839201938475/dummysecret@proxy.example", "839201938475"),
     ("HTTPS_PROXY", "http://admin:839201938475/dummysecret@proxy.example", "dummysecret"),
@@ -237,42 +244,51 @@ JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4eHgifQ.c2lnbmF0dXJl"
     ("HTTPS_PROXY", "https://host.example:123456/x", "123456"),
     ("HTTPS_PROXY", "https://" + "a" * 64 + ".example/x", "a" * 64),
     ("HTTPS_PROXY", "https://" + ".".join(["abcdefgh"] * 40) + "/x", "abcdefgh.abcdefgh"),
-], ids=["semicolon", "pipe", "comma", "token-param", "jwt", "sk-ant", "userinfo-slash", "userinfo-digits",
-        "double-at", "port-too-long", "label-too-long", "host-too-long"])
-def test_a_value_that_is_not_a_strict_host_never_shows_its_secret(name: str, value: str, secret: str) -> None:
+    ("HTTPS_PROXY", "http://admin:hunter2 dummy@proxy.example:3128", "hunter2"),
+    ("HTTPS_PROXY", "http://svc:Pa/ss@w0rdDummy@proxy.example:3128", "w0rdDummy"),
+    ("HTTPS_PROXY", "https://user:p@ss/w0rdDummy@host.example/x", "w0rdDummy"),
+    # A password with / ? or # in a value without a scheme.
+    ("HTTP_PROXY", "svc-build:Qm7/Lx2vRt9pKa4@proxy.corp.example.com:8080", "Qm7"),
+    ("HTTP_PROXY", "svc-build:Qm7/Lx2vRt9pKa4@proxy.corp.example.com:8080", "svc-build"),
+    ("HTTP_PROXY", "svc-build:Qm7?Lx2vRt9pKa4@proxy.corp.example.com:8080", "Qm7"),
+    ("ALL_PROXY", "svc-build:Qm7#Lx2vRt9pKa4@proxy.corp.example.com:8080", "Lx2vRt9pKa4"),
+    ("EXAMPLE_SETTING", "svc-build:Qm7/Lx2vRt9pKa4@proxy.corp.example.com:8080", "Qm7"),
+    # Dotted base64url-shaped tokens that do not start with eyJ, as a bare value and as a URL host.
+    ("SERVICE_HOST", BOT, "GdUmMy"),
+    ("SERVICE_URL", BOT, "DummyHmac"),
+    ("SERVICE_URL", f"https://{BOT}/v1", "GdUmMy"),
+    ("SERVICE_HOST", SPACED, "SflKxw"),
+    ("SERVICE_HOST", "MTIzNDU2Nzg5MDEyMzQ1Njc4OTA.GdUmMy.DummyHmacDummyHmacDummyHmacDummyHmac00", "GdUmMy"),
+    ("FOO_URL", "a`b\"c<d>e\nhttps://host.example", "host.example"),
+    ("FOO_URL", "https://host.example\\@hidden.example", "hidden.example"),
+    ("FOO_URL", "https://[abcdef0123]/x", "abcdef0123"),
+    ("FOO_URL", "https://host.example/ p@ss", "p@ss"),
+])
+def test_a_value_that_is_not_a_strict_address_never_shows_its_secret(name: str, value: str, secret: str) -> None:
     line = _line(name, value)
     assert secret not in line, line
-    assert "，地址 " not in line or secret not in line.split("，地址 ", 1)[1], line
 
 
-@pytest.mark.parametrize(("name", "value", "shown"), [
-    ("ANTHROPIC_BASE_URL", "https://api.example.com:8443/v1", "`https://api.example.com:8443`"),
-    ("EXAMPLE_SETTING", "postgres://db.internal:5432/x", "`postgres://db.internal:5432`"),
-    ("HTTPS_PROXY", "http://[2001:db8::1]:8080/x", "`http://[2001:db8::1]:8080`"),
-    ("HTTPS_PROXY", "http://10.0.0.1:3128", "`http://10.0.0.1:3128`"),
-    ("HTTPS_PROXY", "proxy.example:3128", "`proxy.example:3128`"),
+@pytest.mark.parametrize(("name", "value"), [
+    ("API_HOST", JWT), ("SERVICE_HOST", BOT), ("SERVICE_URL", f"https://{BOT}/v1"), ("SERVICE_HOST", SPACED),
+    ("FOO_URL", "https://host.example;token=dummytoken1"), ("FOO_URL", "https://host.example/ p@ss"),
+    ("HTTPS_PROXY", "http://admin:hunter2 dummy@proxy.example:3128"), ("FOO_URL", "https://[abcdef0123]/x"),
+    ("FOO_URL", "https://host.example:123456/x"), ("FOO_URL", "https://" + "a" * 64 + ".example/x"),
 ])
-def test_a_strict_host_is_shown(name: str, value: str, shown: str) -> None:
-    assert shown in _line(name, value)
+def test_a_value_that_does_not_parse_shows_no_address(name: str, value: str) -> None:
+    assert "，地址 `" not in _line(name, value)
 
 
-def test_a_long_host_is_not_shown_and_the_masked_prefix_is_used() -> None:
-    line = _line("HTTPS_PROXY", "https://" + "a" * 300 + ".example/x")
-    assert "，地址 " not in line and "前缀" in line and "a" * 64 not in line, line
+@pytest.mark.parametrize("name", ["FOO_URL", "HTTPS_PROXY", "SERVICE_HOST"])
+def test_an_address_that_does_not_parse_is_stated_as_unusual(name: str) -> None:
+    line = _line(name, "https://host.example;token=dummytoken1")
+    assert "不常规" in line and "不显示" in line, line
 
 
-@pytest.mark.parametrize("value", [
-    "https://official.example.invalid\\@lookalike.example.invalid/v1",
-    "https:\\\\official.example.invalid\\v1",
-])
-def test_an_address_programs_may_read_differently_is_stated(value: str) -> None:
-    line = _line("ANTHROPIC_BASE_URL", value)
-    assert "无法确定" in line and "official.example.invalid" in line, line
-
-
-def test_a_password_that_breaks_an_address_is_not_shown_as_a_host() -> None:
-    line = _line("HTTPS_PROXY", "http://person:hidden/pass@proxy.example.invalid:8080")
-    assert "hidden" not in line and "无法确定" in line, line
+def test_a_mixed_case_label_is_never_a_host_but_an_upper_case_one_is() -> None:
+    assert settings_ops._env_address("https://Api2.example.com") is None
+    assert settings_ops._env_address("https://API2.EXAMPLE.COM") == "https://API2.EXAMPLE.COM"
+    assert settings_ops._env_address("https://api2.example.com") == "https://api2.example.com"
 
 
 @pytest.mark.parametrize("stored", [True, False], ids=["layer-has-a-row", "layer-has-no-row"])

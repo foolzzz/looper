@@ -23,6 +23,7 @@ is confirmed is bound to the layer and to the environment it had then.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import re
@@ -35,7 +36,7 @@ from ...db import agent_sessions as db_agent_sessions, system_settings
 from ...db import agent_setting_layers as db_layers, profile_registry as db_profiles, role_configs as db_roles
 from .. import agent_settings, projects, schedules, scheduler_settings, vault, wait_service, waits
 from ..advice_lint import mask_secrets
-from ..log_redaction import redact, redact_diagnostic
+from ..log_redaction import redact
 from ..agent_settings import (
     CONCURRENCY_MAX, EMPTY_LAYER, PROJECT_ROLES, TASK_ROLES, TOOL_ROLES, AgentType, Layer, LayerValues,
     SettingsError,
@@ -470,14 +471,12 @@ _TRAFFIC_NAMES = frozenset({
     "NPM_CONFIG_REGISTRY", "PIP_TRUSTED_HOST", "UV_DEFAULT_INDEX", "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX"})
 _TRAFFIC_SUFFIXES = ("_URL", "_PROXY", "_ENDPOINT", "_API_BASE", "_HOST")
-ENV_PREFIX_CHARS = 32  # of a new value, at most, and never more than half of it
-_URL_USER = re.compile(r"(//)\S*@|^[^/?#\s]*:[^/?#\s]*@")
-# Where an address starts: any ``scheme://``, and the web schemes however their slashes are written.
-_URL_START = re.compile(r"(?:(?<![A-Za-z])(?:https?|wss?|ftp):[/\\]*|[A-Za-z][A-Za-z0-9+.-]*://)", re.IGNORECASE)
-_URL_END = re.compile(r"[/?# ]")
-# A host the confirmation may show: a DNS name or IPv4 address (``_host_ok`` checks the lengths), or a bracketed IPv6
-# address, with an optional port. Anything else is never shown as a host.
-_HOST_PORT = re.compile(r"(?:\[[0-9A-Fa-f:.]{2,45}\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.?)(?::[0-9]{1,5})?")
+# Only variables with one of these name endings (any case) may show a host in the confirmation; every other value is
+# shown by its length alone.
+ADDRESS_NAME_SUFFIXES = ("_URL", "_URI", "_HOST", "_ENDPOINT", "_BASE", "_PROXY")
+_ADDRESS = re.compile(r"(?P<host>[^/:\s]+|\[[0-9A-Fa-f:.]{2,45}\])"
+                      r"(?::(?P<port>[0-9]{1,5}))?(?:/\S*)?")
+_DNS_LABEL = re.compile(r"[A-Za-z0-9-]{1,63}")
 _QUOTE_BREAKERS = frozenset('`"\\<>')
 
 
@@ -513,83 +512,54 @@ def _quoted(text: str) -> str:
     return f"`{escaped}`"
 
 
-def _env_prefix(value: str, end: int) -> str:
-    """The start of a new value, up to ``end``, as the confirmation shows it: secrets masked first, never the whole
-    value."""
-    masked = redact_diagnostic(redact(mask_secrets(_URL_USER.sub(r"\1***@", value[:end]))))
-    return masked[:min(ENV_PREFIX_CHARS, len(value) // 2, end)]
+def _is_address_name(name: str) -> bool:
+    return name.upper().endswith(ADDRESS_NAME_SUFFIXES)
 
 
-def _host_ok(host: str) -> str | None:
-    """``host`` ([user@] excluded) as shown when it is a strict host[:port] that no masking changes, else None."""
-    if not _HOST_PORT.fullmatch(host):
+def _host_ok(host: str) -> bool:
+    """Whether ``host`` is a DNS name, an IPv4 address or a bracketed IPv6 address that is safe to show. Host names
+    are case-insensitive: a label that mixes upper-case letters, lower-case letters and digits is a token, not a name."""
+    if host.startswith("["):
+        try:
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError:
+            return False
+        return True
+    try:
+        ipaddress.IPv4Address(host)
+        return True
+    except ValueError:
+        pass
+    labels = host.rstrip(".").split(".")
+    return (len(host) <= 253 and all(_DNS_LABEL.fullmatch(label) for label in labels)
+            and not any(re.search("[A-Z]", label) and re.search("[a-z]", label) and re.search("[0-9]", label)
+                        for label in labels))
+
+
+def _env_address(value: str) -> str | None:
+    """The scheme, host and port of ``value`` (everything up to its last ``@`` dropped, nothing after the host's
+    port shown), or None unless it strictly parses as ``[scheme://]host[:port][/path]``."""
+    if "\\" in value or re.search(r"\s", value):
         return None
-    if not host.startswith("["):
-        name = re.sub(r":[0-9]+$", "", host).rstrip(".")
-        if len(name) > 253 or any(len(label) > 63 or label.startswith("eyJ") for label in name.split(".")):
-            return None
-    masked = redact(mask_secrets(host))
-    return host if masked == host else None
-
-
-def _address(scheme: str, rest: str) -> tuple[str | None, bool]:
-    """The address that starts ``rest`` as shown (``scheme``, any userinfo masked, the whole host and port, never what
-    follows), and whether programs agree on which host it means. None when no strict host can be told apart."""
-    authority = _URL_END.split(rest, maxsplit=1)[0]
-    _, user, host = authority.rpartition("@")
-    host = _host_ok(host) or ""
-    shown = _quoted(f"{scheme}{'***@' if user else ''}{host}") if host else None
-    sure = shown is not None and "\\" not in authority and (not scheme or scheme.endswith("://"))
-    if "\\" in authority:
-        # Some programs end the host at a backslash: show that reading too when it is a plain host name.
-        first = _host_ok(authority.split("\\", 1)[0].rpartition("@")[2])
-        if first:
-            shown = "、".join(filter(None, (_quoted(f"{scheme}{first}"), shown)))
-    return shown, sure
-
-
-def _bare_address(name: str, value: str) -> tuple[str, bool] | None:
-    """A traffic variable's value written without a scheme (``host:port``), as ``_address`` shows it; None unless the
-    whole value is a strict host[:port] (behind any userinfo)."""
-    text = value.strip()
-    if not _env_kinds([name])[1] or not text or _host_ok(text.rpartition("@")[2]) is None:
+    scheme = re.match(r"[A-Za-z][A-Za-z0-9+.-]{0,15}://", value)
+    rest = value[scheme.end():] if scheme else value
+    match = _ADDRESS.fullmatch(rest.rpartition("@")[2])
+    if match is None or not _host_ok(match["host"]):
         return None
-    host = text.rpartition("@")[2]
-    if "." not in host and not re.search(r":[0-9]+$", host) and host.lower() != "localhost":
-        return None
-    shown, sure = _address("", text)
-    return None if shown is None else (shown, sure)
+    shown = f"{scheme[0] if scheme else ''}{match['host']}{':' + match['port'] if match['port'] else ''}"
+    return shown if redact(mask_secrets(shown)) == shown else None
 
 
 def _env_value(name: str, value: str) -> str:
-    """A new value as the confirmation describes it: its length; every address in it with its whole host (the rest
-    masked); otherwise a masked start of it."""
-    found = list(_URL_START.finditer(value))
-    addresses: list[tuple[str | None, bool]] = []
-    for index, match in enumerate(found):
-        end = found[index + 1].start() if index + 1 < len(found) else len(value)
-        rest = value[match.end():end]
-        if end < len(value):
-            rest = re.sub(r"[ ,;|]+(?:(?:direct|off)[ ,;|]*)?$", "", rest)  # the separator before the next one
-        else:
-            rest = re.sub(r"[,|](?:direct|off)$", "", rest)
-        addresses.append(_address(match[0], rest))
-    if not found and (bare := _bare_address(name, value)) is not None:
-        addresses.append(bare)
+    """A new value as the confirmation describes it: its length, and for an address variable its scheme, host and
+    port when they strictly parse. Nothing else of the value is shown."""
     words = f"新值长度 {len(value)}"
-    start = found[0].start() if found else len(value)
-    starts_with_address = bool(addresses) and addresses[0][0] is not None and not value[:start if found else 0].strip()
-    if not starts_with_address:
-        prefix = _env_prefix(value, start if starts_with_address or not addresses or addresses[0][0] is not None
-                             else len(value))
-        words += f"，前缀 {_quoted(prefix)}…" if prefix else "，前缀不显示"
-    shown = [text for text, _ in addresses if text is not None]
-    if shown:
-        words += f"，地址 {'、'.join(shown)}（其余部分已打码）"
-    if not all(sure for _, sure in addresses):
-        words += "（有地址写法不常规，无法确定程序实际连接哪个主机）"
+    if _is_address_name(name):
+        address = _env_address(value)
+        words += (f"，地址 {_quoted(address)}（其余部分已打码）" if address is not None
+                  else "，地址写法不常规，不显示（无法确定程序实际连接哪个主机）")
     if any(not " " <= char <= "~" for char in value):
-        words += "（含可打印 ASCII 之外的字符，已转义显示）"
+        words += "（含可打印 ASCII 之外的字符）"
     return words
 
 
