@@ -31,7 +31,7 @@ from ..projects import RequestError, project_name
 from ..llmrec.dialects import ChatDialect
 from ..runtimes import ApiProtocol, AuthKind, VendorType
 from ..tiers.journal import clip
-from . import Call, ErrorCode, OpError, Risk, Tool, check_arguments
+from . import API_CHANNEL, Call, ErrorCode, OpError, Risk, Tool, check_arguments
 from .tasks import _TASK_ID, _request_error, _task, _task_argument
 
 T = TypeVar("T")
@@ -416,31 +416,58 @@ def profile_deletion_impact(row: Mapping[str, Any]) -> str:
 
 async def _changing_provider_route(call: Call) -> str | None:
     """What new endpoints or environment for an account do, for the user to confirm: every later run of its Agent
-    Profiles goes there. The variables' names only, never their values; None for every other call."""
+    Profiles goes there. The variables' names only, never their values; None for every other call. An API client is
+    refused instead (``env_guard``)."""
+    from .. import env_guard
+
     arguments = call.arguments
-    if arguments["action"] != "update" or not {"endpoints", "env"} & arguments.keys():
+    action, client = arguments["action"], call.turn.client_id is not None
+    if action not in ("register", "update") or not {"endpoints", "env"} & arguments.keys():
         return None
-    _required(arguments, "update", "provider")
+    # The operator's own ``/api/v1`` registration is the operator writing, not a model's call.
+    if action == "register" and call.turn.channel == API_CHANNEL and not client:
+        return None
+    if action == "register" and "enabled" in arguments:
+        return None  # refused by the call itself
+    if action == "update":
+        _required(arguments, "update", "provider")
+    else:
+        _check_registration(arguments)
     if "endpoints" in arguments:
         if not isinstance(arguments["endpoints"], list):
             raise OpError(ErrorCode.INVALID, "endpoints must be a list")
         for endpoint in arguments["endpoints"]:
             check_arguments(_PROVIDER_ENDPOINT, endpoint)
+    if action == "register":
+        fields = {key: value for key, value in arguments.items() if key != "action"}
+        await answered(env_guard.provider_data(client, fields, None))
+        after = await answered(profile_registry.preview_provider_create(fields))
+        return "\n".join([f"要登记账户「{after['name']}」并使用下面的连接设置吗？用它的 Agent Profile 的每次运行都按"
+                          "这些设置连接模型：", *_route_lines(arguments, after)])
     accounts = (await answered(profile_registry.list_providers()))["providers"]
     account = by_id_or_name(accounts, arguments["provider"], id_key="provider_id", what="provider")
     # Refused before the user is asked, as the change itself would be (a credential in env, a bad endpoint).
     fields = {key: value for key, value in arguments.items() if key not in {"action", "provider", "enabled"}}
+    if client and not set(await answered(env_guard.provider_data(
+            True, fields, account["provider_id"]))) & {"endpoints", "env"}:
+        return None  # a client sent the stored route back: nothing about it changes
     after = await answered(profile_registry.preview_provider_update(account["provider_id"], fields))
     call.arguments["provider"] = account["provider_id"]  # the confirmed call changes this account, renamed or not
     lines = [f"要修改账户「{account['name']}」的连接设置吗？用它的 {account['profile_count']} 个 Agent Profile "
-             "之后的每次运行都按新的设置连接模型："]
+             "之后的每次运行都按新的设置连接模型：", *_route_lines(arguments, after)]
+    return "\n".join(lines)
+
+
+def _route_lines(arguments: Mapping[str, Any], after: Mapping[str, Any]) -> list[str]:
+    """The endpoints and the variables' names the call gives, as the user is shown them."""
+    lines = []
     if "endpoints" in arguments:
         lines.append("- endpoint：" + ("；".join(f"{e['protocol']} → {e.get('base_url') or '运行时默认'}"
                                                for e in after["endpoints"]) or "全部去掉"))
     if "env" in arguments:
         names = [entry["key"] for entry in after["env"]]
         lines.append("- 环境变量：" + ("、".join(names) + "（值不显示）" if names else "全部去掉"))
-    return "\n".join(lines)
+    return lines
 
 
 async def _providers(call: Call) -> dict[str, Any]:
@@ -456,32 +483,44 @@ async def _providers(call: Call) -> dict[str, Any]:
             raise OpError(ErrorCode.INVALID, "endpoints must be a list")
         for endpoint in arguments["endpoints"]:
             check_arguments(_PROVIDER_ENDPOINT, endpoint)
+    from .. import env_guard
+
+    client = call.turn.client_id is not None
     if action == "update":
         _required(arguments, action, "provider")
         provider_id = await _model_provider(arguments["provider"])
-        fields = {key: value for key, value in arguments.items() if key not in {"action", "provider", "enabled"}}
-        answer = await answered(profile_registry.update_provider(provider_id, fields)) \
-            if fields or "enabled" not in arguments else {}
+        given = {key: value for key, value in arguments.items() if key not in {"action", "provider", "enabled"}}
+        fields = await answered(env_guard.provider_data(client, given, provider_id))
+        if given and not fields and "enabled" not in arguments:  # a client sent only the stored route back
+            answer = await answered(profile_registry.read_provider(provider_id))
+        else:
+            answer = await answered(profile_registry.update_provider(provider_id, fields)) \
+                if fields or "enabled" not in arguments else {}
         if "enabled" in arguments:
             changed = await answered(profile_registry.set_provider_enabled(
                 provider_id, arguments["enabled"], manager_id=call.manager_id if call.scoped else None))
             answer = {**changed, "warnings": [*answer.get("warnings", []), *changed.get("warnings", [])]}
     else:
-        _required(arguments, action, "name", "vendor_type")
-        try:
-            vendor = VendorType(arguments["vendor_type"])
-        except ValueError:
-            raise OpError(ErrorCode.INVALID, "unknown vendor_type") from None
-        if vendor.auth_kind is AuthKind.OAUTH:
-            raise OpError(ErrorCode.INVALID, "select the builtin login account from looper_providers.list; "
-                                             "register cannot copy login accounts")
-        answer = await answered(profile_registry.create_provider(
-            {key: value for key, value in arguments.items() if key != "action"}))
+        _check_registration(arguments)
+        fields = await answered(env_guard.provider_data(
+            client, {key: value for key, value in arguments.items() if key != "action"}, None))
+        answer = await answered(profile_registry.create_provider(fields))
     provider = _provider_listed(answer["provider"])
     result = {"provider": provider, "warnings": answer.get("warnings", [])}
     if action == "register":
         result["note"] = KEY_NOTE.format(name=provider["name"])
     return result
+
+
+def _check_registration(arguments: Mapping[str, Any]) -> None:
+    _required(arguments, "register", "name", "vendor_type")
+    try:
+        vendor = VendorType(arguments["vendor_type"])
+    except ValueError:
+        raise OpError(ErrorCode.INVALID, "unknown vendor_type") from None
+    if vendor.auth_kind is AuthKind.OAUTH:
+        raise OpError(ErrorCode.INVALID, "select the builtin login account from looper_providers.list; "
+                                         "register cannot copy login accounts")
 
 
 # --- looper_models ---

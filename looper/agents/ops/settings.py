@@ -398,7 +398,13 @@ async def _confirming(call: Call) -> str | None:
         return None
     place = await _place(call.arguments)
     values = _values(call.arguments)
-    checked = _checked(place, await _layer_data(place, values))
+    data = await _layer_data(place, values)
+    from .. import env_guard
+
+    # Refused before anyone is asked to confirm.
+    await answered(env_guard.layer_data(call.turn.client_id is not None, data, place.layer, place.role,
+                                        place.project_id))
+    checked = _checked(place, data)
     layers = await _layers(place)
     raises = _raises_a_cap(place, layers, checked)
     if place.layer is not Layer.SYSTEM and "max_concurrency" not in checked and not raises:
@@ -490,7 +496,10 @@ async def _manager_session(profiles: Mapping[str, str], manager_id: str) -> dict
 async def _set(call: Call) -> dict[str, Any]:
     place = await _place(call.arguments)
     values = _values(call.arguments)
-    data = await _layer_data(place, values)
+    from .. import env_guard
+
+    data = await answered(env_guard.layer_data(call.turn.client_id is not None, await _layer_data(place, values),
+                                               place.layer, place.role, place.project_id))
     profiles = {row["id"]: row["name"] for row in await db_profiles.list_profiles()}
     before = _own(place, await _read(place))
     timeout_before = await _timeout(place)
