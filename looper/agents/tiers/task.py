@@ -473,6 +473,8 @@ class TaskRouter:
             if not allowed:
                 return
             try:
+                # Prompt texts may have changed since it was created: marked before it can run.
+                await task_provenance.mark_prompt_inputs(task_id, snapshot["project_id"])
                 row = await db_tasks.start_ready_task(task_id)
             except Exception:
                 logger.exception("failed to start task %s", task_id)
@@ -920,6 +922,7 @@ class TaskRouter:
             if not allowed:
                 return None
             try:
+                await task_provenance.mark_prompt_inputs(task_id, snapshot["project_id"])  # as a start does
                 claimed = await self._claim_restart(task_id, mode)
             except Exception:
                 logger.exception("failed to reset task %s for restart", task_id)

@@ -908,6 +908,23 @@ async def mark_untrusted(task_id: str, source: str, *, pool: asyncpg.Pool | asyn
                        "WHERE id = $1 AND NOT ($2 = ANY(untrusted_inputs))", task_id, source)
 
 
+async def add_prompt_untrusted_inputs(text_sha256: str, sources: Sequence[str], *,
+                                      pool: asyncpg.Pool | asyncpg.Connection | None = None) -> None:
+    """Note that outside content (``UntrustedInput``) went into the prompt text of that hash; never removed."""
+    pool = pool or get_pool()
+    await pool.executemany("INSERT INTO prompt_untrusted_inputs (text_sha256, source) VALUES ($1, $2) "
+                           "ON CONFLICT DO NOTHING", [(text_sha256, str(source)) for source in sources])
+
+
+async def prompt_untrusted_inputs(hashes: Sequence[str], *,
+                                  pool: asyncpg.Pool | asyncpg.Connection | None = None) -> tuple[str, ...]:
+    """The outside content that went into any of the prompt texts of those hashes."""
+    pool = pool or get_pool()
+    rows = await pool.fetch("SELECT DISTINCT source FROM prompt_untrusted_inputs WHERE text_sha256 = ANY($1::text[]) "
+                            "ORDER BY source", list(hashes))
+    return tuple(row["source"] for row in rows)
+
+
 async def untrusted_inputs(task_id: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> tuple[str, ...]:
     """The outside content that went into the task (``mark_untrusted``); none for a task that is gone."""
     pool = pool or get_pool()

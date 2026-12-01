@@ -1306,6 +1306,7 @@ class Scheduler:
                 {"step_id": "", "kind": JournalKind.ROLE_DEFINED.value,
                  "summary": clip(f"Role {role['role_key']} v1 from the task template {name}", SUMMARY_MAX_CHARS),
                  "learnings": []})
+        await task_provenance.mark_prompt_inputs(task_id, schedule["project_id"], pool=conn)
         return task_id, None
 
     @staticmethod

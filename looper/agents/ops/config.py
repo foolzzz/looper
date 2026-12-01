@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from ...db import llm_records as db_llm_records, projects as db_projects, managers as db_managers
-from .. import catalog, profile_registry, projects
+from .. import catalog, profile_registry, projects, task_provenance
 from ..agent_settings import SettingsError, SettingsNotFound
 from ..model_names import MODEL_NAME_SCHEMA
 from ..run_usage import CostStatus
@@ -158,7 +158,9 @@ async def _project_action(call: Call) -> dict[str, Any]:
     if action == "create":
         _required(arguments, action, "name")
         fields = {"name": arguments["name"], **_given(arguments, ("work_dir", "background"))}
-        return {"project": await answered(projects.create_project(fields))}
+        return {"project": await task_provenance.write_prompt(
+            call.provenance, ((fields.get("background"), None),),
+            lambda: answered(projects.create_project(fields)))}
     _required(arguments, action, "project")
     if call.confirmation.get("project_id"):
         project = await db_projects.get_project(call.confirmation["project_id"],
@@ -172,9 +174,11 @@ async def _project_action(call: Call) -> dict[str, Any]:
     if action == "update":
         fields = _given(arguments, ("name", "work_dir", "background", "dependency_conditions"),
                         clears=("dependency_conditions",))
-        return {"project": await answered(projects.update_project(
-            project["id"], fields, manager_id=call.manager_id if call.scoped else None,
-            expected_directory_version=call.confirmation.get("directory_version")))}
+        return {"project": await task_provenance.write_prompt(
+            call.provenance, ((fields.get("background"), project["background"]),),
+            lambda: answered(projects.update_project(
+                project["id"], fields, manager_id=call.manager_id if call.scoped else None,
+                expected_directory_version=call.confirmation.get("directory_version"))))}
     if action == "move":
         return await answered(projects.move_project_dir(
             project["id"], _given(arguments, ("to", "link_old")),
@@ -389,9 +393,13 @@ async def _profiles(call: Call) -> dict[str, Any]:
                   **await _profile_parts(registry, arguments)}
         manager_id = call.manager_id if call.scoped else None
         if action == "create":
-            return _profile_answer(await answered(profile_registry.create_profile(fields, manager_id=manager_id)), registry)
-        return _profile_answer(await answered(profile_registry.update_profile(profile["profile_id"], fields,
-                                                                              manager_id=manager_id)), registry)
+            return _profile_answer(await task_provenance.write_prompt(
+                call.provenance, ((fields.get("custom_prompt"), None),),
+                lambda: answered(profile_registry.create_profile(fields, manager_id=manager_id))), registry)
+        return _profile_answer(await task_provenance.write_prompt(
+            call.provenance, ((fields.get("custom_prompt"), profile.get("custom_prompt")),),
+            lambda: answered(profile_registry.update_profile(profile["profile_id"], fields, manager_id=manager_id))),
+            registry)
     await _unshared(call, profile_registry.delete_profile(profile["profile_id"]), profile)
     return {"deleted": profile["name"]}
 

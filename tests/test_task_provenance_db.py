@@ -19,6 +19,7 @@ from looper.agents.turn_context import SpeakerKind
 from tests.db_support import DSN, run_db
 from tests.test_ops_tasks_db import (_CREATE_AND_START, _PLAIN_CREATE, _Chat, _in_turn, _manager_ops, _ops, _project,
                                      _starts, _task)
+from looper.agents.task_provenance import DIRECT
 
 needs_db = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -253,7 +254,8 @@ def test_a_schedules_tasks_take_what_was_read_when_a_model_wrote_it(
             assert made["status"] == "ok", made
             sid = made["result"]["schedule"]["schedule_id"]
         else:  # one the dashboard made, or an earlier release: no reads are stored for it
-            sid = (await schedules.create_schedule(project["id"], dict(_FIELDS)))["schedule"]["schedule_id"]
+            sid = (await schedules.create_schedule(project["id"], dict(_FIELDS),
+                provenance=DIRECT))["schedule"]["schedule_id"]
             if case == "changed-after-a-read":
                 chat.ops.note_input(None, "leads")
                 (changed,) = await chat.say("确认", _schedule_call("update", schedule=sid,
@@ -273,66 +275,393 @@ def test_a_schedules_tasks_take_what_was_read_when_a_model_wrote_it(
     run_db(test, monkeypatch)
 
 
+# --- Prompt texts that persist into every later task ---
+
+
+PLACES = ["background", "profile", "fallback", "role-harness", "project-harness", "boundaries"]
+TEXT = "SYNTHETIC words from outside content"
+
+
+async def _own_profile(name: str, **fields: Any) -> str:
+    """A profile of the installation's own (a builtin one cannot be edited), as the dashboard makes it."""
+    from looper.agents import agent_settings, profile_registry
+    from looper.db.connection import get_pool
+
+    builtin = await get_pool().fetchrow("SELECT runtime_id, model_id FROM agent_profiles WHERE id = $1",
+                                        agent_settings.BUILTIN_PROFILE.id)
+    made = await profile_registry.create_profile({"name": name, **dict(builtin), **fields})
+    return made["profile"]["profile_id"]
+
+
+async def _prepare(place: str) -> None:
+    """The operator's setup: the profile the tasks' Workers run with, and for ``fallback`` its fallback."""
+    from looper.agents import agent_settings
+
+    if place not in ("profile", "fallback"):
+        return
+    fields = {"fallback_profile_id": await _own_profile("synthetic-fallback")} if place == "fallback" else {}
+    await agent_settings.update_role("worker", {"profile_id": await _own_profile("synthetic-worker", **fields)})
+
+
+def _model_write(place: str, text: str) -> tuple[str, dict[str, Any]]:
+    if place == "background":
+        return "looper_projects", {"action": "update", "project": "calc", "background": text}
+    if place in ("profile", "fallback"):
+        name = "synthetic-worker" if place == "profile" else "synthetic-fallback"
+        return "looper_agent_profiles", {"action": "update", "profile": name, "custom_prompt": text}
+    arguments: dict[str, Any] = {"action": "set", "values": {"harness_prompt": text}}
+    if place == "role-harness":
+        arguments["role"] = "worker"
+    elif place == "project-harness":
+        arguments["project"] = "calc"
+    else:
+        arguments["values"] = {"boundaries": text}
+    return "looper_settings", arguments
+
+
+async def _operator_write(place: str, text: str, project: str) -> None:
+    from looper.agents import agent_settings, profile_registry, projects
+    from looper.db.connection import get_pool
+
+    if place == "background":
+        await projects.update_project(project["id"], {"background": text})
+    elif place in ("profile", "fallback"):
+        name = "synthetic-worker" if place == "profile" else "synthetic-fallback"
+        profile = await get_pool().fetchval("SELECT id FROM agent_profiles WHERE name = $1", name)
+        await profile_registry.update_profile(profile, {"custom_prompt": text})
+    elif place == "role-harness":
+        await agent_settings.update_role("worker", {"harness_prompt": text})
+    elif place == "project-harness":
+        await agent_settings.update_project(project["id"], {"harness_prompt": text})
+    else:
+        await agent_settings.update_system({"boundaries": text})
+
+
+async def _written_by_model(manager: Any, ops: Any, place: str, text: str, *, read: bool, message_id: str) -> None:
+    """A Manager turn that changes the setting, in a session that read chat content when ``read``."""
+    manager._session_now().session_id = f"sess-{message_id}"
+    if read:
+        ops.note_input(None, "chat_content")
+        await ops.keep_untrusted()
+    call = _model_write(place, text)
+    _, (answer,) = await _in_turn(ops, call, message_id=message_id)
+    if answer["status"] == "needs_confirmation":  # the shared defaults: the user confirms
+        pending = next(iter(ops._pending.values()))
+        await ops._run_confirmed(pending, _press(pending))
+    else:
+        assert answer["status"] == "ok", answer
+
+
+async def _clean_create(manager: Any, ops: Any, message_id: str = "m-later") -> tuple[Any, Any]:
+    manager._session_now().session_id = f"sess-{message_id}"
+    control, (later,) = await _in_turn(ops, ("looper_task_create", _CREATE_AND_START), message_id=message_id)
+    return control, later["result"]
+
+
+@needs_db
+@pytest.mark.parametrize("place", PLACES)
+def test_a_prompt_written_after_a_read_holds_and_marks_every_later_task(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, place: str,
+) -> None:
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        await _prepare(place)
+        manager, ops, bus = _manager_ops(tmp_path)
+        await _written_by_model(manager, ops, place, TEXT, read=True, message_id="m-write")
+        _, later = await _clean_create(manager, ops)
+        assert later["status"] == "ready" and later["not_started"]["reason"] == "untrusted_inputs", later
+        assert await _marks(pool, later["task_id"]) == ("chat_content",)
+        assert _starts(bus) == []
+
+    run_db(test, monkeypatch)
+
+
+@needs_db
+@pytest.mark.parametrize("place", PLACES)
+def test_the_operators_own_edit_replaces_a_marked_prompt_with_an_unmarked_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, place: str,
+) -> None:
+    async def test(pool: Any) -> None:
+        project = await _project(pool)
+        await _prepare(place)
+        manager, ops, bus = _manager_ops(tmp_path)
+        await _written_by_model(manager, ops, place, TEXT, read=True, message_id="m-write")
+        await _operator_write(place, "The operator's own words", project)
+        _, later = await _clean_create(manager, ops)
+        assert later["status"] == "started", later
+        assert await _marks(pool, later["task_id"]) == ()
+
+    run_db(test, monkeypatch)
+
+
+@needs_db
+@pytest.mark.parametrize("place", PLACES)
+@pytest.mark.parametrize("writer", ["clean-model", "operator", "stored-before"])
+def test_a_prompt_nobody_read_outside_content_for_marks_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, place: str, writer: str,
+) -> None:
+    """A model that read nothing, the operator, and a value stored without marks (an earlier release's)."""
+    async def test(pool: Any) -> None:
+        project = await _project(pool)
+        await _prepare(place)
+        manager, ops, bus = _manager_ops(tmp_path)
+        if writer == "clean-model":
+            await _written_by_model(manager, ops, place, TEXT, read=False, message_id="m-write")
+        else:
+            await _operator_write(place, TEXT, project)
+        if writer == "stored-before":
+            assert await pool.fetchval("SELECT count(*) FROM prompt_untrusted_inputs") == 0
+        _, later = await _clean_create(manager, ops)
+        assert later["status"] == "started", later
+        assert await _marks(pool, later["task_id"]) == ()
+
+    run_db(test, monkeypatch)
+
+
+@needs_db
+@pytest.mark.parametrize("place", ["background", "profile", "role-harness"])
+def test_a_later_clean_model_edit_of_a_marked_prompt_keeps_its_marks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, place: str,
+) -> None:
+    """The new text may carry the old one along, which no read of the later session shows."""
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        await _prepare(place)
+        manager, ops, _ = _manager_ops(tmp_path)
+        await _written_by_model(manager, ops, place, TEXT, read=True, message_id="m-write")
+        await _written_by_model(manager, ops, place, f"{TEXT}\nand one more line", read=False, message_id="m-edit")
+        _, later = await _clean_create(manager, ops)
+        assert await _marks(pool, later["task_id"]) == ("chat_content",)
+
+    run_db(test, monkeypatch)
+
+
+@needs_db
+def test_a_project_created_with_a_background_after_a_read_marks_its_tasks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from looper.agents import projects
+
+    async def test(pool: Any) -> None:
+        manager, ops, _ = _manager_ops(tmp_path)
+        manager._session_now().session_id = "sess-write"
+        ops.note_input(None, "leads")
+        await ops.keep_untrusted()
+        _, (made,) = await _in_turn(ops, ("looper_projects", {
+            "action": "create", "name": "fresh", "work_dir": str(tmp_path), "background": f"\n{TEXT}\n"}))
+        assert made["status"] == "ok", made
+        project = await pool.fetchrow("SELECT id FROM projects WHERE name = 'fresh'")
+        # The dashboard's create: the operator's own, in a project whose background is marked.
+        created = await projects.create_task_core({"requirement": "synthetic", "project_id": project["id"]})
+        assert await _marks(pool, created["task_id"]) == ("leads",)
+
+    run_db(test, monkeypatch)
+
+
+@needs_db
+def test_a_prompt_written_with_reads_nobody_computed_marks_unknown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from looper.agents import projects
+    from looper.agents.ops import config
+
+    async def test(pool: Any) -> None:
+        project = await _project(pool)
+        ops, _ = _ops(tmp_path)
+        turn = Turn(channel="web", chat="chat-now", message_id="m-1", speaker=SpeakerKind.OPERATOR)
+        await config._projects(Call({"action": "update", "project": "calc", "background": TEXT}, turn, ops.platform))
+        created = await projects.create_task_core({"requirement": "synthetic", "project_id": project["id"]})
+        assert await _marks(pool, created["task_id"]) == ("unknown",)
+
+    run_db(test, monkeypatch)
+
+
+@needs_db
+@pytest.mark.parametrize("how", ["start", "restart", "schedule"])
+def test_a_task_takes_the_prompts_marks_when_it_starts_or_a_schedule_fires(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, how: str,
+) -> None:
+    from looper.agents import projects, schedules
+    from looper.agents.bus import MessageBus
+    from looper.agents.message import MessageEnvelope, MessageType, channel_address
+    from looper.agents.scheduler import Scheduler
+    from looper.agents.tiers.task import TaskRouter
+
+    async def test(pool: Any) -> None:
+        project = await _project(pool, work_dir=str(tmp_path))
+        manager, ops, bus = _manager_ops(tmp_path)
+        if how == "schedule":
+            sid = (await schedules.create_schedule(project["id"], dict(_FIELDS),
+                provenance=DIRECT))["schedule"]["schedule_id"]
+        else:  # created while the background was still clean
+            task_id = (await projects.create_task_core(
+                {"requirement": "synthetic", "project_id": project["id"]}))["task_id"]
+            if how == "restart":
+                await pool.execute("UPDATE tasks SET status = 'stopped' WHERE id = $1", task_id)
+            assert await _marks(pool, task_id) == ()
+        await _written_by_model(manager, ops, "background", TEXT, read=True, message_id="m-write")
+        if how == "schedule":
+            scheduler = Scheduler(bus=bus)
+            try:
+                run_id = await scheduler.run_now(sid, operator=True)
+                task_id = await pool.fetchval("SELECT task_id FROM schedule_runs WHERE id = $1", run_id)
+            finally:
+                await scheduler.stop()
+        else:
+            router = TaskRouter(runtime_root=tmp_path)
+            router._bus = MessageBus(runtime_root=tmp_path)
+            seen: list[tuple[str, ...]] = []
+
+            async def assigned(task: Any, envelope: Any) -> None:
+                seen.append(await _marks(pool, task.task_id))  # marked before any Planner could run
+
+            monkeypatch.setattr(router, "_assign_task", assigned)
+            source = channel_address("web")
+            kind = MessageType.TASK_START if how == "start" else MessageType.TASK_RESTART
+            await router._handle(MessageEnvelope.create(
+                source=source, target=source, message_type=kind, payload={"task_id": task_id}))
+            assert seen == [("chat_content",)]
+        assert await _marks(pool, task_id) == ("chat_content",)
+
+    run_db(test, monkeypatch)
+
+
 # --- No caller bypasses the one function ---
 
 _ROOT = Path(__file__).resolve().parents[1] / "looper"
-# The functions that put content into a task or a schedule, by how a caller names them.
-_WRITERS = {"create_task_core", "add_task_supplement", "add_supplement", "edit_requirement", "post_gate_message",
-            "post_message", "db_tasks.create_task", "tasks.create_task",
-            "schedules.create_schedule", "schedules.update_schedule"}
-# Callers no model asks through: the operator's own dashboard, API and chat actions, the layers a listed caller goes
-# through, and a Planner's own record. A new caller goes inside ``task_provenance.write``, or here with its reason.
-_DIRECT = {
-    # the operator's dashboard and /api/v1 actions
-    ("agents/http_server.py", "add_task_supplement"), ("agents/http_server.py", "edit_requirement"),
-    ("agents/v1_domains/task_create.py", "create_task_core"),
-    ("agents/v1_domains/task_controls.py", "edit_requirement"),
-    ("agents/v1_domains/schedule_writes.py", "schedules.create_schedule"),
-    ("agents/v1_domains/schedule_writes.py", "schedules.update_schedule"),
-    # a person's own gate reply (card button, chat command, reply routing); an API client's gate tool
-    ("agents/card_actions.py", "post_message"), ("agents/gate_commands.py", "post_message"),
-    ("agents/gate_routing.py", "post_message"), ("agents/ops/clients.py", "post_message"),
-    # layers under the callers above
-    ("agents/projects.py", "add_supplement"), ("agents/projects.py", "add_task_supplement"),
-    ("agents/projects.py", "edit_requirement"), ("agents/projects.py", "db_tasks.create_task"),
-    # the chat message a person sent a Planner, stored by the Planner
-    ("agents/tiers/planner.py", "add_supplement"),
+# The functions that put content into a task, a schedule or a persisting prompt, as ``module.function``, and the
+# function of ``task_provenance`` a model's caller goes through.
+_WRITERS = {
+    **dict.fromkeys((
+        "agents.projects.create_task_core", "agents.projects.add_task_supplement", "agents.projects.edit_requirement",
+        "db.tasks.create_task", "db.task_changes.add_supplement", "db.task_changes.edit_requirement",
+        "agents.gate_service.post_message", "agents.schedules.create_schedule", "agents.schedules.update_schedule",
+        "db.schedules.create_schedule",
+    ), "write"),
+    **dict.fromkeys((
+        "agents.projects.create_project", "agents.projects.update_project", "agents.projects._create_project_row",
+        "db.projects.create_project", "db.projects.update_project",
+        "agents.profile_registry.create_profile", "agents.profile_registry.update_profile",
+        "db.profile_registry.insert_profile", "db.profile_registry.update_profile",
+        "agents.agent_settings.update_system", "agents.agent_settings.update_role",
+        "agents.agent_settings.update_project", "db.agent_setting_layers.put_layer",
+        "db.config_transfer.write_layer", "db.config_transfer.update_profile",
+    ), "write_prompt"),
 }
+# Names no other function has: a call of one is a writer however its object was reached.
+_DISTINCT = {"create_task_core", "add_task_supplement", "add_supplement", "edit_requirement", "post_gate_message",
+             "post_message"}
+# Callers no model asks through: the operator's own dashboard, API and chat actions, the layers a listed caller goes
+# through, and a Planner's own record. A new caller goes inside ``task_provenance``, or here with its reason.
+_DIRECT = {(path, writer) for path, writers in {
+    # the operator's dashboard and /api/v1 actions
+    "agents/http_server.py": ("agents.projects.add_task_supplement", "db.task_changes.edit_requirement"),
+    "agents/v1_domains/task_create.py": ("agents.projects.create_task_core",),
+    "agents/v1_domains/task_controls.py": ("agents.projects.edit_requirement",),
+    "agents/v1_domains/projects.py": ("agents.projects.create_project", "agents.projects.update_project"),
+    "agents/v1_domains/profiles.py": ("agents.profile_registry.create_profile",
+                                      "agents.profile_registry.update_profile"),
+    "agents/v1_domains/global_settings.py": ("agents.agent_settings.update_system",
+                                             "agents.agent_settings.update_role"),
+    "agents/v1_domains/project_settings.py": ("agents.agent_settings.update_project",),
+    # the operator's configuration import
+    "agents/config_transfer.py": ("agents.projects._create_project_row", "db.config_transfer.write_layer",
+                                  "db.profile_registry.update_profile", "db.projects.update_project",
+                                  "db.schedules.create_schedule"),
+    "db/config_transfer.py": ("db.profile_registry.insert_profile", "db.profile_registry.update_profile"),
+    # the operator moving a project's directory (no prompt text)
+    "agents/project_move.py": ("db.projects.update_project",),
+    # a person's own gate reply (card button, chat command, reply routing); an API client's gate tool
+    "agents/card_actions.py": ("agents.gate_service.post_message",),
+    "agents/gate_commands.py": ("agents.gate_service.post_message",),
+    "agents/gate_routing.py": ("agents.gate_service.post_message",),
+    "agents/ops/clients.py": ("agents.gate_service.post_message",),
+    # layers under the callers above (projects: also a task's spend cap raised on its project, no prompt text)
+    "agents/projects.py": ("agents.projects._create_project_row", "agents.projects.add_task_supplement",
+                           "db.projects.create_project", "db.projects.update_project", "db.task_changes.add_supplement",
+                           "db.task_changes.edit_requirement", "db.tasks.create_task"),
+    "agents/agent_settings.py": ("db.agent_setting_layers.put_layer",),
+    "agents/profile_registry.py": ("db.profile_registry.insert_profile", "db.profile_registry.update_profile"),
+    "agents/schedules.py": ("db.schedules.create_schedule",),
+    # the chat message a person sent a Planner, stored by the Planner
+    "agents/tiers/planner.py": ("db.task_changes.add_supplement",),
+}.items() for writer in writers}
 
 
-def _name(node: ast.expr) -> str:
+def _module(path: str) -> list[str]:
+    return path.removesuffix(".py").removesuffix("/__init__").split("/")
+
+
+def _imports(scope: ast.AST, path: str) -> dict[str, str]:
+    """The names the imports directly in ``scope`` (not in a function inside it) bind, as dotted paths in looper."""
+    found: dict[str, str] = {}
+    todo = list(ast.iter_child_nodes(scope))
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        if isinstance(node, ast.ImportFrom):
+            if node.level:
+                package = _module(path) if path.endswith("__init__.py") else _module(path)[:-1]
+                base = package[:len(package) - node.level + 1]
+            else:
+                base = []
+            parts = (node.module or "").split(".") if node.module else []
+            if not node.level and parts[:1] == ["looper"]:
+                parts = parts[1:]
+            for alias in node.names:
+                found[alias.asname or alias.name] = ".".join([*base, *parts, alias.name])
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    found[alias.asname] = alias.name.removeprefix("looper.")
+        todo.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def _dotted(node: ast.expr) -> str:
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute):
-        base = _name(node.value).rsplit(".", 1)[-1]
-        return f"{base}.{node.attr}"
-    return ""
-
-
-def _writer(name: str) -> str | None:
-    if name in _WRITERS:
-        return name
-    last = name.rsplit(".", 1)[-1]
-    return last if last in _WRITERS else None
+        return f"{_dotted(node.value)}.{node.attr}"
+    return "?"
 
 
 def _bypasses(source: str, path: str) -> set[tuple[str, str]]:
-    """The writer calls of ``source`` that are not inside ``task_provenance.write`` (a schedule writer: that do not
-    pass ``provenance``)."""
+    """The writer calls of ``source`` that are not inside their ``task_provenance`` function (a schedule writer:
+    that do not pass ``provenance``). A call is resolved through the module's imports, aliases included."""
     found: set[tuple[str, str]] = set()
+    tree = ast.parse(source)
+    own = {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
-    def visit(node: ast.AST, inside: bool) -> None:
+    def resolve(func: ast.expr, names: dict[str, str]) -> str:
+        head, _, rest = _dotted(func).partition(".")
+        if head in names:
+            head = names[head]
+        elif not rest and head in own:
+            head = ".".join([*_module(path), head])
+        return f"{head}.{rest}" if rest else head
+
+    def visit(node: ast.AST, inside: frozenset[str], names: dict[str, str]) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names = {**names, **_imports(node, path)}
         if isinstance(node, ast.Call):
-            name = _name(node.func)
-            writer = _writer(name)
-            if writer and not inside and not (writer.startswith("schedules.")
-                                              and any(k.arg == "provenance" for k in node.keywords)):
-                found.add((path, writer))
-            inside = inside or name == "task_provenance.write"
+            name = resolve(node.func, names)
+            writer = name if name in _WRITERS else None
+            last = name.rsplit(".", 1)[-1]
+            if writer is None and last in _DISTINCT:
+                writer = last
+            if writer:
+                wanted = _WRITERS.get(writer, "write")
+                passes = writer.startswith("agents.schedules.") and any(k.arg == "provenance" for k in node.keywords)
+                if wanted not in inside and not passes:
+                    found.add((path, writer))
+            if name.startswith("agents.task_provenance."):
+                inside = inside | {name.rsplit(".", 1)[-1]}
         for child in ast.iter_child_nodes(node):
-            visit(child, inside)
+            visit(child, inside, names)
 
-    visit(ast.parse(source), False)
+    visit(tree, frozenset(), _imports(tree, path))
     return found
 
 
@@ -340,15 +669,40 @@ def test_every_task_write_is_marked_by_its_provenance_or_listed_as_the_operators
     found: set[tuple[str, str]] = set()
     for file in sorted(_ROOT.rglob("*.py")):
         found |= _bypasses(file.read_text(encoding="utf-8"), file.relative_to(_ROOT).as_posix())
-    assert found - _DIRECT == set()
+    assert found - _DIRECT == set(), sorted(found - _DIRECT)
     assert _DIRECT - found == set()  # a stale entry would excuse the next caller in that file
 
 
-def test_the_inventory_sees_a_bypass() -> None:
-    assert _bypasses("async def f():\n    await projects.create_task_core({})\n", "x.py") == {
-        ("x.py", "create_task_core")}
-    assert _bypasses("async def f():\n    await task_provenance.write(p, lambda: create_task_core({}))\n",
-                     "x.py") == set()
+@pytest.mark.parametrize("source, writer", [
+    ("from ..projects import create_task_core\nasync def f():\n    await create_task_core({})\n",
+     "agents.projects.create_task_core"),
+    ("from ..projects import create_task_core as make\nasync def f():\n    await make({})\n",
+     "agents.projects.create_task_core"),
+    ("from ...db.tasks import create_task\nasync def f():\n    await create_task(task_id='t')\n",
+     "db.tasks.create_task"),
+    ("async def f():\n    from ..schedules import create_schedule\n    await create_schedule('p', {})\n",
+     "agents.schedules.create_schedule"),
+    ("from .. import projects as core\nasync def f():\n    await core.update_project('p', {})\n",
+     "agents.projects.update_project"),
+    ("from .. import profile_registry as registry\nasync def f():\n    await registry.update_profile('p', {})\n",
+     "agents.profile_registry.update_profile"),
+    ("from looper.agents.agent_settings import update_role as keep\nasync def f():\n    await keep('w', {})\n",
+     "agents.agent_settings.update_role"),
+    # inside the other kind of write: the task one marks no prompt text
+    ("from .. import projects, task_provenance\nasync def f():\n"
+     "    await task_provenance.write(p, lambda: projects.update_project('p', {}))\n",
+     "agents.projects.update_project"),
+])
+def test_the_inventory_sees_a_bypass(source: str, writer: str) -> None:
+    assert _bypasses(source, "agents/ops/x.py") == {("agents/ops/x.py", writer)}
+
+
+def test_the_inventory_passes_a_marked_write_and_another_modules_namesake() -> None:
+    marked = ("from .. import projects, task_provenance\nasync def f():\n"
+              "    await task_provenance.write(p, lambda: projects.create_task_core({}))\n"
+              "    await task_provenance.write_prompt(p, (), lambda: projects.update_project('p', {}))\n")
+    assert _bypasses(marked, "agents/ops/x.py") == set()
+    assert _bypasses("import asyncio\nasync def f():\n    asyncio.create_task(g())\n", "agents/ops/x.py") == set()
 
 
 # The low-level inserts, driven through each model caller: reached only inside the one function.

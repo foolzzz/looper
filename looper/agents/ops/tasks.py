@@ -472,11 +472,13 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
         raise _request_error(exc) from None
     task_id, shown = result["task_id"], result["name"]
     project, created = result["project"], result["project_created"]
+    # What went into the task: what this call read, and what went into the stored prompts it will run with.
+    taken = tuple(dict.fromkeys((*call.untrusted, *await db_tasks.untrusted_inputs(task_id))))
     held = await _start_created(call, task_id, created or call.confirmation.get("new_project") is True,
-                                result["workspace"]) if arguments.get("start") is True else None
+                                result["workspace"], taken) if arguments.get("start") is True else None
     # A start held for what went into the task, or for a repeat, is held for the whole turn (``_control``).
-    if call.untrusted:
-        turn.held_starts[task_id] = (StartHeld.UNTRUSTED_INPUTS, "、".join(call.untrusted))
+    if taken:
+        turn.held_starts[task_id] = (StartHeld.UNTRUSTED_INPUTS, "、".join(taken))
     elif (first := turn.started_creates.get(_create_key(call.arguments))) not in (None, task_id):
         turn.held_starts[task_id] = (StartHeld.REPEATED, first)
     started = arguments.get("start") is True and held is None
@@ -547,16 +549,16 @@ def _check_start_held(call: Call, task_id: str) -> None:
                                          "whether to start it; only the user's next message starts it")
 
 
-async def _start_created(call: Call, task_id: str, created_project: bool,
-                         check: Mapping[str, Any]) -> tuple[StartHeld, str] | None:
+async def _start_created(call: Call, task_id: str, created_project: bool, check: Mapping[str, Any],
+                         taken: Sequence[str]) -> tuple[StartHeld, str] | None:
     """Start the task ``call`` just created (``start``), as ``looper_task_control`` starts a ready task; None once
     started, else why it was left ready (and the refusal's words). ``check`` is its ``task_workspaces.check``."""
     if not await _operators_own(call.turn):
         return StartHeld.NOT_OPERATOR, ""
     if created_project:
         return StartHeld.NEW_PROJECT, ""
-    if call.untrusted:
-        return StartHeld.UNTRUSTED_INPUTS, "、".join(call.untrusted)
+    if taken:
+        return StartHeld.UNTRUSTED_INPUTS, "、".join(taken)
     key = _create_key(call.arguments)
     if key in call.turn.started_creates:
         return StartHeld.REPEATED, call.turn.started_creates[key]

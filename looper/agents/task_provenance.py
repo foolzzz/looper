@@ -1,4 +1,9 @@
-"""Where a write that puts content into a task or a schedule came from, and the one place that marks it.
+"""Where a write that puts content into a task, a schedule or a persisting prompt came from, and the one place that
+marks it.
+
+A prompt text that goes into later tasks (a project's background, an Agent Profile's custom prompt, a settings
+layer's harness prompt or boundaries) is written inside ``write_prompt``, which keeps the marks with the text; a task
+takes them (``mark_prompt_inputs``) when it is created or started. A text stored without marks has none.
 
 Every write a model asks for runs inside ``write`` with the ``Provenance`` of its call: the kinds of content from
 elsewhere (``db.tasks.UntrustedInput``) its turn and session read. A write whose reads nobody computed (None) is
@@ -7,8 +12,9 @@ marked ``unknown``, never taken as clean. The operator's own actions outside a M
 
 from __future__ import annotations
 
+import hashlib
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
@@ -78,3 +84,49 @@ async def write(provenance: Provenance, change: Callable[[], Awaitable[T]], *, t
                                                  f"that {', '.join(sources)} went into it, so its runs are not "
                                                  "checked: tell the user") from exc
     return result
+
+
+def _text_key(text: str) -> str:
+    # Every writer stores a prompt text with only surrounding whitespace removed.
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+async def write_prompt(provenance: Provenance, texts: Sequence[tuple[str | None, str | None]],
+                       change: Callable[[], Awaitable[T]]) -> T:
+    """Make ``change``, which stores prompt texts, each given as (the new text, the one it replaces). A model's new
+    text keeps what its call read and what the replaced text was marked with, which it may carry along. The marks are
+    stored first: a change whose marks cannot be stored is not made. The operator's own change stores none."""
+    if not isinstance(provenance, Direct):
+        for new, old in texts:
+            if not (new or "").strip():
+                continue
+            kept = await db_tasks.prompt_untrusted_inputs([_text_key(old)]) if (old or "").strip() else ()
+            if sources := tuple(dict.fromkeys((*marks(provenance), *kept))):
+                await db_tasks.add_prompt_untrusted_inputs(_text_key(new), sources)
+    return await change()
+
+
+async def mark_prompt_inputs(task_id: str, project_id: str, *, pool: Any = None) -> None:
+    """Mark the task with what went into the stored prompt texts its Planner, Workers and Reviewers get as its
+    settings resolve now: its project's background, their harness prompts and boundaries, and the custom prompts of
+    their Agent Profiles, those of its own roles and each one's fallback."""
+    from ..db import agent_setting_layers
+    from ..db.connection import get_pool
+    from .agent_settings import TASK_ROLES, index_layers, resolve
+
+    db = pool or get_pool()
+    if not await db.fetchval("SELECT EXISTS (SELECT 1 FROM prompt_untrusted_inputs)"):
+        return
+    layers = index_layers(await agent_setting_layers.list_layers(project_id, task_id=task_id, pool=db), project_id)
+    settings = [resolve(role, layers, project_id) for role in TASK_ROLES]
+    texts = [await db.fetchval("SELECT background FROM projects WHERE id = $1", project_id)]
+    texts += [text for one in settings for text in (one.harness.text, one.boundaries.text)]
+    profiles = await db.fetch(
+        "WITH chosen AS (SELECT id, fallback_profile_id FROM agent_profiles WHERE id = ANY($1::text[]) "
+        "OR id IN (SELECT profile_id FROM task_roles WHERE task_id = $2)) "
+        "SELECT custom_prompt FROM agent_profiles WHERE id IN (SELECT id FROM chosen "
+        "UNION SELECT fallback_profile_id FROM chosen)", [one.profile.id for one in settings], task_id)
+    texts += [row["custom_prompt"] for row in profiles]
+    hashes = [_text_key(text) for text in texts if (text or "").strip()]
+    for source in await db_tasks.prompt_untrusted_inputs(hashes, pool=db):
+        await db_tasks.mark_untrusted(task_id, source, pool=db)
