@@ -45,6 +45,14 @@ def repo(tmp_path) -> Path:
     return path
 
 
+@pytest.fixture
+def module_alone(monkeypatch):
+    """What the ref reports do with a link or an unaccepted symbolic ref in the git directory. ``git_safe`` refuses
+    such a repository before every command, so this shows only without that check, as for a link that appears
+    between the check and git's read."""
+    monkeypatch.setattr(git_safe, "_refuse_ref_links", lambda *args: None)
+
+
 async def inactive(_: str) -> bool:
     return False
 
@@ -1076,6 +1084,7 @@ def _link_looper_directory(repo: Path, tmp_path) -> None:
     folder.symlink_to(tmp_path / "moved")
 
 
+@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("when", ["before the turn", "in the turn"])
 @pytest.mark.parametrize("refuse", [_hard_link_step, _link_step_directory, _link_looper_directory])
 def test_a_refused_branch_of_another_task_leaves_no_command(repo, tmp_path, refuse, when):
@@ -1116,6 +1125,7 @@ UNDETERMINED_TARGETS = {
 }
 
 
+@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("direct_targets", [True, False])
 @pytest.mark.parametrize("kind", UNDETERMINED_TARGETS)
 def test_another_tasks_chain_to_anything_but_a_direct_branch_leaves_no_command(repo, tmp_path, monkeypatch, kind,
@@ -1161,6 +1171,7 @@ def test_what_a_command_writes_is_matched_by_the_name_on_disk_not_the_name_shown
     assert change.not_restorable is refs.NotRestorable.OVERLAPPING_TURN
 
 
+@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("hop", ["HEAD", "refs/hidden/h"])
 def test_another_tasks_chain_that_cannot_be_followed_to_its_end_leaves_no_command(repo, monkeypatch, hop):
     """Past ``HEAD``, or a hop git cannot read, the middle links of the chain are unknown."""
@@ -1191,6 +1202,7 @@ def test_the_snapshot_records_every_hop_of_a_chain_dangling_ones_and_those_outsi
     assert found.outside == {"refs/hidden/gone": None} and found.gap is None
 
 
+@pytest.mark.usefixtures("module_alone")
 def test_the_walk_for_dangling_links_reads_no_fifo_and_follows_no_directory_link(repo, tmp_path):
     os.mkfifo(repo / ".git" / "refs" / "heads" / "pipe")
     (tmp_path / "elsewhere").mkdir()
@@ -1238,6 +1250,7 @@ def _typed(report, name: str) -> None:
     assert change.to_json()["not_restorable"] == "ref_file_unreadable"
 
 
+@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("kind", ["symref", "oid"])
 @pytest.mark.parametrize("existed", [False, True])
 def test_a_directory_swapped_for_a_link_while_the_walk_runs_shows_nothing_outside(repo, tmp_path, monkeypatch, caplog,
@@ -1397,6 +1410,7 @@ def test_a_linked_file_under_head_does_not_name_head_after_what_is_outside(repo,
     assert report.head_after == "refs/heads/main"  # what HEAD itself holds
 
 
+@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("kind", ["symref", "oid"])
 @pytest.mark.parametrize("target, linked_worktree", [("ORIG_HEAD", False), ("refs/worktree/x", True)])
 def test_a_chain_to_a_file_of_the_git_directory_that_is_linked_shows_nothing_outside(repo, tmp_path, caplog, kind,
@@ -1418,6 +1432,7 @@ def test_a_chain_to_a_file_of_the_git_directory_that_is_linked_shows_nothing_out
     _typed(report, "refs/heads/via")
 
 
+@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("kind", ["symref", "oid"])
 @pytest.mark.parametrize("why", [None, "git_too_old"])
 @pytest.mark.parametrize("spelling", ["ref: refs/heads/OTHER\n", "ref: refs/heads/other\0x\n"])
@@ -1452,6 +1467,7 @@ def _linked_hop(repo: Path, outside: Path, target: str, link: str) -> None:
         os.link(outside, path)
 
 
+@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("link", ["symlink", "hard_link"])
 @pytest.mark.parametrize("kind", ["symref", "oid"])
 @pytest.mark.parametrize("target", _OUTSIDE_HOPS)
@@ -1479,6 +1495,7 @@ def test_a_hop_outside_refs_shows_nothing_git_read_through_it(repo, tmp_path, ca
     assert by_ref(report)["refs/heads/via"].new is None and report.needs_you
 
 
+@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("link", ["symlink", "hard_link"])
 @pytest.mark.parametrize("kind", ["symref", "oid"])
 @pytest.mark.parametrize("through", [("refs/heads/main",), ("refs/heads/main", "refs/remotes/o/mid")])
@@ -1502,6 +1519,7 @@ def test_head_over_a_hop_outside_refs_names_only_what_it_holds(repo, tmp_path, c
     assert found.head == "refs/heads/main" and not [secret for secret in secrets if secret in repr(found)], found
 
 
+@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("why", [None, "git_too_old", "too_many_symrefs"])  # with direct targets from git, or none
 @pytest.mark.parametrize("link", ["symlink", "hard_link"])
 @pytest.mark.parametrize("content", ["symref", "oid", "existing_ref"])
@@ -1544,6 +1562,7 @@ def test_a_ref_read_through_head_shows_nothing_read_through_a_refused_name(repo,
     assert report.head_after == "refs/heads/main"
 
 
+@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("target", ["refs", "", "secret"])
 def test_a_target_outside_refs_never_hides_another_change_or_another_refusal(repo, tmp_path, caplog, target):
     """``refs`` holds every ref and an empty target is the parent of every one-level name: neither may stand for them."""
@@ -1626,6 +1645,7 @@ def _spoil(repo: Path, tmp_path, monkeypatch, how: str) -> None:
         monkeypatch.setattr(os, "scandir", listing)
 
 
+@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("how", ["fifo", "too_large", "hard_link", "no_permission", "vanished", "link_race"])
 def test_every_read_failure_of_a_ref_file_is_a_typed_entry(repo, tmp_path, monkeypatch, how):
     if how == "no_permission" and os.geteuid() == 0:
@@ -1642,6 +1662,7 @@ def test_every_read_failure_of_a_ref_file_is_a_typed_entry(repo, tmp_path, monke
     _typed(report, "refs/heads/odd")
 
 
+@pytest.mark.usefixtures("module_alone")
 def test_a_linked_refs_directory_is_a_typed_entry_in_every_report(repo, tmp_path):
     heads = repo / ".git" / "refs" / "heads"
     shutil.move(heads, tmp_path / "heads")
@@ -1651,6 +1672,7 @@ def test_a_linked_refs_directory_is_a_typed_entry_in_every_report(repo, tmp_path
     _typed(report, "refs/heads")
 
 
+@pytest.mark.usefixtures("module_alone")
 def test_a_linked_refs_parent_is_not_skipped_because_of_what_it_points_to(repo, tmp_path):
     refs_dir = repo / ".git" / "refs"
     shutil.move(refs_dir, tmp_path / "refs")
@@ -1775,6 +1797,7 @@ def _move_a_and_z(repo: Path) -> None:
         git(repo, "update-ref", f"refs/heads/{name}", git(repo, "rev-parse", "main"))
 
 
+@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("over_limit", [False, True])
 @pytest.mark.parametrize("through", [_through_a_worktree_ref, _through_head])
 @pytest.mark.parametrize("backend", ["files", "reftable"])
@@ -1791,6 +1814,7 @@ def test_another_tasks_hop_that_reads_differently_in_another_worktree_leaves_no_
         _informational_only(report)
 
 
+@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("through", [_through_a_worktree_ref, _through_head])
 def test_another_tasks_link_neither_a_target_nor_a_file_shows_leaves_no_command(tmp_path, repo, monkeypatch, through):
     """git lists a link that was made after Looper read the ref files, and is not asked for its direct target."""
@@ -1933,6 +1957,7 @@ def test_without_direct_targets_a_symbolic_ref_is_listed_as_not_restorable(repo,
     assert _run(repo, plain.restore).returncode == 0
 
 
+@pytest.mark.usefixtures("module_alone")
 def test_a_chain_through_head_is_listed_as_not_restorable(repo):
     report = run(repo, lambda: git(repo, "symbolic-ref", "refs/heads/via", "HEAD"))
     change, = report.changes
@@ -2563,3 +2588,38 @@ def test_no_listed_command_writes_a_ref_the_turn_did_not_change_with_two_task_wi
     seen = asyncio.run(go())
     print(f"seeds {first}-{first + CHUNK - 1}: {seen}")
     assert seen["overlapping"] >= CHUNK // 4 and seen["apart"] >= CHUNK // 4 and seen["commands"] >= CHUNK // 4
+
+
+def test_with_the_check_on_a_linked_branch_file_warns_and_nothing_read_through_it_is_kept(repo, tmp_path):
+    first, second = (git(repo, "commit-tree", "-m", name, "HEAD^{tree}") for name in ("first", "second"))
+    linked = tmp_path / "oid"
+    linked.write_text(first + "\n")
+    (repo / ".git" / "refs" / "heads" / "up").symlink_to(linked)
+
+    async def go():
+        before = await refs.snapshot(repo)
+        linked.write_text(second + "\n")
+        after = await refs.snapshot(repo)
+        report = await refs.compare(repo, before, after, task_branch="main", task_id=TASK, active_task=inactive)
+        return before, after, report
+
+    before, after, report = asyncio.run(go())
+    assert [item.path for item in git_safe.check_repository(repo).warnings] == [".git/refs/heads/up"]
+    assert before.unreadable == after.unreadable == {"refs/heads/up"} and "refs/heads/main" in before.refs
+    change = by_ref(report)["refs/heads/up"]
+    assert (change.change, change.old, change.new, change.restore) == (Change.UNREADABLE, None, None, None)
+    for read_through in (first, second):
+        assert read_through not in repr((before, after, report))
+
+
+def test_with_the_check_on_a_branch_naming_a_ref_outside_the_branches_warns_and_is_reported(repo):
+    first, second = (git(repo, "commit-tree", "-m", name, "HEAD^{tree}") for name in ("first", "second"))
+    git(repo, "update-ref", "refs/hidden/x", first)
+    git(repo, "symbolic-ref", "refs/heads/up", "refs/hidden/x")
+
+    report = run(repo, lambda: git(repo, "update-ref", "refs/hidden/x", second))
+
+    assert [item.path for item in git_safe.check_repository(repo).warnings] == [".git/refs/heads/up"]
+    # No file system link is involved: the target is a ref of this repository, so the move through it is listed.
+    change = by_ref(report)["refs/heads/up"]
+    assert change.change is not Change.UNREADABLE and (change.old, change.new) == (first, second)

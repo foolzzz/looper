@@ -112,6 +112,12 @@ function details(kind: AttentionKind, item: AttentionItem): { line: string; badg
     case "vault_commits":
       return { line: parts(context, text(facts.reason), text(facts.branch), text(facts.worktree)), badges: ["受阻"] };
     case "task_manager_refs":
+      if (text(facts.reason) === "repository_extension")
+        return { line: parts(context, "从仓库配置里删掉或改正后再发消息",
+          Array.isArray(facts.refs) && facts.refs.map((name) => plainName(name)).filter(Boolean).join("、")), badges: [] };
+      if (["ref_symlink", "ref_hardlink", "ref_symref_target", "ref_unchecked"].includes(text(facts.reason)))
+        return { line: parts(context, "删掉或换成普通文件后再发消息",
+          Array.isArray(facts.refs) && facts.refs.map((name) => plainName(name)).filter(Boolean).join("、")), badges: [] };
       return { line: parts(context, `${count(facts.count)} 个分支或标签被改`,
         Array.isArray(facts.refs) && facts.refs.map((name) => plainName(name)).filter(Boolean).slice(0, 5).join("、")), badges: [] };
   }

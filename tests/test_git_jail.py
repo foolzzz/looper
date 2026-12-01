@@ -48,6 +48,16 @@ def world(tmp_path, monkeypatch):
     git_safe._memo.clear()
 
 
+@pytest.fixture
+def sandbox_alone(monkeypatch):
+    """What the jail does with a link in the git directory. ``git_safe``'s link check refuses such a repository before
+    the command, so this shows only without that check, as for a link that appears between the check and git's read."""
+    monkeypatch.setattr(git_safe, "_refuse_ref_links", lambda *args: ())
+
+
+alone = pytest.mark.usefixtures("sandbox_alone")
+
+
 def plain(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
     env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ["HOME"], "GIT_CONFIG_GLOBAL": os.devnull,
            "GIT_CONFIG_NOSYSTEM": "1", **_IDENTITY}
@@ -130,9 +140,15 @@ READS = {"packed_refs": _packed_refs, "ref_link": _ref, "shallow": _shallow, "in
          "config_include": _include, "rebase_onto": _rebase_onto}
 
 
+# The links the check before a command refuses by itself: here the jail is tested without it.
+CHECKED = ("packed_refs", "shallow")
+
+
 @darwin
 @pytest.mark.parametrize("channel", READS)
-def test_a_denied_file_is_not_read_through_the_repository(channel, world, repo):
+def test_a_denied_file_is_not_read_through_the_repository(channel, world, repo, request):
+    if channel in CHECKED:
+        request.getfixturevalue("sandbox_alone")
     args, shows = READS[channel](world, repo)
     open_run = plain(repo, *args, check=False)
     assert shows in open_run.stdout + open_run.stderr, "positive control: plain git shows the file's content"
@@ -144,6 +160,7 @@ def test_a_denied_file_is_not_read_through_the_repository(channel, world, repo):
 
 
 @darwin
+@alone
 def test_spawn_refuses_a_denied_read_too(world, repo):
     args, _ = _packed_refs(world, repo)
 
@@ -158,6 +175,7 @@ def test_spawn_refuses_a_denied_read_too(world, repo):
 
 
 @darwin
+@alone
 @pytest.mark.parametrize("name", ["logs/HEAD", "COMMIT_EDITMSG"])
 def test_nothing_is_written_outside_the_repository(name, world, repo):
     victim = world / "victim"
@@ -175,16 +193,19 @@ def test_nothing_is_written_outside_the_repository(name, world, repo):
 
 
 @darwin
+@alone
 @pytest.mark.parametrize("part", ["hooks/x", "info/x", "objects/info/x"])
 def test_the_protected_parts_of_the_repository_are_not_written(part, repo):
     (repo / ".git" / part).parent.mkdir(parents=True, exist_ok=True)
     link(repo / ".git" / "COMMIT_EDITMSG", repo / ".git" / part)
-    with pytest.raises(git_safe.RepositoryRefused):
+    with pytest.raises(git_safe.RepositoryRefused) as refused:
         safe(repo, "commit", "-q", "--allow-empty", "-m", "second")
+    assert refused.value.reason == "sandbox_denied"
     assert not (repo / ".git" / part).exists()
 
 
 @darwin
+@alone
 def test_a_denied_path_inside_a_repository_stays_denied(world):
     """A repository that contains a denied path (a home directory kept in git) does not open it."""
     home = world / "home"
@@ -216,6 +237,44 @@ def test_a_submodule_link_into_an_unrelated_repository_is_refused(world, repo):
     with pytest.raises(git_safe.RepositoryRefused) as refused:
         safe(fake, "status")
     assert refused.value.reason == "git_dir_mismatch"
+
+
+# --- Both layers: the link check refuses before the command is started ---
+
+
+@pytest.fixture
+def commands(monkeypatch) -> list:
+    """The arguments of every command ``git_safe`` got as far as building."""
+    built: list = []
+    confined = git_safe._confined
+
+    def record(directory, args, *rest):
+        built.append(args)
+        return confined(directory, args, *rest)
+
+    monkeypatch.setattr(git_safe, "_confined", record)
+    return built
+
+
+@pytest.mark.parametrize("channel", CHECKED)
+def test_a_link_to_a_denied_file_is_refused_before_the_command(channel, world, repo, commands):
+    args, shows = READS[channel](world, repo)
+    with pytest.raises(git_safe.RepositoryRefused) as refused:
+        safe(repo, *args)
+    assert refused.value.reason == "ref_symlink" and commands == []
+    carried = f"{refused.value} {vars(refused.value)} {refused.value.__cause__} {refused.value.__context__}"
+    assert shows not in carried and MARKER not in carried
+
+
+@pytest.mark.parametrize("name", ["logs/HEAD", "COMMIT_EDITMSG"])
+def test_a_link_out_of_the_repository_is_refused_before_a_write(name, world, repo, commands):
+    victim = world / "victim"
+    victim.write_text("IMPORTANT\n")
+    link(repo / ".git" / name, victim)
+    with pytest.raises(git_safe.RepositoryRefused) as refused:
+        safe(repo, "commit", "-q", "--allow-empty", "-m", "second")
+    assert refused.value.reason == "ref_symlink" and commands == []
+    assert victim.read_text() == "IMPORTANT\n"
 
 
 # --- What Looper really runs passes ---
