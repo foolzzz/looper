@@ -471,13 +471,13 @@ _TRAFFIC_NAMES = frozenset({
     "CLAUDE_CODE_USE_VERTEX"})
 _TRAFFIC_SUFFIXES = ("_URL", "_PROXY", "_ENDPOINT", "_API_BASE", "_HOST")
 ENV_PREFIX_CHARS = 32  # of a new value, at most, and never more than half of it
-_URL_USER = re.compile(r"(//)[^/?#\s]*@|^[^/?#\s]*:[^/?#\s]*@")
+_URL_USER = re.compile(r"(//)\S*@|^[^/?#\s]*:[^/?#\s]*@")
 # Where an address starts: any ``scheme://``, and the web schemes however their slashes are written.
 _URL_START = re.compile(r"(?:(?<![A-Za-z])(?:https?|wss?|ftp):[/\\]*|[A-Za-z][A-Za-z0-9+.-]*://)", re.IGNORECASE)
 _URL_END = re.compile(r"[/?# ]")
-# A host (a name, or a bracketed IPv6 address) with an optional port.
-_HOST_PORT = re.compile(r"(?:\[[^\]]*\]|[^:\[\]]*)(?::[0-9]*)?")
-_PLAIN_HOST = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.?)(?::[0-9]+)?")
+# A host the confirmation may show: a DNS name or IPv4 address (``_host_ok`` checks the lengths), or a bracketed IPv6
+# address, with an optional port. Anything else is never shown as a host.
+_HOST_PORT = re.compile(r"(?:\[[0-9A-Fa-f:.]{2,45}\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.?)(?::[0-9]{1,5})?")
 _QUOTE_BREAKERS = frozenset('`"\\<>')
 
 
@@ -520,31 +520,41 @@ def _env_prefix(value: str, end: int) -> str:
     return masked[:min(ENV_PREFIX_CHARS, len(value) // 2, end)]
 
 
+def _host_ok(host: str) -> str | None:
+    """``host`` ([user@] excluded) as shown when it is a strict host[:port] that no masking changes, else None."""
+    if not _HOST_PORT.fullmatch(host):
+        return None
+    if not host.startswith("["):
+        name = re.sub(r":[0-9]+$", "", host).rstrip(".")
+        if len(name) > 253 or any(len(label) > 63 or label.startswith("eyJ") for label in name.split(".")):
+            return None
+    masked = redact(mask_secrets(host))
+    return host if masked == host else None
+
+
 def _address(scheme: str, rest: str) -> tuple[str | None, bool]:
     """The address that starts ``rest`` as shown (``scheme``, any userinfo masked, the whole host and port, never what
-    follows), and whether programs agree on which host it means. None when no host can be told apart."""
+    follows), and whether programs agree on which host it means. None when no strict host can be told apart."""
     authority = _URL_END.split(rest, maxsplit=1)[0]
     _, user, host = authority.rpartition("@")
-    shown: str | None = None
-    if host and _HOST_PORT.fullmatch(host):
-        shown = _quoted(f"{scheme}{'***@' if user else ''}{redact(host)}")
-    sure = shown is not None and "\\" not in authority and (not scheme or scheme.endswith("://")) \
-        and not any(char in host for char in ",;|\t\r\n%")
+    host = _host_ok(host) or ""
+    shown = _quoted(f"{scheme}{'***@' if user else ''}{host}") if host else None
+    sure = shown is not None and "\\" not in authority and (not scheme or scheme.endswith("://"))
     if "\\" in authority:
         # Some programs end the host at a backslash: show that reading too when it is a plain host name.
-        first = authority.split("\\", 1)[0].rpartition("@")[2]
-        if _PLAIN_HOST.fullmatch(first):
-            shown = "、".join(filter(None, (_quoted(f"{scheme}{redact(first)}"), shown)))
+        first = _host_ok(authority.split("\\", 1)[0].rpartition("@")[2])
+        if first:
+            shown = "、".join(filter(None, (_quoted(f"{scheme}{first}"), shown)))
     return shown, sure
 
 
 def _bare_address(name: str, value: str) -> tuple[str, bool] | None:
-    """A traffic variable's value written without a scheme (``host:port``), as ``_address`` shows it; None when it is
-    not one."""
+    """A traffic variable's value written without a scheme (``host:port``), as ``_address`` shows it; None unless the
+    whole value is a strict host[:port] (behind any userinfo)."""
     text = value.strip()
-    if not _env_kinds([name])[1] or not text or any(char in text for char in " ,|"):
+    if not _env_kinds([name])[1] or not text or _host_ok(text.rpartition("@")[2]) is None:
         return None
-    host = _URL_END.split(text, maxsplit=1)[0].rpartition("@")[2]
+    host = text.rpartition("@")[2]
     if "." not in host and not re.search(r":[0-9]+$", host) and host.lower() != "localhost":
         return None
     shown, sure = _address("", text)
@@ -568,9 +578,10 @@ def _env_value(name: str, value: str) -> str:
         addresses.append(bare)
     words = f"新值长度 {len(value)}"
     start = found[0].start() if found else len(value)
-    starts_with_address = bool(addresses) and not value[:start if found else 0].strip()
+    starts_with_address = bool(addresses) and addresses[0][0] is not None and not value[:start if found else 0].strip()
     if not starts_with_address:
-        prefix = _env_prefix(value, start)
+        prefix = _env_prefix(value, start if starts_with_address or not addresses or addresses[0][0] is not None
+                             else len(value))
         words += f"，前缀 {_quoted(prefix)}…" if prefix else "，前缀不显示"
     shown = [text for text, _ in addresses if text is not None]
     if shown:

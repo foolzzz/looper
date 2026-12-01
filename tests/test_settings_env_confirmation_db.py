@@ -215,9 +215,50 @@ def test_an_address_is_shown_with_its_whole_host_and_the_rest_masked(name: str, 
     assert "hidden" not in line and "person" not in line, line
 
 
-def test_a_host_outside_ascii_is_shown_escaped_and_stated() -> None:
+def test_a_host_outside_ascii_is_not_shown_as_a_host() -> None:
     line = _line("ANTHROPIC_BASE_URL", "https://\u0430pi.anthropic.com/v1")
-    assert "`https://\\u0430pi.anthropic.com`" in line and "含可打印 ASCII 之外的字符" in line, line
+    assert "，地址 " not in line and "含可打印 ASCII 之外的字符" in line and "\\u0430" in line, line
+
+
+GHP = "ghp_" + "x" * 36
+JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4eHgifQ.c2lnbmF0dXJl"
+
+
+@pytest.mark.parametrize(("name", "value", "secret"), [
+    ("EXAMPLE_SETTING", "sqlserver://dbhost;user=sa;password=dummypass1", "dummypass1"),
+    ("EXAMPLE_SETTING", f"https://abc|{GHP}", GHP),
+    ("EXAMPLE_SETTING", f"https://host.example,{GHP}", GHP),
+    ("EXAMPLE_SETTING", "https://host.example;token=dummytoken1", "dummytoken1"),
+    ("API_HOST", JWT, "c2lnbmF0dXJl"),
+    ("FOO_URL", "sk-ant-" + "y" * 30 + ".x.y", "y" * 30),
+    ("HTTPS_PROXY", "http://admin:839201938475/dummysecret@proxy.example", "839201938475"),
+    ("HTTPS_PROXY", "http://admin:839201938475/dummysecret@proxy.example", "dummysecret"),
+    ("HTTPS_PROXY", f"http://user:{GHP}@a:b@proxy.example", GHP),
+    ("HTTPS_PROXY", "https://host.example:123456/x", "123456"),
+    ("HTTPS_PROXY", "https://" + "a" * 64 + ".example/x", "a" * 64),
+    ("HTTPS_PROXY", "https://" + ".".join(["abcdefgh"] * 40) + "/x", "abcdefgh.abcdefgh"),
+], ids=["semicolon", "pipe", "comma", "token-param", "jwt", "sk-ant", "userinfo-slash", "userinfo-digits",
+        "double-at", "port-too-long", "label-too-long", "host-too-long"])
+def test_a_value_that_is_not_a_strict_host_never_shows_its_secret(name: str, value: str, secret: str) -> None:
+    line = _line(name, value)
+    assert secret not in line, line
+    assert "，地址 " not in line or secret not in line.split("，地址 ", 1)[1], line
+
+
+@pytest.mark.parametrize(("name", "value", "shown"), [
+    ("ANTHROPIC_BASE_URL", "https://api.example.com:8443/v1", "`https://api.example.com:8443`"),
+    ("EXAMPLE_SETTING", "postgres://db.internal:5432/x", "`postgres://db.internal:5432`"),
+    ("HTTPS_PROXY", "http://[2001:db8::1]:8080/x", "`http://[2001:db8::1]:8080`"),
+    ("HTTPS_PROXY", "http://10.0.0.1:3128", "`http://10.0.0.1:3128`"),
+    ("HTTPS_PROXY", "proxy.example:3128", "`proxy.example:3128`"),
+])
+def test_a_strict_host_is_shown(name: str, value: str, shown: str) -> None:
+    assert shown in _line(name, value)
+
+
+def test_a_long_host_is_not_shown_and_the_masked_prefix_is_used() -> None:
+    line = _line("HTTPS_PROXY", "https://" + "a" * 300 + ".example/x")
+    assert "，地址 " not in line and "前缀" in line and "a" * 64 not in line, line
 
 
 @pytest.mark.parametrize("value", [
