@@ -33,6 +33,13 @@ async def _ok(chat, tool_name, **arguments):
     return answer["result"]
 
 
+async def _confirmed(chat, tool_name, **arguments):
+    """A call the user confirms in the next message; its result."""
+    (asked,) = await chat.say("配置账户和模型", (tool_name, arguments))
+    assert asked["status"] == "needs_confirmation", asked
+    return await _ok(chat, "looper_confirm", confirmation_id=asked["confirmation_id"])
+
+
 @needs_db
 @pytest.mark.parametrize("protocol,path", [("openai-chat", "translated"), ("anthropic-messages", "direct")])
 def test_profile_tool_preserves_model_path_in_create_update_and_list(monkeypatch, tmp_path, protocol, path):
@@ -121,7 +128,7 @@ def test_accounts_register_list_and_http_readback(monkeypatch, tmp_path):
         listed = await _ok(chat, "looper_providers", action="list")
         assert any(v["vendor_type"] == "deepseek" for v in listed["vendors"])
         assert any(p["provider_id"] == provider["provider_id"] for p in listed["providers"])
-        explicit = await _ok(chat, "looper_providers", action="register", name="Local account", vendor_type="custom",
+        explicit = await _confirmed(chat, "looper_providers", action="register", name="Local account", vendor_type="custom",
             endpoints=[{"protocol": "openai-chat", "base_url": "https://local.example.invalid"}],
             env=[{"key": "REGION", "value": "test"}], max_concurrency=2)
         assert (await db.get_provider(explicit["provider"]["provider_id"]))["max_concurrency"] == 2
