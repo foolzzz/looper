@@ -241,6 +241,7 @@
  "metrics_alerts.update": "inside",
  "mid_turn_input.get": "inside",
  "mid_turn_input.update": "inside",
+ "model_uses.list": "inside",
  "models.add_many": "inside",
  "models.create": "inside",
  "models.delete": "inside",

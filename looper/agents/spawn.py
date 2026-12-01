@@ -175,8 +175,7 @@ def _create_directory(kind: SpawnKind, run_id: str) -> Path:
 def _problem(settings: AgentSettings, launch: Launch, role: str) -> str | None:
     """Why ``launch``, for ``role``, cannot run as a child: its settings, its runtime's roles and modes, its model's
     price or its route."""
-    from .llmrec.gateway import translated
-    from .profile_registry import cost_basis
+    from .llmrec.gateway import unrecorded_run_problem
     from .runtimes import ADAPTERS, Capability, can_replace_for
 
     if settings.error:
@@ -193,12 +192,8 @@ def _problem(settings: AgentSettings, launch: Launch, role: str) -> str | None:
     if not launch.explore and not can_replace_for(adapter, launch):
         return (f"Agent Profile {settings.profile.name!r} cannot run a spawned run: its runtime "
                 f"{settings.profile.runtime.type!r} cannot replace its system prompt")
-    if translated(launch):
-        return (f"Agent Profile {settings.profile.name!r} runs through the local gateway, which records its "
-                "requests; a spawned run runs without request recording")
-    basis = cost_basis(launch.profile)
-    if basis["source"] == "provider_price" and launch.model in basis["unpriced"]:
-        return f"model {launch.model!r} has no full price with its provider, so no spend cap can hold"
+    if problem := unrecorded_run_problem(launch, subject="a spawned run", cap_clause="no spend cap can hold"):
+        return problem
     return None
 
 
