@@ -193,7 +193,7 @@ def test_docs_and_two_dashboard_upgrades_keep_real_serve_pid_and_refresh_compone
                 assert current["loaded_at"] == initial["loaded_at"]
                 assert current["components"]["control_plane"] == initial["components"]["control_plane"]
                 assert current["components"]["web"] == components.manifest_from_git(source, target).components["web"]
-                with urlopen(Request(api.base_url + "/", headers={"Cookie": f"looper_operator_{port}={api.token}"}),
+                with urlopen(Request(api.base_url + "/", headers={"Authorization": f"Bearer {api.token}"}),
                              timeout=5) as response:
                     assert response.status == 200
                     assert expected_text in response.read().decode()
@@ -236,7 +236,7 @@ def test_docs_and_two_dashboard_upgrades_keep_real_serve_pid_and_refresh_compone
                 assert current["verification"] == components.manifest_from_wheel(wheel).verification
                 assert int(pid_file.read_text()) == pid
                 for path, content in (("/", b"wheel dashboard update"), ("/assets/app.js", b"wheel dashboard script")):
-                    with urlopen(Request(api.base_url + path, headers={"Cookie": f"looper_operator_{port}={api.token}"}),
+                    with urlopen(Request(api.base_url + path, headers={"Authorization": f"Bearer {api.token}"}),
                                  timeout=5) as response:
                         assert response.status == 200 and response.read() == content
                 assert _git(source, "rev-parse", "HEAD") == target
@@ -351,7 +351,7 @@ def test_ignored_web_files_allow_dashboard_and_full_upgrade_on_real_serve(tmp_pa
             assert actual["components"] == components.manifest_from_git(source, target).components
             assert all(path.read_bytes() == b"ignored local file" for path in ignored)
             assert (state.pid == previous_pid) is (kind == "WEB_ONLY")
-            with urlopen(Request(api.base_url + "/", headers={"Cookie": f"looper_operator_{port}={api.token}"}),
+            with urlopen(Request(api.base_url + "/", headers={"Authorization": f"Bearer {api.token}"}),
                          timeout=5) as response:
                 assert response.status == 200 and label in response.read().decode()
 

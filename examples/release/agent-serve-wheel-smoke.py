@@ -82,9 +82,13 @@ def serve_check(venv: Path, work: Path, dsn: str) -> None:
             raise SystemExit("installed looper serve answered /api/ without the operator token")
         except urllib.error.HTTPError as error:
             assert error.code == 401, error.code
-        # A local browser's top-level navigation signs in by itself.
-        navigation = {"Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
-        page = urllib.request.urlopen(urllib.request.Request(f"{base}/", headers=navigation), timeout=5).read().decode()
+        # A page load alone gets the login page; the operator's one-time sign-in link opens the dashboard.
+        assert "<div id=\"root\">" not in urllib.request.urlopen(f"{base}/", timeout=5).read().decode()
+        browser = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+        request = urllib.request.Request(f"{base}/api/sign_in_link", headers=auth, method="POST", data=b"")
+        with urllib.request.urlopen(request, timeout=5) as response:
+            browser.open(base + json.load(response)["path"], timeout=5).close()
+        page = browser.open(f"{base}/", timeout=5).read().decode()
         assert "<div id=\"root\">" in page, page[:200]
         request = urllib.request.Request(f"{base}/api/v1/project_admin/list", headers=auth,
                                          method="POST", data=b"{}")
