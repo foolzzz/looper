@@ -483,7 +483,7 @@ _QUOTE_BREAKERS = frozenset('`"\\<>')
 def _env_kinds(names: list[str]) -> tuple[list[str], list[str]]:
     """Which of ``names`` change what program runs or what code loads, and which may redirect traffic."""
     return ([n for n in names if n in _CODE_NAMES or n.startswith(_CODE_PREFIXES)],
-            [n for n in names if n in _TRAFFIC_NAMES or n.endswith(_TRAFFIC_SUFFIXES)])
+            [n for n in names if n.upper() in _TRAFFIC_NAMES or n.upper().endswith(_TRAFFIC_SUFFIXES)])
 
 
 def _direct(turn: Turn) -> bool:
@@ -538,12 +538,16 @@ def _host_ok(host: str) -> bool:
 
 def _env_address(value: str) -> str | None:
     """The scheme, host and port of ``value`` (everything up to its last ``@`` dropped, nothing after the host's
-    port shown), or None unless it strictly parses as ``[scheme://]host[:port][/path]``."""
+    port shown), or None unless it strictly parses as ``[scheme://]host[:port][/path]`` and no ``/``, ``?`` or ``#``
+    comes before that ``@``."""
     if "\\" in value or re.search(r"\s", value):
         return None
     scheme = re.match(r"[A-Za-z][A-Za-z0-9+.-]{0,15}://", value)
     rest = value[scheme.end():] if scheme else value
-    match = _ADDRESS.fullmatch(rest.rpartition("@")[2])
+    userinfo, at, tail = rest.rpartition("@")
+    if at and re.search(r"[/?#]", userinfo):
+        return None  # the "@" is not inside the authority: which host the program uses is unclear, so show none
+    match = _ADDRESS.fullmatch(tail)
     if match is None or not _host_ok(match["host"]):
         return None
     shown = f"{scheme[0] if scheme else ''}{match['host']}{':' + match['port'] if match['port'] else ''}"

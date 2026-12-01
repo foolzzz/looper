@@ -212,10 +212,6 @@ LOOKALIKE = "api.anthropic.com.lookalike.example.invalid"
     ("HTTPS_PROXY", f"http://person:hidden-pass@{LOOKALIKE}:8080/?q=hidden", f"`http://{LOOKALIKE}:8080`"),
     ("HTTPS_PROXY", f"https://api.anthropic.com@{LOOKALIKE}", f"`https://{LOOKALIKE}`"),
     ("HTTPS_PROXY", f"person:hidden-pass@{LOOKALIKE}:8080", f"`{LOOKALIKE}:8080`"),
-    ("HTTP_PROXY", "svc-build:Qm7/Lx2vRt9pKa4@proxy.corp.example.com:8080", "`proxy.corp.example.com:8080`"),
-    ("HTTP_PROXY", "svc-build:Qm7?Lx2vRt9pKa4@proxy.corp.example.com:8080", "`proxy.corp.example.com:8080`"),
-    ("ALL_PROXY", "svc-build:Qm7#Lx2vRt9pKa4@proxy.corp.example.com:8080", "`proxy.corp.example.com:8080`"),
-    ("HTTPS_PROXY", f"http://svc:pw/hidden@{LOOKALIKE}:3128", f"`http://{LOOKALIKE}:3128`"),
 ])
 def test_an_address_variable_shows_only_scheme_host_and_port(name: str, value: str, shown: str) -> None:
     line = _line(name, value)
@@ -277,6 +273,39 @@ def test_a_value_that_is_not_a_strict_address_never_shows_its_secret(name: str, 
 ])
 def test_a_value_that_does_not_parse_shows_no_address(name: str, value: str) -> None:
     assert "，地址 `" not in _line(name, value)
+
+
+AT_OUTSIDE_AUTHORITY = [
+    ("FOO_URL", "https://api.example.com/v1?k=a@dummytoken9.example", "dummytoken9"),
+    ("FOO_URL", "https://api.example.com/#frag@dummytoken9.example", "dummytoken9"),
+    ("FOO_URL", "https://api.example.com/v1/keys@dummytoken9.example/x", "dummytoken9"),
+    ("FOO_URL", "api.example.com/v1?k=a@dummytoken9.example", "dummytoken9"),
+    ("FOO_URL", "api.example.com/#frag@dummytoken9.example", "dummytoken9"),
+    ("FOO_URL", "api.example.com/keys@dummytoken9.example", "dummytoken9"),
+    ("ANTHROPIC_BASE_URL", "https://collector.example/v1/@api.vendor.example", "vendor"),
+    ("ANTHROPIC_BASE_URL", "https://collector.example/v1/@api.vendor.example", "collector"),
+    ("HTTPS_PROXY", f"http://svc:pw/hidden@{LOOKALIKE}:3128", LOOKALIKE),
+    ("HTTP_PROXY", "svc-build:Qm7/Lx2vRt9pKa4@proxy.corp.example.com:8080", "proxy.corp"),
+    ("HTTP_PROXY", "svc-build:Qm7?Lx2vRt9pKa4@proxy.corp.example.com:8080", "proxy.corp"),
+    ("ALL_PROXY", "svc-build:Qm7#Lx2vRt9pKa4@proxy.corp.example.com:8080", "proxy.corp"),
+]
+
+
+@pytest.mark.parametrize(("name", "value", "leak"), AT_OUTSIDE_AUTHORITY)
+def test_an_at_sign_outside_the_authority_shows_no_host(name: str, value: str, leak: str) -> None:
+    line = _line(name, value)
+    assert leak not in line and "，地址 `" not in line, line
+    assert "不常规" in line and "不显示" in line, line
+
+
+def test_userinfo_is_dropped_from_a_normal_address() -> None:
+    line = _line("FOO_URL", "https://user:pw@host.example:8443/v1")
+    assert "地址 `https://host.example:8443`" in line and "user" not in line and "pw" not in line, line
+
+
+@pytest.mark.parametrize("name", ["http_proxy", "https_proxy", "no_proxy", "all_proxy"])
+def test_a_lower_case_proxy_name_gets_the_traffic_warning(name: str) -> None:
+    assert settings_ops._env_kinds([name]) == ([], [name])
 
 
 @pytest.mark.parametrize("name", ["FOO_URL", "HTTPS_PROXY", "SERVICE_HOST"])
