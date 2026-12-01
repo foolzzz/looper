@@ -1241,10 +1241,14 @@ class WorkerPool:
             await cancel_tasks([self._listener_task], raise_errors=True)
 
         await cancel_tasks(list(self._input_deliveries))
+        # A task cancelled inside KeptRun.end drops its active entry before this returns, and
+        # that end may not have observed the exit. Retry only those runs. Another handle ends
+        # once, inside the cancelled task; ending it again is a second stop.
+        handles = [wp.handle for wp in self._active.values() if isinstance(wp.handle, KeptRun)]
         await cancel_tasks(list(self._tasks.values()), again_after=RECANCEL_SEC)
         self._tasks.clear()
 
-        await asyncio.gather(*(wp.handle.end() for wp in self._active.values() if wp.handle is not None))
+        await asyncio.gather(*(handle.end() for handle in handles))
         self._active.clear()
 
     def is_healthy(self) -> bool:
@@ -1715,8 +1719,14 @@ class WorkerPool:
         task = self._tasks.get(worker_id)
         if task is None or task.done():
             return False
+        active = getattr(self, "_active", None)
+        wp = active.get(worker_id) if isinstance(active, dict) else None
+        handle = getattr(wp, "handle", None) if wp is not None else None
         self._inputs.pop(worker_id, None)
         await cancel_tasks([task], again_after=RECANCEL_SEC)
+        # The task's own end() can be cancelled before the exit is known. Reach it again.
+        if isinstance(handle, KeptRun):
+            await handle.end()
         logger.info("worker %s killed", worker_id)
         return True
 
