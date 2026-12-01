@@ -872,3 +872,112 @@ def test_a_final_rev_parse_timeout_after_the_name_was_resolved_is_not_a_missing_
     assert "is not a branch, tag or commit" not in text
     assert "object format could not be read" not in text
     assert "did not finish checking that name" in text
+
+
+def _resolved_rev_parse(args: tuple[str, ...]) -> bool:
+    """The rev-parse of a name ``unambiguous_revision`` already resolved."""
+    return "--end-of-options" in args and any(arg.endswith("^{commit}") for arg in args)
+
+
+def test_a_repository_precheck_timeout_is_a_request_error(
+        repo: Path, store: Store, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A timeout of the repository check before the final rev-parse is could-not-check.
+
+    The check is not reused when the repository config includes another file, so that git call runs again for the
+    resolved name. Create and check report the same text as a request error. It is not a raw timeout, and it does
+    not say the name is missing or that the object format could not be read.
+    """
+    from looper.agents import git_safe
+    from looper.agents.projects import HTTP_400, RequestError, task_workspace
+
+    included = tmp_path / "included.cfg"
+    included.write_text("")
+    git(repo, "config", "include.path", str(included))
+    tip = git(repo, "rev-parse", "HEAD")
+    assert run(tw.check(str(repo), mode=WORKTREE, base="main"))["git"]["base_commit"] == tip
+
+    original_probe = git_safe._run_probe
+    original_git = ws._git
+    armed = {"on": False}
+    seen = {"timeouts": 0}
+
+    def probe(command: list[str]) -> str:
+        if armed["on"]:
+            seen["timeouts"] += 1
+            raise subprocess.TimeoutExpired(["git"], 10)
+        return original_probe(command)
+
+    async def arm_on_resolved(cwd: str | Path, *args: str, **kwargs: Any) -> Any:
+        if _resolved_rev_parse(args):
+            armed["on"] = True
+        return await original_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "_run_probe", probe)
+    monkeypatch.setattr(ws, "_git", arm_on_resolved)
+
+    def unchecked(text: str) -> None:
+        assert "is not a branch, tag or commit" not in text
+        assert "object format could not be read" not in text
+        assert "did not finish checking that name" in text
+
+    armed["on"] = False
+    with pytest.raises(TaskWorkspaceError, match="could not check") as raised:
+        run(tw.check(str(repo), mode=WORKTREE, base="main"))
+    unchecked(str(raised.value))
+    assert seen["timeouts"] == 1
+
+    armed["on"] = False
+    with pytest.raises(RequestError, match="could not check") as refused:
+        run(task_workspace({"workspace_mode": "worktree", "base": "main"}, work_dir=str(repo), named=True,
+                           project_dir=str(repo), project_mode=WORKTREE))
+    assert refused.value.status == HTTP_400
+    unchecked(str(refused.value))
+    assert seen["timeouts"] == 2
+
+    armed["on"] = True
+    with pytest.raises(ws.GitError) as git_error:
+        run(original_git(repo, "rev-parse", "--verify", "-q", "HEAD"))
+    assert str(git_error.value) == "git rev-parse timed out checking the repository"
+    assert str(repo) not in str(git_error.value)
+    assert git_error.value.reason is None
+    assert seen["timeouts"] == 3
+
+
+def test_a_refused_repository_on_the_resolved_name_keeps_its_reason(
+        repo: Path, store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A repository refused while reading the resolved name raises that GitError, reason unchanged.
+
+    It is not rewritten as could-not-check. Mapping every git error onto that text fails this test.
+    """
+    from looper.agents import git_safe
+
+    tip = git(repo, "rev-parse", "HEAD")
+    assert run(tw.check(str(repo), mode=WORKTREE, base="main"))["git"]["base_commit"] == tip
+
+    original_check = git_safe.check_repository
+    original_git = ws._git
+    refuse = {"on": False}
+    detail = "info/attributes assigns a filter, diff or merge driver"
+
+    def check(directory: str | Path, *args: Any, **kwargs: Any) -> Any:
+        if refuse["on"]:
+            raise git_safe.RepositoryRefused("attributes_driver", directory, detail)
+        return original_check(directory, *args, **kwargs)
+
+    async def arm_on_resolved(cwd: str | Path, *args: str, **kwargs: Any) -> Any:
+        if _resolved_rev_parse(args):
+            refuse["on"] = True
+        try:
+            return await original_git(cwd, *args, **kwargs)
+        finally:
+            refuse["on"] = False
+
+    monkeypatch.setattr(git_safe, "check_repository", check)
+    monkeypatch.setattr(ws, "_git", arm_on_resolved)
+    with pytest.raises(ws.GitError) as raised:
+        run(tw.check(str(repo), mode=WORKTREE, base="main"))
+    assert raised.value.reason == "repository_refused:attributes_driver"
+    assert detail in str(raised.value)
+    assert "could not check" not in str(raised.value)
+    assert "timed out" not in str(raised.value)
+    assert "is not a branch, tag or commit" not in str(raised.value)

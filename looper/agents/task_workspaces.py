@@ -255,8 +255,10 @@ async def _base_commit(repo: _Repository, base: str) -> str:
     a branch or tag is the object id ``show-ref --verify`` prints) and ``--end-of-options`` comes before it.
     Raises ``TaskWorkspaceError`` when ``base`` is not one of those. A different error, starting with
     "could not check", is raised when the object format could not be read, and when a git call that names
-    the revision times out after it was read, including the final ``rev-parse`` of the resolved name: git did
-    not say the name is absent. Only the format-unread case says the object format could not be read.
+    the revision times out after it was read, including the final ``rev-parse`` of the resolved name and the
+    repository check that runs before that command: git did not say the name is absent. Only the format-unread
+    case says the object format could not be read. Any other ``GitError`` from that rev-parse, including a
+    repository this helper refuses, is re-raised with its reason unchanged.
     """
     if not base:
         return repo.head
