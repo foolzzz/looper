@@ -26,12 +26,14 @@ from __future__ import annotations
 
 import codecs
 import dataclasses
+import hashlib
 import os
 import re
 import unicodedata
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Any
 
 from . import safe_read
 from .safe_read import Skip
@@ -84,6 +86,7 @@ class Loaded:
     text: str
     aliases: tuple[str, ...] = ()
     truncated: int | None = None  # bytes kept when the file was cut
+    size: int = field(default=0, compare=False)  # the file's size in bytes
 
 
 @dataclass(frozen=True)
@@ -133,9 +136,23 @@ def read(work_dir: str) -> tuple[list[Loaded], list[Skipped]]:
         size = len(text.encode("utf-8"))
         spent += size
         seen[found.identity] = len(loaded)
-        loaded.append(Loaded(name, text + "\n" + TRUNCATED.format(size=size), truncated=size) if cut
-                      else Loaded(name, text))
+        loaded.append(Loaded(name, text + "\n" + TRUNCATED.format(size=size), truncated=size, size=found.size) if cut
+                      else Loaded(name, text, size=found.size))
     return loaded, skipped
+
+
+def _given(loaded: Sequence[Loaded]) -> list[Loaded]:
+    """The loaded files ``section`` carries: those with text."""
+    return [item for item in loaded if item.text.strip()]
+
+
+def record(loaded: Sequence[Loaded]) -> list[dict[str, Any]]:
+    """The run record's entries (``runtimes.instructions.record``) for the files ``section`` gives the model."""
+    return [{"path": item.name, "delivery": "injected",
+             "sha256": hashlib.sha256(item.text.encode("utf-8")).hexdigest(), "bytes": item.size,
+             "clipped_bytes": max(item.size - item.truncated, 0) if item.truncated is not None else 0,
+             **({"aliases": list(item.aliases)} if item.aliases else {})}
+            for item in _given(loaded)]
 
 
 def section(loaded: Sequence[Loaded]) -> str:
@@ -143,5 +160,5 @@ def section(loaded: Sequence[Loaded]) -> str:
     when no file has text."""
     fenced = [fence(item.text, source=Source.PROJECT_INSTRUCTIONS, mentions=False,
                     provenance={"file": item.name, **({"aliases": ", ".join(item.aliases)} if item.aliases else {})})
-              for item in loaded if item.text.strip()]
+              for item in _given(loaded)]
     return "\n\n".join([LEAD, *fenced, END]) if fenced else ""
