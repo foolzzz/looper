@@ -277,6 +277,7 @@ def read_deny_entries(environment: Mapping[str, str], runtime_root: Path,
             clients.append(loopercli.client_file(environment=source))
     looper = (
         *clients,
+        home / ".config" / "looper",  # the default client directory, also when XDG_CONFIG_HOME moves it elsewhere
         home / ".looper",  # the default runtime root, when the active one is elsewhere
         runtime_root,  # Looper's ops file, tokens, generated MCP configs and launch settings
         *([config_file] if config_file is not None else []),  # the ops file, when it lives elsewhere

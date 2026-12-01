@@ -135,7 +135,7 @@ def test_platform_problem(monkeypatch):
 @pytest.mark.parametrize("source", ["session", "service"])
 @pytest.mark.parametrize("variables, denied", [
     ({}, ["home/.config/looper"]),
-    ({"XDG_CONFIG_HOME": "xdg"}, ["xdg/looper"]),
+    ({"XDG_CONFIG_HOME": "xdg"}, ["xdg/looper", "home/.config/looper"]),
     ({"LOOPER_CLIENT_FILE": "elsewhere/credential.json"}, ["elsewhere/credential.json", "home/.config/looper"]),
 ], ids=["home", "xdg", "client-file"])
 def test_the_cli_client_credential_file_is_denied_where_loopercli_looks(tmp_path, monkeypatch, source, variables,
