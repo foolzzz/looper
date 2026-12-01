@@ -198,6 +198,9 @@ def task_name(*, title: str | None, goal_id: str | None, requirement: str | None
 
 def _task(row: Mapping[str, Any]) -> dict[str, Any]:
     task = dict(row)
+    # Admission only: who may later be issued a browser token. It is not part of the task JSON,
+    # and a NULL value must not add a key.
+    task.pop("initiator", None)
     if "config" in task:
         task["config"] = _read_config(task["config"])
     for field in ("template", "workflow", "process_record"):

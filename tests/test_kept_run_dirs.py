@@ -302,6 +302,7 @@ def test_serve_refuses_unknown_liveness_before_interrupting_records(tmp_path, mo
         acceptance_runner, chat_settings, lanes_settings, persona, profile_registry, scheduler_settings, serve,
         session_tools_settings, task_conversations_settings, waits,
     )
+    from looper.agents import git_confinement
     from looper.agents.channels import down_alert_settings
     from looper.db import llm_records
     from looper.ops_config import OpsConfig
@@ -314,6 +315,8 @@ def test_serve_refuses_unknown_liveness_before_interrupting_records(tmp_path, mo
     for settings in (scheduler_settings, waits, chat_settings, lanes_settings, session_tools_settings,
                      down_alert_settings, persona, task_conversations_settings):
         monkeypatch.setattr(settings, "load", AsyncMock())
+    for name in ("load", "load_profile_denies"):
+        monkeypatch.setattr(git_confinement, name, AsyncMock())
     monkeypatch.setattr(profile_registry, "register_found_runtimes", AsyncMock(return_value=[]))
     monkeypatch.setattr(serve.self_check, "check_database",
                         AsyncMock(return_value=SimpleNamespace(status=serve.self_check.OK)))

@@ -17,6 +17,7 @@ import pytest
 
 from looper.agents.agent_settings import Access
 from looper import child_env
+from looper.agents import git_confinement
 from looper.agents.consult import CONSULT_CONTRACT
 from looper.agents.room import FallbackReason, RoomService
 from looper.agents.run_usage import Usage
@@ -30,6 +31,13 @@ from tests.test_room_consult import _repo
 from tests.test_room_db import FE, PLANNER, _Pool, _room_task
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
+
+
+@pytest.fixture(autouse=True)
+def _nothing_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As on a default installation: Looper's git is not confined. These tests snapshot outside a runtime root and
+    set repositories up through Looper's git (``tests/test_room_consult.py`` runs the checkouts confined)."""
+    monkeypatch.setattr(git_confinement, "_roots", ())
 
 
 @pytest.fixture(autouse=True)

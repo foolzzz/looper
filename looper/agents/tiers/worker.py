@@ -46,7 +46,7 @@ import subprocess
 import time
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum, StrEnum
@@ -59,7 +59,7 @@ from ..agent_settings import AgentSettings, AgentType, Launch, fallback_settings
 from ..bus import MessageBus
 from ..claude_cli import ClaudeRunRecorder, RecordNotResumable, TurnBlocked, budget_error, ended_by, prompt_block
 from .. import admission, attempts, cost_guard, cost_dispatch, failures, outbound_hook, proc_tree, reported_files, vault
-from .. import git_safe
+from .. import git_jail, git_safe, ref_links
 from ...db import tasks as db_tasks
 from ...db import memory_lesson_injection as db_lesson_injection
 from .. import memory_lesson_injection as lesson_injection
@@ -340,6 +340,56 @@ def _git_head(work_dir: str | Path) -> str | None:
         return result.stdout.strip() if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):  # including a repository git_safe refuses
         return None
+
+
+_REF_PROBLEMS = {
+    "ref_symlink": ("holds a symbolic link at", "Replace it with a real file or directory"),
+    "ref_hardlink": ("holds a hard-linked file at", "Replace it with a copy of its own"),
+    "ref_symref_target": ("holds a symbolic ref Looper does not accept at", "Point it at a branch or remove it"),
+    "repository_extension": ("is configured with a repository format extension or value Looper does not accept:",
+                             "Remove it from the repository's configuration or give it an accepted value"),
+}
+
+
+_WARNINGS_SHOWN = 2
+
+
+def _git_dir_warning(warnings: Sequence[ref_links.Finding]) -> str:
+    """The one warning for a step that runs although its git directory holds what ``ref_links`` warns about."""
+    said = []
+    for item in warnings[:_WARNINGS_SHOWN]:
+        found, fix = _REF_PROBLEMS[item.kind.value]
+        if item.kind is ref_links.Kind.SYMREF_TARGET:
+            found = "holds a symbolic ref that points outside the branches at"
+        said.append(f"its git directory {found} {item.path}. {fix}.")
+    if len(warnings) > _WARNINGS_SHOWN:
+        said.append(f"More such places: {len(warnings) - _WARNINGS_SHOWN}.")
+    return "Warning: Looper ran git anyway in the work directory: " + " ".join(said)
+
+
+async def _git_dir_refusal(work_dir: str | Path, warnings: list[ref_links.Finding] | None = None) -> str | None:
+    """The full walk at the start and end of a step: why ``work_dir``'s git directory is refused (``REF_REASONS``),
+    else None; what the walk only warns about is added to ``warnings``. Any other outcome of the check is left to the
+    git commands themselves. A directory with no ``.git`` at or above it starts no process."""
+    try:
+        here = Path(work_dir).resolve()
+        if not any(os.path.lexists(place / ".git") for place in (here, *here.parents)):
+            return None
+        inspection = await git_safe.check_repository_async(work_dir)
+        if warnings is not None and inspection is not None:
+            warnings.extend(inspection.warnings)
+    except git_safe.RepositoryRefused as exc:
+        if exc.reason in git_safe.REF_REASONS:
+            if exc.cause is None:
+                found, fix = _REF_PROBLEMS[exc.reason]
+                problem = f"{found} {exc.path}. {fix}"
+            else:
+                why, fix = git_safe.UNCHECKED_DETAILS[exc.cause]
+                problem = f"could not be accepted at {exc.path}: {why}. To fix it, {fix}"
+            return f"Looper does not run git in the work directory: its git directory {problem}, then retry."
+    except Exception:
+        logger.warning("could not check the work directory's git directory", exc_info=True)
+    return None
 
 
 WAITING_CHECK_SECONDS = (30, 1800)
@@ -741,6 +791,8 @@ class RunContext:
     lesson_block: lesson_injection.LessonBlock = lesson_injection.EMPTY_BLOCK
     lesson_injection_id: int | None = None
     lesson_delivered: bool = False
+    # The places of the git directory this step has already warned about.
+    git_warnings: tuple[ref_links.Finding, ...] = ()
 
 
 @git_safe.cached_operation
@@ -929,6 +981,7 @@ def _verification_checkout(work_dir: str, backup: Path, runtime_paths: Collectio
         def clone(source: Path, target: Path, saved: Path) -> None:
             # Copy even uncommitted index objects, without hardlinks or inherited alternates.
             git_safe.check_repository(source)  # the clone reads the source: refuse a layout that could run its code
+            target.parent.mkdir(parents=True, exist_ok=True)  # the clone may write only the target itself
             git_safe.run(None, "clone", "--no-hardlinks", "--dissociate", "--no-checkout", "--",
                          str(source), str(target), check=True, capture_output=True, timeout=30)
             git_safe.run(target, "remote", "remove", "origin", check=True, capture_output=True, timeout=5)
@@ -2208,11 +2261,15 @@ class WorkerPool:
                 Path(work_dir).mkdir(parents=True, exist_ok=True)
             except OSError as exc:
                 problem = f"Cannot create work directory {reported_files.prompt_name(work_dir)}: {exc}"
+        git_warnings: list[ref_links.Finding] = []
+        if problem is None:
+            problem = await _git_dir_refusal(work_dir, git_warnings)
         if problem:
             logger.error("worker %s: %s", worker_id, problem)
             result = (_verify_failed(problem) if is_verify else {"status": "failed", "error": problem})
             return await self._control_failure(result, failures.Failure(failures.FailureCause.RUNTIME_MISSING))
 
+        warned = await self._warn_git_dir(parent_task_id, worker_id, git_warnings)
         # Runtime inputs are project-owned configuration, never a model-supplied copy list.
         project = await self._task_project(parent_task_id, worker_id)
         verification = None
@@ -2574,7 +2631,7 @@ class WorkerPool:
 
         return RunContext(worker_id, parent_task_id, payload.get("task_id") or None, work_dir, prompt,
                           is_verify, launch, runtime, seat, run_timeout, started_at, hosted, command,
-                          handle, system_prompt, severity=payload.get("severity") is True, head=payload.get("head"),
+                          handle, system_prompt, severity=payload.get("severity") is True, head=payload.get("head"), git_warnings=warned,
                           verification=verification, verification_source=verification_source,
                           advisor_consult=consult if isinstance(consult := payload.get("advisor_consult"), int)
                           and not isinstance(consult, bool) else None,
@@ -2887,7 +2944,28 @@ class WorkerPool:
             return result
         if ctx.verification is not None and "verification" not in result:
             result = await self._verification_result(ctx, result)
+        git_warnings: list[ref_links.Finding] = []
+        refused = await _git_dir_refusal(ctx.work_dir, git_warnings)
+        if refused is None:
+            await self._warn_git_dir(ctx.parent_task_id, ctx.worker_id, git_warnings, said=ctx.git_warnings)
+        else:
+            ctx.fallback_reason = None
+            if ctx.parent_task_id:
+                await self._activity(ctx.parent_task_id, ctx.worker_id, "error", refused[:500])
+            failed = _verify_failed(refused) if ctx.is_verify else _work_failed(refused)
+            return {**result, **failed}
         return result
+
+    async def _warn_git_dir(self, task_id: str, worker_id: str, warnings: Sequence[ref_links.Finding],
+                            said: Sequence[ref_links.Finding] = ()) -> tuple[ref_links.Finding, ...]:
+        """Say once, in the task's activity, what of ``warnings`` was not already ``said``; every place said so far."""
+        new = tuple(item for item in dict.fromkeys(warnings) if item not in said)
+        if new:
+            text = _git_dir_warning(new)
+            logger.warning("worker %s: %s", worker_id, text)
+            if task_id:
+                await self._activity(task_id, worker_id, "error", text[:500])
+        return (*said, *new)
 
     async def _consume_once(self, ctx: RunContext, handle: RunHandle, recorder: ClaudeRunRecorder, *,
                             start: ConsumeStart) -> dict[str, Any]:
@@ -3525,6 +3603,7 @@ class WorkerPool:
         return {**result, "verification": details}
 
     def _verification_backup(self, task_id: str, step_id: str | None, work_dir: str) -> Path:
+        git_jail.add_workspace_root(self._runtime_root)
         key = hashlib.sha256(json.dumps([task_id, step_id, str(Path(work_dir).resolve())]).encode()).hexdigest()
         return self._runtime_root / ".local" / "verification" / key
 
