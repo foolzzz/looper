@@ -4768,9 +4768,11 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
 
   - Every row that is not a **Warn** row refuses. The three **Warn** rows are exceptions to the rows below them:
     git runs, and the user is told. They never apply to a submodule of the checked repository, a linked worktree's
-    entry, or a git directory apart from the common one. A link that leads to a directory, a link directly in
-    `refs/` that leads nowhere, and a warned file that is a symbolic ref the table refuses are refused. One look
-    keeps at most 20 warnings; a refusal anywhere in the same look still refuses.
+    entry, or a git directory apart from the common one. A link that leads to a directory and a link directly in
+    `refs/` that leads nowhere are refused. So is a hard-linked ref file that holds a symbolic ref the table
+    refuses. The check does not read what a soft-linked ref file holds: one that holds such a symbolic ref (to a
+    root ref or a per-worktree ref, say) only warns, and git follows it. One look keeps at most 20 warnings; a
+    refusal anywhere in the same look still refuses.
   - Every row covers the repository and each checked-out submodule; the reflog row covers a submodule only when
     every reflog is walked.
   - **Every command** is each command `run` and `spawn` start. When git finds no repository, the git directory the
@@ -4811,9 +4813,14 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   then does what it does with such a layout: it reads and writes through the link or ref, so what a command prints
   or Looper records from it (a commit id, a configuration value) can come from outside the repository. The ref
   report is the exception: it shows no value read through a linked ref file, lists such a ref as unreadable, and
-  with a linked `config` gives no restore command. A branch that points outside the branches can lead on, through
-  further refs the table accepts, to a root ref or per-worktree ref of another worktree, which is walked only by
-  the full walk.
+  with a linked `config` gives no restore command. A command that writes the configuration (`git config` among them)
+  writes through a soft-linked `config` and, where no sandbox stops it, changes the file it leads to; with a
+  hard-linked one git replaces the file, and the other name keeps the old content. With the sandbox on (confinement, below), a warned link that
+  leads to a denied location makes the git command that reads it fail as `sandbox_denied`, and a direct turn whose
+  snapshot reads it is refused; this is the sandbox, not this check. A branch that points outside the branches can
+  lead on, through further refs the table accepts, to a root ref or per-worktree ref of another worktree, which is
+  walked only by the full walk: a link placed there between two full walks lets a command that reads other
+  worktrees print an object id taken from a file outside the repository, until the next full walk refuses it.
 
   A refusal names the path inside the repository, or the extension's key, never
   what a link, a symbolic ref or a file points at, nor a setting's value. A
@@ -4846,8 +4853,9 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   `logs`, or among another worktree's own refs and root pseudo-refs, between two full walks is
   found at the next full walk or at the next command that writes that reflog;
   reading commands in between do not go through it (revisions passed on
-  standard input do not trigger the full walk), and no command Looper runs reads
-  another worktree's root pseudo-refs (`ORIG_HEAD`, ...). A direct session
+  standard input do not trigger the full walk), and no command Looper runs names
+  another worktree's root pseudo-refs (`ORIG_HEAD`, ...). The exception is a chain
+  from a warned branch (**Warnings**, above), which reading commands can follow. A direct session
   checks before and after each turn under the directory lock. In orchestrated
   mode the risk remains: the Worker is not sandboxed and can already read such
   files itself, but what a git command that succeeds then prints could still
