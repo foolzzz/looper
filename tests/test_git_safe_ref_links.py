@@ -94,10 +94,7 @@ PLACES = [
     "packed-refs",
     "refs",
     "refs/heads",
-    "refs/heads/leaf",
     "refs/heads/sub",
-    "refs/heads/sub/deep/x",
-    "refs/heads/dangling",
     "refs/tags",
     "logs",
     "logs/HEAD",
@@ -272,7 +269,7 @@ def test_the_walk_leaves_no_descriptor_open(repo):
     before = open_descriptors()
     for _ in range(5):
         git_safe.check_repository(repo)
-    _arm(repo, "refs/heads/sub/deep/x")
+    _arm(repo, "refs/heads/sub/deep")
     for _ in range(5):
         with pytest.raises(git_safe.RepositoryRefused):
             git_safe.check_repository(repo)
@@ -347,10 +344,11 @@ def _command_refused(directory: Path, args: tuple[str, ...], place: str | None =
 
 @pytest.mark.parametrize("place", ["refs/dwim", "refs/tags/dwim", "refs/heads/dwim", "refs/remotes/dwim",
                                    "refs/remotes/dwim/HEAD"])
-def test_a_link_on_any_name_a_short_ref_may_resolve_to_is_refused(repo, place):
+def test_a_link_on_any_name_a_short_ref_may_resolve_to_is_warned(repo, place):
     _judged(repo)
     _arm(repo, place)
-    _command_refused(repo, ("rev-parse", "--verify", "-q", "dwim"), place)
+    found = git_safe.check_repository(repo, args=("rev-parse", "--verify", "-q", "dwim"))
+    assert _warnings(found) == [("ref_symlink", f".git/{place}")]
 
 
 @pytest.mark.parametrize("command", [
@@ -404,7 +402,7 @@ def test_a_linked_root_pseudo_ref_of_the_worktree_the_command_runs_in_is_refused
     _command_refused(tree, ("rev-parse", "--verify", "-q", name), f"worktrees/wt/{name}")
 
 
-@pytest.mark.parametrize("place", ["config.worktree", "shallow", "index", "config", "description", "hooks", "objects",
+@pytest.mark.parametrize("place", ["config.worktree", "shallow", "index", "description", "hooks", "objects",
                                    "info", "info/exclude", "info/attributes", "info/sparse-checkout", "info/grafts",
                                    "a-file-git-may-add"])
 def test_a_link_at_an_entry_of_the_root_or_info_is_refused(repo, place):
@@ -533,6 +531,193 @@ def test_a_graft_file_changes_nothing_and_prints_nothing(repo):
     assert git_safe.environment({})["GIT_GRAFT_FILE"] == os.devnull
 
 
+# --- The three layouts git runs in, with a warning ---
+
+# (what to place, relative to ``.git``; how; the finding's reason)
+WARNED = [
+    ("refs/heads/leaf", "symlink", "ref_symlink"),
+    ("refs/heads/sub/deep/x", "symlink", "ref_symlink"),
+    ("refs/heads/dangling", "dangling", "ref_symlink"),
+    ("refs/tags/linked", "symlink", "ref_symlink"),
+    ("refs/stash", "symlink", "ref_symlink"),
+    ("refs/heads/linked", "hardlink", "ref_hardlink"),
+    ("refs/remotes/origin/x", "hardlink", "ref_hardlink"),
+    ("config", "symlink", "ref_symlink"),
+    ("config", "hardlink", "ref_hardlink"),
+    ("refs/heads/alias", "refs/tags/packed", "ref_symref_target"),
+    ("refs/heads/sub/alias", "refs/hidden/x", "ref_symref_target"),
+    ("refs/heads/alias", "refs/remotes/origin/main", "ref_symref_target"),
+]
+
+
+def _place_layout(repo: Path, place: str, how: str) -> None:
+    path = repo / ".git" / place
+    outside = repo.parent / "outside"
+    outside.mkdir(exist_ok=True)
+    target = outside / f"{MARKER}-{path.name}"
+    content = path.read_bytes() if path.exists() else (plain(repo, "rev-parse", "HEAD") + "\n").encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(path) if path.is_dir() else path.unlink(missing_ok=True)
+    if how.startswith("refs/"):
+        path.write_text(f"ref: {how}\n")
+    elif how == "dangling":
+        path.symlink_to(target)
+    else:
+        target.write_bytes(content)
+        os.link(target, path) if how == "hardlink" else path.symlink_to(target)
+
+
+def _warnings(found) -> list[tuple[str, str]]:
+    assert all(item.severity is ref_links.Severity.WARN for item in found.warnings)
+    return [(item.kind.value, item.path) for item in found.warnings]
+
+
+@pytest.mark.parametrize("place, how, reason", WARNED)
+def test_a_warned_layout_runs_git_and_is_named_in_a_warning(repo, place, how, reason):
+    _judged(repo)
+    assert git_safe.check_repository(repo).warnings == ()  # control
+    _place_layout(repo, place, how)
+    expected = [(reason, f".git/{place}")]
+    assert safe(repo, "status", "--porcelain").returncode == 0
+    assert _warnings(git_safe.check_repository(repo)) == expected  # the full walk
+    assert _warnings(git_safe.check_repository(repo, args=("status",))) == expected  # before a command
+    git_safe._memo.clear()
+    git_safe._walked.clear()
+    assert _warnings(git_safe.check_repository(repo, args=("status",))) == expected  # first judged
+    assert MARKER not in repr(git_safe.check_repository(repo).warnings).replace(f".git/{place}", "")
+
+
+def test_a_warned_layout_is_named_from_a_linked_worktree(repo):
+    _place_layout(repo, "refs/heads/leaf", "symlink")
+    assert safe(repo.parent / "wt", "status").returncode == 0
+    assert _warnings(git_safe.check_repository(repo.parent / "wt")) == [("ref_symlink", ".git/refs/heads/leaf")]
+
+
+# Each of these is refused, also beside a warned layout that the same walk meets first.
+@pytest.mark.parametrize("place, how, reason", [
+    ("refs", "symlink-directory", "ref_symlink"),
+    ("refs/heads", "symlink-directory", "ref_symlink"),
+    ("refs/tags", "dangling", "ref_symlink"),
+    ("refs/heads/sub", "symlink-directory", "ref_symlink"),
+    ("config.worktree", "symlink", "ref_symlink"),
+    ("packed-refs", "symlink", "ref_symlink"),
+    ("packed-refs", "hardlink", "ref_hardlink"),
+    ("HEAD", "hardlink", "ref_hardlink"),
+    ("ORIG_HEAD", "symlink", "ref_symlink"),
+    ("info/exclude", "symlink", "ref_symlink"),
+    ("logs/HEAD", "hardlink", "ref_hardlink"),
+    ("worktrees/wt/refs/bisect/bad", "symlink", "ref_symlink"),
+    ("worktrees/wt/refs/bisect/bad", "hardlink", "ref_hardlink"),
+    ("modules/module/refs/heads/odd", "symlink", "ref_symlink"),
+    ("modules/module/refs/heads/odd", "hardlink", "ref_hardlink"),
+    ("modules/module/refs/heads/odd", "refs/tags/v", "ref_symref_target"),
+    ("modules/module/config", "symlink", "ref_symlink"),
+    ("worktrees/wt/refs/heads/odd", "refs/tags/packed", "ref_symref_target"),
+    ("HEAD", "refs/tags/packed", "ref_symref_target"),
+    ("worktrees/wt/HEAD", "refs/tags/packed", "ref_symref_target"),
+    ("refs/heads/odd", "x/secret", "ref_symref_target"),
+    ("refs/heads/odd", "worktrees/wt/HEAD", "ref_symref_target"),
+    ("refs/heads/odd", "ORIG_HEAD", "ref_symref_target"),
+    ("refs/heads/odd", "HEAD", "ref_symref_target"),
+    ("refs/heads/odd", "refs/worktree/x", "ref_symref_target"),
+    ("refs/heads/odd", "refs/bisect/bad", "ref_symref_target"),
+    ("refs/heads/odd", "refs/rewritten/x", "ref_symref_target"),
+    ("refs/heads/odd", "refs/Bisect/bad", "ref_symref_target"),
+    ("refs/remotes/o/odd", "x/secret", "ref_symref_target"),
+])
+def test_what_is_not_one_of_the_three_layouts_is_still_refused_beside_one(repo, place, how, reason):
+    _place_layout(repo, "refs/heads/aaa", "symlink")  # warned, and listed before most of the places
+    path = repo / ".git" / place
+    outside = repo.parent / "outside"
+    if how == "symlink-directory":
+        link(path, outside)
+    elif how.startswith(("x/", "worktrees/", "ORIG", "HEAD")):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"ref: {how}\n")
+    else:
+        _place_layout(repo, place, how)
+    with pytest.raises(git_safe.RepositoryRefused) as refused:
+        git_safe.check_repository(repo)
+    assert (refused.value.reason, refused.value.path) == (reason, f".git/{place}")
+
+
+def test_a_hard_linked_branch_that_names_a_place_outside_refs_is_refused(repo):
+    marker = repo.parent / "marker"
+    marker.write_text("ref: x/secret\n")
+    os.link(marker, repo / ".git" / "refs" / "heads" / "odd")
+    with pytest.raises(git_safe.RepositoryRefused) as refused:
+        safe(repo, "for-each-ref")
+    assert (refused.value.reason, refused.value.path) == ("ref_symref_target", ".git/refs/heads/odd")
+
+
+def test_the_warnings_of_one_look_are_bounded(repo):
+    for number in range(ref_links.WARN_LIMIT + 5):
+        _place_layout(repo, f"refs/heads/many{number:03}", "symlink")
+    assert len(git_safe.check_repository(repo).warnings) == ref_links.WARN_LIMIT
+
+
+@pytest.mark.parametrize("review", [False, True])
+@pytest.mark.parametrize("place, how", [("refs/heads/leaf", "symlink"), ("config", "hardlink"),
+                                        ("refs/heads/alias", "refs/tags/packed")])
+@pytest.mark.parametrize("appears", ["before", "during"])
+def test_a_step_in_a_warned_layout_finishes_and_warns_once(repo, review, place, how, appears, monkeypatch):
+    said = []
+
+    async def activity(task_id, worker_id, kind, summary, **kwargs):
+        said.append((kind, summary))
+
+    pool = worker.WorkerPool.__new__(worker.WorkerPool)
+    monkeypatch.setattr(pool, "_activity", activity, raising=False)
+    ctx = SimpleNamespace(work_dir=str(repo), verification=None, is_verify=review, parent_task_id="task",
+                          worker_id="worker-t", fallback_reason=None, git_warnings=())
+    done = {"passed": True, "findings": []} if review else {"status": "completed", "summary": "done"}
+    if appears == "before":
+        _place_layout(repo, place, how)
+
+        async def prepared():
+            found = []
+            assert await worker._git_dir_refusal(repo, found) is None
+            ctx.git_warnings = await pool._warn_git_dir("task", "worker-t", found)
+
+        asyncio.run(prepared())
+
+    async def consumed(*args, **kwargs):
+        if appears == "during":
+            _place_layout(repo, place, how)
+        return dict(done)
+
+    monkeypatch.setattr(pool, "_consume_once", consumed, raising=False)
+    assert asyncio.run(pool._consume(ctx, None, None, start=worker.ConsumeStart.NEW)) == done
+    (kind, summary), = said
+    assert kind == "error" and summary.startswith("Warning:") and "Looper ran git anyway" in summary
+    assert f".git/{place}" in summary and MARKER not in summary.replace(f".git/{place}", "")
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_a_step_starts_in_a_warned_layout(repo, review, monkeypatch):
+    _place_layout(repo, "refs/heads/leaf", "symlink")
+    said = []
+
+    class Started(Exception):
+        pass
+
+    async def activity(task_id, worker_id, kind, summary, **kwargs):
+        said.append(summary)
+
+    async def project(*args, **kwargs):
+        raise Started  # past the check of the work directory
+
+    pool = worker.WorkerPool.__new__(worker.WorkerPool)
+    monkeypatch.setattr(pool, "_activity", activity, raising=False)
+    monkeypatch.setattr(pool, "_task_project", project, raising=False)
+    envelope = _envelope(repo)
+    envelope.payload["parent_task_id"] = "task"
+    with pytest.raises(Started):
+        asyncio.run(pool._prepare(envelope, is_verify=review))
+    warning, = said
+    assert ".git/refs/heads/leaf" in warning and "Looper ran git anyway" in warning
+
+
 # --- The Worker's step boundaries ---
 
 
@@ -570,7 +755,7 @@ def test_a_step_that_ends_in_a_repository_the_full_walk_refuses_fails(repo, revi
     _judged(repo)
     pool = worker.WorkerPool.__new__(worker.WorkerPool)
     ctx = SimpleNamespace(work_dir=str(repo), verification=None, is_verify=review, parent_task_id="",
-                          worker_id="worker-t", fallback_reason="start_error")
+                          worker_id="worker-t", fallback_reason="start_error", git_warnings=())
     done = {"passed": True, "findings": []} if review else {"status": "completed", "summary": "done"}
 
     async def consumed(*args, **kwargs):
@@ -1318,7 +1503,7 @@ def _hard_link(repo: Path, place: str) -> None:
 
 
 @pytest.mark.parametrize("place", [
-    "refs/heads/linked", "refs/heads/sub/deep/x", "packed-refs", "worktrees/wt/HEAD", "worktrees/wt/gitdir",
+    "packed-refs", "worktrees/wt/HEAD", "worktrees/wt/gitdir",
     "worktrees/wt/commondir", "logs/HEAD", "HEAD", "ORIG_HEAD", "config", "info/exclude",
 ])
 def test_a_hard_link_where_git_reads_refs_or_its_own_files_is_refused(repo, place, caplog, capfd):
@@ -1422,8 +1607,11 @@ def test_a_branch_may_not_lead_to_a_ref_of_a_worktrees_own_git_directory(repo, t
     _head_refused(repo, ("worktree", "list", "--porcelain"), "refs/heads/sub/deep/hop")
 
 
-@pytest.mark.parametrize("place", ["HEAD", "worktrees/wt/HEAD", "refs/heads/alias", "modules/module/HEAD"])
-@pytest.mark.parametrize("target", ["refs/tags/packed", "refs/remotes/origin/main", "ORIG_HEAD", "HEAD"])
+@pytest.mark.parametrize("place, target", [
+    *((place, target) for place in ("HEAD", "worktrees/wt/HEAD", "modules/module/HEAD")
+      for target in ("refs/tags/packed", "refs/remotes/origin/main", "ORIG_HEAD", "HEAD")),
+    ("refs/heads/alias", "ORIG_HEAD"), ("refs/heads/alias", "HEAD"),  # under refs/ it only warns (``WARNED``)
+])
 def test_a_head_or_a_branch_that_names_no_branch_is_refused(repo, place, target):
     _symref(repo, place, f"ref: {target}\n")
     with pytest.raises(git_safe.RepositoryRefused) as refused:
@@ -1472,8 +1660,8 @@ def test_a_walk_that_overlapped_a_refusal_does_not_mark_the_repository_walked(re
     real_find = ref_links.find
     passed, go = threading.Event(), threading.Event()
 
-    def slow_find(place, label):
-        result = real_find(place, label)
+    def slow_find(place, label, **kwargs):
+        result = real_find(place, label, **kwargs)
         if threading.current_thread().name == "slow":
             passed.set()
             go.wait(20)
@@ -1505,7 +1693,7 @@ def _refusing_odd_numbers(monkeypatch) -> None:
         return ref_links.Finding(".git/x", ref_links.Kind.SYMLINK) if int(place.rsplit("-", 1)[1]) % 2 else None
 
     monkeypatch.setattr(ref_links, "check", check)
-    monkeypatch.setattr(ref_links, "find", lambda place, label: None)
+    monkeypatch.setattr(ref_links, "find", lambda place, label, **_: None)
 
 
 def test_every_change_of_the_walked_repositories_is_made_under_the_lock(monkeypatch):

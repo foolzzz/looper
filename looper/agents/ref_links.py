@@ -2,6 +2,17 @@
 files: a symbolic link, a hard link, or a symbolic ref Looper does not accept. An early warning for those places,
 not confinement.
 
+A finding refuses the command, unless it is one of three layouts a repository's owner may have set up on purpose,
+where git runs and the finding is only a warning (``Severity``, decided by ``_WARNED`` alone): a ref file below
+``refs`` that is a symbolic or a hard link; a ``config`` that is one; and a symbolic ref under ``refs/heads`` that names
+a ref under ``refs`` outside the branches. They count only in the repository's own common directory (the caller says
+which it is, by passing ``warnings``): never in a submodule's, a linked worktree's entry, or a git directory apart from
+the common one. A link below ``refs`` is a ref file's when it leads to a file, or, inside a namespace, nowhere; a
+linked directory is refused. A symbolic ref that names a root ref or a ref of a worktree's own git directory
+(``refs/worktree``, ``refs/bisect``, ``refs/rewritten``) is refused, and so is a warned ref file that names a place
+Looper does not accept (a hard link is read for that; a symbolic link is never read through). A look goes on past a
+warning, so what refuses beside one is still found.
+
 git follows a symbolic link placed at the top of a git directory (``HEAD``, ``packed-refs``, ``config``, ``index``,
 ``shallow``, ...), in ``info``, or anywhere under ``refs`` or ``logs``, and a hard link there is the same file as one
 elsewhere. A symbolic ref (``ref: <target>``) makes git open the target as a path in the git directory, wherever the
@@ -9,7 +20,7 @@ links on that path lead; so a target must be a valid name under ``refs`` (walked
 top, looked at here). A root ref and some namespaces (``refs/worktree``, ``refs/bisect``, ``refs/rewritten``) are
 resolved inside the git directory of the worktree whose ref is being read, also for another worktree's ``HEAD``, whose
 directory the check before a command does not walk. So a ``HEAD``, and a symbolic ref under ``refs/heads`` (which a
-``HEAD`` can go through), may only name a branch (``refs/heads/``): git's own commands write no other symbolic
+``HEAD`` can go through), is meant to name a branch (``refs/heads/``): git's own commands write no other symbolic
 ``HEAD``.
 
 A reftable repository's refs are the tables its ``reftable/tables.list`` names. git appends each line to that
@@ -111,6 +122,28 @@ class Cause(StrEnum):
     COMMONDIR = "commondir"  # a linked worktree's ``commondir`` that does not name the repository holding it
 
 
+class Severity(StrEnum):
+    REFUSE = "refuse"  # git is not run
+    WARN = "warn"  # git is run, and the user is told
+
+
+class Place(StrEnum):
+    """Where in the repository's own common directory a finding that may only warn lies."""
+
+    REF_FILE = "ref_file"  # a file below ``refs``
+    BRANCH = "branch"  # a symbolic ref below ``refs/heads`` that names a ref under ``refs`` outside the branches
+    CONFIG = "config"
+
+
+# The one list of what only warns.
+_WARNED = frozenset({(Place.REF_FILE, Kind.SYMLINK), (Place.REF_FILE, Kind.HARD_LINK),
+                     (Place.CONFIG, Kind.SYMLINK), (Place.CONFIG, Kind.HARD_LINK),
+                     (Place.BRANCH, Kind.SYMREF_TARGET)})
+WARN_LIMIT = 20  # the most warnings one list keeps
+# The namespaces git resolves inside the git directory of the worktree whose ref is read, compared without case.
+_PER_WORKTREE = frozenset({"worktree", "bisect", "rewritten"})
+
+
 @dataclass(frozen=True)
 class Finding:
     """``path`` names the place inside the repository (``.git/refs/heads/x``), escaped and bounded; ``cause`` is set
@@ -119,6 +152,7 @@ class Finding:
     path: str
     kind: Kind
     cause: Cause | None = field(default=None, compare=False)
+    severity: Severity = Severity.REFUSE
 
 
 class _Found(Exception):
@@ -127,6 +161,16 @@ class _Found(Exception):
         if kind is Kind.UNCHECKED and cause is None:
             cause = Cause.UNREADABLE
         self.path, self.kind, self.cause = path, kind, cause
+
+
+def _judge(warnings: list[Finding] | None, place: Place | None, path: str, kind: Kind) -> None:
+    """Refuse, or add a warning to ``warnings``: only for what ``_WARNED`` lists, and only where a list is passed
+    (the repository's own common directory)."""
+    if warnings is None or (place, kind) not in _WARNED:
+        raise _Found(path, kind)
+    found = Finding(printable(path), kind, severity=Severity.WARN)
+    if found not in warnings and len(warnings) < WARN_LIMIT:
+        warnings.append(found)
 
 
 def printable(path: str) -> str:
@@ -192,8 +236,20 @@ def _entries(directory: int, path: str) -> tuple[list[str], list[str], list[os.D
     return links, directories, files
 
 
-def _refuse_hard_link(name: str, parent: int, path: str) -> None:
-    """Refuse ``name`` when it is a regular file with another hard link, or a symbolic link."""
+def _leads_to_file(name: str, parent: int, *, or_nowhere: bool) -> bool:
+    """Whether the link ``name`` leads to a regular file, or with ``or_nowhere`` to nothing: its target's type is all
+    that is looked at."""
+    try:
+        return stat.S_ISREG(os.stat(name, dir_fd=parent).st_mode)
+    except FileNotFoundError:
+        return or_nowhere
+    except OSError:
+        return False
+
+
+def _refuse_hard_link(name: str, parent: int, path: str, warnings: list[Finding] | None = None,
+                      place: Place | None = None) -> None:
+    """Refuse ``name`` when it is a regular file with another hard link, or a symbolic link (``_judge``)."""
     try:
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
     except (FileNotFoundError, NotADirectoryError):  # nothing has that name
@@ -203,13 +259,14 @@ def _refuse_hard_link(name: str, parent: int, path: str) -> None:
     if stat.S_ISLNK(info.st_mode):
         raise _Found(path)
     if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
-        raise _Found(path, Kind.HARD_LINK)
+        _judge(warnings, place, path, Kind.HARD_LINK)
 
 
 def _read(name: str, parent: int | None, path: str, limit: int = _REF_LIMIT, *,
-          must_be_file: Cause | None = None) -> bytes | None:
+          must_be_file: Cause | None = None, warnings: list[Finding] | None = None) -> bytes | None:
     """Up to ``limit + 1`` bytes of the regular file ``name``, refused when it is a link or has another hard
-    link; None when there is no such regular file. With ``must_be_file``, anything else at that name is refused for
+    link (with ``warnings``, a ref file's hard link is a warning and the file is read); None when there is no such
+    regular file. With ``must_be_file``, anything else at that name is refused for
     that cause, and None says there is nothing."""
     try:
         descriptor = safe_read._open(name, os.O_NONBLOCK, parent)
@@ -226,7 +283,7 @@ def _read(name: str, parent: int | None, path: str, limit: int = _REF_LIMIT, *,
                 raise _Found(path, Kind.UNCHECKED, must_be_file)
             return None
         if info.st_nlink > 1:
-            raise _Found(path, Kind.HARD_LINK)
+            _judge(warnings, Place.REF_FILE, path, Kind.HARD_LINK)
         return safe_read._read_bytes(descriptor, limit + 1)
     except OSError:
         raise _Found(path, Kind.UNCHECKED) from None
@@ -250,16 +307,25 @@ def _allowed_target(target: str) -> bool:
     return all(part and not part.startswith(".") and not part.endswith(".lock") for part in target.split("/"))
 
 
-def _ref_file(name: str, parent: int, path: str, *, branch_only: bool = False) -> None:
+def _shared_namespace(target: str) -> bool:
+    """Whether the allowed ``target`` is a ref under ``refs`` that git reads from the common directory."""
+    parts = target.split("/")
+    return parts[0] == "refs" and parts[1].casefold() not in _PER_WORKTREE
+
+
+def _ref_file(name: str, parent: int, path: str, *, branch_only: bool = False,
+              warnings: list[Finding] | None = None) -> None:
     """Refuse the file git may read as a ref when it is linked, or is a symbolic ref git must not follow: one whose
     target is not allowed, or too long to be read whole. A ``HEAD`` at the top of a git directory, and with
-    ``branch_only`` any file, may only name a branch."""
-    data = _read(name, parent, path)
+    ``branch_only`` any file, may only name a branch. ``warnings`` is passed for a file below ``refs`` of the
+    repository's own common directory (``_judge``)."""
+    data = _read(name, parent, path, warnings=warnings)
     if data is None or (target := _target(data)) is None:
         return
-    allowed = _allowed_target(target) and (not branch_only or target.startswith("refs/heads/"))
-    if len(data) > _REF_LIMIT or not allowed:
+    if len(data) > _REF_LIMIT or not _allowed_target(target):
         raise _Found(path, Kind.SYMREF_TARGET)
+    if branch_only and not target.startswith("refs/heads/"):
+        _judge(warnings, Place.BRANCH if _shared_namespace(target) else None, path, Kind.SYMREF_TARGET)
 
 
 def _top_ref_file(name: str, parent: int, path: str) -> None:
@@ -318,15 +384,19 @@ def _commondir(entry: int, entry_dir: str, common: int, path: str) -> bool:
     raise _Found(path, Kind.UNCHECKED, Cause.COMMONDIR)
 
 
-def _tree(directory: int, path: str, depth: int, *, refs: bool, branches: bool = False) -> None:
+def _tree(directory: int, path: str, depth: int, *, refs: bool, branches: bool = False,
+          warnings: list[Finding] | None = None) -> None:
     """Refuse a link anywhere below ``directory``; with ``refs`` every file is read as a ref, and with ``branches``
-    (below ``refs/heads``) as one that may only name a branch."""
+    (below ``refs/heads``) as one that may only name a branch. ``warnings`` is passed for the ``refs`` of the
+    repository's own common directory (``_judge``)."""
     links, directories, files = _entries(directory, path)
-    if links:
-        raise _Found(f"{path}/{min(links)}")
+    for name in sorted(links):
+        # Directly in ``refs`` a link to nothing may stand for a namespace (``refs/heads``): refused.
+        a_file = warnings is not None and _leads_to_file(name, directory, or_nowhere=depth > 1)
+        _judge(warnings, Place.REF_FILE if a_file else None, f"{path}/{name}", Kind.SYMLINK)
     for entry in files:
         if refs:
-            _ref_file(entry.name, directory, f"{path}/{entry.name}", branch_only=branches)
+            _ref_file(entry.name, directory, f"{path}/{entry.name}", branch_only=branches, warnings=warnings)
         else:
             _refuse_hard_link(entry.name, directory, f"{path}/{entry.name}")
     for name in directories:
@@ -338,14 +408,16 @@ def _tree(directory: int, path: str, depth: int, *, refs: bool, branches: bool =
             continue
         try:
             heads = branches or (refs and depth == 1 and name.casefold() == "heads")
-            _tree(child, below, depth + 1, refs=refs, branches=heads)
+            _tree(child, below, depth + 1, refs=refs, branches=heads, warnings=warnings)
         finally:
             os.close(child)
 
 
-def _git_directory(directory: int, path: str, *, worktrees_of: str | None) -> None:
+def _git_directory(directory: int, path: str, *, worktrees_of: str | None,
+                   warnings: list[Finding] | None = None) -> None:
     """The full walk of the git directory open as ``directory``; ``worktrees_of`` is its own path when the entries
-    under its ``worktrees`` are to be walked too."""
+    under its ``worktrees`` are to be walked too, and ``warnings`` is passed when it is the repository's own common
+    directory (a ``config`` is left to the fixed check)."""
     modes = {name: _mode(name, directory, f"{path}/{name}") for name in _NAMED}
     for name, mode in modes.items():
         if mode is not None and stat.S_ISLNK(mode):
@@ -368,7 +440,7 @@ def _git_directory(directory: int, path: str, *, worktrees_of: str | None) -> No
             continue
         try:
             if name != "worktrees":
-                _tree(child, below, 1, refs=name == "refs")
+                _tree(child, below, 1, refs=name == "refs", warnings=warnings if name == "refs" else None)
                 if name == "reftable":
                     _table_list(child, below)
                 continue
@@ -389,15 +461,16 @@ def _git_directory(directory: int, path: str, *, worktrees_of: str | None) -> No
             os.close(child)
 
 
-def find(git_dir: str | Path, label: str) -> Finding | None:
+def find(git_dir: str | Path, label: str, *, warnings: list[Finding] | None = None) -> Finding | None:
     """The first link (or place that cannot be accepted) in the ref storage of the resolved git directory ``git_dir``,
-    named below ``label``; None when there is none, also when there is no such directory."""
+    named below ``label``, that refuses; None when there is none, also when there is no such directory. Pass
+    ``warnings`` when ``git_dir`` is the repository's own common directory: what only warns is added to it."""
     try:
         directory = _enter(str(git_dir), None, label)
         if directory is None:
             return None
         try:
-            _git_directory(directory, label, worktrees_of=str(git_dir))
+            _git_directory(directory, label, worktrees_of=str(git_dir), warnings=warnings)
         finally:
             os.close(directory)
     except _Found as found:
@@ -416,14 +489,20 @@ def _below(name: str, parent: int | None, path: str) -> Iterator[int | None]:
             os.close(directory)
 
 
-def _refuse_links(directory: int, path: str) -> tuple[list[str], list[os.DirEntry]]:
+def _refuse_links(directory: int, path: str,
+                  warnings: list[Finding] | None = None) -> tuple[list[str], list[os.DirEntry]]:
     """Refuse a symbolic or hard link among ``directory``'s entries; the names of the directories among them and the
-    entries of the files."""
+    entries of the files. ``warnings`` is passed for the top of the repository's own common directory, whose
+    ``config`` (in any case: git may open it as that) only warns."""
+    def place(name: str) -> Place | None:
+        return Place.CONFIG if name.casefold() == "config" else None
+
     links, directories, files = _entries(directory, path)
-    if links:
-        raise _Found(f"{path}/{min(links)}")
+    for name in sorted(links):
+        kept = place(name) if warnings is not None and _leads_to_file(name, directory, or_nowhere=True) else None
+        _judge(warnings, kept, f"{path}/{name}", Kind.SYMLINK)
     for entry in files:
-        _refuse_hard_link(entry.name, directory, f"{path}/{entry.name}")
+        _refuse_hard_link(entry.name, directory, f"{path}/{entry.name}", warnings, place(entry.name))
     return directories, files
 
 
@@ -460,8 +539,8 @@ def _shared_refs(entry: int, path: str) -> None:
 
 
 def _fixed(directory: int, git_dir: str, path: str, log_tree: bool, reflogs: Collection[str],
-           worktree_heads: bool) -> None:
-    for entry in _refuse_links(directory, path)[1]:
+           worktree_heads: bool, warnings: list[Finding] | None) -> None:
+    for entry in _refuse_links(directory, path, warnings)[1]:
         if _ROOT_REF.fullmatch(entry.name.casefold()):
             _top_ref_file(entry.name, directory, f"{path}/{entry.name}")
     with _below("info", directory, f"{path}/info") as info:
@@ -470,7 +549,7 @@ def _fixed(directory: int, git_dir: str, path: str, log_tree: bool, reflogs: Col
     for name in ("refs", "reftable"):
         with _below(name, directory, f"{path}/{name}") as tree:
             if tree is not None:
-                _tree(tree, f"{path}/{name}", 1, refs=name == "refs")
+                _tree(tree, f"{path}/{name}", 1, refs=name == "refs", warnings=warnings if name == "refs" else None)
                 if name == "reftable":
                     _table_list(tree, f"{path}/{name}")
     with _below("worktrees", directory, f"{path}/worktrees") as worktrees:
@@ -509,17 +588,18 @@ def _fixed(directory: int, git_dir: str, path: str, log_tree: bool, reflogs: Col
 
 
 def check(git_dir: str | Path, label: str, *, log_tree: bool = False, reflogs: Collection[str] = (),
-          worktree_heads: bool = False) -> Finding | None:
+          worktree_heads: bool = False, warnings: list[Finding] | None = None) -> Finding | None:
     """The fixed check of the resolved git directory ``git_dir`` (see the module), named below ``label``; with
     ``log_tree`` the whole ``logs`` tree too, else every component of each of ``reflogs`` (paths below ``logs``);
     with ``worktree_heads``, each linked worktree's ``commondir`` is read for the directory it names, its ``HEAD`` as
     a ref, and its ``reftable`` entry, the files at that directory's top level and the names in its table list are
-    checked.
-    None when nothing is found, also when there is no such directory."""
+    checked. Pass ``warnings`` when ``git_dir`` is the repository's own common directory: what only warns is added
+    to it.
+    None when nothing refuses, also when there is no such directory."""
     try:
         with _below(str(git_dir), None, label) as directory:
             if directory is not None:
-                _fixed(directory, str(git_dir), label, log_tree, reflogs, worktree_heads)
+                _fixed(directory, str(git_dir), label, log_tree, reflogs, worktree_heads, warnings)
     except _Found as found:
         return Finding(printable(found.path), found.kind, found.cause)
     return None

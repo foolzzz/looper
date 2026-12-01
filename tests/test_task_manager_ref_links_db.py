@@ -1,7 +1,11 @@
-"""A direct session's turn is refused, before and after it runs, while the ref storage holds a symbolic link."""
+"""A direct session's turn and the links in its repository's git directory: refused before and after it runs, or,
+for the three warned layouts, run with a warning."""
 from __future__ import annotations
 
 import shlex
+import subprocess
+
+import pytest
 
 from looper.agents import attention, task_manager_refs as refs, task_manager_safety
 from looper.agents.tiers import task_manager as tm
@@ -11,12 +15,13 @@ from tests.task_manager_support import Sink, submit_and_wait
 from tests.test_task_manager_refs_db import events_of, make_task, native  # noqa: F401  (fixture)
 
 MARKER = "OUTSIDE_MARKER_91ab"
-PATH = ".git/refs/heads/x"
+PATH = ".git/refs/heads/x"  # linked to a directory: still refused
 
 
-def outside_file(tmp_path):
+def outside_directory(tmp_path):
     target = tmp_path / MARKER
-    target.write_text(MARKER + "\n")
+    target.mkdir()
+    (target / MARKER).write_text(MARKER + "\n")
     return target
 
 
@@ -41,7 +46,7 @@ def test_a_link_present_before_a_turn_refuses_it_and_needs_you_once(monkeypatch,
 
     async def check(db):
         task_id, directory = await make_task(native, db, tmp_path)
-        (directory / ".git" / "refs" / "heads" / "x").symlink_to(outside_file(tmp_path))
+        (directory / ".git" / "refs" / "heads" / "x").symlink_to(outside_directory(tmp_path))
         pool = tm.TaskManagerPool(tmp_path / "runtime", native.executable, max_resident=lambda: 1)
         try:
             for number in (1, 2):
@@ -75,7 +80,7 @@ def test_a_link_present_before_a_turn_refuses_it_and_needs_you_once(monkeypatch,
 def test_a_link_made_by_a_turn_refuses_it_when_it_ends(monkeypatch, tmp_path, native):
     async def check(db):
         task_id, directory = await make_task(native, db, tmp_path)
-        target = outside_file(tmp_path)
+        target = outside_directory(tmp_path)
         pool = tm.TaskManagerPool(tmp_path / "runtime", native.executable, max_resident=lambda: 1)
         try:
             sink = await submit_and_wait(pool, task_id, f"sh:ln -s {shlex.quote(str(target))} {PATH}", message_id="m1")
@@ -95,7 +100,7 @@ def test_a_link_made_by_a_turn_refuses_it_when_it_ends(monkeypatch, tmp_path, na
 def test_a_link_made_between_the_preparation_and_the_snapshot_is_the_same_refusal(monkeypatch, tmp_path, native):
     async def check(db):
         task_id, directory = await make_task(native, db, tmp_path)
-        (directory / ".git" / "refs" / "heads" / "x").symlink_to(outside_file(tmp_path))
+        (directory / ".git" / "refs" / "heads" / "x").symlink_to(outside_directory(tmp_path))
         sink = Sink()
         try:
             await refs.begin_turn({"id": task_id}, directory, sink=sink)
@@ -107,6 +112,93 @@ def test_a_link_made_between_the_preparation_and_the_snapshot_is_the_same_refusa
         await _needs_you(db, task_id)
         assert await db.fetchval("SELECT count(*) FROM task_manager_branches") == 0 and sink.events == []
     run_db(check, monkeypatch, timeout=60)
+
+
+def _arrange(directory, layout, tmp_path):
+    """The commands that put one of the three warned layouts into ``directory``'s repository, and its place."""
+    head = subprocess.run(["git", "-C", str(directory), "rev-parse", "HEAD"], check=True, capture_output=True,
+                          text=True, timeout=30).stdout
+    outside = tmp_path / MARKER
+    if layout == "linked_ref":
+        outside.write_text(head)
+        return f"ln -s {shlex.quote(str(outside))} .git/refs/heads/x", ".git/refs/heads/x", "符号链接"
+    if layout == "linked_config":
+        outside.write_bytes((directory / ".git" / "config").read_bytes())
+        return f"ln -sf {shlex.quote(str(outside))} .git/config", ".git/config", "符号链接"
+    return ("git symbolic-ref refs/heads/x refs/tags/v1 && git update-ref refs/tags/v1 HEAD", ".git/refs/heads/x",
+            "符号引用")
+
+
+LAYOUTS = ["linked_ref", "linked_config", "branch_outside_branches"]
+
+
+def _warned(sink, tmp_path, layout, place, kind):
+    (text, outcome), = sink.finals
+    assert outcome == "success" and text.startswith("onetwo")
+    assert text.count("注意：") == 1 and place in text and kind in text and "Looper 照常运行了 git" in text
+    assert not events_of(sink, "refused")
+    assert events_of(sink, "turn_summary")
+    _no_outside_text(sink, tmp_path)
+
+
+def _reported(sink, layout):
+    """What the ref report says about the layout."""
+    reports = events_of(sink, "ref_report")
+    changes = [change for report in reports for change in report["changes"] + report["info"]]
+    found = {change["ref"]: change for change in changes}
+    if layout == "linked_ref":
+        change = found["refs/heads/x"]
+        assert change["change"] == "unreadable" and change["old"] is None and change["new"] is None
+    elif layout == "branch_outside_branches":
+        assert found["refs/heads/x"]["change"] == "created" and found["refs/heads/x"]["restore"]
+    else:  # the ref storage cannot be told from a linked config: changes are listed without a restore command
+        change = found["refs/heads/made"]
+        assert change["restore"] is None and change["not_restorable"] == "ref_backend_unsupported"
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_a_warned_layout_present_before_a_turn_runs_it_with_a_warning(monkeypatch, tmp_path, native, layout):
+    async def check(db):
+        task_id, directory = await make_task(native, db, tmp_path)
+        command, place, kind = _arrange(directory, layout, tmp_path)
+        subprocess.run(["sh", "-c", command], cwd=directory, check=True, timeout=30)
+        pool = tm.TaskManagerPool(tmp_path / "runtime", native.executable, max_resident=lambda: 1)
+        try:
+            turn = {"linked_ref": "reply", "linked_config": "sh:git branch made HEAD",
+                    "branch_outside_branches": "sh:git update-ref refs/tags/v1 HEAD~0"}[layout]
+            sink = await submit_and_wait(pool, task_id, turn, message_id="m1")
+            _warned(sink, tmp_path, layout, place, kind)
+            assert native.records("input")
+            if layout == "linked_config":
+                _reported(sink, layout)
+            snapshot = await refs.snapshot(directory)
+            if layout == "linked_ref":
+                assert "refs/heads/x" in snapshot.unreadable and "refs/heads/x" not in snapshot.refs
+            assert await db.fetchval(
+                "SELECT count(*) FROM task_manager_ref_reports WHERE changes ? 'refused'") == 0
+        finally:
+            await pool.shutdown()
+    run_db(check, monkeypatch, timeout=90)
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_a_warned_layout_made_by_a_turn_completes_it_with_the_report_and_a_warning(monkeypatch, tmp_path, native,
+                                                                                    layout):
+    async def check(db):
+        task_id, directory = await make_task(native, db, tmp_path)
+        command, place, kind = _arrange(directory, layout, tmp_path)
+        if layout == "linked_config":
+            command += " && git branch made HEAD"
+        pool = tm.TaskManagerPool(tmp_path / "runtime", native.executable, max_resident=lambda: 1)
+        try:
+            sink = await submit_and_wait(pool, task_id, f"sh:{command}", message_id="m1")
+            _warned(sink, tmp_path, layout, place, kind)
+            _reported(sink, layout)
+            assert await db.fetchval(
+                "SELECT count(*) FROM task_manager_ref_reports WHERE changes ? 'refused'") == 0
+        finally:
+            await pool.shutdown()
+    run_db(check, monkeypatch, timeout=90)
 
 
 def test_an_unaccepted_repository_extension_refuses_a_turn_and_needs_you(monkeypatch, tmp_path, native):

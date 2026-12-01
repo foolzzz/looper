@@ -637,7 +637,9 @@ class TaskManagerAgent:
         # unreachable in v1.
         # An in-place direct session writes the real checkout: record its branches and tags and settle the task branch
         # (a detached or moved HEAD refuses here, before the message is admitted).
-        refs_before, task_branch = ((await task_manager_refs.begin_turn(task, reopened.work_dir, sink=request.sink, phase="turn"))
+        ref_warnings: list = []  # what the git directory is only warned about, before and after the turn
+        refs_before, task_branch = ((await task_manager_refs.begin_turn(task, reopened.work_dir, sink=request.sink, phase="turn",
+                                                                       warnings=ref_warnings))
                                     if self.mode == "direct" and task.get("workspace_mode") != "worktree" else (None, ""))
         if not request.admitted.done():
             request.admitted.set_result(Submitted("started"))
@@ -774,7 +776,8 @@ class TaskManagerAgent:
                     runtime_type="claude-code", profile_id=launch.profile.id, provider_id=launch.profile.provider.id)
             # Again, before any git command reads what the turn left: while refused there is no summary or report.
             linked = (await task_manager_refs.ref_storage_refusal(self.task_id, reopened.work_dir, phase="turn",
-                                                                  after_turn=True, message_id=request.message_id)
+                                                                  after_turn=True, message_id=request.message_id,
+                                                                  warnings=ref_warnings)
                       if self.mode == "direct" else None)
             after = {} if linked else await _files(reopened.work_dir)
             files = [] if linked else sorted(name for name in before.keys() | after.keys()
@@ -806,6 +809,8 @@ class TaskManagerAgent:
             raise Refused(linked.reason, "\n\n".join(part for part in (text, str(linked)) if part))
         from . import task_manager_context
         await task_manager_context.maintain(self, request, reopened, launch, prompt, record_id)
+        if ref_warnings:
+            text = "\n\n".join(part for part in (text, task_manager_refs.ref_storage_warning(ref_warnings)) if part)
         await request.sink.final(text, outcome)
 
 

@@ -402,7 +402,6 @@ def test_zero_width_characters_are_escaped_and_the_restore_command_still_works(r
     assert odd not in asyncio.run(refs.snapshot(repo)).refs
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("target", ["refs/hidden/x", "refs/remotes/origin/main"])
 def test_a_link_into_a_namespace_that_is_not_compared_still_reports_when_its_target_moves(repo, target):
     commit(repo, "b.txt")
@@ -422,7 +421,6 @@ def _link_main_to_hidden(repo):
     git(repo, "symbolic-ref", "refs/heads/main", "refs/hidden/x")
 
 
-@pytest.mark.usefixtures("module_alone")
 def test_a_commit_on_a_task_branch_that_is_a_link_is_not_called_a_rewrite(repo):
     _link_main_to_hidden(repo)
     report = run(repo, lambda: commit(repo, "b.txt"))
@@ -432,7 +430,6 @@ def test_a_commit_on_a_task_branch_that_is_a_link_is_not_called_a_rewrite(repo):
     assert change.ref == "refs/heads/main" and change.change is Change.MOVED
 
 
-@pytest.mark.usefixtures("module_alone")
 def test_a_task_branch_turned_into_a_link_after_a_commit_is_not_called_a_rewrite(repo):
     def go():
         commit(repo, "b.txt")
@@ -444,7 +441,6 @@ def test_a_task_branch_turned_into_a_link_after_a_commit_is_not_called_a_rewrite
     assert [c.change for c in report.changes] == [Change.MOVED]
 
 
-@pytest.mark.usefixtures("module_alone")
 def test_a_real_reset_behind_a_link_on_the_task_branch_is_still_a_rewrite(repo):
     commit(repo, "b.txt")
     _link_main_to_hidden(repo)
@@ -453,7 +449,6 @@ def test_a_real_reset_behind_a_link_on_the_task_branch_is_still_a_rewrite(repo):
     assert change.change is Change.NON_FAST_FORWARD and report.own_commits == 0
 
 
-@pytest.mark.usefixtures("module_alone")
 def test_the_restore_of_a_link_into_an_uncompared_namespace_refuses_once_a_hop_changed(repo):
     commit(repo, "b.txt")
     tip, first = git(repo, "rev-parse", "HEAD"), git(repo, "rev-parse", "HEAD~1")
@@ -592,7 +587,6 @@ def test_a_task_branch_reset_and_then_linked_to_a_new_branch_goes_back_before_th
     assert asyncio.run(refs.snapshot(repo)) == before
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("branch, reset", [("main", False), ("main", True), ("other", False)])
 def test_the_restore_of_a_branch_turned_into_a_link_refuses_after_a_later_commit(repo, branch, reset):
     commit(repo, "b.txt")
@@ -647,7 +641,6 @@ def _link_main_before_the_turn(repo, target: str) -> tuple[str, str]:
     return tip, first
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("target", ["refs/heads/other", "refs/tags/v1", "refs/heads/looper/task-two/step"])
 def test_a_reset_on_a_task_branch_already_linked_to_a_compared_ref_is_a_rewrite(repo, target):
     tip, first = _link_main_before_the_turn(repo, target)
@@ -741,7 +734,6 @@ def test_nested_new_links_and_the_moved_commit_are_restored_by_one_command(repo,
     assert _stored(repo) == before
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("hidden", [False, True])  # the chain goes through compared names only, or leaves them
 @pytest.mark.parametrize("what", ["retarget", "commit", "unlink", "delete"])
 def test_a_chain_is_restored_hop_by_hop_not_to_its_end(repo, hidden, what):
@@ -815,7 +807,6 @@ def test_a_dangling_link_from_before_the_turn_that_does_not_change_is_not_report
     assert not run(repo, lambda: None).worth_saying
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("hidden", [False, True])
 def test_a_link_whose_direct_target_changed_while_its_chain_end_did_not_is_reported(repo, hidden):
     mid = "refs/hidden/mid" if hidden else "refs/heads/mid"
@@ -829,7 +820,6 @@ def test_a_link_whose_direct_target_changed_while_its_chain_end_did_not_is_repor
     assert _stored(repo) == before
 
 
-@pytest.mark.usefixtures("module_alone")
 def test_a_deleted_ref_outside_branches_and_tags_that_a_link_read_through_is_created_again(repo):
     git(repo, "update-ref", "refs/hidden/x", "HEAD")
     git(repo, "symbolic-ref", "refs/heads/up", "refs/hidden/x")
@@ -841,7 +831,6 @@ def test_a_deleted_ref_outside_branches_and_tags_that_a_link_read_through_is_cre
     assert _stored(repo) == before
 
 
-@pytest.mark.usefixtures("module_alone")
 def test_a_ref_outside_that_the_link_no_longer_reads_is_still_put_back(repo):
     commit(repo, "b.txt")
     git(repo, "update-ref", "refs/hidden/x", "HEAD")
@@ -886,7 +875,6 @@ def test_a_command_that_checks_the_task_branch_keeps_the_commits_of_the_turn(rep
     assert git(repo, "rev-parse", "main") == tip and report.own_commits == 1
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("leaf_existed, through", [
     (False, "refs/heads/leaf"),  # the command deletes the leaf
     (True, "refs/heads/leaf"),  # or moves it back
@@ -1037,7 +1025,6 @@ def _follow_every_command(repo: Path, report: refs.Report) -> None:
         assert _resolves(repo, STEP) == left, command
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("direct_targets", [True, False])
 @pytest.mark.parametrize("scenario", OTHER_TASK_CHAINS)
 def test_no_command_moves_what_another_tasks_symbolic_branch_resolves_to(repo, monkeypatch, scenario, direct_targets):
@@ -1294,7 +1281,6 @@ def test_a_directory_swapped_for_a_link_while_the_walk_runs_shows_nothing_outsid
     assert report.needs_you
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("kind", ["symref", "oid"])
 @pytest.mark.parametrize("name", ["refs/heads/other", "refs/tags/v1", "refs/heads/fresh"])
 def test_a_ref_file_replaced_by_a_link_to_an_outside_file_shows_nothing_outside(repo, tmp_path, caplog, kind, name):
@@ -1312,7 +1298,6 @@ def test_a_ref_file_replaced_by_a_link_to_an_outside_file_shows_nothing_outside(
     assert report.needs_you
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("kind", ["symref", "oid"])
 @pytest.mark.parametrize("why", [None, "git_too_old"])
 @pytest.mark.parametrize("through", ["refs/heads/mid", "refs/hidden/mid"])
@@ -1336,7 +1321,6 @@ def test_a_link_that_reads_through_a_linked_file_shows_nothing_outside(repo, tmp
         _typed(report, through)
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("kind", ["symref", "oid"])
 def test_a_ref_file_linked_while_git_reads_shows_nothing_outside(repo, tmp_path, monkeypatch, caplog, kind):
     outside, secrets = _outside(tmp_path, repo, kind)
@@ -1354,7 +1338,6 @@ def test_a_ref_file_linked_while_git_reads_shows_nothing_outside(repo, tmp_path,
     _typed(report, "refs/heads/other")
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("kind", ["symref", "oid"])
 def test_a_hop_only_the_chain_before_the_turn_read_is_checked_before_it_is_read_again(repo, tmp_path, caplog, kind):
     outside, secrets = _outside(tmp_path, repo, kind)
@@ -1374,7 +1357,6 @@ def test_a_hop_only_the_chain_before_the_turn_read_is_checked_before_it_is_read_
     assert change.restore is None and change.not_restorable.value == "ref_file_unreadable"
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("kind", ["symref", "oid"])
 def test_a_hop_linked_only_until_the_comparison_has_read_it_shows_nothing_outside(repo, tmp_path, monkeypatch, caplog,
                                                                                  kind):
@@ -1408,7 +1390,6 @@ def test_a_hop_linked_only_until_the_comparison_has_read_it_shows_nothing_outsid
     assert change.restore is None and change.not_restorable.value == "ref_file_unreadable"
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("kind", ["symref", "oid"])
 @pytest.mark.parametrize("through", [None, "refs/heads/mid"])  # HEAD's branch itself, or what it reads through
 def test_a_linked_file_under_head_does_not_name_head_after_what_is_outside(repo, tmp_path, caplog, kind, through):
@@ -1606,7 +1587,6 @@ def test_a_target_is_spelled_with_the_spaces_git_strips_and_no_others(space):
     assert refs._spelled(f"ref: \t refs/heads/x{space} \r\n".encode()) == f"refs/heads/x{space}"
 
 
-@pytest.mark.usefixtures("module_alone")
 def test_the_old_symlink_spelling_of_a_symbolic_ref_is_still_read(repo):
     (repo / ".git" / "refs" / "heads" / "old-style").symlink_to("refs/heads/other")
     found = asyncio.run(refs.snapshot(repo))
@@ -1878,7 +1858,6 @@ def _config_too_large(repo: Path, tmp_path: Path) -> None:
 UNDETERMINED_BACKENDS = (_config_linked, _config_hard_linked, _config_too_large)
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("spoil", UNDETERMINED_BACKENDS)
 def test_a_backend_that_cannot_be_determined_gives_no_command(repo, tmp_path, spoil):
     spoil(repo, tmp_path)
@@ -1908,7 +1887,6 @@ def test_only_the_files_backend_by_name_keeps_commands(repo, monkeypatch, value,
     assert [bool(c.restore) for c in report.changes] == [commands] * 4
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("when", ["only before the turn", "only after the turn", "only while git reads"])
 def test_a_backend_undetermined_at_any_read_gives_no_command(repo, tmp_path, monkeypatch, when):
     config = repo / ".git" / "config"
@@ -1986,7 +1964,6 @@ def test_a_chain_through_head_is_listed_as_not_restorable(repo):
     assert change.restore is None and change.not_restorable is refs.NotRestorable.CHAIN_OUTSIDE_REFS
 
 
-@pytest.mark.usefixtures("module_alone")
 def test_a_hop_git_cannot_read_is_listed_as_not_restorable(repo, monkeypatch):
     git(repo, "update-ref", "refs/hidden/x", "HEAD")
     real = refs._git
@@ -2023,7 +2000,6 @@ def _gapped(monkeypatch, why: str, *unread: str) -> None:
         _without_direct_targets(monkeypatch, why)
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("why", GAPS)
 @pytest.mark.parametrize("through", ["refs/heads/mid", "refs/hidden/mid"])
 @pytest.mark.parametrize("retargeted", ["refs/heads/outer", "mid"])
@@ -2046,7 +2022,6 @@ def test_a_hop_that_changes_while_the_chain_end_stays_is_listed_without_direct_t
     assert change.restore is None and change.not_restorable.value == why
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("why", GAPS)
 def test_unchanged_links_stay_unreported_without_direct_targets(repo, monkeypatch, why):
     git(repo, "symbolic-ref", "refs/hidden/mid", "refs/heads/other")
@@ -2103,7 +2078,6 @@ def test_a_dangling_link_that_did_not_change_is_not_listed_when_one_side_has_no_
     assert "refs/heads/dang" not in by_ref(report)
 
 
-@pytest.mark.usefixtures("module_alone")
 def test_a_hidden_link_git_cannot_read_that_is_retargeted_shows_through_its_reader(repo, monkeypatch):
     git(repo, "symbolic-ref", "refs/hidden/mid", "refs/heads/other")
     git(repo, "symbolic-ref", "refs/heads/outer", "refs/hidden/mid")
@@ -2446,7 +2420,6 @@ async def _only_task_two(task_id: str) -> bool:
     return task_id == "task-two"
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("first", range(0, CASES, CHUNK))
 def test_the_listed_commands_restore_every_hop_of_generated_ref_layouts(tmp_path, first):
     repo = tmp_path / "generated"
@@ -2491,7 +2464,6 @@ def _must_be_listed(initial: dict, final: dict) -> set[str]:
     return wanted
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("first", range(0, CASES, CHUNK))
 def test_every_changed_ref_of_generated_layouts_is_listed_without_direct_targets(tmp_path, monkeypatch, first):
     """Each seed takes one gap reason, on one or both snapshots, and also retargets a link, inside or outside branches
@@ -2559,7 +2531,6 @@ def test_every_changed_ref_of_generated_layouts_is_listed_without_direct_targets
     assert compared_names >= CHUNK and hidden_only >= CHUNK // 5 and set(GAPS) <= reasons
 
 
-@pytest.mark.usefixtures("module_alone")
 @pytest.mark.parametrize("first", range(0, CASES, CHUNK))
 def test_no_listed_command_writes_a_ref_the_turn_did_not_change_with_two_task_windows(tmp_path, first):
     """Two tasks' turns on one repository in a seeded order, overlapping or not. Each report's commands, applied to

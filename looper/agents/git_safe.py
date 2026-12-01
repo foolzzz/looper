@@ -30,7 +30,10 @@ Every git command Looper runs in a task, step or worktree directory goes through
 * ``check_repository`` refuses, with ``RepositoryRefused``, a directory whose ``.git`` points somewhere that does
   not point back (another repository, a ``core.worktree`` elsewhere, a ``gitdir:`` link that is not a linked
   worktree's or a submodule's), so the checks above are made on the repository the directory claims to be.
-* A repository (or a checked-out submodule) is refused (``ref_links``) when its git directory holds, at one of the
+* Three layouts in the repository's own common directory only warn (``ref_links.Severity``): a linked ref file, a
+  linked ``config``, and a ref under ``refs/heads`` naming a ref under ``refs`` outside the branches. git runs, and
+  ``check_repository`` returns them as ``Inspection.warnings`` for a turn or step to tell the user.
+* Otherwise a repository (or a checked-out submodule) is refused (``ref_links``) when its git directory holds, at one of the
   places listed there, a symbolic link or a hard link, or a symbolic ref Looper does not accept (a ``HEAD`` or a ref
   under ``refs/heads`` that names no branch; any other that points outside ``refs`` and the root refs), or a reftable
   table list with a line that is not a plain file name, or a linked worktree's ``commondir`` that does not name that
@@ -82,7 +85,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -444,6 +447,8 @@ class Inspection:
     git_dir: str = field(default="", compare=False)
     common: str = field(default="", compare=False)
     modules: tuple[Path, ...] = field(default=(), compare=False)  # every gitlink, checked out or not
+    # What the last look for links only warns about; filled by ``check_repository``, never remembered.
+    warnings: tuple[ref_links.Finding, ...] = field(default=(), compare=False)
 
 
 def _ref_directories(directory: str | Path, found: Inspection) -> Iterator[tuple[str, str]]:
@@ -578,9 +583,10 @@ def _names_worktree_ref(args: Sequence[str]) -> bool:
     return any("worktrees/" in arg.casefold() and not arg.startswith("/") for arg in args)
 
 
-def _refuse_ref_links(directory: str | Path, found: Inspection, args: Sequence[str] | None) -> None:
+def _refuse_ref_links(directory: str | Path, found: Inspection,
+                      args: Sequence[str] | None) -> tuple[ref_links.Finding, ...]:
     """Refuse when a git directory holds a link or a symbolic ref ``ref_links`` refuses, or such a place cannot be
-    checked: the fixed check for the command ``args``, and the full walk without ``args``, for a command that reads
+    checked, and return what it only warns about: the fixed check for the command ``args``, and the full walk without ``args``, for a command that reads
     reflogs or names another worktree's ref, and for a repository this process has not walked in full. Reads the file
     system every time."""
     global _refusals
@@ -589,6 +595,11 @@ def _refuse_ref_links(directory: str | Path, found: Inspection, args: Sequence[s
     full = args is None or not walked or _reads_reflogs(args) or _names_worktree_ref(args)
     writes = None if full or args is None else _written_reflogs(found, args)
     heads = not full and args is not None and _reads_worktree_heads(args)  # the full walk reads them itself
+    warnings: list[ref_links.Finding] = []
+
+    def warned(place: str) -> list[ref_links.Finding] | None:
+        return warnings if place == found.common else None  # only the repository's own common directory may warn
+
     try:
         for place, label in _own_directories(directory, found):
             log_tree, reflogs = False, ()
@@ -598,10 +609,10 @@ def _refuse_ref_links(directory: str | Path, found: Inspection, args: Sequence[s
                 log_tree = every or place == found.git_dir
                 reflogs = named if place == found.common else ()
             _raise_for(directory, ref_links.check(place, label, log_tree=log_tree, reflogs=reflogs,
-                                                  worktree_heads=heads))
+                                                  worktree_heads=heads, warnings=warned(place)))
         if full:
             for place, label in _ref_directories(directory, found):
-                _raise_for(directory, ref_links.find(place, label))
+                _raise_for(directory, ref_links.find(place, label, warnings=warned(place)))
     except RepositoryRefused:
         with _memo_lock:
             _refusals += 1
@@ -609,11 +620,11 @@ def _refuse_ref_links(directory: str | Path, found: Inspection, args: Sequence[s
         raise
     if full:
         with _memo_lock:
-            if _refusals != refusals:
-                return  # what this walk passed may have changed: the next command walks again
-            _walked[found.common] = None
-            while len(_walked) > MEMO_LIMIT:
-                _walked.pop(next(iter(_walked)))
+            if _refusals == refusals:  # else what this walk passed may have changed: the next command walks again
+                _walked[found.common] = None
+                while len(_walked) > MEMO_LIMIT:
+                    _walked.pop(next(iter(_walked)))
+    return tuple(warnings)
 
 
 def _refuse_links_without_a_repository(directory: str | Path) -> None:
@@ -762,10 +773,12 @@ def check_repository(directory: str | Path, *, layout: bool = True,
     Raises ``RepositoryRefused``. Blocking: from async code use ``check_repository_async``.
 
     Links are looked for on every call, whatever else is reused: without ``args`` the full walk, with the arguments
-    of the git command about to run the check that command needs (``_refuse_ref_links``)."""
+    of the git command about to run the check that command needs (``_refuse_ref_links``). What that look only warns
+    about is in the answer's ``warnings``."""
     found = _inspect(directory, layout)
     if found is not None:
-        _refuse_ref_links(directory, found, args)
+        if warnings := _refuse_ref_links(directory, found, args):
+            return replace(found, warnings=warnings)
     else:
         _refuse_links_without_a_repository(directory)
     return found

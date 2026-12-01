@@ -10,7 +10,9 @@ you"; it is not an invariant violation and raises no alert (RFC 21, 25.10).
 The task branch is recorded once, at the first enablement. A turn refuses to start while ``HEAD`` is not on it.
 A turn is also refused, before and after it runs, while ``git_safe``'s full walk finds, at one of the places it looks
 at in the git directory, a link or a symbolic ref it does not accept (a ``HEAD`` that names no branch among them); the
-refusal goes to "needs you" with the path inside the repository, never what a link or a symbolic ref points at.
+refusal goes to "needs you" with the path inside the repository, never what a link or a symbolic ref points at. For the
+layouts ``ref_links`` only warns about, the turn runs and its reply ends with one warning naming the places
+(``ref_storage_warning``).
 Every git call goes through ``git_safe`` (no repository code runs). Only ``refs/heads`` and ``refs/tags`` are listed
 and compared; any other ref (``refs/remotes`` too) is read only as a hop of a symbolic ref's chain.
 
@@ -46,7 +48,7 @@ import shlex
 import stat
 import unicodedata
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
@@ -416,6 +418,37 @@ _UNCHECKED_TEXT = {
 }
 
 
+def _ref_storage_problem(kind: str, path: str, cause: ref_links.Cause | None = None) -> tuple[str, str]:
+    """What is wrong at ``path`` for a ``git_safe.REF_REASONS`` reason, and what to do about it."""
+    if kind == "ref_symlink":
+        return f"任务目录仓库的 git 目录里有符号链接：{path}。", "把它换成普通文件或目录（或删掉）"
+    if kind == "ref_hardlink":
+        return f"任务目录仓库的 git 目录里有硬链接文件：{path}。", "把它换成独立的副本（或删掉）"
+    if kind == "ref_symref_target":
+        return ("任务目录仓库的 git 目录里有不被接受的符号引用（HEAD 和 refs/heads/ 只能指向分支，"
+                f"其他只能指向 refs/ 之内或 root ref）：{path}。"), "让它指向一个分支（或删掉）"
+    if kind == "repository_extension":
+        return f"任务目录仓库的配置里有不被接受的仓库格式扩展或取值：{path}。", "从仓库配置里删掉它（或改成被接受的值）"
+    why, fix = _UNCHECKED_TEXT[cause]
+    return f"任务目录仓库的 git 目录里有一处不被接受：{path}，{why}。", fix
+
+
+WARNINGS_SHOWN = 3
+
+
+def ref_storage_warning(warnings: Sequence[ref_links.Finding]) -> str:
+    """The one warning of a turn that ran although the git directory holds what ``ref_links`` warns about."""
+    found = list(dict.fromkeys(warnings))
+    said = []
+    for item in found[:WARNINGS_SHOWN]:
+        problem, fix = _ref_storage_problem(item.kind.value, item.path)
+        if item.kind is ref_links.Kind.SYMREF_TARGET:
+            problem = f"任务目录仓库的 refs/heads/ 里有指向分支以外的符号引用：{item.path}。"
+        said.append(f"{problem}建议{fix}。")
+    more = f"另有 {len(found) - WARNINGS_SHOWN} 处。" if len(found) > WARNINGS_SHOWN else ""
+    return f"注意：{''.join(said)}{more}Looper 照常运行了 git。"
+
+
 async def _refuse_ref_storage(task_id: str, exc: git_safe.RepositoryRefused, *, phase: str, after_turn: bool,
                               message_id: str | None):
     """The refusal of a turn for the repository's git directory (``git_safe.REF_REASONS``), listed in "needs you". Names
@@ -426,37 +459,25 @@ async def _refuse_ref_storage(task_id: str, exc: git_safe.RepositoryRefused, *, 
     if exc.reason == "ref_symlink":
         reason = RefuseReason.REF_SYMLINK
         task_manager_safety.record_refusal(task_manager_safety.Reason.REF_SYMLINK, phase)
-        problem = f"任务目录仓库的 git 目录里有符号链接：{exc.path}。"
-        fix = "把它换成普通文件或目录（或删掉）后再发消息。"
-    elif exc.reason == "ref_hardlink":
-        problem = f"任务目录仓库的 git 目录里有硬链接文件：{exc.path}。"
-        fix = "把它换成独立的副本（或删掉）后再发消息。"
-    elif exc.reason == "ref_symref_target":
-        problem = ("任务目录仓库的 git 目录里有不被接受的符号引用（HEAD 和 refs/heads/ 只能指向分支，"
-                   f"其他只能指向 refs/ 之内或 root ref）：{exc.path}。")
-        fix = "让它指向一个分支（或删掉）后再发消息。"
-    elif exc.reason == "repository_extension":
-        problem = f"任务目录仓库的配置里有不被接受的仓库格式扩展或取值：{exc.path}。"
-        fix = "从仓库配置里删掉它（或改成被接受的值）后再发消息。"
-    else:
-        why, fix = _UNCHECKED_TEXT[exc.cause]
-        problem = f"任务目录仓库的 git 目录里有一处不被接受：{exc.path}，{why}。"
-        fix = f"{fix}后再发消息。"
+    problem, fix = _ref_storage_problem(exc.reason, exc.path, exc.cause)
     effect = ("这是本轮结束后发现的：本轮的改动汇总和分支报告没有生成，请自己检查。" if after_turn
               else "这一轮没有开始。")
     try:
         await store.insert_refusal(task_id, message_id, exc.reason, exc.path)
     except Exception:  # the turn is refused either way
         logger.warning("task Manager %s: cannot record the ref storage refusal", task_id, exc_info=True)
-    return Refused(reason, f"{problem}Looper 不在这样的仓库里运行 git。{effect}{fix}")
+    return Refused(reason, f"{problem}Looper 不在这样的仓库里运行 git。{effect}{fix}后再发消息。")
 
 
 async def ref_storage_refusal(task_id: str, work_dir: str | Path, *, phase: str, after_turn: bool = False,
-                              message_id: str | None = None):
-    """The ``Refused`` for a direct turn in ``work_dir`` when the full walk of its git directory refuses it, else None. Any other
-    outcome of the check, a failure included, is left to the git commands that follow."""
+                              message_id: str | None = None, warnings: list[ref_links.Finding] | None = None):
+    """The ``Refused`` for a direct turn in ``work_dir`` when the full walk of its git directory refuses it, else None;
+    what the walk only warns about is added to ``warnings``. Any other outcome of the check, a failure included, is
+    left to the git commands that follow."""
     try:
-        await git_safe.check_repository_async(work_dir)
+        found = await git_safe.check_repository_async(work_dir)
+        if warnings is not None and found is not None:
+            warnings.extend(found.warnings)
     except git_safe.RepositoryRefused as exc:
         if exc.reason in git_safe.REF_REASONS:
             return await _refuse_ref_storage(task_id, exc, phase=phase, after_turn=after_turn, message_id=message_id)
@@ -967,12 +988,12 @@ def close_turn(task_id: str) -> None:
 
 
 async def begin_turn(task: Mapping[str, Any], work_dir: str | Path, *, sink: TurnSink,
-                     phase: str = "turn") -> tuple[Snapshot, str]:
+                     phase: str = "turn", warnings: list[ref_links.Finding] | None = None) -> tuple[Snapshot, str]:
     """Record the refs, and settle the task branch: record it at the first enablement, refuse when ``HEAD`` is not on
     it. Returns the snapshot (kept in memory by the running turn) and the task branch. The turn's window stays open
-    until ``end_turn`` or ``close_turn``."""
+    until ``end_turn`` or ``close_turn``. What the git directory is only warned about is added to ``warnings``."""
     task_id = str(task["id"])
-    if (refused := await ref_storage_refusal(task_id, work_dir, phase=phase)) is not None:
+    if (refused := await ref_storage_refusal(task_id, work_dir, phase=phase, warnings=warnings)) is not None:
         raise refused
     before = await open_turn(work_dir, task_id)
     try:
