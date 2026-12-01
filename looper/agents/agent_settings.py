@@ -788,6 +788,7 @@ async def load_agent_settings(
     role: AgentType | str, project_id: str | None = None, task_id: str | None = None, step_id: str | None = None,
     task_role: tuple[str, int] | None = None, manager_session: bool = True, manager_id: str = "manager",
     *, profile_id: str | None = None, wait: bool = True, schedule_id: str | None = None,
+    static: bool = False,
 ) -> AgentSettings:
     """``role``'s settings in ``project_id`` (or outside any project) and, with ``task_id``, the profile that task
     and its Planner chose for it (with ``step_id``, the Planner's choice for that step too; with ``task_role``, a
@@ -796,7 +797,9 @@ async def load_agent_settings(
     ``manager_session`` is False, the profile chosen for its session; the processor's, with ``schedule_id``, the
     profile that schedule chose for it. ``profile_id`` pins an existing run's
     recorded profile when adopting it, ahead of the current selection. Views pass ``wait=False`` to use cached
-    login checks; launches wait for a current answer by default."""
+    login checks; launches wait for a current answer by default. ``static`` reports only ``profile_problem``
+    after the layers and the memory_retro rule resolve: it does not start a login check, read an API key or
+    refresh prices, and it ignores ``wait``."""
     from ..db import agent_setting_layers, profile_registry
 
     extra: dict[str, Any] = {}
@@ -844,6 +847,8 @@ async def load_agent_settings(
             return replace(settings, profile=builtin_resolved_profile(),
                            profile_error=f"cannot read the built-in model binding ({type(exc).__name__})")
         settings = replace(settings, profile=profile)
+    if static:
+        return replace(settings, profile_error=profile_problem(settings.profile, AgentType(role)))
     return await _check_profile_settings(settings, AgentType(role), wait=wait)
 
 
@@ -926,6 +931,18 @@ async def _login_problem(profile: AgentProfile, *, wait: bool = True) -> str | N
             elif wait and found is ttadk.TtadkProblem.CHECK_FAILED:
                 logger.warning("TTADK sign-in check could not finish (%s); starting run", found.value)
     return f"Agent Profile {profile.name!r} cannot run: {problem}" if problem else None
+
+
+def api_key_missing(profile: AgentProfile, present: frozenset[str]) -> bool:
+    """Whether ``profile`` authenticates with an API key that ``present`` says is not stored.
+
+    ``present`` is the set of provider ids from ``db.profile_registry.api_keys_set``. This does not read a key value.
+    """
+    resolved = getattr(profile, "resolved_model", None)
+    provider = resolved.provider if resolved is not None else getattr(profile, "provider", None)
+    if provider is None or provider.auth is not AuthKind.API_KEY:
+        return False
+    return provider.id not in present
 
 
 async def _with_api_key(settings: AgentSettings) -> tuple[AgentSettings, str | None]:
