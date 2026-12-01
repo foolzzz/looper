@@ -1,4 +1,4 @@
-"""Manage the password used to sign in from another browser."""
+"""Manage the password used to sign in from another browser, and sign every browser out."""
 
 from __future__ import annotations
 
@@ -34,4 +34,14 @@ def clear_password(runtime_root: Path) -> int:
         return 1
     path = runtime_root / operator_auth.PASSWORD_FILE
     print(f"password removed from {path}" if removed else f"no password was set in {path}")
+    return 0
+
+
+def sign_out_everywhere(runtime_root: Path) -> int:
+    try:
+        operator_auth.Sessions(runtime_root).clear()
+    except (operator_auth.OperatorTokenError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"signed every browser out of the Looper in {runtime_root}")
     return 0
