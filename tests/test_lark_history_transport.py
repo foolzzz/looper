@@ -18,13 +18,14 @@ def test_history_preserves_authorization_type_without_api_code(monkeypatch, exit
             "type": "authorization", "subtype": "missing_scope", "message": "access denied",
             "missing_scopes": ["im:message:readonly"]}}).encode()
 
-        async def communicate():
-            return (payload, b"") if not exit_code else (b"", payload)
-
         async def spawn(*args, **kwargs):
-            return SimpleNamespace(returncode=exit_code, communicate=communicate)
+            return SimpleNamespace(returncode=exit_code, args=args)
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        async def joined(process, timeout, **_):
+            return (b"", payload) if exit_code else (payload, b"")
+
+        monkeypatch.setattr(lark_cli, "_spawn", spawn)
+        monkeypatch.setattr(lark_cli, "_joined", joined)
         with pytest.raises(lark_cli.LarkCliError) as caught:
             await lark_cli.run_json(lark_cli.history_command("oc_example", start=1, end=2))
         assert caught.value.error_type == "authorization"
@@ -148,7 +149,7 @@ def test_consumer_waits_for_subscription_ready_marker(monkeypatch):
             spawned.set()
             return process
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        monkeypatch.setattr("looper.agents.channels.lark_transport._spawn_consumer", spawn)
         transport = CliTransport()
         stream = transport.events()
         pending = asyncio.create_task(anext(stream))

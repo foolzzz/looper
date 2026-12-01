@@ -17,11 +17,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import json
 import math
 import os
 import re
+import subprocess
+import threading
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -36,6 +39,15 @@ from .markdown_images import neutralize_images
 RECEIVE_EVENT = "im.message.receive_v1"
 PROFILE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}")
 CALL_TIMEOUT_SECONDS = 20.0
+# How often a call in another thread looks for cancellation. Short enough that stop() reaps lark-cli promptly,
+# long enough that the wait is not a busy loop.
+_POLL_SECONDS = 0.05
+# A cancelled call waits this long for its reader to kill the child, and a reap waits this long for the child to
+# die. The wait is bounded: the loop joins its default executor on shutdown, so a read that never returns would
+# keep the process alive. Starts and reads run on a daemon thread instead (``_off_loop``).
+_REAP_SECONDS = 2.0
+# A start that never returns is a failed start. Long enough for a slow fork; a stuck one ends and is reaped.
+_SPAWN_SECONDS = 60.0
 IDENTITY_TTL_SECONDS = 30.0
 NAMES_TTL_SECONDS = 300.0
 SEARCH_MAX = 10
@@ -291,27 +303,196 @@ def environment() -> dict[str, str]:
     return {**child_env.inherited(), **{k: v for k, v in os.environ.items() if k.startswith("LARK_")}}
 
 
-async def run(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS, cwd: Path | None = None) -> bytes:
-    """Run a lark-cli call; its stdout, or ``LarkCliError`` with lark-cli's reason."""
+def _kill_and_reap(process: subprocess.Popen[bytes]) -> None:
+    """SIGKILL ``process`` and wait for it. One thread owns the ``Popen``; this runs on that thread.
+
+    ``communicate`` without a timeout holds the process lock inside ``waitpid``. A later ``poll`` then never
+    observes the exit, so the wait is bounded and a child that does not die is left for the caller to give up on.
+    """
+    with contextlib.suppress(OSError):
+        process.kill()
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        process.communicate(timeout=_REAP_SECONDS)
+
+
+async def _off_loop(func: Any, /, *args: Any) -> Any:
+    """Run ``func`` on a daemon thread and wait for it. The loop stays free while it runs.
+
+    The default executor's threads are not daemons: shutting the loop joins them. A lark-cli start or read that
+    never returns would keep the process alive after the caller has already given up.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[Any] = loop.create_future()
+    ctx = contextvars.copy_context()
+
+    def run() -> None:
+        try:
+            result = ctx.run(func, *args)
+        except BaseException as exc:
+            outcome: tuple[bool, Any] = (False, exc)
+        else:
+            outcome = (True, result)
+
+        def publish() -> None:
+            if future.done():
+                return
+            ok, value = outcome
+            if ok:
+                future.set_result(value)
+            else:
+                future.set_exception(value)
+
+        try:
+            loop.call_soon_threadsafe(publish)
+        except RuntimeError:
+            return  # the loop is closed; the caller is already gone
+
+    threading.Thread(target=run, name="lark-off-loop", daemon=True).start()
+    return await future
+
+
+async def _spawn(program: str, *args: str, env: Mapping[str, str], cwd: Path | None = None,
+                 stdin: int = subprocess.DEVNULL, stdout: int = subprocess.PIPE,
+                 stderr: int = subprocess.PIPE) -> subprocess.Popen[bytes]:
+    """Start ``program`` off the event-loop thread.
+
+    ``asyncio.create_subprocess_exec`` still calls ``Popen`` on the loop thread, and that fork (closing the
+    parent's other descriptors) stalls the loop for the whole spawn. A start that does not return within
+    ``_SPAWN_SECONDS`` is the same failure as an exec the operating system refused.
+    """
+    box: list[subprocess.Popen[bytes] | BaseException] = []
+    started = threading.Event()
+
+    def start() -> None:
+        try:
+            box.append(subprocess.Popen(
+                (program, *args), env=dict(env), cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr))
+        except Exception as exc:
+            box.append(exc)
+        finally:
+            started.set()
+
+    def reap_if_started() -> None:
+        if not started.wait(_REAP_SECONDS):
+            # Still inside the fork. Keep waiting on a daemon so this call can return.
+            threading.Thread(target=_reap_when_started, name="lark-cli-reap", daemon=True).start()
+            return
+        _reap_box()
+
+    def _reap_when_started() -> None:
+        started.wait()
+        _reap_box()
+
+    def _reap_box() -> None:
+        if box and isinstance(box[0], subprocess.Popen):
+            _kill_and_reap(box[0])
+
     try:
-        process = await asyncio.create_subprocess_exec(
-            *argv, env=environment(), cwd=cwd, stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
+        # Not asyncio.wait_for: on Python 3.11 it returns the result when a cancellation arrives as the start
+        # completes, and the cancellation is lost.
+        async with asyncio.timeout(_SPAWN_SECONDS):
+            await _off_loop(start)
+    except asyncio.TimeoutError:
+        threading.Thread(target=reap_if_started, name="lark-cli-reap", daemon=True).start()
+        raise OSError(f"lark-cli did not start within {_SPAWN_SECONDS:g} s") from None
+    except asyncio.CancelledError:
+        await _off_loop(reap_if_started)
+        raise
+    except GeneratorExit:
+        # The caller may be an async generator (the event consumer). Awaiting here would make it yield out of
+        # GeneratorExit. A daemon thread reaps the child if the fork already happened.
+        threading.Thread(target=reap_if_started, name="lark-cli-reap", daemon=True).start()
+        raise
+    outcome = box[0]
+    if isinstance(outcome, BaseException):
+        raise outcome
+    return outcome
+
+
+def _take(process: subprocess.Popen[bytes], timeout: float, cancelled: threading.Event) -> tuple[str, bytes, bytes]:
+    """Read ``process`` until it ends, ``timeout`` passes, or ``cancelled`` is set. The process is reaped either way."""
+    if cancelled.is_set():
+        _kill_and_reap(process)
+        return "cancelled", b"", b""
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _kill_and_reap(process)
+            return "timeout", b"", b""
+        try:
+            stdout, stderr = process.communicate(timeout=min(_POLL_SECONDS, remaining))
+        except subprocess.TimeoutExpired:
+            if cancelled.is_set():
+                _kill_and_reap(process)
+                return "cancelled", b"", b""
+            continue
+        return "done", stdout or b"", stderr or b""
+
+
+def _answered_ok(stdout: bytes) -> bool:
+    """Whether ``stdout`` is an answer ``run_json`` accepts: a JSON object that does not say ``ok: false``."""
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return False
+    return isinstance(data, dict) and data.get("ok") is not False
+
+
+async def _joined(process: subprocess.Popen[bytes], timeout: float, *,
+                  keep_result: bool = False) -> tuple[bytes, bytes]:
+    """``process``'s stdout and stderr, read off the loop.
+
+    ``asyncio.TimeoutError`` when it outlives ``timeout`` (the process is already killed and reaped). A
+    cancellation tells that thread to kill and reap it, then waits ``_REAP_SECONDS`` for the thread to finish.
+    With ``keep_result`` (a send), a call found by then to have exited 0 with a successful answer returns its
+    output instead of raising the cancellation.
+    The same thread owns every ``Popen`` call: ``kill`` from the loop while this thread is in ``communicate``
+    is not safe. A reader that ignores the cancellation does not keep the process alive (``_off_loop``).
+    """
+    cancelled = threading.Event()
+    finished = threading.Event()
+    box: list[tuple[str, bytes, bytes]] = []
+
+    def wait() -> None:
+        try:
+            box.append(_take(process, timeout, cancelled))
+        finally:
+            finished.set()
+
+    try:
+        await _off_loop(wait)
+    except asyncio.CancelledError:
+        cancelled.set()
+        await _off_loop(finished.wait, _REAP_SECONDS)
+        # A send that already succeeded returns its result: one nobody records is sent again after a restart.
+        # The cancellation is dropped here, and a stop that is still waiting cancels again (``cancel_and_wait``).
+        # Reads never ask for this: a dropped cancellation would outlive a deadline or a stop.
+        if not (keep_result and box and box[0][0] == "done" and process.returncode == 0
+                and _answered_ok(box[0][1])):
+            raise
+    kind, stdout, stderr = box[0]
+    if kind == "timeout":
+        raise asyncio.TimeoutError
+    if kind == "cancelled":
+        raise asyncio.CancelledError
+    return stdout, stderr
+
+
+async def run(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS, cwd: Path | None = None,
+              keep_result: bool = False) -> bytes:
+    """Run a lark-cli call; its stdout, or ``LarkCliError`` with lark-cli's reason. ``keep_result`` is for sends
+    only (``_joined``)."""
+    try:
+        process = await _spawn(
+            *argv, env=environment(), cwd=cwd, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as exc:
         raise LarkCliError(f"lark-cli could not start: {exc}", not_sent=True) from None
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
+        stdout, stderr = await _joined(process, timeout, keep_result=keep_result)
     except asyncio.TimeoutError:
-        process.kill()
-        await process.wait()
         raise LarkCliError(f"lark-cli did not answer within {timeout:g} s", error_type=TIMEOUT) from None
-    except asyncio.CancelledError:
-        # The channel is stopping: leave no lark-cli call behind.
-        with contextlib.suppress(ProcessLookupError):
-            process.kill()
-        await process.wait()
-        raise
     if process.returncode != 0:
         try:
             error_type = _error_type(json.loads(stderr or b"{}").get("error", {}))
@@ -323,8 +504,8 @@ async def run(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS, cwd: Pa
 
 
 async def run_json(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS,
-                   cwd: Path | None = None) -> dict[str, Any]:
-    out = await run(argv, timeout=timeout, cwd=cwd)
+                   cwd: Path | None = None, keep_result: bool = False) -> dict[str, Any]:
+    out = await run(argv, timeout=timeout, cwd=cwd, keep_result=keep_result)
     try:
         data = json.loads(out)
     except ValueError:

@@ -20,7 +20,7 @@ from .. import operator_mcp, outbound_hook, step_workspaces, task_budget, task_c
 from .. import (task_manager_alerts, task_manager_denials, task_manager_dirs, task_manager_edit,
                 task_manager_network, task_manager_project_instructions, task_manager_readback, task_manager_refs,
                 task_manager_safety, task_manager_sandbox, task_manager_settings, task_manager_tmpdir)
-from .. import task_workspaces
+from .. import git_confinement, git_jail, task_workspaces
 from ..agent_settings import Access, Launch
 from ..claude_cli import ClaudeRunRecorder, ResidentClaude
 from ..library import EMPTY_LIBRARY
@@ -94,6 +94,7 @@ class RefuseReason(str, Enum):
     HEAD_MOVED = "head_moved"
     HEAD_DETACHED = "head_detached"
     PRIVATE_TMPDIR_UNUSABLE = "private_tmpdir_unusable"
+    REF_SYMLINK = "ref_symlink"
 
 
 def _off_text(reason: RefuseReason) -> str:
@@ -393,9 +394,13 @@ class TaskManagerAgent:
                   and reopened.mode is task_workspaces.ReopenMode.WRITE)
         self.mode = "direct" if direct else "orchestrated"
         phase: Literal["launch", "resume"] = "resume" if self.session_id else "launch"
-        if direct and (unsupported := task_manager_sandbox.platform_problem()) is not None:
+        if direct and (unsupported := await asyncio.to_thread(task_manager_sandbox.platform_problem)) is not None:
             task_manager_safety.record_refusal(task_manager_safety.Reason.SANDBOX_UNAVAILABLE, phase)
             raise Refused(RefuseReason.SANDBOX_UNAVAILABLE, unsupported)
+        # Before any other git command or the CLI: a link in the repository's git directory refuses the turn.
+        if direct and (refused := await task_manager_refs.ref_storage_refusal(self.task_id, reopened.work_dir,
+                                                                              phase=phase)) is not None:
+            raise refused
         self.project_id, self.allowed_domains = project["id"], ()
         if direct:
             try:
@@ -449,14 +454,17 @@ class TaskManagerAgent:
                     if agent is not self and agent.resident.started and agent.mode == "direct"]
 
         if direct:
+            unconfined = await task_manager_dirs.unconfined_places()
             # Filesystem calls run in a thread so a slow mount does not stall the pool's event loop.
             problem, checked = await asyncio.to_thread(
                 task_manager_dirs.inspect, task, reopened.work_dir, environment=launch.runtime.environment(launch),
-                runtime_root=self.pool.runtime_root, live=live_direct())
+                runtime_root=self.pool.runtime_root, live=live_direct(), unconfined=unconfined)
             if problem is not None:
                 task_manager_safety.record_refusal(task_manager_safety.Reason(problem.reason.value), phase)
                 raise Refused(RefuseReason(problem.reason.value), problem.text, problem.kind)
             self.work_dir = reopened.work_dir
+            # Recorded before any process of the session starts: from here on Looper's git there stays confined.
+            await git_confinement.record_direct(reopened.work_dir, project["id"], self.task_id)
         # Query newest summaries directly, so a long-lived task never gets its oldest activity as its brief.
         from ...db.connection import get_pool
         # Denial records are for the operator: the model's brief is unchanged by them.
@@ -478,6 +486,7 @@ class TaskManagerAgent:
             if direct:
                 self.read_deny = task_manager_sandbox.read_deny_paths(launch.runtime.environment(launch),
                                                                       self.pool.runtime_root, self.pool.config_file)
+                git_jail.add_session_denies(self.read_deny)  # Looper's git is denied what this session is
             return (launch.runtime.operator_resident_command(executable, cwd=reopened.work_dir, prompt_file=prompt_file,
                                                              launch=launch, settings_dir=root / "settings",
                                                              allowed_domains=self.allowed_domains,
@@ -514,6 +523,8 @@ class TaskManagerAgent:
                     await asyncio.to_thread(operator_mcp.reset_cwd, self._mcp_cwd())
                 launch = await configure()
                 command = command_for(launch)
+                if direct:  # kept: Looper's git stays denied what this session is, whatever the profile says later
+                    await git_confinement.record_denies(reopened.work_dir, project["id"], self.read_deny)
                 if direct:  # removed by ``_TaskResident.stop``, which every way a session ends goes through
                     try:
                         self.tmpdir = task_manager_tmpdir.create()
@@ -539,7 +550,8 @@ class TaskManagerAgent:
                     # from the path: a same-user writer swapping the path after this point is not detected (RFC 25.5).
                     lock, problem = await task_manager_dirs.admit_off_loop(
                         task, reopened.work_dir, self.task_id, environment=launch.runtime.environment(launch),
-                        runtime_root=self.pool.runtime_root, live=live_direct(), expected=checked)
+                        runtime_root=self.pool.runtime_root, live=live_direct(), expected=checked,
+                        unconfined=unconfined)
                     if problem is not None:
                         task_manager_safety.record_refusal(task_manager_safety.Reason(problem.reason.value), phase)
                         await self.resident.stop(kill=True)
@@ -632,7 +644,9 @@ class TaskManagerAgent:
         # unreachable in v1.
         # An in-place direct session writes the real checkout: record its branches and tags and settle the task branch
         # (a detached or moved HEAD refuses here, before the message is admitted).
-        refs_before, task_branch = ((await task_manager_refs.begin_turn(task, reopened.work_dir, sink=request.sink, phase="turn"))
+        ref_warnings: list = []  # what the git directory is only warned about, before and after the turn
+        refs_before, task_branch = ((await task_manager_refs.begin_turn(task, reopened.work_dir, sink=request.sink, phase="turn",
+                                                                       warnings=ref_warnings))
                                     if self.mode == "direct" and task.get("workspace_mode") != "worktree" else (None, ""))
         if not request.admitted.done():
             request.admitted.set_result(Submitted("started"))
@@ -767,10 +781,16 @@ class TaskManagerAgent:
             if self.session_id:
                 await agent_sessions.save_session(f"task-manager-{self.task_id}", self.session_id, self.totals.to_dict(),
                     runtime_type="claude-code", profile_id=launch.profile.id, provider_id=launch.profile.provider.id)
-            after = await _files(reopened.work_dir)
-            files = sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
+            # Again, before any git command reads what the turn left: while refused there is no summary or report.
+            linked = (await task_manager_refs.ref_storage_refusal(self.task_id, reopened.work_dir, phase="turn",
+                                                                  after_turn=True, message_id=request.message_id,
+                                                                  warnings=ref_warnings)
+                      if self.mode == "direct" else None)
+            after = {} if linked else await _files(reopened.work_dir)
+            files = [] if linked else sorted(name for name in before.keys() | after.keys()
+                                             if before.get(name) != after.get(name))
             commit, summary = None, {}
-            if written and task.get("workspace_mode") == "worktree" and self.mode == "direct":
+            if not linked and written and task.get("workspace_mode") == "worktree" and self.mode == "direct":
                 # A path that already had uncommitted changes when the turn began belongs to the user: it is never
                 # committed here, even when this turn edited it too.
                 own, theirs, unverified = await _own_paths(reopened.work_dir, files, before, after,
@@ -782,8 +802,9 @@ class TaskManagerAgent:
                 if own:
                     commit = await step_workspaces.commit_paths(Path(reopened.work_dir), own, self.links,
                         f"looper: task Manager turn of task {self.task_id}\n\nLooper-Task: {self.task_id}")
-            await request.sink.event(TaskManagerEvent.TURN_SUMMARY, {"files": files, "commit": commit, "mode": self.mode, **summary})
-            if refs_before is not None:
+            if not linked:
+                await request.sink.event(TaskManagerEvent.TURN_SUMMARY, {"files": files, "commit": commit, "mode": self.mode, **summary})
+            if not linked and refs_before is not None:
                 try:
                     await task_manager_refs.end_turn(task, reopened.work_dir, refs_before, task_branch, sink=request.sink,
                                                      message_id=request.message_id)
@@ -791,8 +812,12 @@ class TaskManagerAgent:
                     logger.warning("task Manager %s: ref report failed", self.task_id, exc_info=True)
                     await activity.insert_activity(task_id=self.task_id, kind="error",
                         summary=f"Ref report failed: {type(exc).__name__}: {exc}"[:300])
+        if linked:  # the reply stands; the turn ends as refused, with why
+            raise Refused(linked.reason, "\n\n".join(part for part in (text, str(linked)) if part))
         from . import task_manager_context
         await task_manager_context.maintain(self, request, reopened, launch, prompt, record_id)
+        if ref_warnings:
+            text = "\n\n".join(part for part in (text, task_manager_refs.ref_storage_warning(ref_warnings)) if part)
         await request.sink.final(text, outcome)
 
 

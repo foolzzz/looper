@@ -65,6 +65,8 @@ class Kind(StrEnum):
     CHANGED_AFTER_CHECK = "changed_after_check"
     NOT_A_DIRECTORY = "not_a_directory"
     IO_ERROR = "io_error"
+    VAULT = "vault"
+    LOOPER_CHECKOUT = "looper_checkout"
 
 
 @dataclass(frozen=True)
@@ -321,8 +323,38 @@ def _overlaps(place: Path, other: Path) -> bool:
     return _contains(place, other) or _contains(other, place)
 
 
+# A place Looper runs its own git in without the sandbox (hooks run there), so no direct session may write it.
+Unconfined = tuple[Kind, Path]
+_UNCONFINED = {Kind.VAULT: "the knowledge vault", Kind.LOOPER_CHECKOUT: "Looper's own checkout"}
+
+
+def looper_checkouts(package: Path | None = None) -> tuple[Unconfined, ...]:
+    """The checkout this Looper runs from (``service upgrade`` writes it), and, for a linked worktree, the
+    repository it belongs to. Nothing for an installed package."""
+    package = package or Path(__file__).resolve().parents[2]
+    dot_git = package / ".git"
+    if not dot_git.exists():
+        return ()
+    places = [package]
+    if dot_git.is_file():
+        try:
+            git_dir = package / dot_git.read_text().splitlines()[0].removeprefix("gitdir:").strip()
+            common = _realpath(git_dir / (git_dir / "commondir").read_text().splitlines()[0])
+            places.append(common.parent if common.name == ".git" else common)
+        except (OSError, UnicodeError, IndexError):
+            pass
+    return tuple((Kind.LOOPER_CHECKOUT, place) for place in places)
+
+
+async def unconfined_places() -> tuple[Unconfined, ...]:
+    """The knowledge vault (as configured, whether or not the setting still checks out) and Looper's checkout."""
+    from . import vault
+
+    return (*((Kind.VAULT, path) for path in await vault.configured_paths()), *looper_checkouts())
+
+
 def check(task: Mapping[str, Any], work_dir: str, *, environment: Mapping[str, str], runtime_root: Path,
-          live: Iterable[tuple[str, str]]) -> Problem | None:
+          live: Iterable[tuple[str, str]], unconfined: Iterable[Unconfined] = ()) -> Problem | None:
     """The first directory check that fails, or None when a direct session may use ``work_dir``."""
     if task["workspace_mode"] == "worktree":
         return Problem(
@@ -345,6 +377,12 @@ def check(task: Mapping[str, Any], work_dir: str, *, environment: Mapping[str, s
                 Reason.WORKSPACE_CONTAINS_TRUSTED_CONFIG, None,
                 f"{place} contains trusted configuration {entry}. "
                 f"Open the task on a repository that does not contain {entry}.")
+    for kind, entry in unconfined:
+        if _overlaps(place, _realpath(entry)):
+            return Problem(
+                Reason.WORKSPACE_CONTAINS_TRUSTED_CONFIG, kind,
+                f"{place} overlaps {_UNCONFINED[kind]} ({entry}), where Looper runs git outside the sandbox. "
+                "Use the background (orchestrated) mode for this task, or open it on another repository.")
     marker = _git_marker(place, strict=True)
     if marker == "link":
         return Problem(
@@ -402,12 +440,14 @@ def _os_problem(place: str, exc: OSError) -> Problem:
 
 
 def inspect(task: Mapping[str, Any], work_dir: str, *, environment: Mapping[str, str], runtime_root: Path,
-            live: Iterable[tuple[str, str]]) -> tuple[Problem | None, tuple[int, int] | None]:
+            live: Iterable[tuple[str, str]], unconfined: Iterable[Unconfined] = ()
+            ) -> tuple[Problem | None, tuple[int, int] | None]:
     """``check`` plus the directory identity it covered. An OS error is a typed refusal, never an exception."""
     live = tuple(live)
     try:
         before = _workspace_identity(_realpath(work_dir))
-        problem = check(task, work_dir, environment=environment, runtime_root=runtime_root, live=live)
+        problem = check(task, work_dir, environment=environment, runtime_root=runtime_root, live=live,
+                        unconfined=unconfined)
         after = _workspace_identity(_realpath(work_dir))
     except OSError as exc:
         return _os_problem(work_dir, exc), None
@@ -423,7 +463,8 @@ def inspect(task: Mapping[str, Any], work_dir: str, *, environment: Mapping[str,
 
 def admit(task: Mapping[str, Any], work_dir: str, task_id: str, *, environment: Mapping[str, str],
           runtime_root: Path, live: Iterable[tuple[str, str]],
-          expected: tuple[int, int]) -> tuple[DirectoryLock | None, Problem | None]:
+          expected: tuple[int, int], unconfined: Iterable[Unconfined] = ()
+          ) -> tuple[DirectoryLock | None, Problem | None]:
     """Take the lock, then prove the locked directory is the one that was checked, or refuse.
 
     The lock is released before a refusal is returned. Blocking calls: run this in a thread.
@@ -442,7 +483,8 @@ def admit(task: Mapping[str, Any], work_dir: str, task_id: str, *, environment: 
             problem = _unavailable(Kind.CHANGED_AFTER_CHECK, work_dir,
                                    "the directory was renamed or replaced after it was checked. Retry.")
         else:
-            problem = check(task, work_dir, environment=environment, runtime_root=runtime_root, live=live)
+            problem = check(task, work_dir, environment=environment, runtime_root=runtime_root, live=live,
+                            unconfined=unconfined)
     except OSError as exc:
         problem = _os_problem(work_dir, exc)
     except BaseException:

@@ -789,12 +789,15 @@ async def _run_agent_system_watched(
     from ..db import init_pool, ensure_schema, close_pool
 
     from . import chat_settings, links, operator_notes, persona, projects, scheduler_settings, waits
+    from . import git_confinement, git_jail
     from .runtimes import instructions
     host, port = ops.host, ops.port
     dashboard_url = links.dashboard_url(host=host, port=port, public_url=ops.public_url)
     operator_notes.configure_root(ops.operator_notes_root)
     projects.configure_root(ops.projects_root)
     instructions.configure_runtime_root(runtime_root)
+    git_jail.configure(runtime_root, ops.path, ops.projects_root)
+    git_confinement.serving()
     from .. import _PROCESS_STARTED_AT
     startup = _StartupSteps(_PROCESS_STARTED_AT)
     if ops.projects_root:
@@ -863,6 +866,9 @@ async def _run_agent_system_watched(
                 await session_tools_settings.load()
                 from . import task_conversations_settings
                 await task_conversations_settings.load()
+                await git_confinement.load()
+                await git_confinement.load_profile_denies(runtime_root, ops.path)
+                await git_confinement.report_unconfined()
                 await admission.initialize()
                 await persona.load()
                 from .channels import down_alert_settings
@@ -1030,7 +1036,7 @@ async def _run_agent_system_watched(
             drain = DrainState()  # A new control plane always starts serving; drain is never stored.
             admission.configure_drain(lambda: drain.draining)
             drain.add_waker(lambda: asyncio.create_task(admission.wake()))
-            scheduler = Scheduler(bus=bus, sender=registry.notify, dashboard_url=dashboard_url,
+            scheduler = Scheduler(bus=bus, sender=registry.notify_outcome, dashboard_url=dashboard_url,
                                   runtime_root=runtime_root, drain=drain, poster=registry.post,
                                   claude_bin=claude_bin, own_apps=own_bot_app_ids,
                                   message_backup=db_backup.message_backup_for(ops, runtime_root))

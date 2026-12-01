@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from looper.agents import operator_notes, project_move, projects as api
+from looper.agents import operator_notes, project_move, projects as api, step_workspaces
 from looper.db import projects, tasks
 from tests.db_support import DSN, dropped_tables, run_db
 
@@ -1200,3 +1200,75 @@ def test_schedule_gate_completing_during_barrier_waits_instead_of_failing(monkey
         assert "claimed input" in (await tasks.get_task(run["task_id"]))["requirement"]
 
     run_scheduled(check, monkeypatch, tmp_path)
+
+
+@pytest.mark.parametrize("link_old", [False, True])
+def test_a_recorded_repository_stays_confined_from_the_move_on(monkeypatch, tmp_path, link_old):
+    from looper.agents import git_confinement, task_conversations_settings
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    monkeypatch.setattr(git_confinement, "_roots", None)
+    monkeypatch.setattr(task_conversations_settings, "_manager_answers", False)
+
+    async def check(pool):
+        project = await _project(pool, old)
+        _git(old, "init", "-q")
+        (old / "subdir" / "nested").mkdir()
+        # As the upgrade leaves a row whose directory it could not look at: a path, no device and inode.
+        await pool.execute("INSERT INTO task_manager_direct_roots (work_dir, project_id, task_id) "
+                           "VALUES ($1, $2, 'past')", os.path.realpath(old), project["id"])
+        await pool.execute("INSERT INTO task_manager_direct_roots (work_dir, project_id, task_id) "
+                           "VALUES ($1, 'another', 'nested')", os.path.realpath(old / "subdir" / "nested"))
+        await git_confinement.load()
+        seen = []
+        update, git = projects.update_project, step_workspaces._git
+
+        async def updating(*args, **kwargs):  # right after the rename, before the move's transaction commits
+            await git_confinement.load()  # another session's record is read meanwhile: nothing is dropped
+            seen.append(("renamed", git_confinement.required(new),
+                         git_confinement.required(new / "subdir" / "nested")))
+            return await update(*args, **kwargs)
+
+        async def running(directory, *args, **kwargs):
+            if Path(directory).is_relative_to(new):
+                seen.append(("git", git_confinement.required(directory), True))
+            return await git(directory, *args, **kwargs)
+
+        monkeypatch.setattr(projects, "update_project", updating)
+        monkeypatch.setattr(step_workspaces, "_git", running)
+        await api.move_project_dir(project["id"], {"to": str(new), "link_old": link_old})
+        assert ("renamed", True, True) in seen and any(entry[0] == "git" for entry in seen)
+        assert all(first and second for _, first, second in seen), seen
+        rows = {(row["work_dir"], row["project_id"]): (row["device"], row["inode"])
+                for row in await pool.fetch("SELECT * FROM task_manager_direct_roots")}
+        for path, owner in ((new, project["id"]), (new / "subdir" / "nested", "another")):
+            found = os.stat(path)
+            assert rows[os.path.realpath(path), owner] == (found.st_dev, found.st_ino)
+        assert (os.path.realpath(tmp_path) + "/old", project["id"]) in rows  # nothing removes a row
+        assert git_confinement._moving == []
+        # After a restart, and after a rename outside Looper.
+        git_confinement.set_roots(None)
+        await git_confinement.load()
+        assert git_confinement.required(new)
+        renamed = tmp_path / "renamed"
+        new.rename(renamed)
+        assert git_confinement.required(renamed)
+
+    run_db(check, monkeypatch, timeout=60)
+
+
+def test_a_move_records_nothing_when_nothing_is_recorded(monkeypatch, tmp_path):
+    from looper.agents import git_confinement, task_conversations_settings
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    monkeypatch.setattr(git_confinement, "_roots", None)
+    monkeypatch.setattr(task_conversations_settings, "_manager_answers", False)
+
+    async def check(pool):
+        project = await _project(pool, old)
+        await git_confinement.load()
+        await api.move_project_dir(project["id"], {"to": str(new)})
+        assert await pool.fetchval("SELECT count(*) FROM task_manager_direct_roots") == 0
+        assert not git_confinement.required(new)
+
+    run_db(check, monkeypatch, timeout=60)

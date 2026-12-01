@@ -165,19 +165,21 @@ async def _running(pid: int, started: str) -> bool:
     return starts.get(pid) == started
 
 
-def _check_owner(record: KeeperRecord, run_dir: Path) -> None:
+def _reject_stale_owner(record: KeeperRecord, current: KeeperRecord | None) -> None:
+    """On the loop, after the state file has been read, with no further await."""
     if proc_tree.spawns_fenced():
         raise OSError("the control plane is fenced")
-    current = KeeperRecord.read(run_dir / STATE)
     if (current is not None and record.controller_epoch is not None and current.controller_epoch is not None
             and current.controller_epoch > record.controller_epoch):
         raise OSError("a newer control plane holds the keeper")
 
 
 async def _signal_keeper(record: KeeperRecord, sig: signal.Signals, run_dir: Path) -> None:
-    # Recheck ownership and identity after the await, immediately before each signal.
+    # Read the state file off the loop, then recheck the fence and epoch on the loop
+    # immediately before the signal. Nothing is awaited between that check and the signal.
     if await _running(record.keeper_pid, record.keeper_started):
-        _check_owner(record, run_dir)
+        current = await asyncio.to_thread(KeeperRecord.read, run_dir / STATE)
+        _reject_stale_owner(record, current)
         try:
             os.kill(record.keeper_pid, sig)
         except ProcessLookupError:
@@ -199,7 +201,8 @@ async def end_keeper(record: KeeperRecord, run_dir: Path) -> None:
 async def _end_child(record: KeeperRecord, run_dir: Path) -> None:
     if record.child_pid is not None and record.child_started is not None:
         if await _running(record.child_pid, record.child_started):
-            _check_owner(record, run_dir)
+            current = await asyncio.to_thread(KeeperRecord.read, run_dir / STATE)
+            _reject_stale_owner(record, current)
             await proc_tree.end_orphan(record.child_pid, record.child_started, label=f"kept run {run_dir.name}")
 
 
@@ -276,11 +279,13 @@ async def scan_at_start(runtime_root: Path, *, epoch: int | None = None,
     runs = runtime_root / RUNS_DIR
     if not runs.exists():
         return scan
-    records = {path: KeeperRecord.read(path / STATE, diagnose=True)
-               for path in sorted(runs.iterdir()) if path.is_dir() and path.name not in reserved_runs}
+    records = {}
+    for path in sorted(runs.iterdir()):
+        if path.is_dir() and path.name not in reserved_runs:
+            records[path] = await asyncio.to_thread(KeeperRecord.read, path / STATE, diagnose=True)
     bad_files = {path for path, record in records.items() if record is None}
     for path in bad_files:
-        records[path] = _recover(path, runtime_root / proc_tree.RECORDS_DIR)
+        records[path] = await asyncio.to_thread(_recover, path, runtime_root / proc_tree.RECORDS_DIR)
     # Finish the whole liveness preflight before ending keepers or deleting any directory.
     # Six 5-second ps timeouts plus backoff take at most about a minute.
     for attempt in range(1, 7):
@@ -293,7 +298,10 @@ async def scan_at_start(runtime_root: Path, *, epoch: int | None = None,
             if attempt == 6:
                 raise OSError(f"cannot read keeper start times after {attempt} tries") from exc
             await asyncio.sleep(2 ** (attempt - 1))
-    manifests = {path: read_json(path / MANIFEST) for path in records} if epoch is not None else {}
+    manifests = {}
+    if epoch is not None:
+        for path in records:
+            manifests[path] = await asyncio.to_thread(read_json, path / MANIFEST)
     holds = await plans.run_holds([path.name for path in records], pool=pool) if epoch is not None else {}
     ids = [data["record_id"] for data in manifests.values()
            if data is not None and type(data.get("record_id")) is int]
@@ -313,8 +321,9 @@ async def scan_at_start(runtime_root: Path, *, epoch: int | None = None,
             hold = holds.get(path.name)
             if hold is not None and hold["task_id"] not in resumable:
                 hold = None
-            reason = _candidate_reason(path, record, alive[path.name], epoch, manifests[path], hold, running)
-            grant = read_json(path / GRANT)
+            reason = await asyncio.to_thread(
+                _candidate_reason, path, record, alive[path.name], epoch, manifests[path], hold, running)
+            grant = await asyncio.to_thread(read_json, path / GRANT)
             if reason is None and (manifests[path].get("room_seat") or (path / GRANT).exists()):
                 from .ops.room import validate_grant
 

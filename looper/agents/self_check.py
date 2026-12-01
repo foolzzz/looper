@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .. import child_env
 from ..ops_config import OpsConfig
-from . import db_backup
+from . import db_backup, git_confinement
 from .log_redaction import redact_diagnostic
 
 if TYPE_CHECKING:
@@ -809,7 +809,9 @@ class _DatabaseFacts:
     worktree_projects: list[dict[str, Any]] | None = None
 
 
-async def _database_facts(dsn: str) -> _DatabaseFacts:
+async def _database_facts(dsn: str, command: OpsConfig | None = None) -> _DatabaseFacts:
+    """``command``: the ops settings of a command that goes on to run git in the projects, so what confines that git is
+    read with them (``git_confinement.load_for_command``). None inside ``looper serve``, which reads its own."""
     import asyncpg
 
     from ..db.connection import RegistrySchemaVersionError, schema_change_pending
@@ -850,6 +852,8 @@ async def _database_facts(dsn: str) -> _DatabaseFacts:
         except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
             # Empty databases and baselines awaiting the launcher upgrade have no TTADK rows.
             ttadk_runtimes = []
+        if command is not None:
+            await git_confinement.load_for_command(command, conn)
         try:
             worktrees: list[dict[str, Any]] | None = await worktree_projects(pool=conn)
         except asyncpg.UndefinedTableError:
@@ -873,11 +877,12 @@ async def _database_facts(dsn: str) -> _DatabaseFacts:
         await conn.close()
 
 
-async def run_checks(ops: OpsConfig, *, claude_bin: str = "claude") -> list[Check]:
+async def run_checks(ops: OpsConfig, *, claude_bin: str = "claude", command: bool = False) -> list[Check]:
     """Every check with the ops settings ``ops``, reading only what it can: the channel settings and the schema state
-    need the database."""
+    need the database. ``command``: the checks run for ``looper doctor``, not inside ``looper serve``."""
     database = await check_database(ops.database_url)
-    facts = await _database_facts(ops.database_url) if database.status == OK else _DatabaseFacts()
+    facts = (await _database_facts(ops.database_url, ops if command else None) if database.status == OK
+             else _DatabaseFacts())
     if facts.schema_error:
         database = Check("database", "PostgreSQL", FAIL, facts.schema_error)
     from .runtimes import coco_login, cursor_login, grok_login
@@ -929,6 +934,6 @@ def doctor(ops: OpsConfig, claude_bin: str = "claude") -> int:
     when one failed."""
     from .service import doctor_check
 
-    checks = [*asyncio.run(run_checks(ops, claude_bin=claude_bin)), doctor_check()]
+    checks = [*asyncio.run(run_checks(ops, claude_bin=claude_bin, command=True)), doctor_check()]
     print(format_checks(checks))
     return 1 if any(check.status == FAIL for check in checks) else 0

@@ -189,6 +189,15 @@ def _managed_hooks(settings: AgentSettings) -> Any:
     return adapter.managed_hooks() if adapter is not None else None
 
 
+async def _read_managed_hooks(settings: AgentSettings) -> Any:
+    """The runtime's managed hooks, read off the event-loop thread on every call.
+
+    The file is an administrator policy that can change between launches, so this is not a copy taken at startup
+    (that copy would also block startup, which the loop watchdog observes before the first await).
+    """
+    return await asyncio.to_thread(_managed_hooks, settings)
+
+
 def _managed_refusal(hooks: Any) -> str:
     named = ", ".join(hooks.events) if hooks.events else "unreadable"
     return (f"the machine's managed hooks ({named}, {hooks.source}) would see the messages, and "
@@ -198,7 +207,7 @@ def _managed_refusal(hooks: Any) -> str:
 async def settings_view() -> dict[str, Any]:
     """The processor's system setting and the managed hooks its runtime (outside any project) has now."""
     settings = await load_agent_settings(AgentType.PROCESSOR, wait=False)
-    hooks = _managed_hooks(settings)
+    hooks = await _read_managed_hooks(settings)
     return {"refuse_with_managed_hooks": await _refuses_managed_hooks(),
             "managed_hooks": hooks.view() if hooks is not None else None}
 
@@ -325,7 +334,7 @@ async def chosen_profile(project_id: str | None = None, schedule_id: str | None 
     _check_role(role)
     settings = await load_agent_settings(role, project_id, schedule_id=schedule_id, wait=wait)
     view = settings.view()["profile"]
-    hooks = _managed_hooks(settings)
+    hooks = await _read_managed_hooks(settings)
     problem = _problem(settings, role) or (
         _managed_refusal(hooks) if hooks is not None and await _refuses_managed_hooks() else None)
     return {**view["value"], "source": view["source"], "managed_hooks": hooks.view() if hooks is not None else None,
@@ -337,7 +346,7 @@ async def run_facts(project_id: str | None, schedule_id: str | None, *,
     """``profile_facts`` of the settings a run (of the processor, or ``role``) would launch with now."""
     _check_role(role)
     settings = await load_agent_settings(role, project_id, schedule_id=schedule_id, wait=False)
-    hooks = _managed_hooks(settings)
+    hooks = await _read_managed_hooks(settings)
     return profile_facts(settings, hooks.view() if hooks is not None else None)
 
 
@@ -406,7 +415,7 @@ async def run(*, owner: str, instructions: str, input_text: str, input_ref: Mapp
     settings = await load_agent_settings(role, project_id, schedule_id=schedule_id)
     config = await _role(role)
     deadline = started + timeout_s
-    prepared = _RetryPrepared(settings, config, _managed_hooks(settings), await untrusted.enabled(), deadline, _QuotaWait())
+    prepared = _RetryPrepared(settings, config, await _read_managed_hooks(settings), await untrusted.enabled(), deadline, _QuotaWait())
     total: float | None = 0.0
     attempts = 0
     last: ProcessorRun | None = None
@@ -477,7 +486,7 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
     if problem := _problem(settings, role):
         return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=problem,
                             engine_failure=failures.Failure(failures.FailureCause.PROFILE) if _prepared else None)
-    hooks = _prepared.hooks if _prepared is not None else _managed_hooks(settings)
+    hooks = _prepared.hooks if _prepared is not None else await _read_managed_hooks(settings)
     if hooks is not None and await _refuses_managed_hooks():
         return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=_managed_refusal(hooks))
     facts = profile_facts(settings, hooks.view() if hooks is not None else None)

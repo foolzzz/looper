@@ -17,7 +17,7 @@ import asyncpg
 from ..db import connection, projects as db_projects
 from ..db.directories import refresh_project_directories
 from ..db.tasks import ACTIVE_STATUSES
-from . import operator_notes, projects, step_workspaces
+from . import git_confinement, operator_notes, projects, step_workspaces
 from .project_execution import ProjectExecution
 
 logger = logging.getLogger(__name__)
@@ -361,6 +361,7 @@ async def move(project_id: str, data: Mapping[str, Any], *, expected_move_versio
             committed = True
 
         change = None
+        held: tuple[git_confinement.Root, ...] = ()
         async with quiesce_project(project_id, kind=ProjectQuiescence.MOVE):
             try:
                 async with connection.transaction(on_commit=mark_committed) as conn:
@@ -408,6 +409,8 @@ async def move(project_id: str, data: Mapping[str, Any], *, expected_move_versio
                                       for row in task_worktrees]
                     worktrees = [{"repo_dir": moved(row["repo_dir"]), "path": moved(row["path"])} for row in worktrees]
                     schedule_paths = {row["id"]: moved(row["work_dir"]) for row in change.schedules}
+                    # Before the rename: from it on, Looper's git must find the record at the new path.
+                    held = await git_confinement.record_move(source, change.new, conn)
                     # Database checks above yield; a destination may appear while they run.
                     if os.path.lexists(change.new):
                         raise projects.RequestError(projects.HTTP_409,
@@ -432,6 +435,7 @@ async def move(project_id: str, data: Mapping[str, Any], *, expected_move_versio
                     activity_seq = await db_projects.record_directory_move(project_id, change.old, change.new, pool=conn)
                     updated = projects.project_view(await db_projects.get_project(project_id, pool=conn))
             except BaseException as exc:
+                git_confinement.move_ended(held)
                 if committed:
                     # Pool release can be cancelled after COMMIT. Never undo durable paths.
                     if change.link_old:
@@ -452,6 +456,8 @@ async def move(project_id: str, data: Mapping[str, Any], *, expected_move_versio
                 if isinstance(exc, (asyncpg.LockNotAvailableError, asyncpg.DeadlockDetectedError)):
                     raise projects.RequestError(projects.HTTP_409, "project execution state is changing; retry the move") from None
                 raise
+        await git_confinement.reload()  # the project's registered directory is the new one now
+        git_confinement.move_ended(held)
         repairs = await _repair(change, worktrees, source, repositories)
         if old_key is not None:
             notes = await asyncio.to_thread(_move_notes, root, old_key, change.new)

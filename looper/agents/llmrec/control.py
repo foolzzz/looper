@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import secrets
 import signal
+import ssl
 import sys
 import threading
 import time
@@ -69,6 +70,25 @@ def _load_code_hash() -> str:
 async def _server_code_hash() -> str:
     # at_start warms this before serving; standalone controllers also stay off the loop.
     return _code_hash if _code_hash is not None else await asyncio.to_thread(_load_code_hash)
+
+
+_verify_context: ssl.SSLContext | None = None
+_verify_lock = threading.Lock()
+
+
+def _load_verify_context() -> ssl.SSLContext:
+    global _verify_context
+    # Same store as AsyncClient(trust_env=False): certifi, not SSL_CERT_FILE.
+    with _verify_lock:
+        if _verify_context is None:
+            _verify_context = httpx.create_ssl_context(trust_env=False)
+        return _verify_context
+
+
+async def _health_verify_context() -> ssl.SSLContext:
+    if _verify_context is not None:
+        return _verify_context
+    return await asyncio.to_thread(_load_verify_context)
 
 
 def _now() -> str:
@@ -196,7 +216,8 @@ class ProxyControl:
             self._failed_health = None
         if await self._running(state):
             try:
-                async with httpx.AsyncClient(trust_env=False, timeout=2) as client:
+                verify = await _health_verify_context()
+                async with httpx.AsyncClient(trust_env=False, timeout=2, verify=verify) as client:
                     response = await client.get(f"http://127.0.0.1:{state['port']}/llmrec/health")
                     if response.status_code not in (200, 503):
                         response.raise_for_status()
@@ -615,7 +636,8 @@ class ProxyControl:
         if state is None:
             return None
         try:
-            async with httpx.AsyncClient(trust_env=False, timeout=2) as client:
+            verify = await _health_verify_context()
+            async with httpx.AsyncClient(trust_env=False, timeout=2, verify=verify) as client:
                 response = await client.get(
                     f"http://127.0.0.1:{state['port']}/llmrec/cache-usage/{route_id}/{record_id}")
                 response.raise_for_status()
