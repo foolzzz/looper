@@ -10262,13 +10262,20 @@ file of the current user with mode 0600, and reads through that same
 descriptor. An unsafe
 directory or file refuses startup with a repair message; permissions are never
 changed automatically. Operator requests send that
-token as `Authorization: Bearer <token>` or the cookie `looper_operator_<port>`,
-or send a valid password session cookie.
-A dashboard page load signs the browser in when `Sec-Fetch-Mode: navigate` and
-`Sec-Fetch-Dest: document`, both the TCP peer and `Host` are loopback, and neither
-`Forwarded` nor `X-Forwarded-For` is present. This token cookie has `Path=/`,
-`HttpOnly` and `SameSite=Strict`, without `Max-Age`, `Expires` or `Secure`;
-pages use `Cache-Control: no-store`, other files keep their public cache. Every dashboard page and asset also sends
+token as `Authorization: Bearer <token>`; a browser sends a session cookie instead. The token is never a cookie:
+a `looper_operator_<port>` cookie is not accepted, and a login page or sign-in that receives one expires it.
+A page load without a session gets the login page, from this machine too.
+On the server's machine `looper dashboard [--print] [--runtime-root DIR]` signs a browser in. It reads the live
+server's address and the private token file, and asks `POST /api/sign_in_link` for a link. That route answers only the
+operator token as a Bearer credential (not a session) on a direct request: loopback TCP peer and `Host`, neither
+`Forwarded` nor `X-Forwarded-For` (403 otherwise). It returns `{"path": "/login?code=<code>", "expires_in": 60}`.
+The code is random, held in memory as a digest, works once, expires after 60 seconds, and at most 20 are
+outstanding. `GET /login?code=` redeems it on a direct request only: it sets the session cookie below (without
+`Secure`, since this address is http) and answers a page that moves on to `/`. A used, expired or unknown code,
+or a forwarded request, gets the login page with 401; a browser that already has a session is redirected to `/`.
+The command opens the browser on a mode-0600 page in the runtime root (`dashboard-sign-in.html`) that holds the
+link, so the code is not on a command line; `--print` prints the link instead. The command is refused inside an
+agent run. pages use `Cache-Control: no-store`, other files keep their public cache. Every dashboard page and asset also sends
 `Referrer-Policy: same-origin` (the Sign out form's POST must carry an `Origin`) and a Content-Security-Policy
 (`DASHBOARD_HEADERS`) that allows only same-origin scripts, styles, fonts, images (plus `data:` and `blob:`) and
 connections, so agent text cannot make the browser fetch a remote URL. In agent replies, Markdown images render as links
@@ -10290,12 +10297,10 @@ for a wrong user name and compares both user and hash with `hmac.compare_digest`
 The server caches the record by the file's inode, size, `mtime_ns`, mode and uid,
 re-reading it safely only when those change.
 
-A dashboard page request without a token cookie, valid session or local
-auto-login gets a self-contained, script-free login page (200); assets stay
-public. `GET /login` shows the same form, or redirects signed-in and locally
-auto-signed-in browsers to `/` (303). Without a password it shows no form and
-asks the operator to run `looper auth set-password` on the server's machine
-or open the dashboard there. `POST /login` accepts at most 4096 bytes of
+A dashboard page request without a valid session (or the operator Bearer token) gets a self-contained,
+script-free login page (200); assets stay public. `GET /login` shows the same page, or redirects a signed-in
+browser to `/` (303). The page names `looper dashboard`; without a password it shows no form and also names
+`looper auth set-password`. `POST /login` accepts at most 4096 bytes of
 `application/x-www-form-urlencoded` fields `username` and `password`; larger
 bodies get 413. It and `POST /logout` require an `Origin` whose netloc equals
 `Host` and whose scheme is `https` when `dashboard_url` starts with `https://`,
@@ -10305,9 +10310,10 @@ bodies get 413. It and `POST /logout` require an `Origin` whose netloc equals
 with a server-log pointer. Success redirects to `/` (303) with
 `looper_session_<port>=<id>; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800`;
 `Secure` is added only when `dashboard_url` starts with `https://`.
-The random session ID is not the token. Sessions last 7 days in memory, at most
-100 (expired first, then oldest removed); setting or clearing the password,
-or restarting the server, ends them. `POST /logout` ends the presented session,
+The random session ID is not the token. Password and sign-in link sessions share this cookie and store.
+Sessions last 7 days in memory, at most 100 (expired first, then oldest removed); restarting the server ends them,
+and so does setting or clearing the password through the API (a password file changed on disk ends the password
+sessions). `POST /logout` ends the presented session,
 clears both cookies with `Max-Age=0`, and redirects to `/login` (303).
 Other methods on these paths get 405.
 
@@ -10325,8 +10331,9 @@ Every login page and every `/login` or `/logout` response uses
 a browser sends `Origin: null` with the form's POST, which the same-origin
 check refuses) and
 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'`.
-There are no sign-in links or one-time codes; `code` and `token` query
-parameters are ignored. Without a password only local auto-login is available.
+`code` and `token` query parameters sign nothing in anywhere but `code` on
+`GET /login`. Without a password only the sign-in link is available. A direct request's `POST /logout` also
+accepts an `http` `Origin` when `dashboard_url` is https.
 
 `looper service` reads the file of the unit's `--runtime-root`, and the eval
 runner that of the server it starts; both send the Bearer token. A missing or
