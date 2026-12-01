@@ -181,6 +181,7 @@ def test_off_a_marked_task_is_not_started_in_the_turn_that_created_it(
 
     async def test(pool: Any) -> None:
         from looper.agents.ops import Turn
+        from looper.agents.ops.tasks import START_QUESTION
         from looper.agents.turn_context import SpeakerKind
 
         await _project(pool)
@@ -198,7 +199,7 @@ def test_off_a_marked_task_is_not_started_in_the_turn_that_created_it(
         assert refused["not_started"]["reason"] == "untrusted_inputs", refused
         assert _starts(bus) == []
         assert await pool.fetchval("SELECT status FROM tasks WHERE id = $1", task_id) == tasks.READY
-        assert turn.blocks[-1].endswith("现在开始吗？"), turn.blocks
+        assert turn.blocks[-1].endswith(f"\n\n{START_QUESTION}"), turn.blocks
 
         turn = Turn(channel="web", chat="chat-now", message_id="m-2", speaker=SpeakerKind.OPERATOR)
         ops.begin_turn(turn, binding="b-2")
