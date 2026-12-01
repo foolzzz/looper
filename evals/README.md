@@ -417,7 +417,10 @@ last has a default in `run`, `dialogs`, `resident-profile` and the operator-logi
   with two sessions needs `2 x (cap + allowance)` free beside what is already spent.
 - **Only a process's own evidence releases its reservation**: a final `result` with its `total_cost_usd`, no input
   written to it and no turn event after that result, then its exit (an exit other than 0 settles at the cost plus one
-  allowance). A case's verdict never does: its settlement is what it recorded plus the reservation of every process
+  allowance). Every launch follows that rule. When the reservation stays open, the launch records why: the type names
+  of the stream events after the last result, whether any input was written after that result, and the exit code or
+  signal. The record has no message text. A case's verdict never releases a reservation: its settlement is what it recorded plus the
+  reservation of every process
   without that evidence, running or killed, and an interrupted or errored case also keeps what it held. So a killed
   process lowers what is left by `cap + allowance`. To leave sessions idle when they are stopped, a run on a ledger
   waits up to 120 seconds for the running turns before it stops its server, and reads the spend after the stop.
@@ -1965,6 +1968,8 @@ only. Merge a measured subset into the corresponding baseline or refresh the ful
 Add `--turn-context` to enable per-turn context through `turn_context_settings.update`
 on each disposable server and read its timezone through `turn_context_settings.get`;
 the default leaves that switch off. The result records the selected switch.
+Add `--stable-context` to turn `manager.stable_context` on in the run's disposable
+database before the first message; the result records this choice.
 Add `--lanes` to enable Manager lanes through `manager_lanes.update` only in each
 disposable server; the result records this choice. The serial conversations do not
 exercise preemption. A `lane_preempt_completion` case needs a concurrent harness
