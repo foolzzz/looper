@@ -4907,6 +4907,22 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   root and denied paths. A database `serve` has not upgraded to the record table
   has no record. No other command (`loopercli`, `looper mcp-server`,
   `looper service`, the hooks, the keeper) runs the helper.
+- **Repositories inside Looper's own locations.** The runtime root and
+  `~/.looper` are on the read deny list, so before a confined command or its
+  probes start, Looper reads the repository's own pointers and lets git read
+  that repository, and nothing else of the location: the checkout and, for a
+  linked worktree, the common git directory, which counts only when the
+  worktree's entry in it points back at the checkout's `.git`; for a
+  submodule, its git directory inside the enclosing checkout's git directory.
+  A `.git` or back pointer that is a symbolic link counts for nothing. Such a
+  directory must be strictly inside the runtime root or `~/.looper`, or in the
+  projects root: neither location itself, nor a directory under another denied
+  path inside one, is opened, and a denied path inside the repository stays
+  denied. A directory there that is in no repository is not opened either; a
+  new task in it runs in place. (Up to v2.15.49, with a command confined, a
+  task of a repository in the runtime root, the projects root included, could
+  not finish its worktree, and creating a task in such a directory outside git
+  was refused.)
 - **What a confined command may do.** It reads everything except the direct
   session's read deny list (the server's, every Agent Profile's provider and
   settings-layer environment as read at start, and what every recorded
@@ -5054,7 +5070,8 @@ the design is the [task workspaces RFC](rfcs/task-workspaces-v0.zh-CN.md)):
   worktree, keeping the branch (409, and nothing deleted, when they cannot be
   committed). Starting over keeps the worktree and the branch. At startup the
   server finishes the worktrees of completed tasks and removes directories no
-  task has, committing what they hold on their branch first.
+  task has, committing what they hold on their branch first; a task worktree
+  that cannot be finished is logged and left, and the others still are.
 - **Warnings, never refusals** (`check`): `GET /api/workspaces/check` and the
   create answers (`workspace`) say what the task will run in (its repository,
   branch and base) and warn when a worktree (asked for, or the project's
