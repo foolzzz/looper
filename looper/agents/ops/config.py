@@ -13,6 +13,7 @@ enters it on the dashboard.
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from collections.abc import Awaitable, Iterable, Mapping, Sequence
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from ...db import llm_records as db_llm_records, projects as db_projects, managers as db_managers
+from ...db.tasks import UntrustedInput
 from .. import catalog, profile_registry, projects, task_provenance
 from ..agent_settings import SettingsError, SettingsNotFound
 from ..model_names import MODEL_NAME_SCHEMA
@@ -34,6 +36,7 @@ from ..tiers.journal import clip
 from . import Call, ErrorCode, OpError, Risk, Tool, check_arguments
 from .tasks import _TASK_ID, _request_error, _task, _task_argument
 
+logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 # How many of a project's tasks looper_costs lists, most first.
@@ -144,8 +147,19 @@ def _model_project(view: Mapping[str, Any]) -> dict[str, Any]:
 async def _projects(call: Call) -> dict[str, Any]:
     answer = await _project_action(call)
     if isinstance(answer.get("project"), Mapping):
+        await _note_marked(call, (answer["project"].get("background"),))
         return {**answer, "project": _model_project(answer["project"])}
     return answer
+
+
+async def _note_marked(call: Call, texts: Sequence[str | None]) -> None:
+    """The answer shows these stored prompt texts: what went into them counts as read by the turn."""
+    try:
+        sources: Sequence[str] = await task_provenance.prompt_marks(texts)
+    except Exception:
+        logger.warning("cannot read what went into the texts this answer shows", exc_info=True)
+        sources = (UntrustedInput.UNKNOWN.value,)
+    call.turn.untrusted.update(sources)
 
 
 async def _project_action(call: Call) -> dict[str, Any]:
@@ -153,6 +167,7 @@ async def _project_action(call: Call) -> dict[str, Any]:
     f = call.scope.tasks
     if action == "list":
         listed = await projects.list_projects(manager_id=f.manager_id, project_ids=f.project_ids)
+        await _note_marked(call, [p["background"] for p in listed["projects"]])
         return {"projects": [_project_listed(p) for p in listed["projects"]],
                 **({"projects_root": listed["projects_root"]} if listed["projects_root"] else {})}
     if action == "create":

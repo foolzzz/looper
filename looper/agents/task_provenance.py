@@ -2,8 +2,10 @@
 marks it.
 
 A prompt text that goes into later tasks (a project's background, an Agent Profile's custom prompt, a settings
-layer's harness prompt or boundaries) is written inside ``write_prompt``, which keeps the marks with the text; a task
-takes them (``mark_prompt_inputs``) when it is created or started. A text stored without marks has none.
+layer's harness prompt or boundaries) is written inside ``write_prompt``, which keeps the marks with the text. A text
+stored without marks has none. A task takes them when it is created or started (``mark_prompt_inputs``), and again
+where a text is used: each Planner turn, Worker or Reviewer run and helper run of the task marks it with the texts it
+composes (``mark_used_prompts``). A Manager session whose prompt has such a text counts it as a read (``prompt_marks``).
 
 Every write a model asks for runs inside ``write`` with the ``Provenance`` of its call: the kinds of content from
 elsewhere (``db.tasks.UntrustedInput``) its turn and session read. A write whose reads nobody computed (None) is
@@ -43,6 +45,7 @@ class Read:
 Provenance = Read | Direct | None  # None: not computed
 
 logger = logging.getLogger(__name__)
+FALLBACK_HOPS = 3  # how many fallback Agent Profiles a run walks at most
 _writing: ContextVar[bool] = ContextVar("task_provenance_writing", default=False)
 T = TypeVar("T")
 
@@ -122,10 +125,25 @@ async def taken_inputs(task_id: str) -> tuple[str, ...]:
     return () if db is None else await db_tasks.untrusted_inputs(task_id, pool=db)
 
 
+async def prompt_marks(texts: Sequence[str | None], *, pool: Any = None) -> tuple[str, ...]:
+    """The outside content stored with any of these prompt texts."""
+    hashes = [_text_key(text) for text in texts if (text or "").strip()]
+    db = (pool or _database()) if hashes else None
+    return () if db is None else await db_tasks.prompt_untrusted_inputs(hashes, pool=db)
+
+
+async def mark_used_prompts(task_id: str, texts: Sequence[str | None]) -> None:
+    """Mark the task with what went into the prompt texts one of its runs is about to get. Called with the very
+    strings the run composes, before it starts; raises when it cannot, and the run does not start."""
+    db = _database()
+    for source in await prompt_marks(texts, pool=db):
+        await db_tasks.mark_untrusted(task_id, source, pool=db)
+
+
 async def mark_prompt_inputs(task_id: str, project_id: str, *, pool: Any = None) -> None:
     """Mark the task with what went into the stored prompt texts its Planner, Workers and Reviewers get as its
     settings resolve now: its project's background, their harness prompts and boundaries, and the custom prompts of
-    their Agent Profiles, those of its own roles and each one's fallback."""
+    their Agent Profiles, those of its own roles and every fallback a run can walk to (``FALLBACK_HOPS``)."""
     from ..db import agent_setting_layers
     from .agent_settings import TASK_ROLES, index_layers, resolve
 
@@ -137,11 +155,13 @@ async def mark_prompt_inputs(task_id: str, project_id: str, *, pool: Any = None)
     texts = [await db.fetchval("SELECT background FROM projects WHERE id = $1", project_id)]
     texts += [text for one in settings for text in (one.harness.text, one.boundaries.text)]
     profiles = await db.fetch(
-        "WITH chosen AS (SELECT id, fallback_profile_id FROM agent_profiles WHERE id = ANY($1::text[]) "
-        "OR id IN (SELECT profile_id FROM task_roles WHERE task_id = $2)) "
-        "SELECT custom_prompt FROM agent_profiles WHERE id IN (SELECT id FROM chosen "
-        "UNION SELECT fallback_profile_id FROM chosen)", [one.profile.id for one in settings], task_id)
+        "WITH RECURSIVE chosen (id, hop) AS ("
+        "SELECT id, 0 FROM agent_profiles WHERE id = ANY($1::text[]) "
+        "OR id IN (SELECT profile_id FROM task_roles WHERE task_id = $2) "
+        "UNION SELECT p.fallback_profile_id, c.hop + 1 FROM chosen c JOIN agent_profiles p ON p.id = c.id "
+        "WHERE p.fallback_profile_id IS NOT NULL AND c.hop < $3) "
+        "SELECT custom_prompt FROM agent_profiles WHERE id IN (SELECT id FROM chosen)",
+        [one.profile.id for one in settings], task_id, FALLBACK_HOPS)
     texts += [row["custom_prompt"] for row in profiles]
-    hashes = [_text_key(text) for text in texts if (text or "").strip()]
-    for source in await db_tasks.prompt_untrusted_inputs(hashes, pool=db):
+    for source in await prompt_marks(texts, pool=db):
         await db_tasks.mark_untrusted(task_id, source, pool=db)

@@ -384,6 +384,7 @@ class TaskRouter:
                 continue
             task = Task.from_row(task_id, row)
             self._tasks[task_id] = task
+            await self._mark_recovered(task)
             envelope = MessageEnvelope.create(
                 source=TASK_ROUTER_ADDRESS,
                 target=TASK_ROUTER_ADDRESS,
@@ -409,6 +410,7 @@ class TaskRouter:
                 continue
             task = Task.from_row(task_id, row)
             self._tasks[task_id] = task
+            await self._mark_recovered(task)
             carry_on = bool(saved and saved.get("steps"))
             await self._start(task, MessageEnvelope.create(
                 source=TASK_ROUTER_ADDRESS,
@@ -421,6 +423,14 @@ class TaskRouter:
                 correlation_id=task.correlation_id,
                 metadata={"origin_channel_id": task.origin_channel_id},
             ))
+
+    async def _mark_recovered(self, task: Task) -> None:
+        """A task taken up again takes the stored prompt texts' marks as a start does. A failure only logs: each of
+        its Planner turns and runs marks what it composes, and does not start when it cannot."""
+        try:
+            await task_provenance.mark_prompt_inputs(task.task_id, task.project_id)
+        except Exception:
+            logger.warning("cannot record what went into the prompts of task %s", task.task_id, exc_info=True)
 
     async def _handle_task_request(self, envelope: MessageEnvelope) -> None:
         """Create the requested task ready, without a Planner; it runs once a user starts it (``TASK_START``)."""
