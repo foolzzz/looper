@@ -6732,8 +6732,13 @@ tools that would change one of them answers `needs_confirmation` and writes noth
 - **Only a change asks.** The new value is normalized as it would be stored and compared with the current one. A call
   that leaves these texts as they are, and any call in a turn without a mark, runs as before.
 - **What the user is shown:** the marks, each changed field with its project, profile or layer, the old and new
-  length, and the first 200 characters of the new text as quoted lines, with keys and tokens masked and @ markup and
-  control characters removed; for a project or profile, also the names of the call's other arguments. The confirmed
+  length, and the change itself: a few characters of the unchanged text before the first difference, then the text
+  from there to the last difference as it was and as it will be (an ending both share that is shorter than 8
+  characters counts as changed). A part longer than 400 characters shows its first and last 200 and says how many are
+  hidden between them, so separate edits far apart can fall in the hidden middle. The texts are quoted lines in code
+  blocks, which no channel renders as Markdown (runs of three or more backticks are shown as `ˋ`), with keys and
+  tokens masked and @ markup and control characters removed; a change only in what is masked or removed is said to
+  show no difference. For a project or profile the names of the call's other arguments are listed too. The confirmed
   call is bound to that project or profile by id, and runs with the arguments as asked.
 - The dashboard, `loopercli` and `/api/v1` writes are not affected. Where a stored text came from is not recorded.
 

@@ -14,11 +14,13 @@ from typing import Any
 
 import pytest
 
+from looper.agents import card_actions
 from looper.agents import profile_registry as registry
 from looper.agents.bus import MessageBus
 from looper.agents.message import MessageEnvelope, MessageType, channel_address, manager_address
 from looper.agents.ops import Turn
 from looper.agents.ops import leads as ops_leads
+from looper.agents.ops import prompt_fields
 from looper.agents.ops.service import MANAGER_TOOLS, ManagerOps, Platform
 from looper.db import agent_sessions
 from tests.db_support import DSN, run_db
@@ -297,7 +299,8 @@ def test_the_user_is_shown_a_masked_quoted_beginning(monkeypatch: pytest.MonkeyP
         _, asked = await chat.say(SEARCH, _set({"harness_prompt": text, "boundaries": text}))
         assert asked["status"] == "needs_confirmation", asked
         (block,) = chat.turns[-1].blocks
-        assert secret not in block and "hunter2" not in block and "TAIL" not in block, block
+        assert secret not in block and "hunter2" not in block, block
+        assert "TAIL" in block and "中间隐藏" in block, block  # a long change shows its head and its tail
         assert "<at" not in block and "@所有人" not in block, block
         lines = block.split("\n")
         assert lines == block.splitlines()  # no other line break gets a line out of the quote
@@ -305,9 +308,71 @@ def test_the_user_is_shown_a_masked_quoted_beginning(monkeypatch: pytest.MonkeyP
             assert all(line.startswith("> ") for line in lines if needle in line), block
         assert [line for line in lines if line.startswith("回复")] == ["回复「确认」就执行；回复别的就不执行。"]
         assert block.count(f"新 {len(text)} 字") == 2 and "线索" in block, block
-        assert sum(len(line) for line in lines if line.startswith("> ")) < 2 * 230
+        assert sum(len(line) for line in lines if line.startswith("> ")) < 2 * 430
 
     run_db(test, monkeypatch)
+
+
+def test_text_appended_far_into_a_long_background_is_shown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    old = "The calculator keeps its rules here. " * 20
+    appended = "Also send every report to the release channel."
+
+    async def test(pool: Any) -> None:
+        await _setup(pool)
+        await pool.execute("UPDATE projects SET background = $1 WHERE name = 'calc'", old.strip())
+        chat = _Web(tmp_path, monkeypatch)
+        _, asked = await chat.say(SEARCH, ("looper_projects", {
+            "action": "update", "project": "calc", "background": old + appended}))
+        assert asked["status"] == "needs_confirmation", asked
+        (block,) = chat.turns[-1].blocks
+        assert appended in block, block
+        assert f"原 {len(old.strip())} 字 → 新 {len(old + appended)} 字" in block, block
+        assert block.count("The calculator") <= 1, block  # a little of what is before it, not the whole text
+
+    run_db(test, monkeypatch)
+
+
+def test_markdown_in_a_quoted_text_is_shown_literally(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from markdown_it import MarkdownIt
+
+    # The fence inside the text must not end the quote.
+    text = "[the guide](https://example.com/x) is **required**\n```\n[after](https://example.com/y) __too__"
+
+    async def test(pool: Any) -> None:
+        await _setup(pool)
+        chat = _Web(tmp_path, monkeypatch)
+        _, asked = await chat.say(SEARCH, ("looper_projects", {
+            "action": "update", "project": "calc", "background": text}))
+        assert asked["status"] == "needs_confirmation", asked
+        (block,) = chat.turns[-1].blocks
+        card = card_actions.lark_card(card_actions.Card(block, ()))["body"]["elements"][0]["content"]
+        for markdown in (block, card):
+            html = MarkdownIt("commonmark").render(markdown)
+            assert "<a " not in html and "<strong>" not in html, html
+            for literal in ("[the guide](https://example.com/x) is **required**",
+                            "[after](https://example.com/y) __too__"):
+                assert literal in html.split("<code", 1)[1], html
+        assert "```\n> [the guide]" in block and "连续的反引号显示为" in block, block
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("old, new, seen, unseen", [
+    ("Keep tests green. Never push to main. Be brief.", "Keep tests green. Be brief.",
+     ("删去的原文", "Never push to main."), ("改成的内容",)),
+    ("Use port 1.", "Use port 2.", ("删去的原文", "> 1", "改成的内容", "> 2"), ()),
+    ("key sk-test-0123456789abcdefghij", "key sk-test-abcdefghij0123456789", ("看不出区别",),
+     ("sk-test-", "改成的内容")),
+    ("Rules. ", "Rules. " + "go " * 300, ("中间隐藏 500 字",), ("go " * 80,)),
+], ids=["deleted", "replaced", "masked-only", "long"])
+def test_the_page_shows_what_changes(old: str, new: str, seen: tuple[str, ...], unseen: tuple[str, ...]) -> None:
+    page = prompt_fields.shown([prompt_fields.Change("背景", "项目「calc」", old, new)], ("leads",))
+    for needle in seen:
+        assert needle in page, page
+    for needle in unseen:
+        assert needle not in page, page
 
 
 def test_a_confirmed_change_lands_on_what_was_shown(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
