@@ -1,5 +1,7 @@
-"""The Manager's create-and-start is off by default: its prompt, contracts, tool definitions and the answers of the
-create and start calls are what they were before it, byte for byte (the other default-off baselines cover them too).
+"""The Manager's create-and-start is off by default. Off, its prompt, contracts and tool definitions are what they
+were before it, byte for byte (the other default-off baselines cover them too), and the create and start calls answer
+as before, with one exception that is on whatever the switch says: a start of a marked task in the turn that created it
+is refused.
 
 The digests were measured on the code before the switch with ``surfaces``.
 """
@@ -114,12 +116,13 @@ def test_the_operators_operations_store_the_switch(monkeypatch: pytest.MonkeyPat
 
 
 @needs_db
-@pytest.mark.parametrize("read", [False, True], ids=["nothing-read", "after-a-read"])
+@pytest.mark.parametrize("read", [False, True], ids=["nothing-read", "read-started-next-turn"])
 def test_off_the_create_and_start_calls_answer_as_before(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, read: bool,
 ) -> None:
-    """``start`` is no argument of the create, and a start in the turn that created the task is not held; what the
-    turn read still marks the task."""
+    """``start`` is no argument of the create, and a task that took nothing from elsewhere starts in the turn that
+    created it, as does a marked one in a later turn. The one other answer, a marked task's same-turn start, is the
+    next test's."""
     from looper.db import tasks
     from tests.test_ops_tasks_db import _CREATE_AND_START, _manager_ops, _project, _starts
 
@@ -136,6 +139,7 @@ def test_off_the_create_and_start_calls_answer_as_before(
         ops.begin_turn(turn, binding="b")
         if read:
             ops.note_input(turn, "chat_content")
+        binding = "b"
         try:
             refused = await ops.call("looper_task_create", _CREATE_AND_START, binding="b")
             assert refused["status"] == "error" and refused["error"]["code"] == "invalid", refused
@@ -149,13 +153,59 @@ def test_off_the_create_and_start_calls_answer_as_before(
             assert result["status"] == "ready" and result["shown_to_user"] == (
                 "Looper adds the task's configuration and the question whether to start it now after your reply; "
                 "do not repeat them.")
+            if read:
+                ops.end_turn(turn)
+                turn, binding = Turn(channel="web", chat="chat-now", message_id="m-2",
+                                     speaker=SpeakerKind.OPERATOR), "b-2"
+                ops.begin_turn(turn, binding=binding)
             started = await ops.call("looper_task_control", {"task_id": result["task_id"], "action": "start"},
-                                     binding="b")
-            assert started["status"] == "ok", started
+                                     binding=binding)
+            assert started == {"status": "ok", "result": {"task_id": result["task_id"], "started": True}}, started
         finally:
             ops.end_turn(turn)
         assert _starts(bus) == [result["task_id"]]
         assert await tasks.untrusted_inputs(result["task_id"], pool=pool) == (("chat_content",) if read else ())
+
+    run_db(test, monkeypatch)
+
+
+@needs_db
+def test_off_a_marked_task_is_not_started_in_the_turn_that_created_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from looper.db import tasks
+    from tests.test_ops_tasks_db import _CREATE_AND_START, _manager_ops, _project, _starts
+
+    monkeypatch.setattr(chat_settings, "_create_and_start_enabled", False)
+    arguments = {key: value for key, value in _CREATE_AND_START.items() if key != "start"}
+
+    async def test(pool: Any) -> None:
+        from looper.agents.ops import Turn
+        from looper.agents.turn_context import SpeakerKind
+
+        await _project(pool)
+        manager, ops, bus = _manager_ops(tmp_path)
+        manager._session_now().session_id = "sess"
+        turn = Turn(channel="web", chat="chat-now", message_id="m-1", speaker=SpeakerKind.OPERATOR)
+        ops.begin_turn(turn, binding="b")
+        ops.note_input(turn, "chat_content")
+        created = await ops.call("looper_task_create", arguments, binding="b")
+        task_id = created["result"]["task_id"]
+        start = {"task_id": task_id, "action": "start"}
+        refused = await ops.call("looper_task_control", start, binding="b")
+        ops.end_turn(turn)
+        assert refused["status"] == "error" and refused["error"]["code"] == "conflict", refused
+        assert refused["not_started"]["reason"] == "untrusted_inputs", refused
+        assert _starts(bus) == []
+        assert await pool.fetchval("SELECT status FROM tasks WHERE id = $1", task_id) == tasks.READY
+        assert turn.blocks[-1].endswith("现在开始吗？"), turn.blocks
+
+        turn = Turn(channel="web", chat="chat-now", message_id="m-2", speaker=SpeakerKind.OPERATOR)
+        ops.begin_turn(turn, binding="b-2")
+        started = await ops.call("looper_task_control", start, binding="b-2")
+        ops.end_turn(turn)
+        assert started["status"] == "ok", started
+        assert _starts(bus) == [task_id]
 
     run_db(test, monkeypatch)
 

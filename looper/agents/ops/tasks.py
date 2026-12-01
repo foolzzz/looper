@@ -539,8 +539,9 @@ def _create_key(arguments: Mapping[str, Any]) -> str:
 
 def _check_start_held(call: Call, task_id: str) -> None:
     """Refuse to start a task this turn created while the turn holds its start: content from elsewhere (read before
-    or after the create), or a repeated create. The user's next message can start it."""
-    if not chat_settings.create_and_start_enabled() or task_id not in call.turn.created_task_blocks:
+    or after the create), or a repeated create. The user's next message can start it. Whatever
+    ``chat_settings.create_and_start_enabled`` says: it guards against the model's mistakes."""
+    if task_id not in call.turn.created_task_blocks:
         return
     held = call.turn.held_starts.get(task_id)
     if held is None and call.untrusted:

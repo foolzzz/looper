@@ -43,7 +43,7 @@ def test_a_chat_sessions_control_does_not_start_a_task_in_the_turn_that_took_out
     from looper.agents.bus import MessageBus
     from looper.db.tasks import UntrustedInput
 
-    monkeypatch.setattr(chat_settings, "_create_and_start_enabled", True)  # the hold is part of it
+    monkeypatch.setattr(chat_settings, "_create_and_start_enabled", False)  # the hold does not depend on it
 
     async def test(pool):
         monkeypatch.setattr(session_tools_settings, "enabled", lambda: True)

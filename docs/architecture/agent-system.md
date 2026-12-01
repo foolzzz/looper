@@ -467,10 +467,14 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   without `start`). **Create-and-start** is the operator's switch
   `manager.create_and_start.enabled`, off by default (`create_and_start.get` and
   `create_and_start.update`). Off, the Manager's prompt, contracts, tool
-  definitions and the answers of creating and starting a task are as without it;
-  on, `looper_task_create` takes `start`, `TOOLS_CONTRACT`, the template and leads
-  contracts and the unedited built-in role prompt say so, and a held start is held
-  for the whole turn; a task under way gets what
+  definitions and the answers of creating and starting a task are as without it,
+  but for one refusal that is on whatever the switch says: a task created in a turn
+  is not started in that turn (`looper_task_control` or `looper_chat_task_control`
+  `start`) once content from elsewhere has gone into it or the session has read
+  some; it stays ready, and the user's next message can start it. On,
+  `looper_task_create` takes `start`, `TOOLS_CONTRACT`, the template and leads
+  contracts and the unedited built-in role prompt say so, and a start held for
+  repeating a create is held for the whole turn too; a task under way gets what
   the user adds as a supplement; the user's answer to an open gate goes to it
   with `looper_task_gate_reply`, which sends the user's own message (asking
   first which gate when it could be more than one), and nothing else does; refer to what Looper writes itself instead
