@@ -1023,7 +1023,10 @@ them.
   `.pypirc`, ..., credential stores under `~/.config`), the login keychain, the whole Claude
   configuration directory (and the default one when another is set), the Codex, Grok, coco and Copilot
   homes (and the directories their variables name), shell history, browser profiles and cookie
-  stores, the default `~/.looper`, and the active runtime root (plus an ops file outside it). It is a
+  stores, the default `~/.looper`, the active runtime root (plus an ops file outside it), and the CLI
+  client credential file: `looper` under `$XDG_CONFIG_HOME` or `~/.config`, plus the file
+  `LOOPER_CLIENT_FILE` names, resolved by `loopercli`'s own functions for both the session's and the
+  service's environment (a file given only with `--client-file` is not known to the service). It is a
   blacklist and cannot say "read only the task directory"; `~/.config` as a whole is not denied because git
   reads `~/.config/git`, and `~/.zshenv` is not denied because every command reads it. What a model reads
   can leave through the exits listed in the task-sessions RFC (section 25.5).
@@ -10447,6 +10450,7 @@ notify a channel, or call the task-end listener. A task the background is workin
 | `/api/v1/clients/{list,create,revoke}` | POST | `clients.{list,create,revoke}` |
 | `/api/v1/roles/{list,get,update,reset_prompt}` | POST | `roles.{list,get,update,reset_prompt}` |
 | `/api/v1/agent_settings/{get,update_system,update_role}` | POST | `agent_settings.{get,update_system,update_role}` |
+| `/api/v1/model_uses/list` | POST | `model_uses.list`. `problem` is null only when the evaluated checks pass: profile compatibility, whether an API-key provider has a stored key (the value is not read), and the unrecorded-run and price checks the launch itself calls, including explorer. Null does not mean a launch will succeed. Not evaluated: whether the runtime is signed in, whether the runtime is available on this machine, whether the role is turned off, and whether the runtime accepts consult. |
 | `/api/v1/models/{get,add_many}` | POST | `models.{get,add_many}` |
 | `/api/v1/profiles/{create,update,delete,prompt_preview}` | POST | `profiles.{create,update,delete,prompt_preview}` |
 | `/api/v1/project_knowledge/{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` | POST | `project_knowledge.{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` |

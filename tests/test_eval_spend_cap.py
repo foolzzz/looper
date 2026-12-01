@@ -557,6 +557,148 @@ def test_a_trailing_event_keeps_the_reservation_and_records_its_type(world, monk
     assert ledger.spent() == pytest.approx(0.04 + 0.5 + SONNET)
 
 
+def _program(world, *lines: str) -> None:
+    text = "#!" + sys.executable + "\nimport json, os, signal, sys\n" + "\n".join(lines) + "\n"
+    world.claude.write_text(text)
+    world.claude.chmod(0o755)
+
+
+def _run_user(script: Path, text: str) -> subprocess.CompletedProcess:
+    return subprocess.run([str(script), "--print", "--model", "sonnet", *ONE_SHOT_ARGV], input=text,
+                          capture_output=True, text=True, timeout=60)
+
+
+def _write_after_lifecycle(script: Path, first: str, extra: bytes) -> subprocess.CompletedProcess:
+    process = subprocess.Popen([str(script), "--print", "--model", "sonnet", *ONE_SHOT_ARGV],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert process.stdin is not None and process.stdout is not None
+    process.stdin.write(first.encode())
+    process.stdin.flush()
+    seen = b""
+    while b"command_lifecycle" not in seen:
+        line = process.stdout.readline()
+        if not line:
+            break
+        seen += line
+    out, err = process.communicate(extra, timeout=60)
+    code = process.returncode if process.returncode is not None else 1
+    return subprocess.CompletedProcess(process.args, code, seen + out, err)
+
+
+_USER = json.dumps({"type": "user", "uuid": "turn-1"}) + "\n"
+_READ = "message = json.loads(sys.stdin.readline())"
+_ECHO = 'print(json.dumps({"type": "user", "uuid": message["uuid"]}), flush=True)'
+_COST = 'print(json.dumps({"type": "result", "total_cost_usd": 0.08}), flush=True)'
+_BARE = 'print(json.dumps({"type": "result"}), flush=True)'
+_LIFE = 'print(json.dumps({"type": "command_lifecycle", "state": "completed"}), flush=True)'
+_QUEUED = 'print(json.dumps({"type": "command_lifecycle", "state": "queued"}), flush=True)'
+_ASSIST = 'print(json.dumps({"type": "assistant"}), flush=True)'
+_PREFIX = 'print(json.dumps({"type": "command_lifecycle_extra"}), flush=True)'
+
+
+def _lifecycle_reason(**over: object) -> dict:
+    base: dict = {"tail_types": ["command_lifecycle"], "result_seen": True,
+                  "inputs_written": 1, "inputs_echoed": 1}
+    base.update(over)
+    return _open_reason(**base)
+
+
+def test_a_command_lifecycle_tail_settles_at_the_reported_cost(world, monkeypatch):
+    """One echoed input, a usable result, then only command_lifecycle, exit 0.
+
+    The launch settles at the reported cost, with no allowance, so a later launch of the same case can start.
+    """
+    ledger = open_ledger(world.root / "ledger.jsonl", 0.5 + SONNET + 0.2)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    _program(world, _READ, _ECHO, _COST, _LIFE)
+    done = _run_user(script, _USER)
+    assert done.returncode == 0, done.stderr
+    world.claude.write_text(FAKE)
+    world.claude.chmod(0o755)
+    monkeypatch.setenv("FAKE_COST", "0.01")
+    done = call(script)
+    assert done.returncode == 0, done.stderr
+    first, second = launch_rows(ledger)
+    assert first["state"] == "done" and "open_because" not in first
+    assert first["spent_usd"] == pytest.approx(0.08)
+    assert second["state"] == "done" and second["spent_usd"] == pytest.approx(0.01)
+    assert ledger.spent() == pytest.approx(0.09)
+
+
+def test_two_command_lifecycle_events_settle_at_the_reported_cost(world):
+    """One or more, and the event's own state is not read: completed then queued is still that type alone."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    _program(world, _READ, _ECHO, _COST, _LIFE, _QUEUED)
+    done = _run_user(script, _USER)
+    assert done.returncode == 0, done.stderr
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "done" and "open_because" not in launch
+    assert launch["spent_usd"] == pytest.approx(0.08)
+    assert ledger.spent() == pytest.approx(0.08)
+
+
+def test_command_lifecycle_before_the_result_still_settles_at_the_reported_cost(world):
+    """An event of that type before the result is not a tail. The clean result settles as it does today."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    _program(world, _READ, _ECHO, _LIFE, _COST)
+    done = _run_user(script, _USER)
+    assert done.returncode == 0, done.stderr
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "done" and "open_because" not in launch
+    assert launch["spent_usd"] == pytest.approx(0.08)
+
+
+@pytest.mark.parametrize("variant", [
+    "input_after", "unechoed", "nonzero", "signal", "other_type", "mixed_type", "prefix", "no_cost", "stale_cost",
+])
+def test_a_lifecycle_tail_stays_open_at_the_reservation(world, variant):
+    """The same stream with one condition broken keeps cap plus allowance and the open record."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    lines = {
+        "input_after": (_READ, _ECHO, _COST, _LIFE, "sys.stdin.read()"),
+        "unechoed": (_READ, _COST, _LIFE),
+        "nonzero": (_READ, _ECHO, _COST, _LIFE, "sys.exit(1)"),
+        "signal": (_READ, _ECHO, _COST, _LIFE, "os.kill(os.getpid(), signal.SIGKILL)"),
+        "other_type": (_READ, _ECHO, _COST, _ASSIST),
+        "mixed_type": (_READ, _ECHO, _COST, _LIFE, _ASSIST),
+        "prefix": (_READ, _ECHO, _COST, _PREFIX),
+        "no_cost": (_READ, _ECHO, _BARE, _LIFE),
+        "stale_cost": (_READ, _ECHO, _COST, _BARE, _LIFE),
+    }[variant]
+    _program(world, *lines)
+    if variant == "input_after":
+        done = _write_after_lifecycle(script, _USER, b'{"type": "control_request"}\n')
+        assert done.returncode == 0, done.stderr
+    else:
+        done = _run_user(script, _USER)
+        if variant == "signal":
+            assert done.returncode == 128 + signal.SIGKILL, done.stderr
+        elif variant == "nonzero":
+            assert done.returncode == 1, done.stderr
+        else:
+            assert done.returncode == 0, done.stderr
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "open"
+    assert launch["spent_usd"] == pytest.approx(0.5 + SONNET)
+    assert ledger.spent() == pytest.approx(0.5 + SONNET)
+    reasons = {
+        "input_after": _lifecycle_reason(input_after_result=True),
+        "unechoed": _lifecycle_reason(inputs_echoed=0),
+        "nonzero": _lifecycle_reason(exit_code=1),
+        "signal": _lifecycle_reason(exit_code=None, signal=signal.SIGKILL),
+        "other_type": _lifecycle_reason(tail_types=["assistant"]),
+        "mixed_type": _lifecycle_reason(tail_types=["command_lifecycle", "assistant"]),
+        "prefix": _lifecycle_reason(tail_types=["command_lifecycle_extra"]),
+        "no_cost": _open_reason(result_seen=True, inputs_written=1, inputs_echoed=1),
+        "stale_cost": _lifecycle_reason(tail_types=["result", "command_lifecycle"]),
+    }
+    assert launch["open_because"] == reasons[variant]
+
+
+
 def test_a_child_sigkill_after_its_result_settles_with_the_allowance(world, monkeypatch):
     """SIGKILL cannot be handled. The wrapper still settles a finished non-zero exit and returns."""
     ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
