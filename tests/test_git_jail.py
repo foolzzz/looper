@@ -8,6 +8,8 @@ and the outside file is unchanged. All data is synthetic, under a synthetic HOME
 from __future__ import annotations
 
 import asyncio
+import errno
+import json
 import os
 import subprocess
 import sys
@@ -414,6 +416,77 @@ def test_a_jail_that_cannot_be_applied_refuses(broken, repo, monkeypatch):
     with pytest.raises(git_safe.RepositoryRefused) as refused:
         safe(repo, "status")
     assert refused.value.reason == "sandbox_unavailable"
+
+
+# --- Other processes' information ---
+
+
+# Run as ``python -c``: reads KERN_PROCARGS2 (a process's arguments and environment) of itself, a child it starts and
+# the processes named on its command line, and KERN_PROC_PID (the process record) of its parent. Prints, per process,
+# the errno and whether the dummy value of that process came back; never anything that was read.
+_PROBE = r"""
+import ctypes, json, os, subprocess, sys
+libc = ctypes.CDLL(None, use_errno=True)
+
+def sysctl(*name, size):
+    mib, buffer, length = (ctypes.c_int * len(name))(*name), ctypes.create_string_buffer(size), ctypes.c_size_t(size)
+    failed = libc.sysctl(mib, len(name), buffer, ctypes.byref(length), None, 0)
+    return (ctypes.get_errno() if failed else 0), buffer.raw[:0 if failed else length.value]
+
+def arguments(pid, dummy):
+    error, data = sysctl(1, 49, pid, size=1 << 20)
+    return [error, ("LOOPER_PROBE=" + dummy).encode() in data]
+
+child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", "import sys; sys.stdin.read()"],
+                         stdin=subprocess.PIPE, env={"LOOPER_PROBE": "child"})
+try:
+    targets = {"self": os.getpid(), "child": child.pid, "parent": os.getppid()}
+    targets.update((name, int(pid)) for name, pid in (item.split("=") for item in sys.argv[1:]))
+    found = {name: arguments(pid, "parent" if name == "self" else name) for name, pid in targets.items()}
+    error, record = sysctl(1, 14, 1, os.getppid(), size=4096)
+    found["parent_record"] = [error, bool(record)]
+    print(json.dumps(found))
+finally:
+    child.communicate(timeout=10)
+"""
+
+# The probe's parent: it starts the command it is given and passes its output on.
+_PARENT = "import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], timeout=20).returncode)"
+
+
+@darwin
+def test_only_the_confined_processes_own_information_is_read(world):
+    """Arguments and environment: readable for the confined process and its child, not for its parent, an unrelated
+    process or a process in another instance of the jail. All values are synthetic."""
+    python = [sys.executable, "-I", "-S", "-B", "-c"]
+    jail = [git_jail.SANDBOX_EXEC, "-p", git_jail.profile()]
+    waits = [*python, "print(flush=True); import sys; sys.stdin.read()"]
+    others = {}
+    try:
+        for name, command in (("unrelated", waits), ("other_jail", [*jail, *waits])):
+            others[name] = subprocess.Popen(command, env={"LOOPER_PROBE": name}, stdin=subprocess.PIPE,
+                                            stdout=subprocess.PIPE)
+            assert others[name].stdout.readline() == b"\n", f"{name} did not start"
+        pids = [f"{name}={process.pid}" for name, process in others.items()]
+
+        def probe(confinement: list[str]) -> dict:
+            # The probe inherits its parent's variable, so its read of itself looks for that value.
+            done = subprocess.run([*python, _PARENT, *confinement, *python, _PROBE, *pids],
+                                  env={"LOOPER_PROBE": "parent"}, stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, timeout=30)
+            assert done.returncode == 0, f"exit {done.returncode}: {done.stderr}"
+            return json.loads(done.stdout)
+
+        open_run, confined = probe([]), probe(jail)
+    finally:
+        for process in others.values():
+            process.communicate(timeout=10)
+    outside = ("parent", "unrelated", "other_jail")
+    assert {name: open_run[name] for name in outside} == {name: [0, True] for name in outside}, "positive control"
+    assert {name: confined[name] for name in outside} == {name: [errno.EPERM, False] for name in outside}
+    assert confined["child"] == [0, True]
+    assert confined["self"] == [0, True]
+    assert confined["parent_record"] == [0, True]
 
 
 # --- The self-check direct mode starts behind ---

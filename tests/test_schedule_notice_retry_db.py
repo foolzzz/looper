@@ -9,6 +9,7 @@ are a stand-in: nothing is sent anywhere.
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -248,6 +249,63 @@ def test_an_alert_that_may_have_gone_is_uncertain_and_never_sent_again(
         assert len(channel.alerts()) == 1
         await _recover(env, sid)
         assert "可能没有送达" in channel.got[-1]
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+class _OutcomeSender(Sender):
+    """Every send returns one ``NotifyAnswer``. ``calls`` is how many times the retry path asked."""
+
+    def __init__(self, outcome: Any) -> None:
+        super().__init__()
+        self.outcome = outcome
+        self.calls = 0
+
+    async def __call__(self, channel: str, chat: str, text: str, *, proactive: Any = None,
+                       group: bool = False) -> Any:
+        from looper.agents.channels.base import NotifyAnswer
+
+        self.calls += 1
+        return NotifyAnswer(self.outcome, "x")
+
+
+@pytest.mark.parametrize(
+    ("outcome", "state", "wording"),
+    [
+        pytest.param("unknown", "uncertain", "may not have been sent; it is not sent again", id="unknown"),
+        pytest.param("rejected", "pending", "could not be sent", id="rejected"),
+    ],
+)
+def test_a_retry_log_names_an_unknown_send_as_maybe_not_sent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    outcome: str, state: str, wording: str,
+) -> None:
+    """The retry log matches the stored state: unknown may have gone out and is not sent again."""
+    from looper.agents.channels.base import PostOutcome
+
+    answer = PostOutcome(outcome)
+
+    async def test(env: ScheduleEnv) -> None:
+        sid, _channel = await _setup(env)
+        sender = _OutcomeSender(answer)
+        env.scheduler._notifier._sender = sender
+        await env.due(sid)
+        await env.scheduler.tick()
+        while env.scheduler._background:
+            await asyncio.gather(*list(env.scheduler._background))
+        [queued] = await _retries(env)
+        assert queued["state"] == "pending"
+        caplog.set_level(logging.WARNING, logger="looper.agents.schedule_notify")
+        caplog.clear()
+        await env.scheduler._notifier.retry_due(env.clock.now)
+        [row] = await _retries(env)
+        assert row["state"] == state and row["error"] == "x"
+        assert (row["next_attempt_at"] is None) is (outcome == "unknown")
+        assert sender.calls == 1
+        lines = [record.getMessage() for record in caplog.records
+                 if record.name == "looper.agents.schedule_notify" and record.levelno == logging.WARNING]
+        expected = f"schedule {sid}: the failures_alert message to telegram {wording}"
+        assert lines == [expected]
 
     run_scheduled(test, monkeypatch, tmp_path)
 
