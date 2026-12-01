@@ -1,8 +1,9 @@
-"""``manager_untrusted_reads``, and the further sources ``tasks.untrusted_inputs`` takes.
+"""``manager_untrusted_reads``, ``schedule_untrusted_inputs``, and the further sources ``tasks.untrusted_inputs``
+takes.
 
 A row says that a Manager's session read content from elsewhere of that kind (``db.tasks.UntrustedInput``): one per
 session and kind, so one session's read never takes another's place. ``agent_sessions.leads_session_id`` stays and
-is still read. The tasks' check is rebuilt ``NOT VALID`` (every stored value passes it) and validated after commit.
+is still read. A row of ``schedule_untrusted_inputs`` says what was read when a model wrote a schedule. The tasks' check is rebuilt ``NOT VALID`` (every stored value passes it) and validated after commit.
 
 ``rollback_ddl`` drops the table for a test. Startup does not run it.
 """
@@ -27,9 +28,14 @@ CREATE TABLE IF NOT EXISTS manager_untrusted_reads (
     source      TEXT NOT NULL,
     PRIMARY KEY (agent_id, session_id, source)
 );
+CREATE TABLE IF NOT EXISTS schedule_untrusted_inputs (
+    schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+    source      TEXT NOT NULL,
+    PRIMARY KEY (schedule_id, source)
+);
 """
 fresh_ddl = _CHECK + "ALTER TABLE tasks VALIDATE CONSTRAINT tasks_untrusted_inputs_check;\n" + _TABLE
-rollback_ddl = "DROP TABLE IF EXISTS manager_untrusted_reads"
+rollback_ddl = "DROP TABLE IF EXISTS manager_untrusted_reads; DROP TABLE IF EXISTS schedule_untrusted_inputs"
 
 
 async def pending(conn) -> bool:

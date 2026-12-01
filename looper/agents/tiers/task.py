@@ -32,6 +32,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from .. import task_provenance
 from .. import admission, attempts, step_workspaces, task_workspaces
 from ..room import remove_run_sessions
 from ..kept_run import AdoptResult, RunHold
@@ -434,7 +435,8 @@ class TaskRouter:
         # creates it once.
         task_id = payload.get("task_id") or f"task-{uuid.uuid4().hex[:12]}"
         try:
-            await db_tasks.create_task(
+            # A request carries no record of what its sender read.
+            await task_provenance.write(None, lambda: db_tasks.create_task(
                 task_id=task_id,
                 requirement=payload.get("requirement", ""),
                 goal_id=payload.get("goal_id", ""),
@@ -446,7 +448,7 @@ class TaskRouter:
                 chat_id=payload.get("chat_id") or None,
                 original_user_text=payload.get("original_user_text") or None,
                 title=payload.get("title"),
-            )
+            ), task_id=lambda _: task_id)
         except Exception:
             logger.exception("failed to persist task %s", task_id)
             return

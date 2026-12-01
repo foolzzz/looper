@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from ..task_provenance import Provenance, marks
 from ..message import AgentAddress, MessageEnvelope, manager_address
 
 if TYPE_CHECKING:
@@ -231,15 +232,20 @@ class Call:
     scope: OpsScope = None  # type: ignore[assignment]
     # Trusted state captured while composing a confirmation, carried to its execution; never tool arguments.
     confirmation: dict[str, Any] = field(default_factory=dict)
-    # The outside content a task this call writes takes (``db.tasks.UNTRUSTED_SOURCES``), as ``ManagerOps`` knows
-    # it before the call runs: such a task is marked (``ManagerOps._mark_task``) and not started in this turn.
-    untrusted: tuple[str, ...] = ()
+    # Where what this call writes came from (``task_provenance``), as ``ManagerOps`` knows it before the call runs;
+    # None, not computed, counts as outside content.
+    provenance: Provenance = None
 
     def __post_init__(self) -> None:
         if self.scope is None:
             from .service import DEFAULT_SCOPE
 
             object.__setattr__(self, "scope", DEFAULT_SCOPE)
+
+    @property
+    def untrusted(self) -> tuple[str, ...]:
+        """The kinds a task this call writes is marked with; such a task is not started in this turn."""
+        return marks(self.provenance)
 
     @property
     def manager_id(self) -> str:

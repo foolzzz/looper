@@ -16,7 +16,8 @@ import logging
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
-from ..db import connection, intent_rules as rules, intents as db_intents, tasks as db_tasks
+from . import task_provenance
+from ..db import connection, intent_rules as rules, intents as db_intents
 from ..db import intent_rule_execution as ledger
 from . import intent_rules as management, leads_model, projects
 from .intent_rule_evaluation import (PreparedCandidate, PreparedMRBatch, RuleDecision, evaluate,
@@ -405,12 +406,12 @@ async def claim_and_create(conn, candidate, decision, fresh_facts, versions, *, 
             if not cap or not await ledger.consume_project_day(conn, operator_key=operator_key, project_id=project_id,
                     local_day=quota_day, timezone=zone, cap=cap):
                 return await _finish_decision(conn, work, candidate, _fallback(decision, "daily_cap"), identity, verified_at)
-        created = await projects.create_task_core({"requirement": f"按本项目评审流程评审此 MR：{identity['canonical_url']}",
-            "title": f"MR 评审 {identity['mr_id']}", "project_id": project_id, "workflow": template_key,
-            "config": {"intent_rule_bound": True}},
-            task_fields={"manager_id": "manager"}, conn=conn)
+        created = await task_provenance.write(task_provenance.Read(("intent",)), lambda: projects.create_task_core(
+            {"requirement": f"按本项目评审流程评审此 MR：{identity['canonical_url']}",
+             "title": f"MR 评审 {identity['mr_id']}", "project_id": project_id, "workflow": template_key,
+             "config": {"intent_rule_bound": True}},
+            task_fields={"manager_id": "manager"}, conn=conn), task_id=lambda made: made["task_id"], pool=conn)
         task_id = created["task_id"]
-        await db_tasks.mark_untrusted(task_id, "intent", pool=conn)
         await ledger.insert_claim(conn, identity, task_id)
         execution = await ledger.insert_execution(conn, task_id=task_id, mode="manual" if manual else "auto", mr_key=identity,
             quota_day=quota_day, quota_operator=operator_key if quota_day else None,

@@ -29,7 +29,7 @@ from ...db import agent_setting_layers as db_layers, projects as db_projects
 from ...db import steps as db_steps, tasks as db_tasks
 from ...db import managers as db_managers, user_gates as db_user_gates
 from .. import projects as project_ops
-from .. import task_templates, task_workspaces
+from .. import task_provenance, task_templates, task_workspaces
 from ..managers_api import TaskPolicy
 from ..task_templates import TaskTemplate, TemplateError
 from ..gate_service import origin_chat, post_message as post_gate_message
@@ -458,12 +458,13 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
     else:
         data["project"] = {"name": name, "work_dir": work_dir}
     try:
-        result = await create_task_core(
+        result = await task_provenance.write(call.provenance, lambda: create_task_core(
             data, task_fields=row, profiles=profiles, roles=roles,
             template_name=template.name if template is not None else None,
             lock_manager=True, named=placement.named, visible_to=call.scope.tasks.manager_id,
             task_filter=call.scope.tasks,
-            show_configuration=not turn.group and origin_session is None, template_display=used)
+            show_configuration=not turn.group and origin_session is None, template_display=used),
+            task_id=lambda made: made["task_id"])
     except ProjectNameTaken:
         raise OpError(ErrorCode.CONFLICT, f"a project named {name!r} was created meanwhile: call again to use "
                                           "it") from None
@@ -692,8 +693,9 @@ async def _instruct(call: Call, *, from_operator: bool | None = None) -> dict[st
     from .service import operator_call
 
     operator = await operator_call(call.turn) if from_operator is None else from_operator
-    supplement = await add_task_supplement(task_id, call.arguments["text"], via=_via(call.turn), wake=wake,
-                                           from_operator=operator)
+    supplement = await task_provenance.write(call.provenance, lambda: add_task_supplement(
+        task_id, call.arguments["text"], via=_via(call.turn), wake=wake, from_operator=operator),
+        task_id=lambda _: task_id)
     return {"task_id": task_id, "supplement_id": supplement,
             "note": "the task's Planner gets it in its next turn and decides whether to change the plan; every later "
                     "Worker and Reviewer sees it too"}
@@ -738,16 +740,17 @@ async def _update(call: Call) -> dict[str, Any]:
     result: dict[str, Any] = {"task_id": task_id}
     if title is not None:
         try:
-            renamed = await rename_task(task_id, {"title": title}, via=_via(call.turn))
+            renamed = await task_provenance.write(call.provenance, lambda: rename_task(
+                task_id, {"title": title}, via=_via(call.turn)), task_id=lambda _: task_id)
         except RequestError as exc:
             raise _request_error(exc) from None
         result["title"] = renamed["title"]
         changed.append("title")
     if requirement is not None:
         try:
-            edited = await edit_requirement(task_id, {"requirement": requirement},
-                                            task_router=call.platform.task_router, bus=call.platform.bus,
-                                            source=call.manager_address, via=_via(call.turn))
+            edited = await task_provenance.write(call.provenance, lambda: edit_requirement(
+                task_id, {"requirement": requirement}, task_router=call.platform.task_router, bus=call.platform.bus,
+                source=call.manager_address, via=_via(call.turn)), task_id=lambda _: task_id)
         except RequestError as exc:
             raise _request_error(exc) from None
         result["requirement_version"] = edited["version"]
@@ -799,10 +802,11 @@ async def _gate_reply(call: Call) -> dict[str, Any]:
     try:
         from .service import operator_call
 
-        posted = await post_gate_message(task_id, label, {"text": text},
-                                         has_planner=has_planner, bus=call.platform.bus, source=call.manager_address,
-                                         via=_via(turn), end=bool(arguments.get("end")), origin=origin,
-                                         from_operator=await operator_call(turn))
+        from_operator = await operator_call(turn)
+        posted = await task_provenance.write(call.provenance, lambda: post_gate_message(
+            task_id, label, {"text": text}, has_planner=has_planner, bus=call.platform.bus,
+            source=call.manager_address, via=_via(turn), end=bool(arguments.get("end")), origin=origin,
+            from_operator=from_operator), task_id=lambda _: task_id)
     except RequestError as exc:
         raise _request_error(exc) from None
     kept = posted["delivered"] == "kept"

@@ -986,6 +986,10 @@ class ManagerAgent:
     def current_session_key(self) -> str:
         return self._session_now().key
 
+    def session_id_of(self, key: str) -> str | None:
+        """The id of the session ``key`` names, whatever session the code runs on; KeyError for one not loaded."""
+        return self._sessions[key].session_id
+
     def __init__(
         self,
         *,

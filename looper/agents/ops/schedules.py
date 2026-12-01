@@ -37,6 +37,7 @@ from ..managers_api import ManagerTools
 from ..message import is_lark, parse_channel_id
 from ..project_execution import format_usd
 from ..schedule_templates import MissingDirectory, effective_schedule, merge_selection
+from ..task_provenance import Read
 from ..tiers.journal import clip
 from . import Call, ErrorCode, OpError, Risk, Tool
 from .config import _PROJECT, _required, answered, project_named
@@ -292,7 +293,9 @@ async def _schedules(call: Call) -> dict[str, Any]:
                 "routine_skips": runs["routine_skips"]}
     if action in ("enable", "disable"):
         enabled = action == "enable"
-        answer = await answered(schedules.update_schedule(row["id"], {"enabled": enabled}, **expected))
+        # The switch alone puts nothing into the schedule.
+        answer = await answered(schedules.update_schedule(row["id"], {"enabled": enabled}, provenance=Read(),
+                                                          **expected))
         result = {"schedule": _listed(await _in_scope(call, answer["schedule"]))}
         if row["enabled"] is enabled:
             result["note"] = f"it was {action}d already"
@@ -348,7 +351,8 @@ async def _create(call: Call) -> dict[str, Any]:
                for t in await schedules.notify_targets(manager_id=_notify_manager_id(call))):
             data["notify_target"] = asked
     await _check_notify_target(call, data)
-    view = (await answered(schedules.create_schedule(project["id"], data, created_via="manager")))["schedule"]
+    view = (await answered(schedules.create_schedule(project["id"], data, created_via="manager",
+                                                     provenance=call.provenance)))["schedule"]
     turn.created.add(view["schedule_id"])
     if turn.group:
         turn.blocks.append(GROUP_ENABLE_QUESTION)
@@ -377,7 +381,8 @@ async def _update(call: Call, row: Mapping[str, Any], expected: Mapping[str, str
     await _check_notify_target(call, data)
     _refuse_other_owner_template(call, row, data)
     before = (await answered(schedules.get_schedule(row["id"])))["schedule"]
-    view = (await answered(schedules.update_schedule(row["id"], data, **expected)))["schedule"]
+    view = (await answered(schedules.update_schedule(row["id"], data, provenance=call.provenance,
+                                                     **expected)))["schedule"]
     changed = await _changes(before, view)
     state = f"它现在{'已启用' if view['enabled'] else '是停用的'}。"
     if call.turn.group:  # the values (directories, commands, caps) are the operator's

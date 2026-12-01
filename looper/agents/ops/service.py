@@ -59,6 +59,7 @@ from typing import Any, cast
 
 from ... import child_env
 from .. import card_actions, chat_settings, cost_manager, receipts, receipts_settings
+from ..task_provenance import Read
 from ...db import card_actions as db_cards
 from ...db import ledger as db_ledger, manager_actions as db_actions, managers as db_managers, tasks as db_tasks, workflows as db_workflows
 from ...db.tasks import UntrustedInput
@@ -95,12 +96,6 @@ TOKEN_ENV = "LOOPER_AGENT_TOKEN"
 TURN_FILE_ENV = "LOOPER_AGENT_TURN_FILE"
 TRACE_ENV = "LOOPER_MCP_TRACE"  # the bridge's trace of each call's ``_meta`` keys (``mcp_server._trace_meta``)
 BINDINGS_KEPT = 64
-# The tools that put what a turn says into a task (``looper_task_update`` only with a new requirement): in a session
-# that found leads, the task they write is marked (RFC section 6.3).
-TAINTING_TOOLS = frozenset({"looper_task_create", "looper_task_instruct", "looper_task_gate_reply",
-                            "looper_task_update"})
-# The calls that start a task: they are judged by what the turn and its session read (``Call.untrusted``).
-STARTING_TOOLS = frozenset({"looper_task_create", "looper_task_control", "looper_chat_task_control"})
 CALLS_KEPT = 4096  # the tool_use ids the hook can place in their turn
 CONFIRMATION_SECONDS = 600
 # How long a write call waits for the tool_use of its turn's stream that it matches (the event may trail the call).
@@ -157,6 +152,8 @@ class _Pending:
     asker: Turn | None = None  # the turn that asked: a button runs the call as in it
     impact: str = ""  # what it does, as the block says it
     session_key: str | None = None
+    # What the asking turn and its session had read; None: stored by an earlier release, so not known.
+    untrusted: tuple[str, ...] | None = None
 
 
 # The Manager's tools (a task's Planner has its own, ``ops.planner``).
@@ -651,8 +648,8 @@ class ManagerOps:
                                                          "message; tell the user what you would do instead")
             if risk is not Risk.READ and (blocked := await self._outbound_check(tool, arguments, turn, risk)):
                 return blocked
-            call = Call(arguments, turn, self._platform, scope=scope,
-                        untrusted=await self._takes_outside(turn) if tool.name in STARTING_TOOLS else ())
+            call = Call(arguments, turn, self._platform, scope=scope, provenance=None if risk is Risk.READ
+                        else Read(await self._takes_outside(turn, resolved_session)))
             impact = await receipts.escalate(tool, call, watch)
             _check_answering(turn)  # stopped while escalate read: nothing runs and the user is asked nothing
             if impact is not None:
@@ -660,7 +657,8 @@ class ManagerOps:
                 if _not_operator(turn):
                     raise _OperatorOnly(turn)
                 pending = self._ask(tool, arguments, impact, turn, confirmation=call.confirmation,
-                                    session_key=resolved_session)
+                                    session_key=resolved_session,
+                                    untrusted=await self._takes_outside(turn, resolved_session))
                 await self._card(pending, turn)
                 action_id = await self._record(turn, tool, arguments, risk, "needs_confirmation",
                                                confirmation_id=pending.id)
@@ -677,9 +675,7 @@ class ManagerOps:
                 turn.outside.append(("leads", json.dumps(result["leads"], ensure_ascii=False)))
                 turn.untrusted.add(UntrustedInput.LEADS)
             if turn.untrusted - read:
-                await self._keep_read(turn)
-            elif tool.name in TAINTING_TOOLS and (tool.name != "looper_task_update" or "requirement" in arguments):
-                await self._mark_task(tool.task_id(arguments) or _created_task(result), turn)
+                await self._keep_read(turn, resolved_session)
             audited = isinstance(tool, RestrictedTool) and tool.audit_result is not None
             audit = tool.audit_result(answer) if audited else None  # type: ignore[union-attr]
         except _Recorded as exc:
@@ -744,8 +740,8 @@ class ManagerOps:
                 if await self._outbound_check(tool, arguments, turn, risk):
                     raise OpError(ErrorCode.BLOCKED, session_tools.SESSION_ERRORS[ErrorCode.BLOCKED])
             call = Call(arguments, turn, self._platform, scope=self._scope,
-                        confirmation={"session_key": session_key},
-                        untrusted=await self._takes_outside(turn) if tool.name in STARTING_TOOLS else ())
+                        confirmation={"session_key": session_key}, provenance=None if risk is Risk.READ
+                        else Read(await self._takes_outside(turn, session_key)))
             if tool.escalate is not None and await tool.escalate(call) is not None:
                 risk = Risk.HIGH
                 raise OpError(ErrorCode.FORBIDDEN, session_tools.HIGH_REFUSAL)
@@ -822,8 +818,13 @@ class ManagerOps:
             except OpError:
                 raise OpError(ErrorCode.FORBIDDEN, "the operation was not run: this Manager may no longer do "
                                                    "it") from None
+            # What the asking turn had read, and what the session read since.
+            asked = pending.untrusted if pending.untrusted is not None else (UntrustedInput.UNKNOWN.value,)
+            current = await self._takes_outside(turn, pending.session_key or MAIN_SESSION)
+            provenance = Read(tuple(sorted({*asked, *current})))
             result = _plain(await self._run_tool(tool, Call(pending.arguments, turn, self._platform, scope=scope,
-                                                          confirmation=pending.confirmation), watch))
+                                                          confirmation=pending.confirmation,
+                                                          provenance=provenance), watch))
         except Exception as exc:
             if isinstance(exc, OpError):
                 error = exc
@@ -837,8 +838,6 @@ class ManagerOps:
                                result={"message": str(error)}, confirmation_id=pending.id, watch=watch,
                                initiator=pending.asker)
             raise _Recorded(error, watch.shown) from None
-        if tool.name in TAINTING_TOOLS and (tool.name != "looper_task_update" or "requirement" in pending.arguments):
-            await self._mark_task(tool.task_id(pending.arguments) or _created_task(result), turn)
         await self._record(turn, tool, pending.arguments, Risk.HIGH, "ok", result=result, confirmation_id=pending.id,
                            watch=watch, initiator=pending.asker)
         return result
@@ -862,6 +861,8 @@ class ManagerOps:
                                        "block": pending.block, "impact": pending.impact, "asked_in": pending.asked_in,
                                        "turn": _turn_record(turn), "card": card.to_dict(),
                                        "session_key": pending.session_key}
+            if pending.untrusted is not None:
+                payload["untrusted"] = list(pending.untrusted)
             if (db_actions.masked(pending.arguments) == pending.arguments
                     and db_actions.masked(pending.confirmation) == pending.confirmation):
                 payload.update(arguments=pending.arguments, confirmation=pending.confirmation)
@@ -973,12 +974,14 @@ class ManagerOps:
                 asked_in=payload.get("asked_in"), at=self._clock() - float(row["age"]),
                 confirmation=dict(payload.get("confirmation") or {}), card=row["token"],
                 asker=_turn_from(payload.get("turn") or {}), impact=str(payload.get("impact") or payload["block"]),
-                session_key=payload.get("session_key"))
+                session_key=payload.get("session_key"),
+                untrusted=tuple(payload["untrusted"]) if isinstance(payload.get("untrusted"), list) else None)
             restored += 1
         return restored
 
     def _ask(self, tool: Tool, arguments: dict[str, Any], impact: str, turn: Turn, *,
-             confirmation: dict[str, Any], session_key: str | None = None) -> _Pending:
+             confirmation: dict[str, Any], session_key: str | None = None,
+             untrusted: tuple[str, ...] | None = None) -> _Pending:
         """Register ``tool``'s call for the user to confirm, replacing the chat's earlier one, and show it."""
         earlier = self._pending.pop(turn.chat_key, None)
         self._lapse(earlier)
@@ -988,7 +991,7 @@ class ManagerOps:
         block = f"需要你确认：\n{impact}\n回复「确认」就执行；回复别的就不执行。"
         pending = _Pending(id=f"c-{uuid.uuid4().hex[:12]}", tool=tool, arguments=arguments, block=block,
                            asked_in=turn.message_id, at=self._clock(), confirmation=dict(confirmation),
-                           asker=turn, impact=impact, session_key=session_key)
+                           asker=turn, impact=impact, session_key=session_key, untrusted=untrusted)
         self._pending[turn.chat_key] = pending
         while len(self._pending) > CONFIRMATION_CHATS:
             self._lapse(self._pending.pop(next(iter(self._pending))))
@@ -1242,7 +1245,7 @@ class ManagerOps:
         """``turn`` runs now; the note its message starts with (``_begin_turn``), then, in a user turn, what the
         operator's card buttons did in this chat since its last one (``_note_button``)."""
         if turn.origin in (TurnOrigin.IDLE_CHECK, TurnOrigin.TRIAGE):  # Looper wrote it from what others wrote
-            self.note_input(turn, UntrustedInput.RECORDS)
+            self.note_input(turn, UntrustedInput.RECORDS, session_key=session_key)
         note = self._begin_turn(turn, binding, session_key=session_key)
         if session_visibility.for_session(session_key, manager_id=self._scope.manager_id) is not None:
             return ""
@@ -1415,30 +1418,35 @@ class ManagerOps:
 
     # --- Tasks a session that found leads wrote (the outbound-review RFC, section 6.3) ---
 
-    def _session(self) -> str | None:
-        return getattr(self._platform.manager, "current_session_id", None)
+    def _session(self, key: str | None = None) -> str | None:
+        """The id of the session ``key`` names (by default the one the code runs on): a call comes in outside its
+        session's context, where the Manager's current session is main."""
+        manager = self._platform.manager
+        if manager is None or key is None or key == getattr(manager, "current_session_key", MAIN_SESSION):
+            return getattr(manager, "current_session_id", None)
+        return manager.session_id_of(key)
 
     def _session_key(self) -> str:
         return getattr(self._platform.manager, "current_session_key", MAIN_SESSION)
 
-    def note_input(self, turn: Turn | None, *sources: str) -> None:
+    def note_input(self, turn: Turn | None, *sources: str, session_key: str | None = None) -> None:
         """The Manager's session reads content from elsewhere (``turn``'s input, or the brief it starts with): from
         now on its tasks take it (``_takes_outside``). ``keep_untrusted`` stores it."""
         if turn is not None:
             turn.untrusted.update(sources)
-        if (session := self._session()) is None:
-            self._unplaced.setdefault(self._session_key(), set()).update(sources)
+        if (session := self._session(session_key)) is None:
+            self._unplaced.setdefault(session_key or self._session_key(), set()).update(sources)
         else:
             self._read.setdefault(session, set()).update(sources)
 
-    async def keep_untrusted(self) -> None:
+    async def keep_untrusted(self, session_key: str | None = None) -> None:
         """Store what the running session read, also what it read before it had an id."""
         from ...db import agent_sessions
 
-        if (session := self._session()) is None:
+        if (session := self._session(session_key)) is None:
             return
         read = self._read.setdefault(session, set())
-        read.update(self._unplaced.pop(self._session_key(), ()))
+        read.update(self._unplaced.pop(session_key or self._session_key(), ()))
         for source in sorted(read):
             if (session, source) in self._kept:
                 continue
@@ -1468,49 +1476,36 @@ class ManagerOps:
         if sources:
             self.note_input(None, *sources)
 
-    async def _keep_read(self, turn: Turn) -> None:
+    async def _keep_read(self, turn: Turn, session_key: str) -> None:
         """A call of this turn read content from elsewhere. A record that cannot be written fails the call: what it
         read is not handed on unrecorded."""
-        self.note_input(None, *turn.untrusted)
+        self.note_input(None, *turn.untrusted, session_key=session_key)
         try:
-            await self.keep_untrusted()
+            await self.keep_untrusted(session_key)
         except Exception as exc:
             logger.warning("cannot record what %s's session read", self._scope.manager_id, exc_info=True)
             raise OpError(ErrorCode.UNAVAILABLE, "Looper could not record that this session read content from "
                                                  "elsewhere, so it does not show it; tell the user, and try again "
                                                  "later") from exc
 
-    async def _takes_outside(self, turn: Turn) -> tuple[str, ...]:
-        """The content from elsewhere a task written in ``turn`` takes (``Call.untrusted``): what this turn read and
-        what its session read before. The one test for marking a task and for holding its start. A session whose
-        reads cannot be looked up counts as having read some (``unknown``)."""
+    async def _takes_outside(self, turn: Turn, session_key: str | None = None) -> tuple[str, ...]:
+        """The content from elsewhere a task written in ``turn`` takes (``Call.provenance``): what this turn read and
+        what its session (``session_key``; by default the one the code runs on) read before. A session whose reads
+        cannot be looked up counts as having read some (``unknown``)."""
         from ...db import agent_sessions
 
-        sources = set(turn.untrusted) | self._unplaced.get(self._session_key(), set())
-        if (session := self._session()) is not None:
-            sources |= self._read.get(session, set())
-            try:
+        key = session_key or self._session_key()
+        sources = set(turn.untrusted) | self._unplaced.get(key, set())
+        try:
+            if (session := self._session(session_key)) is not None:
+                sources |= self._read.get(session, set())
                 if await agent_sessions.leads_session(self._scope.manager_id) == session:
                     sources.add(UntrustedInput.LEADS)
                 sources |= await agent_sessions.untrusted_reads(self._scope.manager_id, session)
-            except Exception:
-                logger.warning("cannot read what %s's session read", self._scope.manager_id, exc_info=True)
-                sources.add(UntrustedInput.UNKNOWN)
+        except Exception:
+            logger.warning("cannot read what %s's session read", self._scope.manager_id, exc_info=True)
+            sources.add(UntrustedInput.UNKNOWN)
         return tuple(sorted(str(source) for source in sources))
-
-    async def _mark_task(self, task_id: str | None, turn: Turn) -> None:
-        """Mark ``task_id`` with the content from elsewhere it takes. A mark that cannot be written fails the call
-        (the change itself was made): the task's runs would go unchecked."""
-        if task_id is None or not (sources := await self._takes_outside(turn)):
-            return
-        try:
-            for source in sources:
-                await db_tasks.mark_untrusted(task_id, source)
-        except Exception as exc:
-            logger.warning("cannot mark task %s with what went into it", task_id, exc_info=True)
-            raise OpError(ErrorCode.UNAVAILABLE, f"the change to task {task_id} was made, but Looper could not record "
-                                                 f"that {', '.join(sources)} went into it, so its runs are not "
-                                                 "checked: tell the user") from exc
 
     # --- The outbound review's hook ---
 
