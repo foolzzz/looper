@@ -589,7 +589,7 @@ class SpawnService:
         handle = None
         admitted = False
         try:
-            manifest = keeper_module.read_json(directory / keeper_module.MANIFEST) or {}
+            manifest = await keeper_module.read_json_off_loop(directory / keeper_module.MANIFEST) or {}
             if (manifest.get("role") != "explorer" or manifest.get("record_id") != row["child_record_id"]
                     or manifest.get("task_id") != row["task_id"]):
                 return False
