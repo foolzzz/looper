@@ -199,6 +199,10 @@ class ProxyControl:
             return None
         return state
 
+    async def _read_state(self) -> dict | None:
+        # Periodic ticks and status polls read this file; a slow disk must not stall the loop.
+        return await asyncio.to_thread(self._state)
+
     async def _running(self, state) -> bool:
         child = self._children.get(state["pid"]) if state else None
         if child is not None and child.returncode is not None:
@@ -210,7 +214,7 @@ class ProxyControl:
         if cached:
             return self._health_cache if time.monotonic() - self._health_at < 15 else None
         result = None
-        state = self._state()
+        state = await self._read_state()
         if self._failed_health and (not state or any(
                 self._failed_health.get(key) != state[key] for key in ("instance", "pid"))):
             self._failed_health = None
@@ -392,7 +396,9 @@ class ProxyControl:
                         ended_at=route.ended_at or _now()).write(path)
 
     async def tick(self) -> None:
-        if self.gateway_enabled or (self.runtime_root / STATE_FILE).exists():
+        # The 5s check stats the state file even when recording is idle.
+        state_file = self.runtime_root / STATE_FILE
+        if self.gateway_enabled or await asyncio.to_thread(state_file.exists):
             health = await self._health()
             if not health or self._outdated:
                 await self._start()
@@ -444,7 +450,7 @@ class ProxyControl:
 
     async def status(self, *, cached: bool = False) -> dict:
         health = await self._health(cached=cached)
-        state = self._state()
+        state = await self._read_state()
         counters = health or self._failed_health or {}
         return {"enabled": self.enabled, "include_oauth": self.include_oauth, "proxy": {
             "state": "outdated" if health and self._outdated else "running" if health else
