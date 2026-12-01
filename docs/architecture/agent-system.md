@@ -993,8 +993,9 @@ counter visible in `manager_metrics.get` while work mode is enabled.
 
 #### Task Manager direct session: sandbox
 
-A direct session runs the model's Bash inside Claude Code's sandbox (macOS only for now: elsewhere
-it refuses with `sandbox_unavailable` and starts no process). The task directory is untrusted, so
+A direct session runs the model's Bash inside Claude Code's sandbox (macOS only for now: elsewhere,
+or where the self-check of the sandbox Looper's own git runs in fails, it refuses with
+`sandbox_unavailable` and starts no process). The task directory is untrusted, so
 the boundary is code, not configuration: `task_manager_sandbox` renders the `--settings` file and
 the launch flags, and no `tasks.conversations.*` field, environment variable or project file can loosen
 them.
@@ -1222,7 +1223,7 @@ task-branch check, so a turn either of them refuses does not use it up. The reas
 `budget_exhausted` (the 64 KiB total is already spent);
 the notice is a stored conversation event and never part of a model's input.
 
-Directory checks. A direct session starts only for an in-place task whose directory is the root of its own non-bare git repository. A worktree task (`workspace_mode` worktree), a linked worktree, or a submodule (`.git` is a file or a symlink) is refused with `worktree_unsupported`: v1 has no direct mode for a worktree task, and orchestrated mode is unchanged, so the commit-per-turn of worktree tasks (#1848) is not reached in direct mode. The operator's home is `workspace_is_home`. A system directory (`/`, or `/System`, `/Library`, `/usr`, `/bin`, `/sbin`, `/etc`, `/private/etc`, `/dev`, `/Applications`, `/cores`, and anything under those) is `workspace_in_system_dir`. A directory that is, or contains, trusted configuration (credentials, the operator's configuration, the Claude configuration directory, the runtime root, and the ops file) is `workspace_contains_trusted_config`. A subdirectory, a bare repository, or a directory that is not a git repository is `workspace_not_repo_root`. A directory that equals, contains, or is inside another live direct session is `workspace_overlaps_session`. Comparisons use the device and inode of the resolved directory, so two spellings of one directory are the same directory. One directory has one lock, `task-manager-locks/<device>-<inode>.lock` under the runtime root (the directory is mode 0700, the file mode 0600, and the file is never deleted). A second session that finds the lock held gets the same refusal and names the holder. The resident's stop releases the lock. After that lock is taken, still inside admission and before the resident starts, the directory that was opened by path must have the same device and inode as both the checked directory and the directory the lock was actually taken on, and the whole check, including the overlap check, runs again. So a parent directory and a child directory that both passed the earlier check cannot both start, and a directory renamed or replaced in between is refused with `workspace_unavailable` (`kind` `changed_after_check`). An OS error during the checks or the lock (the directory is gone, a permission or I/O error) is the same typed refusal. At `inspect`, a path with no repository (missing, a plain file, an empty directory) is `workspace_not_repo_root` / `not_git` (a subdirectory of a repository stays `subdirectory`, a bare repository `bare`); `not_a_directory` is used only when, at lock time, the directory is gone or no longer a directory, and `io_error` covers a symlink loop, a permission or I/O error, or a runtime root that cannot hold the lock directory), never a generic turn failure, and admission does not report started. The refusal result carries `kind` as a typed field. The checks and the lock run in a worker thread. The session is started from the path, so a same-user writer swapping the path or its `.git` from the identity comparison inside admission until the spawn is not detected (a documented residual risk, outside the v1 threat model). The lock is per runtime root and per exact directory: two Looper processes with different runtime roots, or a parent and a child directory across processes, are not serialized, and a machine-wide lock is not built. The runtime root must be on a local filesystem. The lock descriptor is close-on-exec. If the Looper process dies while the Claude process is still alive, the kernel releases the lock when the Looper process exits, which can be before that Claude process exits. That early release is accepted for v1. These checks run only while `tasks.conversations.manager_answers` is on, which defaults off.
+Directory checks. A direct session starts only for an in-place task whose directory is the root of its own non-bare git repository. A worktree task (`workspace_mode` worktree), a linked worktree, or a submodule (`.git` is a file or a symlink) is refused with `worktree_unsupported`: v1 has no direct mode for a worktree task, and orchestrated mode is unchanged, so the commit-per-turn of worktree tasks (#1848) is not reached in direct mode. The operator's home is `workspace_is_home`. A system directory (`/`, or `/System`, `/Library`, `/usr`, `/bin`, `/sbin`, `/etc`, `/private/etc`, `/dev`, `/Applications`, `/cores`, and anything under those) is `workspace_in_system_dir`. A directory that is, or contains, trusted configuration (credentials, the operator's configuration, the Claude configuration directory, the runtime root, and the ops file) is `workspace_contains_trusted_config`. The same reason, with the refusal's `kind` `vault` or `looper_checkout`, refuses a directory that overlaps (equals, contains or is inside) the knowledge vault or its worktree root, or the checkout Looper runs from (and the repository it is a linked worktree of): Looper runs git there outside its sandbox. A subdirectory, a bare repository, or a directory that is not a git repository is `workspace_not_repo_root`. A directory that equals, contains, or is inside another live direct session is `workspace_overlaps_session`. Comparisons use the device and inode of the resolved directory, so two spellings of one directory are the same directory. One directory has one lock, `task-manager-locks/<device>-<inode>.lock` under the runtime root (the directory is mode 0700, the file mode 0600, and the file is never deleted). A second session that finds the lock held gets the same refusal and names the holder. The resident's stop releases the lock. After that lock is taken, still inside admission and before the resident starts, the directory that was opened by path must have the same device and inode as both the checked directory and the directory the lock was actually taken on, and the whole check, including the overlap check, runs again. So a parent directory and a child directory that both passed the earlier check cannot both start, and a directory renamed or replaced in between is refused with `workspace_unavailable` (`kind` `changed_after_check`). An OS error during the checks or the lock (the directory is gone, a permission or I/O error) is the same typed refusal. At `inspect`, a path with no repository (missing, a plain file, an empty directory) is `workspace_not_repo_root` / `not_git` (a subdirectory of a repository stays `subdirectory`, a bare repository `bare`); `not_a_directory` is used only when, at lock time, the directory is gone or no longer a directory, and `io_error` covers a symlink loop, a permission or I/O error, or a runtime root that cannot hold the lock directory), never a generic turn failure, and admission does not report started. The refusal result carries `kind` as a typed field. The checks and the lock run in a worker thread. The session is started from the path, so a same-user writer swapping the path or its `.git` from the identity comparison inside admission until the spawn is not detected (a documented residual risk, outside the v1 threat model). The lock is per runtime root and per exact directory: two Looper processes with different runtime roots, or a parent and a child directory across processes, are not serialized, and a machine-wide lock is not built. The runtime root must be on a local filesystem. The lock descriptor is close-on-exec. If the Looper process dies while the Claude process is still alive, the kernel releases the lock when the Looper process exits, which can be before that Claude process exits. That early release is accepted for v1. These checks run only while `tasks.conversations.manager_answers` is on, which defaults off.
 
 Readback. A direct session does not trust that Claude Code applied what Looper injected: before the user message
 of a launch or a resume, and before every later turn, `task_manager_readback` asks the running process for its
@@ -4735,8 +4736,96 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   (`GIT_NO_LAZY_FETCH=1`): in a partial clone, objects not yet fetched are
   reported missing by Looper's git calls instead of being fetched.
   `tests/test_git_safe.py` fails on a direct `git` call elsewhere
-  in `looper/`, except for Looper's own checkout, a fresh clone, and the
-  knowledge vault, each listed there with its reason.
+  in `looper/`, except for Looper's own checkout, a fresh clone, the jail's
+  self-check and the knowledge vault, each listed there with its reason.
+- **Looper's git on project repositories a direct session may have written is
+  confined on macOS** (`looper/agents/git_jail.py`). A task Manager's direct
+  session edits the user's repository itself, and what it leaves in `.git`
+  stays for every later git call there. `looper/agents/git_confinement.py`
+  decides, once as a call of the helper starts, whether it runs under a
+  Seatbelt profile (`sandbox-exec`). It does when
+  `tasks.conversations.manager_answers` is on, or when the directory belongs to
+  the record of direct sessions. Before a direct session's process starts,
+  `looper serve` writes its repository to the `task_manager_direct_roots`
+  table; nothing removes a row (not turning the switch off, deleting the task
+  or restarting), and an upgrade records the in-place tasks that already have a
+  task branch. A session cannot write the record: it has neither the database
+  address nor the ops file, and its sandbox opens no network. A project move
+  records, inside its own transaction and before it renames the directory,
+  what was recorded at, under or around the old path at the new one, with the
+  device and inode, so Looper's git there is confined from the move on. The
+  upgrade stores the device and inode of each directory it records, when the
+  directory can be looked at. A directory
+  belongs to the record when it is inside or around a recorded one (known by
+  path, and by device and inode so a renamed directory still counts), is a
+  linked worktree or submodule of its repository, is a checkout in one of
+  Looper's workspace places, or is registered to a project that has a record
+  (read at start and at each new record). Inside `looper serve` only, an
+  unknown answer confines too: the record not read yet, or, with something
+  recorded, a directory outside the record whose repository cannot be told (no
+  repository there, an unreadable `.git` link, a clone, which names none).
+  Outside `serve` an unknown answer does not confine; a pointer that cannot be
+  read still leaves the places already named to compare. With
+  nothing recorded and the switch off, git runs as it does without the profile:
+  no profile, no extra process. Other platforms are unchanged: direct mode is
+  refused there.
+- **The commands outside `serve`** that run the helper:
+
+  | Command | Where its git runs | What confines it |
+  | --- | --- | --- |
+  | `looper doctor` | the default directory of each project that uses step worktrees | reads the switch and the record from the database before the first such call; with the database unreachable it knows no project and runs no git |
+  | `looper leads eval-export` (both forms) | the existing directory nearest the `--out` file | reads the switch and the record before the check; when they cannot be read it exits 6 and runs no git |
+  | `evals.prompt_regression`, `evals.advisor_acceptance` (operator notes of a task that has them) | a task directory the runner has just made, before any agent runs in it | reads neither, never confined: it is not a project and no session has run there |
+  | `evals.prompt_regression.task_manager_eval`, direct-mode cases and the deny probe (macOS) | a temporary directory the platform self-check makes: one `git config` that reads the operator's and system configuration for filters | not confined: it opens no project repository |
+
+  The two `looper` commands use the server's rules with the ops file's runtime
+  root and denied paths. A database `serve` has not upgraded to the record table
+  has no record. No other command (`loopercli`, `looper mcp-server`,
+  `looper service`, the hooks, the keeper) runs the helper.
+- **What a confined command may do.** It reads everything except the direct
+  session's read deny list (the server's, every Agent Profile's provider and
+  settings-layer environment as read at start, and what every recorded
+  session was denied when it was launched: that list is stored with its record
+  and stays denied after the profile changes and across restarts), writes only the repository's work tree and git directories (never the
+  parts of the git directory a session may not write) and the places the
+  command itself names (a worktree, snapshot or clone under Looper's runtime
+  root, a private index in Looper's temporary directory, a moved checkout's
+  `.git` link during a project move, a registered worktree a project move left
+  elsewhere), and has no network. A directory outside the work tree is
+  writable only when it points back (a linked worktree; during a project move
+  also an entry whose recorded path no longer exists) or lies inside an
+  enclosing checkout's repository (a submodule). `git branch -d`/`-D` writes
+  only the refs, their logs, `config` and `config.lock`. A command that reaches
+  outside is killed and refused as `sandbox_denied`, carrying none of its
+  output (git may leave a lock file behind, which the user removes); when the
+  profile cannot be applied the refusal is `sandbox_unavailable`; and direct
+  mode refuses to start unless a self-check finds that a confined read of a
+  synthetic denied file is killed, an allowed read works, git runs, and the
+  operator's own git configuration has no filter that would refuse every
+  confined command (below).
+- **Where confinement stops.** The knowledge vault's git (its commit hooks run
+  by design) and the git of `looper service upgrade` on Looper's own checkout
+  are not confined, so direct mode refuses a task directory that overlaps the
+  vault, its worktree root, or the checkout Looper runs from, and the vault
+  cannot be newly pointed (path or worktree root) at a recorded directory. A
+  record that already overlaps either one (an upgraded installation) is
+  reported as a warning when `serve` starts; Looper's git there stays
+  unconfined. **Known limit,
+  filters:** a filter in the operator's own git configuration that is not
+  `required` would be skipped by git when the profile stops it, storing
+  unfiltered content, so a confined command is refused as `optional_filter`,
+  and the self-check names such a filter as the reason direct mode cannot start.
+  A project that relies on Git LFS or a similar global filter needs
+  `filter.<name>.required = true` for direct mode, and a filter that needs the
+  network or writes outside the repository does not work in a confined
+  repository. **Residuals:** Seatbelt judges paths, so a hard link to a denied
+  file made beforehand by a process outside the sandbox is readable; what
+  Looper reads in its own process (the repository checks above) is not
+  confined; what the sessions recorded by an upgrade were denied is not known;
+  a directory that joins a recorded project, and that no direct
+  session ran in, counts from the next start or record; a copy of a recorded
+  repository made outside Looper is not recognized; and an environment changed
+  after start is denied from the next session that uses it.
 - **Git's output stays inside.** Git's messages can quote file content that
   Looper does not control. A git command that
   fails in a task, step or worktree directory, or in a repository a project move
@@ -7688,7 +7777,8 @@ detail, confidence and source messages (ref, chat, sender, `sent_at`, text). It
 is written only outside any git work tree or where `git check-ignore` matches it
 (`evals/runs/`), both judged on the path with its symbolic links resolved; a
 target that is itself a symbolic link, or anything else, is refused (exit 4)
-before the database is read. It is written through a mode-600 temporary file in
+before any lead is read (only what confines that git is read first, so with the
+database unreachable the command exits 6). It is written through a mode-600 temporary file in
 the resolved directory that replaces the target at once, so a failure (exit 2)
 leaves nothing behind. It prints counts only.
 
@@ -10422,8 +10512,13 @@ the token only to that URL and never follows a redirect.
   `loopercli config import --apply IMPORT_ID` requests application; `loopercli confirm CONFIRMATION_ID`
   completes the client confirmation.
 - **Skill.** `looper-skill` teaches a coding agent to use only these commands. `loopercli skill path` and `skill show`
-  print the packaged copy; installing it into Claude Code, Codex or OMP is in
-  [plugins/looper/README.md](../../plugins/looper/README.md). Looper never writes into those tools' directories.
+  print the packaged copy. `loopercli skill install [--agent claude|codex|dsh|agents|all] [--copy] [--force]`,
+  `skill status` and `skill uninstall` link (or copy) it into Claude Code's, Codex's or DSH's skill directory; see
+  [plugins/looper/README.md](../../plugins/looper/README.md). Looper writes there only when you run `skill install`,
+  and never replaces or removes anything that is not its own link or copy. A `skills` directory that is itself a link is
+  followed; links below the skill directory are never followed. Each target is checked before anything in it changes: one
+  that cannot be completed is refused untouched, anything that still fails is listed (the copy keeps its marker), the
+  exit code is non-zero, and every target is reported.
 
 ### Task lifecycle
 

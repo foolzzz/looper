@@ -202,6 +202,17 @@ def check_config(raw: Mapping, *, validate_profile: bool = True) -> VaultConfig:
     return VaultConfig(root, tuple(folders), rules, manager_read, source, worktree_root)
 
 
+async def configured_paths() -> tuple[Path, ...]:
+    """The directories the stored setting names (the vault and its worktrees), unchecked."""
+    stored = await system_settings.get_settings([SETTING_KEY])
+    try:
+        raw = json.loads(stored.get(SETTING_KEY) or "{}")
+        return tuple(Path(value) for value in (raw.get("path"), raw.get("worktree_root"))
+                     if isinstance(value, str) and os.path.isabs(value))
+    except (ValueError, AttributeError):
+        return ()
+
+
 async def load() -> tuple[VaultConfig | None, str | None]:
     """The setting, rechecked now; a stale setting is a problem, never an active vault."""
     stored = await system_settings.get_settings([SETTING_KEY])
@@ -260,6 +271,18 @@ async def settings_view() -> dict:
             "problem": problem, **({"worktree_root": raw["worktree_root"]} if raw.get("worktree_root") else {})}
 
 
+async def _refuse_recorded(config: VaultConfig) -> None:
+    """The vault's git is not confined, so it cannot be newly pointed where a direct session has run."""
+    from . import git_confinement
+
+    for place in (config.path, config.worktree_root):
+        if place is None or (found := await asyncio.to_thread(git_confinement.record_overlap, place)) is None:
+            continue
+        if place not in await configured_paths():
+            raise ValueError(f"{place} overlaps {found}, which a task Manager's direct session may have written; "
+                             "Looper runs the vault's git outside the sandbox, so choose another directory")
+
+
 async def update_settings(body: Mapping) -> dict:
     from . import projects
 
@@ -270,6 +293,7 @@ async def update_settings(body: Mapping) -> dict:
             await system_settings.put_settings({SETTING_KEY: None})
         else:
             config = check_config(body)
+            await _refuse_recorded(config)
             await system_settings.put_settings({SETTING_KEY: json.dumps({
                 "path": str(config.path), "writable": list(config.writable), "rules_file": config.rules_file,
                 **({"profile_source": config.profile_source} if config.profile_source != DEFAULT_PROFILE_SOURCE else {}),
