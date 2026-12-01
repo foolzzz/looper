@@ -13,7 +13,7 @@ macOS the kernel enforces the boundary instead, for each ``git_safe`` command (t
 
 The profile cannot see a hard link made to a denied file by a process outside the sandbox (Seatbelt judges paths),
 and it does not cover what Looper reads in its own process. Other platforms are unchanged: direct mode is refused
-there.
+there. This confinement does not currently prevent a confined process from reading its parent processes' environment.
 """
 from __future__ import annotations
 

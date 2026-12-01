@@ -4966,7 +4966,9 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   a directory that joins a recorded project, and that no direct
   session ran in, counts from the next start or record; a copy of a recorded
   repository made outside Looper is not recognized; and an environment changed
-  after start is denied from the next session that uses it.
+  after start is denied from the next session that uses it. This confinement
+  does not currently prevent a confined process from reading its parent
+  processes' environment.
 - **Git's output stays inside.** Git's messages can quote file content that
   Looper does not control. A git command that
   fails in a task, step or worktree directory, or in a repository a project move
