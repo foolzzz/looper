@@ -172,8 +172,11 @@ def test_startup_session_sweep_keeps_loop_responsive(tmp_path, monkeypatch):
     async def run(pool):
         directory = room.run_session_dir(tmp_path, "codex", "ended-task", "run").parent
         directory.mkdir(parents=True)
+        (directory / "body").write_text("session")
+        pending = directory.parent / room.RUN_SESSION_PENDING_DELETE / directory.name
         ticking = True
         ticker = None
+        observed: dict = {}
         _STALLED.clear()
 
         async def keeping_sessions(**kwargs):
@@ -188,15 +191,40 @@ def test_startup_session_sweep_keeps_loop_responsive(tmp_path, monkeypatch):
             with original_measure(startup, key):
                 yield
             if key == "run_sessions":
-                raise Swept
+                # The rename ends here. Deletion of the pending copy is later, after HTTP listens.
+                observed["staged"] = (
+                    not directory.exists() and pending.is_dir()
+                    and (pending / "body").read_text() == "session")
 
         original_remove = shutil.rmtree
         removed = []
 
         def slow_remove(path, *args, **kwargs):
-            removed.append(Path(path))
-            _block_until_the_loop_ticks(path)
+            target = Path(path)
+            # Other startup cleanup (config imports) already runs on the loop.
+            # Only the kept-session directory is the removal this test watches.
+            if target == pending or pending in target.parents or target == directory or directory in target.parents:
+                removed.append(target)
+                _block_until_the_loop_ticks(target)
             return original_remove(path, *args, **kwargs)
+
+        start_http = serve.AgentHTTPServer.start
+
+        async def http_started(server):
+            await start_http(server)
+            observed["listener"] = server._server
+
+        async def scheduler_reached(_scheduler):
+            deadline = asyncio.get_running_loop().time() + 5
+            while pending.exists() and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.05)
+            assert observed.get("staged") is True
+            assert not pending.exists()
+            assert not directory.exists()
+            assert observed["listener"].is_serving()
+            assert not _STALLED, f"the event loop did not run while removing {_STALLED}"
+            observed["serving"] = True
+            raise Swept
 
         monkeypatch.setattr(shutil, "rmtree", slow_remove)
         monkeypatch.setattr(db_room, "tasks_keeping_sessions", keeping_sessions)
@@ -205,8 +233,14 @@ def test_startup_session_sweep_keeps_loop_responsive(tmp_path, monkeypatch):
         monkeypatch.setattr(db, "init_pool", AsyncMock(return_value=pool))
         monkeypatch.setattr(db, "close_pool", AsyncMock())
         monkeypatch.setattr(profile_registry, "register_found_runtimes", AsyncMock(return_value=[]))
+        monkeypatch.setattr(serve, "_enabled_bot_rows", AsyncMock(return_value=[]))
+        monkeypatch.setattr(serve, "_advisory_startup_checks", AsyncMock())
+        monkeypatch.setattr(serve.AgentSupervisor, "start_all", AsyncMock())
+        monkeypatch.setenv("TZ", "UTC")
         monkeypatch.setattr(serve.self_check, "check_database", AsyncMock(return_value=
                             serve.self_check.Check("database", "Database", "ok", "ready")))
+        monkeypatch.setattr(serve.AgentHTTPServer, "start", http_started)
+        monkeypatch.setattr(serve.Scheduler, "start", scheduler_reached)
         # Recording is unrelated to reclaiming sessions and must not launch a recorder.
         await pool.execute("INSERT INTO system_settings (key, value) VALUES ('llmrec.enabled', 'false') "
                            "ON CONFLICT (key) DO UPDATE SET value = 'false'")
@@ -217,12 +251,17 @@ def test_startup_session_sweep_keeps_loop_responsive(tmp_path, monkeypatch):
         try:
             with pytest.raises(Swept):
                 await serve._run_agent_system(ops=ops, runtime_root=tmp_path, work_dir=tmp_path, skip_backup=True)
+            assert observed["serving"] is True
         finally:
+            thread = getattr(room, "_sweep_thread", None)
+            if thread is not None:
+                thread.join(5)
             ticking = False
             if ticker is not None:
                 await ticker
-        assert removed == [directory]
+        assert pending in removed
         assert not directory.exists()
+        assert not pending.exists()
         assert not _STALLED, f"the event loop did not run while removing {_STALLED}"
 
     run_db(run, monkeypatch, timeout=45)

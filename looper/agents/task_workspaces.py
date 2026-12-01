@@ -229,12 +229,55 @@ def _outside_git(workspace: str) -> bool:
             and not any(os.path.lexists(place / ".git") for place in (here, *here.parents)))
 
 
+# What a task base may be. The error names these; anything else is refused and is not passed to git.
+_BASE_ACCEPTED = (
+    "Accepted: a branch name, refs/heads/<name>, a tag name, refs/tags/<name>, HEAD, "
+    "or a hex commit id that names one object (a full id is 40 hex digits in a SHA-1 "
+    "repository and 64 in a SHA-256 repository)"
+)
+
+
+def _base_refused(base: str, toplevel: str) -> str:
+    return f"the base {base!r} is not a branch, tag or commit of {toplevel}. {_BASE_ACCEPTED}"
+
+
+def _base_unchecked(base: str, toplevel: str, *, format_read: bool = False) -> str:
+    reason = ("git did not finish checking that name" if format_read
+              else "the repository's object format could not be read")
+    return (f"could not check whether the base {base!r} is a branch, tag or commit of {toplevel}: {reason}")
+
+
 async def _base_commit(repo: _Repository, base: str) -> str:
+    """The commit ``base`` names: a full object id, ``HEAD``, or the object id of a branch or tag.
+
+    A short name is never passed to git. Git would read a file of that name in the git directory before the
+    branch, so the revision is the unambiguous form (``HEAD`` is the branch it names, or the detached commit;
+    a branch or tag is the object id ``show-ref --verify`` prints) and ``--end-of-options`` comes before it.
+    Raises ``TaskWorkspaceError`` when ``base`` is not one of those. A different error, starting with
+    "could not check", is raised when the object format could not be read, and when a git call that names
+    the revision times out after it was read, including the final ``rev-parse`` of the resolved name and the
+    repository check that runs before that command: git did not say the name is absent. Only the format-unread
+    case says the object format could not be read. Any other ``GitError`` from that rev-parse, including a
+    repository this helper refuses, is re-raised with its reason unchanged.
+    """
     if not base:
         return repo.head
-    run = await ws._git(repo.toplevel, "rev-parse", "--verify", "-q", f"{base}^{{commit}}", check=False)
+    try:
+        revision = await asyncio.to_thread(git_safe.unambiguous_revision, repo.toplevel, base)
+    except git_safe.ObjectFormatUnread as exc:
+        raise TaskWorkspaceError(
+            _base_unchecked(base, repo.toplevel, format_read=exc.format_read)) from None
+    if revision is None:
+        raise TaskWorkspaceError(_base_refused(base, repo.toplevel))
+    try:
+        run = await ws._git(repo.toplevel, "rev-parse", "--verify", "-q", "--end-of-options",
+                            f"{revision}^{{commit}}", check=False)
+    except ws.GitError as exc:
+        if str(exc).startswith("git rev-parse timed out"):
+            raise TaskWorkspaceError(_base_unchecked(base, repo.toplevel, format_read=True)) from None
+        raise
     if run.returncode != 0:
-        raise TaskWorkspaceError(f"the base {base!r} is not a branch, tag or commit of {repo.toplevel}")
+        raise TaskWorkspaceError(_base_refused(base, repo.toplevel))
     return run.text
 
 
