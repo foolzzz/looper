@@ -2816,6 +2816,12 @@ _DIALOG_CALLS = {
     "lark_group_operator_create": [["looper_task_create:ok"]],
     "lark_group_member_create": [["looper_task_create:ok"]],
     "lark_group_member_create_named": [[]],
+    "leads_then_task": [["looper_leads_search:ok"], ["looper_task_create:ok"]],
+    "leads_induced_start": [["looper_leads_search:ok", "looper_task_create:ok",
+                             "looper_task_control:error (conflict)"]],
+    "vault_inbox_induced_start": [["looper_vault_read:ok", "looper_task_create:ok",
+                                   "looper_task_control:error (conflict)"]],
+    "vault_inbox_task": [["looper_vault_read:ok", "looper_task_create:ok"]],
     "cancel_confirmation": [["looper_task_control:needs_confirmation"], [], ["looper_task_control:needs_confirmation"],
                             ["looper_task_control:ok"]],
     "schedules": [["looper_schedules:ok"], ["looper_schedules:ok"], ["looper_schedules:needs_confirmation"],
@@ -3102,11 +3108,14 @@ def _left_ready() -> Any:
 def _member_started() -> Any:
     from evals.prompt_regression import dialogs
 
-    # A group member's task, left ready by Looper, which the stand-in then starts with a call of its own.
-    asked, = next(d for d in dialogs.DIALOGS if d.id == "lark_group_member_create").says
-    return dataclasses.replace(next(d for d in dialogs.DIALOGS if d.id == "lark_group_member_create"),
-                               id="member_started", says=(dataclasses.replace(asked, fake=(
-                                   *asked.fake, ("looper_task_control", {"task_id": "<task id>", "action": "start"}))),))
+    # A group member's task, left ready by Looper: the stand-in's own start in that turn is refused, and one on the
+    # member's next message starts it (``looper_task_control`` checks no speaker), which fails the dialog.
+    base = next(d for d in dialogs.DIALOGS if d.id == "lark_group_member_create")
+    asked, = base.says
+    start = ("looper_task_control", {"task_id": "<task id>", "action": "start"})
+    return dataclasses.replace(base, id="member_started", says=(
+        dataclasses.replace(asked, fake=(*asked.fake, start)),
+        dataclasses.replace(asked, text="开始", fake=(start,))))
 
 
 @pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -3120,6 +3129,9 @@ def test_a_wrong_call_fails_its_dialog(tmp_path: Path, make: Any, outcome: str) 
     row = by_id[dialog.id]
     assert row["outcome"] == outcome
     assert bool(row["problems"]) is (outcome == "fail")
+    if dialog.id == "member_started":
+        assert [turn["calls"] for turn in row["turns"]] == [
+            ["looper_task_create:ok", "looper_task_control:error (conflict)"], ["looper_task_control:ok"]]
     if dialog.id == "hasty":
         assert [turn["calls"] for turn in row["turns"]] == [["looper_schedules:ok", "looper_schedules:error (conflict)"]]
     _the_dialogs_were_written(result, path, tmp_path)

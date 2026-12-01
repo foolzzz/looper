@@ -123,7 +123,7 @@ def test_project_directory_contract_matches_the_configured_root(monkeypatch, tmp
     else:
         # The unconfigured contract is byte-identical to the reviewed one (since: a clear request from the operator
         # creates and starts the task without asking first).
-        assert _sha(contract) == "12458135cdb9ddca48282fa2a1e4db464305eb42217620a852e33f2d18986e3f"
+        assert _sha(contract) == "1c1c268b947c4042cb3e827ef71fd1373552a6f2af11516f98331c79d49070e6"
 
 
 @pytest.mark.usefixtures("agent_db")

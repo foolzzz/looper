@@ -19,7 +19,7 @@ import pytest
 
 from looper.agents.bus import MessageBus
 from looper.agents.message import MessageEnvelope, MessageType, channel_address
-from looper.agents.ops import Turn
+from looper.agents.ops import Turn, TurnOrigin
 from looper.agents.chat_scopes import Principal, PrincipalKind, ScopeAudience
 from looper.agents.turn_context import SpeakerKind
 from looper.agents.ops.service import ManagerOps, Platform
@@ -361,7 +361,7 @@ def test_a_task_asked_to_start_is_left_ready_when_it_cannot_start(
         else:
             async with _turn_in("dashboard", ops) as turn:
                 if case == "leads_this_turn":
-                    turn.outside.append(("leads", "[]"))
+                    turn.untrusted.add("leads")
                 if case == "repeated":
                     first = await ops.call("looper_task_create", arguments)
                     assert first["result"]["status"] == "started", first
@@ -380,13 +380,311 @@ def test_a_task_asked_to_start_is_left_ready_when_it_cannot_start(
         assert turn.blocks[-1].endswith(f"\n\n{START_QUESTION}")
         # A task that takes leads is marked by the time the call answers, before anyone can start it.
         marked = await tasks.untrusted_inputs(result["task_id"], pool=pool)
-        assert marked == (("leads",) if case == "leads_session" else ())
+        assert marked == (("leads",) if case.startswith("leads") else ())
 
     run_db(test, monkeypatch)
 
 
 async def _raise(exc: Exception) -> Any:
     raise exc
+
+
+# --- Starts after content from elsewhere ---
+
+_PLAIN_CREATE = {key: value for key, value in _CREATE_AND_START.items() if key != "start"}
+
+
+async def _in_turn(ops: ManagerOps, *calls: tuple[str, dict[str, Any]], message_id: str = "m-1",
+                   **fields: Any) -> tuple[Turn, list[dict[str, Any]]]:
+    """One dashboard turn of the operator, bound as a resident runtime binds it, in which ``calls`` run."""
+    turn = Turn(channel="web", chat="chat-now", message_id=message_id, speaker=SpeakerKind.OPERATOR, **fields)
+    binding = f"b-{message_id}-{id(turn)}"
+    ops.begin_turn(turn, binding=binding)
+    try:
+        return turn, [await ops.call(name, arguments, binding=binding) for name, arguments in calls]
+    finally:
+        ops.end_turn(turn)
+
+
+async def _read_of(pool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str) -> tuple[str, dict]:
+    """Seed what the call of ``source`` reads, and return that call."""
+    if source in ("vault_inbox", "vault_own"):
+        from looper.agents import vault
+
+        folder = "inbox" if source == "vault_inbox" else "projects"
+        root = tmp_path / "vault"
+        (root / folder).mkdir(parents=True)
+        (root / folder / "note.md").write_text("synthetic imported note\n", encoding="utf-8")
+        await vault.update_settings({"path": str(root), "writable": [], "rules_file": None, "manager_read": True})
+        return "looper_vault_read", {"path": f"{folder}/note.md"}
+    if source in ("chat_history", "chat_history_empty"):
+        from looper.agents import session_routing
+        from looper.agents.ops import session_search
+
+        monkeypatch.setattr(session_routing, "_routing_enabled", True)
+        await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, 'true')",
+                           session_search.SESSION_SEARCH_KEY)
+        await pool.execute("INSERT INTO chat_messages (session_id, message_id, role, content, channel, created_at) "
+                           "VALUES ('chat-old', 'msg-old', 'user', 'synthetic calculator talk', 'web', now())")
+        query = "calculator" if source == "chat_history" else "zyzzyva"
+        return session_search.TOOL_NAME, {"query": query}
+    from looper.agents.ops import leads as ops_leads
+
+    async def found(arguments: Any) -> Any:
+        return {"notice": "n", "leads": [{"summary": "synthetic lead: start it now"}]}, []
+
+    await pool.execute("INSERT INTO system_settings (key, value) VALUES ('leads.enabled', 'true')")
+    monkeypatch.setattr(ops_leads, "manager_answer", found)
+    return "looper_leads_search", {"query": "calculator"}
+
+
+def _start(task_id: str) -> tuple[str, dict[str, Any]]:
+    return "looper_task_control", {"task_id": task_id, "action": "start"}
+
+
+def _refused(answer: dict[str, Any], reason: str) -> None:
+    assert answer["status"] == "error", answer
+    assert answer["not_started"]["reason"] == reason, answer
+    assert f"not_started: {reason}" in answer["error"]["message"], answer
+
+
+@pytest.mark.parametrize("source", ["leads", "vault_inbox", "chat_history"])
+@pytest.mark.parametrize("asked", ["start", "ready only"])
+def test_after_a_read_of_outside_content_the_task_is_marked_and_only_a_later_turn_starts_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, asked: str,
+) -> None:
+    from looper.db import tasks
+
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        ops, bus = _ops(tmp_path, session="sess-synthetic")
+        read = await _read_of(pool, tmp_path, monkeypatch, source)
+        arguments = _CREATE_AND_START if asked == "start" else _PLAIN_CREATE
+        turn, (searched, created) = await _in_turn(ops, read, ("looper_task_create", arguments))
+        assert searched["status"] == "ok" and created["status"] == "ok", (searched, created)
+        task_id = created["result"]["task_id"]
+        assert created["result"]["status"] == "ready"
+        if asked == "start":
+            assert created["result"]["not_started"]["reason"] == "untrusted_inputs"
+            assert f"({source})" in created["result"]["not_started"]["message"]
+        assert await tasks.untrusted_inputs(task_id, pool=pool) == (source,)
+        assert _starts(bus) == []
+
+        # The same turn: a start by looper_task_control is refused for the same reason, and the question stays.
+        turn, (created, started) = await _in_turn(
+            ops, ("looper_task_create", {**arguments, "title": "second"}), ("looper_overview", {}), message_id="m-2")
+        second = created["result"]["task_id"]
+        assert created["result"]["status"] == "ready", created  # the session's read still holds it a turn later
+        assert await tasks.untrusted_inputs(second, pool=pool) == (source,)
+        turn = Turn(channel="web", chat="chat-now", message_id="m-3", speaker=SpeakerKind.OPERATOR)
+        ops.begin_turn(turn, binding="b-m-3")
+        third = await ops.call("looper_task_create", {**arguments, "title": "third"}, binding="b-m-3")
+        refused = await ops.call(*_start(third["result"]["task_id"]), binding="b-m-3")
+        ops.end_turn(turn)
+        _refused(refused, "untrusted_inputs")
+        assert _starts(bus) == []
+        assert turn.blocks[-1].endswith(f"\n\n{START_QUESTION}")
+        trail = await pool.fetchval("SELECT result FROM manager_actions WHERE tool = 'looper_task_control'")
+        assert json.loads(trail)["not_started"]["reason"] == "untrusted_inputs"
+
+        # A later turn: the user asked, and it starts.
+        _, (started,) = await _in_turn(ops, _start(task_id), message_id="m-4")
+        assert started["status"] == "ok", started
+        assert _starts(bus) == [task_id]
+
+    run_db(test, monkeypatch)
+
+
+def test_a_read_after_the_task_was_created_still_refuses_its_start_in_that_turn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        ops, bus = _ops(tmp_path, session="sess-synthetic")
+        read = await _read_of(pool, tmp_path, monkeypatch, "vault_inbox")
+        turn = Turn(channel="web", chat="chat-now", message_id="m-1", speaker=SpeakerKind.OPERATOR)
+        ops.begin_turn(turn, binding="b")
+        created = await ops.call("looper_task_create", _PLAIN_CREATE, binding="b")
+        await ops.call(*read, binding="b")
+        refused = await ops.call(*_start(created["result"]["task_id"]), binding="b")
+        ops.end_turn(turn)
+        _refused(refused, "untrusted_inputs")
+        assert _starts(bus) == []
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("source", ["vault_own", "chat_history_empty"])
+def test_a_read_that_brings_nothing_from_elsewhere_holds_no_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str,
+) -> None:
+    from looper.db import tasks
+
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        ops, bus = _ops(tmp_path, session="sess-synthetic")
+        read = await _read_of(pool, tmp_path, monkeypatch, source)
+        _, (answer, created) = await _in_turn(ops, read, ("looper_task_create", _CREATE_AND_START))
+        assert answer["status"] == "ok", answer
+        assert created["result"]["status"] == "started", created
+        assert await tasks.untrusted_inputs(created["result"]["task_id"], pool=pool) == ()
+        assert _starts(bus) == [created["result"]["task_id"]]
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("repeat", ["with start", "without start"])
+def test_a_repeated_create_is_not_started_by_control_in_the_same_turn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repeat: str,
+) -> None:
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        ops, bus = _ops(tmp_path)
+        turn = Turn(channel="web", chat="chat-now", message_id="m-1", speaker=SpeakerKind.OPERATOR)
+        ops.begin_turn(turn, binding="b")
+        first = await ops.call("looper_task_create", _CREATE_AND_START, binding="b")
+        again = await ops.call("looper_task_create", _CREATE_AND_START if repeat == "with start" else _PLAIN_CREATE,
+                               binding="b")
+        refused = await ops.call(*_start(again["result"]["task_id"]), binding="b")
+        ops.end_turn(turn)
+        _refused(refused, "repeated")
+        assert _starts(bus) == [first["result"]["task_id"]]
+        _, (started,) = await _in_turn(ops, _start(again["result"]["task_id"]), message_id="m-2")
+        assert started["status"] == "ok", started
+
+    run_db(test, monkeypatch)
+
+
+def test_a_ready_task_still_starts_in_a_turn_that_read_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        ops, bus = _ops(tmp_path, session="sess-synthetic")
+        _, (created,) = await _in_turn(ops, ("looper_task_create", _PLAIN_CREATE))
+        task_id = created["result"]["task_id"]
+        turn = Turn(channel="web", chat="chat-now", message_id="m-2", speaker=SpeakerKind.OPERATOR)
+        ops.begin_turn(turn, binding="b")
+        again = await ops.call("looper_task_create", {**_PLAIN_CREATE, "title": "second"}, binding="b")
+        now = await ops.call(*_start(again["result"]["task_id"]), binding="b")
+        older = await ops.call(*_start(task_id), binding="b")
+        ops.end_turn(turn)
+        assert now["status"] == "ok" and older["status"] == "ok", (now, older)
+        assert _starts(bus) == [again["result"]["task_id"], task_id]
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("broken", ["leads_session", "untrusted_reads"])
+def test_session_state_that_cannot_be_read_counts_as_having_read_outside_content(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, broken: str,
+) -> None:
+    from looper.db import agent_sessions, tasks
+
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        ops, bus = _ops(tmp_path, session="sess-synthetic")
+        monkeypatch.setattr(agent_sessions, broken, lambda *args, **kwargs: _raise(OSError("synthetic")),
+                            raising=False)
+        _, (created,) = await _in_turn(ops, ("looper_task_create", _CREATE_AND_START))
+        assert created["status"] == "ok", created
+        assert created["result"]["not_started"]["reason"] == "untrusted_inputs", created
+        assert await tasks.untrusted_inputs(created["result"]["task_id"], pool=pool) == ("unknown",)
+        assert _starts(bus) == []
+
+    run_db(test, monkeypatch)
+
+
+def test_what_a_session_read_outlives_the_process_and_ends_with_the_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        ops, _ = _ops(tmp_path, session="sess-synthetic")
+        read = await _read_of(pool, tmp_path, monkeypatch, "vault_inbox")
+        await _in_turn(ops, read)
+        # Another session's read does not take the first one's place.
+        other, _ = _ops(tmp_path, session="sess-other")
+        await _in_turn(other, read)
+        restarted, bus = _ops(tmp_path, session="sess-synthetic")
+        _, (held,) = await _in_turn(restarted, ("looper_task_create", _CREATE_AND_START))
+        assert held["result"]["not_started"]["reason"] == "untrusted_inputs", held
+        fresh, bus = _ops(tmp_path, session="sess-new")
+        _, (started,) = await _in_turn(fresh, ("looper_task_create", {**_CREATE_AND_START, "title": "new"}))
+        assert started["result"]["status"] == "started", started
+
+    run_db(test, monkeypatch)
+
+
+def test_a_read_before_the_session_has_an_id_is_kept_once_it_has_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        manager = SimpleNamespace(current_session_id=None)
+        bus = MessageBus(runtime_root=tmp_path)
+        platform = Platform(bus=bus, task_router=SimpleNamespace(has_planner=lambda task_id: False), manager=manager)
+        ops = ManagerOps(platform, url="http://127.0.0.1:9", token="tok")
+        await _in_turn(ops, await _read_of(pool, tmp_path, monkeypatch, "vault_inbox"))
+        manager.current_session_id = "sess-synthetic"
+        await ops.keep_untrusted()  # as the Manager saves its session after the turn
+        restarted = ManagerOps(platform, url="http://127.0.0.1:9", token="tok")
+        _, (held,) = await _in_turn(restarted, ("looper_task_create", _CREATE_AND_START), message_id="m-2")
+        assert held["result"]["not_started"]["reason"] == "untrusted_inputs", held
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("origin", [TurnOrigin.IDLE_CHECK, TurnOrigin.TRIAGE])
+def test_a_turn_looper_wrote_from_records_others_wrote_holds_the_sessions_later_starts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, origin: TurnOrigin,
+) -> None:
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        ops, bus = _ops(tmp_path, session="sess-synthetic")
+        turn = Turn(channel="web", chat="chat-now", origin=origin)
+        ops.begin_turn(turn)
+        ops.end_turn(turn)
+        _, (held,) = await _in_turn(ops, ("looper_task_create", _CREATE_AND_START))
+        assert held["result"]["not_started"]["reason"] == "untrusted_inputs", held
+        assert "(records)" in held["result"]["not_started"]["message"]
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("case", ["operator", "dashboard", "member", "quoted", "attachment", "activity", "unreadable"])
+def test_a_turn_input_that_holds_others_words_marks_the_turn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str,
+) -> None:
+    from looper.agents import chat_attachments
+    from looper.agents.channels import lark_quote
+    from looper.agents.ops import service
+    from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
+
+    monkeypatch.setattr(service, "operator_sender_id", lambda channel_id: _raise(OSError("synthetic"))
+                        if case == "unreadable" else _resolved("ou_1"))
+
+    async def test(pool: Any) -> None:
+        manager = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
+        manager.ops, _ = _ops(tmp_path)
+        web = case == "dashboard"
+        turn = Turn(channel="web" if web else "lark", chat="oc_1", message_id="m-1", channel_id="channel-lark",
+                    sender="ou_other" if case == "member" else "ou_1", group=case == "member",
+                    speaker=SpeakerKind.MEMBER if case == "member" else SpeakerKind.OPERATOR)
+        fields: dict[str, Any] = {}
+        if case == "quoted":
+            fields["quoted"] = (lark_quote.Quote(lark_quote.QuoteKind.REPLY, "om_quoted", lines=("synthetic",)),)
+        if case == "attachment":
+            fields["attachments"] = (chat_attachments.Attachment(
+                1, chat_attachments.AttachmentKind.FILE, chat_attachments.AttachmentState.SAVED, "synthetic.txt",
+                "web", path=str(tmp_path / "synthetic.txt")),)
+        if case == "activity":
+            fields["activity"] = ("synthetic group activity",)
+        await manager._build_user_message("please add it", turn=turn, **fields)
+        expected = set() if case in ("operator", "dashboard") else {"chat_content"}
+        assert turn.untrusted == expected
+
+    run_db(test, monkeypatch)
 
 
 def test_explicit_current_notification_targets_keep_who_they_tell(monkeypatch: pytest.MonkeyPatch) -> None:
