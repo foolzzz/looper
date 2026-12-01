@@ -217,9 +217,14 @@ def test_an_unsettled_process_counts_at_its_reservation_until_it_ends_cleanly(wo
         assert ledger.spent() == pytest.approx(0.5 + SONNET)
         scope.settle(0.01, "pass")  # the case ends while its process lives: the reservation stays
         assert ledger.spent() == pytest.approx(0.01 + 0.5 + SONNET)
+        (launch,) = launch_rows(ledger)
+        assert launch["state"] == "open" and launch["spent_usd"] == pytest.approx(0.5 + SONNET)
+        assert launch["open_because"] == {"process_state": "running"}
     finally:
         out, _ = process.communicate(timeout=60)
     assert b'"total_cost_usd": 0.07' in out
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "done" and "open_because" not in launch
 
 
 def test_a_clean_process_settles_at_its_reported_cost_and_a_killed_one_does_not(world, monkeypatch):
@@ -304,7 +309,10 @@ def launch_rows(ledger: spending.SpendLedger) -> list[dict]:
     latest: dict[str, dict] = {}
     for row in ledger.rows:
         if row.get("kind") == "launch":
-            latest[row["launch"]] = {**latest.get(row["launch"], {}), **row}
+            merged = {**latest.get(row["launch"], {}), **row}
+            if merged.get("state") == "done":
+                merged.pop("open_because", None)
+            latest[row["launch"]] = merged
     return list(latest.values())
 
 
@@ -448,6 +456,7 @@ while not os.path.exists(os.environ["FAKE_GATE"]):
         assert launch["state"] == "open"
         assert launch["spent_usd"] == pytest.approx(0.5 + SONNET)
         assert ledger.spent() == pytest.approx(0.5 + SONNET)
+        assert launch["open_because"] == {"process_state": "wrapper_gone"}
     finally:
         gate.touch()
         if process.poll() is None:
@@ -634,6 +643,183 @@ sys.stdin.read()
                           capture_output=True, text=True, timeout=60)
     assert done.returncode == 0
     assert ledger.spent() == pytest.approx(0.01 if settled else 0.3 + SONNET)
+
+
+def _open_reason(**over: object) -> dict:
+    reason: dict = {"tail_types": [], "input_after_result": False, "exit_code": 0, "signal": None,
+                    "result_seen": False, "tail_unparsed": 0, "tail_truncated": False,
+                    "inputs_written": 0, "inputs_echoed": 0, "process_state": "exited"}
+    reason.update(over)
+    return reason
+
+
+def test_no_result_unparsed_tail_and_an_unechoed_input_record_different_facts(world, monkeypatch):
+    """Three launches that used to share one empty record now differ, and none of them keeps stream text."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    monkeypatch.setenv("FAKE_SILENT", "1")
+    assert call(script).returncode == 0
+    (quiet,) = launch_rows(ledger)
+    assert quiet["state"] == "open" and quiet["spent_usd"] == pytest.approx(0.5 + SONNET)
+    assert quiet["open_because"] == _open_reason()
+
+    ledger = open_ledger(world.root / "unparsed.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.5, name="bin-unparsed")
+    world.claude.write_text(f"""#!{sys.executable}
+import json
+print(json.dumps({{"type": "result", "total_cost_usd": 0.04}}), flush=True)
+print("not json", flush=True)
+print(json.dumps({{"nope": 1}}), flush=True)
+print(json.dumps({{"type": None}}), flush=True)
+print(json.dumps({{"type": 5}}), flush=True)
+""")
+    done = call(script)
+    assert done.returncode == 0, done.stderr
+    (bad,) = launch_rows(ledger)
+    assert bad["open_because"] == _open_reason(result_seen=True, tail_unparsed=4)
+    assert bad["spent_usd"] == pytest.approx(0.5 + SONNET)
+    blob = ledger.path.read_text()
+    assert "not json" not in blob and "nope" not in blob
+
+    ledger = open_ledger(world.root / "queued.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.3, name="bin-queued")
+    world.claude.write_text(f"""#!{sys.executable}
+import json, sys
+first = json.loads(sys.stdin.readline())
+second = json.loads(sys.stdin.readline())
+print(json.dumps({{"type": "user", "uuid": first["uuid"]}}), flush=True)
+print(json.dumps({{"type": "result", "total_cost_usd": 0.01}}), flush=True)
+sys.stdin.read()
+""")
+    turns = "".join(json.dumps({"type": "user", "uuid": uuid}) + "\n" for uuid in ("queued-aaa", "queued-bbb"))
+    done = subprocess.run([str(script), "--print", "--model", "sonnet", *ONE_SHOT_ARGV], input=turns,
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    (waiting,) = launch_rows(ledger)
+    assert waiting["open_because"] == _open_reason(result_seen=True, inputs_written=2, inputs_echoed=1)
+    assert waiting["spent_usd"] == pytest.approx(0.3 + SONNET)
+    assert "queued-aaa" not in ledger.path.read_text() and "queued-bbb" not in ledger.path.read_text()
+    assert quiet["open_because"] != bad["open_because"]
+    assert bad["open_because"] != waiting["open_because"]
+    assert quiet["open_because"] != waiting["open_because"]
+
+
+def test_a_system_event_after_a_result_records_its_subtype(world, monkeypatch):
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    monkeypatch.setenv("FAKE_COST", "0.04")
+    monkeypatch.setenv("FAKE_AFTER", json.dumps([
+        {"type": "system", "subtype": "init"},
+        {"type": "assistant", "subtype": "init"},
+    ]))
+    assert call(script).returncode == 0
+    (launch,) = launch_rows(ledger)
+    assert launch["open_because"]["tail_types"] == ["system:init", "assistant"]
+    assert launch["open_because"]["result_seen"] is True
+    assert launch["spent_usd"] == pytest.approx(0.5 + SONNET)
+
+
+@pytest.mark.parametrize("count, truncated", [(64, False), (65, True)])
+def test_tail_names_stop_at_64_and_further_events_are_marked(world, monkeypatch, count, truncated):
+    names = [f"Ev{index:02d}" for index in range(count)]
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    monkeypatch.setenv("FAKE_COST", "0.04")
+    monkeypatch.setenv("FAKE_AFTER", json.dumps([{"type": name} for name in names]))
+    assert call(script).returncode == 0
+    (launch,) = launch_rows(ledger)
+    reason = launch["open_because"]
+    assert reason["tail_types"] == names[:64]
+    assert reason["tail_truncated"] is truncated
+    assert len(reason["tail_types"]) <= 64
+    if truncated:
+        assert names[64] not in ledger.path.read_text()
+
+
+def test_a_tail_name_longer_than_64_characters_is_dropped(world, monkeypatch):
+    long_type, fit_type = "A" * 65, "B" * 64
+    long_sub, fit_sub = "C" * 58, "D" * 57  # "system:" plus these is 65 and 64
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    monkeypatch.setenv("FAKE_COST", "0.04")
+    monkeypatch.setenv("FAKE_AFTER", json.dumps([
+        {"type": long_type},
+        {"type": fit_type},
+        {"type": "system", "subtype": fit_sub},
+        {"type": "system", "subtype": long_sub},
+        {"type": "system", "subtype": "init"},
+    ]))
+    assert call(script).returncode == 0
+    (launch,) = launch_rows(ledger)
+    assert launch["open_because"]["tail_types"] == [fit_type, f"system:{fit_sub}", "system", "system:init"]
+    assert launch["open_because"]["tail_truncated"] is False
+    blob = ledger.path.read_text()
+    assert long_type not in blob and long_sub not in blob
+
+
+def test_a_tail_name_outside_the_name_rule_is_dropped(world, monkeypatch):
+    illegal = ["bad name", "has.dot", "has/slash", "9starts", "has:colon"]
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    monkeypatch.setenv("FAKE_COST", "0.04")
+    monkeypatch.setenv("FAKE_AFTER", json.dumps(
+        [{"type": name} for name in illegal]
+        + [{"type": "system", "subtype": "bad sub"}, {"type": "KeptName"}]))
+    assert call(script).returncode == 0
+    (launch,) = launch_rows(ledger)
+    assert launch["open_because"]["tail_types"] == ["system", "KeptName"]
+    blob = ledger.path.read_text()
+    for name in [*illegal, "bad sub"]:
+        assert name not in blob, name
+
+
+def test_an_object_event_type_is_unparsed_and_does_not_raise(world):
+    secret = "object-type-secret"
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    world.claude.write_text(f"""#!{sys.executable}
+import json
+print(json.dumps({{"type": {{"leak": "{secret}"}}}}), flush=True)
+print(json.dumps({{"type": "result", "total_cost_usd": 0.04}}), flush=True)
+print(json.dumps({{"type": {{"leak": "{secret}"}}}}), flush=True)
+""")
+    done = call(script)
+    assert done.returncode == 0, done.stderr
+    assert "TypeError" not in done.stderr
+    (launch,) = launch_rows(ledger)
+    reason = launch["open_because"]
+    assert reason["result_seen"] is True and reason["tail_unparsed"] == 1 and reason["tail_types"] == []
+    assert launch["spent_usd"] == pytest.approx(0.5 + SONNET)
+    blob = ledger.path.read_text()
+    assert secret not in blob and "{'leak'" not in blob and '{"leak"' not in blob
+
+
+def test_a_process_state_outside_the_enum_is_replaced(world):
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    scope = spending.SpendScope.open(ledger, "case", 1, "sonnet")
+    launch, _ = ledger.reserve_launch(scope.run, 0.5, "sonnet", SONNET, os.getpid())
+    ledger.note_open_launch(scope.run, launch, tail_types=[], input_after_result=False, code=0,
+                            result_seen=False, tail_unparsed=0, tail_truncated=False,
+                            inputs_written=0, inputs_echoed=0, process_state="not-a-state")
+    (row,) = launch_rows(ledger)
+    assert row["open_because"]["process_state"] == "unknown"
+    assert "not-a-state" not in ledger.path.read_text()
+    held = ledger.spent()
+    scope.settle_closed_resident(None)  # a recorded state is left as it is, and nothing is released
+    assert ledger.spent() == pytest.approx(held)
+    (row,) = launch_rows(ledger)
+    assert row["state"] == "open" and row["open_because"]["process_state"] == "unknown"
+
+
+def test_a_pid_that_cannot_be_checked_is_unknown(world):
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    scope = spending.SpendScope.open(ledger, "case", 1, "sonnet")
+    ledger.reserve_launch(scope.run, 0.5, "sonnet", SONNET, 0)  # pid 0 would signal this process group
+    held = ledger.spent()
+    scope.settle_closed_resident(None)
+    (row,) = launch_rows(ledger)
+    assert row["state"] == "open" and row["open_because"] == {"process_state": "unknown"}
+    assert ledger.spent() == pytest.approx(held)
 
 
 # --- The launch's sources: the output limit and the assumptions are checked before anything is reserved -------------
