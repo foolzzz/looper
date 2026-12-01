@@ -400,6 +400,14 @@ async def read(config: VaultConfig, path: str) -> dict:
     return await asyncio.to_thread(read_file)
 
 
+def imported(config: VaultConfig, path: str) -> bool:
+    """Whether the note at ``path`` is imported inbox/ material."""
+    relative = _relative(config, path, what="path")
+    resolved = (config.path / relative).resolve().relative_to(config.path)
+    # A trusted-looking alias can point into inbox; inbox aliases pointing out remain untrusted too.
+    return any(part.parts[0].casefold() == "inbox" for part in (relative, resolved))
+
+
 async def model_result(config: VaultConfig, result: dict[str, Any]) -> dict[str, Any]:
     """Fence imported inbox/ material only at model boundaries; filesystem reads and callers' backstops keep
     the original text. Both task and Manager vault tools use this boundary."""
@@ -411,10 +419,7 @@ async def model_result(config: VaultConfig, result: dict[str, Any]) -> dict[str,
 
     def note(item: dict[str, Any], field: str) -> dict[str, Any]:
         nonlocal fenced
-        relative = _relative(config, item["path"], what="path")
-        resolved = (config.path / relative).resolve().relative_to(config.path)
-        # A trusted-looking alias can point into inbox; inbox aliases pointing out remain untrusted too.
-        if not any(path.parts[0].casefold() == "inbox" for path in (relative, resolved)):
+        if not imported(config, item["path"]):
             return item
         fenced = True
         return {**item, "path": untrusted.fence(item["path"], source=untrusted.Source.INBOX),

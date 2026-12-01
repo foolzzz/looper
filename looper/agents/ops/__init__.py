@@ -104,6 +104,14 @@ class OpError(Exception):
         self.field = field
 
 
+class StartRefused(OpError):
+    """A start this turn holds, with the typed reason (``tasks.StartHeld``) the answer and the trail carry."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(ErrorCode.CONFLICT, f"not_started: {reason}: {message}")
+        self.not_started = {"reason": reason, "message": message}
+
+
 class PublicOpError(OpError):
     """A domain refusal safe to show even when the operation accepts credentials.
 
@@ -187,6 +195,11 @@ class Turn:
     debt: DeliveryDebt | None = None
     # The outside content its calls brought in (source, text), as the outbound review reads it: the leads it found.
     outside: list[tuple[str, str]] = field(default_factory=list)
+    # The kinds of content from elsewhere (``db.tasks.UntrustedInput``) it read: each reader adds its own, and
+    # ``ManagerOps`` keeps them for the session (``ManagerOps.note_input``, ``_takes_outside``).
+    untrusted: set[str] = field(default_factory=set)
+    # The tasks it created whose start it holds for the rest of the turn, with why (``tasks.StartHeld``, detail).
+    held_starts: dict[str, tuple[str, str]] = field(default_factory=dict)
     # The receipts whose lines are among ``blocks`` (``agents.receipts``); empty while receipts are off.
     receipts: list[Any] = field(default_factory=list)
 
@@ -219,7 +232,7 @@ class Call:
     # Trusted state captured while composing a confirmation, carried to its execution; never tool arguments.
     confirmation: dict[str, Any] = field(default_factory=dict)
     # The outside content a task this call writes takes (``db.tasks.UNTRUSTED_SOURCES``), as ``ManagerOps`` knows
-    # it before the call runs: such a task is marked (``ManagerOps._mark_task``) and not started at once.
+    # it before the call runs: such a task is marked (``ManagerOps._mark_task``) and not started in this turn.
     untrusted: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:

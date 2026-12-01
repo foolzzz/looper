@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Any
 
+from ...db.tasks import UntrustedInput
 from ..untrusted import LEAD_LINE, Source, fence
 from . import Audience, Call, ErrorCode, OpError, RestrictedTool, Risk
 from . import leads as ops_leads
@@ -212,6 +213,8 @@ async def _run(call: Call) -> dict[str, Any]:
         messages.append({"where": where, "who": who, "at": at, "text": fence(
             text, source=Source.CHAT_HISTORY, provenance={"where": where, "who": who, "at": at})})
     ops_leads.remember(call.manager_id, [(f"chat:{row['id']}", text) for row, text in zip(rows, passages)])
+    if rows:
+        call.turn.untrusted.add(UntrustedInput.CHAT_HISTORY)
     return _Answer({"notice": NOTICE, "messages": messages, "more": max(0, total - len(rows))},
                    [row["id"] for row in rows])
 

@@ -61,6 +61,7 @@ from ... import child_env
 from .. import card_actions, chat_settings, cost_manager, receipts, receipts_settings
 from ...db import card_actions as db_cards
 from ...db import ledger as db_ledger, manager_actions as db_actions, managers as db_managers, tasks as db_tasks, workflows as db_workflows
+from ...db.tasks import UntrustedInput
 from ..managers_api import DEFAULT_MANAGER_ID, ManagerDefinition, ManagerTools, TaskPolicy, TaskScope
 from ..message import BOT_CHANNEL_TYPES, MessageEnvelope, builtin_channel_id
 from ..operator_identity import is_operator, operator_sender_id
@@ -69,7 +70,7 @@ from .. import session_routing, session_visibility, chat_scopes
 from ..reminders import reminders_on
 from ..tiers.manager_session import MAIN_SESSION, on_session_replaced
 from ..turn_context import SpeakerKind
-from . import API_CHANNEL, Audience, Call, ErrorCode, OpError, RestrictedTool, Risk, Tool, Turn, TurnState, check_arguments
+from . import API_CHANNEL, Audience, Call, ErrorCode, OpError, RestrictedTool, Risk, StartRefused, Tool, Turn, TurnOrigin, TurnState, check_arguments
 from .concurrency import TOOLS as CONCURRENCY_TOOLS
 from . import intents_recognize
 from . import ledger as ledger_tools
@@ -98,6 +99,8 @@ BINDINGS_KEPT = 64
 # that found leads, the task they write is marked (RFC section 6.3).
 TAINTING_TOOLS = frozenset({"looper_task_create", "looper_task_instruct", "looper_task_gate_reply",
                             "looper_task_update"})
+# The calls that start a task: they are judged by what the turn and its session read (``Call.untrusted``).
+STARTING_TOOLS = frozenset({"looper_task_create", "looper_task_control"})
 CALLS_KEPT = 4096  # the tool_use ids the hook can place in their turn
 CONFIRMATION_SECONDS = 600
 # How long a write call waits for the tool_use of its turn's stream that it matches (the event may trail the call).
@@ -290,7 +293,11 @@ class ManagerOps:
         # Each tool_use a turn's stream showed, by its id: the binding of the turn it belongs to (a subagent's call,
         # its parent call's turn), which places the hook's call in its own turn.
         self._call_turns: OrderedDict[str, str] = OrderedDict()
-        self._leads_session: str | None = None  # the session that found leads ('' when none has; None: not read)
+        # What each session read from elsewhere (``Turn.untrusted``), those of a session that has no id yet by the
+        # Manager's session key, and which of them the database holds.
+        self._read: dict[str, set[str]] = {}
+        self._unplaced: dict[str, set[str]] = {}
+        self._kept: set[tuple[str, str]] = set()
         self._call_seen = asyncio.Event()
 
     @property
@@ -645,7 +652,7 @@ class ManagerOps:
             if risk is not Risk.READ and (blocked := await self._outbound_check(tool, arguments, turn, risk)):
                 return blocked
             call = Call(arguments, turn, self._platform, scope=scope,
-                        untrusted=await self._untrusted(turn) if tool.name == "looper_task_create" else ())
+                        untrusted=await self._takes_outside(turn) if tool.name in STARTING_TOOLS else ())
             impact = await receipts.escalate(tool, call, watch)
             _check_answering(turn)  # stopped while escalate read: nothing runs and the user is asked nothing
             if impact is not None:
@@ -662,15 +669,17 @@ class ManagerOps:
                         "expires_in_seconds": CONFIRMATION_SECONDS,
                         "shown_to_user": "Looper adds what this does and the request to confirm it after your reply. "
                                          "It has not run: do not say it did."}
+            read = set(turn.untrusted)
             answer = await self._run_tool(tool, call, watch)
             result = _plain(answer)
             if tool.name == LEADS_TOOL and isinstance(result, Mapping) and result.get("leads"):
-                # What the outbound review of a later call in this turn sees came from the leads; and the session
-                # that found them marks the tasks it creates or adds to (RFC section 6.3).
+                # What the outbound review of a later call in this turn sees came from the leads (RFC section 6.3).
                 turn.outside.append(("leads", json.dumps(result["leads"], ensure_ascii=False)))
-                await self._found_leads()
+                turn.untrusted.add(UntrustedInput.LEADS)
+            if turn.untrusted - read:
+                await self._keep_read(turn)
             elif tool.name in TAINTING_TOOLS and (tool.name != "looper_task_update" or "requirement" in arguments):
-                await self._mark_task(tool.task_id(arguments) or _created_task(result))
+                await self._mark_task(tool.task_id(arguments) or _created_task(result), turn)
             audited = isinstance(tool, RestrictedTool) and tool.audit_result is not None
             audit = tool.audit_result(answer) if audited else None  # type: ignore[union-attr]
         except _Recorded as exc:
@@ -679,8 +688,10 @@ class ManagerOps:
             await self._record(turn, tool, arguments, risk, "error", error_code=exc.code.value,
                                result={"reason": "operator_only"} if isinstance(exc, _OperatorOnly)
                                else {"reason": "not_initiator"} if isinstance(exc, _NotInitiator)
+                               else {"not_started": exc.not_started} if isinstance(exc, StartRefused)
                                else {"message": str(exc)}, watch=watch)
-            return _error(exc.code, str(exc), watch.shown)
+            error = _error(exc.code, str(exc), watch.shown)
+            return {**error, "not_started": exc.not_started} if isinstance(exc, StartRefused) else error
         except Exception as exc:
             logger.exception("the Manager's call of %s failed", name)
             await self._record(turn, tool, arguments, risk, "error", error_code=ErrorCode.UNAVAILABLE.value,
@@ -824,7 +835,7 @@ class ManagerOps:
                                initiator=pending.asker)
             raise _Recorded(error, watch.shown) from None
         if tool.name in TAINTING_TOOLS and (tool.name != "looper_task_update" or "requirement" in pending.arguments):
-            await self._mark_task(tool.task_id(pending.arguments) or _created_task(result))
+            await self._mark_task(tool.task_id(pending.arguments) or _created_task(result), turn)
         await self._record(turn, tool, pending.arguments, Risk.HIGH, "ok", result=result, confirmation_id=pending.id,
                            watch=watch, initiator=pending.asker)
         return result
@@ -1227,6 +1238,8 @@ class ManagerOps:
     def begin_turn(self, turn: Turn, binding: str | None = None, *, session_key: str = MAIN_SESSION) -> str:
         """``turn`` runs now; the note its message starts with (``_begin_turn``), then, in a user turn, what the
         operator's card buttons did in this chat since its last one (``_note_button``)."""
+        if turn.origin in (TurnOrigin.IDLE_CHECK, TurnOrigin.TRIAGE):  # Looper wrote it from what others wrote
+            self.note_input(turn, UntrustedInput.RECORDS)
         note = self._begin_turn(turn, binding, session_key=session_key)
         if session_visibility.for_session(session_key, manager_id=self._scope.manager_id) is not None:
             return ""
@@ -1402,58 +1415,78 @@ class ManagerOps:
     def _session(self) -> str | None:
         return getattr(self._platform.manager, "current_session_id", None)
 
-    async def _found_leads(self) -> None:
-        """A leads search of this turn found leads: the Manager's session is marked, and so are the tasks it creates
-        or adds to from now on, until a new session starts. A mark that cannot be written fails the search: its
-        leads are not handed on unmarked."""
+    def _session_key(self) -> str:
+        return getattr(self._platform.manager, "current_session_key", MAIN_SESSION)
+
+    def note_input(self, turn: Turn | None, *sources: str) -> None:
+        """The Manager's session reads content from elsewhere (``turn``'s input, or the brief it starts with): from
+        now on its tasks take it (``_takes_outside``). ``keep_untrusted`` stores it."""
+        if turn is not None:
+            turn.untrusted.update(sources)
+        if (session := self._session()) is None:
+            self._unplaced.setdefault(self._session_key(), set()).update(sources)
+        else:
+            self._read.setdefault(session, set()).update(sources)
+
+    async def keep_untrusted(self) -> None:
+        """Store what the running session read, also what it read before it had an id."""
         from ...db import agent_sessions
 
         if (session := self._session()) is None:
             return
-        try:
-            await agent_sessions.set_leads_session(self._scope.manager_id, session)
-        except Exception as exc:
-            logger.warning("cannot mark %s's session as having found leads", self._scope.manager_id, exc_info=True)
-            raise OpError(ErrorCode.UNAVAILABLE, "Looper could not record that this session found leads, so it does "
-                                                 "not show them; tell the user, and try again later") from exc
-        self._leads_session = session
+        read = self._read.setdefault(session, set())
+        read.update(self._unplaced.pop(self._session_key(), ()))
+        for source in sorted(read):
+            if (session, source) in self._kept:
+                continue
+            if source == UntrustedInput.LEADS:  # where releases before this one read it
+                await agent_sessions.set_leads_session(self._scope.manager_id, session)
+            await agent_sessions.add_untrusted_read(self._scope.manager_id, session, str(source))
+            self._kept.add((session, source))
 
-    async def _takes_leads(self) -> bool:
-        """Whether this session found leads, so that the tasks its calls write take them (``_mark_task``)."""
+    async def _keep_read(self, turn: Turn) -> None:
+        """A call of this turn read content from elsewhere. A record that cannot be written fails the call: what it
+        read is not handed on unrecorded."""
+        self.note_input(None, *turn.untrusted)
+        try:
+            await self.keep_untrusted()
+        except Exception as exc:
+            logger.warning("cannot record what %s's session read", self._scope.manager_id, exc_info=True)
+            raise OpError(ErrorCode.UNAVAILABLE, "Looper could not record that this session read content from "
+                                                 "elsewhere, so it does not show it; tell the user, and try again "
+                                                 "later") from exc
+
+    async def _takes_outside(self, turn: Turn) -> tuple[str, ...]:
+        """The content from elsewhere a task written in ``turn`` takes (``Call.untrusted``): what this turn read and
+        what its session read before. The one test for marking a task and for holding its start. A session whose
+        reads cannot be looked up counts as having read some (``unknown``)."""
         from ...db import agent_sessions
 
-        if (session := self._session()) is None:
-            return False
-        if self._leads_session is None:
-            self._leads_session = await agent_sessions.leads_session(self._scope.manager_id) or ""
-        return self._leads_session == session
+        sources = set(turn.untrusted) | self._unplaced.get(self._session_key(), set())
+        if (session := self._session()) is not None:
+            sources |= self._read.get(session, set())
+            try:
+                if await agent_sessions.leads_session(self._scope.manager_id) == session:
+                    sources.add(UntrustedInput.LEADS)
+                sources |= await agent_sessions.untrusted_reads(self._scope.manager_id, session)
+            except Exception:
+                logger.warning("cannot read what %s's session read", self._scope.manager_id, exc_info=True)
+                sources.add(UntrustedInput.UNKNOWN)
+        return tuple(sorted(str(source) for source in sources))
 
-    async def _untrusted(self, turn: Turn) -> tuple[str, ...]:
-        """The outside content a task written in ``turn`` takes (``Call.untrusted``): what this turn read
-        (``Turn.outside``), and leads when this session found some. A session that cannot be read counts as having
-        found leads."""
-        sources = {source for source, _ in turn.outside}
-        try:
-            if await self._takes_leads():
-                sources.add("leads")
-        except Exception:
-            logger.warning("cannot read whether %s's session found leads", self._scope.manager_id, exc_info=True)
-            sources.add("leads")
-        return tuple(sorted(sources))
-
-    async def _mark_task(self, task_id: str | None) -> None:
-        """Mark ``task_id`` as having taken leads when this session found some. A mark that cannot be written fails
-        the call (the change itself was made): the task's runs would go unchecked."""
-        if task_id is None or self._session() is None:
+    async def _mark_task(self, task_id: str | None, turn: Turn) -> None:
+        """Mark ``task_id`` with the content from elsewhere it takes. A mark that cannot be written fails the call
+        (the change itself was made): the task's runs would go unchecked."""
+        if task_id is None or not (sources := await self._takes_outside(turn)):
             return
         try:
-            if await self._takes_leads():
-                await db_tasks.mark_untrusted(task_id, "leads")
+            for source in sources:
+                await db_tasks.mark_untrusted(task_id, source)
         except Exception as exc:
-            logger.warning("cannot mark task %s as having taken leads", task_id, exc_info=True)
+            logger.warning("cannot mark task %s with what went into it", task_id, exc_info=True)
             raise OpError(ErrorCode.UNAVAILABLE, f"the change to task {task_id} was made, but Looper could not record "
-                                                 "that leads went into it, so its runs are not checked: tell the "
-                                                 "user") from exc
+                                                 f"that {', '.join(sources)} went into it, so its runs are not "
+                                                 "checked: tell the user") from exc
 
     # --- The outbound review's hook ---
 
