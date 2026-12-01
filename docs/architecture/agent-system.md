@@ -9100,9 +9100,13 @@ before.
   .local/omp/run-sessions/<task>/<run>` in place of `--no-session`, Pi with
   `--session-dir .local/pi/run-sessions/<task>/<run>` in place of
   `--no-session`. They go
-  when the task is planned anew or deleted, and when the server starts after
-  it ended a week ago (`RUN_SESSIONS_KEPT_DAYS`). Claude Code keeps every
-  run's session itself.
+  when the task is planned anew or deleted. Startup resolves the tasks whose
+  sessions stay. Directories of tasks that are gone, or that ended more than
+  a week ago (`RUN_SESSIONS_KEPT_DAYS`), are deleted on a background thread
+  after HTTP is listening, so that deletion is not part of the startup timing
+  line. Shutdown asks the thread to stop after the directory it is already
+  deleting and does not wait for the rest. Claude Code keeps every run's
+  session itself.
 - **Reading it.** `POST /api/v1/tasks/room_view` (`task_id` required; optional `kind`, `from`, `unanswered`,
   `after`, `limit` in the JSON body) gives the seats with their presence, the messages oldest
   first (with `answered` and `cc_planner`), the counts and each step's (sent,
