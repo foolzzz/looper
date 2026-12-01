@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pytest
 
+from looper.agents import chat_settings
 from looper.agents import session_tools_settings
 from looper.agents.ops import Turn, TurnOrigin
 from looper.agents.ops import session_tools
@@ -41,6 +42,8 @@ def test_a_chat_sessions_control_does_not_start_a_task_in_the_turn_that_took_out
     from types import SimpleNamespace
     from looper.agents.bus import MessageBus
     from looper.db.tasks import UntrustedInput
+
+    monkeypatch.setattr(chat_settings, "_create_and_start_enabled", True)  # the hold is part of it
 
     async def test(pool):
         monkeypatch.setattr(session_tools_settings, "enabled", lambda: True)
