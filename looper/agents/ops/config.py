@@ -268,8 +268,8 @@ async def _changing_background(call: Call) -> str | None:
         call.confirmation["project_id"] = project["id"]
     call.confirmation[prompt_fields.QUOTES] = True
     target = f"{'项目' if project else '新项目'}「{name}」"
-    return prompt_fields.shown([prompt_fields.Change("背景", target, old, new)], call.outside,
-                               also=arguments.keys() - {"action", "project", "background"})
+    return await prompt_fields.confirmation([prompt_fields.Change("背景", target, old, new)], call.outside,
+                                            also=arguments.keys() - {"action", "project", "background"})
 
 
 async def _confirming_project(call: Call) -> str | None:
@@ -452,8 +452,8 @@ async def _changing_custom_prompt(call: Call) -> str | None:
         call.confirmation["profile_id"] = profile["profile_id"]
     call.confirmation[prompt_fields.QUOTES] = True
     target = f"{'Agent Profile' if profile else '新 Agent Profile'}「{name}」"
-    return prompt_fields.shown([prompt_fields.Change("custom_prompt", target, old, new)], call.outside,
-                               also=arguments.keys() - {"action", "profile", "custom_prompt"})
+    return await prompt_fields.confirmation([prompt_fields.Change("custom_prompt", target, old, new)], call.outside,
+                                            also=arguments.keys() - {"action", "profile", "custom_prompt"})
 
 
 async def _confirming_profile(call: Call) -> str | None:
