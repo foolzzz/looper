@@ -4833,7 +4833,8 @@ def run(
                      if ledger is not None and real_claude else None)
             install_claude(case / "bin", mode=mode, scenarios=scenarios, spend=scope,
                            max_budget_usd=None if register is not None else max_budget_usd,
-                           real_claude=real_claude, **({"failure_injection": True} if dialog.failure_hold else {}))
+                           real_claude=real_claude,
+                           **({"failure_injection": True} if dialog.failure_hold else {}))
             if dialog.session:
                 from .fake_lark import install
 
