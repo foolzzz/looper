@@ -2590,15 +2590,36 @@ def test_no_listed_command_writes_a_ref_the_turn_did_not_change_with_two_task_wi
     assert seen["overlapping"] >= CHUNK // 4 and seen["apart"] >= CHUNK // 4 and seen["commands"] >= CHUNK // 4
 
 
-@pytest.mark.parametrize("plant", ["hidden_target", "linked_branch"])
-def test_with_the_check_on_such_a_repository_gives_no_snapshot(repo, tmp_path, plant):
-    from looper.agents.tiers.task_manager import Refused
-    if plant == "hidden_target":
-        git(repo, "update-ref", "refs/hidden/x", "HEAD")
-        git(repo, "symbolic-ref", "refs/heads/up", "refs/hidden/x")
-    else:
-        (tmp_path / "oid").write_text(git(repo, "rev-parse", "HEAD") + "\n")
-        (repo / ".git" / "refs" / "heads" / "up").symlink_to(tmp_path / "oid")
-    with pytest.raises(Refused) as refused:
-        asyncio.run(refs.snapshot(repo))
-    assert ".git/refs/heads/up" in str(refused.value)
+def test_with_the_check_on_a_linked_branch_file_warns_and_nothing_read_through_it_is_kept(repo, tmp_path):
+    first, second = (git(repo, "commit-tree", "-m", name, "HEAD^{tree}") for name in ("first", "second"))
+    linked = tmp_path / "oid"
+    linked.write_text(first + "\n")
+    (repo / ".git" / "refs" / "heads" / "up").symlink_to(linked)
+
+    async def go():
+        before = await refs.snapshot(repo)
+        linked.write_text(second + "\n")
+        after = await refs.snapshot(repo)
+        report = await refs.compare(repo, before, after, task_branch="main", task_id=TASK, active_task=inactive)
+        return before, after, report
+
+    before, after, report = asyncio.run(go())
+    assert [item.path for item in git_safe.check_repository(repo).warnings] == [".git/refs/heads/up"]
+    assert before.unreadable == after.unreadable == {"refs/heads/up"} and "refs/heads/main" in before.refs
+    change = by_ref(report)["refs/heads/up"]
+    assert (change.change, change.old, change.new, change.restore) == (Change.UNREADABLE, None, None, None)
+    for read_through in (first, second):
+        assert read_through not in repr((before, after, report))
+
+
+def test_with_the_check_on_a_branch_naming_a_ref_outside_the_branches_warns_and_is_reported(repo):
+    first, second = (git(repo, "commit-tree", "-m", name, "HEAD^{tree}") for name in ("first", "second"))
+    git(repo, "update-ref", "refs/hidden/x", first)
+    git(repo, "symbolic-ref", "refs/heads/up", "refs/hidden/x")
+
+    report = run(repo, lambda: git(repo, "update-ref", "refs/hidden/x", second))
+
+    assert [item.path for item in git_safe.check_repository(repo).warnings] == [".git/refs/heads/up"]
+    # No file system link is involved: the target is a ref of this repository, so the move through it is listed.
+    change = by_ref(report)["refs/heads/up"]
+    assert change.change is not Change.UNREADABLE and (change.old, change.new) == (first, second)
