@@ -283,6 +283,7 @@ def _confined(directory: str | Path | None, args: Sequence[str], extra_env: Mapp
     subcommand, rest = _subcommand(args)
     reads = _positionals(rest)[:-1] if subcommand == "clone" else [str(directory)] if directory is not None else []
     return _jailed(command, directory, roots=inspection.roots if inspection else (),
+                   repository=[place for read in reads for place in _repository_places(read)],
                    common=inspection.common if inspection else None,
                    targets=_write_targets(directory, args, extra_env, inspection.common if inspection else None),
                    reads=reads)
@@ -336,7 +337,8 @@ def _moved_worktree(entry: Path, common: str, here: str) -> bool:
 def _run_probe(command: list[str]) -> str:
     directory = command[command.index("-C") + 1]
     confined = _confining.get()
-    jailed = _jailed(command, directory, reads=[directory]) if confined else command
+    jailed = (_jailed(command, directory, reads=[directory], repository=_repository_places(directory))
+              if confined else command)
     try:
         done = subprocess.run(jailed, capture_output=True, text=True, timeout=PREFLIGHT_TIMEOUT_SEC,
                               env=_probe_environment(), stdin=subprocess.DEVNULL, errors="surrogateescape")
@@ -475,6 +477,50 @@ def _common_dir_of(git_dir: Path) -> Path:
     except (OSError, UnicodeError, IndexError):
         return git_dir
     return Path(_real(git_dir / line))
+
+
+def _regular(path: Path) -> bool:
+    """A file itself, not a link to one (nor a pipe, which a read would wait on)."""
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _repository_places(directory: str | Path) -> tuple[str, ...]:
+    """The checkout around ``directory`` and the git directory it uses, for the jail to keep readable inside Looper's
+    own locations. Read before git runs, from pointers an agent may have written, so a git directory outside the
+    checkout counts only as ``_judge`` accepts it: a linked worktree's, whose entry points back at this ``.git``, or
+    a submodule's, inside an enclosing checkout's git directory. () when there is none or its pointers do not agree;
+    no pointer that is a symbolic link is followed."""
+    here = Path(_real(directory))
+    for top in (here, *here.parents):
+        dot_git = top / ".git"
+        if os.path.lexists(dot_git):
+            break
+    else:
+        return ()
+    if not dot_git.is_symlink() and dot_git.is_dir():
+        return (str(top),)
+    if not _regular(dot_git) or (named := _gitdir_link(dot_git)) is None:
+        return ()
+    entry = Path(named)
+    if os.path.lexists(entry / "commondir") and not _regular(entry / "commondir"):
+        return ()
+    common = _common_dir_of(entry)
+    if entry.parent.name == "worktrees" and entry.parent.parent == common:
+        back = entry / "gitdir"
+        try:
+            points_back = _regular(back) and _real(back.read_text().strip()) == str(dot_git)
+        except (OSError, UnicodeError):
+            return ()
+        return (str(top), str(common)) if points_back else ()
+    if entry.parent.name == "modules" and common == entry:
+        if enclosing := _repository_places(top.parent):
+            git_dir = Path(enclosing[1]) if len(enclosing) > 1 else Path(enclosing[0], ".git")
+            if entry.is_relative_to(git_dir):
+                return (str(top), str(entry))
+    return ()
 
 
 def _alternates_files(common: Path) -> list[Path]:
