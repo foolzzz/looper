@@ -512,7 +512,8 @@ def parse_args(argv=None):
     parser.add_argument('--sample-interval', type=float, default=.05)
     parser.add_argument('--idle-settle', type=float, default=.2)
     parser.add_argument('--timeout', type=float, default=60)
-    parser.add_argument('--model', choices=tuple(BUILTIN_PRICES.keys() & dsh.MODEL_MAP.keys()), default='deepseek-flash')
+    # The density report prices its runs, so the choices are the DeepSeek models with a built-in price.
+    parser.add_argument('--model', choices=('deepseek-flash', 'deepseek-v4-pro'), default='deepseek-flash')
     parser.add_argument('--effort', choices=dsh.EFFORT_LEVELS, default='high')
     parser.add_argument('--dsh', default='dsh')
     parser.add_argument('--node', default='node')

@@ -11,7 +11,7 @@ import pytest
 
 from fake_model_api import (FakeModelAPI, ResponseScript, call_events, event,
     message_call_events, message_events, message_start, text_events)
-from looper.agents.runtimes import ApiProtocol, RuntimeUnsupported
+from looper.agents.runtimes import ApiProtocol, RuntimeUnsupported, anthropic_root, anthropic_url
 from looper.agents.runtimes.api.loop import (ErrorKind, MessageItem, ModelTarget, Outcome,
     ReasoningItem, ReplayState, RequestDone, TextDelta, ToolCall, ToolCallItem, ToolDone,
     ToolOutcome, ToolResultItem, ToolSpec, item_to_json, loop_for)
@@ -567,12 +567,36 @@ async def test_messages_stop_after_completed_tool_preserves_batch_with_unexecute
 
 
 @async_test
-async def test_messages_explicit_endpoint_prefix_and_ambient_key_are_respected(monkeypatch):
+async def test_messages_endpoint_prefix_and_ambient_key_are_respected(monkeypatch):
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'ambient-key-must-not-be-sent')
     monkeypatch.setenv('ANTHROPIC_AUTH_TOKEN', 'ambient-token-must-not-be-sent')
     async with FakeModelAPI([ResponseScript(events=message_events())]) as api:
-        api.base_url += '/custom-prefix'
+        api.base_url = api.base_url.removesuffix('/v1') + '/custom-prefix'
         result, _ = await turn(api)
-        assert result.outcome == Outcome.ANSWERED and api.requests[0].path == '/v1/custom-prefix/messages'
+        assert result.outcome == Outcome.ANSWERED and api.requests[0].path == '/custom-prefix/v1/messages'
         assert api.requests[0].headers['authorization'] == 'Bearer test-key'
         assert 'x-api-key' not in api.requests[0].headers
+
+
+@pytest.mark.parametrize('suffix,path', [
+    ('', '/v1/messages'), ('/', '/v1/messages'), ('/v1', '/v1/messages'), ('/v1/', '/v1/messages'),
+    ('/anthropic', '/anthropic/v1/messages'), ('/anthropic/', '/anthropic/v1/messages'),
+    ('/anthropic/v1', '/anthropic/v1/messages'), ('/anthropic/v1/', '/anthropic/v1/messages'),
+    ('/v1beta', '/v1beta/v1/messages'), ('/api/v1x', '/api/v1x/v1/messages')])
+@async_test
+async def test_messages_url_is_the_root_plus_v1_unless_the_base_ends_in_v1(suffix, path):
+    async with FakeModelAPI([ResponseScript(events=message_events())]) as api:
+        api.base_url = api.base_url.removesuffix('/v1') + suffix
+        result, _ = await turn(api)
+        assert result.outcome == Outcome.ANSWERED and [r.path for r in api.requests] == [path]
+
+
+@pytest.mark.parametrize('base,root,url', [
+    ('https://gw.example', 'https://gw.example', 'https://gw.example/v1/messages'),
+    ('https://gw.example/v1/', 'https://gw.example', 'https://gw.example/v1/messages'),
+    ('https://gw.example/anthropic', 'https://gw.example/anthropic', 'https://gw.example/anthropic/v1/messages'),
+    ('https://gw.example/anthropic/v1', 'https://gw.example/anthropic', 'https://gw.example/anthropic/v1/messages'),
+    ('https://gw.example/api/v1x', 'https://gw.example/api/v1x', 'https://gw.example/api/v1x/v1/messages')])
+def test_anthropic_endpoint_root_and_url(base, root, url):
+    assert anthropic_root(base) == root
+    assert anthropic_url(base, 'messages') == url

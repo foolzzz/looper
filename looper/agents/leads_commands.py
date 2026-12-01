@@ -27,7 +27,7 @@ import asyncpg
 
 from .. import child_env
 from ..db import lead_admin
-from . import git_safe, leads, leads_model
+from . import git_confinement, git_safe, leads, leads_model
 
 logger = logging.getLogger(__name__)
 OK, EMPTY, USAGE, DISABLED, REFUSED, NOT_FOUND, NO_DATABASE = 0, 1, 2, 3, 4, 5, 6
@@ -259,14 +259,20 @@ async def _command(pool: asyncpg.Pool, args: Any) -> tuple[int, str]:
     return (OK, done) if found else (NOT_FOUND, f"没有这条线索：{name}")
 
 
-async def _run(database_url: str, args: Any) -> tuple[int, str]:
+async def _run(ops: Any, args: Any) -> tuple[int, str]:
     from ..db.connection import close_pool, init_pool
 
     try:
-        pool = await init_pool(database_url, min_size=1, max_size=2)
+        pool = await init_pool(ops.database_url, min_size=1, max_size=2)
     except (OSError, asyncpg.PostgresError, TimeoutError, ValueError) as error:
         return NO_DATABASE, f"cannot reach the database: {error}"
     try:
+        if args.leads_command == "eval-export":
+            # Git runs in the output's directory: only after what confines it was read.
+            await git_confinement.load_for_command(ops, pool)
+            if (why := committable(Path(args.out))) is not None:
+                logger.warning("leads eval-export refused reason=committable")
+                return REFUSED, why
         if not await pool.fetchval("SELECT to_regclass('message_leads') IS NOT NULL"):
             return NO_DATABASE, "the database has no message leads tables yet: start `looper serve` once to upgrade it"
         if args.leads_command != "delete" and not await leads_model.leads_enabled(db=pool):
@@ -316,13 +322,9 @@ def run(args: Any, load_ops: Any) -> int:
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return USAGE
-    if args.leads_command == "eval-export" and (why := committable(Path(args.out))) is not None:
-        logger.warning("leads eval-export refused reason=committable")
-        print(why, file=sys.stderr)
-        return REFUSED
     ops = load_ops(args)
     if ops is None:
         return NO_DATABASE
-    code, text = asyncio.run(_run(ops.database_url, args))
+    code, text = asyncio.run(_run(ops, args))
     print(text, file=sys.stderr if code not in (OK, EMPTY) else sys.stdout)
     return code

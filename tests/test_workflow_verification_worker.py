@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from looper.agents import git_confinement
 from looper.agents import git_safe
 from looper.agents.bus import MessageBus
 from looper.agents.message import MessageEnvelope, MessageType, planner_address, worker_address
@@ -26,6 +27,13 @@ from looper.agents.runtimes.channel import RunStartError
 from looper.agents.tiers import worker
 from tests.run_handle_support import ScriptedRun
 from tests.runtime_model_helpers import builtin_launch
+
+
+@pytest.fixture(autouse=True)
+def _nothing_recorded(monkeypatch):
+    """As on a default installation: Looper's git is not confined. These tests put checkouts outside a runtime
+    root (``tests/test_git_jail.py`` has the verification clone under the jail)."""
+    monkeypatch.setattr(git_confinement, "_roots", ())
 
 
 def _git(root: Path, *args: str) -> str:

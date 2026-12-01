@@ -986,8 +986,9 @@ counter visible in `manager_metrics.get` while work mode is enabled.
 
 #### Task Manager direct session: sandbox
 
-A direct session runs the model's Bash inside Claude Code's sandbox (macOS only for now: elsewhere
-it refuses with `sandbox_unavailable` and starts no process). The task directory is untrusted, so
+A direct session runs the model's Bash inside Claude Code's sandbox (macOS only for now: elsewhere,
+or where the self-check of the sandbox Looper's own git runs in fails, it refuses with
+`sandbox_unavailable` and starts no process). The task directory is untrusted, so
 the boundary is code, not configuration: `task_manager_sandbox` renders the `--settings` file and
 the launch flags, and no `tasks.conversations.*` field, environment variable or project file can loosen
 them.
@@ -1215,7 +1216,7 @@ task-branch check, so a turn either of them refuses does not use it up. The reas
 `budget_exhausted` (the 64 KiB total is already spent);
 the notice is a stored conversation event and never part of a model's input.
 
-Directory checks. A direct session starts only for an in-place task whose directory is the root of its own non-bare git repository. A worktree task (`workspace_mode` worktree), a linked worktree, or a submodule (`.git` is a file or a symlink) is refused with `worktree_unsupported`: v1 has no direct mode for a worktree task, and orchestrated mode is unchanged, so the commit-per-turn of worktree tasks (#1848) is not reached in direct mode. The operator's home is `workspace_is_home`. A system directory (`/`, or `/System`, `/Library`, `/usr`, `/bin`, `/sbin`, `/etc`, `/private/etc`, `/dev`, `/Applications`, `/cores`, and anything under those) is `workspace_in_system_dir`. A directory that is, or contains, trusted configuration (credentials, the operator's configuration, the Claude configuration directory, the runtime root, and the ops file) is `workspace_contains_trusted_config`. A subdirectory, a bare repository, or a directory that is not a git repository is `workspace_not_repo_root`. A directory that equals, contains, or is inside another live direct session is `workspace_overlaps_session`. Comparisons use the device and inode of the resolved directory, so two spellings of one directory are the same directory. One directory has one lock, `task-manager-locks/<device>-<inode>.lock` under the runtime root (the directory is mode 0700, the file mode 0600, and the file is never deleted). A second session that finds the lock held gets the same refusal and names the holder. The resident's stop releases the lock. After that lock is taken, still inside admission and before the resident starts, the directory that was opened by path must have the same device and inode as both the checked directory and the directory the lock was actually taken on, and the whole check, including the overlap check, runs again. So a parent directory and a child directory that both passed the earlier check cannot both start, and a directory renamed or replaced in between is refused with `workspace_unavailable` (`kind` `changed_after_check`). An OS error during the checks or the lock (the directory is gone, a permission or I/O error) is the same typed refusal. At `inspect`, a path with no repository (missing, a plain file, an empty directory) is `workspace_not_repo_root` / `not_git` (a subdirectory of a repository stays `subdirectory`, a bare repository `bare`); `not_a_directory` is used only when, at lock time, the directory is gone or no longer a directory, and `io_error` covers a symlink loop, a permission or I/O error, or a runtime root that cannot hold the lock directory), never a generic turn failure, and admission does not report started. The refusal result carries `kind` as a typed field. The checks and the lock run in a worker thread. The session is started from the path, so a same-user writer swapping the path or its `.git` from the identity comparison inside admission until the spawn is not detected (a documented residual risk, outside the v1 threat model). The lock is per runtime root and per exact directory: two Looper processes with different runtime roots, or a parent and a child directory across processes, are not serialized, and a machine-wide lock is not built. The runtime root must be on a local filesystem. The lock descriptor is close-on-exec. If the Looper process dies while the Claude process is still alive, the kernel releases the lock when the Looper process exits, which can be before that Claude process exits. That early release is accepted for v1. These checks run only while `tasks.conversations.manager_answers` is on, which defaults off.
+Directory checks. A direct session starts only for an in-place task whose directory is the root of its own non-bare git repository. A worktree task (`workspace_mode` worktree), a linked worktree, or a submodule (`.git` is a file or a symlink) is refused with `worktree_unsupported`: v1 has no direct mode for a worktree task, and orchestrated mode is unchanged, so the commit-per-turn of worktree tasks (#1848) is not reached in direct mode. The operator's home is `workspace_is_home`. A system directory (`/`, or `/System`, `/Library`, `/usr`, `/bin`, `/sbin`, `/etc`, `/private/etc`, `/dev`, `/Applications`, `/cores`, and anything under those) is `workspace_in_system_dir`. A directory that is, or contains, trusted configuration (credentials, the operator's configuration, the Claude configuration directory, the runtime root, and the ops file) is `workspace_contains_trusted_config`. The same reason, with the refusal's `kind` `vault` or `looper_checkout`, refuses a directory that overlaps (equals, contains or is inside) the knowledge vault or its worktree root, or the checkout Looper runs from (and the repository it is a linked worktree of): Looper runs git there outside its sandbox. A subdirectory, a bare repository, or a directory that is not a git repository is `workspace_not_repo_root`. A directory that equals, contains, or is inside another live direct session is `workspace_overlaps_session`. Comparisons use the device and inode of the resolved directory, so two spellings of one directory are the same directory. One directory has one lock, `task-manager-locks/<device>-<inode>.lock` under the runtime root (the directory is mode 0700, the file mode 0600, and the file is never deleted). A second session that finds the lock held gets the same refusal and names the holder. The resident's stop releases the lock. After that lock is taken, still inside admission and before the resident starts, the directory that was opened by path must have the same device and inode as both the checked directory and the directory the lock was actually taken on, and the whole check, including the overlap check, runs again. So a parent directory and a child directory that both passed the earlier check cannot both start, and a directory renamed or replaced in between is refused with `workspace_unavailable` (`kind` `changed_after_check`). An OS error during the checks or the lock (the directory is gone, a permission or I/O error) is the same typed refusal. At `inspect`, a path with no repository (missing, a plain file, an empty directory) is `workspace_not_repo_root` / `not_git` (a subdirectory of a repository stays `subdirectory`, a bare repository `bare`); `not_a_directory` is used only when, at lock time, the directory is gone or no longer a directory, and `io_error` covers a symlink loop, a permission or I/O error, or a runtime root that cannot hold the lock directory), never a generic turn failure, and admission does not report started. The refusal result carries `kind` as a typed field. The checks and the lock run in a worker thread. The session is started from the path, so a same-user writer swapping the path or its `.git` from the identity comparison inside admission until the spawn is not detected (a documented residual risk, outside the v1 threat model). The lock is per runtime root and per exact directory: two Looper processes with different runtime roots, or a parent and a child directory across processes, are not serialized, and a machine-wide lock is not built. The runtime root must be on a local filesystem. The lock descriptor is close-on-exec. If the Looper process dies while the Claude process is still alive, the kernel releases the lock when the Looper process exits, which can be before that Claude process exits. That early release is accepted for v1. These checks run only while `tasks.conversations.manager_answers` is on, which defaults off.
 
 Readback. A direct session does not trust that Claude Code applied what Looper injected: before the user message
 of a launch or a resume, and before every later turn, `task_manager_readback` asks the running process for its
@@ -2679,9 +2680,11 @@ Manager tools.
   release. To roll back, install the previous Looper release together with its
   pinned `dsh` (for example `@deepseek-ai/dsh@0.2.1-rc.2` for Looper releases
   before this one); the two must move together.
-  Only `deepseek-flash`, `deepseek-flash[1m]`, `deepseek-v4-pro` and
-  `deepseek-v4-pro[1m]` are accepted; the `[1m]` suffix is removed on the wire,
-  after validating the saved model reference. Effort is `low`, `high`
+  Any saved model of the provider is accepted and its id is sent unchanged,
+  so a gateway's own model ids work; only the catalog aliases
+  `deepseek-flash[1m]` and `deepseek-v4-pro[1m]` lose their `[1m]` suffix on
+  the wire. The model's saved context window is passed to DSH; without one DSH
+  assumes 1,000,000 tokens. Effort is `low`, `high`
   or `max`, default `high`; `off`, `medium` and `xhigh` are rejected. OAuth
   and providers without Messages are rejected. The default endpoint is
   `https://api.deepseek.com/anthropic`; an explicit Messages-compatible
@@ -2691,8 +2694,79 @@ Manager tools.
   persisted owner Sessions, an MCP bootstrap for Looper tools and read-only
   snapshots for consults. Catalog skills and external MCP are available on
   that path; root usage alone does not establish complete auxiliary billing.
-  Looper's prompt is appended literally to DSH's built-in prompt; replace is
-  unavailable. Private homes under the runtime root import no operator login.
+  In a launch with tools, Looper's prompt is appended literally to DSH's
+  built-in prompt; replace is unavailable there (`can_replace_system_prompt` is
+  false, so a Manager, Planner, Worker or Reviewer on DSH appends whatever its
+  role's mode says). Private homes under the runtime root import no operator
+  login.
+
+  The adapter can also build a tool-less launch (`Launch.no_tools`), always on
+  that CLI path (the runner mode delegates it) and only for the pinned version.
+  Two roles select it: the advisor and its judge (`advice_check`). A DSH
+  profile is refused, where it is chosen and again where the run launches
+  (`RuntimeAdapter.roles`, checked by `check_roles`, `spawn` and the processor),
+  for every other tool-less role (the processor, the leads check, the outbound
+  check and the two memory roles); the roles it served before keep working,
+  the task Manager included. Only this launch replaces the system prompt
+  (`replaces_prompt_without_tools`, read through `runtimes.can_replace_for`):
+  Looper's text is then the whole system prompt and DSH adds no section. The
+  provider's answer does not name the model that gave it, so a DSH run cannot
+  prove which model answered: its record says `models_verified: false`, and the
+  only evidence is that its one request names the configured model. The
+  built-in DSH runtime's stored capabilities are refreshed when it is probed at
+  the supported version; a runtime an operator registered is probed again to get
+  `no_tools`. The launch
+  guarantees that a request carries no tool definition, that a model's tool
+  call executes nothing and ends the run after one request, that the system
+  prompt is exactly Looper's text and the user turn exactly Looper's turn, that
+  no session is stored outside the run's private working directory, and that
+  nothing but the configured base URL is contacted. A launch that cannot get
+  the whole configuration is refused before any model request, never
+  downgraded:
+  - the one request is also checked where it is sent, whatever the installed
+    plugins do: the bootstrap wraps the process's `fetch` and lets through only
+    a request to the configured Messages endpoint, for the configured model,
+    whose body has no field outside a fixed set (so never `tools`) and is one
+    user turn of text blocks under a text system prompt (no image, document or
+    URL source; a cache mark only as the default ephemeral one, never with a
+    lifetime; no more output than the run's spend cap buys), and only the
+    first. Each request it lets through writes one audit record to the output
+    stream; the stream reader requires exactly that one, and
+    without it or with more is a failed run. Below the request gate, every TCP or TLS
+    connection must go to the configured endpoint's `host:port` (an IPv6
+    literal in Node's short form; a zone id is refused), or to the proxy named
+    in the environment the run starts with, in which case the connection gate
+    holds the proxy's address and the request gate holds the destination. The
+    run also cannot start a process, a thread or a datagram socket through the
+    built-in modules. This is not a sandbox: a reference taken before the
+    bootstrap ran is not reached; name resolution is not covered either (a direct DNS call is not
+    gated); the rc.5 tool-less run is observed to resolve only the configured
+    host name, which is behaviour, not a guarantee of the gate;
+  - it runs one resolved executable that was checked together with its
+    `dsh-base` and `dsh-headless` packages (another version, a missing package
+    or a kept session directory is refused);
+  - it takes from its settings and its provider only locale, time zone, colour
+    and the web-search switch variables, and names every other one in the
+    refusal (`PATH`, `NODE_*`, `LD_*`, `OPENSSL_*`, certificate and proxy
+    variables included). The service process's own environment is still
+    inherited, so a proxy set there applies to the run, except `SSH_AUTH_SOCK`,
+    `GIT_SSH_COMMAND` and `PYTHONPATH`, which are removed;
+  - its working directory is resolved once and must be empty and private: the
+    leaf belongs to the user and is closed to others, and every ancestor belongs
+    to root or the user and cannot be changed by others (a sticky system
+    temporary directory is accepted when the entry below it is the user's);
+  - its temporary files stay inside that directory;
+  - before its request it stops the run if any tool is registered, globally or
+    for the calling agent.
+
+  Its spend is the root step's: one request, no compaction, no retry of DSH's
+  own, and a per-request output limit the spend cap buys (never below 1,024
+  tokens). The input is not deducted, so one request can pass the cap by its
+  input cost. The 1,024-token floor raises the bound only when the cap is below
+  1,024 output tokens' price; a spawned run's minimum budget (`MIN_RUN_USD`,
+  0.10 USD) buys that at any price up to about 97 USD per million tokens, above
+  every built-in price (the highest is 50), so it matters only for a custom
+  price above that or a launch with a smaller cap.
 
   SDK runner pools place new leases on the member with the most free slots.
   Each lease keeps its bridge for prompts, steering, cancellation and close;
@@ -3141,10 +3215,15 @@ Manager tools.
   through the `openai` Python SDK on OpenAI Responses. Its platform tools run
   in-process with the same confirmation and audit as the CLI runtimes. Its
   turn loop is a Python port of Norma behind `AgentLoop`, with OpenAI
-  Responses as the first codec; there is only one `api` runtime kind. Neutral
-  session items are kept in `api_session_items`, with the protocol on the
-  `api_sessions` metadata row; the codec translates wire formats. Stage 1
-  adds no filesystem or process tools. Any future such tool must obey the
+  Responses as the first codec; there is only one `api` runtime kind. An
+  anthropic-messages endpoint's `base_url` is the same root Claude Code and
+  "Fetch models" use: Looper requests `<base_url>/v1/messages` (and lists
+  `<base_url>/v1/models`), unless the base path already ends in the exact
+  segment `/v1` (trailing slashes ignored), which is used as is. `/v1beta`
+  is not `/v1`. OpenAI Responses still appends its path to `base_url`
+  unchanged. Neutral session items are kept in `api_session_items`, with the
+  protocol on the `api_sessions` metadata row; the codec translates wire
+  formats. Stage 1 adds no filesystem or process tools. Any future such tool must obey the
   task cwd plus explicit `add_dirs`, an allowlisted environment and a private
   per-runtime HOME; these tool boundaries do not provide an OS sandbox.
   Stop cancels the model request. Settings → Agent Runtimes detects the
@@ -3331,7 +3410,7 @@ which wins over the built-in value; the task's `agents` view gives each role's e
 appends, and the Manager has no task level. Only a role layer takes it: the shared defaults, a project and a role in a
 project refuse it (400). An Agent Profile has no mode of its own. A runtime whose adapter cannot replace (the typed
 `can_replace_system_prompt` capability, exposed by `/api/registry` with `replace_system_prompt_refusal`) always gets
-`append`; today all five adapters can replace. `Launch.system_prompt_mode` is the role's value on any runtime (append with
+`append`, except that DSH, which cannot replace in a launch with tools, replaces in one without (`replaces_prompt_without_tools`). `Launch.system_prompt_mode` is the role's value on any runtime (append with
 no role). Configuration export and import carry the role layers' `system_prompt_mode`. A profile that still has that field is skipped as an unknown field. A historical release copied a replacing Worker or Reviewer mode onto the role layer and then dropped `agent_profiles.system_prompt_mode`. This binary does not replay that write. The Manager and the Planner were not copied: their built-in value is `replace`, so a Manager or Planner profile that appended on Codex, Grok or OMP replaces unless its role layer says `append`.
 
 | Runtime | Append | Replace |
@@ -4650,8 +4729,96 @@ the [step workspaces RFC](rfcs/step-workdir-isolation-v0.zh-CN.md)):
   (`GIT_NO_LAZY_FETCH=1`): in a partial clone, objects not yet fetched are
   reported missing by Looper's git calls instead of being fetched.
   `tests/test_git_safe.py` fails on a direct `git` call elsewhere
-  in `looper/`, except for Looper's own checkout, a fresh clone, and the
-  knowledge vault, each listed there with its reason.
+  in `looper/`, except for Looper's own checkout, a fresh clone, the jail's
+  self-check and the knowledge vault, each listed there with its reason.
+- **Looper's git on project repositories a direct session may have written is
+  confined on macOS** (`looper/agents/git_jail.py`). A task Manager's direct
+  session edits the user's repository itself, and what it leaves in `.git`
+  stays for every later git call there. `looper/agents/git_confinement.py`
+  decides, once as a call of the helper starts, whether it runs under a
+  Seatbelt profile (`sandbox-exec`). It does when
+  `tasks.conversations.manager_answers` is on, or when the directory belongs to
+  the record of direct sessions. Before a direct session's process starts,
+  `looper serve` writes its repository to the `task_manager_direct_roots`
+  table; nothing removes a row (not turning the switch off, deleting the task
+  or restarting), and an upgrade records the in-place tasks that already have a
+  task branch. A session cannot write the record: it has neither the database
+  address nor the ops file, and its sandbox opens no network. A project move
+  records, inside its own transaction and before it renames the directory,
+  what was recorded at, under or around the old path at the new one, with the
+  device and inode, so Looper's git there is confined from the move on. The
+  upgrade stores the device and inode of each directory it records, when the
+  directory can be looked at. A directory
+  belongs to the record when it is inside or around a recorded one (known by
+  path, and by device and inode so a renamed directory still counts), is a
+  linked worktree or submodule of its repository, is a checkout in one of
+  Looper's workspace places, or is registered to a project that has a record
+  (read at start and at each new record). Inside `looper serve` only, an
+  unknown answer confines too: the record not read yet, or, with something
+  recorded, a directory outside the record whose repository cannot be told (no
+  repository there, an unreadable `.git` link, a clone, which names none).
+  Outside `serve` an unknown answer does not confine; a pointer that cannot be
+  read still leaves the places already named to compare. With
+  nothing recorded and the switch off, git runs as it does without the profile:
+  no profile, no extra process. Other platforms are unchanged: direct mode is
+  refused there.
+- **The commands outside `serve`** that run the helper:
+
+  | Command | Where its git runs | What confines it |
+  | --- | --- | --- |
+  | `looper doctor` | the default directory of each project that uses step worktrees | reads the switch and the record from the database before the first such call; with the database unreachable it knows no project and runs no git |
+  | `looper leads eval-export` (both forms) | the existing directory nearest the `--out` file | reads the switch and the record before the check; when they cannot be read it exits 6 and runs no git |
+  | `evals.prompt_regression`, `evals.advisor_acceptance` (operator notes of a task that has them) | a task directory the runner has just made, before any agent runs in it | reads neither, never confined: it is not a project and no session has run there |
+  | `evals.prompt_regression.task_manager_eval`, direct-mode cases and the deny probe (macOS) | a temporary directory the platform self-check makes: one `git config` that reads the operator's and system configuration for filters | not confined: it opens no project repository |
+
+  The two `looper` commands use the server's rules with the ops file's runtime
+  root and denied paths. A database `serve` has not upgraded to the record table
+  has no record. No other command (`loopercli`, `looper mcp-server`,
+  `looper service`, the hooks, the keeper) runs the helper.
+- **What a confined command may do.** It reads everything except the direct
+  session's read deny list (the server's, every Agent Profile's provider and
+  settings-layer environment as read at start, and what every recorded
+  session was denied when it was launched: that list is stored with its record
+  and stays denied after the profile changes and across restarts), writes only the repository's work tree and git directories (never the
+  parts of the git directory a session may not write) and the places the
+  command itself names (a worktree, snapshot or clone under Looper's runtime
+  root, a private index in Looper's temporary directory, a moved checkout's
+  `.git` link during a project move, a registered worktree a project move left
+  elsewhere), and has no network. A directory outside the work tree is
+  writable only when it points back (a linked worktree; during a project move
+  also an entry whose recorded path no longer exists) or lies inside an
+  enclosing checkout's repository (a submodule). `git branch -d`/`-D` writes
+  only the refs, their logs, `config` and `config.lock`. A command that reaches
+  outside is killed and refused as `sandbox_denied`, carrying none of its
+  output (git may leave a lock file behind, which the user removes); when the
+  profile cannot be applied the refusal is `sandbox_unavailable`; and direct
+  mode refuses to start unless a self-check finds that a confined read of a
+  synthetic denied file is killed, an allowed read works, git runs, and the
+  operator's own git configuration has no filter that would refuse every
+  confined command (below).
+- **Where confinement stops.** The knowledge vault's git (its commit hooks run
+  by design) and the git of `looper service upgrade` on Looper's own checkout
+  are not confined, so direct mode refuses a task directory that overlaps the
+  vault, its worktree root, or the checkout Looper runs from, and the vault
+  cannot be newly pointed (path or worktree root) at a recorded directory. A
+  record that already overlaps either one (an upgraded installation) is
+  reported as a warning when `serve` starts; Looper's git there stays
+  unconfined. **Known limit,
+  filters:** a filter in the operator's own git configuration that is not
+  `required` would be skipped by git when the profile stops it, storing
+  unfiltered content, so a confined command is refused as `optional_filter`,
+  and the self-check names such a filter as the reason direct mode cannot start.
+  A project that relies on Git LFS or a similar global filter needs
+  `filter.<name>.required = true` for direct mode, and a filter that needs the
+  network or writes outside the repository does not work in a confined
+  repository. **Residuals:** Seatbelt judges paths, so a hard link to a denied
+  file made beforehand by a process outside the sandbox is readable; what
+  Looper reads in its own process (the repository checks above) is not
+  confined; what the sessions recorded by an upgrade were denied is not known;
+  a directory that joins a recorded project, and that no direct
+  session ran in, counts from the next start or record; a copy of a recorded
+  repository made outside Looper is not recognized; and an environment changed
+  after start is denied from the next session that uses it.
 - **Git's output stays inside.** Git's messages can quote file content that
   Looper does not control. A git command that
   fails in a task, step or worktree directory, or in a repository a project move
@@ -5123,6 +5290,85 @@ evaluation is required before the original schedule requirement is complete.
   an alert/recovery for a `deliverable` schedule, a removed target, or no sender).
   Pre-send refusals retain their reason in `error`; only messages handed to
   the sender are recorded as `sent` or `failed`.
+  An alert and its recovery are one episode of one alert kind of one schedule.
+  `kind` is the family (`failures`, `stale`, `deadline`, `overlap`, `check`,
+  `skip`), not the outbox name and not `run`. The episode opens and closes
+  where the alert's switch flips (`failures_alert_at` and the like), in the same
+  transaction, wherever the notices go. `schedule_notice_episodes` holds the
+  latest number of each `(schedule_id, kind)` and whether it is open; a number
+  is not reused. Each flip creates a row in `schedule_notice_retries`, keyed
+  `(schedule_id, kind, episode, role)` with `role` `alert` or `recovery`, and
+  the notice written afterwards carries the number the flip answered. A row
+  has no due time, and is not sent, until that text is written. A notice that
+  does not go to a chat (no target, `notify=never`, a `deliverable` schedule,
+  an unconfirmed subscription target, a removed target, no sender) settles its
+  row as `dashboard`. A recovery of an alert that started before the episodes
+  were recorded takes a new number with no alert row, and is sent as a plain
+  recovery. Completion notices are not rows of these tables. A failed
+  completion send, whether the sender raised or returned `(False, error)`, is
+  sent again the next time that run ends, because `sent_at` stays empty until a
+  send is accepted. An accepted completion send is not sent twice.
+  A written notice reaches the outbox however its row ends: one record for
+  each send (`failed` also when the send timed out or the process stopped
+  during it, with the stored text), one `failed` record when a due retry is
+  stopped before its send, and one `dashboard` record when it was never to go
+  to a chat or a later switch superseded it before any send. A send's record
+  names the target it went to: the claim writes the schedule's current
+  `channel` and `chat` onto the row. Known limit: the row's state and its
+  outbox record are two writes, except for a superseded notice, where they
+  share a transaction. A process that stops between the two loses that record.
+  Row states are `pending`, `sending`, `sent`, `uncertain`, `gave_up`,
+  `superseded` and `dashboard`. The last five are terminal. They stay until
+  prune, and the rows of each kind's latest episode are not pruned. The
+  scheduler tick does not wait for a send. One background retry task sends due
+  rows, alerts before recoveries, 30 seconds per send, and a drain is checked
+  between rows. A pass that waits for in-flight messages also sends the retries
+  that are due, and only when a sender is configured. The claim (`sending`) is
+  one update, so a second pass does not send the same row; the flip, the claim
+  and the settling of a send lock the episode counter. A refused send is tried
+  again up to 3 times, after 1, then 5, then 15 minutes. The fourth refusal is
+  `gave_up`. A send that raises, times out, or that the channel reports as
+  unknown is `uncertain` and is never sent again. In Telegram's direct mode
+  most network errors are unknown, so they become `uncertain` and a summary
+  line, not another try. The same is true of a multi-part message of which any
+  part already left, and of an outbound send whose result was not readable. A
+  restart leaves `pending` as it is and settles `sending` to `uncertain`; a
+  notice whose text was not yet written when the process stopped is not sent.
+  While the server is draining, due retries wait. If a pending retry's schedule
+  no longer notifies, has no target, keeps the alert on the dashboard, or the
+  chat is off the allowlist, it is `gave_up` without another send. A schedule
+  deleted before the claim is logged and not raised; a send that finishes after
+  the delete updates nothing and does not raise. Dashboard notices are not
+  retried. `ChannelRegistry.notify` still returns `(sent, error)` for every
+  existing caller. Schedule notices go through `notify_outcome`.
+  `proactive_deliveries` records a push decision and does not resend, and
+  `schedule_notifications` stays an append-only outbox (the legacy kind names),
+  so neither table is the claim.
+
+  | Event | Alert of episode e | Recovery of episode e |
+  | --- | --- | --- |
+  | The alert switches on (e opens) | Created `pending`, no due time. Every `pending` row of an earlier episode, alert or recovery, becomes `superseded`; one whose text was written and that no send had tried is recorded as `dashboard` in the outbox, in the switch's transaction | |
+  | The notice is written | `pending`, due now; `dashboard` if it does not go to a chat (also when a later switch had already superseded it). A chat notice already `superseded` stays so, is not sent, and is recorded as `dashboard` in the outbox | The same |
+  | The alert switches off (e closes) | A `pending` alert becomes `superseded` and is not sent, and is recorded as `dashboard` in the outbox if its text was written and no send had tried it. A `sending` alert stays until its result | Created `pending`, no due time |
+  | Due, while `pending` | Claim `sending` and send | Claim `sending` only when the alert is neither `pending` nor `sending`. Otherwise stay `pending`, and do not count a retry |
+  | Send accepted | `sent` | `sent` |
+  | Send refused, fewer than 3 retries | `pending`, after 1, then 5, then 15 minutes; `superseded` if e has closed or a later episode is open | `pending`, on the same backoff; `superseded` if a later episode has opened |
+  | Send refused after 3 retries | `gave_up`; `superseded` in the same cases | `gave_up`; `superseded` in the same case |
+  | Send raised, timed out, or unknown | `uncertain`, never sent again | `uncertain`, never sent again |
+  | A later episode opens | A `pending` alert is `superseded`. A `sending` one stays until its result | A `pending` recovery is `superseded` and is not sent. A `sending` one stays until its result |
+  | The schedule is deleted | The rows go with it. A finished send updates nothing | The rows go with it. A finished send updates nothing |
+  | The process restarts | `pending` stays. `sending` becomes `uncertain` | `pending` stays. `sending` becomes `uncertain` |
+
+  The recovery's supplement is chosen when the recovery is claimed, from that
+  episode's alert. `sent` or `dashboard`, or no alert row, adds nothing.
+  `gave_up` or `superseded` (the chat was to get it and did not) adds
+  `补充：<local time> 的失败告警没有送达，涉及连续 <n> 次运行。` for a failure
+  alert, and the same shape without the streak for another kind. `uncertain`
+  says `可能没有送达` instead. `<n>` is the streak at the latest failure of that
+  episode, not the count when the alert opened. A later episode does not send
+  the previous episode's pending text, and its recovery does not name the
+  previous episode's alert. A recovery that itself fails is retried with the
+  line chosen again at the next claim.
 - **Deleting.** A project with schedules is not deleted (409) until they are.
   Deleting a schedule (the project's Schedules tab, the Schedules page, the
   schedule's page, `POST /api/v1/schedule_admin/delete` with `schedule_id`, the Manager's
@@ -7524,7 +7770,8 @@ detail, confidence and source messages (ref, chat, sender, `sent_at`, text). It
 is written only outside any git work tree or where `git check-ignore` matches it
 (`evals/runs/`), both judged on the path with its symbolic links resolved; a
 target that is itself a symbolic link, or anything else, is refused (exit 4)
-before the database is read. It is written through a mode-600 temporary file in
+before any lead is read (only what confines that git is read first, so with the
+database unreachable the command exits 6). It is written through a mode-600 temporary file in
 the resolved directory that replaces the target at once, so a failure (exit 2)
 leaves nothing behind. It prints counts only.
 
@@ -9405,7 +9652,9 @@ PostgreSQL is a hard startup dependency. All data paths:
 | `schedule_profile_overrides` | A schedule's Agent Profile per task role, copied into each task it fires; a profile a schedule chose is not deleted |
 | `schedule_task_limits` | A schedule's `task_limits`: per role (`worker`, `reviewer`), `max_concurrency` (1–64), copied into each task it fires (`task_concurrency_limits`); going with its schedule |
 | `schedule_runs` | Each firing of a schedule: `scheduled_for`, `fired_at`, `trigger` (`scheduled`, `catch_up`, `manual`), `missed`, `status` (`queued`, `gating`, `running`, then once `completed`, `failed`, `stopped`, `cancelled`, `timed_out`, `gate_failed`, or `skipped_overlap`, `skipped_missed`, `skipped_gate`, `skipped_budget`, `skipped_busy`), `task_id` (null when skipped, or once the task is deleted), `summary`, `cost_usd`, `error`, `gate_output`, `run_timeout_seconds` (the timeout it started with; null: none), `carried_from` (the latest run whose unfinished input it was given), `carried_on` (its own unfinished input was handed on to a later run), `finished_at`, `firings` (how many firings it stands for: a repeated skip is counted on one run, from `scheduled_for` to `finished_at`); going with its schedule |
-| `schedule_notifications` | Every message about a schedule: `run_id`, `kind` (`run`, `failures_alert`, `failures_recovered`, `stale_alert`, `stale_recovered`), `channel`, `chat`, `text`, `status` (`sent`, `failed`, `dashboard`), `error`, `manager_event_id` (the completion event that told a run's message: the Manager's reply or its fallback; NULL otherwise; a partial index, built online on an existing database); going with its schedule |
+| `schedule_notifications` | Every message about a schedule: `run_id`, `kind` (`run`, and an `_alert` and a `_recovered` for each of `failures`, `stale`, `deadline`, `overlap`, `check`, `skip`), `channel`, `chat`, `text`, `status` (`sent`, `failed`, `dashboard`), `error`, `manager_event_id` (the completion event that told a run's message: the Manager's reply or its fallback; NULL otherwise; a partial index, built online on an existing database); going with its schedule |
+| `schedule_notice_episodes` | The latest episode of one alert kind of one schedule: `schedule_id`, `kind`, `episode`, `is_open`; goes with its schedule |
+| `schedule_notice_retries` | One episode of one alert kind of one schedule: `schedule_id`, `kind` (`failures`, `stale`, `deadline`, `overlap`, `check`, `skip`; a completion notice is not a row), `episode` (increases when that kind's failure period opens and is not reused), `role` (`alert` or `recovery`), `run_id` (null when the notice has no run), `state` (`pending`, claim `sending`, then `sent`, `uncertain`, `gave_up`, `superseded` or `dashboard`), `retries` (at most 3, backoff 1 then 5 then 15 minutes), `next_attempt_at`, `error`, `failures` (the streak on a failure alert), `text` (the plain body; a recovery's supplement is chosen when the row is claimed), `channel`, `chat` (the target when the text was written, then the target of the latest claimed send), `created_at` (the scheduler clock); unique on `(schedule_id, kind, episode, role)`; goes with its schedule. Terminal rows stay until prune. A restart leaves `pending` and settles `sending` to `uncertain`, which is not sent again. A notice still `sending` is described as maybe not delivered |
 | `system_settings` | Settings shared by the whole system, one value per key (no row = the built-in default), such as the last library import's report and the scheduler's `scheduler.min_interval_seconds` and `scheduler.run_timeout_seconds` |
 | `library_items` | The capability catalog: kind, name, `origin` (`machine`, `upload`, `git`, `ui` or `project`), `modified`, `owner_project_id` (a project-authored item; goes with its project), `description`, source label, declared version, `sha256` of the files, size, file count, `imported_at`, `skill_version` (the current project-skill version; null when the item has none) |
 | `library_files` | Each catalog item's files: relative path, UTF-8 content, sha256, executable bit |

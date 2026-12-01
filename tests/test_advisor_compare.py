@@ -29,3 +29,14 @@ def test_the_estimate_command_runs_nothing(capsys: pytest.CaptureFixture[str]) -
     assert advisor_compare.main(["estimate", "--problems", "2", "--reps", "1"]) == 0
     out = capsys.readouterr().out
     assert "| total |" in out and "Nothing ran" in out
+
+
+def test_the_estimate_can_price_the_advisor_and_its_judge_on_other_models(capsys: pytest.CaptureFixture[str]) -> None:
+    flash = per_problem(Sizes(advisor_model="deepseek-flash", judge_model="deepseek-flash"))
+    default = per_problem(Sizes())
+    # Only the consult changes: the retried Worker's cost, which the effort group shares, stays.
+    assert flash["abstract"] < default["abstract"] and flash["effort"] == default["effort"]
+    assert advisor_compare.main(["estimate", "--advisor-model", "deepseek-flash", "--judge-model", "deepseek-flash"]) == 0
+    assert "| total |" in capsys.readouterr().out
+    with pytest.raises(KeyError):
+        per_problem(Sizes(advisor_model="no-such-model"))

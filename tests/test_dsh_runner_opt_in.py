@@ -26,7 +26,7 @@ from looper.agents.runtimes.runner.channel import RunnerChannel
 from looper.agents.runtimes.runner.protocol import ErrorCode, ProtocolError
 from looper.agents.runtimes.runner.session import Descriptor, RunnerSession
 from looper.agents.runtimes.runner.supervisor import RunnerUnavailable
-from tests.runtime_model_helpers import resolved_profile, with_model_name
+from tests.runtime_model_helpers import resolved_profile
 
 KEY = "test-dsh-runner-key"
 MODEL = "deepseek-flash[1m]"
@@ -238,7 +238,7 @@ def test_resident_descriptor_prompt_and_environment(tmp_path, monkeypatch, runti
     assert adapter.isolation_id == "dsh-runner/v1"
 
 
-@pytest.mark.parametrize("failure", ["provider_env", "web_search", "model", "key", "unavailable", "executable"])
+@pytest.mark.parametrize("failure", ["provider_env", "web_search", "key", "unavailable", "executable"])
 def test_launch_refusals_before_writes(tmp_path, runtime, failure):
     adapter, executable = runtime
     selected = launch()
@@ -246,9 +246,6 @@ def test_launch_refusals_before_writes(tmp_path, runtime, failure):
         selected, expected = launch(env=(("HTTPS_PROXY", "private-provider-value"),)), "provider's environment"
     elif failure == "web_search":
         selected, expected = replace(selected, settings=replace(selected.settings, env=(("DSH_ALLOW_WEB_SEARCH", "true"),))), "no web search"
-    elif failure == "model":
-        selected, expected = replace(selected, settings=replace(selected.settings,
-            profile=with_model_name(selected.profile, "unsupported-model"))), "DSH supports only"
     elif failure == "key":
         selected, expected = launch(api_key=None), "no API key"
     elif failure == "unavailable":

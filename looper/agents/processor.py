@@ -189,6 +189,15 @@ def _managed_hooks(settings: AgentSettings) -> Any:
     return adapter.managed_hooks() if adapter is not None else None
 
 
+async def _read_managed_hooks(settings: AgentSettings) -> Any:
+    """The runtime's managed hooks, read off the event-loop thread on every call.
+
+    The file is an administrator policy that can change between launches, so this is not a copy taken at startup
+    (that copy would also block startup, which the loop watchdog observes before the first await).
+    """
+    return await asyncio.to_thread(_managed_hooks, settings)
+
+
 def _managed_refusal(hooks: Any) -> str:
     named = ", ".join(hooks.events) if hooks.events else "unreadable"
     return (f"the machine's managed hooks ({named}, {hooks.source}) would see the messages, and "
@@ -198,7 +207,7 @@ def _managed_refusal(hooks: Any) -> str:
 async def settings_view() -> dict[str, Any]:
     """The processor's system setting and the managed hooks its runtime (outside any project) has now."""
     settings = await load_agent_settings(AgentType.PROCESSOR, wait=False)
-    hooks = _managed_hooks(settings)
+    hooks = await _read_managed_hooks(settings)
     return {"refuse_with_managed_hooks": await _refuses_managed_hooks(),
             "managed_hooks": hooks.view() if hooks is not None else None}
 
@@ -286,7 +295,7 @@ async def _role(role: AgentType = AgentType.PROCESSOR) -> _Role:
 def _problem(settings: AgentSettings, role: AgentType = AgentType.PROCESSOR) -> str | None:
     """Why ``settings`` cannot run the processor (or ``role``): the layers could not be read (a run never falls back
     to the built-in profile then), the profile cannot run the role, or its runtime's adapter has no tool-less mode."""
-    from .runtimes import ADAPTERS, Capability
+    from .runtimes import ADAPTERS, Capability, can_replace_for
 
     if settings.error:
         return settings.error
@@ -296,7 +305,18 @@ def _problem(settings: AgentSettings, role: AgentType = AgentType.PROCESSOR) -> 
     if adapter is None or Capability.NO_TOOLS not in adapter.capabilities:
         return (f"Agent Profile {settings.profile.name!r} cannot run {_named(role)}: its runtime "
                 f"{settings.profile.runtime.type!r} has no mode without tools")
+    if adapter.roles is not None and role.value not in adapter.roles:
+        return (f"Agent Profile {settings.profile.name!r} cannot run {_named(role)}: its runtime "
+                f"{settings.profile.runtime.type!r} runs only the {', '.join(sorted(adapter.roles))}")
+    if not can_replace_for(adapter, _launch(settings, role)):
+        return (f"Agent Profile {settings.profile.name!r} cannot run {_named(role)}: its runtime "
+                f"{settings.profile.runtime.type!r} cannot replace its system prompt")
     return None
+
+
+def _launch(settings: AgentSettings, role: AgentType) -> Launch:
+    """The launch of a processor run (or ``role``'s): no tool at all."""
+    return Launch(settings, role=role, access=None if role is AgentType.PROCESSOR else Access.ADVISOR)
 
 
 def _check_role(role: AgentType) -> None:
@@ -314,7 +334,7 @@ async def chosen_profile(project_id: str | None = None, schedule_id: str | None 
     _check_role(role)
     settings = await load_agent_settings(role, project_id, schedule_id=schedule_id, wait=wait)
     view = settings.view()["profile"]
-    hooks = _managed_hooks(settings)
+    hooks = await _read_managed_hooks(settings)
     problem = _problem(settings, role) or (
         _managed_refusal(hooks) if hooks is not None and await _refuses_managed_hooks() else None)
     return {**view["value"], "source": view["source"], "managed_hooks": hooks.view() if hooks is not None else None,
@@ -326,7 +346,7 @@ async def run_facts(project_id: str | None, schedule_id: str | None, *,
     """``profile_facts`` of the settings a run (of the processor, or ``role``) would launch with now."""
     _check_role(role)
     settings = await load_agent_settings(role, project_id, schedule_id=schedule_id, wait=False)
-    hooks = _managed_hooks(settings)
+    hooks = await _read_managed_hooks(settings)
     return profile_facts(settings, hooks.view() if hooks is not None else None)
 
 
@@ -395,7 +415,7 @@ async def run(*, owner: str, instructions: str, input_text: str, input_ref: Mapp
     settings = await load_agent_settings(role, project_id, schedule_id=schedule_id)
     config = await _role(role)
     deadline = started + timeout_s
-    prepared = _RetryPrepared(settings, config, _managed_hooks(settings), await untrusted.enabled(), deadline, _QuotaWait())
+    prepared = _RetryPrepared(settings, config, await _read_managed_hooks(settings), await untrusted.enabled(), deadline, _QuotaWait())
     total: float | None = 0.0
     attempts = 0
     last: ProcessorRun | None = None
@@ -466,7 +486,7 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
     if problem := _problem(settings, role):
         return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=problem,
                             engine_failure=failures.Failure(failures.FailureCause.PROFILE) if _prepared else None)
-    hooks = _prepared.hooks if _prepared is not None else _managed_hooks(settings)
+    hooks = _prepared.hooks if _prepared is not None else await _read_managed_hooks(settings)
     if hooks is not None and await _refuses_managed_hooks():
         return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=_managed_refusal(hooks))
     facts = profile_facts(settings, hooks.view() if hooks is not None else None)
@@ -476,8 +496,7 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
                             detail=f"{'the processor role' if role is AgentType.PROCESSOR else _named(role)} is "
                                    "turned off (Settings → Roles)")
     cap = min(budget_usd, settings.max_budget_usd or budget_usd)
-    launch = Launch(replace(settings, max_budget_usd=cap), role=role,
-                    access=None if role is AgentType.PROCESSOR else Access.ADVISOR)
+    launch = _launch(replace(settings, max_budget_usd=cap), role)
     if translated(launch):
         return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=(
             f"Agent Profile {launch.profile.name!r} runs through the local gateway, which records its requests; "

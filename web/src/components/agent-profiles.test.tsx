@@ -39,7 +39,7 @@ const REGISTRY: Registry = {
   runtime_types: ["claude-code", "codex", "stand-in"].map<Registry["runtime_types"][number]>((type) => ({
     translated_protocols: [], type, in_process: false, label: type === "stand-in" ? "Stand-in" : "Claude Code", default_executable: type,
     runtime_id: `rt-${type}`, protocols: type === "codex" ? ["openai-responses"] : type === "stand-in" ? ["anthropic-messages", "openai-chat"] : ["anthropic-messages"], capabilities: [], roles: ["worker"],
-    auth_kinds: ["api_key", "oauth"], can_replace_system_prompt: type !== "stand-in", can_interrupt: type === "claude-code",
+    auth_kinds: ["api_key", "oauth"], can_replace_system_prompt: type !== "stand-in", replaces_prompt_without_tools: false, can_interrupt: type === "claude-code",
     supported_models: null,
     loads_operator_config: false,
     replace_system_prompt_refusal: type === "stand-in" ? REFUSAL : null,
@@ -491,7 +491,7 @@ describe("Agent Profiles", () => {
     registry.runtime_types.push({
       ...registry.runtime_types[0], type: "dsh", label: "DSH", runtime_id: "rt-dsh",
       default_executable: "dsh", protocols: ["anthropic-messages"], supported_models: supported,
-      auth_kinds: ["api_key"], can_replace_system_prompt: false,
+      auth_kinds: ["api_key"], can_replace_system_prompt: false, replaces_prompt_without_tools: true,
       replace_system_prompt_refusal: "the DSH runtime cannot replace its default system prompt",
     });
     registry.runtimes.push({ ...registry.runtimes[0], type: "dsh", runtime_id: "rt-dsh", type_label: "DSH", auth_kinds: ["api_key"] });
@@ -651,6 +651,15 @@ describe("Agent Profiles", () => {
     expect(select("Runtime").value).toBe("rt-dsh");
     expect(select("Model *").value).toBe(registry.models[3].name);
     expect(select("Provider *").value).toBe("provider");
+  });
+
+  it("says a DSH run without tools replaces the prompt, though a run with tools cannot", async () => {
+    dsh();
+    registry.models = registeredModels(supported);
+    await show({ ...PROFILE, runtime_id: "rt-dsh", runtime_type: "dsh", model_id: registry.models[3].model_id, model: registry.models[3], agent_teams: false });
+    const hint = container.querySelector('[data-testid="prompt-mode-per-role"]')!.textContent!;
+    expect(hint).toContain("the DSH runtime cannot replace its default system prompt");
+    expect(hint).toContain("A run without tools replaces it.");
   });
 
   it.each([PROFILE, CODEX])("has no system prompt choice on $runtime_type, which is set per role", async (profile) => {
@@ -988,7 +997,7 @@ const PI_TYPE: RuntimeType = {
   supported_models: null,
   loads_operator_config: false,
   protocols: ["openai-chat", "openai-responses"], capabilities: ["run", "resident_session", "resume"],
-  roles: [...PI_ROLES], auth_kinds: ["api_key"], can_replace_system_prompt: true, replace_system_prompt_refusal: null, can_interrupt: false,
+  roles: [...PI_ROLES], auth_kinds: ["api_key"], can_replace_system_prompt: true, replaces_prompt_without_tools: false, replace_system_prompt_refusal: null, can_interrupt: false,
 };
 
 const PI_PROFILE: AgentProfile = {

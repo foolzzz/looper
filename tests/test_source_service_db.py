@@ -1,6 +1,9 @@
 """SourceService: which sources run on a tick, and what a pass is given."""
 
+import asyncio
+import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -80,6 +83,35 @@ def test_every_configured_lark_channel_counts_as_the_bots_own_app_enabled_or_not
         assert await own_bot_app_ids() == {"cli_on", "cli_off"}
 
     run_db(check, monkeypatch, timeout=30)
+
+
+def test_a_pass_cancelled_during_the_directory_listing_records_an_interrupted_run(monkeypatch, tmp_path):
+    from looper.agents.source_service import run_bridge_pass
+
+    listing, release = threading.Event(), threading.Event()
+    original = Path.glob
+
+    def slow_glob(self: Path, pattern: str):
+        if self == tmp_path / "chats":
+            listing.set()
+            release.wait(5)
+        return original(self, pattern)
+
+    async def check(pool):
+        sup.append(tmp_path, "oc_a", sup.message("m1"))
+        source = await store.get_source("bridged", db=pool)
+        monkeypatch.setattr(Path, "glob", slow_glob)
+        task = asyncio.create_task(run_bridge_pass(source, db=pool, now=sup.NOW))
+        try:
+            assert await asyncio.to_thread(listing.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release.set()
+        assert [r[0] for r in await pool.fetch("SELECT status FROM source_runs")] == ["interrupted"]
+
+    run_db(check, monkeypatch, setup=lambda pool: sources(pool, tmp_path), timeout=30)
 
 
 @pytest.mark.parametrize("scope", ["message", "chat", "range", "global_range"])

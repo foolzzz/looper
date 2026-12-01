@@ -18,6 +18,40 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.48] - 2026-11-30
+
+Frozen at `38405ac0b` (the merge of [#1913](https://github.com/foolzzz/looper/pull/1913)): everything merged to main after tag `v2.15.47`, up to that commit. [#1930](https://github.com/foolzzz/looper/pull/1930) merged after the freeze and is not in this release, so tag this release PR's own head after merge. The release body is [docs/releases/v2.15.48.md](docs/releases/v2.15.48.md). One database migration (2190, two new empty tables) and no dependency change. Read Before you upgrade in the release body first.
+
+### Changed
+
+- **An anthropic-messages `base_url` is the endpoint root** ([#1940](https://github.com/foolzzz/looper/pull/1940)). For the `api` runtime and "Fetch models", an address ending in `/v1` is used as is and `/v1` is appended to any other. The `api` runtime used to request `<base_url>/messages` for an address without `/v1`; it now requests `<base_url>/v1/messages`.
+- **A DSH Agent Profile can serve the advisor and its judge** ([#1945](https://github.com/foolzzz/looper/pull/1945), on the tool-less launch of [#1944](https://github.com/foolzzz/looper/pull/1944)). The other tool-less roles stay refused for DSH. Spawned runs now use a working directory directly under the system temporary directory.
+- **Refusal, rate limit and answering models are read through each runtime** ([#1943](https://github.com/foolzzz/looper/pull/1943)). A DSH run stopped by a rate limit is classified `rate_limit` instead of `unknown`; Claude Code reads as before.
+
+### Fixed
+
+- **A refused schedule alert or recovery is retried** ([#1913](https://github.com/foolzzz/looper/pull/1913)), at most 3 times, and a recovery says when its alert did not, or may not have, reached the chat. A send that may have arrived is not repeated. Migration 2190.
+- **Bridge directory listing and certificate loads run off the event loop** ([#1934](https://github.com/foolzzz/looper/pull/1934)).
+
+## [2.15.47] - 2026-11-30
+
+Frozen at `2f302d14c` (the merge of [#1939](https://github.com/foolzzz/looper/pull/1939)): everything merged to main after v2.15.46's freeze `d7b909b6a`, up to that commit. Tag this release PR's own head after merge if main has moved beyond the freeze. The release body is [docs/releases/v2.15.47.md](docs/releases/v2.15.47.md). No database migration and no dependency change. Read Before you upgrade in the release body first.
+
+### Changed
+
+- **DSH accepts any saved model id** ([#1938](https://github.com/foolzzz/looper/pull/1938)). A DSH Agent Profile no longer has to use one of four DeepSeek names: any model saved for a Messages-compatible provider is accepted and its id is sent unchanged (only `deepseek-flash[1m]` and `deepseek-v4-pro[1m]` lose the suffix). The registry's DSH `supported_models` is now `null`, and the CLI path passes the model's saved context window.
+- **A Grok Profile with an unsupported effort is refused when it is saved** ([#1939](https://github.com/foolzzz/looper/pull/1939)). Only `low`, `medium`, `high` and `xhigh` are accepted. Profiles saved earlier with another effort stay readable; while one exists, updating its model or provider is refused until its effort is changed.
+- **Task Manager ref report, off by default** ([#1894](https://github.com/foolzzz/looper/pull/1894)): symbolic refs are followed hop by hop, an undecided fast-forward walk is reported as `fast_forward_unverified`, a report entry has a restore command or a typed `not_restorable` reason, and restore commands are given only where the repository keeps its refs in files (a reftable repository gets an informational report).
+- **Browser system settings, default off** ([#1919](https://github.com/foolzzz/looper/pull/1919)): `browser.enabled`, `browser.user_chrome`, `browser.desktop` and `browser.retention_days` are stored and read; nothing consumes them yet, so prompts, tool lists, launch arguments and the OpenAPI document do not change.
+
+### Fixed
+
+- **A kept run whose child exited keeps its reported exit when the connection fails** ([#1933](https://github.com/foolzzz/looper/pull/1933)): the frames that had already arrived are delivered first, and the verdict falls back to the exit the keeper recorded, so the run is no longer recorded as lost and retried.
+
+### Internal
+
+- A spending cap for real-mode evaluations ([#1927](https://github.com/foolzzz/looper/pull/1927); `evals/` and `examples/`, outside the wheel); a test wait for the created intent-rule notice ([#1935](https://github.com/foolzzz/looper/pull/1935)).
+
 ## [2.15.46] - 2026-11-28
 
 Frozen at `d7b909b6a` (the merge of [#1931](https://github.com/foolzzz/looper/pull/1931)): everything merged to main after v2.15.45's freeze `946876e38`, up to that commit. Tag this release PR's own head after merge if main has moved beyond the freeze. The release body is [docs/releases/v2.15.46.md](docs/releases/v2.15.46.md). No database migration and no dependency change. Read Before you upgrade in the release body first.
