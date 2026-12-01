@@ -1977,6 +1977,8 @@ only. Merge a measured subset into the corresponding baseline or refresh the ful
 Add `--turn-context` to enable per-turn context through `turn_context_settings.update`
 on each disposable server and read its timezone through `turn_context_settings.get`;
 the default leaves that switch off. The result records the selected switch.
+Add `--stable-context` to turn `manager.stable_context` on in the run's disposable
+database before the first message; the result records this choice.
 Add `--lanes` to enable Manager lanes through `manager_lanes.update` only in each
 disposable server; the result records this choice. The serial conversations do not
 exercise preemption. A `lane_preempt_completion` case needs a concurrent harness
