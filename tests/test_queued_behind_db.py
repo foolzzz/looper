@@ -32,11 +32,11 @@ pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not
 _PREVIOUS = {"v", "origin", "chat", "received_at", "ack", "ack_ms", "first_reply_ms", "tool_calls",
              "delivery", "replayed"}
 
-# origin/main (d375a17bc) for this scenario with metrics off. The prompt and the command are built by
-# code this branch does not change. ``--settings`` embeds parent directories and the home directory, so
+# This scenario with metrics off: the command line as of origin/main d375a17bc, the prompt hash with the
+# current Manager prompt. Neither depends on the metrics switch. ``--settings`` embeds parent directories and the home directory, so
 # that argument is ``<settings>``; the executable is ``<claude>``. The prompt file keeps its content hash.
 # The completion turn and the user turn that follows it share this command.
-_MAIN_SYSTEM_PROMPT_SHA256 = "91ead4013184f8884ce8380726099e8adc82e5584e54ddac2d73ac0cf44b5808"
+_MAIN_SYSTEM_PROMPT_SHA256 = "9e83013a72f5322bb5fa0a3fe456b65b5178d2bed0410dbf3bcf35d94f3e230b"
 _MAIN_COMMAND = [
     "<claude>",
     "--print",
@@ -53,7 +53,7 @@ _MAIN_COMMAND = [
     "--settings",
     "<settings>",
     "--system-prompt-file",
-    "<root>/.local/prompts/91ead4013184f8884ce8380726099e8adc82e5584e54ddac2d73ac0cf44b5808.md",
+    "<root>/.local/prompts/9e83013a72f5322bb5fa0a3fe456b65b5178d2bed0410dbf3bcf35d94f3e230b.md",
     "--system-prompt-snapshot",
     "off",
     "--dangerously-skip-permissions",
