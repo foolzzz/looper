@@ -521,6 +521,10 @@ class Session:
 
     def run(self, api: Any, database_url: str, world_file: Path, log: Path, world: dict[str, Any], work: Path) -> dict[str, Any]:
         import asyncpg
+        if getattr(self.args, 'stable_context', False):
+            # Read on the turn from this run's database. Not an operator API call, and before any message.
+            from evals.prompt_regression.dialogs import _turn_on
+            _turn_on(database_url, 'manager.stable_context')
         started = time.monotonic()
         runner.select_agent(api, agent=None, model=self.args.model)
         if self.args.manager_model:
@@ -790,6 +794,8 @@ def main() -> int:
                         help='enable per-turn context through the operator-only settings')
     parser.add_argument('--session-routing', action='store_true',
                         help="turn the default Manager's session routing on (manager.session_routing.enabled)")
+    parser.add_argument('--stable-context', action='store_true',
+                        help="turn manager.stable_context on in this run's database before the first message")
     parser.add_argument('--lanes', action='store_true',
                         help='enable Manager lanes only in this disposable run')
     args = parser.parse_args()
@@ -879,7 +885,7 @@ def main() -> int:
     run = {'schema': SCHEMA, 'commit': runner._git()['commit'], 'date': datetime.now().astimezone().isoformat(),
            'mode': 'fake' if args.fake else 'real', 'model': args.model, 'manager_model': args.manager_model,
            'manager_effort': args.manager_effort, 'reps': args.reps, 'session_routing': args.session_routing,
-           'turn_context': args.turn_context, 'lanes': args.lanes,
+           'turn_context': args.turn_context, 'stable_context': args.stable_context, 'lanes': args.lanes,
            'cases': grouped, 'categories': categories_out,
            'latency_thresholds_ms': {'ack': args.ack_max_ms, 'first_reply': args.first_reply_max_ms},
            'total_cost_usd': sum(r.get('cost_usd', 0) for r in rows), 'stopped_by_cap': stopped}
