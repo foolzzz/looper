@@ -698,16 +698,25 @@ def _manager_ops(tmp_path: Path) -> tuple[Any, ManagerOps, MessageBus]:
     return manager, manager.ops, bus
 
 
-def _lark_dm(chat: str, sender: str) -> MessageEnvelope:
-    source = channel_address("lark", "channel-lark")
+def _lark_dm(chat: str, sender: str, *, bot: str = "channel-lark", chat_type: str = "p2p") -> MessageEnvelope:
+    source = channel_address("lark", bot)
     return MessageEnvelope.create(
         source=source, target=source, message_type=MessageType.USER_MESSAGE,
-        payload={"text": "hi", "channel_context": {"chat_id": chat, "chat_type": "p2p", "sender_id": sender}},
-        metadata={"origin_channel_id": "channel-lark"})
+        payload={"text": "hi", "channel_context": {"chat_id": chat, "chat_type": chat_type, "sender_id": sender}},
+        metadata={"origin_channel_id": bot})
 
 
-# The chat a new main session's brief carries: (its stored session id, channel, who the new message is from, the
-# direct chat's recorded sender, whether it holds the session's later starts). The bots' operator is "7".
+def _web_turn(session_id: str) -> MessageEnvelope:
+    source = channel_address("web")
+    return MessageEnvelope.create(
+        source=source, target=source, message_type=MessageType.USER_MESSAGE,
+        payload={"text": "hi", "channel_context": {"session_id": session_id}},
+        metadata={"origin_channel_id": source.agent_id})
+
+
+# The chat a new main session's brief carries: (its stored session id, channel, the new message (a Lark direct chat's
+# (chat, sender), or a whole envelope), the direct chat's recorded sender, whether it holds the session's later
+# starts). The bots' operator is "7".
 BRIEF_CHATS = {
     "dashboard": ("web-chat-1", "web", None, None, False),
     "group chat": ("lark:oc_group", "lark", None, None, True),
@@ -718,6 +727,14 @@ BRIEF_CHATS = {
     "operator's chat being answered": ("lark:oc_dm", "lark", ("oc_dm", "7"), None, False),
     "operator's chat nothing tells": ("lark:oc_unknown", "lark", None, None, True),
     "operator unreadable": ("telegram:7", "telegram", None, None, True),
+    # The message being answered tells only about the chat of the bot it came through.
+    "web turn naming a group chat": ("lark:oc_group", "lark", _web_turn("lark:oc_group"), None, True),
+    "web turn naming a direct chat": ("lark:oc_other", "lark", _web_turn("lark:oc_other"), None, True),
+    "web turn on its web chat": ("web-chat-1", "web", _web_turn("web-chat-1"), None, False),
+    "operator speaking in the group": ("lark:oc_group", "lark",
+                                       _lark_dm("oc_group", "7", chat_type="group"), None, True),
+    "operator's added bot chat being answered": (
+        "channel-lark-1:oc_dm", "lark", _lark_dm("oc_dm", "7", bot="channel-lark-1"), None, False),
 }
 
 
@@ -744,7 +761,8 @@ def test_a_new_main_sessions_brief_with_others_words_holds_its_starts(
             await pool.execute("INSERT INTO chat_direct_threads (session_id, channel_id, sender_id) "
                                "VALUES ($1, 'channel-lark', $2)", session_id, recorded)
         manager, ops, bus = _manager_ops(tmp_path)
-        envelope = _lark_dm(*(current or ("oc_elsewhere", "someone")))
+        envelope = current if isinstance(current, MessageEnvelope) \
+            else _lark_dm(*(current or ("oc_elsewhere", "someone")))
         brief = await manager._resume_brief(envelope, "hi")
         assert "synthetic words" in brief, brief
         # What the Manager reads is the same with or without the mark.
@@ -818,6 +836,47 @@ def test_a_handoff_carries_what_the_old_session_read_to_the_new_one(
             _, (created,) = await _in_turn(ops, ("looper_task_create", _CREATE_AND_START))
             assert created["result"]["status"] == ("ready" if read else "started"), created
             assert _starts(bus) == ([] if read else [created["result"]["task_id"]])
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("session_key", ["main", "group"])
+def test_a_handoff_whose_mark_cannot_be_stored_keeps_the_old_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, session_key: str,
+) -> None:
+    from looper.agents import session_routing
+    from looper.agents.runtimes.cancel import TurnCancel
+    from looper.agents.session_switch import session_lost
+    from looper.db import agent_sessions
+
+    stopped: list[bool] = []
+
+    async def handoff(*args: Any) -> str:
+        return "synthetic handoff"
+
+    async def stop() -> None:
+        stopped.append(True)
+
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        manager, ops, _ = _manager_ops(tmp_path)
+        if session_key == "main":
+            session = manager._session_now()
+        else:
+            key = session_routing.SessionKey(session_routing.SessionKind.GROUP, "channel-lark", "oc_group")
+            session = manager._router.session(key)
+            session.session_loaded = True
+            manager._current.set(session)
+        session.session_id = "sess-old"
+        ops.note_input(None, "chat_content")  # a read the switch has still to store
+        session.process = SimpleNamespace(signature="s", launch=SimpleNamespace(tool_hook=None))
+        session.claude = SimpleNamespace(started=True, stale=lambda signature: False, stop=stop)
+        monkeypatch.setattr(manager, "_handoff", handoff)
+        monkeypatch.setattr(agent_sessions, "add_untrusted_read",
+                            lambda *args, **kwargs: _raise(OSError("synthetic")))
+        with pytest.raises(OSError, match="synthetic"):
+            await manager._switch_session(session_lost("synthetic"), TurnCancel())
+        assert (session.session_id, session.pending_handoff, stopped) == ("sess-old", None, [])
 
     run_db(test, monkeypatch)
 
