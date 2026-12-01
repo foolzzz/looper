@@ -79,6 +79,14 @@ def redact_diagnostic(text: str) -> str:
     return text
 
 
+def secret_spans(text: str) -> list[tuple[int, int]]:
+    """Where ``text`` holds what ``redact`` or ``redact_diagnostic`` mask, for a display that says how much it hides."""
+    spans = [found.span() for secret in _secrets for found in re.finditer(re.escape(secret), text)]
+    for pattern in (_BOT_TOKEN_IN_PATH, _AUTH_HEADER, _TOKEN_PREFIX, _JWT, _OPAQUE):
+        spans += [found.span() for found in pattern.finditer(text)]
+    return spans + [found.span(2) for found in _ASSIGNMENT.finditer(text)]
+
+
 def strip_ansi(text: str) -> str:
     """Remove terminal escape sequences before retaining CLI diagnostics."""
     return _ANSI_ESCAPE.sub("", text)

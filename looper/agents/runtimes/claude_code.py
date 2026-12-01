@@ -62,7 +62,10 @@ environment, the settings' or the provider's variables say.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
+import os
 from dataclasses import replace
 import subprocess
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -70,6 +73,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from ... import child_env
 from .. import claude_cli
@@ -78,7 +82,7 @@ from ..llmrec import TRANSLATED_BACKEND_ENV
 from . import (
     ApiProtocol, AuthKind, Capability, CostSource, ImageInput, Launcher, LoadedSources, ManagedHooks, Probe,
     PromptBlock, ProviderBinding, ReadOnly, RunCost, RoomPush, RuntimeAdapter, RuntimeUnsupported, instructions,
-    library_mcp_servers, plugin_skills,
+    library_mcp_servers, plugin_skills, runtime_prompt_text,
 )
 from .instructions import InstructionFile
 
@@ -87,6 +91,8 @@ if TYPE_CHECKING:
     from ..agent_settings import Launch
     from ..failures import Evidence, Failure
     from ..run_usage import Usage
+
+logger = logging.getLogger(__name__)
 
 _PROBE_TIMEOUT_SEC = 10.0
 
@@ -138,6 +144,26 @@ def _prompt_input(launch: Launch, *, prompt_file: Path | None = None,
         blocks.append(PromptBlock("Default prompt", "runtime", None, "Claude Code's default prompt (not shown)"))
     return args, [*blocks, PromptBlock("Looper instructions", "looper", looper_prompt,
                                        "main system prompt block")]
+
+
+# Beside a run's prompt file: the prompt files that carry the project's instructions too, each ``<name>.md`` with a
+# ``<name>.json`` of the files it carries (the entries of the run's record).
+PROJECT_PROMPTS = "with-project-instructions"
+
+
+def _sealed(launch: Launch) -> bool:
+    """Whether the run loads no settings file and no instruction file by design (``claude_cli.isolation_args``)."""
+    return launch.no_tools or launch.explore or launch.platform_tools_only
+
+
+def _write_whole(path: Path, text: str) -> None:
+    """Write ``path`` through a temporary file beside it, so a reader never sees a partial one."""
+    temporary = path.parent / f".{path.name}.{uuid4().hex}.tmp"
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 class ClaudeCodeRuntime(RuntimeAdapter):
@@ -227,7 +253,7 @@ class ClaudeCodeRuntime(RuntimeAdapter):
         from ..llmrec.gateway import translated
 
         # Project settings load after process env; pin the attached route and all translation safeguards here too.
-        sealed = launch is not None and (launch.no_tools or launch.explore or launch.platform_tools_only)
+        sealed = launch is not None and _sealed(launch)
         env = None
         if launch is not None and translated(launch):
             env = {**dict(TRANSLATED_ENV), AUTH_TOKEN: "", API_KEY: ""}
@@ -405,7 +431,58 @@ class ClaudeCodeRuntime(RuntimeAdapter):
         return self.environment(replace(launch, llmrec=None)).get(BASE_URL) or "https://api.anthropic.com"
 
     def prompt_blocks(self, launch: Launch, looper_prompt: str, *, cwd: str | Path | None = None) -> list[PromptBlock]:
+        if cwd is not None:
+            looper_prompt = self._with_project(launch, looper_prompt, cwd)[0]
         return _prompt_input(launch, looper_prompt=looper_prompt)[1]
+
+    def _with_project(self, launch: Launch, looper_prompt: str,
+                      cwd: str | Path) -> tuple[str, list[dict[str, Any]]]:
+        """The prompt a run gets and the record entries of the instruction files Looper put in it. A run with
+        Looper's hook reads no settings file (``--setting-sources ""``), and Claude Code then loads none of the
+        project's instruction files, so Looper gives them in the system prompt; any other run's prompt is unchanged
+        (Claude Code reads the files itself, and a sealed run gets none)."""
+        if launch.tool_hook is None or _sealed(launch):
+            return looper_prompt, []
+        files = [replace(file, delivery=instructions.Delivery.INJECTED) for file in self.instruction_files(cwd)]
+        section, entries = instructions.injected(files, self.label, cwd)
+        return (runtime_prompt_text(launch, looper_prompt, section), entries) if section else (looper_prompt, [])
+
+    def _prompt_file(self, launch: Launch, prompt_file: Path, cwd: str | Path) -> Path:
+        """``prompt_file``, or the file beside it that carries the project's instructions too (``_with_project``)."""
+        if launch.tool_hook is None or _sealed(launch) or not self.instruction_files(cwd):
+            return prompt_file
+        text, entries = self._with_project(launch, Path(prompt_file).read_text(encoding="utf-8"), cwd)
+        if not entries:
+            return prompt_file
+        manifest = json.dumps(entries, ensure_ascii=False, sort_keys=True)
+        name = hashlib.sha256(f"{text}\0{manifest}".encode("utf-8")).hexdigest()
+        directory = Path(prompt_file).parent / PROJECT_PROMPTS
+        directory.mkdir(parents=True, exist_ok=True)
+        _write_whole(directory / f"{name}.json", manifest)
+        _write_whole(directory / f"{name}.md", text)
+        return directory / f"{name}.md"
+
+    def given_instructions(self, cwd: str | Path, command: Sequence[str]) -> list[dict[str, Any]]:
+        """By the command's ``--setting-sources``: under ``project`` Claude Code reads the files itself; under ``""``
+        a run is given only what Looper put in its prompt file (none for a sealed run); a direct session's
+        (``user``) files come with its prompt (``SystemPrompt.project_instructions``)."""
+        command = list(command)
+        sources = command[command.index("--setting-sources") + 1] if "--setting-sources" in command else None
+        if sources in (None, "project"):
+            return super().given_instructions(cwd, command)
+        if sources != "":
+            return []
+        for flag in ("--append-system-prompt-file", "--system-prompt-file"):
+            if flag in command:
+                prompt = Path(command[command.index(flag) + 1])
+                if prompt.parent.name != PROJECT_PROMPTS:
+                    return []
+                try:
+                    return json.loads(prompt.with_suffix(".json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    logger.warning("cannot read which instruction files %s carries", prompt, exc_info=True)
+                    return []
+        return []
 
     def resident_command(self, executable: str, *, cwd: str | Path, prompt_file: Path, launch: Launch,
                          max_turns: int = 0) -> list[str]:
@@ -425,7 +502,7 @@ class ClaudeCodeRuntime(RuntimeAdapter):
             # permissions every agent shares and the plugins and skills installed for it come with the launch
             # args.
             *self.isolation_args(cwd, launch=launch, settings_dir=prompt_file.parent / "claude-settings"),
-            *_prompt_input(launch, prompt_file=prompt_file)[0],
+            *_prompt_input(launch, prompt_file=self._prompt_file(launch, prompt_file, cwd))[0],
             *self.launch_args(launch, cwd=cwd),
             *(["--max-turns", str(max_turns)] if max_turns > 0 else []),
         ]
@@ -486,7 +563,7 @@ class ClaudeCodeRuntime(RuntimeAdapter):
             # agent shares and the plugins and skills installed for this run
             # come with the launch args.
             *self.isolation_args(cwd, launch=launch, settings_dir=prompt_file.parent / "claude-settings"),
-            *_prompt_input(launch, prompt_file=prompt_file)[0],
+            *_prompt_input(launch, prompt_file=self._prompt_file(launch, prompt_file, cwd))[0],
             *self.launch_args(launch, cwd=cwd),
             *(["--max-turns", str(max_turns)] if max_turns > 0 else []),
         ]

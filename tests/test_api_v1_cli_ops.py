@@ -8,7 +8,20 @@ import pytest
 
 from looper.agents import api_v1, operator_auth, self_check
 from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clients
-from tests.test_operator_auth import TOKEN
+from tests.test_operator_auth import TOKEN, link_session
+
+
+def test_sign_out_everywhere_requires_the_operator(tmp_path, clients):
+    async def run():
+        async with _serving(tmp_path) as server:
+            session = link_session(server)
+            status, _, answer = await _send(server, "POST /api/v1/auth/sign_out_everywhere",
+                                           _bearer(CLIENT_TOKEN), "{}")
+            assert status == 403 and answer["error"]["code"] == "forbidden"
+            assert (await _send(server, "POST /api/v1/auth/sign_out_everywhere", session, "{}"))[2] == {
+                "status": "ok", "result": {"signed_out": True}}
+            assert (await _send(server, "POST /api/v1/auth/sign_out_everywhere", session, "{}"))[0] == 401
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("action", ["set_password", "clear_password"])
@@ -35,16 +48,16 @@ def test_password_operations_require_operator(tmp_path, clients, action, caplog)
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("identity", ["cookie", "session"])
+@pytest.mark.parametrize("identity", ["link", "session"])
 @pytest.mark.parametrize("action", ["set_password", "clear_password"])
-def test_password_operator_cookie_and_session_clear_sessions(tmp_path, clients, identity, action):
+def test_password_operator_sessions_clear_sessions(tmp_path, clients, identity, action):
     async def run():
         operator_auth.set_password(tmp_path, "admin", "original-password")
         record = operator_auth.load_password(tmp_path)
         async with _serving(tmp_path) as server:
-            session = server._sessions.create(record.user, record.hash)
-            headers = {"Cookie": (f"{operator_auth.cookie_name(server._port)}={TOKEN}" if identity == "cookie"
-                                  else f"{server._session_cookie_name()}={session}")}
+            session = server._sessions.create(record.hash)
+            headers = (link_session(server) if identity == "link"
+                       else {"Cookie": f"{server._session_cookie_name()}={session}"})
             status, _, answer = await _send(server, f"POST /api/v1/auth/{action}", headers,
                                            json.dumps({"password": "replacement-password"} if action == "set_password"
                                                       else {}))
@@ -72,7 +85,7 @@ def test_system_check_returns_live_typed_checks(tmp_path, clients, monkeypatch):
 
 def test_online_commands_have_typed_results_in_the_one_document():
     ids = {op.operation_id: op for op in api_v1.operations()}
-    for name in ("auth.set_password", "auth.clear_password", "system.check", "config.export",
+    for name in ("auth.set_password", "auth.clear_password", "auth.sign_out_everywhere", "system.check", "config.export",
                  "config.import_preview", "config.import_apply"):
         assert name in ids
         assert ids[name].result["properties"]

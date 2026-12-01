@@ -2,7 +2,7 @@
 
 - **状态：** 提案。第 7 节的 D4 已由维护者确认，其余决定按建议写下。
 - **开发计划：** [长程 Agent 上下文体系开发计划](../../plans/2026-10-13-long-horizon-agent-context.zh-CN.md) 第 5.2 节「dashboard 的 API 不验证调用者」（looper #181 评审发现）。
-- **最近更新：** 2026-10-18
+- **最近更新：** 2026-12-01（本机登录改为一次性链接，见 4.3；第 3 节是当时的方案比较，保留原文）
 
 ## 1. 背景与目标
 
@@ -14,7 +14,7 @@
 **目标：**
 
 - 用户自己的接口（`/api/` 下除 agent 工具以外的全部路由）只认用户的凭据：没有或不对就 401，并说明原因；
-- 浏览器里的 dashboard 不用登录：在本机浏览器里打开就能用，书签和聊天消息里的链接照旧能打开；
+- 浏览器里的 dashboard 在本机用一条命令登录（4.3），书签和聊天消息里的链接在会话有效期内照旧能打开；
 - `looper` CLI、评测 runner、测试夹具都换成带凭据的调用；
 - agent 进程拿不到用户的凭据：它们的 MCP 工具照旧只用各自的令牌，只管自己的任务和席位；
 - 已有安装升级后照旧能用：第一次启动时生成凭据，`looper service restart` 自己读到它。
@@ -26,12 +26,12 @@
 
 | 调用方 | 怎么调 | 现在带什么 | 之后带什么 |
 |---|---|---|---|
-| 浏览器里的 dashboard（`web/src/lib/api.ts`） | 同源 `fetch` 和 `EventSource`（任务活动、聊天的 SSE） | 什么都不带 | 本机页面加载时拿到令牌 cookie；其他浏览器用账号和密码登录后拿到会话 cookie；均为 HttpOnly，由浏览器自动带上，前端代码不改 |
-| Vite 开发服务器（`web/vite.config.ts`） | 把 `/api` 代理到 `localhost:8767`，保留 `Host` 和 `Origin` | 什么都不带 | 浏览器发给 `localhost` 的 cookie 不分端口：先在同一浏览器里打开一次 `http://localhost:8767/`，代理就把 cookie 转过去 |
+| 浏览器里的 dashboard（`web/src/lib/api.ts`） | 同源 `fetch` 和 `EventSource`（任务活动、聊天的 SSE） | 什么都不带 | 一次性链接（4.3）或账号密码登录后拿到会话 cookie，HttpOnly，由浏览器自动带上，前端代码不改 |
+| Vite 开发服务器（`web/vite.config.ts`） | 把 `/api` 代理到 `localhost:8767`，保留 `Host` 和 `Origin` | 什么都不带 | 浏览器发给同一主机的 cookie 不分端口：先在同一浏览器里登录一次服务端口（`looper dashboard` 打开的是 `127.0.0.1` 时，开发服务器也用 `127.0.0.1`），代理就把 cookie 转过去 |
 | `looper service install/start/restart/status`（`service.py` 的 `_get_status`） | `GET /api/status` 等服务起来、显示任务数和自检结果 | 什么都不带 | 从服务单元的 `--runtime-root` 读令牌文件，带 `Authorization: Bearer` |
 | `looper doctor`、`looper config export/import`、`install.sh` | 不调本机 API（读服务管理器、直连数据库、访问 GitHub） | — | 不变 |
 | `looper mcp-server`（Manager、规划者、步骤运行的 MCP 工具） | `/api/agent/v1/tools` 和 `/api/agent/v1/ops/<tool>`，`Authorization: Bearer <各自的令牌>` | 各自的令牌（`ops.service`、`ops.planner`、`ops.room`） | 不变；这些令牌开不了用户的接口 |
-| Telegram、Lark、网页聊天渠道 | 在 `looper serve` 进程里直接调函数 | — | 不变；它们发出的 dashboard 链接在浏览器里打开时照常登录 |
+| Telegram、Lark、网页聊天渠道 | 在 `looper serve` 进程里直接调函数 | — | 不变；它们发出的 dashboard 链接在已登录的浏览器里直接打开，否则先显示登录页 |
 | 评测 runner（`evals/prompt_regression/runner.py` 的 `Api`，`dialogs.py` 也用它） | 启动 `looper serve`，轮询 `/api/status`，再建任务、读活动 | 什么都不带 | 从它给服务的 runtime root 读令牌文件 |
 | 测试 | 大多直接调 `_route_api`，不经过连接；`test_request_guard`、`test_config_imports`、`test_db_backup` 走真实连接 | 什么都不带 | 走连接的带上令牌 |
 
@@ -72,9 +72,9 @@
 | 类别 | 路径 | 认什么 |
 |---|---|---|
 | `SIGN_IN` | 精确匹配 `/login`、`/logout` | 登录和退出（4.4）；不先要求用户凭据 |
-| `DASHBOARD` | 其余 `/api/` 以外的路径：构建好的 dashboard 文件 | 静态资源公开；页面按 4.3、4.4 自动登录或显示登录页 |
+| `DASHBOARD` | 其余 `/api/` 以外的路径：构建好的 dashboard 文件 | 静态资源公开；页面需要会话（4.3、4.4），否则显示登录页 |
 | `AGENT` | `/api/agent/v1/`，包括 `OPTIONS` | 各 agent 自己的令牌，由 `ops.service`、`ops.planner`、`ops.room` 检查；用户令牌开不了 |
-| `OPERATOR` | `/api/` 下其余全部，包括未知路径和 `OPTIONS` | 用户令牌：`Authorization: Bearer <token>`、本服务端口的令牌 cookie，或有效会话 cookie |
+| `OPERATOR` | `/api/` 下其余全部，包括未知路径和 `OPTIONS` | 用户令牌（只认 `Authorization: Bearer <token>`）或有效会话 cookie |
 
 `/api/` 下没有不认凭据的路由：`/api/status` 也要凭据（它的唯一非浏览器调用方
 `looper service` 读得到令牌文件）。未知的 `/api/` 路径没有凭据时也是 401 而不是 404，不暴露哪些路由存在。
@@ -85,30 +85,26 @@
 `hmac.compare_digest`。401 的正文说明怎么登录，但**不写令牌文件的路径**：agent 撞到 401 时不该从回答里学到去哪读。
 每次拒绝记一条警告日志（方法、路径、对端地址），agent 试探用户接口会留下记录。
 
-### 4.3 本机浏览器自动登录
+### 4.3 本机浏览器用一次性链接登录
 
-请求 dashboard 页面（`/`、`/index.html` 和单页应用的回退）时，同时满足下面几条，响应带上 cookie：
+页面加载本身不给任何凭据：没有会话的 dashboard 页面请求，不论来自哪里，都回答登录页。服务所在机器上：
 
-1. 是顶层页面加载：`Sec-Fetch-Mode: navigate` 且 `Sec-Fetch-Dest: document`（iframe、脚本、`fetch` 都不算）；
-2. TCP 对端是 loopback 地址，`Host` 也是 loopback 地址（服务绑在 `0.0.0.0` 时，局域网里的浏览器不自动登录）；
-3. 没有 `Forwarded` 或 `X-Forwarded-For`：经代理转来的请求，背后的浏览器可能在任何地方；
-4. 服务有令牌。
+1. 运行 `looper dashboard`（`--print` 只打印链接）。它读正在监听的服务发布的地址和私有的令牌文件；服务没在运行就不发请求。
+2. 它用 `Authorization: Bearer <令牌>` 调 `POST /api/sign_in_link`。这个接口只认操作者令牌的 Bearer（会话和 cookie
+   不行），只接受直连请求：TCP 对端和 `Host` 都是 loopback，且没有 `Forwarded`、`X-Forwarded-For`。
+3. 服务返回 `/login?code=<随机码>`。码在内存里只存摘要，用一次即废，60 秒过期，最多同时 20 个。
+4. 命令把链接写进 runtime root 下 0600 的 `dashboard-sign-in.html`，让浏览器打开这个文件，码不出现在命令行参数里。
+5. `GET /login?code=`（同样只接受直连请求）换出一个会话：`looper_session_<端口>`，随机 ID，`HttpOnly`、
+   `SameSite=Strict`、`Max-Age=604800`，不设 `Secure`（本机地址是 http）。响应是一个跳到 `/` 的页面而不是 303：
+   链接从文件或别的程序打开时，下一个请求由本服务的页面发起，才会带上 Strict cookie。
 
-cookie：`looper_operator_<端口>=<令牌>; Path=/; HttpOnly; SameSite=Strict`，不设过期时间（浏览器会话结束即失效，
-下次打开页面又会设上）。
+链接会话和密码登录共用一套（4.4）：7 天、可退出，服务重启后仍然有效。agent 运行内这条命令被拒绝。
 
-- **名字带端口：** 浏览器给同一主机的 cookie 不分端口，本机同时跑两个服务（如 8767 和一个开发实例）时各用各的，
-  不会互相覆盖。
-- **HttpOnly：** 页面脚本读不到；dashboard 显示 agent 产出的内容，万一有注入也拿不走令牌。
-- **SameSite=Strict：** 别的网站发起的请求、嵌在别的网站 iframe 里的 dashboard 都不带它；从聊天消息点开的链接是顶层
-  加载，满足 4.3 的条件，照常登录。
-- **不设 `Secure`：** 服务讲 http；`__Host-` 前缀因此也用不了。
-- 所有页面响应都有 `Cache-Control: no-store` 和 `Referrer-Policy: no-referrer`：页面每次加载都到服务这里，才能重新设上
-  cookie，也不向下一个地址发送页面来源。其他静态文件照旧缓存。
+**令牌 cookie：** `looper_operator_<端口>` 不再被任何接口或页面接受；登录页和登录成功的响应见到它就让它过期。
 
 ### 4.4 账号和密码
 
-打不开自动登录的浏览器（另一台机器、经反向代理、不发 `Sec-Fetch-*` 的旧浏览器）用服务所在机器上
+用不了一次性链接的浏览器（另一台机器、经反向代理）用服务所在机器上
 `looper auth set-password [--user NAME] [--runtime-root DIR]` 设置的账号和密码登录。账号默认 `admin`，
 只接受 `[A-Za-z0-9._-]{1,64}`；密码至少 8 个字符，只用两次无回显提示读取，不接受命令行参数，两次不同就不改文件。
 runtime root 默认与 `looper serve` 相同。`looper auth clear-password [--runtime-root DIR]` 删除密码文件。
@@ -121,8 +117,8 @@ runtime root 默认与 `looper serve` 相同。`looper auth clear-password [--ru
 读取时验证 scheme、字段和 base64，`n` 必须是 `[2**14, 2**20]` 内的二次幂，`r`、`p` 在 `[1, 32]` 内。
 验证时即使账号不符也计算 scrypt，账号和摘要都用 `hmac.compare_digest` 比较。
 
-- **页面：** 未登录且不符合本机自动登录条件的 dashboard 页面请求回答 200 登录页；静态资源仍公开。
-  `GET /login` 也显示登录页，已登录或满足自动登录条件时 303 到 `/`。登录页是无脚本、自带明暗配色 CSS 的 HTML，
+- **页面：** 没有有效会话（或操作者 Bearer 令牌）的 dashboard 页面请求回答 200 登录页；静态资源仍公开。
+  `GET /login` 也显示登录页，已登录时 303 到 `/`。登录页是无脚本、自带明暗配色 CSS 的 HTML，
   表单向 `/login` 提交 `username` 和 `password`，账号预填 `admin`，密码使用 `type=password`、`autocomplete=current-password`。
   没有密码文件时不显示表单，提示在服务所在机器运行 `looper auth set-password` 或在那台机器打开 dashboard。
 - **登录：** `POST /login` 只接受最多 4096 字节的 `application/x-www-form-urlencoded` 正文；过大回答 413。
@@ -130,9 +126,20 @@ runtime root 默认与 `looper serve` 相同。`looper auth clear-password [--ru
   回答 503 并提示查看服务日志。账号或密码错误都回答 401 和相同的错误文本；成功创建会话，303 到 `/`。
 - **会话：** `secrets.token_urlsafe(32)` 生成会话 ID，cookie 为
   `looper_session_<端口>=<id>; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800`；仅 `dashboard_url`
-  以 `https://` 开头时加 `Secure`。值不是用户令牌。会话只存在内存里，有效期 7 天，最多 100 个；先清过期项，再淘汰最早的。
-  每次验证与当前密码摘要比较，设置或清除密码以及服务重启都会结束全部会话。密码文件按 `stat` 的 inode、大小、
+  以 `https://` 开头时加 `Secure`。值不是用户令牌。有效期 7 天，最多 100 个；先清过期项，再淘汰最早的。
+  密码会话每次验证还要求密码记录可用且与登录时一致。密码文件按 `stat` 的 inode、大小、
   `mtime_ns`、mode、uid 缓存，只有这些值改变才重新安全读取。
+- **会话保存（链接会话和密码会话一样）：** `<runtime root>/operator-sessions`，与令牌、密码记录同样的目录和文件检查
+  （上限 64 KiB），原子替换写入；不需要数据库迁移。内容为 `{"version": 1, "sessions": [...]}`，每项只有
+  `digest`、`source`（`link` 或 `password`）、`created`、`expires`（整数秒）。`digest` 是以操作者令牌为密钥的
+  HMAC-SHA256，输入是会话 ID 和登录依据（链接，或当时的密码摘要），所以文件里没有会话 ID 和令牌，换令牌或换密码后
+  旧项对不上。每次验证都读文件，命令行的改动对运行中的服务立即生效；写入时对 runtime root 目录加 `flock`，服务和
+  命令行不会互相覆盖。
+- **会话结束：** 到期、退出、经 API 或命令行设置或清除密码（即使本来没有密码）、全部登出（4.7）、更换操作者令牌
+  （服务重启读到新令牌时）。过期项在服务启动和写入时清掉。
+- **失败时关闭：** 文件损坏、超限、权限或属主不对、是符号链接时，任何会话都无效，服务照常启动并记一条错误日志
+  （同一原因只记一次）；Bearer 不受影响。之后一次新的登录会用只含它自己的新文件替换它。写不进会话时登录回答 503；
+  退出时改写失败就删除整个文件。
 - **限速：** 在计算 scrypt 前按 TCP 对端检查；同一对端连续失败 5 次后锁 60 秒，再失败锁定时间翻倍，最多 900 秒；
   成功清掉该对端的失败记录。全局滑动 600 秒内超过 30 次失败时，所有对端都锁定，直到窗口内失败数减少到不超过 30。
   被锁的尝试回答 429、`Retry-After` 秒数和等待提示，不再次计数；代理后的浏览器共用代理地址的额度，
@@ -147,7 +154,7 @@ runtime root 默认与 `looper serve` 相同。`looper auth clear-password [--ru
   `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'`。
   错误文本 HTML 转义。登录日志只写对端和 `failed`、`succeeded`、`locked`，绝不记录正文、账号或密码。
 
-不提供登录链接或单次登录码，`code`、`token` 查询参数均忽略；未设置密码时只有本机自动登录可用。
+除 `GET /login` 的 `code`（4.3）外，`code`、`token` 查询参数均忽略；未设置密码时只能用一次性链接。
 
 ### 4.5 调用方的改动
 
@@ -162,9 +169,15 @@ runtime root 默认与 `looper serve` 相同。`looper auth clear-password [--ru
 ### 4.6 迁移
 
 新版本第一次启动生成令牌文件；`looper service restart` 从单元的 runtime root 读到它；目录或已有文件的属主、权限不安全时，
-先按启动提示修复。已经打开的 dashboard 页面下一次请求会 401，本机重新加载一次就自动登录；其他浏览器改用
-`looper auth set-password` 设置的账号和密码。旧版本的 CLI 对新服务调用 `service status` 会显示没有回答，升级 CLI 即可
-（`install.sh` 本来就一起升级）。
+先按启动提示修复。改为一次性链接的版本升级后，浏览器里原有的令牌 cookie 不再被接受：打开着的页面下一次请求得到 401，
+重新加载看到登录页；在服务所在机器上运行 `looper dashboard`，或用账号密码登录。旧版本的 CLI 对新服务调用
+`service status` 会显示没有回答，升级 CLI 即可（`install.sh` 本来就一起升级）。
+
+### 4.7 全部登出
+
+`looper auth sign-out-everywhere [--runtime-root DIR]`（本机离线命令），或只认操作者身份的
+`POST /api/v1/auth/sign_out_everywhere`（`loopercli auth sign-out-everywhere`）。两者都删除会话文件；API 和经 API 的
+改密码同时作废还没用过的登录链接，离线命令碰不到运行中服务内存里的链接码，它们最多 60 秒后过期。
 
 ## 5. agent 还能做到什么
 
@@ -191,13 +204,15 @@ agent 和服务以同一个系统用户运行，本 PR 不改这一点。这里�
   一次性端口运行真实 eval runner 的 fake 模式，捕获 Manager、Planner、Worker 和 Reviewer 的启动：完整环境、argv、
   cwd、转发的 stdin，以及 prompt、MCP、settings 文件和插件目录里的文本。断言这些输入都没有用户令牌，环境变量名也
   没有 `OPERATOR_TOKEN`；临时让 `serve` 导出令牌时应失败。没有测试数据库时跳过，不算验证通过。
-- cookie：自动登录的响应带 `HttpOnly`、`SameSite=Strict`、`Path=/`，没有过期时间，页面 `no-store`；缺 `Sec-Fetch-*`、
-  iframe、脚本请求、带 `X-Forwarded-For` 或 `Forwarded`、非 loopback 的对端或 `Host` 都不设；`code`、`token` 参数不登录。
-- 登录页：非自动登录的页面返回表单或未设密码提示；资源公开；登录和退出所有响应具备 4.4 的三个安全响应头。
+- 本机登录：没有会话的页面加载只得到登录页；链接只能用一次、过期作废，只认直连请求；签发接口只认操作者令牌的
+  Bearer；会话 cookie 的值不是令牌；令牌 cookie 不被接受并被清除。
+- 登录页：返回表单或未设密码提示；资源公开；登录和退出所有响应具备 4.4 的三个安全响应头。
   登录成功 303，cookie 属性齐全且值不是令牌；HTTP 不带 `Secure`，HTTPS 带；错账号和错密码的 401 文本相同。
   缺失或外来 `Origin` 的登录、退出拒绝，超过 4096 字节的正文 413；日志不含账号、密码或正文；不支持的方法 405。
 - 密码文件：0600、摘要不含明文、验证账号和密码、新盐、清除，以及 0644、符号链接、FIFO、损坏记录的拒绝；CLI 的匹配、
   不匹配、过短、非法账号、默认和自选账号、清除及无密码参数。会话过期、设置及清除密码后均失效，最多保留 100 个。
+- 会话保存：重启后仍有效；到期、退出、API 与命令行的改密码和全部登出、换令牌之后重启仍无效；文件里没有会话 ID 和令牌；
+  损坏或不安全的文件不接受任何会话且服务照常启动；过期项会清掉。
 - 限速：5 次失败锁 60 秒，锁定时不调用 scrypt；超时后成功重置，后续失败翻倍至 900 秒；31 个不同对端失败后锁住新对端。
   退出结束会话并清两个 cookie。
 - 令牌文件：缺少的 runtime root 创建为 0700，组或其他用户可写、属主不符的目录拒绝启动；文件首次生成且为 0600，
@@ -205,7 +220,7 @@ agent 和服务以同一个系统用户运行，本 PR 不改这一点。这里�
 - `looper service`：状态查询带上单元 runtime root 里的令牌，401 显示 `unauthorized`。
 - 变异验证：故意改坏检查（分类把 `/api/` 当成 `DASHBOARD`、跳过凭据比较、cookie 不带 `HttpOnly`），对应测试应失败。
 - 真实路径的验证目标：一次性端口上的 `looper serve`（新数据库、临时 runtime root、替身 Claude），无头 Chrome 打开
-  dashboard 不登录就能看到数据；`looper service` 的状态查询带令牌能读到；用一次替身模式的评测（`run --mode fake`）
+  dashboard 用一次性链接登录后能看到数据；`looper service` 的状态查询带令牌能读到；用一次替身模式的评测（`run --mode fake`）
   检查 runner 的调用。不改模型可见的内容，不跑真实评测；环境不可用的项目单独报告，跳过不算通过。
 
 ## 7. 决定
@@ -213,8 +228,8 @@ agent 和服务以同一个系统用户运行，本 PR 不改这一点。这里�
 - **D1 方案 A**，理由见第 3 节。
 - **D2 `/api/` 下没有不认凭据的路由**，连 `/api/status` 也要令牌：它的唯一非浏览器调用方读得到令牌；不为不存在的
   监控方另开健康检查路由。
-- **D3 本机自动登录的 cookie 值就是令牌本身**：换一个派生值不减少它能做的事；令牌文件不变，服务重启后本机已登录的页面继续可用。密码登录使用独立会话 cookie，重启后失效。
-- **D4 不提供登录链接或单次登录码**（维护者决定，2026-10-18）：其他浏览器用 `looper auth set-password` 设置的账号和密码登录（4.4）；未设置密码时只有本机自动登录可用。
+- **D3（2026-12-01 起作废）** 原决定是本机自动登录的 cookie 值就是令牌本身。现在浏览器只拿会话 ID，不拿令牌；会话跨服务重启保留（4.4）。
+- **D4（待维护者确认取代）** 2026-10-18 维护者决定不提供登录链接或单次登录码，前提是本机浏览器能自动登录。本机登录的签发条件收紧后（4.3），改为本机用 60 秒一次性链接登录；URL 里只有这个短期码，没有长期令牌。其他浏览器仍用账号和密码（4.4）。
 - **D5 不给 Claude Code 加读令牌文件的拒绝规则**：Bash 的 `cat` 照样读得到，规则还会把路径写进每个 agent 的命令行
   （运行记录和 `ps` 都看得到）。
 

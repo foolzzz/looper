@@ -114,6 +114,9 @@ chmod 600 ~/.looper/ops/server.toml
 ```bash
 looper serve
 # 控制台地址：http://127.0.0.1:8767
+
+# 在另一个终端：在本机浏览器里打开并登录
+looper dashboard
 ```
 
 首次启动时会自动建表。打开控制台，建一个项目和任务，或在 Chat 里找 Manager。飞书和 Telegram 不需要命令行参数，在 Settings 页面开启即可（见[渠道](#渠道)）。
@@ -273,7 +276,7 @@ PostgreSQL 是启动的硬性依赖。空库只运行一次 `looper/db/schema.sq
 
 ### HTTP API
 
-控制台使用操作者认证：本机浏览器自动登录，其他地方的浏览器用 `looper auth set-password` 设置的账号和密码登录。程序使用操作者或 API 客户端的 Bearer token；客户端管理仅限操作者。下列已迁移的 v1 操作用 POST 和 JSON 请求体，成功返回 200 `{status: "ok", result: ...}`（`OpOk`），失败返回类型化错误；客户端确认规则见参考文档。主要的路由分组：
+控制台使用操作者认证：在服务所在机器上运行 `looper dashboard`，用一次性链接打开已登录的浏览器；任何浏览器也可以用 `looper auth set-password` 设置的账号和密码登录。登录会话保留 7 天，服务重启后仍然有效；`looper auth sign-out-everywhere` 让所有浏览器登出。程序使用操作者或 API 客户端的 Bearer token；客户端管理仅限操作者。下列已迁移的 v1 操作用 POST 和 JSON 请求体，成功返回 200 `{status: "ok", result: ...}`（`OpOk`），失败返回类型化错误；客户端确认规则见参考文档。主要的路由分组：
 
 | 分组 | 接口 | 用途 |
 |---|---|---|
