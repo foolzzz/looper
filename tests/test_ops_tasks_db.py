@@ -652,7 +652,9 @@ def test_a_turn_looper_wrote_from_records_others_wrote_holds_the_sessions_later_
     run_db(test, monkeypatch)
 
 
-@pytest.mark.parametrize("case", ["operator", "dashboard", "member", "quoted", "attachment", "activity", "unreadable"])
+@pytest.mark.parametrize("case", ["operator", "dashboard", "member", "quoted", "attachment", "activity", "unreadable",
+                                  "telegram operator", "telegram group", "API client", "completion in a bot chat",
+                                  "completion on the dashboard"])
 def test_a_turn_input_that_holds_others_words_marks_the_turn(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str,
 ) -> None:
@@ -667,10 +669,15 @@ def test_a_turn_input_that_holds_others_words_marks_the_turn(
     async def test(pool: Any) -> None:
         manager = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
         manager.ops, _ = _ops(tmp_path)
-        web = case == "dashboard"
-        turn = Turn(channel="web" if web else "lark", chat="oc_1", message_id="m-1", channel_id="channel-lark",
-                    sender="ou_other" if case == "member" else "ou_1", group=case == "member",
-                    speaker=SpeakerKind.MEMBER if case == "member" else SpeakerKind.OPERATOR)
+        web = case in ("dashboard", "API client", "completion on the dashboard")
+        telegram = case.startswith("telegram")
+        group = case in ("member", "telegram group")
+        channel = "web" if web else "telegram" if telegram else "lark"
+        turn = Turn(channel=channel, chat="oc_1", message_id="m-1", channel_id=f"channel-{channel}",
+                    sender="ou_other" if group else "ou_1", group=group,
+                    client_id="client-synthetic" if case == "API client" else None,
+                    origin=TurnOrigin.COMPLETION if case.startswith("completion") else None,
+                    speaker=SpeakerKind.MEMBER if group else SpeakerKind.OPERATOR)
         fields: dict[str, Any] = {}
         if case == "quoted":
             fields["quoted"] = (lark_quote.Quote(lark_quote.QuoteKind.REPLY, "om_quoted", lines=("synthetic",)),)
@@ -681,7 +688,10 @@ def test_a_turn_input_that_holds_others_words_marks_the_turn(
         if case == "activity":
             fields["activity"] = ("synthetic group activity",)
         await manager._build_user_message("please add it", turn=turn, **fields)
-        expected = set() if case in ("operator", "dashboard") else {"chat_content"}
+        # An API client's words are not outside content (its own starts are held: it is not the operator). A report
+        # of ended tasks answers no user's message: in a bot chat it counts as someone else's.
+        unmarked = ("operator", "dashboard", "telegram operator", "API client", "completion on the dashboard")
+        expected = set() if case in unmarked else {"chat_content"}
         assert turn.untrusted == expected
 
     run_db(test, monkeypatch)
