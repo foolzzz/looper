@@ -6736,8 +6736,14 @@ tools that would change one of them answers `needs_confirmation` and writes noth
   characters go and come, a few characters of what precedes it, and the text there as it was and as it will be.
   Places closer than 8 characters count as one, as does a shorter shared ending. A part longer than 400 characters
   shows its first and last 200 and says how many are hidden between them; when all parts together are long, each
-  shows less (down to 30 at each end). Texts too large to compare word by word, or changed in more than 40 places,
-  are compared by line; a call that still changes more than 40 places is refused (`invalid`) and asks nothing.
+  shows less (down to 30 at each end). Texts changed in more than 40 places are compared by line; a call that still
+  changes more than 40 places is refused (`invalid`) and asks nothing.
+- **What is refused** (`invalid`, nothing asked or written; the dashboard still edits these texts): old and new texts
+  of more than 6,000 characters, all changed fields of the call together; texts that repeat the same pieces so often
+  that comparing them takes more than 1,700,000 steps (each item searched and each place of the other text holding the
+  same); an unbroken run of more than 500 ASCII letters, digits, `_` and `-` in an old or new text (looking for keys
+  in it takes the square of its length); and a Unicode tag character (U+E0000–U+E007F) in a new text. One already in
+  the old text can be removed, and is shown. The page is worked out in a thread, not on the event loop.
 - **How the texts are shown:** quoted lines in code blocks (runs of three or more backticks are shown as `ˋ`). The
   `<` of a tag is shown as `＜` and the `@` of a mention as `[@]`; control, format and blank characters are shown as
   `<U+XXXX>`, and the page says how many the new text holds. A key or token is shown as its length only
