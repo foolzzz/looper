@@ -1456,7 +1456,7 @@ class AgentHTTPServer:
                 raise projects.RequestError(HTTP_409, str(exc)) from None
             await db_step_workspaces.save(workspace.row(), pool=conn)
         await db_activity.insert_activity(
-            task_id=task_id, kind="phase",
+            task_id=task_id, kind="phase", category=db_activity.ActivityCategory.PROGRESS,
             summary=f"Discarded a step worktree from the task page: branch {workspace.branch} and its directory "
                     "removed"[:500])
         return {"workspace": workspace.view()}

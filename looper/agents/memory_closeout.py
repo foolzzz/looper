@@ -251,6 +251,6 @@ async def note_written(conn: Any, row: Mapping[str, Any], commit: str) -> None:
             "JOIN task_journal j ON j.id = s.journal_id WHERE s.candidate_id = $1", row["id"])
         for task in tasks:
             await activity.insert_activity(
-                task_id=task["task_id"], worker="memory", kind="phase", summary=summary, pool=conn)
+                task_id=task["task_id"], worker="memory", kind="phase", category=activity.ActivityCategory.PROGRESS, summary=summary, pool=conn)
     except Exception:
         logger.warning("could not record a memory write on its task", exc_info=True)

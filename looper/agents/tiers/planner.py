@@ -280,6 +280,9 @@ DEFAULT_TURN_TIMEOUT_SEC = 1200
 DEFAULT_SUPERVISE_INTERVAL_SEC = 300
 # A plan whose task still runs.
 _LIVE = ("executing", "verifying")
+# What a Planner decision on a step means to the operator: an accepted step finished, a failed one failed.
+_DECISION_CATEGORY = {Decision.ACCEPT: db_activity.ActivityCategory.STEP_FINISHED,
+                      Decision.FAIL: db_activity.ActivityCategory.STEP_FAILED}
 # A step in flight: its Worker runs, a decision on its result is due, or it is in review.
 _IN_FLIGHT = ("dispatched", "deciding", "completed", "consulting")
 # How long a task that only waits (a gate or an open wait, and no step is in flight) keeps its Planner's resident
@@ -2052,7 +2055,8 @@ class PlannerAgent:
             kind=JournalKind.GATE_OPENED)
         await self._save(plan, step, entries=[entry],
                          gate_messages=[self._looper_message(step, MessageKind.OPENED, f"Gate opened: {gate.topic}")])
-        await self._activity("phase", f"Gate {step.label} opened: {gate.topic}"[:500])
+        await self._activity("phase", f"Gate {step.label} opened: {gate.topic}"[:500],
+                             category=db_activity.ActivityCategory.GATE_OPENED)
         await self._report_progress(plan, gate_opened={
             "step_id": step.step_id, "step_key": step.label, "topic": gate.topic,
             "question": _clip("; ".join(item.question for item in gate.agenda), 500),
@@ -2164,7 +2168,7 @@ class PlannerAgent:
         if reply.verdict is GateVerdict.CONTINUE:
             await self._save(plan, step, gate_messages=[answer])
             await self._activity("phase", f"Planner answered in gate {step.label} ({reply.chat.action.value}): "
-                                          f"{reply.chat.reply}"[:300])
+                                          f"{reply.chat.reply}"[:300], category=db_activity.ActivityCategory.MESSAGE)
             if reply.chat.action is not ChatAction.NONE:
                 await self._apply_chat(plan, reply.chat, None, at=f"gate {step.label}")
             await self._report_progress(plan)
@@ -2881,7 +2885,7 @@ class PlannerAgent:
         """A step's attempt could not start (``error`` says why): it failed, and the Planner decides what follows."""
         result = {"status": "failed", "error": error}
         step.result = result
-        await self._activity("error", result["error"][:500], worker=step.worker_id)
+        await self._activity("error", result["error"][:500], worker=step.worker_id, category=db_activity.ActivityCategory.STEP_FAILED)
         context = DecisionContext(step=step.label, result=ResultKind.WORK, succeeded=False,
                                   review_required=self._needs_review(step), retries=step.retries,
                                   max_retries=self._execution.step_retries)
@@ -2929,7 +2933,7 @@ class PlannerAgent:
         step.result = {**(step.result or {}), "status": "unmerged", "error": error,
                        "merge_error": failed.merge_error.value, "merge_files": list(outcome.files[:50]),
                        "branch": failed.branch}
-        await self._activity("error", error[:500], worker=step.worker_id)
+        await self._activity("error", error[:500], worker=step.worker_id, category=db_activity.ActivityCategory.STEP_FAILED)
         if not decide:
             return
         context = DecisionContext(step=step.label, result=ResultKind.WORK, succeeded=False,
@@ -3799,7 +3803,8 @@ class PlannerAgent:
         note = f": {reply.reason}" if reply.reason else ""
         if decision is Decision.RETRY:
             note = f": {reply.feedback}"
-        await self._activity("phase", f"Planner decision on step {step.index + 1} ({step.label}): {decision.value}{note}"[:500])
+        await self._activity("phase", f"Planner decision on step {step.index + 1} ({step.label}): {decision.value}{note}"[:500],
+                             category=_DECISION_CATEGORY.get(decision, db_activity.ActivityCategory.PROGRESS))
         if reply.progress is not None:
             await self._record_progress(plan, reply.progress)
         if step.accept_when is not None and context.result is ResultKind.REVIEW and reply.summary:
@@ -4519,7 +4524,8 @@ class PlannerAgent:
         else:
             await self._apply_chat(plan, reply, None, at="the restart")
         if reply is not None:
-            await self._activity("phase", f"Planner answered the restart ({reply.action.value}): {reply.reply}"[:300])
+            await self._activity("phase", f"Planner answered the restart ({reply.action.value}): {reply.reply}"[:300],
+                                 category=db_activity.ActivityCategory.MESSAGE)
             # Before the task may end below, which first gives the Planner what came meanwhile.
             await self._mark_delivered(changes)
         if cancelled:
@@ -4657,7 +4663,7 @@ class PlannerAgent:
         text = await self._apply_chat(plan, reply, envelope)
         # The answer to a change made on the task page has no chat to go to: the activity keeps it.
         await self._activity("phase", f"Planner answered a change to the task ({reply.action.value}): "
-                                      f"{reply.reply}"[:300])
+                                      f"{reply.reply}"[:300], category=db_activity.ActivityCategory.MESSAGE)
         # Before the task may end below, which first gives the Planner what came meanwhile.
         await self._mark_delivered(changes)
         for supplement in changes.supplements:
@@ -4721,7 +4727,8 @@ class PlannerAgent:
         if reply.final is not None:
             plan.final_summary = await skill_proposal_sources.final_summary(self, plan, reply)
         await self._activity("phase", f"Planner answered in the room ({reply.action.value}"
-                                      f"{'' if posted else ', nothing posted'}): {reply.reply}"[:300])
+                                      f"{'' if posted else ', nothing posted'}): {reply.reply}"[:300],
+                             category=db_activity.ActivityCategory.MESSAGE)
         if reply.action is not ChatAction.NONE:
             await self._apply_chat(plan, reply, None, at="the room")
         try:
@@ -6622,7 +6629,7 @@ class PlannerAgent:
         await self._clear_failure_holds()
         await self._save(plan, plan_row=True)
         await update_task_phase(self._task_id, "completed")
-        await self._activity("phase", "All steps verified — task completed")
+        await self._activity("phase", "All steps verified — task completed", category=db_activity.ActivityCategory.STEP_FINISHED)
         await self._remove_workspaces()
         if self._execution.lessons_on and not await self._project_lessons_enabled():
             # Before the final status: the TaskRouter ends the Planner when it gets it.
@@ -6823,7 +6830,8 @@ class PlannerAgent:
         await self._save(plan, plan_row=True)
         await update_task_phase(self._task_id, "failed")
 
-        await self._activity("error", f"Task failed: {plan.fail_reason or 'see step details'}"[:500])
+        await self._activity("error", f"Task failed: {plan.fail_reason or 'see step details'}"[:500],
+                             category=db_activity.ActivityCategory.STEP_FAILED)
         kept = [s.workspace.branch for s in plan.steps if s.isolated and s.workspace is not None]
         if kept:
             await self._activity("phase", f"Kept {len(kept)} step worktree(s) with work not merged, for a restart, "
@@ -6903,10 +6911,13 @@ class PlannerAgent:
 
     # --- Persistence ---
 
-    async def _activity(self, kind: str, summary: str, *, worker: str | None = None) -> None:
+    async def _activity(self, kind: str, summary: str, *, worker: str | None = None,
+                        category: db_activity.ActivityCategory = db_activity.ActivityCategory.PROGRESS) -> None:
+        """Record planner activity. A row is ``PROGRESS`` unless its writer passes the category it means."""
         try:
             await db_activity.insert_activity(
-                task_id=self._task_id, worker=worker or self.agent_id, kind=kind, summary=summary,
+                task_id=self._task_id, worker=worker or self.agent_id, kind=kind, category=category,
+                summary=summary,
             )
         except Exception:
             logger.exception("failed to record planner activity for task %s", self._task_id)

@@ -2117,7 +2117,7 @@ class WorkerPool:
                 await db_activity.insert_activity(
                     task_id=parent_task_id,
                     worker=worker_id,
-                    kind="phase",
+                    kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                     summary=f"{label} started execution",
                 )
             except Exception:
@@ -2632,7 +2632,7 @@ class WorkerPool:
                 await db_activity.insert_activity(
                     task_id=parent_task_id,
                     worker=worker_id,
-                    kind="tool_use",
+                    kind="tool_use", category=db_activity.ActivityCategory.PROGRESS,
                     summary=f"$ {cmd_display}",
                     metadata={"cwd": work_dir},
                 )
@@ -3019,7 +3019,7 @@ class WorkerPool:
         async def _waiting_activity(summary: str, metadata: dict[str, Any]) -> None:
             if parent_task_id:
                 try:
-                    await db_activity.insert_activity(task_id=parent_task_id, worker=worker_id, kind="phase",
+                    await db_activity.insert_activity(task_id=parent_task_id, worker=worker_id, kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                                                       summary=summary, metadata=metadata)
                 except Exception:
                     logger.debug("failed to insert waiting activity", exc_info=True)
@@ -3164,7 +3164,7 @@ class WorkerPool:
                                     await db_activity.insert_activity(
                                         task_id=parent_task_id,
                                         worker=worker_id,
-                                        kind="tool_use",
+                                        kind="tool_use", category=db_activity.ActivityCategory.PROGRESS,
                                         summary=summary,
                                     )
                                 except Exception:
@@ -3177,7 +3177,7 @@ class WorkerPool:
                                         await db_activity.insert_activity(
                                             task_id=parent_task_id,
                                             worker=worker_id,
-                                            kind="text",
+                                            kind="text", category=db_activity.ActivityCategory.MESSAGE,
                                             summary=text[:300],
                                         )
                                     except Exception:
@@ -3305,7 +3305,7 @@ class WorkerPool:
                     await db_activity.insert_activity(
                         task_id=parent_task_id,
                         worker=worker_id,
-                        kind="phase",
+                        kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                         summary=parts[0],
                         metadata=meta or None,
                     )
@@ -3776,9 +3776,11 @@ class WorkerPool:
 
     @staticmethod
     async def _activity(task_id: str, worker_id: str, kind: str, summary: str, *,
-                        metadata: dict[str, Any] | None = None) -> None:
+                        metadata: dict[str, Any] | None = None,
+                        category: db_activity.ActivityCategory = db_activity.ActivityCategory.PROGRESS) -> None:
         try:
-            await db_activity.insert_activity(task_id=task_id, worker=worker_id, kind=kind, summary=summary,
+            await db_activity.insert_activity(task_id=task_id, worker=worker_id, kind=kind, category=category,
+                                              summary=summary,
                                               **({"metadata": metadata} if metadata is not None else {}))
         except Exception:
             logger.debug("failed to insert %s activity", kind, exc_info=True)

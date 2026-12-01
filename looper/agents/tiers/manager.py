@@ -3157,7 +3157,7 @@ class ManagerAgent:
                 self._settle(token)
             if isinstance(exc, TurnBlocked) and task_id:
                 try:
-                    await db_activity.insert_activity(task_id=task_id, worker=self.agent_id, kind="error", summary=error)
+                    await db_activity.insert_activity(task_id=task_id, worker=self.agent_id, kind="error", category=db_activity.ActivityCategory.PROGRESS, summary=error)
                 except Exception:
                     logger.debug("failed to record manager activity", exc_info=True)
             await self._link_turn_task(recorder, ops_turn)
@@ -3273,7 +3273,7 @@ class ManagerAgent:
                 await db_activity.insert_activity(
                     task_id=task_id,
                     worker=self.agent_id,
-                    kind="text",
+                    kind="text", category=db_activity.ActivityCategory.PROGRESS,
                     summary=final_text[:500] if final_text else None,
                     detail=final_text if len(final_text) > 500 else None,
                 )
