@@ -1241,9 +1241,10 @@ class WorkerPool:
             await cancel_tasks([self._listener_task], raise_errors=True)
 
         await cancel_tasks(list(self._input_deliveries))
-        # A task cancelled inside end() drops its active entry before this returns, and that
-        # end() may not have observed the exit. Stop the runs that were active on entry.
-        handles = [wp.handle for wp in self._active.values() if wp.handle is not None]
+        # A task cancelled inside KeptRun.end drops its active entry before this returns, and
+        # that end may not have observed the exit. Retry only those runs. Another handle ends
+        # once, inside the cancelled task; ending it again is a second stop.
+        handles = [wp.handle for wp in self._active.values() if isinstance(wp.handle, KeptRun)]
         await cancel_tasks(list(self._tasks.values()), again_after=RECANCEL_SEC)
         self._tasks.clear()
 
