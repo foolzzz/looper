@@ -204,7 +204,7 @@ def _get_index(port: int, token: str, *, address: str = "127.0.0.1", timeout: fl
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         request = urllib.request.Request(f"{_base_url(address, port)}/index.html",
-                                         headers={"Cookie": f"{operator_auth.cookie_name(port)}={token}"})
+                                         headers={"Authorization": f"Bearer {token}"})
         with opener.open(request, timeout=timeout) as response:
             return response.read()
     except (OSError, http.client.HTTPException) as exc:

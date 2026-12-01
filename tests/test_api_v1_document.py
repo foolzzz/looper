@@ -160,7 +160,7 @@ def test_only_explicit_operator_operations_touch_credentials() -> None:
             assert op.operation_id in {"clients.list", "clients.create", "clients.revoke"}
             assert op.operator_only and op.tool is None
         if op.operation_id.startswith("auth."):
-            assert op.operation_id in {"auth.set_password", "auth.clear_password"}
+            assert op.operation_id in {"auth.set_password", "auth.clear_password", "auth.sign_out_everywhere"}
             assert op.tool is None
     for tool in CLIENT_TOOLS:
         assert not any(word in tool.name for word in ("password", "token", "client"))

@@ -19,7 +19,7 @@ from looper.agents.ops.clients import ClientOps
 from looper.db import api_clients, manager_actions, projects, tasks
 from tests.test_api_v1_auth import CLIENT, CLIENT_TOKEN, TOKEN, _bearer, _send, _send_raw, _serving
 from tests.test_api_v1_auth import clients as clients
-from tests.test_operator_auth import PASSWORD, USER, _password_login
+from tests.test_operator_auth import PASSWORD, USER, _password_login, link_session
 
 pytestmark = pytest.mark.usefixtures("clients")
 
@@ -59,7 +59,7 @@ def prepare_status(server):
     server._self_checks = [dict(WARNING)]
 
 
-@pytest.mark.parametrize("identity", ["bearer", "cookie", "password", "client"])
+@pytest.mark.parametrize("identity", ["bearer", "link", "password", "client"])
 def test_status_preserves_the_complete_projection(tmp_path, status_data, identity):
     if identity == "password":
         operator_auth.set_password(tmp_path, USER, PASSWORD)
@@ -67,8 +67,8 @@ def test_status_preserves_the_complete_projection(tmp_path, status_data, identit
         async with _serving(tmp_path, listen=True) as server:
             prepare_status(server)
             headers = _bearer(CLIENT_TOKEN if identity == "client" else TOKEN)
-            if identity == "cookie":
-                headers = {"Cookie": f"{operator_auth.cookie_name(server._port)}={TOKEN}"}
+            if identity == "link":
+                headers = link_session(server)
             elif identity == "password":
                 code, login, _ = await _password_login(server)
                 assert code == 303
@@ -78,7 +78,7 @@ def test_status_preserves_the_complete_projection(tmp_path, status_data, identit
             assert answer["result"] == {"drain": server._drain.snapshot(), "status": "running", "agents": {"manager": AGENT},
                 "tasks": {"total": 10, "running": 5, "completed": 4},
                 "channels": {"web": {"channel": "web", "healthy": True, "active_sse_streams": 2}},
-                "checks": [WARNING], "can_sign_out": identity == "password",
+                "checks": [WARNING], "can_sign_out": identity in ("link", "password"),
                 "turn_binding": {"enforced": False, "mismatches": 0, "by": []}}
             schema = api_v1.find("POST", STATUS).result
             api_v1.validate_arguments(schema, answer["result"])

@@ -3808,6 +3808,16 @@ Every run records the prompt in `llm_records.metadata`:
   `not_regular`, `too_large` or `io_error`) and the same in words as `error`.
   These limits are on what Looper reads itself; a runtime that reads a file
   `native`ly follows its own rules.
+  The list is what the run was given, not what the directory holds. A Claude
+  Code run with the outbound review's hook reads no settings file
+  (`--setting-sources ""`), so Claude Code loads none of the project's
+  instruction files; Looper then puts them in the run's system prompt
+  (`injected`, a prompt file beside the run's own under
+  `with-project-instructions/` with a manifest of its entries, which the record
+  reads back) and the record lists those. A sealed run (processor, advisor,
+  explore, platform-tools-only) is given none and lists none; a task Manager's
+  direct session lists the files in its prompt's project-instructions section.
+  A run without the hook is unchanged.
   A run's history shows them as the prompt layers' "Instructions" row.
 
 The same inputs give the same prompt and hash; changing the harness, the role
@@ -10282,13 +10292,20 @@ file of the current user with mode 0600, and reads through that same
 descriptor. An unsafe
 directory or file refuses startup with a repair message; permissions are never
 changed automatically. Operator requests send that
-token as `Authorization: Bearer <token>` or the cookie `looper_operator_<port>`,
-or send a valid password session cookie.
-A dashboard page load signs the browser in when `Sec-Fetch-Mode: navigate` and
-`Sec-Fetch-Dest: document`, both the TCP peer and `Host` are loopback, and neither
-`Forwarded` nor `X-Forwarded-For` is present. This token cookie has `Path=/`,
-`HttpOnly` and `SameSite=Strict`, without `Max-Age`, `Expires` or `Secure`;
-pages use `Cache-Control: no-store`, other files keep their public cache. Every dashboard page and asset also sends
+token as `Authorization: Bearer <token>`; a browser sends a session cookie instead. The token is never a cookie:
+a `looper_operator_<port>` cookie is not accepted, and a login page or sign-in that receives one expires it.
+A page load without a session gets the login page, from this machine too.
+On the server's machine `looper dashboard [--print] [--runtime-root DIR]` signs a browser in. It reads the live
+server's address and the private token file, and asks `POST /api/sign_in_link` for a link. That route answers only the
+operator token as a Bearer credential (not a session) on a direct request: loopback TCP peer and `Host`, neither
+`Forwarded` nor `X-Forwarded-For` (403 otherwise). It returns `{"path": "/login?code=<code>", "expires_in": 60}`.
+The code is random, held in memory as a digest, works once, expires after 60 seconds, and at most 20 are
+outstanding. `GET /login?code=` redeems it on a direct request only: it sets the session cookie below (without
+`Secure`, since this address is http) and answers a page that moves on to `/`. A used, expired or unknown code,
+or a forwarded request, gets the login page with 401; a browser that already has a session is redirected to `/`.
+The command opens the browser on a mode-0600 page in the runtime root (`dashboard-sign-in.html`) that holds the
+link, so the code is not on a command line; `--print` prints the link instead. The command is refused inside an
+agent run. pages use `Cache-Control: no-store`, other files keep their public cache. Every dashboard page and asset also sends
 `Referrer-Policy: same-origin` (the Sign out form's POST must carry an `Origin`) and a Content-Security-Policy
 (`DASHBOARD_HEADERS`) that allows only same-origin scripts, styles, fonts, images (plus `data:` and `blob:`) and
 connections, so agent text cannot make the browser fetch a remote URL. In agent replies, Markdown images render as links
@@ -10297,7 +10314,8 @@ password set on the server's machine by
 `looper auth set-password [--user NAME] [--runtime-root DIR]`. The user defaults
 to `admin` and accepts `[A-Za-z0-9._-]{1,64}`; the password needs at least
 8 characters and is read twice without echo, never from an argument.
-`looper auth clear-password [--runtime-root DIR]` removes it. Both commands
+`looper auth clear-password [--runtime-root DIR]` removes it, and
+`looper auth sign-out-everywhere [--runtime-root DIR]` signs every browser out. These commands
 use the same default runtime root as `looper serve`.
 
 `<runtime root>/operator-password` is a mode-0600 JSON file, checked and read
@@ -10310,12 +10328,10 @@ for a wrong user name and compares both user and hash with `hmac.compare_digest`
 The server caches the record by the file's inode, size, `mtime_ns`, mode and uid,
 re-reading it safely only when those change.
 
-A dashboard page request without a token cookie, valid session or local
-auto-login gets a self-contained, script-free login page (200); assets stay
-public. `GET /login` shows the same form, or redirects signed-in and locally
-auto-signed-in browsers to `/` (303). Without a password it shows no form and
-asks the operator to run `looper auth set-password` on the server's machine
-or open the dashboard there. `POST /login` accepts at most 4096 bytes of
+A dashboard page request without a valid session (or the operator Bearer token) gets a self-contained,
+script-free login page (200); assets stay public. `GET /login` shows the same page, or redirects a signed-in
+browser to `/` (303). The page names `looper dashboard`; without a password it shows no form and also names
+`looper auth set-password`. `POST /login` accepts at most 4096 bytes of
 `application/x-www-form-urlencoded` fields `username` and `password`; larger
 bodies get 413. It and `POST /logout` require an `Origin` whose netloc equals
 `Host` and whose scheme is `https` when `dashboard_url` starts with `https://`,
@@ -10325,9 +10341,20 @@ bodies get 413. It and `POST /logout` require an `Origin` whose netloc equals
 with a server-log pointer. Success redirects to `/` (303) with
 `looper_session_<port>=<id>; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800`;
 `Secure` is added only when `dashboard_url` starts with `https://`.
-The random session ID is not the token. Sessions last 7 days in memory, at most
-100 (expired first, then oldest removed); setting or clearing the password,
-or restarting the server, ends them. `POST /logout` ends the presented session,
+The random session ID is not the token. Password and sign-in link sessions share this cookie and store.
+Sign-in sessions persist across restarts: they last 7 days, at most 100 (expired first, then oldest removed), in
+`<runtime root>/operator-sessions`, a mode-0600 file (at most 64 KiB, replaced atomically, writers hold a `flock`
+on the runtime root; no database migration) with the same safety checks as the token. Each entry holds only
+`digest`, `source` (`link` or `password`), `created` and `expires`; the digest is an HMAC-SHA256 keyed with the
+operator token over the session ID and what signed in, so the file holds neither the ID nor the token. Every check
+reads the file. A session ends when it expires or signs out, when the password is set or cleared (API or CLI, even
+if none was set), on sign out everywhere (`looper auth sign-out-everywhere`, or
+`POST /api/v1/auth/sign_out_everywhere`), and when a server starts with a new operator token; a password file
+changed on disk ends the password sessions. The API forms also end unused sign-in links; after a CLI command an
+unused link lasts until it expires (60 seconds at most). Expired entries are pruned at start and on writes. A
+corrupt, oversized or unsafe store accepts no session: the server still starts, logs the reason once, Bearer
+requests are unaffected, and the next sign-in replaces the file. A sign-in that cannot save its session gets 503;
+a sign-out that cannot rewrite the file removes it. `POST /logout` ends the presented session,
 clears both cookies with `Max-Age=0`, and redirects to `/login` (303).
 Other methods on these paths get 405.
 
@@ -10345,8 +10372,9 @@ Every login page and every `/login` or `/logout` response uses
 a browser sends `Origin: null` with the form's POST, which the same-origin
 check refuses) and
 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'`.
-There are no sign-in links or one-time codes; `code` and `token` query
-parameters are ignored. Without a password only local auto-login is available.
+`code` and `token` query parameters sign nothing in anywhere but `code` on
+`GET /login`. Without a password only the sign-in link is available. A direct request's `POST /logout` also
+accepts an `http` `Origin` when `dashboard_url` is https.
 
 `looper service` reads the file of the unit's `--runtime-root`, and the eval
 runner that of the server it starts; both send the Bearer token. A missing or
@@ -10568,8 +10596,9 @@ separate tokens and is not exported to API clients. No unversioned operator rout
   only for the same client and the same session, within 10 minutes. This is the client confirming its own request, not an operator approval: the client that sends the request also sends the confirmation, and Looper does not check that a person saw it (the Manager's chat is different: there only the operator confirms). Pending confirmations live in memory and are lost
   when the server restarts. Operators execute high operations in one request; the dashboard keeps its existing
   confirmation dialogs and never silently confirms a client confirmation.
-- **Credentials are the operator's.** `auth.set_password` and `auth.clear_password` accept only an operator token,
-  cookie or password session; a client token gets 403 `forbidden`, without any credential change. API client
+- **Credentials are the operator's.** `auth.set_password`, `auth.clear_password` and `auth.sign_out_everywhere`
+  accept only an operator token, cookie or password session; a client token gets 403 `forbidden`, without any
+  credential change. API client
   management (`POST /api/v1/clients/{list,create,revoke}`) is also operator-only. A client token never yields an operator session or a cookie.
 - **Local operations over v1.** `system.check` returns the self-check results, including pg_dump. Configuration
   export and import share their implementation with `looper_config_export` and the dashboard;

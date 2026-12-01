@@ -6,13 +6,12 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from looper.agents import operator_auth
 from looper.agents.acceptance_artifacts import collect
 from looper.agents.acceptance_checks import CommandCheck
 from looper.agents.http_server import AgentHTTPServer
 from looper.db import plans, projects, step_check_runs as runs, tasks
 from tests.db_support import run_db
-from tests.test_operator_auth import TOKEN, ManagerOps, _request
+from tests.test_operator_auth import TOKEN, ManagerOps, _request, link_session
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"looper-evidence-png"
 TEXT = b"evidence note\n"
@@ -48,7 +47,7 @@ def _server(root: Path) -> AgentHTTPServer:
 
 
 def _cookie(server: AgentHTTPServer) -> dict[str, str]:
-    return {"Cookie": f"{operator_auth.cookie_name(server._port)}={TOKEN}"}
+    return link_session(server)
 
 
 async def _exchange(server: AgentHTTPServer, line: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
