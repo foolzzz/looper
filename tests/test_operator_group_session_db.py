@@ -25,11 +25,12 @@ import pytest
 from looper.agents import operator_identity, operator_profile, session_routing, session_visibility
 from looper.agents.agent_settings import Access
 from looper.agents.message import MessageEnvelope
+from looper.agents.ops import service as service_module
 from looper.agents.ops.service import ManagerOps, Platform
 from looper.agents.runtimes import CLAUDE_CODE
 from looper.agents.tiers.manager import ManagerAgent
 from looper.db import manager_sessions, system_settings
-from tests.db_support import DSN, run_db
+from tests.db_support import DSN, run_db, until
 from tests.lark_cli_stand_in import OPEN_ID, OTHER
 from tests.test_manager_session_routing_db import GROUP_A, GROUP_B, LARK, _lark, _published, _Resident, _Rig, _web
 
@@ -56,23 +57,26 @@ class _Captured:
         self.turns: list[dict[str, Any]] = []
         self.residents: list[_Resident] = []
         self.on_turn: Any = None  # given to each session's stand-in made after it is set
+        self.hold_next = False  # the next session's stand-in holds its turn until released
 
 
-def _install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rig: _Rig, *, profile: bool, operator: str | None = OPEN_ID
-             ) -> tuple[_Captured, ManagerOps]:
+def _install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rig: _Rig, *, profile: bool, operator: str | None = OPEN_ID,
+             stub_profile: bool = True) -> tuple[_Captured, ManagerOps]:
     captured = _Captured()
 
     async def operator_id(channel_id: str) -> str | None:
-        return operator if channel_id == LARK.agent_id else None
+        return operator  # the Lark stand-in is the only bot channel; a turn may name it by its built-in id
 
     async def resident_text() -> str:
         return PROFILE_MARKER
 
     monkeypatch.setattr(operator_identity, "operator_sender_id", operator_id)
+    monkeypatch.setattr(service_module, "operator_sender_id", operator_id)  # imported by name: the operator-turn check
     monkeypatch.setattr(session_routing, "_routing_enabled", False)
     monkeypatch.setattr(session_routing, "_profile_isolation", profile, raising=False)  # absent on origin/main
     monkeypatch.setattr(session_routing, "_max_resident", 4)
-    monkeypatch.setattr(operator_profile, "resident_text", resident_text)
+    if stub_profile:
+        monkeypatch.setattr(operator_profile, "resident_text", resident_text)
     monkeypatch.delenv("LOOPER_MCP_TRACE", raising=False)
     ops = ManagerOps(Platform(bus=None, task_router=None, manager=rig.manager), url="http://127.0.0.1:9", token="tok",
                      turn_file=tmp_path / ".local" / "manager-turn.json")
@@ -82,6 +86,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rig: _Rig, *, prof
     def resident(label: str) -> _Resident:
         item = _Resident(f"sess-{len(captured.residents)}")
         item.on_turn = captured.on_turn
+        item.hold, captured.hold_next = captured.hold_next, False
         captured.residents.append(item)
         return item
 
@@ -116,10 +121,11 @@ def _group(rig: _Rig, text: str, chat: str, sender: str, kind: str | None = "per
 
 
 def _run(test: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, profile: bool = True,
-         operator: str | None = OPEN_ID) -> None:
+         operator: str | None = OPEN_ID, stub_profile: bool = True) -> None:
     async def body(pool: Any) -> None:
         rig = _Rig(tmp_path)
-        captured, ops = _install(monkeypatch, tmp_path, rig, profile=profile, operator=operator)
+        captured, ops = _install(monkeypatch, tmp_path, rig, profile=profile, operator=operator,
+                                 stub_profile=stub_profile)
         if profile:
             await _profile_on(pool)
         await rig.start()
@@ -285,3 +291,183 @@ def test_profile_off_routing_prompts_context_and_tools_are_what_main_gave(monkey
         assert actual == json.loads(FIXTURE.read_text())
 
     _run(test, monkeypatch, tmp_path, profile=False)
+
+
+# --- the profile switch also routes the default Manager by session: what that changes and what it does not ---
+
+def _names(turn: dict[str, Any]) -> list[str]:
+    return sorted(tool["name"] for tool in turn["tools"])
+
+
+GROUP_C = "oc_synthetic_group_c"
+
+
+async def _running(rig: _Rig, chat: str) -> Any:
+    """The group's session once its held turn is running (the operator's carries a scope fingerprint)."""
+    def running() -> bool:
+        return any(s.key.startswith(f"group:{LARK.agent_id}:{chat}") and s.claude.running.is_set()
+                   for s in rig.manager._sessions.values())
+
+    await until(running, timeout=20)
+    return next(s for s in rig.manager._sessions.values()
+                if s.key.startswith(f"group:{LARK.agent_id}:{chat}") and s.claude.running.is_set())
+
+
+def _operator_group(rig: _Rig, chat: str) -> Any:
+    keys = [key for key in rig.manager._sessions if key.startswith(f"group:{LARK.agent_id}:{chat}~")]
+    assert len(keys) == 1, keys
+    return rig.manager._sessions[keys[0]]
+
+
+def test_the_operators_direct_and_dashboard_turns_keep_every_tool_and_the_group_session_misses_only_the_denied(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        scope_tools = sorted((await ops.current_scope()).tools)
+        assert len(scope_tools) > 10 and "looper_task_create" in scope_tools  # the positive control: a real tool set
+        direct = _person(_lark("私聊问一句", DM_CHAT, OPEN_ID, group=False))
+        on: dict[str, dict[str, Any]] = {}
+        for name, message in (("direct", direct), ("dashboard", _web("面板里问一句"))):
+            await rig.reply(await _published(rig, message))
+            on[name] = captured.turns[-1]
+            assert on[name]["key"] == "main" and on[name]["scope"] is None  # still main, with the profile
+            assert PROFILE_MARKER in _everything(on[name], rig.main)
+        await rig.reply(await _published(rig, _group(rig, "群里问一句", GROUP_A, OPEN_ID)))
+        group = captured.turns[-1]
+        denied = sorted(session_visibility.OPERATOR_GROUP_DENIED_TOOLS)
+        assert _names(group) == [name for name in _names(on["direct"]) if name not in denied]
+        assert _names(group) and "looper_task_create" in _names(group)  # not the empty list a global switch gave
+        # The same turns with the profile off (switch and stored setting) list the same tools, schema for schema.
+        monkeypatch.setattr(session_routing, "_profile_isolation", False)
+        await system_settings.put_settings({operator_profile.ENABLED_KEY: "false"})
+        for name, message in (("direct", _person(_lark("再问一句", DM_CHAT, OPEN_ID, group=False))),
+                              ("dashboard", _web("面板里再问一句"))):
+            await rig.reply(await _published(rig, message))
+            off = captured.turns[-1]
+            assert off["key"] == "main" and PROFILE_MARKER not in _everything(off, rig.main)
+            assert off["tools"] == on[name]["tools"], name
+            assert _names(off) == _names(on["direct"])
+        # The denial is a real difference once the stored search setting is on (profile on again): main lists it, the
+        # group session does not, and nothing else is missing.
+        monkeypatch.setattr(session_routing, "_profile_isolation", True)
+        await system_settings.put_settings({operator_profile.ENABLED_KEY: "true", "manager.session_search.enabled": "true"})
+        await rig.reply(await _published(rig, _person(_lark("私聊三问", DM_CHAT, OPEN_ID, group=False))))
+        direct_with_search = _names(captured.turns[-1])
+        assert "looper_session_search" in direct_with_search
+        await rig.reply(await _published(rig, _group(rig, "群里再问", GROUP_A, OPEN_ID)))
+        assert _names(captured.turns[-1]) == [n for n in direct_with_search if n not in denied]
+
+    _run(test, monkeypatch, tmp_path)
+
+
+def test_other_senders_direct_chat_has_a_session_of_its_own_without_shell_or_tools(monkeypatch: pytest.MonkeyPatch,
+                                                                                    tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        await rig.reply(await _published(rig, _person(_lark("你好", "oc_synthetic_dm_other", OTHER, group=False))))
+        turn = captured.turns[-1]
+        assert turn["key"] == f"dm:{LARK.agent_id}:oc_synthetic_dm_other" and turn["scope"] is None and not rig.main.turns
+        assert turn["prepared"].launch.access is Access.PLATFORM_TOOLS  # no shell
+        assert turn["tools"] == []  # no tools while manager.session_tools.enabled is off
+        assert session_visibility.for_session(turn["key"], manager_id="manager") is session_visibility.NON_MAIN_ALLOWLIST
+        text = _everything(turn, rig.main)
+        assert PROFILE_MARKER not in text and operator_profile.HEADING not in text
+
+    _run(test, monkeypatch, tmp_path)
+
+
+def test_with_the_profile_on_the_session_search_is_neither_listed_nor_enabled(monkeypatch: pytest.MonkeyPatch,
+                                                                              tmp_path: Path) -> None:
+    from looper.agents.ops import session_search
+
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        assert await session_search.stored() is False and await session_search.enabled() is False
+        assert await system_settings.get_settings([session_search.SESSION_SEARCH_KEY]) == {}  # nothing wrote it
+        for message in (_person(_lark("私聊问一句", DM_CHAT, OPEN_ID, group=False)), _web("面板里问一句"),
+                        _group(rig, "群里问一句", GROUP_A, OPEN_ID), _group(rig, "群里再问一句", GROUP_B, OTHER)):
+            await rig.reply(await _published(rig, message))
+            assert session_search.TOOL_NAME not in _names(captured.turns[-1]), captured.turns[-1]["key"]
+        # Positive control: the operator turning it on separately lists it in main's turns, and still not in the group's.
+        await system_settings.put_settings({session_search.SESSION_SEARCH_KEY: "true"})
+        await rig.reply(await _published(rig, _person(_lark("私聊再问", DM_CHAT, OPEN_ID, group=False))))
+        assert session_search.TOOL_NAME in _names(captured.turns[-1])
+        await rig.reply(await _published(rig, _group(rig, "群里又问", GROUP_A, OPEN_ID)))
+        assert session_search.TOOL_NAME not in _names(captured.turns[-1])
+
+    _run(test, monkeypatch, tmp_path)
+
+
+def test_the_profile_note_reaches_the_operators_direct_turn_and_never_the_group_session(monkeypatch: pytest.MonkeyPatch,
+                                                                                         tmp_path: Path) -> None:
+    marker = "Zorblax-Synthetic-Note-Marker-4e7a"
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "profile.md").write_text(f"## Name\n{marker}\n", encoding="utf-8")
+
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        await system_settings.put_settings({"knowledge_vault": json.dumps(
+            {"path": str(vault.resolve()), "writable": [], "rules_file": None, "profile_source": "profile.md"})})
+        assert marker in await operator_profile.resident_text()  # the real compiler reads the real note
+        await rig.reply(await _published(rig, _person(_lark("私聊问一句", DM_CHAT, OPEN_ID, group=False))))
+        direct = captured.turns[-1]
+        assert direct["key"] == "main" and marker in _everything(direct, rig.main)  # the positive control
+        for chat, sender in ((GROUP_A, OPEN_ID), (GROUP_B, OTHER)):
+            await rig.reply(await _published(rig, _group(rig, "群里问一句", chat, sender)))
+            text = _everything(captured.turns[-1], rig.main)
+            assert marker not in text and operator_profile.HEADING not in text, (chat, sender)
+
+    _run(test, monkeypatch, tmp_path, stub_profile=False)
+
+
+# --- the resident limits once the profile routes the default Manager (live defaults: 2 per Manager, 6 machine-wide) ---
+
+def test_the_resident_limit_evicts_an_idle_group_session_never_main_and_the_evicted_one_resumes(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        monkeypatch.setattr(session_routing, "_max_resident", session_routing.DEFAULT_MAX_RESIDENT)
+        assert session_routing.DEFAULT_MAX_RESIDENT == 2 and session_routing.DEFAULT_MAX_RESIDENT_TOTAL == 6
+        await rig.reply(await _published(rig, _person(_lark("私聊问一句", DM_CHAT, OPEN_ID, group=False))))
+        await rig.reply(await _published(rig, _group(rig, "一", GROUP_A, OPEN_ID)))
+        a = _operator_group(rig, GROUP_A)
+        assert rig.main.started and a.claude.started
+        saved = a.claude.session_id
+        # A third session needs room: the idle operator group session goes; main stays resident.
+        await rig.reply(await _published(rig, _group(rig, "二", GROUP_B, OTHER)))
+        assert rig.main.started and not a.claude.started
+        assert (await manager_sessions.get("manager", a.key))["session_id"] == saved  # the transcript is kept
+        # Its next message resumes that same transcript instead of starting a new one.
+        starts = len(a.claude.starts)
+        await rig.reply(await _published(rig, _group(rig, "三", GROUP_A, OPEN_ID)))
+        assert len(a.claude.starts) == starts + 1
+        assert a.claude.starts[-1][a.claude.starts[-1].index("--resume") + 1] == saved
+        assert a.claude.started and rig.main.started
+
+    _run(test, monkeypatch, tmp_path)
+
+
+def test_main_is_admitted_while_group_sessions_are_busy_and_a_busy_operator_group_session_is_refused_not_evicted(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        from looper.agents.tiers import manager_routing
+
+        monkeypatch.setattr(session_routing, "_max_resident", session_routing.DEFAULT_MAX_RESIDENT)
+        monkeypatch.setattr(manager_routing, "RESIDENT_WAIT_SECONDS", 1.0)
+        # Two group sessions hold the whole cap and are mid-turn.
+        captured.hold_next = True
+        first = await _published(rig, _group(rig, "一", GROUP_A, OPEN_ID))
+        a = await _running(rig, GROUP_A)
+        captured.hold_next = True
+        second = await _published(rig, _group(rig, "二", GROUP_B, OTHER))
+        b = await _running(rig, GROUP_B)
+        # Main is admitted over the cap at once; nothing was evicted or stopped for it.
+        assert await rig.reply(await _published(rig, _person(_lark("私聊问一句", DM_CHAT, OPEN_ID, group=False)))) \
+            == "sess-main 回复 1"
+        assert a.claude.started and b.claude.started and a.claude.running.is_set() and b.claude.running.is_set()
+        # A third group turn cannot be given room while both are busy: it is refused as busy, nobody is evicted.
+        late = await _published(rig, _group(rig, "三", GROUP_C, OPEN_ID))
+        assert await rig.reply(late, timeout=30) == manager_routing.BUSY_REPLY
+        assert a.claude.started and b.claude.started and rig.main.started
+        for held in (a, b):
+            held.claude.release.set()
+        await rig.reply(first)
+        await rig.reply(second)
+
+    _run(test, monkeypatch, tmp_path)
