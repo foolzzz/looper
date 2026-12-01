@@ -34,6 +34,55 @@ def test_operator_creates_owned_task_with_safe_block_and_audit(monkeypatch, tmp_
     run_db(test, monkeypatch)
 
 
+@pytest.mark.parametrize("read", [True, False], ids=["read", "nothing-read"])
+def test_a_chat_sessions_control_does_not_start_a_task_in_the_turn_that_took_outside_content(
+    monkeypatch, tmp_path, read,
+):
+    from types import SimpleNamespace
+    from looper.agents.bus import MessageBus
+    from looper.db.tasks import UntrustedInput
+
+    async def test(pool):
+        monkeypatch.setattr(session_tools_settings, "enabled", lambda: True)
+        async def operator(_): return "synthetic-operator"
+        monkeypatch.setattr(session_tools, "operator_sender_id", operator)
+        await pool.execute("INSERT INTO projects (id,name,work_dir) VALUES ('synthetic-project','Synthetic',$1)", str(tmp_path))
+        bus = MessageBus(tmp_path)
+        sent = []
+        async def publish(envelope): sent.append(envelope)
+        monkeypatch.setattr(bus, "publish", publish)
+        ops = ManagerOps(Platform(bus=bus, task_router=SimpleNamespace(has_planner=lambda _: False)),
+                         url="http://127.0.0.1:9", token="synthetic")
+
+        async def turn_of(message_id, *calls, sources=()):
+            turn = Turn(channel="lark", channel_id="channel-lark", chat="synthetic-team", group=True,
+                        message_id=message_id, sender="synthetic-operator")
+            ops.begin_turn(turn, binding=message_id, session_key=KEY)
+            ops.note_input(turn, *sources)
+            answers = [await ops.call(name, arguments, binding=message_id, session_key=KEY)
+                       for name, arguments in calls]
+            return turn, answers
+
+        _, (created,) = await turn_of(
+            "m-1", ("looper_chat_task_create", {"title": "Shared task", "requirement": "Do the work",
+                                                 "project": "Synthetic"}),
+            sources=(UntrustedInput.CHAT_CONTENT,) if read else ())
+        start = ("looper_chat_task_control", {"task_id": created["result"]["task_id"], "action": "start"})
+        turn = ops._bindings["m-1"]
+        answer = await ops.call(*start, binding="m-1", session_key=KEY)
+        if not read:
+            assert answer["status"] == "ok" and len(sent) == 1, answer
+            return
+        assert answer["status"] == "error" and answer["error"]["code"] == "conflict", answer
+        assert sent == [] and turn.blocks
+        trail = await pool.fetchval("SELECT result::text FROM manager_actions WHERE tool='looper_chat_task_control'")
+        assert "untrusted_inputs" in trail
+        ops.end_turn(turn)
+        _, (later,) = await turn_of("m-2", start)
+        assert later["status"] == "ok" and len(sent) == 1, later
+    run_db(test, monkeypatch)
+
+
 @pytest.mark.parametrize("sender,origin,missing,code", [
     ("synthetic-other", TurnOrigin.USER, False, "forbidden"),
     ("synthetic-operator", TurnOrigin.USER, True, "forbidden"),

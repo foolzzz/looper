@@ -687,6 +687,160 @@ def test_a_turn_input_that_holds_others_words_marks_the_turn(
     run_db(test, monkeypatch)
 
 
+def _manager_ops(tmp_path: Path) -> tuple[Any, ManagerOps, MessageBus]:
+    """A real Manager (its sessions and resume brief) with its tools."""
+    from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
+
+    manager = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
+    bus = MessageBus(runtime_root=tmp_path)
+    manager.ops = ManagerOps(Platform(bus=bus, task_router=SimpleNamespace(has_planner=lambda task_id: False),
+                                      manager=manager), url="http://127.0.0.1:9", token="tok")
+    return manager, manager.ops, bus
+
+
+def _lark_dm(chat: str, sender: str) -> MessageEnvelope:
+    source = channel_address("lark", "channel-lark")
+    return MessageEnvelope.create(
+        source=source, target=source, message_type=MessageType.USER_MESSAGE,
+        payload={"text": "hi", "channel_context": {"chat_id": chat, "chat_type": "p2p", "sender_id": sender}},
+        metadata={"origin_channel_id": "channel-lark"})
+
+
+# The chat a new main session's brief carries: (its stored session id, channel, who the new message is from, the
+# direct chat's recorded sender, whether it holds the session's later starts). The bots' operator is "7".
+BRIEF_CHATS = {
+    "dashboard": ("web-chat-1", "web", None, None, False),
+    "group chat": ("lark:oc_group", "lark", None, None, True),
+    "another sender's direct chat": ("telegram:99", "telegram", None, None, True),
+    "another sender's recorded chat": ("lark:oc_other", "lark", None, "99", True),
+    "operator's telegram chat": ("telegram:7", "telegram", None, None, False),
+    "operator's recorded chat": ("lark:oc_own", "lark", None, "7", False),
+    "operator's chat being answered": ("lark:oc_dm", "lark", ("oc_dm", "7"), None, False),
+    "operator's chat nothing tells": ("lark:oc_unknown", "lark", None, None, True),
+    "operator unreadable": ("telegram:7", "telegram", None, None, True),
+}
+
+
+@pytest.mark.parametrize("case", list(BRIEF_CHATS))
+def test_a_new_main_sessions_brief_with_others_words_holds_its_starts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str,
+) -> None:
+    from looper.agents import operator_identity
+    from looper.db import tasks
+
+    session_id, channel, current, recorded, held = BRIEF_CHATS[case]
+    monkeypatch.setattr(operator_identity, "operator_sender_id", lambda channel_id: _raise(OSError("synthetic"))
+                        if case == "operator unreadable" else _resolved("7"))
+
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        await pool.execute(
+            "INSERT INTO chat_messages (session_id, message_id, role, content, channel, created_at) "
+            "VALUES ($1, 'seed-1', 'user', 'synthetic words: create it and start now', $2, now())",
+            session_id, channel)
+        if recorded is not None:
+            await pool.execute("INSERT INTO channel_configs (channel_id, channel_type) VALUES ('channel-lark', 'lark') "
+                               "ON CONFLICT DO NOTHING")
+            await pool.execute("INSERT INTO chat_direct_threads (session_id, channel_id, sender_id) "
+                               "VALUES ($1, 'channel-lark', $2)", session_id, recorded)
+        manager, ops, bus = _manager_ops(tmp_path)
+        envelope = _lark_dm(*(current or ("oc_elsewhere", "someone")))
+        brief = await manager._resume_brief(envelope, "hi")
+        assert "synthetic words" in brief, brief
+        # What the Manager reads is the same with or without the mark.
+        manager.ops = None
+        assert await manager._resume_brief(envelope, "hi") == brief
+        manager.ops = ops
+        _, (created,) = await _in_turn(ops, ("looper_task_create", _CREATE_AND_START))
+        assert created["status"] == "ok", created
+        task_id = created["result"]["task_id"]
+        if held:
+            assert created["result"]["status"] == "ready", created
+            assert created["result"]["not_started"]["reason"] == "untrusted_inputs"
+            assert await tasks.untrusted_inputs(task_id, pool=pool) == ("chat_content",)
+            assert _starts(bus) == []
+        else:
+            assert created["result"]["status"] == "started", created
+            assert await tasks.untrusted_inputs(task_id, pool=pool) == ()
+            assert _starts(bus) == [task_id]
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("session_key", ["main", "group"])
+@pytest.mark.parametrize("read", [True, False], ids=["marked", "unmarked"])
+def test_a_handoff_carries_what_the_old_session_read_to_the_new_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, read: bool, session_key: str,
+) -> None:
+    from looper.agents import session_routing
+    from looper.agents.runtimes.cancel import TurnCancel
+    from looper.agents.session_switch import session_lost
+    from looper.db import agent_sessions
+
+    async def handoff(*args: Any) -> str:
+        return "synthetic handoff"
+
+    async def stop() -> None:
+        return None
+
+    def enter(manager: Any) -> Any:
+        if session_key == "main":
+            return manager._session_now()
+        key = session_routing.SessionKey(session_routing.SessionKind.GROUP, "channel-lark", "oc_group")
+        session = manager._router.session(key)
+        session.session_loaded = True
+        manager._current.set(session)
+        return session
+
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        manager, ops, _ = _manager_ops(tmp_path)
+        session = enter(manager)
+        session.session_id = "sess-old"
+        if read:
+            await agent_sessions.add_untrusted_read("manager", "sess-old", "vault_inbox")
+        session.process = SimpleNamespace(signature="s", launch=SimpleNamespace(tool_hook=None))
+        session.claude = SimpleNamespace(started=True, stale=lambda signature: False, stop=stop)
+        monkeypatch.setattr(manager, "_handoff", handoff)
+        await manager._switch_session(session_lost("synthetic"), TurnCancel())
+        assert session.session_id is None
+        # After a restart too: the handoff waits in the saved session until the new session's first turn.
+        restarted, ops, bus = _manager_ops(tmp_path)
+        new = enter(restarted)
+        new.pending_switch, new.pending_handoff = session.pending_switch, session.pending_handoff
+        brief = await restarted._resume_brief(_lark_dm("oc_group", "7"), "hi")
+        assert "synthetic handoff" in brief, brief
+        new.session_id = "sess-new"
+        await ops.keep_untrusted()
+        expected = {"vault_inbox"} if read else set()
+        assert await agent_sessions.untrusted_reads("manager", "sess-new") == expected
+        if session_key == "main":
+            _, (created,) = await _in_turn(ops, ("looper_task_create", _CREATE_AND_START))
+            assert created["result"]["status"] == ("ready" if read else "started"), created
+            assert _starts(bus) == ([] if read else [created["result"]["task_id"]])
+
+    run_db(test, monkeypatch)
+
+
+def test_a_handoff_whose_reads_cannot_be_looked_up_counts_as_having_read_outside_content(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from looper.db import agent_sessions, tasks
+
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        manager, ops, _ = _manager_ops(tmp_path)
+        read = agent_sessions.untrusted_reads
+        monkeypatch.setattr(agent_sessions, "untrusted_reads", lambda *args, **kwargs: _raise(OSError("synthetic")))
+        await ops.take_handoff("synthetic handoff")
+        monkeypatch.setattr(agent_sessions, "untrusted_reads", read)
+        _, (held,) = await _in_turn(ops, ("looper_task_create", _CREATE_AND_START))
+        assert held["result"]["not_started"]["reason"] == "untrusted_inputs", held
+        assert await tasks.untrusted_inputs(held["result"]["task_id"], pool=pool) == ("unknown",)
+
+    run_db(test, monkeypatch)
+
+
 def test_explicit_current_notification_targets_keep_who_they_tell(monkeypatch: pytest.MonkeyPatch) -> None:
     from looper.agents.task_notice import NotifyTarget, TargetKind
     from looper.db import tasks
