@@ -14,6 +14,7 @@ from ..agents.memory_lessons_model import LessonSettings, overwrite_allowed
 from ..agents.memory_model import Action, Actor, Kind, SourceClass, State, Via, fingerprint, format_id
 from .memory import _event, _in_transaction
 from .memory_lessons import transition_lesson
+from .tasks import UNTRUSTED_SOURCES
 
 FAILURES = frozenset({"timeout", "execution", "parse", "lease_expired", "input", "configuration", "unavailable", "apply", "runtime", "rate_limited", "budget", "refused", "blocked"})
 _TERMINAL = ("completed", "failed")
@@ -225,7 +226,7 @@ async def load_input(conn, run, *, now: datetime, settings: LessonSettings) -> d
 
 async def _trust(conn, task) -> SourceClass:
     inputs = task["untrusted_inputs"]
-    if not isinstance(inputs, (list, tuple)) or any(value not in ("leads", "intent") for value in inputs):
+    if not isinstance(inputs, (list, tuple)) or any(value not in (*UNTRUSTED_SOURCES, "intent") for value in inputs):
         raise ValueError("invalid retrospective task provenance")
     external = bool(inputs) or await conn.fetchval("SELECT EXISTS(SELECT 1 FROM intents WHERE task_id=$1)", task["id"])
     return SourceClass.EXTERNAL if external else SourceClass.AGENT
