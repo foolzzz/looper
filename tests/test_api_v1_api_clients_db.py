@@ -74,7 +74,7 @@ async def _api(tmp_path, *, identity="token"):
             headers = link_session(server)
         elif identity == "session":
             record = operator_auth.load_password(tmp_path)
-            session = server._sessions.create(record.user, record.hash)
+            session = server._sessions.create(record.hash)
             headers = {"Cookie": f"{server._session_cookie_name()}={session}"}
 
         async def call(action, body=None):

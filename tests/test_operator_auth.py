@@ -291,7 +291,9 @@ def test_a_sign_in_link_stops_working(tmp_path: Path, transport: str, kind: str)
             elif kind in ("unknown", "token"):
                 path = "/login?code=" + {"unknown": "x" * 43, "token": TOKEN}[kind]
             elif kind == "password_set":
-                server._revoke_sign_ins()
+                status, _, answer = await _send(server, "POST /api/v1/auth/set_password",
+                                                {"Authorization": f"Bearer {TOKEN}"}, json.dumps({"password": PASSWORD}))
+                assert status == 200, answer
             else:
                 server._sign_in_codes = operator_auth.SignInCodes()
             status, headers, body = await _send(server, f"GET {path}", NAVIGATE)
