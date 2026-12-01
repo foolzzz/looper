@@ -243,6 +243,7 @@ ManagerOps.call / 客户端工具 / PlannerOps.call:
 
 - **会话的标记：** `looper_leads_search` 在 Manager 的某次会话里返回了至少一条线索时，代码把这次会话记下来（`agent_sessions.leads_session_id` 等于当时的 `session_id`）。会话不变（包括带 `--resume` 的重启），标记就一直在；开新会话（新会话、重新开始、换 Profile 后的新会话）后自然失效。只看工具结果里有没有线索，不看文字。
 - **任务的标记：** 带标记的会话里，Manager 把内容放进任务的写调用（`looper_task_create`、`looper_task_instruct`、`looper_task_gate_reply`、改需求的 `looper_task_update`）给任务加上 `leads`（`tasks.untrusted_inputs`）。由意图「建」出来的任务加上 `intent`（意图的背景就是从消息整理的）。标记只加不减。
+- **更多来源（实现时扩充）：** 同样的标记现在覆盖其他来自别处的内容：知识库 `inbox/` 笔记（`vault_inbox`）、会话搜索结果（`chat_history`）、别人的消息、引用、附件和群消息（`chat_content`）、Looper 用别人写的内容拼出的回合（`records`）；会话状态读不出时记 `unknown`。按会话和来源存在 `manager_untrusted_reads`。
 - **效果：** 审查打开时，带标记的任务里，每个 Worker、Reviewer 运行都带钩子：它们的 Shell 调用和 `external` 级调用都审查。分类器收到的 `turn.who` 是任务的来源（第 5.2 节），`context` 里带上任务里来自线索或意图的那几段（套围栏）。Planner 本来只读、没有 Shell，不变。
 - **Reviewer：** 维护者的答复说的是 Worker；Reviewer 也有完全权限和 Shell，同一条路（线索 → 任务 → Reviewer 往外发）一样存在，所以本文一并覆盖。最终评审如果不同意，去掉 Reviewer 只改一处。
 - **没有拦截点时（D13）：** 派发前检查这次运行的 Profile 的运行时有没有 `tool_hook`。没有就不启动：这次尝试记为失败，`failure` 是 `review_unsupported_runtime`，理由写明「这个任务用过线索，审查打开时它的 Worker 要跑在有拦截点的运行时上」；Planner 照常在 [DECISION] 回合里决定（用 `looper_task_profile_set` 换一个 Profile 再试、改计划或失败），操作者收到一条通知。不静默改用别的 Profile：选哪个 Profile 仍然是 Planner 和项目设置的事。
