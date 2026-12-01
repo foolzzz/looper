@@ -172,6 +172,8 @@ def test_startup_session_sweep_keeps_loop_responsive(tmp_path, monkeypatch):
     async def run(pool):
         directory = room.run_session_dir(tmp_path, "codex", "ended-task", "run").parent
         directory.mkdir(parents=True)
+        (directory / "body").write_text("session")
+        pending = directory.parent / room.RUN_SESSION_PENDING_DELETE / directory.name
         ticking = True
         ticker = None
         observed: dict = {}
@@ -189,8 +191,10 @@ def test_startup_session_sweep_keeps_loop_responsive(tmp_path, monkeypatch):
             with original_measure(startup, key):
                 yield
             if key == "run_sessions":
-                # The keep-set query ends here. Deletion is later, after HTTP listens.
-                observed["left_in_place"] = directory.exists()
+                # The rename ends here. Deletion of the pending copy is later, after HTTP listens.
+                observed["staged"] = (
+                    not directory.exists() and pending.is_dir()
+                    and (pending / "body").read_text() == "session")
 
         original_remove = shutil.rmtree
         removed = []
@@ -199,7 +203,7 @@ def test_startup_session_sweep_keeps_loop_responsive(tmp_path, monkeypatch):
             target = Path(path)
             # Other startup cleanup (config imports) already runs on the loop.
             # Only the kept-session directory is the removal this test watches.
-            if target == directory or directory in target.parents:
+            if target == pending or pending in target.parents or target == directory or directory in target.parents:
                 removed.append(target)
                 _block_until_the_loop_ticks(target)
             return original_remove(path, *args, **kwargs)
@@ -212,9 +216,10 @@ def test_startup_session_sweep_keeps_loop_responsive(tmp_path, monkeypatch):
 
         async def scheduler_reached(_scheduler):
             deadline = asyncio.get_running_loop().time() + 5
-            while directory.exists() and asyncio.get_running_loop().time() < deadline:
+            while pending.exists() and asyncio.get_running_loop().time() < deadline:
                 await asyncio.sleep(0.05)
-            assert observed.get("left_in_place") is True
+            assert observed.get("staged") is True
+            assert not pending.exists()
             assert not directory.exists()
             assert observed["listener"].is_serving()
             assert not _STALLED, f"the event loop did not run while removing {_STALLED}"
@@ -254,8 +259,9 @@ def test_startup_session_sweep_keeps_loop_responsive(tmp_path, monkeypatch):
             ticking = False
             if ticker is not None:
                 await ticker
-        assert directory in removed
+        assert pending in removed
         assert not directory.exists()
+        assert not pending.exists()
         assert not _STALLED, f"the event loop did not run while removing {_STALLED}"
 
     run_db(run, monkeypatch, timeout=45)

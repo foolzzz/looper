@@ -989,16 +989,25 @@ async def _run_agent_system_watched(
         with startup.measure("reclaim_unused"):
             from .read_only_copies import reclaim_unused
             await reclaim_unused(runtime_root)
-        # The sessions the agent room's runs kept (Codex, OMP) of tasks gone or ended over a week ago.
-        # Only the keep set is resolved here. Deletion starts after HTTP is listening.
+        # Kept run sessions of tasks that are gone or ended over a week ago.
+        # Resolve the keep set and rename expired directories aside before HTTP
+        # listens and before any task can be created or resumed. Only that rename
+        # is in the run_sessions timing. Deletion of the renamed directories
+        # starts after listening. A failure to read the keep set moves nothing
+        # and deletes nothing.
         keep_sessions = None
         with startup.measure("run_sessions"):
-            from .room import RUN_SESSIONS_KEPT_DAYS
+            from .room import RUN_SESSIONS_KEPT_DAYS, stage_expired_run_sessions
             try:
                 from ..db import room as db_room
                 keep_sessions = await db_room.tasks_keeping_sessions(days=RUN_SESSIONS_KEPT_DAYS)
             except Exception:
                 logger.warning("could not remove the kept sessions of ended tasks", exc_info=True)
+            else:
+                try:
+                    await asyncio.to_thread(stage_expired_run_sessions, runtime_root, keep_sessions)
+                except Exception:
+                    logger.warning("could not move expired run sessions aside", exc_info=True)
 
         logger.info("database initialised")
 
@@ -1248,7 +1257,7 @@ async def _run_agent_system_watched(
         logger.info("startup steps: %s", startup.finish())
         if keep_sessions is not None:
             from .room import start_run_session_sweep
-            start_run_session_sweep(runtime_root, keep_sessions)
+            start_run_session_sweep(runtime_root)
         advisory_checks = asyncio.create_task(_advisory_startup_checks(
             checks, database_check, claude_bin=claude_bin, lark_enabled=lark_enabled,
             projects_root=ops.projects_root), name="advisory-startup-checks")
