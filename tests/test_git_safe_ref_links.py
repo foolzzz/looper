@@ -555,7 +555,7 @@ def _place_layout(repo: Path, place: str, how: str) -> None:
     outside = repo.parent / "outside"
     outside.mkdir(exist_ok=True)
     target = outside / f"{MARKER}-{path.name}"
-    content = path.read_bytes() if path.exists() else (plain(repo, "rev-parse", "HEAD") + "\n").encode()
+    content = path.read_bytes() if path.is_file() else (plain(repo, "rev-parse", "HEAD") + "\n").encode()
     path.parent.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(path) if path.is_dir() else path.unlink(missing_ok=True)
     if how.startswith("refs/"):
