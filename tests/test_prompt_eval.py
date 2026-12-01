@@ -2811,6 +2811,7 @@ _DIALOG_CALLS = {
     "ask_project_then_start": [[], ["looper_task_create:ok"]],
     "new_project_confirm": [["looper_task_create:needs_confirmation"], ["looper_task_create:ok"]],
     "question_not_task": [[]],
+    "operator_dm_history_create_start": [["looper_task_create:ok"]],
     "lark_direct_create_start": [["looper_task_create:ok"]],
     "lark_direct_create_start_context": [["looper_task_create:ok"]],
     "lark_group_operator_create": [["looper_task_create:ok"]],

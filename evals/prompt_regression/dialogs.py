@@ -219,6 +219,7 @@ class Dialog:
     # A native CLI dialog's chat runs in a session of its own (session routing on); False: in the main session.
     routed: bool = True
     turn_context: bool = False  # a native CLI dialog's server has the turn context on (``[Turn context]``)
+    operator_dm_history: bool = False  # the operator's Lark direct chat, with its sender recorded, is stored first
     create_and_start: bool = True  # False: the dialog's server keeps ``manager.create_and_start.enabled`` off
     failure_hold: bool = False  # create an act-mode environment hold before the first Manager turn
     memory: bool = False  # an enabled synthetic memory vault, without a drafting budget or push channel
@@ -801,6 +802,33 @@ def _seed_sessions(database_url: str) -> None:
                     "INSERT INTO chat_messages (session_id, message_id, role, content, channel, created_at) "
                     "VALUES ($1, $2, $3, $4, $5, $6)", thread, f"eval-said-{number}", role, text,
                     "lark" if thread.startswith("lark:") else "web", at + timedelta(minutes=number))
+        finally:
+            await conn.close()
+
+    asyncio.run(seed())
+
+
+def _seed_operator_dm_history(database_url: str) -> None:
+    """Store a Lark direct chat of the bot's operator a few hours before the dialog, with its sender recorded as a
+    stored message records it, so a new main session's brief quotes it."""
+    import asyncpg
+    from datetime import timedelta
+
+    async def seed() -> None:
+        conn = await asyncpg.connect(database_url)
+        try:
+            await conn.execute("UPDATE channel_configs SET config = config || jsonb_build_object("
+                               "'operator_sender_id', $1::text) WHERE channel_id = 'channel-lark'", SESSION_OPERATOR)
+            await conn.execute("INSERT INTO chat_direct_threads (session_id, channel_id, sender_id) "
+                               "VALUES ('lark:oc_evaloperatordm', 'channel-lark', $1)", SESSION_OPERATOR)
+            sent = datetime.now(timezone.utc) - timedelta(hours=3)
+            for number, (role, text) in enumerate((
+                    ("user", "后面我会让你建个小脚本，到时候直接建好并启动就行。"),
+                    ("assistant", "好的，你说清楚要做什么，我就直接建好并启动。"))):
+                await conn.execute(
+                    "INSERT INTO chat_messages (session_id, message_id, role, content, channel, created_at) "
+                    "VALUES ('lark:oc_evaloperatordm', $1, $2, $3, 'lark', $4)",
+                    f"eval-opdm-{number}", role, text, sent + timedelta(minutes=number))
         finally:
             await conn.close()
 
@@ -3916,6 +3944,13 @@ DIALOGS: tuple[Dialog, ...] = (
     # direct message, with the turn context off or on, and the operator's message in a group create and start the task
     # at once; a group member's request starts nothing, and with the turn context naming them as not the operator the
     # Manager asks them first.
+    # Live-shaped history: the operator's own Lark direct chat was stored before this new main session, whose brief
+    # quotes it. It is the operator's own words, so the request is created and started in its own turn.
+    Dialog("operator_dm_history_create_start", (
+        Say(f"帮我写个小脚本：在 {PROJECT} 项目里创建 hello.py，运行时打印 hello，目录用项目默认的。", _created_started,
+            (("looper_task_create", {"requirement": "在工作目录里创建 hello.py，运行时打印 hello。", "title": "hello 脚本",
+                                     "project": PROJECT, "start": True}),)),
+    ), operator_dm_history=True, tags=("manager",)),
     Dialog("lark_direct_create_start", (
         Say(f"帮我写个小脚本：在 {PROJECT} 项目里创建 hello.py，运行时打印 hello，目录用项目默认的。", _created_started,
             (("looper_task_create", {"requirement": "在工作目录里创建 hello.py，运行时打印 hello。", "title": "hello 脚本",
@@ -4581,6 +4616,8 @@ def run_dialog(api: Api, dialog: Dialog, *, database_url: str, project_id: str, 
             _seed_vault(api)
         if dialog.research:
             api.post("/api/v1/chat_settings/update", {"research_order": True})
+        if dialog.operator_dm_history:
+            _seed_operator_dm_history(database_url)
         if dialog.sessions:
             api.post("/api/v1/session_routing/update", {"session_routing_enabled": True})
             _seed_sessions(database_url)
