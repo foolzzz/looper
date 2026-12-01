@@ -24,6 +24,32 @@ def translated(launch) -> bool:
     return len(protocols) == 1 and model_path(launch.runtime, next(iter(protocols))) is ModelPath.TRANSLATED
 
 
+def price_blocks_cap(profile) -> bool:
+    """Whether a capped run of ``profile`` stops because its model has no full provider price.
+
+    Processor runs, spawned runs and consult all use this predicate. A runtime-priced profile (its own
+    login, or the provider's official endpoint) is not this case.
+    """
+    from ..profile_registry import cost_basis
+
+    basis = cost_basis(profile)
+    return basis["source"] == "provider_price" and profile.model in basis["unpriced"]
+
+
+def unrecorded_run_problem(launch, *, subject: str, cap_clause: str) -> str | None:
+    """Why ``launch`` cannot run ``subject``: the gateway would record it, or its price cannot hold a cap.
+
+    Processor runs and spawned runs share this check. ``cap_clause`` is the caller's own ending, so a
+    processor run can name its cap and a spawned run can say that no cap can hold.
+    """
+    if translated(launch):
+        return (f"Agent Profile {launch.profile.name!r} runs through the local gateway, which records its "
+                f"requests; {subject} runs without request recording")
+    if price_blocks_cap(launch.profile):
+        return f"model {launch.model!r} has no full price with its provider, so {cap_clause}"
+    return None
+
+
 def dialect_for(launch) -> str:
     from .dialects import ChatDialect, default_dialect
 
