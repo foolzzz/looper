@@ -20,6 +20,7 @@ from tests.test_api_v1_project_role_templates_db import _api
 from tests.test_ops_tasks_db import _Chat
 from tests.test_step_workspaces_db import _workspace
 from tests.test_task_workspaces_db import _repo, git
+from looper.agents.task_provenance import DIRECT
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 SOURCE = channel_address("web")
@@ -44,7 +45,7 @@ async def _task(pool, project, task_id, status="completed", *, manager_id="manag
 async def _schedule(pool, project, *, manager_id="manager", task_id=None):
     made = await schedules.create_schedule(project["id"], {
         "name": f"Every minute {manager_id}", "cron": "* * * * *", "timezone": "UTC", "requirement": "Read reports",
-        "work_dir": "/example", "manager_id": manager_id, "gate_command": "echo example"})
+        "work_dir": "/example", "manager_id": manager_id, "gate_command": "echo example"}, provenance=DIRECT)
     sid = made["schedule"]["schedule_id"]
     now = datetime.now(timezone.utc)
     await db_schedules.insert_run(pool, schedule_id=sid, scheduled_for=now, trigger="manual", status="completed",
@@ -260,7 +261,7 @@ def test_project_delete_blocks_every_schedule_start_before_removing_its_first_sc
             "name": "Later due during deletion", "cron": "*/5 * * * *", "timezone": "UTC",
             "requirement": "Read reports", "overlap": "queue",
             "gate_command": "example" if trigger == "gate" else None,
-        }))["schedule"]["schedule_id"]
+        }, provenance=DIRECT))["schedule"]["schedule_id"]
         gate_started, gate_release = asyncio.Event(), asyncio.Event()
 
         async def gate(*args, **kwargs):
@@ -289,7 +290,7 @@ def test_project_delete_blocks_every_schedule_start_before_removing_its_first_sc
         control = await db_projects.create_project(name="Control", work_dir=str(tmp_path), pool=pool)
         control_sid = (await schedules.create_schedule(control["id"], {
             "name": "Control", "cron": "*/5 * * * *", "timezone": "UTC", "requirement": "Read control",
-        }))["schedule"]["schedule_id"]
+        }, provenance=DIRECT))["schedule"]["schedule_id"]
         await pool.execute("UPDATE schedules SET enabled = true, next_fire_at = $2 WHERE id = $1", control_sid, now)
         delete_schedule = schedules.delete_schedule
         checked = False
@@ -335,7 +336,7 @@ def test_project_delete_drains_inflight_firing_before_schedule_or_task_cleanup(m
         project = await db_projects.create_project(name="Example", work_dir=str(tmp_path), pool=pool)
         sid = (await schedules.create_schedule(project["id"], {
             "name": "In flight", "cron": "*/5 * * * *", "timezone": "UTC", "requirement": "Read reports",
-        }))["schedule"]["schedule_id"]
+        }, provenance=DIRECT))["schedule"]["schedule_id"]
         bus = Bus()
         scheduler = Scheduler(bus=bus)
         entered, release, checked = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -398,7 +399,7 @@ def test_project_delete_waits_for_router_start_to_finish(monkeypatch, tmp_path, 
                                                    execution={"task_workspaces": "worktree"}, pool=pool)
         sid = (await schedules.create_schedule(project["id"], {
             "name": "Starting", "cron": "*/5 * * * *", "timezone": "UTC", "requirement": "Read reports",
-        }))["schedule"]["schedule_id"]
+        }, provenance=DIRECT))["schedule"]["schedule_id"]
         bus, router = MessageBus(runtime_root=tmp_path), TaskRouter(runtime_root=tmp_path)
         scheduler = Scheduler(bus=bus)
         monkeypatch.setattr(PlannerAgent, "start", AsyncMock())
@@ -473,7 +474,7 @@ def test_start_racing_task_cleanup_preserves_worktree_until_stopped(monkeypatch,
                                                    execution={"task_workspaces": "worktree"}, pool=pool)
         sid = (await schedules.create_schedule(project["id"], {
             "name": "Queued start", "cron": "*/5 * * * *", "timezone": "UTC", "requirement": "Read reports",
-        }))["schedule"]["schedule_id"]
+        }, provenance=DIRECT))["schedule"]["schedule_id"]
         bus, router = MessageBus(runtime_root=tmp_path), TaskRouter(runtime_root=tmp_path)
         scheduler = Scheduler(bus=bus)
         monkeypatch.setattr(PlannerAgent, "start", AsyncMock())
@@ -640,7 +641,7 @@ def test_failed_or_cancelled_project_delete_releases_its_schedule_barrier(monkey
         project = await db_projects.create_project(name="Example", work_dir=str(tmp_path), pool=pool)
         sid = (await schedules.create_schedule(project["id"], {
             "name": "Retryable", "cron": "*/5 * * * *", "timezone": "UTC", "requirement": "Read reports",
-        }))["schedule"]["schedule_id"]
+        }, provenance=DIRECT))["schedule"]["schedule_id"]
         bus = Bus()
         scheduler = Scheduler(bus=bus)
         entered, release = asyncio.Event(), asyncio.Event()
@@ -682,7 +683,7 @@ def test_start_retry_with_a_snapshot_from_before_project_deletion_starts_nothing
         project = await db_projects.create_project(name="Example", work_dir=str(tmp_path), pool=pool)
         sid = (await schedules.create_schedule(project["id"], {
             "name": "Recovery", "cron": "*/5 * * * *", "timezone": "UTC", "requirement": "Read reports",
-        }))["schedule"]["schedule_id"]
+        }, provenance=DIRECT))["schedule"]["schedule_id"]
         bus = Bus()
         scheduler = Scheduler(bus=bus)
         try:
@@ -979,8 +980,8 @@ def test_scoped_manager_refuses_a_directory_change_that_moves_another_managers_c
         await _task(pool, project, "task-own", manager_id=REVIEW)
         made = await schedules.create_schedule(project["id"], {
             "name": "pull", "cron": "0 * * * *", "timezone": "UTC", "kind": "command", "command": "git pull",
-            "requirement": "", "manager_id": REVIEW if owner == "own" else "manager"})
-        await schedules.update_schedule(made["schedule"]["schedule_id"], {"enabled": True})
+            "requirement": "", "manager_id": REVIEW if owner == "own" else "manager"}, provenance=DIRECT)
+        await schedules.update_schedule(made["schedule"]["schedule_id"], {"enabled": True}, provenance=DIRECT)
         (answer,) = await chat.say("改默认目录", ("looper_projects", {
             "action": "update", "project": "Example", "work_dir": "/srv/b"}))
         if owner == "own":

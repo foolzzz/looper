@@ -45,7 +45,7 @@ from ..db import message_stream as db_message_stream, projects as db_projects, s
 from ..db import subscriptions as db_subs
 from ..db import chat_bindings as db_chat_bindings
 from . import cron, schedule_throttle, subscriptions
-from .task_provenance import DIRECT, Provenance, marks
+from .task_provenance import Provenance, marks
 from .agent_settings import CONCURRENCY_MAX, TASK_LIMIT_ROLES, budget_usd
 from .channels.allowlist import SENDER_ID_FORMATS, sender_ids
 from .message import builtin_channel_id
@@ -799,9 +799,9 @@ async def check_private_target(sub: Mapping[str, Any], channel: str | None, chat
         raise RequestError(HTTP_400, str(exc)) from None
 
 
-async def create_schedule(project_id: str, data: dict[str, Any], *, created_via: str = "dashboard",
-                          now: datetime | None = None, runtime_root: Path | None = None,
-                          provenance: Provenance = DIRECT) -> dict[str, Any]:
+async def create_schedule(project_id: str, data: dict[str, Any], *, provenance: Provenance,
+                          created_via: str = "dashboard", now: datetime | None = None,
+                          runtime_root: Path | None = None) -> dict[str, Any]:
     await _existing_project(project_id)
     stream = await _stream_fields(data, update=False)
     data = {key: value for key, value in data.items() if key != "subscription"}
@@ -997,9 +997,9 @@ async def get_schedule(schedule_id: str, *, runtime_root: Path | None = None) ->
     return await _schedule_answer(schedule_id, runtime_root=runtime_root)
 
 
-async def update_schedule(schedule_id: str, data: dict[str, Any], *, now: datetime | None = None,
-                          runtime_root: Path | None = None, expected_version: str | None = None,
-                          confirm_version: str | None = None, provenance: Provenance = DIRECT) -> dict[str, Any]:
+async def update_schedule(schedule_id: str, data: dict[str, Any], *, provenance: Provenance,
+                          now: datetime | None = None, runtime_root: Path | None = None,
+                          expected_version: str | None = None, confirm_version: str | None = None) -> dict[str, Any]:
     """Change the fields given. Enabling sets the next fire time from now (nothing missed before runs), as does a
     new rule or zone on an enabled schedule; disabling clears it. A subscription's push target is confirmed by the
     operator: enabling it, or changing its target, rule or zone, clears the confirmation; a caller that has shown

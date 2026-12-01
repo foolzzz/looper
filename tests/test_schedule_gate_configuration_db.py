@@ -10,6 +10,7 @@ from looper.agents import schedules
 from looper.db import managers, role_templates, schedules as db_schedules, tasks
 from tests.db_support import DSN, until
 from tests.schedule_support import TELEGRAM_CHAT, allow_telegram, run_scheduled
+from looper.agents.task_provenance import DIRECT
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 PROFILE = "agent-claude-code-opus"
@@ -54,7 +55,7 @@ def test_presentation_edit_during_actual_gate_preserves_claim(monkeypatch, tmp_p
             await until(lambda: (tmp_path / "started").exists())
             if edit:
                 await schedules.update_schedule(sid, {"name": "Renamed", "notify": "never",
-                    "notify_target": {"channel": "telegram", "chat": TELEGRAM_CHAT}})
+                    "notify_target": {"channel": "telegram", "chat": TELEGRAM_CHAT}}, provenance=DIRECT)
         finally:
             await release(env, tmp_path)
         run = await db_schedules.get_run(rid)
@@ -83,7 +84,7 @@ def test_execution_edit_retains_snapshot_until_restored_and_carries_once(monkeyp
         try:
             await until(lambda: (tmp_path / "started").exists())
             assert (await db_schedules.get_run(rid))["execution_snapshot"]["settings"][field] == original[field]
-            await schedules.update_schedule(sid, {field: changed, **inputs})
+            await schedules.update_schedule(sid, {field: changed, **inputs}, provenance=DIRECT)
         finally:
             await release(env, tmp_path)
         [failed] = await env.runs(sid)
@@ -96,7 +97,7 @@ def test_execution_edit_retains_snapshot_until_restored_and_carries_once(monkeyp
         assert await env.pool.fetchval("SELECT count(*) FROM tasks") == 0
         # The current execution must not consume the retained input.
         assert (await fire(env, sid))["status"] == "skipped_gate"
-        await schedules.update_schedule(sid, {field: original[field], **inputs})
+        await schedules.update_schedule(sid, {field: original[field], **inputs}, provenance=DIRECT)
         carrying = await fire(env, sid)
         assert (carrying["status"], carrying["carried_from"]) == ("running", rid)
         assert "claimed-alert" in (await tasks.get_task(carrying["task_id"]))["requirement"]
@@ -142,7 +143,7 @@ def test_final_creation_comparison_preserves_input_and_rolls_back(monkeypatch, t
         await role_templates.put_template(env.project_id, "check", role, pool=env.pool)
         await managers.put_template(OWNER, "report", {"name": "Report", "role_templates": ["check"],
             "reviewer_profile_id": PROFILE})
-        await schedules.update_schedule(sid, {"task_limits": {"worker": 2}})
+        await schedules.update_schedule(sid, {"task_limits": {"worker": 2}}, provenance=DIRECT)
         entered, resume = asyncio.Event(), asyncio.Event()
         original = env.scheduler._create_task
 
@@ -196,7 +197,7 @@ def test_gate_edit_does_not_bypass_stop_or_owner_boundary(monkeypatch, tmp_path,
         try:
             await until(lambda: (tmp_path / "started").exists())
             if boundary == "disabled":
-                await schedules.update_schedule(sid, {"enabled": False})
+                await schedules.update_schedule(sid, {"enabled": False}, provenance=DIRECT)
             else:
                 await env.pool.execute("UPDATE managers SET enabled=false WHERE id=$1", OWNER)
         finally:

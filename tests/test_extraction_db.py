@@ -30,6 +30,7 @@ from tests.schedule_support import ScheduleEnv, run_scheduled
 from tests.subscription_support import SUBSCRIPTION as SUBSCRIPTION_FIELDS
 from tests.subscription_support import DM, GROUP, SOURCE, Poster, add, chat, lark_targets, minutes_ago, person, \
     processor_says, scheduler_with, source
+from looper.agents.task_provenance import DIRECT
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 UTC = timezone.utc
@@ -1116,7 +1117,8 @@ async def _backfill_setup(url: str, work_dir: str) -> None:
                             (40, {}), (3, {"sender": "cli_bot", "sender_kind": "app"})]:
             await add(pool, "history", sent_at=now - timedelta(days=days), **extra)
         project = await projects.create_project(name="calc", work_dir=work_dir, pool=pool)
-        await schedules.create_schedule(project["id"], subscriptions.preset("leads", source_id=SOURCE, zone_name=ZONE))
+        await schedules.create_schedule(project["id"], subscriptions.preset("leads", source_id=SOURCE, zone_name=ZONE),
+            provenance=DIRECT)
         # One event after the subscription started: not part of the backfill.
         await add(pool, "after", sent_at=now)
     finally:
@@ -1246,7 +1248,7 @@ async def _retry_setup(url, work_dir, chats=("oc_a", "oc_b", "oc_a"), *, split=F
         project = await projects.create_project(name="retry", work_dir=work_dir, pool=pool)
         fields = subscriptions.preset("leads", source_id=SOURCE, zone_name=ZONE)
         fields["subscription"]["exclude_chats"] = ["oc_left"]
-        schedule = await schedules.create_schedule(project["id"], fields)
+        schedule = await schedules.create_schedule(project["id"], fields, provenance=DIRECT)
         sid = schedule["schedule"]["schedule_id"]
         end = await committed(pool)
         windows = [{"from_seq": seqs[i - 1] if i else 0, "to_seq": seq, "events": 1,

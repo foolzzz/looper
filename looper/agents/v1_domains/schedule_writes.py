@@ -13,6 +13,7 @@ from ..ops.config import answered
 from ..ops.schedules import CommandEdit, _command_edit, _raises_a_cap, _shown
 from ..ops.service import _plain
 from ..schedule_templates import MissingDirectory, effective_schedule
+from ..task_provenance import DIRECT
 from .schedule_reads import SCHEDULE, RUN, LISTED_SCHEDULE, LISTED_RUN, _enum, _nullable
 
 ORDER = 12
@@ -355,12 +356,13 @@ async def run(server, operation, arguments, principal, headers):
     action = operation.operation_id.removeprefix("schedule_admin.")
     if action == "create":
         result = await answered(schedules.create_schedule(arguments["project_id"], arguments["fields"],
-                                                          runtime_root=server._runtime_root))
+                                                          runtime_root=server._runtime_root, provenance=DIRECT))
     elif action == "update":
         result = await answered(schedules.update_schedule(arguments["schedule_id"], arguments["fields"],
                                                           runtime_root=server._runtime_root,
                                                           expected_version=arguments.get("_schedule_version"),
-                                                          confirm_version=arguments.get("_confirm_version")))
+                                                          confirm_version=arguments.get("_confirm_version"),
+                                                          provenance=DIRECT))
     elif action == "confirm_target":
         version = arguments.get("config_version") or arguments.get("_config_version")
         if not version:
