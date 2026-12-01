@@ -41,8 +41,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import subprocess
+import threading
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -1327,8 +1330,22 @@ def _commit_exists(work_dir: str | None, commit: str) -> bool | None:
 # ``session_dir``); Claude Code keeps every run's session in its own place.
 SESSION_KEEPING_RUNTIMES = ("codex", "omp", "dsh", "pi")
 RUN_SESSIONS = "run-sessions"
-# How long the kept sessions of a task that ended stay (the server's start removes older ones).
+# How long the kept sessions of a task that ended stay. Startup resolves the keep
+# set and renames every other task directory aside before HTTP listens.
 RUN_SESSIONS_KEPT_DAYS = 7
+# Reserved directory under each run-sessions parent. Not a task id. The sweep
+# deletes real directories inside it and never a live task path.
+RUN_SESSION_PENDING_DELETE = ".pending-delete"
+# Shutdown does not wait for the sweep. The worker is a daemon thread, so the
+# event loop's default-executor join does not wait either. Cancel is checked
+# between task directories: the directory already in rmtree may finish, and no
+# later directory starts. The process still exits at the server's 15s shutdown
+# deadline if the rest of shutdown overruns.
+RUN_SESSION_SWEEP_SHUTDOWN_JOIN_SEC = 0.0
+_sweep_guard = threading.Lock()
+_sweep_thread: threading.Thread | None = None
+_sweep_cancel = threading.Event()
+_sweep_files = 0
 
 
 def run_session_dir(runtime_root: Path, runtime_type: str, task_id: str, run: str) -> Path | None:
@@ -1349,22 +1366,174 @@ def remove_run_sessions(runtime_root: Path, task_id: str) -> None:
             shutil.rmtree(directory, ignore_errors=True)
 
 
-def sweep_run_sessions(runtime_root: Path, keep: Iterable[str]) -> list[Path]:
-    """Delete the kept sessions of every task not in ``keep``; the directories removed."""
+def _session_files(directory: Path) -> int:
+    """Files under ``directory``, not following links."""
+    total = 0
+    for _path, _dirs, names in os.walk(directory, followlinks=False):
+        total += len(names)
+    return total
+
+
+def _directories_to_move(parent: Path, keep: set[str]) -> list[Path]:
+    """Expired task directories under ``parent``, in name order. The pending directory and links stay."""
+    chosen: list[Path] = []
+    for directory in parent.iterdir():
+        if directory.name == RUN_SESSION_PENDING_DELETE or directory.name in keep:
+            continue
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        chosen.append(directory)
+    chosen.sort(key=lambda path: path.name)
+    return chosen
+
+
+def _pending_directory(parent: Path, root: Path) -> Path | None:
+    """The real pending-delete directory under ``parent``, or None when it is linked or cannot be created."""
+    pending = parent / RUN_SESSION_PENDING_DELETE
+    if pending.is_symlink() or _linked_session_path(pending, root):
+        logger.warning("skipped a linked pending-delete directory under %s", parent)
+        return None
+    try:
+        pending.mkdir(exist_ok=True)
+    except OSError:
+        logger.warning("could not create the pending-delete directory under %s", parent, exc_info=True)
+        return None
+    if pending.is_symlink() or not pending.is_dir() or _linked_session_path(pending, root):
+        logger.warning("skipped a linked pending-delete directory under %s", parent)
+        return None
+    return pending
+
+
+def _rename_aside(directory: Path, pending: Path) -> Path | None:
+    """One ``os.rename`` of ``directory`` into ``pending``. None when the name cannot be taken."""
+    destination = _pending_destination(pending, directory.name)
+    if destination is None:
+        logger.warning("could not choose a pending path for %s", directory.name)
+        return None
+    try:
+        os.rename(directory, destination)
+    except OSError:
+        logger.warning("could not move expired run sessions of %s aside", directory.name, exc_info=True)
+        return None
+    return destination
+
+
+def _pending_destination(pending: Path, name: str) -> Path | None:
+    candidate = pending / name
+    if not candidate.exists() and not candidate.is_symlink():
+        return candidate
+    for salt in range(100):
+        candidate = pending / f"{name}.{time.monotonic_ns()}.{salt}"
+        if not candidate.exists() and not candidate.is_symlink():
+            return candidate
+    return None
+
+
+def stage_expired_run_sessions(runtime_root: Path, keep: Iterable[str]) -> list[Path]:
+    """Rename each expired task directory into the pending-delete directory; the destinations.
+
+    One ``os.rename`` per directory, under the same run-sessions parent. Symlinked
+    parents and symlinked entries stay where they are. A directory that cannot be
+    renamed stays at its live path.
+    """
+    keep_ids = set(keep)
+    moved: list[Path] = []
+    root = runtime_root.absolute()
+    for runtime_type in SESSION_KEEPING_RUNTIMES:
+        parent = root / ".local" / runtime_type / RUN_SESSIONS
+        if _linked_session_path(parent, root) or not parent.is_dir():
+            continue
+        chosen = _directories_to_move(parent, keep_ids)
+        pending_path = parent / RUN_SESSION_PENDING_DELETE
+        if pending_path.is_symlink():
+            logger.warning("skipped a linked pending-delete directory under %s", parent)
+            continue
+        if not chosen and not pending_path.is_dir():
+            continue
+        pending = _pending_directory(parent, root)
+        if pending is None:
+            continue
+        for directory in chosen:
+            destination = _rename_aside(directory, pending)
+            if destination is not None:
+                moved.append(destination)
+    return moved
+
+
+def _sweep_pending(runtime_root: Path, *, cancel: threading.Event | None) -> tuple[list[Path], int]:
+    """Delete real directories inside each pending-delete directory. Never a live task path."""
     import shutil
 
-    keep = set(keep)
     removed: list[Path] = []
+    files = 0
+    root = runtime_root.absolute()
     for runtime_type in SESSION_KEEPING_RUNTIMES:
-        parent = runtime_root.absolute() / ".local" / runtime_type / RUN_SESSIONS
-        if _linked_session_path(parent, runtime_root.absolute()):
+        parent = root / ".local" / runtime_type / RUN_SESSIONS
+        if _linked_session_path(parent, root) or not parent.is_dir():
             continue
-        for directory in sorted(parent.iterdir()) if parent.is_dir() else []:
-            if directory.name in keep or directory.is_symlink() or not directory.is_dir():
+        pending = parent / RUN_SESSION_PENDING_DELETE
+        if pending.is_symlink() or _linked_session_path(pending, root) or not pending.is_dir():
+            continue
+        for directory in sorted(pending.iterdir(), key=lambda path: path.name):
+            if cancel is not None and cancel.is_set():
+                return removed, files
+            if directory.is_symlink() or not directory.is_dir():
                 continue
+            files += _session_files(directory)
             shutil.rmtree(directory, ignore_errors=True)
             removed.append(directory)
+    return removed, files
+
+
+def sweep_run_sessions(runtime_root: Path, *, cancel: threading.Event | None = None) -> list[Path]:
+    """Delete directories already moved into pending-delete; the directories removed.
+
+    This never reads or deletes a live task directory. ``cancel``, when set, stops
+    the sweep after the directory already being removed. Symlinked managed parents,
+    a symlinked pending-delete directory, and symlinked entries are not followed.
+    """
+    global _sweep_files
+    removed, _sweep_files = _sweep_pending(runtime_root, cancel=cancel)
     return removed
+
+
+def start_run_session_sweep(runtime_root: Path) -> bool:
+    """Delete pending-delete contents on one daemon thread. False if one is already running.
+
+    The thread does not look at live session paths. Call ``stage_expired_run_sessions``
+    first, before anything can create or resume a task.
+    """
+    global _sweep_thread, _sweep_files
+    if not _sweep_guard.acquire(blocking=False):
+        logger.info("kept run-session sweep already running")
+        return False
+    _sweep_cancel.clear()
+
+    def run() -> None:
+        global _sweep_files
+        started = time.monotonic()
+        _sweep_files = 0
+        try:
+            removed = sweep_run_sessions(runtime_root, cancel=_sweep_cancel)
+            logger.info("removed %d run-session directories (%d files) in %.1f s",
+                        len(removed or []), _sweep_files, time.monotonic() - started)
+        except Exception:
+            logger.warning("could not remove the kept sessions of ended tasks", exc_info=True)
+        finally:
+            _sweep_guard.release()
+
+    thread = threading.Thread(target=run, name="run-session-sweep", daemon=True)
+    _sweep_thread = thread
+    thread.start()
+    return True
+
+
+def stop_run_session_sweep() -> None:
+    """Ask the sweep to stop after its current directory, and do not wait for the rest."""
+    _sweep_cancel.set()
+    thread = _sweep_thread
+    if thread is not None:
+        thread.join(timeout=RUN_SESSION_SWEEP_SHUTDOWN_JOIN_SEC)
 
 
 def _linked_session_path(path: Path, root: Path) -> bool:

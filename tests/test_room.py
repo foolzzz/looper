@@ -619,7 +619,8 @@ def test_room_push_requires_an_opted_in_runtime_with_input(monkeypatch, runtime,
 
 
 def test_kept_run_sessions_go_with_their_task(tmp_path: Any) -> None:
-    from looper.agents.room import remove_run_sessions, run_session_dir, sweep_run_sessions
+    from looper.agents.room import (
+        remove_run_sessions, run_session_dir, stage_expired_run_sessions, sweep_run_sessions)
 
     assert run_session_dir(tmp_path, "claude-code", "task-a", "worker-1") is None  # it keeps its own
     dirs = {(kind, task): run_session_dir(tmp_path, kind, task, "worker-1")
@@ -629,7 +630,8 @@ def test_kept_run_sessions_go_with_their_task(tmp_path: Any) -> None:
         directory.mkdir(parents=True)
     remove_run_sessions(tmp_path, "task-a")
     assert not any(dirs[(kind, "task-a")].exists() for kind in ("codex", "omp", "pi"))
-    removed = sweep_run_sessions(tmp_path, keep=["task-b"])
+    stage_expired_run_sessions(tmp_path, keep=["task-b"])
+    removed = sweep_run_sessions(tmp_path)
     assert sorted(p.name for p in removed) == ["task-c", "task-c", "task-c"]
     assert all(dirs[(kind, "task-b")].exists() for kind in ("codex", "omp", "pi"))
 
