@@ -13,11 +13,19 @@ cap any role would run with goes up, or away):
 the user is shown each value before and after, and confirms first. A knowledge vault change always asks first
 too: it lets a project's agents read the notes and write in its writable folders. A limit
 set lets what waits check again (``recheck_limits``), as the dashboard does.
+
+An environment variable of any layer reaches every later run that inherits it, so a call that sets, changes or
+removes one outside ``ENV_NAMES_WITHOUT_CONFIRMATION`` asks first too, and only the operator may make it (an
+``/api/v1`` call with the operator's own token is the operator writing directly, and runs at once as before). What
+is confirmed is bound to the layer and to the environment it had then.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import cache
@@ -26,6 +34,8 @@ from typing import Any
 from ...db import agent_sessions as db_agent_sessions, system_settings
 from ...db import agent_setting_layers as db_layers, profile_registry as db_profiles, role_configs as db_roles
 from .. import agent_settings, projects, schedules, scheduler_settings, vault, wait_service, waits
+from ..advice_lint import mask_secrets
+from ..log_redaction import redact, redact_diagnostic
 from ..agent_settings import (
     CONCURRENCY_MAX, EMPTY_LAYER, PROJECT_ROLES, TASK_ROLES, TOOL_ROLES, AgentType, Layer, LayerValues,
     SettingsError,
@@ -35,7 +45,7 @@ from ..llmrec import settings as llmrec_settings
 from ..project_execution import format_usd
 from ..tiers.journal import clip
 from ..tiers.worker import recheck_limits
-from . import Call, ErrorCode, OpError, Risk, Tool
+from . import API_CHANNEL, Call, ErrorCode, OpError, Risk, Tool, Turn
 from .concurrency import COUNTS, shown
 from .config import answered, by_id_or_name, project_named
 
@@ -401,13 +411,26 @@ async def _confirming(call: Call) -> str | None:
     checked = _checked(place, await _layer_data(place, values))
     layers = await _layers(place)
     raises = _raises_a_cap(place, layers, checked)
-    if place.layer is not Layer.SYSTEM and "max_concurrency" not in checked and not raises:
+    env_asks = False
+    env_before: dict[str, str | None] = {}
+    env_after: dict[str, str | None] = {}
+    by_model = "env" in checked and not _direct(call.turn)
+    if by_model:
+        env_before = dict(layers.get((place.layer, place.role), EMPTY_LAYER).env)
+        env_after = {entry["key"]: entry["value"] for entry in checked["env"]}
+        call.confirmation["env_binding"] = _env_binding(place, env_before)
+        env_asks = any(name not in ENV_NAMES_WITHOUT_CONFIRMATION for name in _env_changed(env_before, env_after))
+        if env_asks:
+            await _env_speaker(call.turn)
+    if place.layer is not Layer.SYSTEM and "max_concurrency" not in checked and not raises and not env_asks:
         return None
     profiles = {row["id"]: row["name"] for row in await db_profiles.list_profiles()}
     now = layers.get((place.layer, place.role), EMPTY_LAYER).view()
     lines = [f"要修改{place.words}吗？"]
     for name, value in checked.items():
-        if name == "max_concurrency" and place.role is not None:
+        if name == "env" and by_model:
+            lines.extend(_env_lines(place, env_before, env_after))
+        elif name == "max_concurrency" and place.role is not None:
             after = _after(layers, place, checked)
             lines.append(f"- {FIELD_WORDS[name]}（{COUNTS[place.role]}）："
                          f"{shown(default_concurrency(place.role, layers).view())} → "
@@ -422,6 +445,79 @@ async def _confirming(call: Call) -> str | None:
     if "max_concurrency" in checked:
         lines.append(LIMIT_NOTE)
     return "\n".join(lines)
+
+
+# The environment variable names a model's call may set, change or remove without the operator confirming it.
+# Every other name asks first, so none is listed until there is a reason for one.
+ENV_NAMES_WITHOUT_CONFIRMATION: frozenset[str] = frozenset()
+
+# These only choose the warnings a confirmation carries; whether it asks is decided by the list above.
+_CODE_NAMES = frozenset({
+    "PATH", "SHELL", "HOME", "ZDOTDIR", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "BASH_ENV", "ENV",
+    "NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "PERL5LIB",
+    "PERL5OPT", "RUBYLIB", "RUBYOPT", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "GIT_EXEC_PATH",
+    "GIT_SSH", "GIT_SSH_COMMAND"})
+_CODE_PREFIXES = ("LD_", "DYLD_", "GIT_CONFIG")
+_TRAFFIC_NAMES = frozenset({
+    "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE"})
+_TRAFFIC_SUFFIXES = ("_URL", "_PROXY", "_ENDPOINT")
+ENV_PREFIX_CHARS = 32  # of a new value, at most, and never more than half of it
+_URL_USER = re.compile(r"(//)[^/?#\s]*@|^[^/?#\s]*:[^/?#\s]*@")
+
+
+def _env_kinds(names: list[str]) -> tuple[list[str], list[str]]:
+    """Which of ``names`` change what program runs or what code loads, and which may redirect traffic."""
+    return ([n for n in names if n in _CODE_NAMES or n.startswith(_CODE_PREFIXES)],
+            [n for n in names if n in _TRAFFIC_NAMES or n.endswith(_TRAFFIC_SUFFIXES)])
+
+
+def _direct(turn: Turn) -> bool:
+    """An ``/api/v1`` call with the operator's own token: the operator writing, not a model's call."""
+    return turn.channel == API_CHANNEL and turn.client_id is None
+
+
+def _env_changed(before: Mapping[str, str | None], after: Mapping[str, str | None]) -> list[str]:
+    """The names the call sets, changes or removes."""
+    return [name for name in {**before, **after} if name not in before or name not in after
+            or before[name] != after[name]]
+
+
+def _env_binding(place: _Place, before: Mapping[str, str | None]) -> dict[str, Any]:
+    """Which layer a confirmation is about, and the environment its changes were shown against."""
+    stored = json.dumps(sorted(before.items()), ensure_ascii=False)
+    return {"layer": [place.layer.value, place.role.value if place.role else None, place.project_id],
+            "env_sha256": hashlib.sha256(stored.encode("utf-8", "surrogatepass")).hexdigest()}
+
+
+def _env_prefix(value: str) -> str:
+    """The start of a new value as the confirmation shows it: secrets masked first, never the whole value, and
+    nothing that could start a line of its own."""
+    masked = redact_diagnostic(redact(mask_secrets(_URL_USER.sub(r"\1***@", value))))
+    shown = masked[:min(ENV_PREFIX_CHARS, len(value) // 2)]
+    return "".join(char if char.isprintable() else "\ufffd" for char in shown)
+
+
+def _env_lines(place: _Place, before: Mapping[str, str | None], after: Mapping[str, str | None]) -> list[str]:
+    """Each variable the call changes, as the user is shown it before confirming."""
+    names = _env_changed(before, after)
+    if not names:
+        return [f"- {FIELD_WORDS['env']}：没有变化"]
+    lines = []
+    for name in names:
+        if name not in after:
+            lines.append(f"- [{place.words}] 移除 {name}（这一层不再设置它）")
+        elif after[name] is None:
+            lines.append(f"- [{place.words}] 取消继承 {name}（运行时不带这个变量）")
+        else:
+            value = after[name]
+            lines.append(f"- [{place.words}] 设置 {name}：新值长度 {len(value)}，前缀「{_env_prefix(value)}…」")
+    code, traffic = _env_kinds(names)
+    if code:
+        lines.append(f"⚠️ 改变运行哪个程序或加载哪些代码：{', '.join(code)}")
+    if traffic:
+        lines.append(f"⚠️ 可能改变模型请求和凭据的去向（流量重定向）：{', '.join(traffic)}")
+    return lines
 
 
 def _values(arguments: Mapping[str, Any]) -> dict[str, Any]:
@@ -443,6 +539,14 @@ async def _vault_operator(call: Call) -> None:
 
     if not await operator_call(call.turn):
         raise OpError(ErrorCode.FORBIDDEN, "knowledge vault settings are operator-only")
+
+
+async def _env_speaker(turn: Turn) -> None:
+    """Refuse an environment change whose speaker is not the operator: it is not offered for confirmation."""
+    from .service import _OperatorOnly, _not_operator
+
+    if turn.client_id is not None or _not_operator(turn):
+        raise _OperatorOnly(turn)
 
 
 async def _timeout(place: _Place) -> int | None:
@@ -493,6 +597,12 @@ async def _set(call: Call) -> dict[str, Any]:
     data = await _layer_data(place, values)
     profiles = {row["id"]: row["name"] for row in await db_profiles.list_profiles()}
     before = _own(place, await _read(place))
+    if "env" in data and not _direct(call.turn):
+        # What was checked (and confirmed) is this layer with this environment: anything else writes nothing.
+        current = {entry["key"]: entry["value"] for entry in before["env"]}
+        if call.confirmation.get("env_binding") != _env_binding(place, current):
+            raise OpError(ErrorCode.CONFLICT, "the layer or its environment changed since this call was checked: "
+                                              "nothing was written; read it again and repeat the call")
     timeout_before = await _timeout(place)
     view = await _write(place, data) if data else None
     if "timeout_seconds" in values and place.role is not None:
