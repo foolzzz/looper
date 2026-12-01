@@ -46,6 +46,8 @@ class _Chat:
         self.ops = ManagerOps(Platform(bus=self.bus, task_router=router), url="http://127.0.0.1:9", token="tok")
         self.turns: list[Turn] = []
         self.notes: list[str] = []
+        self.speaker = SpeakerKind.OPERATOR  # who the next turns are classified as
+        self.client_id: str | None = None
 
     async def say(self, text: str, *calls: tuple[str, dict[str, Any]]) -> list[dict[str, Any]]:
         envelope = MessageEnvelope.create(
@@ -55,7 +57,7 @@ class _Chat:
             correlation_id=f"corr-{len(self.turns)}", metadata={"origin_channel_id": self.channel_id},
         )
         turn = Turn(channel="lark", chat="oc_1", message_id=envelope.message_id, envelope=envelope, sender=self.sender,
-                    group=self.group, channel_id=self.channel_id, speaker=SpeakerKind.OPERATOR)
+                    group=self.group, channel_id=self.channel_id, speaker=self.speaker, client_id=self.client_id)
         self.turns.append(turn)
         self.notes.append(self.ops.begin_turn(turn))
         try:
