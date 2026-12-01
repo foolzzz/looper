@@ -5,8 +5,13 @@ import binascii
 import json
 from datetime import datetime
 
+from .activity import NOTIFYING_CATEGORIES
 from .connection import get_pool
-from .tasks import TaskGroup, task_group
+from .tasks import STATUS_GROUPS, TaskGroup, task_group
+
+GATE_QUESTION_MAX = 200
+_NEEDS_YOU_STATUSES = [status for status, group in STATUS_GROUPS.items() if group is TaskGroup.NEEDS_YOU]
+_OPEN_GATE = "g.state IN ('open','discussing')"
 
 
 def seen_principal(principal):
@@ -43,9 +48,13 @@ def _task_sql(ended):
     columns = ("t.id, t.title, t.goal_id, left(t.requirement,200) AS requirement_head, t.project_id, "
                "p.name AS project_name, t.status, t.run_no, t.created_at, "
                "GREATEST(t.updated_at,a.created_at) AS last_activity_at, COALESCE(a.seq,0) AS last_seq, "
+               "COALESCE(n.seq,0) AS notify_seq, "
                + (end if ended else "NULL::timestamptz") + " AS ended_at")
     activity = ("LEFT JOIN LATERAL (SELECT seq,created_at FROM activity WHERE task_id=t.id "
-                "ORDER BY seq DESC LIMIT 1) a ON true")
+                "ORDER BY seq DESC LIMIT 1) a ON true "
+                # Only rows whose writer gave a notifying category (a NULL category counts as progress).
+                "LEFT JOIN LATERAL (SELECT seq FROM activity WHERE task_id=t.id AND category=ANY($6::text[]) "
+                "ORDER BY seq DESC LIMIT 1) n ON true")
     # Ended pages use the ordered partial index before probing activity for their rows.
     page = (f"SELECT {columns} FROM tasks t JOIN projects p ON p.id=t.project_id {activity} "
             f"WHERE {predicate} AND ($3::timestamptz IS NULL OR ({end},t.id)<($3,$4)) "
@@ -53,9 +62,15 @@ def _task_sql(ended):
         f"SELECT * FROM (SELECT {columns} FROM tasks t JOIN projects p ON p.id=t.project_id "
         f"{activity} WHERE {predicate}) s WHERE $3::timestamptz IS NULL OR "
         "(s.last_activity_at,s.id)<($3,$4) ORDER BY s.last_activity_at DESC,s.id DESC LIMIT $5")
+    # Tasks that need a reply, across every page: a needs-you status, or an unanswered gate (as a row's needs_you).
+    needs = ("SELECT 0::bigint AS n" if ended else
+             f"SELECT count(*) AS n FROM tasks t WHERE {predicate} AND (t.status=ANY($7::text[]) OR EXISTS "
+             f"(SELECT 1 FROM task_user_gates g WHERE g.task_id=t.id AND {_OPEN_GATE}))")
     return ("WITH counts AS (SELECT COALESCE(jsonb_object_agg(status,n),'{}'::jsonb) AS counts FROM "
             f"(SELECT t.status,count(*) AS n FROM tasks t WHERE {predicate} GROUP BY t.status) c), "
-            f"page AS ({page}) SELECT page.*,counts.counts FROM counts LEFT JOIN page ON true "
+            f"needs AS ({needs}), page AS ({page}) "
+            "SELECT page.*,counts.counts,needs.n AS needs_you_total FROM counts CROSS JOIN needs "
+            "LEFT JOIN page ON true "
             f"ORDER BY page.{'ended_at' if ended else 'last_activity_at'} DESC,page.id DESC")
 
 
@@ -78,21 +93,41 @@ ORDER BY sort_at DESC,schedule_id LIMIT $4
 """
 
 
+def gate_question(topic, agenda):
+    """The first line of what an open gate asks: its first open agenda question, else its topic; bounded."""
+    questions = [str(item.get("question") or "") for item in agenda or []
+                 if isinstance(item, dict) and item.get("status", "open") == "open"]
+    for text in (*questions, topic or ""):
+        for line in text.splitlines():
+            if line.strip():
+                line = line.strip()
+                return line if len(line) <= GATE_QUESTION_MAX else line[:GATE_QUESTION_MAX - 1] + "…"
+    return None
+
+
 async def _section(principal, *, project_id, statuses, cursor, limit, ended):
     section = "ended" if ended else "open"
     at, row_id = decode_cursor(cursor, section)
     pool = get_pool()
-    records = await pool.fetch(_ENDED_SQL if ended else _OPEN_SQL, project_id, statuses, at, row_id, limit + 1)
+    args = [project_id, statuses, at, row_id, limit + 1, list(NOTIFYING_CATEGORIES)]
+    records = await pool.fetch(_ENDED_SQL, *args) if ended else await pool.fetch(
+        _OPEN_SQL, *args, _NEEDS_YOU_STATUSES)
     counts = json.loads(records[0]["counts"])
+    needs_you_total = records[0]["needs_you_total"]
     rows = [dict(row) for row in records if row["id"] is not None]
     more = len(rows) > limit
     rows = rows[:limit]
     ids = [row["id"] for row in rows]
-    gates, seen = {}, {}
+    gates, questions, seen = {}, {}, {}
     if ids:
-        gates = {r["task_id"]: r["n"] for r in await pool.fetch(
-            "SELECT task_id,count(*) AS n FROM task_user_gates WHERE task_id=ANY($1) "
-            "AND state IN ('open','discussing') GROUP BY task_id", ids)}
+        # Oldest-opened gate first: its question is the one the row shows.
+        for r in await pool.fetch(
+                "SELECT g.task_id,g.topic,g.agenda FROM task_user_gates g WHERE g.task_id=ANY($1) "
+                f"AND {_OPEN_GATE} ORDER BY g.task_id,COALESCE(g.opened_at,g.created_at),g.step_id", ids):
+            gates[r["task_id"]] = gates.get(r["task_id"], 0) + 1
+            if r["task_id"] not in questions:
+                agenda = json.loads(r["agenda"]) if isinstance(r["agenda"], str) else r["agenda"]
+                questions[r["task_id"]] = gate_question(r["topic"], agenda)
         seen = {r["task_id"]: r["seen_activity_seq"] for r in await pool.fetch(
             "SELECT task_id,seen_activity_seq FROM task_seen WHERE principal=$1 AND task_id=ANY($2)",
             seen_principal(principal), ids)}
@@ -101,14 +136,18 @@ async def _section(principal, *, project_id, statuses, cursor, limit, ended):
     for row in rows:
         task_id = row.pop("id")
         row.pop("counts")
+        row.pop("needs_you_total")
+        notify_seq = row.pop("notify_seq")
         row["task_id"] = task_id
         goal_id = row.pop("goal_id")
         row["title"] = row["title"] or goal_id or task_id
         row["group"] = task_group(row["status"]).value
         row["waiting_gates"] = gates.get(task_id, 0)
         row["needs_you"] = row["group"] == TaskGroup.NEEDS_YOU.value or row["waiting_gates"] > 0
-        row["unseen"] = row["last_seq"] > seen.get(task_id, 0) if task_id in seen else not ended and row["last_seq"] > 0
-    return {"items": rows, "counts": counts, "next_cursor": next_cursor}
+        row["gate_question"] = questions.get(task_id)
+        # Only message, gate, step-finished and step-failed rows count; progress and uncategorized rows do not.
+        row["unseen"] = notify_seq > seen.get(task_id, 0) if task_id in seen else not ended and notify_seq > 0
+    return {"items": rows, "counts": counts, "needs_you_total": needs_you_total, "next_cursor": next_cursor}
 
 
 async def open_section(principal, *, project_id=None, statuses=None, cursor=None, limit=50):
@@ -121,13 +160,17 @@ async def ended_section(principal, *, project_id=None, statuses=None, cursor=Non
 
 async def schedule_section(*, project_id=None, cursor=None, limit=50):
     at, row_id = decode_cursor(cursor, "schedules")
-    rows = [dict(r) for r in await get_pool().fetch(_SCHEDULE_SQL, project_id, at, row_id, limit + 1)]
+    pool = get_pool()
+    rows = [dict(r) for r in await pool.fetch(_SCHEDULE_SQL, project_id, at, row_id, limit + 1)]
+    # A schedule is failing when its failures in a row are above zero, as its row in the work list shows it.
+    failing_total = await pool.fetchval("SELECT count(*) FROM schedules WHERE consecutive_failures>0 "
+                                        "AND ($1::text IS NULL OR project_id=$1)", project_id)
     more = len(rows) > limit
     rows = rows[:limit]
     next_cursor = _cursor("schedules", rows[-1]["sort_at"], rows[-1]["schedule_id"]) if more else None
     for row in rows:
         row.pop("sort_at")
-    return {"schedules": rows, "next_cursor": next_cursor}
+    return {"schedules": rows, "failing_total": failing_total, "next_cursor": next_cursor}
 
 
 async def mark_seen(principal, task_id, seq):
