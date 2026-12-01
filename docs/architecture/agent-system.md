@@ -9432,6 +9432,22 @@ Reading these pages creates no setting or review and starts no classifier.
       - Schedules: what was read when a model created or changed a schedule is kept with it
         (`schedule_untrusted_inputs`), and each task it fires is marked with it. A firing still starts its task. A
         schedule with nothing stored (the dashboard's, an import's, one from an earlier release) marks nothing.
+      - Prompts that go into later tasks: when a model writes a project's background, an Agent Profile's custom
+        prompt, or a settings layer's harness prompt or boundaries (`looper_projects`, `looper_agent_profiles`,
+        `looper_settings`, confirmed calls too; `task_provenance.write_prompt`), the call's reads are stored with
+        the text, before the change is made (`prompt_untrusted_inputs`, keyed by the text's SHA-256, so a copy of the
+        text keeps them). A model's new text also keeps what the text it replaces was marked with, since it may
+        carry it along. The operator's own writes store nothing: a different text from them has no marks (saving
+        the same text again does not remove its marks).
+      - A task takes the marks of those texts as its Planner's, Workers' and Reviewers' settings resolve (their
+        Agent Profiles, those of its own roles, and each one's fallback) when it is created, when a schedule
+        fires it, and again when it is started or restarted (`task_provenance.mark_prompt_inputs`). A
+        `looper_task_create` with `start` in such a case is held as `untrusted_inputs`. A scheduled firing still
+        starts its task.
+      - Not covered: a text stored without marks (an earlier release's value, a configuration import) marks
+        nothing; a text changed, or a profile chosen, after a task started does not mark that task until it is
+        restarted; the prompts of the helper roles (for example Explorers, the advisor and the processor) mark
+        nothing of their own.
       - Intents and intent rules: `intent`.
       - Direct, never marked from a Manager's reads: the dashboard, `/api/v1`, API clients' tools (their key is
         the operator's), a person's own gate reply or Planner chat message. A shell command that reaches these
