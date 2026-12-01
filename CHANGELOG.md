@@ -18,6 +18,27 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.50] - 2026-12-01
+
+Frozen at `dbc9453f7` (the merge of [#1948](https://github.com/foolzzz/looper/pull/1948)): everything merged to main after tag `v2.15.49`, up to that commit, including [#1937](https://github.com/foolzzz/looper/pull/1937) (tests only). The release body is [docs/releases/v2.15.50.md](docs/releases/v2.15.50.md). No database migration and no dependency change. Read Before you upgrade in the release body first.
+
+### Changed
+
+- **Looper checks a repository's git directory before it runs git** ([#1916](https://github.com/foolzzz/looper/pull/1916)), on by default: unaccepted links, symbolic refs and repository format extensions are refused; linked ref files, a linked `.git/config` and branch symbolic refs pointing elsewhere under `refs/` run with a warning.
+- **A task base is a branch, tag, `HEAD` or commit id** ([#1926](https://github.com/foolzzz/looper/pull/1926)). Spellings such as `origin/main` or `HEAD~1` are refused, and a git timeout while a base is checked is a typed error.
+- **Expired kept run sessions are deleted after listening** ([#1954](https://github.com/foolzzz/looper/pull/1954)); before it they are only renamed aside.
+
+### Fixed
+
+- **Periodic request-recording state reads run off the event loop** ([#1955](https://github.com/foolzzz/looper/pull/1955)); the controller's start and stop paths still read on it.
+- **Keeper state reads run off the event loop** ([#1936](https://github.com/foolzzz/looper/pull/1936)).
+- **A cancelled stop of a kept run no longer leaves waiters blocked** ([#1956](https://github.com/foolzzz/looper/pull/1956)), and an unknown exit is reported as lost.
+- **Task worktrees finish under git confinement** ([#1952](https://github.com/foolzzz/looper/pull/1952)) for repositories inside Looper's own locations; the confinement is inactive on the default configuration.
+
+### Tests and evaluation tooling
+
+- A request-recording proxy test fix ([#1953](https://github.com/foolzzz/looper/pull/1953)), a check against new `asyncio.wait_for` calls ([#1937](https://github.com/foolzzz/looper/pull/1937)) and one spend rule for evaluation launches ([#1948](https://github.com/foolzzz/looper/pull/1948)).
+
 ## [2.15.49] - 2026-11-30
 
 Frozen at `7543b5a20` (the merge of [#1946](https://github.com/foolzzz/looper/pull/1946)): everything merged to main after tag `v2.15.48`, up to that commit. [#1937](https://github.com/foolzzz/looper/pull/1937) merged after the freeze and is not in this release, so tag this release PR's own head after merge. The release body is [docs/releases/v2.15.49.md](docs/releases/v2.15.49.md). Four additive database migrations (2200, 2210, 2220, 2230) and no dependency change. Read Before you upgrade in the release body first.

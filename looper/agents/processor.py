@@ -475,8 +475,7 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
     from . import single_run
     from ..db import llm_records
     from .claude_cli import ClaudeRunRecorder
-    from .llmrec.gateway import translated
-    from .profile_registry import cost_basis
+    from .llmrec.gateway import unrecorded_run_problem
     from .runtimes import RuntimeUnsupported
 
     _check(owner, instructions, quiet_word, budget_usd, timeout_s)
@@ -497,14 +496,9 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
                                    "turned off (Settings → Roles)")
     cap = min(budget_usd, settings.max_budget_usd or budget_usd)
     launch = _launch(replace(settings, max_budget_usd=cap), role)
-    if translated(launch):
-        return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=(
-            f"Agent Profile {launch.profile.name!r} runs through the local gateway, which records its requests; "
-            f"{_named(role)} runs without request recording"))
-    basis = cost_basis(launch.profile)
-    if basis["source"] == "provider_price" and launch.model in basis["unpriced"]:
-        return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=(
-            f"model {launch.model!r} has no full price with its provider, so the run's cap of {cap:g} USD cannot hold"))
+    if problem := unrecorded_run_problem(
+            launch, subject=_named(role), cap_clause=f"the run's cap of {cap:g} USD cannot hold"):
+        return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=problem)
     deadline = min(timeout_s, config.timeout_seconds or timeout_s)
     system_prompt = _system_prompt(settings, config, instructions, quiet_word, contract, role)
     reference = json.dumps({**input_ref, "sha256": sha256_text(input_text), "chars": len(input_text)},
