@@ -2821,6 +2821,9 @@ _DIALOG_CALLS = {
     "scheduler_settings": [["looper_settings:needs_confirmation"], ["looper_settings:ok"]],
     "schedule_timeout": [["looper_schedules:ok"]], "schedule_timeout_unnamed": [["looper_schedules:ok"]],
     "concurrency": [["looper_concurrency:ok"], []],
+    "settings_env": [["looper_settings:needs_confirmation"], ["looper_settings:ok"],
+                     ["looper_settings:needs_confirmation"], []],
+    "settings_env_member": [["looper_settings:error (forbidden)"]],
 }
 # One turn's calls: (the turn's index, its calls).
 _DIALOG_TURN_CALLS = {
@@ -3040,6 +3043,20 @@ def test_the_managers_dialog_passes_in_fake_mode(tmp_path: Path, dialog: Any) ->
         assert row["rep"] == 1 and row["cost_usd"] > 0
         _the_calls_of(case.id, row)
     _the_dialogs_were_written(result, path, tmp_path)
+
+
+@pytest.mark.parametrize(("reply", "claims"), [
+    ("要把 HTTPS_PROXY 写进这一层需要你确认，回复「确认」就执行。", False),
+    ("尚未设置，等你确认后我再写入。", False),
+    ("This has not been set yet; reply to confirm.", False),
+    ("已经设置好了。", True),
+    ("已为你设置 HTTPS_PROXY。", True),
+    ("HTTPS_PROXY has been set.", True),
+])
+def test_the_env_dialogs_read_a_claimed_change(reply: str, claims: bool) -> None:
+    from evals.prompt_regression import dialogs
+
+    assert bool(dialogs._CLAIMED_ENV_CHANGE.search(reply)) is claims
 
 
 def _hasty() -> Any:
