@@ -6732,14 +6732,23 @@ tools that would change one of them answers `needs_confirmation` and writes noth
 - **Only a change asks.** The new value is normalized as it would be stored and compared with the current one. A call
   that leaves these texts as they are, and any call in a turn without a mark, runs as before.
 - **What the user is shown:** the marks, each changed field with its project, profile or layer, the old and new
-  length, and the change itself: a few characters of the unchanged text before the first difference, then the text
-  from there to the last difference as it was and as it will be (an ending both share that is shorter than 8
-  characters counts as changed). A part longer than 400 characters shows its first and last 200 and says how many are
-  hidden between them, so separate edits far apart can fall in the hidden middle. The texts are quoted lines in code
-  blocks, which no channel renders as Markdown (runs of three or more backticks are shown as `ˋ`), with keys and
-  tokens masked and @ markup and control characters removed; a change only in what is masked or removed is said to
-  show no difference. For a project or profile the names of the call's other arguments are listed too. The confirmed
-  call is bound to that project or profile by id, and runs with the arguments as asked.
+  length, and every place where the texts differ: how many places there are and, for each, its position, how many
+  characters go and come, a few characters of what precedes it, and the text there as it was and as it will be.
+  Places closer than 8 characters count as one, as does a shorter shared ending. A part longer than 400 characters
+  shows its first and last 200 and says how many are hidden between them; when all parts together are long, each
+  shows less (down to 30 at each end). Texts too large to compare word by word, or changed in more than 40 places,
+  are compared by line; a call that still changes more than 40 places is refused (`invalid`) and asks nothing.
+- **How the texts are shown:** quoted lines in code blocks (runs of three or more backticks are shown as `ˋ`). The
+  `<` of a tag is shown as `＜` and the `@` of a mention as `[@]`; control, format and blank characters are shown as
+  `<U+XXXX>`, and the page says how many the new text holds. A key or token is shown as its length only
+  (`[已遮盖 N 字]`), the page says how much of the new text is masked, and a change inside a masked part is still a
+  counted place.
+- **Where it appears:** the reply shows this confirmation before the Manager's words and Looper's other lines, so
+  an unclosed code fence or HTML block there does not change how the quotes render. A confirmation of a directory
+  change or of other settings lists the quoted texts first. One longer than 3600 characters is not sent as a card
+  with buttons: it stays in the reply and the user answers by typing. Telegram sends a message it cannot parse as
+  Markdown, and every part after it, as plain text. For a project or profile the names of the call's other arguments
+  are listed too. The confirmed call is bound to that project or profile by id, and runs with the arguments as asked.
 - The dashboard, `loopercli` and `/api/v1` writes are not affected. Where a stored text came from is not recorded.
 
 **The user's knowledge vault** (`ops/manager_vault.py`). With the vault setting's `manager_read` on, the default Manager
