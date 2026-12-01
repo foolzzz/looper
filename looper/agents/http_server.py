@@ -2082,7 +2082,7 @@ class AgentHTTPServer:
                     and operator_auth.direct_loopback(headers, peer_host=peer_host)
                     and self._sign_in_codes.redeem(code)):
                 try:
-                    session_id = self._sessions.create(operator_auth.LINK_SESSION)
+                    session_id = await asyncio.to_thread(self._sessions.create, operator_auth.LINK_SESSION)
                 except operator_auth.OperatorTokenError as exc:
                     await self._session_not_saved(writer, exc)
                     return
@@ -2120,8 +2120,9 @@ class AgentHTTPServer:
             except operator_auth.OperatorTokenError:
                 record = None
             try:
-                self._sessions.end(operator_auth.cookie(headers, self._session_cookie_name()) or "",
-                                   record.hash if record else None)
+                await asyncio.to_thread(self._sessions.end,
+                                        operator_auth.cookie(headers, self._session_cookie_name()) or "",
+                                        record.hash if record else None)
             except operator_auth.OperatorTokenError as exc:
                 logger.error("sign-out failed: %s", exc)
                 await self._login_page(writer, HTTP_503, "could not sign out; see the server log")
@@ -2165,7 +2166,7 @@ class AgentHTTPServer:
                 return
             self._login_limiter.success(peer_host)
             try:
-                session_id = self._sessions.create(record.hash)
+                session_id = await asyncio.to_thread(self._sessions.create, record.hash)
             except operator_auth.OperatorTokenError as exc:
                 await self._session_not_saved(writer, exc)
                 return

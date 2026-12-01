@@ -1625,6 +1625,99 @@ def test_a_session_that_cannot_be_saved_is_not_signed_in(
     asyncio.run(run())
 
 
+def test_concurrent_writers_lose_no_session_and_a_clear_ends_the_earlier_ones(tmp_path: Path) -> None:
+    path = tmp_path / operator_auth.SESSIONS_FILE
+    count = 40
+
+    def run_all(jobs: list) -> list:
+        gate = threading.Barrier(len(jobs))
+        results: list = [None] * len(jobs)
+        errors: list[BaseException] = []
+
+        def worker(index: int) -> None:
+            try:
+                gate.wait()
+                results[index] = jobs[index]()
+            except BaseException as exc:  # reported in the test body
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(len(jobs))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert not errors, errors
+        return results
+
+    def create() -> str:
+        return operator_auth.Sessions(tmp_path, token=TOKEN).create(operator_auth.LINK_SESSION)
+
+    def valid(session_id: str) -> bool:
+        return operator_auth.Sessions(tmp_path, token=TOKEN).valid(session_id, operator_auth.LINK_SESSION)
+
+    for _ in range(3):
+        before = run_all([create] * count)
+        assert len(json.loads(path.read_text())["sessions"]) == count
+        assert all(valid(session_id) for session_id in before)
+        # A clear racing with more sign-ins: each racer is either wiped or kept, and the store stays whole.
+        racers = run_all([operator_auth.Sessions(tmp_path, token=TOKEN).clear, *[create] * count])[1:]
+        assert not any(valid(session_id) for session_id in before)
+        survivors = [session_id for session_id in racers if valid(session_id)]
+        assert len(json.loads(path.read_text())["sessions"]) == len(survivors)
+        operator_auth.Sessions(tmp_path, token=TOKEN).clear()
+        after = run_all([create] * count)
+        assert not any(valid(session_id) for session_id in before + racers)
+        assert all(valid(session_id) for session_id in after)
+        assert len(json.loads(path.read_text())["sessions"]) == count
+        operator_auth.Sessions(tmp_path, token=TOKEN).clear()
+
+
+@pytest.mark.parametrize("step", ["link", "password", "sign-out"])
+def test_signing_in_and_out_does_not_hold_the_event_loop(tmp_path: Path, transport: str, step: str,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    operator_auth.set_password(tmp_path, USER, PASSWORD)
+    started = threading.Event()
+    release = threading.Event()
+    threads: list[int] = []
+
+    def blocked(original):
+        def wrapper(*args: object, **kwargs: object) -> object:
+            started.set()
+            threads.append(threading.get_ident())
+            release.wait(10)
+            return original(*args, **kwargs)
+        return wrapper
+
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            cookie: dict[str, str] = {}
+            origin = {"Origin": f"http://127.0.0.1:{server._port}"}
+            if step == "sign-out":
+                cookie = await _sign_in(server)
+            link = await _path(server) if step == "link" else ""
+            name = "end" if step == "sign-out" else "create"
+            monkeypatch.setattr(server._sessions, name, blocked(getattr(server._sessions, name)))
+            if step == "link":
+                request = _send(server, f"GET {link}")
+            elif step == "password":
+                request = _password_login(server)
+            else:
+                request = _send(server, "POST /logout", {**cookie, **origin})
+            task = asyncio.ensure_future(request)
+            try:
+                while not started.is_set():
+                    await asyncio.sleep(0.01)
+                # The write is parked in a worker thread; the loop answers another request meanwhile.
+                status, _, _ = await asyncio.wait_for(_send(server, "GET /login"), timeout=5)
+                assert status == 200 and not task.done()
+            finally:
+                release.set()
+            status, _, _ = await asyncio.wait_for(task, timeout=10)
+            assert status in (200, 303)
+            assert threads and threads[0] != threading.get_ident()
+    asyncio.run(run())
+
+
 def test_expired_sessions_are_pruned_at_start_and_on_sign_in(tmp_path: Path) -> None:
     path = tmp_path / operator_auth.SESSIONS_FILE
     old = operator_auth.Sessions(tmp_path, token=TOKEN, clock=lambda: 1000.0)
