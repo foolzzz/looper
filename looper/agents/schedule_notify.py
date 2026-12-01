@@ -907,7 +907,10 @@ class Notifier:
         status = "sent" if outcome is PostOutcome.SENT else "failed"
         await self._record_outbox(schedule, kind, text, row["run_id"], channel, chat, status,
                                   None if outcome is PostOutcome.SENT else error)
-        if outcome is not PostOutcome.SENT:
+        if outcome is PostOutcome.UNKNOWN:
+            logger.warning("schedule %s: the %s message to %s may not have been sent; it is not sent again",
+                           schedule["id"], kind, channel)
+        elif outcome is not PostOutcome.SENT:
             logger.warning("schedule %s: the %s message to %s could not be sent", schedule["id"], kind, channel)
         return status
 
