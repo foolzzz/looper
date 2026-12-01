@@ -18,6 +18,23 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.49] - 2026-11-30
+
+Frozen at `7543b5a20` (the merge of [#1946](https://github.com/foolzzz/looper/pull/1946)): everything merged to main after tag `v2.15.48`, up to that commit. [#1937](https://github.com/foolzzz/looper/pull/1937) merged after the freeze and is not in this release, so tag this release PR's own head after merge. The release body is [docs/releases/v2.15.49.md](docs/releases/v2.15.49.md). Four additive database migrations (2200, 2210, 2220, 2230) and no dependency change. Read Before you upgrade in the release body first.
+
+### Added
+
+- **`loopercli skill install`, `status` and `uninstall`** ([#1946](https://github.com/foolzzz/looper/pull/1946)) put the packaged skill into the Claude Code, Codex, DSH or shared agents skill directory as a link or a copy, and never replace or remove what is not Looper's own.
+- **Browser and desktop tables and a nullable `tasks.initiator`** ([#1930](https://github.com/foolzzz/looper/pull/1930)), unused; task JSON is unchanged. Migrations 2210, 2220 and 2230.
+
+### Changed
+
+- **Looper's git is confined on repositories a direct session may have written** ([#1922](https://github.com/foolzzz/looper/pull/1922)), on macOS, when `tasks.conversations.manager_answers` is on or a direct session is on record (permanent). With neither, git runs as before. `looper leads eval-export` now needs the database before its path check. Migration 2200.
+
+### Fixed
+
+- **lark-cli starts and managed-hooks reads run off the event loop** ([#1928](https://github.com/foolzzz/looper/pull/1928)). A send or reply that already succeeded keeps its result when a cancellation overtakes it.
+
 ## [2.15.48] - 2026-11-30
 
 Frozen at `38405ac0b` (the merge of [#1913](https://github.com/foolzzz/looper/pull/1913)): everything merged to main after tag `v2.15.47`, up to that commit. [#1930](https://github.com/foolzzz/looper/pull/1930) merged after the freeze and is not in this release, so tag this release PR's own head after merge. The release body is [docs/releases/v2.15.48.md](docs/releases/v2.15.48.md). One database migration (2190, two new empty tables) and no dependency change. Read Before you upgrade in the release body first.
