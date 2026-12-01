@@ -215,6 +215,9 @@ class Call:
     scope: OpsScope = None  # type: ignore[assignment]
     # Trusted state captured while composing a confirmation, carried to its execution; never tool arguments.
     confirmation: dict[str, Any] = field(default_factory=dict)
+    # The marks of outside content the turn holds (``ManagerOps._outside_content``), set for the tools that write
+    # prompt texts (``prompt_fields``); empty for none.
+    outside: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.scope is None:

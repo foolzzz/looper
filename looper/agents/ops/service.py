@@ -71,7 +71,7 @@ from ..tiers.manager_session import MAIN_SESSION, on_session_replaced
 from ..turn_context import SpeakerKind
 from . import API_CHANNEL, Audience, Call, ErrorCode, OpError, RestrictedTool, Risk, Tool, Turn, TurnState, check_arguments
 from .concurrency import TOOLS as CONCURRENCY_TOOLS
-from . import intents_recognize
+from . import intents_recognize, prompt_fields
 from . import ledger as ledger_tools
 from . import reminders as reminder_tools
 from . import skill_proposals as skill_proposal_tools
@@ -100,6 +100,8 @@ TAINTING_TOOLS = frozenset({"looper_task_create", "looper_task_instruct", "loope
                             "looper_task_update"})
 CALLS_KEPT = 4096  # the tool_use ids the hook can place in their turn
 CONFIRMATION_SECONDS = 600
+# The tools that write a text of later runs' system prompts, and so ask first after outside content (``prompt_fields``).
+PROMPT_TEXT_TOOLS = frozenset({"looper_projects", "looper_agent_profiles", "looper_settings"})
 # How long a write call waits for the tool_use of its turn's stream that it matches (the event may trail the call).
 MATCH_WAIT_SEC = 2.0
 # The most chats with a confirmation waiting at once; past it, the oldest one's is dropped.
@@ -644,7 +646,9 @@ class ManagerOps:
                                                          "message; tell the user what you would do instead")
             if risk is not Risk.READ and (blocked := await self._outbound_check(tool, arguments, turn, risk)):
                 return blocked
-            call = Call(arguments, turn, self._platform, scope=scope)
+            outside = (await self._outside_content(turn)
+                       if risk is not Risk.READ and tool.name in PROMPT_TEXT_TOOLS else ())
+            call = Call(arguments, turn, self._platform, scope=scope, outside=outside)
             impact = await receipts.escalate(tool, call, watch)
             _check_answering(turn)  # stopped while escalate read: nothing runs and the user is asked nothing
             if impact is not None:
@@ -1417,17 +1421,39 @@ class ManagerOps:
                                                  "not show them; tell the user, and try again later") from exc
         self._leads_session = session
 
+    async def _session_found_leads(self) -> bool:
+        """Whether the session the Manager's turn runs in found leads (``_found_leads``)."""
+        from ...db import agent_sessions
+
+        if (session := self._session()) is None:
+            return False
+        if self._leads_session is None:
+            self._leads_session = await agent_sessions.leads_session(self._scope.manager_id) or ""
+        return self._leads_session == session
+
+    async def _outside_content(self, turn: Turn) -> tuple[str, ...]:
+        """The outside content ``turn`` holds, by the marks code keeps: the leads its searches found
+        (``Turn.outside``, as the outbound review reads them), a session that found leads (as the tasks it writes are
+        marked), and a message that is another person's. A session mark that cannot be read counts as outside content.
+        Nothing else is marked: what else the model reads (RFC section 6.3) does not show here."""
+        found = [source for source, _ in turn.outside]
+        try:
+            if await self._session_found_leads():
+                found.append(prompt_fields.SESSION_LEADS)
+        except Exception:
+            logger.warning("cannot read whether %s's session found leads", self._scope.manager_id, exc_info=True)
+            found.append(prompt_fields.UNKNOWN)
+        if _not_operator(turn) and not await _operator_turn(turn):
+            found.append(prompt_fields.OTHER_PERSON)
+        return tuple(dict.fromkeys(found))
+
     async def _mark_task(self, task_id: str | None) -> None:
         """Mark ``task_id`` as having taken leads when this session found some. A mark that cannot be written fails
         the call (the change itself was made): the task's runs would go unchecked."""
-        from ...db import agent_sessions
-
-        if task_id is None or (session := self._session()) is None:
+        if task_id is None:
             return
         try:
-            if self._leads_session is None:
-                self._leads_session = await agent_sessions.leads_session(self._scope.manager_id) or ""
-            if self._leads_session == session:
+            if await self._session_found_leads():
                 await db_tasks.mark_untrusted(task_id, "leads")
         except Exception as exc:
             logger.warning("cannot mark task %s as having taken leads", task_id, exc_info=True)

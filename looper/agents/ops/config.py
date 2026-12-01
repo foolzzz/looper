@@ -6,7 +6,8 @@ Each tool calls the code the dashboard's API calls (``projects``,
 ``profile_registry``, ``catalog``, ``db.llm_records``), so both check alike
 and a refusal carries the dashboard's own message (``answered``). Listing and
 reading are ``read``; a change is ``write``; deleting a project or an Agent
-Profile is ``high``, asked first with code's words. A provider is registered
+Profile is ``high``, asked first with code's words, and so is changing a project's background or a profile's custom
+prompt in a turn that holds outside content (``prompt_fields``). A provider is registered
 without its API key: no tool takes a key (``check_arguments``), and the user
 enters it on the dashboard.
 """
@@ -31,7 +32,7 @@ from ..projects import RequestError, project_name
 from ..llmrec.dialects import ChatDialect
 from ..runtimes import ApiProtocol, AuthKind, VendorType
 from ..tiers.journal import clip
-from . import Call, ErrorCode, OpError, Risk, Tool, check_arguments
+from . import Call, ErrorCode, OpError, Risk, Tool, check_arguments, prompt_fields
 from .tasks import _TASK_ID, _request_error, _task, _task_argument
 
 T = TypeVar("T")
@@ -243,9 +244,36 @@ def directory_change_impact(project: Mapping[str, Any], change: projects.Directo
     return "\n".join(lines)
 
 
+async def _changing_background(call: Call) -> str | None:
+    """What a project's new background changes, for the user to confirm in a turn that holds outside content; None
+    otherwise, and for a text the call itself refuses."""
+    arguments = call.arguments
+    if not call.outside or arguments.get("background") is None:
+        return None
+    try:
+        new = projects.project_background(arguments["background"])
+    except ValueError:
+        return None
+    if arguments["action"] == "create":
+        _required(arguments, "create", "name")
+        project, old, name = None, "", arguments["name"]
+    else:
+        _required(arguments, "update", "project")
+        f = call.scope.tasks
+        project = await project_named(arguments["project"], manager_id=f.manager_id, project_ids=f.project_ids)
+        old, name = project["background"], project["name"]
+    if new == old:
+        return None
+    if project is not None:
+        call.confirmation["project_id"] = project["id"]
+    target = f"{'项目' if project else '新项目'}「{name}」"
+    return prompt_fields.shown([prompt_fields.Change("背景", target, old, new)], call.outside,
+                               also=arguments.keys() - {"action", "project", "background"})
+
+
 async def _confirming_project(call: Call) -> str | None:
-    """What deleting a project does, or changing the directory that enabled or queued command schedules run in;
-    None for the other calls (their own tier)."""
+    """What deleting a project does, changing the directory that enabled or queued command schedules run in, or
+    changing its background after outside content; None for the other calls (their own tier)."""
     action = call.arguments["action"]
     if action == "delete":
         return await _deleting_project(call)
@@ -258,8 +286,11 @@ async def _confirming_project(call: Call) -> str | None:
         move = await answered(projects.preview_project_move(project, _given(call.arguments, ("to", "link_old"))))
         call.confirmation.update(project_id=project["id"], move_version=move.version)
         return projects.project_move_impact(project, move)
-    if action != "update" or call.arguments.get("work_dir") is None:
+    if action not in ("create", "update"):
         return None
+    background = await _changing_background(call)
+    if action == "create" or call.arguments.get("work_dir") is None:
+        return background
     _required(call.arguments, "update", "project")
     project = await project_named(call.arguments["project"], manager_id=call.manager_id if call.scoped else None)
     change = await answered(projects.directory_change(project, call.arguments["work_dir"]))
@@ -269,8 +300,8 @@ async def _confirming_project(call: Call) -> str | None:
     # Bind empty previews too: a command schedule can be enabled before execution takes the lock.
     call.confirmation.update(project_id=project["id"], directory_version=change.version)
     if not change.schedules:
-        return None
-    return directory_change_impact(project, change, call.arguments)
+        return background
+    return "\n".join(part for part in (directory_change_impact(project, change, call.arguments), background) if part)
 
 
 # --- looper_agent_profiles and looper_providers ---
@@ -371,7 +402,7 @@ async def _profiles(call: Call) -> dict[str, Any]:
         _required(arguments, action, "name", "runtime", "model")
     else:
         _required(arguments, action, "profile")
-        profile = _profile(registry, arguments["profile"])
+        profile = _profile(registry, call.confirmation.get("profile_id") or arguments["profile"])
     if action in ("create", "update"):
         from ..acp_guards import AcpSelectionError, refuse_type
 
@@ -396,8 +427,37 @@ async def _profiles(call: Call) -> dict[str, Any]:
     return {"deleted": profile["name"]}
 
 
-async def _deleting_profile(call: Call) -> str | None:
-    """What deleting an Agent Profile does, for the user to confirm; None for the other actions."""
+async def _changing_custom_prompt(call: Call) -> str | None:
+    """What a profile's new custom prompt changes, for the user to confirm in a turn that holds outside content;
+    None otherwise, and for a text the call itself refuses."""
+    arguments = call.arguments
+    if not call.outside or arguments.get("custom_prompt") is None:
+        return None
+    try:
+        new = profile_registry._custom_prompt(arguments["custom_prompt"])
+    except profile_registry.RegistryError:
+        return None
+    if arguments["action"] == "create":
+        _required(arguments, "create", "name")
+        profile, old, name = None, "", arguments["name"]
+    else:
+        _required(arguments, "update", "profile")
+        profile = _profile(await _registry(call), arguments["profile"])
+        old, name = profile.get("custom_prompt", ""), profile["name"]
+    if new == old:
+        return None
+    if profile is not None:
+        call.confirmation["profile_id"] = profile["profile_id"]
+    target = f"{'Agent Profile' if profile else '新 Agent Profile'}「{name}」"
+    return prompt_fields.shown([prompt_fields.Change("custom_prompt", target, old, new)], call.outside,
+                               also=arguments.keys() - {"action", "profile", "custom_prompt"})
+
+
+async def _confirming_profile(call: Call) -> str | None:
+    """What deleting an Agent Profile does, or changing its custom prompt after outside content, for the user to
+    confirm; None for the other calls."""
+    if call.arguments["action"] in ("create", "update"):
+        return await _changing_custom_prompt(call)
     if call.arguments["action"] != "delete":
         return None
     _required(call.arguments, "delete", "profile")
@@ -821,7 +881,7 @@ TOOLS: tuple[Tool, ...] = (
                                         "description": "Fallback Agent Profile id; null clears it."},
             },
         },
-        risk=Risk.WRITE, run=_profiles, escalate=_deleting_profile, read_actions=frozenset({"list"}),
+        risk=Risk.WRITE, run=_profiles, escalate=_confirming_profile, read_actions=frozenset({"list"}),
     ),
     Tool(
         name="looper_providers",
