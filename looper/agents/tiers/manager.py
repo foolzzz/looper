@@ -501,6 +501,20 @@ DIRECT_CREATE_SYSTEM_PROMPT = _swapped(
 )
 
 
+def operator_prompt_texts(manager: Any, agent_settings: AgentSettings) -> tuple[Harness, str]:
+    """The harness and the profile's custom prompt as the system prompt of ``manager``'s session carries them: a
+    session that is given neither has an empty one of each."""
+    session = manager._session_now()
+    if session_visibility.for_session(session.key, manager_id=manager.agent_id) is not None:
+        return Harness("", Layer.BUILTIN), ""
+    scope, inputs = session.scope, None
+    if scope is not None and scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
+        inputs = session_visibility.inputs_for(scope).inputs
+    return (agent_settings.harness if inputs is None or SessionInput.HARNESS in inputs
+            else Harness("", Layer.BUILTIN),
+            agent_settings.profile.custom_prompt if inputs is None or SessionInput.PROFILE_PROMPT in inputs else "")
+
+
 def root_adjusted(text: str) -> str:
     """Adapt built-in directory guidance to the file-only projects root, when configured."""
     from ..projects import projects_root
@@ -2388,7 +2402,7 @@ class ManagerAgent:
                 sections=state is None, turn=ask.turn, persona_scope=persona_scope, activity=activity))
         return Prepared(
             envelope=envelope, turn=ask.turn, message=ask.message, note=ask.note, retried=ask.retried, system_prompt=system_prompt,
-            prompt_texts=(lambda harness, custom: (harness.text, custom))(*self._operator_prompt_texts(agent_settings)),
+            prompt_texts=(lambda harness, custom: (harness.text, custom))(*operator_prompt_texts(self, agent_settings)),
             launch=launch, prompt_file=prompt_file, signature=signature, switch=switch, turn_text=turn_text,
             signature_components=signature_components,
             run=RunState(persona_scope=persona_scope), quoted=ask.quoted,
@@ -3022,19 +3036,6 @@ class ManagerAgent:
             return None
         return ResearchSources.of(tools, launch)
 
-    def _operator_prompt_texts(self, agent_settings: AgentSettings) -> tuple[Harness, str]:
-        """The harness and the profile's custom prompt as this session's system prompt carries them: a session that
-        is given neither has an empty one of each."""
-        scope = self._session_now().scope
-        inputs = None
-        if session_visibility.for_session(self._session_now().key, manager_id=self.agent_id) is not None:
-            return Harness("", Layer.BUILTIN), ""
-        if scope is not None and scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
-            inputs = session_visibility.inputs_for(scope).inputs
-        return (agent_settings.harness if inputs is None or SessionInput.HARNESS in inputs
-                else Harness("", Layer.BUILTIN),
-                agent_settings.profile.custom_prompt if inputs is None or SessionInput.PROFILE_PROMPT in inputs else "")
-
     async def _note_prompt_reads(self, prepared: Prepared) -> None:
         """What went into the stored texts of the turn's system prompt counts as read by its session, as content
         from elsewhere it read does (``ManagerOps.note_input``)."""
@@ -3118,7 +3119,7 @@ class ManagerAgent:
         if operator_inputs is None and chat_settings.turn_context_enabled():
             contract_name += "+TURN_CONTEXT_CONTRACT"
             contract += "\n" + TURN_CONTEXT_CONTRACT
-        harness, custom_prompt = self._operator_prompt_texts(agent_settings)
+        harness, custom_prompt = operator_prompt_texts(self, agent_settings)
         return build_system_prompt(
             harness=harness,
             custom_prompt=custom_prompt,

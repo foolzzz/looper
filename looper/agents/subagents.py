@@ -23,7 +23,7 @@ from ..db import agent_spawns, llm_records, role_configs
 from ..db.connection import get_pool
 from ..db.agent_spawns import FINISHED, CancelReason, SpawnState
 from ..db.tasks import ACTIVE_STATUSES
-from . import admission, git_jail, spawn, task_provenance
+from . import admission, git_jail, spawn
 from .agent_settings import Access, AgentType, Launch, load_agent_settings
 from .run_usage import CostStatus, cost_status
 from .runtimes import ReadOnly
@@ -297,9 +297,6 @@ class SpawnService:
                     self.runtime_root / ".local" / "explorers" / str(spawn_id))
                 directory = checkout.cwd
             step = dict(await self.pool.fetchrow("SELECT * FROM task_steps WHERE id = $1", row["step_id"]) or {})
-            await task_provenance.mark_used_prompts(row["task_id"], (
-                project.get("background"), settings.harness.text, settings.boundaries.text,
-                settings.profile.custom_prompt))
             system = build_explorer_prompt(settings, project=project, task_id=row["task_id"],
                 requirement=task_row["requirement"], step=step, knowledge=knowledge, role_config=role)
             child = ChildRun(SpawnKind.EXPLORER, system,

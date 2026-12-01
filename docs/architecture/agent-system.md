@@ -9463,17 +9463,17 @@ Reading these pages creates no setting or review and starts no classifier.
         schedule fires it, and when it is started, restarted or taken up again after a server restart
         (`task_provenance.mark_prompt_inputs`). A `looper_task_create` with `start` in such a case is held as
         `untrusted_inputs`. A scheduled firing still starts its task.
-      - And where a text is used (`task_provenance.mark_used_prompts`): before each Planner turn, each Worker or
-        Reviewer run (fallback ones too, before the outbound review's check) and each Explorer, advisor and advice
-        check run of the task, the task takes the marks of the very texts that run composes. A turn or run whose
-        marks cannot be recorded does not start.
+      - And where a text is used (`task_provenance.mark_used_prompts`): before each Planner turn and each Worker
+        or Reviewer run (fallback ones too, before the outbound review's check) the task takes the marks of the
+        very texts that turn or run composes. A turn or run whose marks cannot be recorded does not start.
       - A Manager's session counts the marks of its own system prompt's harness and profile prompt as read
         (`task_provenance.prompt_marks`, after any session switch).
       - Reading a marked project background back (`looper_projects`) counts its marks as the turn's read.
       - Not covered: a text stored without marks (an earlier release's value, a configuration import) marks
         nothing; a marked text copied with changes is another text; marked Agent Profile and settings texts read
-        back through their tools are not counted as read; the processor's prompts mark nothing; a Worker process
-        already running keeps the check it started with.
+        back through their tools are not counted as read; the prompts of the helper roles (Explorers, the advisor
+        and advice check, the processor) mark nothing of their own; a Worker process already running keeps the check
+        it started with.
       - Intents and intent rules: `intent`.
       - Direct, never marked from a Manager's reads: the dashboard, `/api/v1`, API clients' tools (their key is
         the operator's), a person's own gate reply or Planner chat message. A shell command that reaches these

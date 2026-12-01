@@ -35,7 +35,6 @@ from typing import Any, TypeVar
 
 from ..db import advisor_advice, agent_spawns
 from ..db.agent_spawns import SpawnState
-from . import task_provenance
 from .advice import (
     ADVISOR_CONTRACT, ADVISOR_ROLE_PROMPT, JUDGE_CONTRACT, JUDGE_ROLE_PROMPT, AdviceError, AdviceKind, AdviceRequest,
     AdviceResponse, AdviceStatus, advisor_turn, judge_turn, parse_bindings, parse_request, parse_response,
@@ -341,7 +340,6 @@ async def _judge(row: Mapping[str, Any], brief: Brief, request: AdviceRequest, *
     if not config.enabled:
         return await _end(row, SpawnState.FAILED, failure="judge",
                           detail="the advice_check role is turned off (Settings → Roles): no request goes out unjudged")
-    await task_provenance.mark_used_prompts(brief.task_id, (settings.profile.custom_prompt,))
     child = ChildRun(SpawnKind.ADVISOR, _system_prompt(AgentType.ADVICE_CHECK, settings, config, JUDGE_CONTRACT,
                                                        "JUDGE_CONTRACT"),
                      judge_turn(request), timeout_s=min(JUDGE_TIMEOUT_SEC, config.timeout_seconds or JUDGE_TIMEOUT_SEC,
@@ -382,7 +380,6 @@ async def _ask(row: Mapping[str, Any], brief: Brief, request: AdviceRequest, *, 
     if not config.enabled:
         return await _end(row, SpawnState.FAILED, failure="unavailable",
                           detail="the advisor role is turned off (Settings → Roles)")
-    await task_provenance.mark_used_prompts(brief.task_id, (settings.profile.custom_prompt,))
     child = ChildRun(SpawnKind.ADVISOR, _system_prompt(AgentType.ADVISOR, settings, config, ADVISOR_CONTRACT,
                                                        "ADVISOR_CONTRACT"),
                      advisor_turn(request), timeout_s=min(timeout_s, config.timeout_seconds or timeout_s),

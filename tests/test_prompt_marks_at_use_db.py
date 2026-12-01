@@ -293,10 +293,10 @@ def test_a_marked_background_shown_to_a_turn_counts_as_its_read(
     run_db(test, monkeypatch)
 
 
-# --- Helper runs ---
+# --- The merge itself ---
 
 
-def test_a_helper_run_marks_its_task_with_the_texts_it_composes(
+def test_a_run_marks_its_task_with_the_texts_it_composes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     from looper.agents import projects, task_provenance

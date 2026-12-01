@@ -4859,7 +4859,8 @@ def run(
                         from .routed_dialogs import seed_server
 
                         seed_server(database_url, routed=dialog.routed)
-                _seed_create_and_start(database_url)
+                if _postgres_url(database_url):  # a stub dialog has no database
+                    _seed_create_and_start(database_url)
                 if turn_context or dialog.turn_context:
                     _seed_turn_context(database_url)
                 reminder_now = REMINDER_NOW if mode == "fake" and dialog.id == "reminder_tools" else None

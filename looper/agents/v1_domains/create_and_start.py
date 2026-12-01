@@ -14,8 +14,8 @@ OPERATIONS = (
               level=ActionLevel.INSIDE),  # reads only Looper's own setting
     Operation("create_and_start.update", "POST", "/api/v1/create_and_start/update",
               "Set the Manager create-and-start setting.",
-              "Set the Manager create-and-start setting: whether the Manager starts a task it creates for the operator's "
-              "clear request. Null restores the disabled default.",
+              "Set the Manager create-and-start setting. It says whether the Manager starts a task it creates for the "
+              "operator's clear request. Null restores the disabled default.",
               _object({"enabled": {"type": ["boolean", "null"]}}, closed=True), VIEW,
               risk="high", confirms=True, operator_only=True,
               level=ActionLevel.INSIDE),  # changes only how Looper's own Manager creates tasks
