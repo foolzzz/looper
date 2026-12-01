@@ -9408,7 +9408,8 @@ Reading these pages creates no setting or review and starts no classifier.
       first turn:
       - its resume brief quotes a chat that is not the operator's own (`chat_content`). The operator's own are the
         dashboard's and their direct chat, told by the Telegram chat id, the chat's recorded sender
-        (`chat_direct_threads`) or the message being answered; a chat nothing tells, a group's included, is not;
+        (`chat_direct_threads`) or the message being answered, when that came through the chat's own bot (a dashboard
+        turn that names a bot chat's thread does not count); a chat nothing tells, a group's included, is not;
       - its brief carries the old session's handoff: what that session had read is stored in
         `manager_untrusted_reads` under the handoff's hash, and the new session takes it (`unknown` when it cannot
         be read). A handoff whose reads cannot be stored fails the switch, and the old session stays.
