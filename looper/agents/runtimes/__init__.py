@@ -812,6 +812,13 @@ class RuntimeAdapter(ABC):
         """Which of its project's own instruction files (``CLAUDE.md``, ``AGENTS.md``) a run in ``cwd`` is given,
         and how (``instructions``)."""
 
+    def given_instructions(self, cwd: str | Path, command: Sequence[str]) -> list[dict[str, Any]]:
+        """What the record of a run of ``command`` in ``cwd`` says of the project's instruction files
+        (``instructions.record``): those that run is given."""
+        from .instructions import record
+
+        return record(self.instruction_files(cwd), cwd)
+
     # --- The record ---
 
     def launch_record(self, launch: Launch) -> dict[str, Any]:

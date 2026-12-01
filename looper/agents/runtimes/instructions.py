@@ -165,10 +165,12 @@ def read_injected(path: Path, cwd: str | Path) -> Injected:
                     max(read.size - INJECTED_MAX_BYTES, 0))
 
 
-def injected_section(files: Sequence[InstructionFile], runtime_label: str, cwd: str | Path) -> str:
+def injected(files: Sequence[InstructionFile], runtime_label: str,
+             cwd: str | Path) -> tuple[str, list[dict[str, Any]]]:
     """The system prompt's part for the injected ones of ``files``, the project files of a run in ``cwd``, saying
-    where each came from; ``''`` without any (or when none could be read)."""
-    sections = []
+    where each came from (``''`` without any, or when none could be read), and the record entries (``record``) of
+    exactly the files it carries, from the same read."""
+    sections, entries = [], []
     for file in files:
         if file.delivery is not Delivery.INJECTED:
             continue
@@ -182,7 +184,22 @@ def injected_section(files: Sequence[InstructionFile], runtime_label: str, cwd: 
         if given.clipped:
             lines += ["", f"[clipped: {given.clipped} more bytes; read the file for the rest]"]
         sections.append("\n".join(lines))
-    return "\n\n".join(sections)
+        entries.append({**_entry(file, cwd), **_given_fields(given)})
+    return "\n\n".join(sections), entries
+
+
+def injected_section(files: Sequence[InstructionFile], runtime_label: str, cwd: str | Path) -> str:
+    """``injected``'s system prompt part alone."""
+    return injected(files, runtime_label, cwd)[0]
+
+
+def _entry(file: InstructionFile, cwd: str | Path) -> dict[str, Any]:
+    return {"path": os.path.relpath(file.path, Path(cwd).absolute()), "delivery": file.delivery.value}
+
+
+def _given_fields(given: Injected) -> dict[str, Any]:
+    return {"sha256": hashlib.sha256(given.text.strip().encode("utf-8")).hexdigest(), "bytes": given.size,
+            "clipped_bytes": given.clipped}
 
 
 def record(files: Sequence[InstructionFile], cwd: str | Path) -> list[dict[str, Any]]:
@@ -191,12 +208,10 @@ def record(files: Sequence[InstructionFile], cwd: str | Path) -> list[dict[str, 
     left out (``skipped``, a ``safe_read.Skip``, and ``error`` in words)."""
     entries = []
     for file in files:
-        entry: dict[str, Any] = {"path": os.path.relpath(file.path, Path(cwd).absolute()),
-                                 "delivery": file.delivery.value}
+        entry = _entry(file, cwd)
         if file.delivery is Delivery.INJECTED:
             given = read_injected(file.path, cwd)
-            entry.update({"skipped": given.skipped.value, "error": given.error} if given.skipped is not None else {
-                "sha256": hashlib.sha256(given.text.strip().encode("utf-8")).hexdigest(), "bytes": given.size,
-                "clipped_bytes": given.clipped})
+            entry.update({"skipped": given.skipped.value, "error": given.error} if given.skipped is not None
+                         else _given_fields(given))
         entries.append(entry)
     return entries
