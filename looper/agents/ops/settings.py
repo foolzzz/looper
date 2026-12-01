@@ -451,19 +451,34 @@ async def _confirming(call: Call) -> str | None:
 # Every other name asks first, so none is listed until there is a reason for one.
 ENV_NAMES_WITHOUT_CONFIRMATION: frozenset[str] = frozenset()
 
+_ENV_CHANGED = ("the layer or its environment changed since this call was checked: nothing was written; read it "
+                "again and repeat the call")
+
 # These only choose the warnings a confirmation carries; whether it asks is decided by the list above.
 _CODE_NAMES = frozenset({
     "PATH", "SHELL", "HOME", "ZDOTDIR", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "BASH_ENV", "ENV",
     "NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "PERL5LIB",
     "PERL5OPT", "RUBYLIB", "RUBYOPT", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "GIT_EXEC_PATH",
-    "GIT_SSH", "GIT_SSH_COMMAND"})
+    "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_ASKPASS", "SSH_ASKPASS", "SUDO_ASKPASS", "EDITOR",
+    "VISUAL", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "PAGER", "GIT_PAGER", "MANPAGER", "LESSOPEN", "LESSCLOSE",
+    "BROWSER", "PROMPT_COMMAND", "GIT_TEMPLATE_DIR", "GCONV_PATH", "CLASSPATH", "GOFLAGS", "RUSTC_WRAPPER",
+    "NPM_CONFIG_SCRIPT_SHELL", "CLAUDE_CODE_SHELL"})
 _CODE_PREFIXES = ("LD_", "DYLD_", "GIT_CONFIG")
 _TRAFFIC_NAMES = frozenset({
     "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
-    "CURL_CA_BUNDLE"})
-_TRAFFIC_SUFFIXES = ("_URL", "_PROXY", "_ENDPOINT")
+    "CURL_CA_BUNDLE", "AWS_CA_BUNDLE", "GIT_SSL_CAINFO", "GIT_SSL_NO_VERIFY", "SSLKEYLOGFILE", "GOPROXY", "GOSUMDB",
+    "NPM_CONFIG_REGISTRY", "PIP_TRUSTED_HOST", "UV_DEFAULT_INDEX", "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX"})
+_TRAFFIC_SUFFIXES = ("_URL", "_PROXY", "_ENDPOINT", "_API_BASE", "_HOST")
 ENV_PREFIX_CHARS = 32  # of a new value, at most, and never more than half of it
 _URL_USER = re.compile(r"(//)[^/?#\s]*@|^[^/?#\s]*:[^/?#\s]*@")
+# Where an address starts: any ``scheme://``, and the web schemes however their slashes are written.
+_URL_START = re.compile(r"(?:(?<![A-Za-z])(?:https?|wss?|ftp):[/\\]*|[A-Za-z][A-Za-z0-9+.-]*://)", re.IGNORECASE)
+_URL_END = re.compile(r"[/?# ]")
+# A host (a name, or a bracketed IPv6 address) with an optional port.
+_HOST_PORT = re.compile(r"(?:\[[^\]]*\]|[^:\[\]]*)(?::[0-9]*)?")
+_PLAIN_HOST = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.?)(?::[0-9]+)?")
+_QUOTE_BREAKERS = frozenset('`"\\<>')
 
 
 def _env_kinds(names: list[str]) -> tuple[list[str], list[str]]:
@@ -490,12 +505,81 @@ def _env_binding(place: _Place, before: Mapping[str, str | None]) -> dict[str, A
             "env_sha256": hashlib.sha256(stored.encode("utf-8", "surrogatepass")).hexdigest()}
 
 
-def _env_prefix(value: str) -> str:
-    """The start of a new value as the confirmation shows it: secrets masked first, never the whole value, and
-    nothing that could start a line of its own."""
-    masked = redact_diagnostic(redact(mask_secrets(_URL_USER.sub(r"\1***@", value))))
-    shown = masked[:min(ENV_PREFIX_CHARS, len(value) // 2)]
-    return "".join(char if char.isprintable() else "\ufffd" for char in shown)
+def _quoted(text: str) -> str:
+    """Part of a value as a confirmation quotes it: printable ASCII in a code span, everything else (what could end
+    the span, start markup or a new line, or pass for other characters) written as its ``\\uXXXX``."""
+    escaped = "".join(char if " " <= char <= "~" and char not in _QUOTE_BREAKERS
+                      else f"\\u{ord(char):04x}" if ord(char) <= 0xFFFF else f"\\U{ord(char):08x}" for char in text)
+    return f"`{escaped}`"
+
+
+def _env_prefix(value: str, end: int) -> str:
+    """The start of a new value, up to ``end``, as the confirmation shows it: secrets masked first, never the whole
+    value."""
+    masked = redact_diagnostic(redact(mask_secrets(_URL_USER.sub(r"\1***@", value[:end]))))
+    return masked[:min(ENV_PREFIX_CHARS, len(value) // 2, end)]
+
+
+def _address(scheme: str, rest: str) -> tuple[str | None, bool]:
+    """The address that starts ``rest`` as shown (``scheme``, any userinfo masked, the whole host and port, never what
+    follows), and whether programs agree on which host it means. None when no host can be told apart."""
+    authority = _URL_END.split(rest, maxsplit=1)[0]
+    _, user, host = authority.rpartition("@")
+    shown: str | None = None
+    if host and _HOST_PORT.fullmatch(host):
+        shown = _quoted(f"{scheme}{'***@' if user else ''}{redact(host)}")
+    sure = shown is not None and "\\" not in authority and (not scheme or scheme.endswith("://")) \
+        and not any(char in host for char in ",;|\t\r\n%")
+    if "\\" in authority:
+        # Some programs end the host at a backslash: show that reading too when it is a plain host name.
+        first = authority.split("\\", 1)[0].rpartition("@")[2]
+        if _PLAIN_HOST.fullmatch(first):
+            shown = "、".join(filter(None, (_quoted(f"{scheme}{redact(first)}"), shown)))
+    return shown, sure
+
+
+def _bare_address(name: str, value: str) -> tuple[str, bool] | None:
+    """A traffic variable's value written without a scheme (``host:port``), as ``_address`` shows it; None when it is
+    not one."""
+    text = value.strip()
+    if not _env_kinds([name])[1] or not text or any(char in text for char in " ,|"):
+        return None
+    host = _URL_END.split(text, maxsplit=1)[0].rpartition("@")[2]
+    if "." not in host and not re.search(r":[0-9]+$", host) and host.lower() != "localhost":
+        return None
+    shown, sure = _address("", text)
+    return None if shown is None else (shown, sure)
+
+
+def _env_value(name: str, value: str) -> str:
+    """A new value as the confirmation describes it: its length; every address in it with its whole host (the rest
+    masked); otherwise a masked start of it."""
+    found = list(_URL_START.finditer(value))
+    addresses: list[tuple[str | None, bool]] = []
+    for index, match in enumerate(found):
+        end = found[index + 1].start() if index + 1 < len(found) else len(value)
+        rest = value[match.end():end]
+        if end < len(value):
+            rest = re.sub(r"[ ,;|]+(?:(?:direct|off)[ ,;|]*)?$", "", rest)  # the separator before the next one
+        else:
+            rest = re.sub(r"[,|](?:direct|off)$", "", rest)
+        addresses.append(_address(match[0], rest))
+    if not found and (bare := _bare_address(name, value)) is not None:
+        addresses.append(bare)
+    words = f"新值长度 {len(value)}"
+    start = found[0].start() if found else len(value)
+    starts_with_address = bool(addresses) and not value[:start if found else 0].strip()
+    if not starts_with_address:
+        prefix = _env_prefix(value, start)
+        words += f"，前缀 {_quoted(prefix)}…" if prefix else "，前缀不显示"
+    shown = [text for text, _ in addresses if text is not None]
+    if shown:
+        words += f"，地址 {'、'.join(shown)}（其余部分已打码）"
+    if not all(sure for _, sure in addresses):
+        words += "（有地址写法不常规，无法确定程序实际连接哪个主机）"
+    if any(not " " <= char <= "~" for char in value):
+        words += "（含可打印 ASCII 之外的字符，已转义显示）"
+    return words
 
 
 def _env_lines(place: _Place, before: Mapping[str, str | None], after: Mapping[str, str | None]) -> list[str]:
@@ -510,8 +594,7 @@ def _env_lines(place: _Place, before: Mapping[str, str | None], after: Mapping[s
         elif after[name] is None:
             lines.append(f"- [{place.words}] 取消继承 {name}（运行时不带这个变量）")
         else:
-            value = after[name]
-            lines.append(f"- [{place.words}] 设置 {name}：新值长度 {len(value)}，前缀「{_env_prefix(value)}…」")
+            lines.append(f"- [{place.words}] 设置 {name}：{_env_value(name, after[name])}")
     code, traffic = _env_kinds(names)
     if code:
         lines.append(f"⚠️ 改变运行哪个程序或加载哪些代码：{', '.join(code)}")
@@ -561,14 +644,18 @@ async def _read(place: _Place) -> dict[str, Any]:
     return await answered(agent_settings.project_settings_view(place.project_id))
 
 
-async def _write(place: _Place, data: dict[str, Any]) -> dict[str, Any]:
-    """Set the place's layer as the dashboard does; the view it answers with (as ``_read``)."""
+async def _write(place: _Place, data: dict[str, Any],
+                 expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
+    """Set the place's layer as the dashboard does; the view it answers with (as ``_read``). With ``expected_env``,
+    only while the layer's environment is that one (``db_layers.EnvChanged`` otherwise)."""
     if place.layer is Layer.SYSTEM:
-        return await answered(agent_settings.update_system(data))
+        return await answered(agent_settings.update_system(data, expected_env=expected_env))
     if place.layer is Layer.ROLE:
-        return await answered(agent_settings.update_role(place.role.value if place.role else "", data))
+        return await answered(agent_settings.update_role(place.role.value if place.role else "", data,
+                                                         expected_env=expected_env))
     return await answered(agent_settings.update_project(place.project_id or "", data,
-                                                        role=place.role.value if place.role else None))
+                                                        role=place.role.value if place.role else None,
+                                                        expected_env=expected_env))
 
 
 def _own(place: _Place, view: Mapping[str, Any]) -> dict[str, Any]:
@@ -597,14 +684,18 @@ async def _set(call: Call) -> dict[str, Any]:
     data = await _layer_data(place, values)
     profiles = {row["id"]: row["name"] for row in await db_profiles.list_profiles()}
     before = _own(place, await _read(place))
+    expected_env: dict[str, str | None] | None = None
     if "env" in data and not _direct(call.turn):
         # What was checked (and confirmed) is this layer with this environment: anything else writes nothing.
-        current = {entry["key"]: entry["value"] for entry in before["env"]}
-        if call.confirmation.get("env_binding") != _env_binding(place, current):
-            raise OpError(ErrorCode.CONFLICT, "the layer or its environment changed since this call was checked: "
-                                              "nothing was written; read it again and repeat the call")
+        expected_env = {entry["key"]: entry["value"] for entry in before["env"]}
+        if call.confirmation.get("env_binding") != _env_binding(place, expected_env):
+            raise OpError(ErrorCode.CONFLICT, _ENV_CHANGED)
     timeout_before = await _timeout(place)
-    view = await _write(place, data) if data else None
+    try:
+        # The write compares the environment again in its own transaction: a change since the read above wins.
+        view = await _write(place, data, expected_env) if data else None
+    except db_layers.EnvChanged:
+        raise OpError(ErrorCode.CONFLICT, _ENV_CHANGED) from None
     if "timeout_seconds" in values and place.role is not None:
         if await db_roles.set_config(place.role.value, {"timeout_seconds": values["timeout_seconds"] or 0}) is None:
             raise OpError(ErrorCode.NOT_FOUND, f"role {place.role.value!r} has no configuration")
