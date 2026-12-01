@@ -472,7 +472,8 @@ def _repo(repo: Path) -> None:
 
 
 def test_dsh_room_sessions_are_managed_and_cleanup_keeps_active_tasks(tmp_path: Path) -> None:
-    from looper.agents.room import remove_run_sessions, run_session_dir, sweep_run_sessions
+    from looper.agents.room import (
+        remove_run_sessions, run_session_dir, stage_expired_run_sessions, sweep_run_sessions)
 
     directories = {}
     for task in ("active", "recent", "expired"):
@@ -483,8 +484,10 @@ def test_dsh_room_sessions_are_managed_and_cleanup_keeps_active_tasks(tmp_path: 
         directories[task] = directory
     owners = tmp_path / ".local/dsh/owners/resident"
     owners.mkdir(parents=True)
-    removed = sweep_run_sessions(tmp_path, keep=["active", "recent"])
-    assert removed == [directories["expired"].parent]
+    stage_expired_run_sessions(tmp_path, ["active", "recent"])
+    removed = sweep_run_sessions(tmp_path)
+    assert [path.name for path in removed] == ["expired"]
+    assert not directories["expired"].exists()
     assert directories["active"].is_dir() and directories["recent"].is_dir() and owners.is_dir()
     remove_run_sessions(tmp_path, "recent")
     assert not directories["recent"].exists()
@@ -492,7 +495,7 @@ def test_dsh_room_sessions_are_managed_and_cleanup_keeps_active_tasks(tmp_path: 
 
 
 def test_dsh_room_cleanup_does_not_follow_a_linked_managed_parent(tmp_path: Path) -> None:
-    from looper.agents.room import remove_run_sessions, sweep_run_sessions
+    from looper.agents.room import remove_run_sessions, stage_expired_run_sessions, sweep_run_sessions
 
     outside = tmp_path / "outside"
     (outside / "expired").mkdir(parents=True)
@@ -500,7 +503,8 @@ def test_dsh_room_cleanup_does_not_follow_a_linked_managed_parent(tmp_path: Path
     parent = tmp_path / ".local/dsh"
     parent.mkdir(parents=True)
     (parent / "run-sessions").symlink_to(outside, target_is_directory=True)
-    assert sweep_run_sessions(tmp_path, keep=[]) == []
+    assert stage_expired_run_sessions(tmp_path, []) == []
+    assert sweep_run_sessions(tmp_path) == []
     remove_run_sessions(tmp_path, "expired")
     assert (outside / "expired/history").read_bytes() == b"untouched"
 
