@@ -1,0 +1,465 @@
+"""Where Looper calls a model, and the Agent Profile that applies there.
+
+The registry is the list. ``layers`` is derived from ``agent_settings._chain`` so it cannot drift from
+resolution. This module only reads: it does not change a profile, a setting, or the order those layers
+resolve in.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from enum import Enum
+from types import MappingProxyType, SimpleNamespace
+from typing import Any
+
+from .agent_settings import AgentSettings, AgentType, Layer, _chain, load_agent_settings
+from .profile_registry import AgentProfile, RegistryError, ResolvedAgentProfile
+
+# Every current AgentType calls a model. Morning brief, the status card, reminders, skill proposals,
+# acceptance and command schedules do not, and they are not agent types. An idle check is a manager turn
+# (``manager.background``), not a separate type.
+DOES_NOT_CALL_MODEL: Mapping[AgentType, str] = MappingProxyType({})
+
+
+class Group(str, Enum):
+    """The page group a use belongs to."""
+
+    CONVERSATION = "conversation"
+    TASK_EXECUTION = "task_execution"
+    MESSAGE_PROCESSING = "message_processing"
+    REVIEW_ADVICE = "review_advice"
+    MEMORY = "memory"
+
+
+class Requirement(str, Enum):
+    """A constraint the profile for this use has to meet, beyond the role's stored capabilities."""
+
+    NO_TOOLS = "NO_TOOLS"
+    RESIDENT_SESSION = "RESIDENT_SESSION"
+    READ_ONLY_ENFORCED = "READ_ONLY_ENFORCED"
+    CLAUDE_CODE_SANDBOX = "CLAUDE_CODE_SANDBOX"
+    NOT_GATEWAY_TRANSLATED = "NOT_GATEWAY_TRANSLATED"
+
+
+class Follows(str, Enum):
+    """Whose profile a derived use shows. The derived use has no setting of its own."""
+
+    MANAGER = "manager"
+    PREVIOUS_SESSION = "previous_session"
+    SEAT = "seat"
+    PLANNER = "planner"
+
+
+class SideEffect(str, Enum):
+    """What changing this use's profile is already known to do."""
+
+    INVALIDATES_SUBSCRIPTIONS = "INVALIDATES_SUBSCRIPTIONS"
+    OPERATOR_ONLY = "OPERATOR_ONLY"
+    RUNNING_STEPS_KEEP_OLD = "RUNNING_STEPS_KEEP_OLD"
+
+
+class Incompatibility(str, Enum):
+    """Why a profile cannot be chosen for a use. These are codes, not parsed error text."""
+
+    RUNTIME_LACKS_NO_TOOLS = "runtime_lacks_no_tools"
+    RUNTIME_LACKS_RESIDENT_SESSION = "runtime_lacks_resident_session"
+    READ_ONLY_NOT_ENFORCED = "read_only_not_enforced"
+    NOT_CLAUDE_CODE = "not_claude_code"
+    GATEWAY_TRANSLATED = "gateway_translated"
+    RUNTIME_LACKS_ROLE_CAPABILITIES = "runtime_lacks_role_capabilities"
+    RUNTIME_EXCLUDES_ROLE = "runtime_excludes_role"
+    RUNTIME_UNKNOWN = "runtime_unknown"
+    BINDING_INVALID = "binding_invalid"
+
+
+@dataclass(frozen=True)
+class ModelUse:
+    """One place Looper calls a model."""
+
+    id: str
+    role: AgentType
+    group: Group
+    purpose: str
+    requires: frozenset[Requirement] = frozenset()
+    follows: Follows | None = None
+    side_effects: frozenset[SideEffect] = frozenset()
+    no_default: bool = False
+
+    @property
+    def layers(self) -> tuple[Layer, ...]:
+        """The layers ``_chain`` applies to this use's role, including a project's layers."""
+        return chain_layers(self.role)
+
+
+def _use(
+    use_id: str, role: AgentType, group: Group, purpose: str, *requires: Requirement,
+    follows: Follows | None = None, side_effects: tuple[SideEffect, ...] = (), no_default: bool = False,
+) -> ModelUse:
+    return ModelUse(use_id, role, group, purpose, frozenset(requires), follows, frozenset(side_effects),
+                    no_default)
+
+
+# The initial entries. Processor purposes share one role layer; they are four rows, not four settings.
+# ``consult`` uses the worker's layer sequence (the same sequence a reviewer has) and shows a profile only
+# when the worker and reviewer global profiles are the same. ``manager.handoff`` shows the manager's global
+# profile, which a session starts from, and says that it follows the previous session.
+REGISTRY: tuple[ModelUse, ...] = (
+    _use("manager", AgentType.MANAGER, Group.CONVERSATION,
+         "The resident session that talks with the operator.", Requirement.RESIDENT_SESSION),
+    _use("manager.background", AgentType.MANAGER, Group.CONVERSATION,
+         "A manager turn that runs while the session is idle.", Requirement.RESIDENT_SESSION,
+         follows=Follows.MANAGER),
+    _use("manager.handoff", AgentType.MANAGER, Group.CONVERSATION,
+         "The turn that continues a manager session from the profile that session already has.",
+         Requirement.RESIDENT_SESSION, follows=Follows.PREVIOUS_SESSION),
+    _use("planner", AgentType.PLANNER, Group.TASK_EXECUTION,
+         "Plans a task and keeps its resident session.", Requirement.RESIDENT_SESSION),
+    _use("worker", AgentType.WORKER, Group.TASK_EXECUTION,
+         "Runs one step of a task.", side_effects=(SideEffect.RUNNING_STEPS_KEEP_OLD,)),
+    _use("reviewer", AgentType.REVIEWER, Group.TASK_EXECUTION,
+         "Reviews one step of a task.", side_effects=(SideEffect.RUNNING_STEPS_KEEP_OLD,)),
+    _use("consult", AgentType.WORKER, Group.TASK_EXECUTION,
+         "A read-only question answered as the worker or reviewer seat it follows.",
+         Requirement.READ_ONLY_ENFORCED, Requirement.NOT_GATEWAY_TRANSLATED, follows=Follows.SEAT),
+    _use("explorer", AgentType.EXPLORER, Group.TASK_EXECUTION,
+         "Reads a project without changing it.",
+         Requirement.READ_ONLY_ENFORCED, Requirement.NOT_GATEWAY_TRANSLATED),
+    _use("task_manager", AgentType.TASK_MANAGER, Group.TASK_EXECUTION,
+         "The operator's task manager, in a Claude Code sandbox.", Requirement.CLAUDE_CODE_SANDBOX),
+    _use("processor.subscription", AgentType.PROCESSOR, Group.MESSAGE_PROCESSING,
+         "Reads a subscription's new messages with no tools.",
+         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
+         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,)),
+    _use("processor.extraction", AgentType.PROCESSOR, Group.MESSAGE_PROCESSING,
+         "Extracts leads from messages with no tools.",
+         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
+         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,)),
+    _use("processor.intent_recognition", AgentType.PROCESSOR, Group.MESSAGE_PROCESSING,
+         "Classifies intent in messages with no tools.",
+         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
+         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,)),
+    _use("processor.leads_backfill", AgentType.PROCESSOR, Group.MESSAGE_PROCESSING,
+         "Backfills leads from older messages with no tools.",
+         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
+         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,)),
+    _use("leads_check", AgentType.LEADS_CHECK, Group.MESSAGE_PROCESSING,
+         "Checks what an extraction found, with no tools.",
+         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
+         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,)),
+    _use("advisor", AgentType.ADVISOR, Group.REVIEW_ADVICE,
+         "Advises another run, with no tools.", Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED),
+    _use("advice_check", AgentType.ADVICE_CHECK, Group.REVIEW_ADVICE,
+         "Checks advice another run would follow, with no tools.",
+         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED),
+    _use("outbound_check", AgentType.OUTBOUND_CHECK, Group.REVIEW_ADVICE,
+         "Checks an outbound action before it is sent.",
+         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
+         side_effects=(SideEffect.OPERATOR_ONLY,)),
+    _use("memory_draft", AgentType.MEMORY_DRAFT, Group.MEMORY,
+         "Drafts a memory note in a private run, with no tools.",
+         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED),
+    _use("memory_retro", AgentType.MEMORY_RETRO, Group.MEMORY,
+         "Reviews memories in a private run. It has no built-in profile.",
+         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED, no_default=True),
+    _use("gate", AgentType.PLANNER, Group.TASK_EXECUTION,
+         "The planner turn that answers a gate.", Requirement.RESIDENT_SESSION, follows=Follows.PLANNER),
+)
+
+
+def chain_layers(role: AgentType) -> tuple[Layer, ...]:
+    """The layers ``_chain`` returns for ``role`` when a project is in scope."""
+    return tuple(layer for layer, _role in _chain(role, "project"))
+
+
+def profile_override_layers(role: AgentType) -> frozenset[Layer]:
+    """Layers whose stored profile ``resolve`` actually applies for ``role``, except system and role.
+
+    The condition matches ``resolve``: an explorer ignores a project layer that names no role, and a task
+    manager applies only its role layer and its task override. System and role are the global profile, not
+    an override count.
+    """
+    found: list[Layer] = []
+    for layer, layer_role in _chain(role, "project"):
+        own_role_layer = role not in (AgentType.EXPLORER, AgentType.TASK_MANAGER) or layer_role is role
+        own_profile_layer = layer in (Layer.ROLE, Layer.TASK) if role is AgentType.TASK_MANAGER else own_role_layer
+        if own_profile_layer and layer not in (Layer.SYSTEM, Layer.ROLE):
+            found.append(layer)
+    return frozenset(found)
+
+
+def counted_roles(use: ModelUse) -> tuple[AgentType, ...]:
+    """Roles whose stored overrides count for ``use``. A seat follows both the worker and the reviewer."""
+    if use.follows is Follows.SEAT:
+        return (AgentType.WORKER, AgentType.REVIEWER)
+    return (use.role,)
+
+
+@dataclass(frozen=True)
+class StoredOverride:
+    """One stored profile selection outside the global system and role layers."""
+
+    layer: Layer
+    role: str | None
+    place_id: str
+
+
+_BUCKET = {
+    Layer.PROJECT: "project",
+    Layer.ROLE_PROJECT: "project",
+    Layer.TASK: "task",
+    Layer.PLANNER_TASK: "task",
+    Layer.PLANNER_STEP: "task",
+    Layer.TASK_ROLE: "task",
+    Layer.SCHEDULE: "schedule",
+    Layer.MANAGER: "manager",
+    Layer.SESSION: "conversation",
+}
+
+
+def _matches(role: AgentType, row: StoredOverride) -> bool:
+    if row.layer not in profile_override_layers(role):
+        return False
+    if row.layer is Layer.PROJECT:
+        return row.role is None
+    if row.layer in (Layer.MANAGER, Layer.SESSION):
+        return role is AgentType.MANAGER
+    return row.role == role.value
+
+
+def count_overrides(roles: Iterable[AgentType], rows: Iterable[StoredOverride]) -> dict[str, int]:
+    """How many distinct places override ``roles``. A place shared by two roles counts once."""
+    places = {name: set() for name in ("project", "task", "schedule", "manager", "conversation")}
+    for role in roles:
+        for row in rows:
+            if _matches(role, row):
+                places[_BUCKET[row.layer]].add(row.place_id)
+    return {name: len(found) for name, found in places.items()}
+
+
+def _dedupe(reasons: Iterable[Incompatibility]) -> tuple[Incompatibility, ...]:
+    return tuple(dict.fromkeys(reasons))
+
+
+def _role_reasons(profile: AgentProfile, role: AgentType) -> tuple[Incompatibility, ...]:
+    """The same capability checks as ``check_roles``, as codes instead of ``RegistryError`` text."""
+    from .runtimes import ADAPTERS, ROLE_CAPABILITIES, Capability, ReadOnly
+
+    reasons: list[Incompatibility] = []
+    adapter = ADAPTERS.get(profile.runtime.type)
+    if adapter is None:
+        reasons.append(Incompatibility.RUNTIME_UNKNOWN)
+        return tuple(reasons)
+    if adapter.roles is not None and role.value not in adapter.roles:
+        reasons.append(Incompatibility.RUNTIME_EXCLUDES_ROLE)
+    key = "manager" if role is AgentType.TASK_MANAGER else role.value
+    needs = ROLE_CAPABILITIES.get(key)
+    if needs is None:
+        reasons.append(Incompatibility.RUNTIME_LACKS_ROLE_CAPABILITIES)
+    else:
+        missing = needs - profile.runtime.capabilities
+        if Capability.NO_TOOLS in missing:
+            reasons.append(Incompatibility.RUNTIME_LACKS_NO_TOOLS)
+        if Capability.RESIDENT_SESSION in missing:
+            reasons.append(Incompatibility.RUNTIME_LACKS_RESIDENT_SESSION)
+        if missing - {Capability.NO_TOOLS, Capability.RESIDENT_SESSION}:
+            reasons.append(Incompatibility.RUNTIME_LACKS_ROLE_CAPABILITIES)
+    if (role is AgentType.EXPLORER
+            and adapter.read_only_for(profile.runtime.capabilities) is ReadOnly.CHECK):
+        reasons.append(Incompatibility.READ_ONLY_NOT_ENFORCED)
+    return tuple(reasons)
+
+
+def _is_translated(profile: AgentProfile) -> bool:
+    from .llmrec.gateway import translated
+    from .runtimes import ADAPTERS
+
+    adapter = ADAPTERS.get(profile.runtime.type)
+    if adapter is None:
+        return False
+    resolved = getattr(profile, "resolved_model", None)
+    probe_profile = SimpleNamespace(resolved_model=resolved) if resolved is not None else profile
+    return translated(SimpleNamespace(runtime=adapter, profile=probe_profile))
+
+
+def _requirement_reasons(profile: AgentProfile, requires: frozenset[Requirement]) -> tuple[Incompatibility, ...]:
+    from .runtimes import ADAPTERS, Capability, ReadOnly
+
+    reasons: list[Incompatibility] = []
+    adapter = ADAPTERS.get(profile.runtime.type)
+    capabilities = profile.runtime.capabilities
+    if Requirement.RESIDENT_SESSION in requires and Capability.RESIDENT_SESSION not in capabilities:
+        reasons.append(Incompatibility.RUNTIME_LACKS_RESIDENT_SESSION)
+    if Requirement.NO_TOOLS in requires and (
+            adapter is None or Capability.NO_TOOLS not in capabilities
+            or Capability.NO_TOOLS not in adapter.capabilities):
+        reasons.append(Incompatibility.RUNTIME_LACKS_NO_TOOLS)
+    if Requirement.READ_ONLY_ENFORCED in requires and (
+            adapter is None or adapter.read_only_for(capabilities) is ReadOnly.CHECK):
+        reasons.append(Incompatibility.READ_ONLY_NOT_ENFORCED)
+    if Requirement.CLAUDE_CODE_SANDBOX in requires and profile.runtime.type != "claude-code":
+        reasons.append(Incompatibility.NOT_CLAUDE_CODE)
+    if Requirement.NOT_GATEWAY_TRANSLATED in requires and _is_translated(profile):
+        reasons.append(Incompatibility.GATEWAY_TRANSLATED)
+    return tuple(reasons)
+
+
+def incompatibilities(use: ModelUse, profile: AgentProfile) -> tuple[Incompatibility, ...]:
+    """Why ``profile`` cannot run ``use``. A seat is compatible when either seat role can run it."""
+    if use.follows is Follows.SEAT:
+        worker = _role_reasons(profile, AgentType.WORKER)
+        reviewer = _role_reasons(profile, AgentType.REVIEWER)
+        role_reasons = worker if worker and reviewer else ()
+    else:
+        role_reasons = _role_reasons(profile, use.role)
+    return _dedupe((*role_reasons, *_requirement_reasons(profile, use.requires)))
+
+
+def _profile_view(settings: AgentSettings) -> dict[str, Any]:
+    profile = settings.profile
+    model = profile.model
+    return {
+        "profile_id": profile.id,
+        "name": profile.name,
+        "runtime": profile.runtime.name,
+        "model": model if isinstance(model, str) else str(model),
+        "effort": profile.effort,
+    }
+
+
+def _identity(settings: AgentSettings) -> tuple[Any, ...]:
+    view = _profile_view(settings)
+    return (view["name"], view["runtime"], view["model"], view["effort"])
+
+
+def _global_layer(settings: AgentSettings) -> str | None:
+    if settings.profile_source in (Layer.BUILTIN, Layer.SYSTEM, Layer.ROLE):
+        return settings.profile_source.value
+    return None
+
+
+def _runnable(settings: AgentSettings) -> bool:
+    return settings.profile_error is None and settings.error is None
+
+
+def _problem(settings: AgentSettings) -> str | None:
+    return settings.profile_error or settings.error
+
+
+def _effective(use: ModelUse, settings: Mapping[AgentType, AgentSettings],
+               ) -> tuple[dict[str, Any] | None, str | None, bool | None, str | None]:
+    if use.follows is Follows.SEAT:
+        worker = settings[AgentType.WORKER]
+        reviewer = settings[AgentType.REVIEWER]
+        if _identity(worker) != _identity(reviewer):
+            return None, None, None, None
+        layer = _global_layer(worker) if worker.profile_source == reviewer.profile_source else None
+        return (_profile_view(worker), layer, _runnable(worker) and _runnable(reviewer),
+                _problem(worker) or _problem(reviewer))
+    chosen = settings[use.role]
+    return _profile_view(chosen), _global_layer(chosen), _runnable(chosen), _problem(chosen)
+
+
+def _compatible(use: ModelUse, catalog: Sequence[tuple[str, str, AgentProfile | None]]) -> list[dict[str, Any]]:
+    rows = []
+    for profile_id, name, profile in catalog:
+        if profile is None:
+            reasons = (Incompatibility.BINDING_INVALID,)
+        else:
+            reasons = incompatibilities(use, profile)
+        rows.append({
+            "profile_id": profile_id,
+            "name": name,
+            "compatible": not reasons,
+            "reasons": [reason.value for reason in reasons],
+        })
+    rows.sort(key=lambda row: (row["name"], row["profile_id"]))
+    return rows
+
+
+def assemble_use(
+    use: ModelUse, settings: Mapping[AgentType, AgentSettings],
+    catalog: Sequence[tuple[str, str, AgentProfile | None]], overrides: Sequence[StoredOverride],
+) -> dict[str, Any]:
+    """One use as ``model_uses.list`` returns it, from settings already loaded."""
+    profile, layer, runnable, problem = _effective(use, settings)
+    return {
+        "id": use.id,
+        "role": use.role.value,
+        "group": use.group.value,
+        "purpose": use.purpose,
+        "layers": [item.value for item in use.layers],
+        "requires": sorted(item.value for item in use.requires),
+        "follows": None if use.follows is None else use.follows.value,
+        "side_effects": sorted(item.value for item in use.side_effects),
+        "no_default": use.no_default,
+        "profile": profile,
+        "layer": layer,
+        "runnable": runnable,
+        "problem": problem,
+        "compatible_profiles": _compatible(use, catalog),
+        "overrides": count_overrides(counted_roles(use), overrides),
+    }
+
+
+def _parse_profile(row: Mapping[str, Any]) -> AgentProfile | None:
+    try:
+        return ResolvedAgentProfile.from_row(row)
+    except (KeyError, TypeError, ValueError, AttributeError, RegistryError):
+        try:
+            return AgentProfile.from_row(row)
+        except (KeyError, TypeError, ValueError, AttributeError, RegistryError):
+            return None
+
+
+async def _catalog() -> tuple[tuple[str, str, AgentProfile | None], ...]:
+    from ..db import profile_registry as db
+
+    found = []
+    for row in await db.list_profiles():
+        profile = _parse_profile(row)
+        if profile is None:
+            found.append((str(row.get("id") or ""), str(row.get("name") or ""), None))
+        else:
+            found.append((profile.id, profile.name, profile))
+    return tuple(found)
+
+
+async def _stored_overrides() -> tuple[StoredOverride, ...]:
+    """Stored selections, including planner choices a project's allow-list would drop at launch."""
+    from ..db.connection import get_pool
+
+    pool = get_pool()
+    rows: list[StoredOverride] = []
+    for record in await pool.fetch(
+            "SELECT scope, role, project_id FROM agent_setting_layers "
+            "WHERE scope IN ('project', 'role_project') AND profile_id IS NOT NULL"):
+        rows.append(StoredOverride(Layer(record["scope"]), record["role"], record["project_id"]))
+    for record in await pool.fetch("SELECT role, task_id FROM task_profile_overrides"):
+        rows.append(StoredOverride(Layer.TASK, record["role"], record["task_id"]))
+    for record in await pool.fetch("SELECT role, task_id, step_id FROM task_planner_profiles"):
+        layer = Layer.PLANNER_TASK if record["step_id"] is None else Layer.PLANNER_STEP
+        rows.append(StoredOverride(layer, record["role"], record["task_id"]))
+    for record in await pool.fetch("SELECT task_id, kind FROM task_roles WHERE profile_id IS NOT NULL"):
+        role = "worker" if record["kind"] == "work" else "reviewer"
+        rows.append(StoredOverride(Layer.TASK_ROLE, role, record["task_id"]))
+    for record in await pool.fetch("SELECT schedule_id, role FROM schedule_profile_overrides"):
+        rows.append(StoredOverride(Layer.SCHEDULE, record["role"], record["schedule_id"]))
+    for record in await pool.fetch(
+            "SELECT id FROM managers WHERE profile_id IS NOT NULL AND id <> 'manager'"):
+        rows.append(StoredOverride(Layer.MANAGER, AgentType.MANAGER.value, record["id"]))
+    for record in await pool.fetch(
+            "SELECT agent_id FROM agent_sessions WHERE selected_profile_id IS NOT NULL"):
+        rows.append(StoredOverride(Layer.SESSION, AgentType.MANAGER.value, record["agent_id"]))
+    return tuple(rows)
+
+
+async def list_uses() -> dict[str, Any]:
+    """Every registered use with the global profile that applies now. Read only."""
+    loaded: dict[AgentType, AgentSettings] = {}
+    for role in dict.fromkeys(use.role for use in REGISTRY):
+        loaded[role] = await load_agent_settings(
+            role, manager_session=False, manager_id="manager", wait=False)
+    catalog = await _catalog()
+    overrides = await _stored_overrides()
+    return {"uses": [assemble_use(use, loaded, catalog, overrides) for use in REGISTRY]}
