@@ -333,6 +333,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
     ids = {item["operationId"] for methods in api_v1.document()["paths"].values() for item in methods.values()}
     old = set(frozen["operation_ids"])
     assert ids - old == {
+        "model_uses.list",  # read-only registry of where a model is called
         "tasks.create_draft", "task_conversations.get", "task_conversations.update", "tasks.done",
         "tasks.task_manager_profile_get", "tasks.task_manager_profile_set",
         "tasks.task_manager_branch_set", "tasks.task_manager_ref_report_resolve",  # operator-only, no Manager tool

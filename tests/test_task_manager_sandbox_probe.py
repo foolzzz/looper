@@ -558,7 +558,8 @@ def test_p16_the_keychain_cannot_be_read_from_the_sandbox_and_the_control_can(pr
 def plant_logins(probe):
     planted = {probe.home / ".codex/auth.json": "CODEX-LOGIN-SECRET", probe.home / ".docker/config.json": "DOCKER-AUTH-SECRET",
                probe.config / "settings.json": '{"env": {"API": "CLAUDE-SETTINGS-SECRET"}}',
-               probe.home / ".npmrc": "//registry.invalid/:_authToken=NPMRC-SECRET"}
+               probe.home / ".npmrc": "//registry.invalid/:_authToken=NPMRC-SECRET",
+               probe.home / ".config/looper/client.json": '{"token": "CLIENT-FILE-SECRET"}'}
     for path, body in planted.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(body)
