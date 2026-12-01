@@ -116,6 +116,19 @@ def _own_places() -> tuple[str, ...]:
     return (*workspace_areas(), *([_projects_root] if _projects_root else []))
 
 
+def in_looper_location(path: str) -> bool:
+    """Whether ``path`` (a real path) is a directory inside Looper's own locations that a repository there may be
+    read from: strictly inside the runtime root or ``~/.looper``, or in the projects root, and covered by no denied
+    path but those that cover the location itself."""
+    home = os.environ.get("HOME") or str(Path.home())
+    roots = (os.path.realpath(_configured_runtime_root()), os.path.realpath(os.path.join(home, ".looper")))
+    around = [root for root in roots if path != root and _under(path, root)]
+    if _projects_root and _under(path, _projects_root):
+        around.append(_projects_root)
+    return bool(around) and all(any(_under(location, denied) for location in around)
+                                for denied in read_deny() if _under(path, denied))
+
+
 def _inside_area(path: str) -> bool:
     return any(path != area and _under(path, area) for area in workspace_areas())
 
@@ -311,12 +324,14 @@ def _compile(denied: tuple[str, ...], readable: tuple[str, ...], writable: tuple
 
 
 def profile(roots: Sequence[str] = (), *, common: str | None = None, targets: Sequence[WriteTarget] = (),
-            reads: Sequence[str] = ()) -> str:
+            reads: Sequence[str] = (), repository: Sequence[str] = ()) -> str:
     """The profile for a command that may write ``roots`` (the work tree and git directories, none for a probe) and
-    ``targets``, and read ``reads`` besides everything not denied. A root, or a read, under a denied path is refused
-    unless it is in one of Looper's own places."""
+    ``targets``, and read ``reads`` besides everything not denied. ``repository`` are the checkout and git directory
+    the command's repository was found to be (``git_safe``): those inside Looper's own locations are readable. A root,
+    or a read, under a denied path is refused unless it is in one of those or in one of Looper's own places."""
     denied = read_deny()
-    own = _own_places()
+    places = [path for path in map(_resolved, repository) if in_looper_location(path)]
+    own = (*_own_places(), *places)
 
     def checked(path: str) -> str:
         real = _resolved(path)
@@ -331,14 +346,14 @@ def profile(roots: Sequence[str] = (), *, common: str | None = None, targets: Se
         if isinstance(target, BranchSections):  # instead of the roots, which are only read
             if common is None or _resolved(target.common) != _resolved(common):
                 raise JailRefused("the branch's configuration is not this repository's")
-            own = _resolved(common)
-            writable = [("subpath", f"{own}/{name}") for name in _BRANCH_DIRS]
-            writable += [("literal", f"{own}/{name}") for name in _BRANCH_FILES]
+            shared = _resolved(common)
+            writable = [("subpath", f"{shared}/{name}") for name in _BRANCH_DIRS]
+            writable += [("literal", f"{shared}/{name}") for name in _BRANCH_FILES]
             own_config = True
             continue
         writable.append(_validated(target, common))
         own_config = own_config or isinstance(target, OwnClone)
-    readable = {*real_roots, *workspace_areas(), *(path for _, path in writable)}
+    readable = {*real_roots, *places, *workspace_areas(), *(path for _, path in writable)}
     readable.update(checked(path) for path in reads)
     return _compile(denied, tuple(sorted(readable)), tuple(sorted(set(writable))),
                     _resolved(common) if common else None, own_config)

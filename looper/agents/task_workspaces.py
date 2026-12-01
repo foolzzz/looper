@@ -190,8 +190,13 @@ async def _repository(workspace: str) -> _Repository | None:
     if not Path(workspace).is_dir():
         return None  # nothing there is no repository; the task runs in place (not_git)
     try:
-        where = await ws._git(workspace, "rev-parse", "--show-toplevel", "--show-prefix", check=False,
-                              env={"GIT_DISCOVERY_ACROSS_FILESYSTEM": "1"})
+        try:
+            where = await ws._git(workspace, "rev-parse", "--show-toplevel", "--show-prefix", check=False,
+                                  env={"GIT_DISCOVERY_ACROSS_FILESYSTEM": "1"})
+        except ws.GitError as exc:
+            if exc.reason == "repository_refused:sandbox_denied" and await asyncio.to_thread(_outside_git, workspace):
+                return None
+            raise
         if where.returncode != 0:
             # Only complete discovery proves there is no parent repository; a mount-point stop does not. An invalid
             # explicit git directory ("not a git repository: ...") is still an error.
@@ -214,6 +219,14 @@ async def _repository(workspace: str) -> _Repository | None:
     except (ws.GitError, OSError, asyncio.TimeoutError) as exc:
         raise TaskWorkspaceError(f"cannot inspect the workspace {workspace}: {exc}") from None
     return _Repository(toplevel, subdir, head.text, branch.text if branch.returncode == 0 else "")
+
+
+def _outside_git(workspace: str) -> bool:
+    """Whether ``workspace`` is a directory in Looper's own locations with no ``.git`` in it or around it: the jail
+    keeps git from looking there, and there is no repository whose directories it could be let read."""
+    here = Path(os.path.realpath(workspace))
+    return (git_jail.in_looper_location(str(here))
+            and not any(os.path.lexists(place / ".git") for place in (here, *here.parents)))
 
 
 async def _base_commit(repo: _Repository, base: str) -> str:
@@ -493,7 +506,7 @@ async def sweep(runtime_root: Path) -> int:
             try:
                 await finish(str(row["task_id"]), completed=True)
                 removed += 1
-            except TaskWorkspaceError:
+            except (TaskWorkspaceError, ws.GitError, OSError, asyncio.TimeoutError):  # one does not stop the others
                 logger.warning("cannot finish the worktree of task %s", row["task_id"], exc_info=True)
     root = runtime_root / TASK_WORKTREES_DIR
     if root.is_dir():
