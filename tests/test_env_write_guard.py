@@ -58,6 +58,7 @@ SQL_WRITERS = {"db/agent_setting_layers.py", "db/config_transfer.py", "db/profil
 SQL = re.compile(r"(INSERT\s+INTO|UPDATE)\s+(agent_setting_layers|llm_providers|llm_provider_endpoints)\b")
 
 # Every /api/v1 operation whose arguments can carry ``env`` or ``endpoints``, and the configuration imports.
+# Not in this PR: this inventory counts a function once even with two guards and lists SQL modules, not functions.
 API_CASES = frozenset({
     "agent_settings.update_system", "agent_settings.update_role", "project_agent_settings.update",
     "project_agent_settings.update_role", "settings.set", "providers.register", "providers.update",
