@@ -141,8 +141,32 @@ _FIXED_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_EDITOR": "tru
 
 # An attribute line that assigns a filter, diff or merge driver (``-diff`` and ``diff`` assign none).
 _DRIVER = re.compile(r"(?:^|\s)(filter|diff|merge)=")
+# A full object id is only the length of this repository's object format (``rev-parse --show-object-format``):
+# 40 hex in SHA-1, 64 hex in SHA-256. Any other length is a name or, when it is shorter hex, a prefix.
+# A name of any length can be a file in the git directory, which git then prefers to a branch.
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_OBJECT_ID_LENGTH = {"sha1": 40, "sha256": 64}
+_QUALIFIED_REF = ("refs/tags/", "refs/heads/")
 # The files under ``objects/info`` that point a repository at other object stores.
 _ALTERNATES = ("alternates", "http-alternates")
+
+
+class ObjectFormatUnread(Exception):
+    """A revision was not checked, so the caller must not treat the name as absent.
+
+    Raised when the object format cannot be read, and when any git call inside ``unambiguous_revision`` times
+    out after that format was read. ``format_read`` is true only in the second case. Callers leave the question
+    open instead of refusing the name, and they do not assume a full object id is 40 hex digits.
+    """
+
+    def __init__(self, directory: str | Path, *, format_read: bool = False) -> None:
+        self.directory = str(directory)
+        self.format_read = format_read
+        if format_read:
+            detail = f"could not finish checking a name in {directory}"
+        else:
+            detail = f"could not read the object format of {directory}"
+        super().__init__(detail)
 
 
 class RepositoryRefused(subprocess.SubprocessError):
@@ -1213,6 +1237,147 @@ def run(directory: str | Path | None, *args: str, extra_env: Mapping[str, str] |
     if directory is not None:
         recheck(directory, inspection)
     return done
+
+
+def _git_text(done: subprocess.CompletedProcess) -> str | None:
+    """stdout as one line, or None when git failed or printed more than a name."""
+    if done.returncode != 0:
+        return None
+    text = done.stdout.decode("utf-8", "surrogateescape")
+    if text.endswith("\n"):
+        text = text[:-1]
+    if not text or text.startswith("-") or "\n" in text or "\r" in text or "\0" in text:
+        return None
+    return text
+
+
+def _branch_name(directory: str | Path, name: str) -> str | None:
+    """``name`` as ``git check-ref-format --branch`` prints it, or None. A leading ``-`` is refused here so it is
+    never an option to that command (``--branch`` has no ``--end-of-options``)."""
+    if not name or name.startswith("-") or "\n" in name or "\r" in name or "\0" in name:
+        return None
+    done = run(directory, "check-ref-format", "--branch", name, capture_output=True, check=False,
+               timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
+    return _git_text(done)
+
+
+def _hex_digits(name: str, low: int, high: int) -> bool:
+    return low <= len(name) <= high and all(character in _HEX_DIGITS for character in name)
+
+
+def object_id_length(directory: str | Path) -> int | None:
+    """40 in a SHA-1 repository, 64 in a SHA-256 repository, None when git cannot say.
+
+    One ``rev-parse --show-object-format`` per call. A full object id is only that many hex digits.
+    """
+    try:
+        done = run(directory, "rev-parse", "--show-object-format", capture_output=True, check=False,
+                   timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return _OBJECT_ID_LENGTH.get(_git_text(done) or "")
+
+
+def _ref_object(directory: str | Path, ref: str, length: int) -> str | None:
+    """The object id of exactly ``ref``, or None.
+
+    ``show-ref --verify`` does not dwim a missing ref into another prefix, and it does not parse a describe
+    form. ``rev-parse --verify`` does both, so a branch named ``fix-1-g<hex>`` would resolve to that hex.
+    A timeout is not None: ``unambiguous_revision`` maps it, because git did not say the ref is absent.
+    """
+    done = run(directory, "show-ref", "--verify", "--hash", "--", ref, capture_output=True, check=False,
+               timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
+    text = _git_text(done)
+    if text is not None and _hex_digits(text, length, length):
+        return text
+    return None
+
+
+def _head_revision(directory: str | Path, length: int) -> str | None:
+    """``HEAD`` as the branch it names (``refs/heads/<name>``), or the full id of the detached commit.
+
+    The same two reads repository inspection uses: ``symbolic-ref -q HEAD`` (exit 1 and no output means
+    detached), otherwise ``HEAD^{commit}``. The short name is not returned, so the caller never passes it on.
+    """
+    done = run(directory, "symbolic-ref", "-q", "HEAD", capture_output=True, check=False,
+               timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
+    if done.returncode == 0:
+        text = _git_text(done)
+        if text is not None and text.startswith("refs/heads/"):
+            suffix = _branch_name(directory, text.removeprefix("refs/heads/"))
+            if suffix is not None:
+                return "refs/heads/" + suffix
+    elif not (done.returncode == 1 and not done.stdout and not done.stderr):
+        return None
+    commit = run(directory, "rev-parse", "--verify", "-q", "--end-of-options", "HEAD^{commit}",
+                 capture_output=True, check=False, timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
+    text = _git_text(commit)
+    if text is not None and _hex_digits(text, length, length):
+        return text
+    return None
+
+
+def _unique_object_id(directory: str | Path, prefix: str, length: int) -> str | None:
+    """The one object whose name starts with ``prefix``, as its full id. ``--disambiguate`` reads the object
+    store, not a file in the git directory. Two matches (a commit and a blob) are not one object. A timeout
+    is not None: ``unambiguous_revision`` maps it, because git did not say how many objects match."""
+    done = run(directory, "rev-parse", f"--disambiguate={prefix}", capture_output=True, check=False,
+               timeout=PREFLIGHT_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
+    if done.returncode != 0:
+        return None
+    lines = [line for line in done.stdout.decode("utf-8", "surrogateescape").splitlines() if line]
+    if len(lines) != 1 or not _hex_digits(lines[0], length, length):
+        return None
+    return lines[0]
+
+
+@cached_operation
+def unambiguous_revision(directory: str | Path, name: str) -> str | None:
+    """A form of ``name`` that git cannot read as a file in the git directory.
+
+    Git takes ``$GIT_DIR/<name>`` for a short revision before it takes a branch of that name, so a branch whose
+    name matches a file there resolves to the file. A full object id is returned unchanged only when it has this
+    repository's length (40 hex in SHA-1, 64 in SHA-256). ``HEAD`` is the branch it names or the full id of the
+    detached commit. A name ``git check-ref-format --branch`` accepts is the object id of ``refs/tags/<name>``
+    when that tag exists and otherwise of ``refs/heads/<name>`` when that branch exists (git's order). A
+    qualified ``refs/tags/`` or ``refs/heads/`` input is that same lookup and does not fall through. A shorter
+    hex prefix that names one object is that object's full id. The object id is what the caller passes on, not
+    the name. None when ``name`` is none of those: the caller refuses it and does not pass the text through.
+    Raises ``ObjectFormatUnread`` when the format cannot be read (git timed out, the repository was refused, or
+    git did not say ``sha1`` or ``sha256``). Any later git call in this function that times out — naming the
+    branch, reading ``HEAD``, ``show-ref`` or ``--disambiguate`` — raises the same error with ``format_read``
+    set, including a call added later. That is not None, and a full id is not assumed to be 40 hex digits.
+    The caller puts ``--end-of-options`` before the result.
+    """
+    try:
+        return _unambiguous_revision(directory, name)
+    except subprocess.TimeoutExpired:
+        raise ObjectFormatUnread(directory, format_read=True) from None
+
+
+def _unambiguous_revision(directory: str | Path, name: str) -> str | None:
+    length = object_id_length(directory)
+    if length is None:
+        raise ObjectFormatUnread(directory)
+    if _hex_digits(name, length, length):
+        return name
+    if name == "HEAD":
+        return _head_revision(directory, length)
+    for prefix in _QUALIFIED_REF:
+        if name.startswith(prefix):
+            suffix = _branch_name(directory, name[len(prefix):])
+            if suffix is None:
+                return None
+            return _ref_object(directory, prefix + suffix, length)
+    branch = _branch_name(directory, name)
+    if branch is not None:
+        for prefix in _QUALIFIED_REF:
+            found = _ref_object(directory, prefix + branch, length)
+            if found is not None:
+                return found
+    if _hex_digits(name, 4, length - 1):
+        return _unique_object_id(directory, name, length)
+    return None
 
 
 async def spawn(directory: str | Path, *args: str, extra_env: Mapping[str, str] | None = None,

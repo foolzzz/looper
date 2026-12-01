@@ -512,3 +512,472 @@ def test_a_repository_without_a_commit_does_not_silently_run_in_place(tmp_path: 
     with pytest.raises(TaskWorkspaceError, match="no readable commit"):
         prepare(store, task("task-1", path), tmp_path / "rt")
     assert not store.work_dirs and not store.notes
+
+
+def _record_git(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+    """The argv of every git command the workspace check runs, delegated to the real runner."""
+    calls: list[tuple[str, ...]] = []
+    original = ws._git
+
+    async def spy(cwd: str | Path, *args: str, **kwargs: Any) -> Any:
+        calls.append(args)
+        return await original(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(ws, "_git", spy)
+    return calls
+
+
+def _revision_after_end(calls: list[tuple[str, ...]]) -> list[str]:
+    found = []
+    for args in calls:
+        if "--end-of-options" in args:
+            found.append(args[args.index("--end-of-options") + 1])
+    return found
+
+
+def test_a_base_that_names_a_file_in_the_git_directory_resolves_to_the_branch(
+        repo: Path, store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A short branch name is a branch even when the git directory has a file of that name holding another commit."""
+    first = git(repo, "rev-parse", "HEAD")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "second")
+    git(repo, "branch", "notes")
+    branch = git(repo, "rev-parse", "refs/heads/notes")
+    assert branch != first
+    (repo / ".git" / "notes").write_text(first + "\n")
+    assert git(repo, "rev-parse", "--verify", "notes^{commit}") == first  # bare git reads the file
+
+    calls = _record_git(monkeypatch)
+    assert run(tw.check(str(repo), mode=WORKTREE, base="notes"))["git"]["base_commit"] == branch
+    assert run(tw.check(str(repo), mode=WORKTREE, base="refs/heads/notes"))["git"]["base_commit"] == branch
+    assert f"{branch}^{{commit}}" in _revision_after_end(calls)
+    assert "refs/heads/notes^{commit}" not in _revision_after_end(calls)
+    assert "notes^{commit}" not in _revision_after_end(calls)
+    assert not any(arg == "notes^{commit}" for args in calls for arg in args)
+
+    (repo / ".git" / "loose").write_text(first + "\n")  # a file only: not a branch, so not a base
+    with pytest.raises(TaskWorkspaceError, match="'loose' is not a branch, tag or commit"):
+        run(tw.check(str(repo), mode=WORKTREE, base="loose"))
+    assert not any(arg == "loose^{commit}" for args in calls for arg in args)
+
+
+def _unique_prefix(repo: Path, tip: str) -> str:
+    """The shortest hex prefix that names only ``tip`` in the object store."""
+    for length in range(4, len(tip) + 1):
+        prefix = tip[:length]
+        done = subprocess.run(["git", "-C", str(repo), "rev-parse", f"--disambiguate={prefix}"],
+                              capture_output=True, text=True, check=False)
+        if [line for line in done.stdout.splitlines() if line] == [tip]:
+            return prefix
+    raise AssertionError(f"{tip} has no unique prefix")
+
+
+def test_a_base_commit_id_is_the_object_and_a_tag_is_its_ref(repo: Path, store: Store,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hex id stays an object id, including one whose prefix matches a file; a tag is that tag's object id."""
+    first = git(repo, "rev-parse", "HEAD")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "second")
+    tip = git(repo, "rev-parse", "HEAD")
+    prefix = _unique_prefix(repo, tip)
+    (repo / ".git" / prefix).write_text(first + "\n")
+    assert git(repo, "rev-parse", "--verify", f"{prefix}^{{commit}}") == first
+
+    calls = _record_git(monkeypatch)
+    assert run(tw.check(str(repo), mode=WORKTREE, base=prefix))["git"]["base_commit"] == tip
+    assert run(tw.check(str(repo), mode=WORKTREE, base=tip))["git"]["base_commit"] == tip
+    assert run(tw.check(str(repo), mode=WORKTREE, base="v1"))["git"]["base_commit"] == git(repo, "rev-parse", "v1")
+    tag = git(repo, "rev-parse", "refs/tags/v1")
+    revisions = _revision_after_end(calls)
+    assert f"{tip}^{{commit}}" in revisions
+    assert f"{tag}^{{commit}}" in revisions
+    assert "refs/tags/v1^{commit}" not in revisions
+    assert f"{prefix}^{{commit}}" not in revisions
+    assert "v1^{commit}" not in revisions
+
+
+def _object_format_repo(tmp_path: Path, object_format: str) -> Path:
+    """A repository of ``object_format`` with two commits. Skips when git cannot create it."""
+    path = tmp_path / f"fmt-{object_format}"
+    path.mkdir()
+    args = ["init", "-q", "-b", "main"]
+    if object_format != "sha1":
+        args.append(f"--object-format={object_format}")
+    try:
+        git(path, *args)
+    except subprocess.CalledProcessError:
+        pytest.skip(f"this git cannot make a {object_format} repository")
+    git(path, "config", "user.email", "user@example.com")
+    git(path, "config", "user.name", "User")
+    (path / "f").write_text("one\n")
+    git(path, "add", "f")
+    git(path, "commit", "-qm", "one")
+    (path / "f").write_text("two\n")
+    git(path, "commit", "-qam", "two")
+    return path
+
+
+def _git_dir_file(repo: Path, name: str, content: str) -> None:
+    """A file of ``name`` in the git directory, holding ``content``. Bare git reads it as a revision."""
+    (repo / ".git" / name).write_text(content + "\n")
+    assert git(repo, "rev-parse", "--verify", f"{name}^{{commit}}") == content
+
+
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+def test_a_full_commit_id_has_the_repository_object_length(
+        tmp_path: Path, store: Store, monkeypatch: pytest.MonkeyPatch, object_format: str) -> None:
+    """A hex string is a full object id only at the repository's length. Any other length is not that file."""
+    repo = _object_format_repo(tmp_path, object_format)
+    first = git(repo, "rev-parse", "HEAD~1")
+    tip = git(repo, "rev-parse", "HEAD")
+    full = 40 if object_format == "sha1" else 64
+    assert len(tip) == full
+    foreign = "ab" * (32 if object_format == "sha1" else 20)
+    assert len(foreign) == (64 if object_format == "sha1" else 40)
+    assert len(foreign) != full
+    listed = subprocess.run(["git", "-C", str(repo), "rev-parse", f"--disambiguate={foreign}"],
+                            capture_output=True, text=True, check=False)
+    assert listed.stdout.strip() == ""
+    _git_dir_file(repo, foreign, first)
+
+    calls = _record_git(monkeypatch)
+    assert run(tw.check(str(repo), mode=WORKTREE, base=tip))["git"]["base_commit"] == tip
+    with pytest.raises(TaskWorkspaceError, match="is not a branch, tag or commit") as raised:
+        run(tw.check(str(repo), mode=WORKTREE, base=foreign))
+    assert "Accepted:" in str(raised.value)
+    assert not any(arg == f"{foreign}^{{commit}}" for args in calls for arg in args)
+    assert run(tw.check(str(repo), mode=WORKTREE, base=tip))["git"]["base_commit"] == tip
+
+
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+def test_a_describe_shaped_branch_name_is_that_branch(
+        tmp_path: Path, store: Store, object_format: str) -> None:
+    """A branch whose name looks like ``git describe`` output is that branch, not the abbreviated object."""
+    repo = _object_format_repo(tmp_path, object_format)
+    own = git(repo, "rev-parse", "HEAD~1")
+    other = git(repo, "rev-parse", "HEAD")
+    name = f"fix-1-g{other[:10]}"
+    git(repo, "branch", name, own)
+    qualified = f"refs/heads/{name}"
+    assert git(repo, "rev-parse", "--verify", f"refs/tags/{name}") == other  # describe, not the branch
+    assert run(tw.check(str(repo), mode=WORKTREE, base=name))["git"]["base_commit"] == own
+    assert run(tw.check(str(repo), mode=WORKTREE, base=qualified))["git"]["base_commit"] == own
+
+    missing = f"zzz-1-g{other[:10]}"
+    with pytest.raises(TaskWorkspaceError, match="is not a branch, tag or commit"):
+        run(tw.check(str(repo), mode=WORKTREE, base=missing))
+    with pytest.raises(TaskWorkspaceError, match="is not a branch, tag or commit"):
+        run(tw.check(str(repo), mode=WORKTREE, base=f"refs/tags/{missing}"))
+
+
+def test_a_branch_named_like_a_tag_ref_does_not_accept_the_short_name(
+        tmp_path: Path, store: Store) -> None:
+    """A branch literally named ``refs/tags/ghost`` does not make the short name ``ghost`` a base."""
+    repo = _object_format_repo(tmp_path, "sha1")
+    git(repo, "branch", "refs/tags/ghost")
+    with pytest.raises(TaskWorkspaceError, match="is not a branch, tag or commit"):
+        run(tw.check(str(repo), mode=WORKTREE, base="ghost"))
+    assert run(tw.check(str(repo), mode=WORKTREE, base="refs/heads/refs/tags/ghost"))["git"]["base_commit"] == git(
+        repo, "rev-parse", "HEAD")
+
+
+def test_a_sha256_prefix_shorter_than_the_full_id_names_that_object(
+        tmp_path: Path, store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """In a SHA-256 repository a unique prefix longer than 40 hex digits is that one object."""
+    repo = _object_format_repo(tmp_path, "sha256")
+    tip = git(repo, "rev-parse", "HEAD")
+    prefix = tip[:41]
+    listed = subprocess.run(["git", "-C", str(repo), "rev-parse", f"--disambiguate={prefix}"],
+                            capture_output=True, text=True, check=False)
+    assert [line for line in listed.stdout.splitlines() if line] == [tip]
+    calls = _record_git(monkeypatch)
+    assert run(tw.check(str(repo), mode=WORKTREE, base=prefix))["git"]["base_commit"] == tip
+    assert f"{tip}^{{commit}}" in _revision_after_end(calls)
+    assert f"{prefix}^{{commit}}" not in _revision_after_end(calls)
+
+
+def test_head_is_the_checked_out_branch_or_the_detached_commit(
+        repo: Path, store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``HEAD`` is the branch it names, or that commit when detached. The short name is not passed on."""
+    calls = _record_git(monkeypatch)
+    tip = git(repo, "rev-parse", "HEAD")
+    branch = git(repo, "symbolic-ref", "HEAD")
+    assert run(tw.check(str(repo), mode=WORKTREE, base="HEAD"))["git"]["base_commit"] == tip
+    assert f"{branch}^{{commit}}" in _revision_after_end(calls)
+    assert "HEAD^{commit}" not in _revision_after_end(calls)
+    prepare(store, task("task-head", repo, base="HEAD"), tmp_path / "rt")
+    assert git(tmp_path / "rt" / "task-worktrees" / "task-head", "rev-parse", "HEAD") == tip
+
+    git(repo, "checkout", "-q", "--detach")
+    calls.clear()
+    assert run(tw.check(str(repo), mode=WORKTREE, base="HEAD"))["git"]["base_commit"] == tip
+    revisions = _revision_after_end(calls)
+    assert f"{tip}^{{commit}}" in revisions
+    assert "HEAD^{commit}" not in revisions
+    prepare(store, task("task-detached", repo, base="HEAD"), tmp_path / "rt")
+    assert git(tmp_path / "rt" / "task-worktrees" / "task-detached", "rev-parse", "HEAD") == tip
+
+
+def _unreadable_object_format(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    """Git fails only while reading the object format: a timeout, or a repository it will not open."""
+    from looper.agents import git_safe
+
+    original = git_safe.run
+
+    def run(directory: str | Path, *args: str, **kwargs: Any) -> Any:
+        if "--show-object-format" in args:
+            if kind == "timeout":
+                raise subprocess.TimeoutExpired(["git"], 10)
+            raise git_safe.RepositoryRefused(
+                "attributes_driver", directory, "info/attributes assigns a filter, diff or merge driver")
+        return original(directory, *args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", run)
+
+
+@pytest.mark.parametrize("kind", ["timeout", "refused"])
+def test_an_unreadable_object_format_is_not_reported_as_a_missing_base(
+        repo: Path, store: Store, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    """When the object format cannot be read, a full-length id is not 'not a branch, tag or commit'.
+
+    A missing id is still that error once the format can be read. Assuming 40 hex digits would accept the
+    repository's own commit.
+    """
+    tip = git(repo, "rev-parse", "HEAD")
+    missing = "ab" * 20
+    other = "cd" * 32
+    with pytest.raises(TaskWorkspaceError, match="is not a branch, tag or commit"):
+        run(tw.check(str(repo), mode=WORKTREE, base=missing))
+
+    _unreadable_object_format(monkeypatch, kind)
+    for base in (tip, other):
+        with pytest.raises(TaskWorkspaceError, match="could not check") as raised:
+            run(tw.check(str(repo), mode=WORKTREE, base=base))
+        text = str(raised.value)
+        assert "is not a branch, tag or commit" not in text
+        assert "object format could not be read" in text
+
+
+def _timeout_after_format(monkeypatch: pytest.MonkeyPatch, which: str) -> dict[str, int]:
+    """The object format is read. Then ``which`` (``show-ref`` or ``disambiguate``) times out."""
+    from looper.agents import git_safe
+
+    original = git_safe.run
+    seen = {"show-ref": 0, "disambiguate": 0}
+
+    def run(directory: str | Path, *args: str, **kwargs: Any) -> Any:
+        if args and args[0] == "show-ref":
+            seen["show-ref"] += 1
+            if which == "show-ref":
+                raise subprocess.TimeoutExpired(["git"], 10)
+        if any(str(arg).startswith("--disambiguate=") for arg in args):
+            seen["disambiguate"] += 1
+            if which == "disambiguate":
+                raise subprocess.TimeoutExpired(["git"], 10)
+        return original(directory, *args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", run)
+    return seen
+
+
+@pytest.mark.parametrize(("which", "kind"), [("show-ref", "branch"), ("disambiguate", "prefix")])
+def test_a_lookup_timeout_after_the_format_was_read_is_not_a_missing_base(
+        repo: Path, store: Store, monkeypatch: pytest.MonkeyPatch, which: str, kind: str) -> None:
+    """A timeout of show-ref or --disambiguate, after the format was read, is the could-not-check error.
+
+    Git did not say the name is absent, so this is not 'not a branch, tag or commit'.
+    """
+    tip = git(repo, "rev-parse", "HEAD")
+    base = "main" if kind == "branch" else tip[:8]
+    assert run(tw.check(str(repo), mode=WORKTREE, base=base))["git"]["base_commit"] == tip
+
+    seen = _timeout_after_format(monkeypatch, which)
+    with pytest.raises(TaskWorkspaceError, match="could not check") as raised:
+        run(tw.check(str(repo), mode=WORKTREE, base=base))
+    assert seen[which] >= 1
+    text = str(raised.value)
+    assert "is not a branch, tag or commit" not in text
+    assert "object format could not be read" not in text
+    assert "did not finish checking that name" in text
+
+
+def _timeout_one_git_call(monkeypatch: pytest.MonkeyPatch, which: str) -> dict[str, int]:
+    """The object format is read. Then one later ``git_safe.run`` call times out.
+
+    ``which`` is ``check-ref-format``, ``symbolic-ref`` or ``head-commit`` (``rev-parse`` of ``HEAD^{commit}``).
+    """
+    from looper.agents import git_safe
+
+    original = git_safe.run
+    seen = {"hits": 0}
+
+    def run(directory: str | Path, *args: str, **kwargs: Any) -> Any:
+        hit = False
+        if which == "check-ref-format" and args and args[0] == "check-ref-format":
+            hit = True
+        elif which == "symbolic-ref" and args and args[0] == "symbolic-ref":
+            hit = True
+        elif which == "head-commit" and args and args[0] == "rev-parse" and "HEAD^{commit}" in args:
+            hit = True
+        if hit:
+            seen["hits"] += 1
+            raise subprocess.TimeoutExpired(["git"], 10)
+        return original(directory, *args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", run)
+    return seen
+
+
+@pytest.mark.parametrize(("which", "base", "detach"), [
+    ("check-ref-format", "main", False),
+    ("symbolic-ref", "HEAD", False),
+    ("head-commit", "HEAD", True),
+])
+def test_a_naming_timeout_after_the_format_was_read_is_not_a_missing_base(
+        repo: Path, store: Store, monkeypatch: pytest.MonkeyPatch, which: str, base: str, detach: bool) -> None:
+    """A timeout of check-ref-format, symbolic-ref or HEAD^{commit}, after the format was read, is could-not-check.
+
+    Git did not say the name is absent. The message does not claim the object format could not be read.
+    """
+    if detach:
+        git(repo, "checkout", "-q", "--detach")
+    tip = git(repo, "rev-parse", "HEAD")
+    assert run(tw.check(str(repo), mode=WORKTREE, base=base))["git"]["base_commit"] == tip
+
+    seen = _timeout_one_git_call(monkeypatch, which)
+    with pytest.raises(TaskWorkspaceError, match="could not check") as raised:
+        run(tw.check(str(repo), mode=WORKTREE, base=base))
+    assert seen["hits"] >= 1
+    text = str(raised.value)
+    assert "is not a branch, tag or commit" not in text
+    assert "object format could not be read" not in text
+    assert "did not finish checking that name" in text
+
+
+def test_a_final_rev_parse_timeout_after_the_name_was_resolved_is_not_a_missing_base(
+        repo: Path, store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The rev-parse that turns a resolved name into a commit, timing out, is the same could-not-check error."""
+    tip = git(repo, "rev-parse", "HEAD")
+    assert run(tw.check(str(repo), mode=WORKTREE, base="main"))["git"]["base_commit"] == tip
+
+    original = ws._git
+
+    async def rev_parse_times_out(cwd: str | Path, *args: str, **kwargs: Any) -> Any:
+        if "--end-of-options" in args and any(str(arg).endswith("^{commit}") for arg in args):
+            raise ws.GitError(f"git rev-parse timed out after {ws.GIT_TIMEOUT_SEC}s")
+        return await original(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(ws, "_git", rev_parse_times_out)
+    with pytest.raises(TaskWorkspaceError, match="could not check") as raised:
+        run(tw.check(str(repo), mode=WORKTREE, base="main"))
+    text = str(raised.value)
+    assert "is not a branch, tag or commit" not in text
+    assert "object format could not be read" not in text
+    assert "did not finish checking that name" in text
+
+
+def _resolved_rev_parse(args: tuple[str, ...]) -> bool:
+    """The rev-parse of a name ``unambiguous_revision`` already resolved."""
+    return "--end-of-options" in args and any(arg.endswith("^{commit}") for arg in args)
+
+
+def test_a_repository_precheck_timeout_is_a_request_error(
+        repo: Path, store: Store, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A timeout of the repository check before the final rev-parse is could-not-check.
+
+    The check is not reused when the repository config includes another file, so that git call runs again for the
+    resolved name. Create and check report the same text as a request error. It is not a raw timeout, and it does
+    not say the name is missing or that the object format could not be read.
+    """
+    from looper.agents import git_safe
+    from looper.agents.projects import HTTP_400, RequestError, task_workspace
+
+    included = tmp_path / "included.cfg"
+    included.write_text("")
+    git(repo, "config", "include.path", str(included))
+    tip = git(repo, "rev-parse", "HEAD")
+    assert run(tw.check(str(repo), mode=WORKTREE, base="main"))["git"]["base_commit"] == tip
+
+    original_probe = git_safe._run_probe
+    original_git = ws._git
+    armed = {"on": False}
+    seen = {"timeouts": 0}
+
+    def probe(command: list[str]) -> str:
+        if armed["on"]:
+            seen["timeouts"] += 1
+            raise subprocess.TimeoutExpired(["git"], 10)
+        return original_probe(command)
+
+    async def arm_on_resolved(cwd: str | Path, *args: str, **kwargs: Any) -> Any:
+        if _resolved_rev_parse(args):
+            armed["on"] = True
+        return await original_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "_run_probe", probe)
+    monkeypatch.setattr(ws, "_git", arm_on_resolved)
+
+    def unchecked(text: str) -> None:
+        assert "is not a branch, tag or commit" not in text
+        assert "object format could not be read" not in text
+        assert "did not finish checking that name" in text
+
+    armed["on"] = False
+    with pytest.raises(TaskWorkspaceError, match="could not check") as raised:
+        run(tw.check(str(repo), mode=WORKTREE, base="main"))
+    unchecked(str(raised.value))
+    assert seen["timeouts"] == 1
+
+    armed["on"] = False
+    with pytest.raises(RequestError, match="could not check") as refused:
+        run(task_workspace({"workspace_mode": "worktree", "base": "main"}, work_dir=str(repo), named=True,
+                           project_dir=str(repo), project_mode=WORKTREE))
+    assert refused.value.status == HTTP_400
+    unchecked(str(refused.value))
+    assert seen["timeouts"] == 2
+
+    armed["on"] = True
+    with pytest.raises(ws.GitError) as git_error:
+        run(original_git(repo, "rev-parse", "--verify", "-q", "HEAD"))
+    assert str(git_error.value) == "git rev-parse timed out checking the repository"
+    assert str(repo) not in str(git_error.value)
+    assert git_error.value.reason is None
+    assert seen["timeouts"] == 3
+
+
+def test_a_refused_repository_on_the_resolved_name_keeps_its_reason(
+        repo: Path, store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A repository refused while reading the resolved name raises that GitError, reason unchanged.
+
+    It is not rewritten as could-not-check. Mapping every git error onto that text fails this test.
+    """
+    from looper.agents import git_safe
+
+    tip = git(repo, "rev-parse", "HEAD")
+    assert run(tw.check(str(repo), mode=WORKTREE, base="main"))["git"]["base_commit"] == tip
+
+    original_check = git_safe.check_repository
+    original_git = ws._git
+    refuse = {"on": False}
+    detail = "info/attributes assigns a filter, diff or merge driver"
+
+    def check(directory: str | Path, *args: Any, **kwargs: Any) -> Any:
+        if refuse["on"]:
+            raise git_safe.RepositoryRefused("attributes_driver", directory, detail)
+        return original_check(directory, *args, **kwargs)
+
+    async def arm_on_resolved(cwd: str | Path, *args: str, **kwargs: Any) -> Any:
+        if _resolved_rev_parse(args):
+            refuse["on"] = True
+        try:
+            return await original_git(cwd, *args, **kwargs)
+        finally:
+            refuse["on"] = False
+
+    monkeypatch.setattr(git_safe, "check_repository", check)
+    monkeypatch.setattr(ws, "_git", arm_on_resolved)
+    with pytest.raises(ws.GitError) as raised:
+        run(tw.check(str(repo), mode=WORKTREE, base="main"))
+    assert raised.value.reason == "repository_refused:attributes_driver"
+    assert detail in str(raised.value)
+    assert "could not check" not in str(raised.value)
+    assert "timed out" not in str(raised.value)
+    assert "is not a branch, tag or commit" not in str(raised.value)
