@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import threading
 import time
+import traceback
 from collections import Counter
 from pathlib import Path
 
@@ -96,7 +97,8 @@ def _writers(tmp_path: Path, repo: Path, collected: Counter):
         if i % 2:
             yield _git(repo, "worktree", "remove", "--force", str(added))
         else:
-            shutil.rmtree(added)
+            if added.exists():  # a failed ``worktree add`` leaves no directory
+                shutil.rmtree(added)
             yield _git(repo, "worktree", "prune")
         yield _git(repo, "branch", "-D", f"wt/{i}", f"wt-switch/{i}")
 
@@ -135,8 +137,8 @@ def test_nothing_is_refused_while_git_writes_the_repository(tmp_path, monkeypatc
                     written["ok" if code == 0 else "failed"] += 1
                 cycle += 1
                 written[steps.__name__] += 1
-        except BaseException as exc:  # reported by the test's own thread
-            errors.append(repr(exc))
+        except BaseException:  # reported by the test's own thread
+            errors.append(f"writer {steps.__name__}, cycle {cycle}:\n{traceback.format_exc()}")
 
     def judge(kind: str, finding: ref_links.Finding | None) -> None:
         checks[kind] += 1
@@ -162,8 +164,8 @@ def test_nothing_is_refused_while_git_writes_the_repository(tmp_path, monkeypatc
                     refused[(kind, exc.reason, str(exc.cause), str(exc.path))] += 1
                 checks[kind] += 1
                 turn += 1
-        except BaseException as exc:
-            errors.append(repr(exc))
+        except BaseException:
+            errors.append(f"checker {offset}, turn {turn}:\n{traceback.format_exc()}")
 
     writers = [threading.Thread(target=writing, args=(steps,)) for steps in _writers(tmp_path, repo, written)]
     checkers = [threading.Thread(target=checking, args=(offset,)) for offset in (0, 2)]
@@ -177,8 +179,16 @@ def test_nothing_is_refused_while_git_writes_the_repository(tmp_path, monkeypatc
         thread.join()
     print(f"\n{ref_format}: {time.monotonic() - started:.1f}s checks={sum(checks.values())} {dict(checks)} "
           f"writes={dict(written)} refusals={sum(refused.values())}")
-    assert not errors
+    assert not errors, "\n".join(errors)
     assert not refused, refused.most_common(20)
     assert all(written[name] for name in ("commits", "refs", "worktrees", "transfers", "gc")) and written["ok"]
     # The writers left an ordinary repository behind, and it passes.
     assert ref_links.find(common, ".git") is None
+
+
+def test_the_worktree_writer_carries_on_when_its_add_fails(tmp_path):
+    repo = _repository(tmp_path, "files")
+    assert _git(repo, "branch", "wt/0") == 0  # the cycle's ``worktree add -b wt/0`` fails, so no directory appears
+    worktrees = _writers(tmp_path, repo, Counter())[2]
+    codes = list(worktrees(0))
+    assert codes[0] != 0 and not (tmp_path / "w0").exists()
