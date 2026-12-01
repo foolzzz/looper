@@ -254,7 +254,7 @@ async def _project_name(raw: Any) -> str:
 
 async def _profile_name(raw: Any) -> str:
     """A new Agent Profile's name as the write checks it; its refusal is the write's."""
-    return profile_registry.entry_name(raw, "Agent Profile")
+    return profile_registry.entry_name(raw, profile_registry.PROFILE_NAME_LABEL)
 
 
 async def _changing_background(call: Call) -> str | None:

@@ -44,13 +44,15 @@ def isolated_logins(monkeypatch: pytest.MonkeyPatch) -> None:
 class _Web:
     """The web chat: each ``say`` is one turn of the Manager's session ``session``."""
 
-    def __init__(self, tmp: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, tmp: Path, monkeypatch: pytest.MonkeyPatch, session: str = "s-1") -> None:
+        self.session = session
+
         async def leads(call: Any) -> dict[str, Any]:
             return {"leads": [{"summary": "outside words"}]}
 
         found = replace(ops_leads.TOOL, run=leads)
         monkeypatch.setattr(ops_leads, "TOOL", found)
-        self.manager = SimpleNamespace(current_session_id="s-1")
+        self.manager = SimpleNamespace(current_session_id=session)
         platform = Platform(bus=MessageBus(runtime_root=tmp), task_router=SimpleNamespace(), manager=self.manager,
                             runtime_root=tmp)
         self.ops = ManagerOps(platform, url="http://127.0.0.1:9", token="tok",
@@ -61,7 +63,7 @@ class _Web:
         envelope = MessageEnvelope.create(source=channel_address("web"), target=manager_address("manager"),
                                           message_type=MessageType.USER_MESSAGE, payload={"text": "go"},
                                           correlation_id=f"c-{len(self.turns)}")
-        turn = Turn(channel="web", chat="s-1", message_id=envelope.message_id, envelope=envelope)
+        turn = Turn(channel="web", chat=self.session, message_id=envelope.message_id, envelope=envelope)
         binding = f"b-{envelope.message_id}"
         self.turns.append(turn)
         self.ops.begin_turn(turn, binding=binding)
@@ -781,8 +783,8 @@ def test_a_create_name_the_write_refuses_is_refused_before_any_page(
         model = await _setup(pool)
         chat = _Web(tmp_path, monkeypatch)
         _, refused = await chat.say(SEARCH, make(model))
-        # The same call in a turn without outside content: its refusal is the one shown.
-        plain = _Web(tmp_path, monkeypatch)
+        # The same call in a fresh session that never saw outside content: its refusal is the one shown.
+        plain = _Web(tmp_path, monkeypatch, session="s-fresh")
         (before,) = await plain.say(make(model))
         assert _error(refused) == "invalid" == _error(before), (refused, before)
         assert refused["error"]["message"] == before["error"]["message"]
