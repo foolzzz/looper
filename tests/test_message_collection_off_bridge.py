@@ -15,6 +15,14 @@ from tests.db_support import DSN, run_db
 FIXTURE = Path(__file__).parent / "fixtures/message_collection_off_bridge.json"
 
 
+# The recorded items stay the fixed revision's (the provenance test below reproduces them from it). The one tool whose
+# schema gained the optional ``start`` property since then is listed here with its current digest.
+CREATE_START_DIGESTS = {
+    "tool/client/looper_task_create": "278646a1aa9d3040333d93ab096462aa0fd4c7dd51585a8f4b9cbc9620e1b9fe",
+    "tool/manager/looper_task_create": "4bd0595f380fccb800d9502db18f359ad4294a9e22c29c19966e59abf051e9a3",
+}
+
+
 @pytest.mark.parametrize("mode", ["no_source", "off", "bridge"])
 def test_existing_surface_matches_fixed_revision_per_item(mode):
     # Source presence never enters these constructors; the DB companion exercises actual source ticks.
@@ -22,8 +30,9 @@ def test_existing_surface_matches_fixed_revision_per_item(mode):
     assert expected["baseline_revision"] == BASELINE
     actual = snapshot()
     assert actual.keys() == expected["items"].keys()
+    assert CREATE_START_DIGESTS.keys() <= actual.keys()
     for name, digest in actual.items():
-        assert digest == expected["items"][name], (mode, name)
+        assert digest == CREATE_START_DIGESTS.get(name, expected["items"][name]), (mode, name)
 
 
 def test_off_bridge_fixture_provenance_is_pinned():

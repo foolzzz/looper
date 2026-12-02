@@ -1759,7 +1759,8 @@ def _add_property(parser: Parser, name: str, schema: Mapping[str, Any]) -> None:
         parser.add_argument(flag, type=_json_value, metavar="JSON", **common)
 
 
-def _add_operation(parser: Parser, operation: Generated, *, help_texts: Mapping[str, str] | None = None) -> None:
+def _add_operation(parser: Parser, operation: Generated, *, help_texts: Mapping[str, str] | None = None,
+                   omit: tuple[str, ...] = ()) -> None:
     parser.set_defaults(_generated=operation)
     if operation.operator_only:
         if "url" in operation.properties:
@@ -1774,7 +1775,7 @@ def _add_operation(parser: Parser, operation: Generated, *, help_texts: Mapping[
     parser.add_argument("--body", metavar="PATH", default=argparse.SUPPRESS,
                         help="a JSON object (file, or '-' for stdin) used as the base; options override its keys")
     for name, schema in operation.properties.items():
-        if name not in ("body", "help"):
+        if name not in ("body", "help", *omit):
             if operation.path == API_PREFIX + "/llmrec_settings/update" and name == "enabled":
                 # Accept the documented explicit value while keeping the existing switch forms.
                 parser.add_argument("--enabled", type=_boolean_value, nargs="?", const=True,
@@ -1921,7 +1922,7 @@ def _create_title(requirement: str) -> str:
 def _run_create(args: argparse.Namespace, ctx: Context) -> int:
     operation: Generated = args._generated
     start: Generated | None = args._start_operation
-    if args.start and start is None:
+    if args.start_after and start is None:
         raise UsageError("this Looper version has no task_control.start operation; upgrade the service")
     body = request_body(args, operation)
     if not isinstance(body.get("project"), str) or not body["project"].strip():
@@ -1936,12 +1937,12 @@ def _run_create(args: argparse.Namespace, ctx: Context) -> int:
         raise CliError("the create response has no task id; cannot identify the new task")
     if answer.get("status") == "ok" and not ctx.as_json:
         print(task_id, flush=True)
-        if not args.start:
+        if not args.start_after:
             print(f"ready; start it with: loopercli start {task_id}")
             return EXIT_OK
-    if not args.start or answer.get("status") != "ok":
+    if not args.start_after or answer.get("status") != "ok":
         code = finish(status, answer, ctx.as_json, ctx.session)
-        if args.start and answer.get("status") == "needs_confirmation":
+        if args.start_after and answer.get("status") == "needs_confirmation":
             print("--start applies after loopercli confirm; then run loopercli start TASK with the new task id.",
                   file=sys.stderr if ctx.as_json else sys.stdout)
         return code
@@ -2017,8 +2018,9 @@ def _add_aliases(commands: Any, found: Mapping[tuple[str, str], Generated], take
                               "Omit for the project's default.",
             "base": "Branch, tag or commit for a worktree task (default: the directory's checked-out revision).",
             "profiles": "Agent Profile ids or names for the task's roles (JSON object).",
-        })
-        sub.add_argument("--start", action="store_true", help="start the new task after successful creation")
+        }, omit=("start",))  # --start below creates, then starts with task_control.start
+        sub.add_argument("--start", dest="start_after", action="store_true",
+                         help="start the new task after successful creation")
         sub.set_defaults(_run=_run_create, _start_operation=found.get(("task-control", "start")),
                          _usage=sub.format_usage())
     if (sub := alias("list", ("tasks", "list"), "List tasks (the options of tasks list)")) is not None:
