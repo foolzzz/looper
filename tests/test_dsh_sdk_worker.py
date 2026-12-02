@@ -80,7 +80,7 @@ class Setup:
         return self.runtime.hosted_run(
             self.exe, cwd=self.work, prompt_file=self.prompt_file, launch=launch, max_turns=kwargs.pop("max_turns", 50),
             timeout_s=kwargs.pop("timeout_s", 30), session_dir=kwargs.pop("session_dir", None),
-            tools=kwargs.pop("tools", None), limits=None, fork=kwargs.pop("fork", None))
+            tools=kwargs.pop("tools", None), limits=kwargs.pop("limits", None), fork=kwargs.pop("fork", None))
 
     def close(self) -> None:
         self.manager.close()
@@ -210,6 +210,89 @@ def test_a_tool_set_that_is_not_the_roles_stops_the_run_and_fails_the_step(setup
     assert final["result"] == ""
 
 
+def _no_process_left(manager) -> None:
+    assert not [p for p in manager._sessions.values() if hasattr(p, "pid") and p.proc.poll() is None]
+
+
+def test_the_model_shell_and_the_process_carry_the_run_identity_and_an_in_run_refusal_applies(setup, monkeypatch):
+    from types import SimpleNamespace
+
+    from looper.agents import ledger_commands
+
+    s = setup("worker")
+    report = s.tmp / "report.json"
+    s.argv.extend(["--report", str(report)])
+    handle = s.run()
+    composition = handle._composition
+    asyncio.run(_finish(handle))
+    assert composition.env["LOOPER_AGENT_RUN"] == "worker"
+    assert json.loads(report.read_text())["agent_run"] == "worker"
+    shell = next(item for row in composition.patch for item in row.get("insert", [])
+                 if item["id"] == "looper-dsh-bash")["config"]["envNames"]
+    assert "LOOPER_AGENT_RUN" in shell
+    # The same refusal as on the runner path, from the environment the model's shell is given.
+    for name in [n for n in os.environ if n.startswith(("LOOPER_", "LOOPX_"))]:
+        monkeypatch.delenv(name)
+    for name in shell:
+        monkeypatch.setenv(name, composition.env[name])
+    args = SimpleNamespace(ledger_command="add", session="s", project=None, text="x")
+    assert ledger_commands.run(args, lambda a: pytest.fail("a write from an agent run must not reach the database")
+                               ) == ledger_commands.REFUSED
+    # The variable is the one the runner path sets for the same launch.
+    assert s.launch().environment()["LOOPER_AGENT_RUN"] == composition.env["LOOPER_AGENT_RUN"]
+
+
+def test_a_lease_lost_between_the_fence_check_and_the_process_record_refuses_the_session(setup, monkeypatch):
+    s = setup()
+    original = SessionManager._reserve
+
+    def reserve(self, session_id, resource_class):
+        original(self, session_id, resource_class)
+        # What serve's fence does when the lease is lost: fence first, then end every process recorded so far.
+        proc_tree.fence_spawns()
+        asyncio.run(proc_tree.end_owned(deadline=5))
+
+    monkeypatch.setattr(SessionManager, "_reserve", reserve)
+
+    async def main():
+        handle = s.run()
+        with pytest.raises(RunStartError, match="lease_lost"):
+            await handle.launch()
+        with pytest.raises(RuntimeError):
+            await handle.channel.start(TASK)
+
+    asyncio.run(main())
+    assert not s.prompt_log.exists() or not s.prompt_log.read_text()
+    _no_process_left(s.manager)
+    assert not [v for v in s.manager._sessions.values() if hasattr(v, "pid")]
+
+
+def test_a_run_or_task_budget_cap_is_refused_before_any_process_starts(setup):
+    s = setup()
+    for caps in ({"run_cap": 1.0, "task_cap": None}, {"run_cap": None, "task_cap": 5.0}, {"run_cap": 1.0, "task_cap": 5.0}):
+        async def limits(caps=caps):
+            return {**caps, "task_spent": 0.0}
+
+        async def main():
+            handle = s.run(limits=limits)
+            with pytest.raises(RuntimeUnsupported, match="budget_cap_unsupported"):
+                await handle.launch()
+        asyncio.run(main())
+        assert not list(s.manager.session_dir.glob("w*/stderr.log"))
+    assert not s.prompt_log.exists()
+    # No cap: the run starts as before.
+    async def uncapped():
+        return {"run_cap": None, "task_cap": None, "task_spent": 0.0}
+    assert result_of(asyncio.run(collect(s.run(limits=uncapped))))["subtype"] == "success"
+
+
+def test_the_record_states_what_the_request_limit_does_on_this_path(setup):
+    s = setup()
+    limits = s.runtime.launch_record(s.launch())["runtime_limits"]
+    assert "before every model request" not in json.dumps(limits)
+    assert "budget_cap_unsupported" in json.dumps(limits) and "max_requests" in limits
+
+
 def test_the_request_count_is_bounded_by_the_runs_limit(setup):
     s = setup()
     final = result_of(asyncio.run(collect(s.run(max_turns=1))))
@@ -318,8 +401,9 @@ def test_the_workers_record_names_the_sdk_isolation_and_nothing_else_changes(set
     launch = s.launch("worker")
     record = s.runtime.launch_record(launch)
     assert record["isolation"] == sdk_worker.ISOLATION_ID and record["experimental"] == "dsh_sdk_worker"
-    assert {k: v for k, v in record.items() if k not in ("isolation", "experimental")} == {
-        k: v for k, v in s.base.launch_record(launch).items() if k != "isolation"}
+    # The limits entry is the one other difference: this path checks the request count as responses arrive.
+    assert {k: v for k, v in record.items() if k not in ("isolation", "experimental", "runtime_limits")} == {
+        k: v for k, v in s.base.launch_record(launch).items() if k not in ("isolation", "runtime_limits")}
 
 
 def test_a_launch_the_sdk_path_cannot_serve_is_refused_before_any_process(setup):

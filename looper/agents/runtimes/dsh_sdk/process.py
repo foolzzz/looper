@@ -414,19 +414,15 @@ class SdkProcess:
     def _dispatch(self, frame: dict[str, Any]) -> None:
         kind = protocol.kind(frame)
         if kind == "request":
-            # No host handler is registered. Every server request is the same error.
-            method = frame.get("method")
-            logger.warning(
-                "dsh sdk session %s has no host handler for %s", self.session_id, method
-            )
+            # No host handler is registered. Every server request is refused by the composition's one function:
+            # it bounds and escapes the text the process controls before it is logged.
+            from ..dsh_sdk_composition import refuse_reverse_request
+
+            answer = refuse_reverse_request(frame, lambda line: logger.warning("session %s: %s", self.session_id, line))
+            if answer is None:
+                return
             try:
-                self._send(
-                    {
-                        "jsonrpc": protocol.JSONRPC,
-                        "id": frame.get("id"),
-                        "error": protocol.METHOD_NOT_FOUND,
-                    }
-                )
+                self._send(answer)
             except Exception as exc:
                 self.fail(
                     exc

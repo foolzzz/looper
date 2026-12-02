@@ -213,6 +213,32 @@ def test_the_service_environment_is_filtered_to_the_allowlist(tmp_path):
     assert env["PATH"] == "/usr/bin" and env["HOME"] != "/home/other"
 
 
+def _sub(tmp_path, name):
+    (tmp_path / name).mkdir(exist_ok=True)
+    return tmp_path / name
+
+
+def test_the_runs_identity_reaches_the_process_and_the_shell_but_never_from_settings_or_the_service(tmp_path):
+    composition = _compose(tmp_path, identity={"LOOPER_AGENT_RUN": "worker"},
+                           inherited={"PATH": "/usr/bin", "LOOPER_AGENT_RUN": "inherited"})
+    assert composition.env["LOOPER_AGENT_RUN"] == "worker"
+    shell = next(item for row in composition.patch for item in row.get("insert", [])
+                 if item["id"] == "looper-dsh-bash")["config"]["envNames"]
+    assert "LOOPER_AGENT_RUN" in shell and not [n for n in shell if n.startswith("LOOPER_") and n != "LOOPER_AGENT_RUN"]
+    # Only the explicit identity entry carries it: not the service's environment, a setting or the key binding.
+    assert "LOOPER_AGENT_RUN" not in _compose(_sub(tmp_path, "a"), inherited={"LOOPER_AGENT_RUN": "x"}).env
+    with pytest.raises(sdk.CompositionRefused):
+        _compose(_sub(tmp_path, "b"), settings={"LOOPER_AGENT_RUN": "x"})
+    with pytest.raises(sdk.CompositionRefused):
+        _compose(_sub(tmp_path, "c"), binding={"LOOPER_AGENT_RUN": "x"})
+    # The identity list is one typed name; any other variable is refused, with nothing written.
+    with pytest.raises(sdk.CompositionRefused):
+        _compose(_sub(tmp_path, "d"), identity={"NODE_OPTIONS": "--import x"})
+    with pytest.raises(sdk.CompositionRefused):
+        _compose(_sub(tmp_path, "e"), identity={"LOOPER_AGENT_RUN": "worker", "LOOPER_TASK_MANAGER": "1"})
+    assert not (_sub(tmp_path, "d") / "process").exists()
+
+
 def test_path_comes_from_the_service_never_from_settings_and_has_a_safe_default(tmp_path):
     assert _compose(tmp_path, inherited={"LANG": "C"}).env["PATH"] == os.defpath
 

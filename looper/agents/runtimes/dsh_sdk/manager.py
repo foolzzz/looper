@@ -471,6 +471,17 @@ class SessionManager:
             raise
         self._remember(session_id, process)
         process.on_note = on_note
+        if proc_tree.spawns_fenced():
+            # The lease was lost after the check above and before this process was recorded: the fence's sweep
+            # ended only what it saw, so this one is ended here and no prompt can reach it.
+            exc = LeaseLost("the control plane lease is not held; no new sdk session starts")
+            process.fail(exc)
+            try:
+                process.close()
+            except Exception:
+                logger.info("dsh sdk session %s did not close after a lost lease", session_id)
+            self._drop(session_id)
+            raise exc
         params: dict[str, Any] = {"cwd": str(cwd), "provider": provider, "model": model}
         if effort:
             params["reasoningEffort"] = effort

@@ -204,6 +204,16 @@ def test_a_shell_call_runs_in_the_task_directory_without_the_provider_key_in_its
     assert not child.refused
 
 
+def test_the_model_shell_sees_the_run_identity_marker_and_nothing_else_of_looper(tmp_path, installation):
+    _, requests, child = _run(tmp_path, installation, [
+        [tool("bash", {"description": "probe", "command": "echo AGENT_RUN=[${LOOPER_AGENT_RUN-absent}]; "
+                                                          "env | grep -c '^LOOPER_'"})], ["done"]],
+        identity={"LOOPER_AGENT_RUN": "worker"})
+    [result] = _tool_results(requests)
+    assert "AGENT_RUN=[worker]" in result and "\n1\n" in result, result
+    assert not child.refused
+
+
 def test_a_shell_call_that_runs_past_its_deadline_is_stopped(tmp_path, installation):
     started = time.monotonic()
     _, requests, _ = _run(tmp_path, installation, [

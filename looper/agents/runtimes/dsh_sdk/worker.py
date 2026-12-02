@@ -31,6 +31,7 @@ from ...run_usage import Usage
 from .. import RuntimeUnsupported, dsh, dsh_runner
 from ..channel import DeliveryResult, Fork, RunStartError
 from ..dsh_sdk_composition import (
+    IDENTITY_ENV_ALLOWED,
     KEY_ENV,
     SETTINGS_ENV_ALLOWED,
     CompositionRefused,
@@ -182,7 +183,9 @@ class SdkRun:
     pid = None  # a hosted session never enters the process-tree cleanup; the manager owns the process
 
     def __init__(self, *, manager: SessionManager, composition: SdkComposition, session_id: str, cwd: str,
-                 route: str, model: str, effort: str, executable: str, max_turns: int, timeout_s: int) -> None:
+                 route: str, model: str, effort: str, executable: str, max_turns: int, timeout_s: int,
+                 limits: Callable[[], Awaitable[TurnLimits]] | None = None) -> None:
+        self._limits = limits
         self._manager, self._composition, self._session_id = manager, composition, session_id
         self._cwd, self._route, self._model, self._effort = cwd, route, model, effort
         self._executable, self._max_turns, self._timeout_s = executable, max_turns, timeout_s
@@ -211,7 +214,19 @@ class SdkRun:
     def channel(self) -> SdkRun:
         return self
 
+    async def _refuse_budget_caps(self) -> None:
+        """A run or task budget cap needs a check before every model request, which this path cannot make (the
+        process sends its requests itself). Refuse before anything starts, as the ACP Reviewer does."""
+        if self._limits is None:
+            return
+        values = await self._limits()
+        if values["run_cap"] is not None or values["task_cap"] is not None:
+            raise RuntimeUnsupported(
+                f"{TYPED_REFUSAL}: budget_cap_unsupported: the DSH sdk Worker path cannot enforce a run or task "
+                "budget cap; remove the cap or run the Worker on the runner")
+
     async def launch(self) -> None:
+        await self._refuse_budget_caps()
         self._loop = asyncio.get_running_loop()
         try:
             self._process = await asyncio.to_thread(
@@ -422,6 +437,12 @@ class SdkWorkerRuntime(dsh_runner.DshRunnerRuntime):
             raise RuntimeUnsupported(f"{TYPED_REFUSAL}: web_search: the DSH sdk entry has no web search")
         dsh.bind_provider(provider, launch.model, launch.effort)
         policy = dsh.validate_provider(provider, launch.model, launch.effort)
+        # The run's identity comes from the same place as on the runner path (``Launch.environment()``): the names
+        # the composition's identity entry accepts, so the in-run refusals of ``looper`` commands apply in the
+        # model's shell. Without it the run would be refused here rather than start without them.
+        identity = {k: v for k, v in launch.environment().items() if k in IDENTITY_ENV_ALLOWED}
+        if set(identity) != IDENTITY_ENV_ALLOWED:
+            raise RuntimeUnsupported(f"{TYPED_REFUSAL}: run_identity: the launch carries no agent-run marker")
         session_id = "w" + uuid4().hex[:24]
         text = dsh_runner._prompt_text(Path(prompt_file).read_text(encoding="utf-8"), launch, cwd=cwd)
         # The settings an operator may give a run are locale, time zone and terminal names; any other name of the
@@ -432,20 +453,26 @@ class SdkWorkerRuntime(dsh_runner.DshRunnerRuntime):
             composition = compose(
                 root=self.manager.session_path(session_id), role="worker", route=policy.route, model=policy.model,
                 base_url=policy.base_url, workspace=cwd, inherited=child_env.inherited(), settings=settings,
-                binding={KEY_ENV: provider.api_key}, add_dirs=(*launch.knowledge.add_dirs, *launch.read_dirs),
-                effort=policy.effort, context_window=launch.settings.resolved_model.model.context_window,
+                binding={KEY_ENV: provider.api_key}, identity=identity,
+                add_dirs=(*launch.knowledge.add_dirs, *launch.read_dirs), effort=policy.effort, context_window=launch.settings.resolved_model.model.context_window,
                 read_only=launch.read_only, system_prompt=text)
         except CompositionRefused as exc:
             raise RuntimeUnsupported(f"{TYPED_REFUSAL}: {exc}") from None
         return SdkRun(manager=self.manager, composition=composition, session_id=session_id, cwd=str(cwd),
                       route=policy.route, model=policy.model, effort=policy.effort,
                       executable=str(self.dsh), max_turns=max_turns if max_turns > 0 else dsh_runner.RUN_MAX_REQUESTS,
-                      timeout_s=timeout_s)
+                      timeout_s=timeout_s, limits=limits)
 
     def launch_record(self, launch: Launch) -> dict[str, Any]:
         record = super().launch_record(launch)
         if _worker_launch(launch):
-            record = {**record, "isolation": ISOLATION_ID, "experimental": "dsh_sdk_worker"}
+            # Only the request count is limited here, and only after a response arrives: a run or task budget cap
+            # is refused at launch, and no limit is checked before a model request.
+            limits = {"max_requests": "checked as each model response arrives; the run stops at the first response "
+                                      "beyond the limit",
+                      "run_cap": "refused before the process starts (budget_cap_unsupported)",
+                      "task_cap": "refused before the process starts (budget_cap_unsupported)"}
+            record = {**record, "isolation": ISOLATION_ID, "experimental": "dsh_sdk_worker", "runtime_limits": limits}
         return record
 
 

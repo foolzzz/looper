@@ -119,6 +119,7 @@ def main() -> None:
     parser.add_argument("--report")
     parser.add_argument("--log")
     parser.add_argument("--marker")
+    parser.add_argument("--reverse-method", default="approval/request")
     args, _rest = parser.parse_known_args()
     if args.mode == "orphan":
         if not args.marker:
@@ -132,6 +133,7 @@ def main() -> None:
                     "cwd": os.getcwd(),
                     "has_api_key": "DEEPSEEK_API_KEY" in os.environ,
                     "node_options": os.environ.get("NODE_OPTIONS"),
+                    "agent_run": os.environ.get("LOOPER_AGENT_RUN"),
                 }
             ),
             encoding="utf-8",
@@ -160,7 +162,7 @@ def main() -> None:
                 {
                     "jsonrpc": "2.0",
                     "id": "host-1",
-                    "method": "approval/request",
+                    "method": args.reverse_method,
                     "params": {"sessionId": "s", "toolName": "bash"},
                 }
             )
