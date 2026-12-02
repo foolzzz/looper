@@ -2910,6 +2910,33 @@ Manager tools.
   the pool grows on demand to four runners per kind (128 slots), then returns `CAPACITY`. Records store
   `looper-runner` Descriptors of kind `dsh`, rather than DSH CLI commands.
 
+  `[runtimes] dsh = "sdk"` is a separate path, off unless the ops file says so.
+  It does not replace the runner or the CLI, and it does not run profiles on
+  either of them. While it is selected, one `dsh --profile sdk` process is
+  started per session, with its own working directory and home, and answers a
+  plain prompt over newline-delimited JSON-RPC. Manager, Planner, Worker,
+  Reviewer and consult are refused until the composition capability flag is set.
+  Resident sessions and worker sessions each have a ceiling of
+  `min(8, available memory / cost)` (8 when available memory cannot be read).
+  `cost` is the largest measured RSS of a running session's process tree, or the
+  256 MiB `--max-old-space-size` cap on that process's node command line when no tree
+  has been measured. The cap is not in the process environment. On macOS, available
+  memory is vm_stat Pages free + Pages inactive + Pages speculative, times
+  `hw.pagesize`, minus a 256 MiB reserve. On Linux it is `MemAvailable` minus that
+  reserve. A process that has ended or failed does not hold a slot. A start that does
+  not fit returns `CAPACITY`. A full resident class, or a resident start that does not
+  fit, stops an idle resident in that class first. A resident in a turn, or one waiting
+  on other work, is not idle, and a worker start does not stop a resident. A stdout line that is not a JSON-RPC frame ends that
+  process with `protocol_violation`. No host handler is registered: a server
+  request is answered with JSON-RPC `-32601` and a log line. Shutdown sends
+  `shutdown`, closes stdin, then SIGTERM, and SIGKILL after three seconds.
+  Startup sweeps processes recorded by pid and start time and does not touch a
+  reused pid. A message sent while a turn is running is a follow-up for the
+  next turn, not an in-trace steer. Platform tools, admission, the read-only
+  guard, plugins and cancel have no behaviour on this path yet. Selecting
+  `"sdk"` does not start the Node runner, and a runner failure still does not
+  fall back to the CLI.
+
   Manager, Workers and Reviewers have `read`, `glob`, `grep`, `write`, `edit`
   and `bash`; Planner and consults have only `read`, `glob` and `grep` with
   a read-only guard. Exact `looper_*` platform tools are registered in-process

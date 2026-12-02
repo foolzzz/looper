@@ -39,7 +39,7 @@
 |---|---|---|---|
 | headless，每轮进程 + persisted Session | JSONL 含 step 用量；可复用 `PerTurnSession`，故障范围是单轮 | 每轮冷启动，无运行中消息输入 | **v0 推荐** |
 | ACP 常驻 | README 已证明 headless stdio 与恢复，省进程启动 | busy prompt 被拒绝；`usage_update.used/size` 只有上下文压力，需另接 durable log 才能精确计费 | 后续阶段 |
-| SDK 常驻（`dsh --profile sdk`，一会话一进程） | 可做深度控制 | 新增协议、计费和生命周期集成 | v0 不做；启动组合见 5.1，传输层与角色接入另行落地，默认关 |
+| SDK 常驻（`dsh --profile sdk`，一会话一进程） | 官方 stdio JSON-RPC，每个会话一个进程 | 只覆盖传输和生命周期；真实角色在组合能力标志打开前拒绝启动；工具、准入、只读、插件和取消仍无行为。启动组合见 5.1 | 传输已实现，默认关闭。`[runtimes] dsh = "sdk"` 不把 Profile 挪到这条路径 |
 
 ACP 是有证据的可行候选，不是“不能 headless”。它没有直接 busy steer；cancel → 等待静止 → 新 prompt 是中断后继续，不能冒充原生 steering。[D2,D3,D12]
 
@@ -134,7 +134,7 @@ bootstrap 替换 **required 的 `headless-runner` entry**，保留原 runner 的
 
 - **已知限制**：shell 的环境里没有模型 key，但 shell 仍可通过进程表（`ps -E`）读到 dsh 进程的环境，包括 key；把 key 移出进程环境属于后续的准入网关切片（P2a）。shell 不是沙箱，命令以操作者身份运行。
 
-目前只有 Worker 有组合，其他角色请求时拒绝；还没有传输层接入，也不能选择 sdk 入口。
+目前只有 Worker 有组合，其他角色请求时拒绝。传输层已落地且默认关闭（`[runtimes] dsh = "sdk"`），真实角色在组合能力标志打开前拒绝启动；选择该值不会加载这份组合。
 
 ## 6. 平台 MCP：保留现有桥
 

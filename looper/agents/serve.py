@@ -722,29 +722,37 @@ async def _run_agent_system(
     kwargs = dict(ops=ops, runtime_root=runtime_root, work_dir=work_dir,
                   claude_bin=claude_bin, skip_backup=skip_backup)
     supervisors = [runner_supervisor] if runner_supervisor is not None else []
-    if runner_supervisor is None:
-        from .runtimes import pi_runner, dsh_runner
+    sdk_manager = None
+    try:
+        if runner_supervisor is None:
+            from .runtimes import pi_runner, dsh_runner
 
-        if ops.pi_runtime == "runner":
-            try:
-                pi_executable = await pi_runner.configured_executable(ops.database_url)
-            except pi_runner.PiRuntimeConflict as exc:
-                raise StartupCheckFailed(str(exc)) from exc
-            if supervisor := pi_runner.enable(runtime_root, pi_executable):
-                supervisors.append(supervisor)
-        if ops.dsh_runtime == "runner":
-            if supervisor := dsh_runner.enable(runtime_root):
-                supervisors.append(supervisor)
-    if not supervisors:
-        await _run_agent_system_owned(**kwargs)
-        return
-    from ..db import close_pool
-    async with contextlib.AsyncExitStack() as ownership:
-        ownership.push_async_callback(close_pool)
-        for supervisor in supervisors:
-            ownership.push_async_callback(supervisor.stop)
-        await _run_agent_system_owned(**kwargs, runner_supervisors=tuple(supervisors), ownership=ownership)
-        ownership.pop_all()  # The normal shutdown already stopped these owners and closed the database.
+            if ops.pi_runtime == "runner":
+                try:
+                    pi_executable = await pi_runner.configured_executable(ops.database_url)
+                except pi_runner.PiRuntimeConflict as exc:
+                    raise StartupCheckFailed(str(exc)) from exc
+                if supervisor := pi_runner.enable(runtime_root, pi_executable):
+                    supervisors.append(supervisor)
+            if ops.dsh_runtime == "runner":
+                if supervisor := dsh_runner.enable(runtime_root):
+                    supervisors.append(supervisor)
+            elif ops.dsh_runtime == "sdk":
+                from .runtimes.dsh_sdk import enable as enable_dsh_sdk
+                sdk_manager = enable_dsh_sdk(runtime_root)
+        if not supervisors:
+            await _run_agent_system_owned(**kwargs)
+            return
+        from ..db import close_pool
+        async with contextlib.AsyncExitStack() as ownership:
+            ownership.push_async_callback(close_pool)
+            for supervisor in supervisors:
+                ownership.push_async_callback(supervisor.stop)
+            await _run_agent_system_owned(**kwargs, runner_supervisors=tuple(supervisors), ownership=ownership)
+            ownership.pop_all()  # The normal shutdown already stopped these owners and closed the database.
+    finally:
+        if sdk_manager is not None:
+            await sdk_manager.stop()
 
 
 async def _run_agent_system_owned(
