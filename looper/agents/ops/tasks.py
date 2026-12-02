@@ -4,13 +4,16 @@ Each tool calls the code the dashboard's API calls (``projects``, the
 TaskRouter's messages, ``db.task_changes``), so the two check alike. A task
 the Manager creates is ready, not started; Looper adds its configuration and
 the question whether to start it to the Manager's reply (in a group chat only
-the question: the configuration is the operator's). A new project, and
+the question: the configuration is the operator's). With ``start`` (the operator's own turn only) the one
+confirmation covers the start too: the task is created and started in the same call. A new project, and
 cancelling a task, are ``high``: the user confirms them first.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 import logging
 import operator
 import re
@@ -50,6 +53,14 @@ PROJECTS_OFFERED = 10
 # What a group chat is shown of a new task instead of its configuration: a member answers by @-mentioning the bot
 # (a Lark group hands over nothing else), and the dashboard's Tasks page is the operator's.
 GROUP_START_QUESTION = "现在开始吗？@我回复「开始」就会启动。"
+# What replaces the configuration's first line, and in a group chat the start question, for a task started as it
+# was created (``looper_task_create`` with ``start``).
+STARTED_HEAD = "任务已创建并启动："
+GROUP_STARTED = "任务已创建并启动。"
+# The keys of ``Call.confirmation`` for a new project whose confirmation also names the task's start: that it did, and
+# the digest of the exact arguments it asked about (a call whose arguments differ at confirmation is refused).
+START_WITH_PROJECT = "start_with_project"
+START_BOUND = "start_bound"
 # The statuses a task can be run again from: "restart" goes on from its saved plan, as Start on the Tasks page does;
 # "start_over" plans it anew.
 RESTARTABLE = db_tasks.RESTARTABLE_STATUSES
@@ -325,6 +336,20 @@ def _placement_in_scope(call: Call, placement: Placement) -> None:
                                            "Manager")
 
 
+def _bound(arguments: Mapping[str, Any]) -> str:
+    """A digest of the call's exact arguments, for a confirmation that names the task's start."""
+    text = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+async def _start_allowed(turn: Turn) -> bool:
+    """Whether ``turn`` is the operator's own, as code tells it from the typed turn (``service.operator_call``): only
+    there does ``start`` start a task as it is created; a group chat, a member and an API client's turn never do."""
+    from .service import operator_call
+
+    return not turn.autonomous and await operator_call(turn)
+
+
 async def _new_project(call: Call) -> str | None:
     """None when the task's project exists; else the question whether to create it (the call is ``high``)."""
     template, _ = await _template_of(call)
@@ -336,8 +361,15 @@ async def _new_project(call: Call) -> str | None:
     name, work_dir = placement.name, placement.work_dir
     if not work_dir:
         work_dir = f"由 {project_ops.projects_root()} 自动分配"
-    lines = [f"项目「{name}」还不存在。要新建这个项目（默认目录 {work_dir}），并在里面创建任务"
-             f"「{db_tasks.task_title(call.arguments.get('title')) or ''}」吗？"]
+    title = db_tasks.task_title(call.arguments.get("title")) or ""
+    if call.arguments.get("start") is True and await _start_allowed(call.turn):
+        # One confirmation for the project, the task and its start: typed state, bound to these arguments.
+        call.confirmation[START_WITH_PROJECT] = True
+        call.confirmation[START_BOUND] = _bound(call.arguments)
+        lines = [f"项目「{name}」还不存在。要新建这个项目（默认目录 {work_dir}），在里面创建任务「{title}」，"
+                 "并在创建后立即启动它吗？"]
+    else:
+        lines = [f"项目「{name}」还不存在。要新建这个项目（默认目录 {work_dir}），并在里面创建任务「{title}」吗？"]
     try:
         projects = await db_projects.list_projects()
     except Exception:
@@ -373,6 +405,9 @@ async def _template_roles(template: TaskTemplate, project: Mapping[str, Any], fa
 
 async def _create(call: Call, *, origin_session: str | None = None) -> dict[str, Any]:
     arguments, turn = call.arguments, call.turn
+    if call.confirmation.get(START_WITH_PROJECT) is True and call.confirmation.get(START_BOUND) != _bound(arguments):
+        raise OpError(ErrorCode.INVALID, "the call differs from what the user confirmed: nothing was created; ask "
+                                         "the user again")
     template, values = await _template_of(call)
     placement = await effective_placement(template, arguments)
     if origin_session is not None and placement.project is None:
@@ -434,22 +469,62 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
         raise _request_error(exc) from None
     task_id, shown = result["task_id"], result["name"]
     project, created = result["project"], result["project_created"]
+    asked = arguments.get("start") is True
+    held = None
+    if asked:
+        held = await _start_created(call, task_id, created, origin_session)
+    started = asked and held is None
     if turn.group or origin_session is not None:
-        block = GROUP_START_QUESTION
-        told = ("In this group chat Looper adds only the question whether to start it now after your reply, not the "
-                "task's configuration; do not repeat the question or list the configuration.")
+        if started:
+            block = GROUP_STARTED
+            told = ("In this group chat Looper adds only that the task was started after your reply, not the task's "
+                    "configuration; do not list the configuration.")
+        else:
+            block = GROUP_START_QUESTION
+            told = ("In this group chat Looper adds only the question whether to start it now after your reply, not the "
+                    "task's configuration; do not repeat the question or list the configuration.")
     else:
         block = result["configuration"]
         if fallbacks:
             block = block.replace(f"\n\n{START_QUESTION}",
                                   f"\n- 模板角色回退：{clip('；'.join(fallbacks), 1000)}\n\n{START_QUESTION}")
-        told = ("Looper adds the task's configuration and the question whether to start it now after your reply; "
-                "do not repeat them.")
+        if started:
+            block = f"{STARTED_HEAD}\n" + block.partition("\n")[2].removesuffix(f"\n\n{START_QUESTION}")
+            told = "Looper adds the task's configuration, saying it was started, after your reply; do not repeat it."
+        else:
+            told = ("Looper adds the task's configuration and the question whether to start it now after your "
+                    "reply; do not repeat them.")
     turn.blocks.append(block)
-    turn.created_task_blocks[task_id] = block
-    return {"task_id": task_id, "name": shown, "status": "ready", "project": project["name"],
-            "project_created": created, "work_dir": result["work_dir"], "workspace_mode": result["workspace"]["mode"],
-            "shown_to_user": told}
+    if not started:  # a start later in this turn changes the block (``_control``)
+        turn.created_task_blocks[task_id] = block
+    answer = {"task_id": task_id, "name": shown, "status": "started" if started else "ready",
+              "project": project["name"], "project_created": created, "work_dir": result["work_dir"],
+              "workspace_mode": result["workspace"]["mode"]}
+    if asked:
+        answer["started"] = started
+        if held is not None:
+            answer["not_started"] = f"{held}: it is ready, and Looper asks the user whether to start it"
+    answer["shown_to_user"] = told
+    return answer
+
+
+async def _start_created(call: Call, task_id: str, created_project: bool, origin_session: str | None) -> str | None:
+    """Start the task ``call`` just created (``start``), as ``looper_task_control`` starts a ready task; None once
+    started, else why it was left ready. Only the operator's own turn starts it; a new project only through the
+    confirmation that named the start; a project made by someone else meanwhile is not the one confirmed."""
+    if origin_session is not None or call.confirmation.get("session_key") or not await _start_allowed(call.turn):
+        return "start is for the operator's own direct turn only"
+    if (call.confirmation.get(START_WITH_PROJECT) is True) != created_project:
+        return "the project was not the one the user confirmed to create"
+    from ..projects import start_ready_task
+    try:
+        await start_ready_task(task_id, call.platform.bus, call.manager_address)
+    except RequestError as exc:
+        return f"it could not start now ({exc})"
+    except Exception as exc:  # created already: the call answers ok, with the task ready
+        logger.warning("could not start task %s as it was created", task_id, exc_info=True)
+        return f"it could not start now ({type(exc).__name__})"
+    return None
 
 
 async def _profile_choices(raw: Any, *, clearing: bool) -> dict[str, str | None]:
@@ -754,6 +829,11 @@ TOOLS: tuple[Tool, ...] = (
                 "goal_id": {"type": "string", "description": "A short kebab-case id for the task's goal."},
                 "profiles": {**_PROFILES_SCHEMA, "description": "An Agent Profile (id or name) the user chose for "
                                                                 "some of the task's roles."},
+                "start": {"type": "boolean", "description": "true only when the user asked to start the task "
+                                                            "too: ask once (\"创建并启动 …？\") instead of the create "
+                                                            "question, and after their yes it is created and started "
+                                                            "in this call, with no start question. Leave it out "
+                                                            "otherwise."},
             },
         },
         risk=Risk.WRITE, run=_create, escalate=_new_project,
