@@ -357,7 +357,8 @@ async def update_project(project_id: str, data: dict[str, Any], *, manager_id: s
             HTTP_400, "give at least one of " + ", ".join(("name", "description", "work_dir", "background",
                                                           *EXECUTION_FIELDS)),
         )
-    if "agent_room" in fields and ProjectExecution.from_row({"agent_room": fields["agent_room"]}).room_on:
+    if "agent_room" in fields.get("execution", {}) and ProjectExecution.from_row(
+            {"agent_room": fields["execution"]["agent_room"]}).room_on:
         await _refuse_room_for_plugin_worker(project_id)
     try:
         if expected_directory_version is None:

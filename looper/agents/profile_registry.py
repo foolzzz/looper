@@ -927,8 +927,10 @@ async def check_plugin_room(profile_id: str | None, room_on: bool, *, pool: Any 
         raise _plugin_refusal(exc) from None
 
 
-async def _selected_roles(profile_id: str, conn: Any = None) -> list[str]:
-    """Every role ``profile_id`` is selected for, by a layer or a task."""
+async def _selected_roles(profile_id: str, conn: Any = None, *, role_definitions: bool = False) -> list[str]:
+    """Every role ``profile_id`` is selected for, by a layer or a task; with ``role_definitions``, also by a task
+    role or a project role template (asked for a profile that loads plugins, so an ordinary profile's checks stay
+    as they were)."""
     from ..db import agent_sessions, agent_setting_layers, managers as db_managers, profile_registry as db
 
     roles: set[str] = set()
@@ -937,8 +939,9 @@ async def _selected_roles(profile_id: str, conn: Any = None) -> list[str]:
     if await agent_sessions.manager_sessions_selecting(profile_id, pool=conn):
         roles.add("manager")
     roles |= await db_managers.template_profile_roles(profile_id, pool=conn)
-    # A role a task's Planner defined, or a project's role template, runs as the Worker or the Reviewer.
-    roles |= await db.role_definition_agents(profile_id, pool=conn)
+    if role_definitions:
+        # A role a task's Planner defined, or a project's role template, runs as the Worker or the Reviewer.
+        roles |= await db.role_definition_agents(profile_id, pool=conn)
     return [role for role in (*runtimes.ROLE_CAPABILITIES, "task_manager") if role in roles]
 
 
@@ -1930,7 +1933,7 @@ async def update_model(model_id: str, data: Any) -> dict[str, Any]:
             try:
                 profile = AgentProfile.from_row(profile_row)
                 await resolved.check_available_runtime(profile.runtime, profile.effort)
-                check_roles(profile, await _selected_roles(profile.id, conn))
+                check_roles(profile, await _selected_roles(profile.id, conn, role_definitions=bool(profile.engine_options)))
             except RegistryError as exc:
                 raise RegistryError(f"Agent Profile {profile_row['name']!r} uses this model: {exc}") from None
         answer = model_view(await _existing_model(model_id, conn))
@@ -2159,7 +2162,7 @@ async def update_profile(profile_id: str, data: Any, *, manager_id: str | None =
             if "engine_options" in fields or "runtime_id" in fields:
                 check_engine_options(checked)
             await _check_fallbacks(conn, checked)
-            check_roles(checked, await _selected_roles(profile_id, conn))
+            check_roles(checked, await _selected_roles(profile_id, conn, role_definitions=bool(checked.engine_options)))
             await db.update_profile(profile_id, fields, pool=conn)
     except asyncpg.UniqueViolationError:
         raise RegistryConflict(f"an Agent Profile named {fields['name']!r} already exists") from None

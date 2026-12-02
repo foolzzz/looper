@@ -37,7 +37,7 @@ def plugin_settings(*, name="plugin-profile", profile_id="plug", runtime_type="d
     options = EngineOptions.parse({"dsh_plugins": [ENTRY]}) if options is None else options
     profile = replace(base.profile, id=profile_id, name=name, engine_options=options,
                       runtime=RuntimeSpec("rt-" + runtime_type, runtime_type, runtime_type),
-                      fallback_profile_id=fallback)
+                      fallback_profile_id=fallback, agent_teams=False)
     return replace(base, profile=profile)
 
 

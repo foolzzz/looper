@@ -329,13 +329,11 @@ async def profiles_loading_plugin(name: str, *, pool: asyncpg.Pool | asyncpg.Con
 async def role_definition_agents(profile_id: str, *,
                                  pool: asyncpg.Pool | asyncpg.Connection | None = None) -> set[str]:
     """The built-in roles (``worker`` for a work role, ``reviewer`` for a review role) of the task roles and project
-    role templates that name Agent Profile ``profile_id``; none for a profile without engine options, so the
-    checks of an ordinary profile stay as they were."""
+    role templates that name Agent Profile ``profile_id``."""
     pool = pool or get_pool()
     rows = await pool.fetch(
-        "SELECT kind FROM (SELECT kind FROM task_roles WHERE profile_id = $1 "
-        "UNION SELECT kind FROM project_role_templates WHERE profile_id = $1) k "
-        "WHERE EXISTS (SELECT 1 FROM agent_profiles WHERE id = $1 AND engine_options <> '{}'::jsonb)", profile_id)
+        "SELECT kind FROM task_roles WHERE profile_id = $1 UNION SELECT kind FROM project_role_templates "
+        "WHERE profile_id = $1", profile_id)
     return {"worker" if row["kind"] == "work" else "reviewer" for row in rows}
 
 

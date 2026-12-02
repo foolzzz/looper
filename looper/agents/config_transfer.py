@@ -1569,7 +1569,7 @@ class _Importer:
             if row and options.dsh_plugins:
                 # Plugins on a profile that is already selected for a role other than the Worker are refused here,
                 # as a save refuses them, not left to fail at launch.
-                check_roles(spec, await _selected_roles(row["id"], self.conn))
+                check_roles(spec, await _selected_roles(row["id"], self.conn, role_definitions=True))
             values = {"runtime": spec.runtime.name, "provider": key[0], "model": key[1], "protocol": key[2],
                       "effort": spec.effort, "agent_teams": spec.agent_teams, "custom_prompt": spec.custom_prompt,
                       "web_search": spec.web_search, "fallback": fallback,

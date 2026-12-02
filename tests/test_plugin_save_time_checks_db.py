@@ -148,12 +148,12 @@ def test_a_task_role_or_a_role_template_selecting_a_profile_counts_as_a_selectio
                 await pool.execute("INSERT INTO project_role_templates (project_id, template_key, kind, profile_id, "
                                    "role_prompt) VALUES ('project-one', $1, 'review', $2, 'Review it')",
                                    "t-" + profile_id[:8], profile_id)
-        assert await profile_registry._selected_roles(pid) == ["reviewer"]
+        assert await profile_registry._selected_roles(pid) == []  # an ordinary profile: as before
+        assert await profile_registry._selected_roles(pid, role_definitions=True) == ["reviewer"]
         error = await _refused(profile_registry.update_profile(pid, {"engine_options": {"dsh_plugins": [entry()]}}),
                                "role")
         assert "only a Worker" in str(error)
         # An ordinary profile's checks are as before: nothing of this applies to it.
-        assert await profile_registry._selected_roles(plain) == []
         await profile_registry.update_profile(plain, {"effort": None})
 
     run(check, monkeypatch)
