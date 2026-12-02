@@ -10640,8 +10640,15 @@ separate tokens and is not exported to API clients. No unversioned operator rout
   ended tasks by `COALESCE(completed_at, attempt_ended_at, updated_at)`; scheduled tasks appear only
   in their folded section, including disabled schedules and those without runs. Base64 JSON keysets
   carry the section, timestamp and id; malformed or cross-section cursors return 400 `invalid`.
-  Rows carry `needs_you`, activity sequence and per-operator `unseen`; old ended tasks without a seen
-  record have no unseen dot. `tasks.mark_seen {task_id, seq}` advances the operator's watermark
+  Rows carry `needs_you`, activity sequence, per-operator `unseen` and `gate_question` (first line, at
+  most 200 characters, of the oldest-opened unanswered gate's first open agenda question, else its topic;
+  null without a gate); old ended tasks without a seen record have no unseen dot. `unseen` compares the
+  seen watermark only with activity rows whose writer set the category `message`, `gate_opened`,
+  `step_finished` or `step_failed` (`activity.category`, migration `activity_category`, 2260: nullable text,
+  no default, no backfill); `progress` rows and rows without a category do not make a task unseen. Open
+  pages also carry `needs_you_total` (tasks with a needs-you status or an unanswered gate, across all pages
+  of the same filters; 0 on ended pages) and schedule pages `failing_total` (schedules with
+  `consecutive_failures > 0` in the project filter, across all pages). `tasks.mark_seen {task_id, seq}` advances the operator's watermark
   monotonically (unknown task: 404). Each task page uses one list/count statement and two page-id
   batches for gates and seen records. Migration `task_work_list` (2060) adds `task_seen` and builds
   `idx_tasks_open (project_id, id)` and `idx_tasks_ended (COALESCE(completed_at, attempt_ended_at,

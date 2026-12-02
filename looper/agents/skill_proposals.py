@@ -254,7 +254,7 @@ async def _note(conn: Any, row: Mapping[str, Any], text: str) -> None:
         steps = sorted({e["step"] for e in row["evidence"] if e["task"] == task_id and "step" in e})
         origin = f" from step {', '.join(steps)}" if steps else ""
         await activity.insert_activity(
-            task_id=task_id, kind="phase", summary=f"Skill proposal p-{row['id']}{origin} {text}"[:500], pool=conn)
+            task_id=task_id, kind="phase", category=activity.ActivityCategory.PROGRESS, summary=f"Skill proposal p-{row['id']}{origin} {text}"[:500], pool=conn)
 
 
 async def _supersede(conn: Any, row: Mapping[str, Any], *, at: datetime, note: str) -> None:

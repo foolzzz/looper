@@ -141,7 +141,7 @@ class SpawnService:
             if caller.parent.task_id:
                 try:
                     await activity.insert_activity(task_id=caller.parent.task_id,
-                        worker=caller.seat or caller.role, kind="subagent_refused", summary=str(exc),
+                        worker=caller.seat or caller.role, kind="subagent_refused", category=activity.ActivityCategory.PROGRESS, summary=str(exc),
                         metadata={"reason": exc.reason.value}, pool=self.pool)
                 except (asyncpg.PostgresError, asyncpg.InterfaceError, TimeoutError, OSError):
                     logger.warning("could not record explorer refusal", exc_info=True)
@@ -321,7 +321,7 @@ class SpawnService:
                     async def on_wait(message):
                         from ..db import activity
                         await activity.insert_activity(task_id=row["task_id"], worker=child.agent_id,
-                            kind="subagent_wait", summary=f"Explorer {spawn_id}: {message}",
+                            kind="subagent_wait", category=activity.ActivityCategory.PROGRESS, summary=f"Explorer {spawn_id}: {message}",
                             metadata={"spawn_id": spawn_id}, pool=self.pool)
 
                     admission_stack = AsyncExitStack()

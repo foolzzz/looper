@@ -451,7 +451,7 @@ def _error(code: ErrorCode, message: str) -> dict[str, Any]:
 
 async def _activity(task_id: str, summary: str) -> None:
     try:
-        await db_activity.insert_activity(task_id=task_id, worker=db_tasks.planner_agent_id(task_id), kind="phase",
+        await db_activity.insert_activity(task_id=task_id, worker=db_tasks.planner_agent_id(task_id), kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                                           summary=clip(summary, 500))
     except Exception:
         logger.warning("task %s: could not record the Planner's tool call", task_id, exc_info=True)

@@ -501,7 +501,7 @@ async def _note_refusal(task_id: str, seat: Seat, name: str, exc: OpError) -> No
     from ...db import activity as db_activity
 
     try:
-        await db_activity.insert_activity(task_id=task_id, worker=seat.run or seat.key, kind="phase",
+        await db_activity.insert_activity(task_id=task_id, worker=seat.run or seat.key, kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                                           summary=f"Room: {seat.key}'s {name} refused ({exc.code.value}): {exc}"[:500])
     except Exception:
         logger.warning("task %s: could not note a refused room call", task_id, exc_info=True)
