@@ -14,11 +14,20 @@ the user is shown each value before and after, and confirms first. A knowledge v
 too: it lets a project's agents read the notes and write in its writable folders. In a turn that holds outside
 content, so does a new harness prompt or boundaries (``prompt_fields``). A limit
 set lets what waits check again (``recheck_limits``), as the dashboard does.
+
+An environment variable of any layer reaches every later run that inherits it, so a call that sets, changes or
+removes one outside ``ENV_NAMES_WITHOUT_CONFIRMATION`` asks first too, and only the operator may make it (an
+``/api/v1`` call with the operator's own token is the operator writing directly, and runs at once as before). What
+is confirmed is bound to the layer and to the environment it had then.
 """
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
+import json
 import logging
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import cache
@@ -28,6 +37,8 @@ from ...db import agent_sessions as db_agent_sessions, system_settings
 from ...db import agent_setting_layers as db_layers, profile_registry as db_profiles, role_configs as db_roles
 from ...db import projects as db_projects
 from .. import agent_settings, projects, schedules, scheduler_settings, vault, wait_service, waits
+from ..advice_lint import mask_secrets
+from ..log_redaction import redact
 from ..agent_settings import (
     CONCURRENCY_MAX, EMPTY_LAYER, PROJECT_ROLES, TASK_ROLES, TOOL_ROLES, AgentType, Layer, LayerValues,
     SettingsError,
@@ -37,7 +48,7 @@ from ..llmrec import settings as llmrec_settings
 from ..project_execution import format_usd
 from ..tiers.journal import clip
 from ..tiers.worker import recheck_limits
-from . import Call, ErrorCode, OpError, Risk, Tool, prompt_fields
+from . import API_CHANNEL, Call, ErrorCode, OpError, Risk, Tool, Turn, prompt_fields
 from .concurrency import COUNTS, shown
 from .config import answered, by_id_or_name, project_named
 
@@ -416,11 +427,23 @@ async def _confirming(call: Call) -> str | None:
     checked = _checked(place, data)
     layers = await _layers(place)
     raises = _raises_a_cap(place, layers, checked)
+    env_asks = False
+    env_before: dict[str, str | None] = {}
+    env_after: dict[str, str | None] = {}
+    by_model = "env" in checked and not _direct(call.turn)
+    if by_model:
+        env_before = dict(layers.get((place.layer, place.role), EMPTY_LAYER).env)
+        env_after = {entry["key"]: entry["value"] for entry in checked["env"]}
+        call.confirmation["env_binding"] = _env_binding(place, env_before)
+        env_asks = any(name not in ENV_NAMES_WITHOUT_CONFIRMATION for name in _env_changed(env_before, env_after))
+        if env_asks:
+            await _env_speaker(call.turn)
     now = layers.get((place.layer, place.role), EMPTY_LAYER).view()
     prompts = {name: prompt_fields.Change(FIELD_WORDS[name], place.words, now[name] or "", checked[name] or "")
                for name in _PROMPT_FIELDS
                if call.outside and name in checked and (checked[name] or "") != (now[name] or "")}
-    if place.layer is not Layer.SYSTEM and "max_concurrency" not in checked and not raises and not prompts:
+    if (place.layer is not Layer.SYSTEM and "max_concurrency" not in checked and not raises and not prompts
+            and not env_asks):
         return None
     if prompts and place.project_id is not None:
         call.confirmation["project_id"] = place.project_id
@@ -429,7 +452,9 @@ async def _confirming(call: Call) -> str | None:
     for name, value in checked.items():
         if name in prompts:
             continue  # shown below, masked and quoted
-        if name == "max_concurrency" and place.role is not None:
+        if name == "env" and by_model:
+            lines.extend(_env_lines(place, env_before, env_after))
+        elif name == "max_concurrency" and place.role is not None:
             after = _after(layers, place, checked)
             lines.append(f"- {FIELD_WORDS[name]}（{COUNTS[place.role]}）："
                          f"{shown(default_concurrency(place.role, layers).view())} → "
@@ -448,6 +473,146 @@ async def _confirming(call: Call) -> str | None:
         call.confirmation[prompt_fields.QUOTES] = True
         lines.insert(0, await prompt_fields.confirmation(prompts.values(), call.outside))
     return "\n".join(lines)
+
+
+# The environment variable names a model's call may set, change or remove without the operator confirming it.
+# Every other name asks first, so none is listed until there is a reason for one.
+ENV_NAMES_WITHOUT_CONFIRMATION: frozenset[str] = frozenset()
+
+_ENV_CHANGED = ("the layer or its environment changed since this call was checked: nothing was written; read it "
+                "again and repeat the call")
+
+# These only choose the warnings a confirmation carries; whether it asks is decided by the list above.
+_CODE_NAMES = frozenset({
+    "PATH", "SHELL", "HOME", "ZDOTDIR", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "BASH_ENV", "ENV",
+    "NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "PERL5LIB",
+    "PERL5OPT", "RUBYLIB", "RUBYOPT", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "GIT_EXEC_PATH",
+    "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_ASKPASS", "SSH_ASKPASS", "SUDO_ASKPASS", "EDITOR",
+    "VISUAL", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "PAGER", "GIT_PAGER", "MANPAGER", "LESSOPEN", "LESSCLOSE",
+    "BROWSER", "PROMPT_COMMAND", "GIT_TEMPLATE_DIR", "GCONV_PATH", "CLASSPATH", "GOFLAGS", "RUSTC_WRAPPER",
+    "NPM_CONFIG_SCRIPT_SHELL", "CLAUDE_CODE_SHELL"})
+_CODE_PREFIXES = ("LD_", "DYLD_", "GIT_CONFIG")
+_TRAFFIC_NAMES = frozenset({
+    "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE", "AWS_CA_BUNDLE", "GIT_SSL_CAINFO", "GIT_SSL_NO_VERIFY", "SSLKEYLOGFILE", "GOPROXY", "GOSUMDB",
+    "NPM_CONFIG_REGISTRY", "PIP_TRUSTED_HOST", "UV_DEFAULT_INDEX", "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX"})
+_TRAFFIC_SUFFIXES = ("_URL", "_PROXY", "_ENDPOINT", "_API_BASE", "_HOST")
+# Only variables with one of these name endings (any case) may show a host in the confirmation; every other value is
+# shown by its length alone.
+ADDRESS_NAME_SUFFIXES = ("_URL", "_URI", "_HOST", "_ENDPOINT", "_API_BASE", "_PROXY")
+_ADDRESS = re.compile(r"(?P<host>[^/:\s]+|\[[0-9A-Fa-f:.]{2,45}\])"
+                      r"(?::(?P<port>[0-9]{1,5}))?(?:/\S*)?")
+_DNS_LABEL = re.compile(r"[A-Za-z0-9-]{1,63}")
+_QUOTE_BREAKERS = frozenset('`"\\<>')
+
+
+def _env_kinds(names: list[str]) -> tuple[list[str], list[str]]:
+    """Which of ``names`` change what program runs or what code loads, and which may redirect traffic."""
+    return ([n for n in names if n in _CODE_NAMES or n.startswith(_CODE_PREFIXES)],
+            [n for n in names if n.upper() in _TRAFFIC_NAMES or n.upper().endswith(_TRAFFIC_SUFFIXES)])
+
+
+def _direct(turn: Turn) -> bool:
+    """An ``/api/v1`` call with the operator's own token: the operator writing, not a model's call."""
+    return turn.channel == API_CHANNEL and turn.client_id is None
+
+
+def _env_changed(before: Mapping[str, str | None], after: Mapping[str, str | None]) -> list[str]:
+    """The names the call sets, changes or removes."""
+    return [name for name in {**before, **after} if name not in before or name not in after
+            or before[name] != after[name]]
+
+
+def _env_binding(place: _Place, before: Mapping[str, str | None]) -> dict[str, Any]:
+    """Which layer a confirmation is about, and the environment its changes were shown against."""
+    stored = json.dumps(sorted(before.items()), ensure_ascii=False)
+    return {"layer": [place.layer.value, place.role.value if place.role else None, place.project_id],
+            "env_sha256": hashlib.sha256(stored.encode("utf-8", "surrogatepass")).hexdigest()}
+
+
+def _quoted(text: str) -> str:
+    """Part of a value as a confirmation quotes it: printable ASCII in a code span, everything else (what could end
+    the span, start markup or a new line, or pass for other characters) written as its ``\\uXXXX``."""
+    escaped = "".join(char if " " <= char <= "~" and char not in _QUOTE_BREAKERS
+                      else f"\\u{ord(char):04x}" if ord(char) <= 0xFFFF else f"\\U{ord(char):08x}" for char in text)
+    return f"`{escaped}`"
+
+
+def _is_address_name(name: str) -> bool:
+    return name.upper().endswith(ADDRESS_NAME_SUFFIXES)
+
+
+def _host_ok(host: str) -> bool:
+    """Whether ``host`` is a DNS name, an IPv4 address or a bracketed IPv6 address that is safe to show. Host names
+    are case-insensitive: a label that mixes upper-case letters, lower-case letters and digits is a token, not a name."""
+    if host.startswith("["):
+        try:
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError:
+            return False
+        return True
+    try:
+        ipaddress.IPv4Address(host)
+        return True
+    except ValueError:
+        pass
+    labels = host.rstrip(".").split(".")
+    return (len(host) <= 253 and all(_DNS_LABEL.fullmatch(label) for label in labels)
+            and not any(re.search("[A-Z]", label) and re.search("[a-z]", label) and re.search("[0-9]", label)
+                        for label in labels))
+
+
+def _env_address(value: str) -> str | None:
+    """The scheme, host and port of ``value`` (everything up to its last ``@`` dropped, nothing after the host's
+    port shown), or None unless it strictly parses as ``[scheme://]host[:port][/path]`` and no ``/``, ``?`` or ``#``
+    comes before that ``@``."""
+    if "\\" in value or re.search(r"\s", value):
+        return None
+    scheme = re.match(r"[A-Za-z][A-Za-z0-9+.-]{0,15}://", value)
+    rest = value[scheme.end():] if scheme else value
+    userinfo, at, tail = rest.rpartition("@")
+    if at and re.search(r"[/?#]", userinfo):
+        return None  # the "@" is not inside the authority: which host the program uses is unclear, so show none
+    match = _ADDRESS.fullmatch(tail)
+    if match is None or not _host_ok(match["host"]):
+        return None
+    shown = f"{scheme[0] if scheme else ''}{match['host']}{':' + match['port'] if match['port'] else ''}"
+    return shown if redact(mask_secrets(shown)) == shown else None
+
+
+def _env_value(name: str, value: str) -> str:
+    """A new value as the confirmation describes it: its length, and for an address variable its scheme, host and
+    port when they strictly parse. Nothing else of the value is shown."""
+    words = f"新值长度 {len(value)}"
+    if _is_address_name(name):
+        address = _env_address(value)
+        words += (f"，地址 {_quoted(address)}（其余部分已打码）" if address is not None
+                  else "，地址写法不常规，不显示（无法确定程序实际连接哪个主机）")
+    if any(not " " <= char <= "~" for char in value):
+        words += "（含可打印 ASCII 之外的字符）"
+    return words
+
+
+def _env_lines(place: _Place, before: Mapping[str, str | None], after: Mapping[str, str | None]) -> list[str]:
+    """Each variable the call changes, as the user is shown it before confirming."""
+    names = _env_changed(before, after)
+    if not names:
+        return [f"- {FIELD_WORDS['env']}：没有变化"]
+    lines = []
+    for name in names:
+        if name not in after:
+            lines.append(f"- [{place.words}] 移除 {name}（这一层不再设置它）")
+        elif after[name] is None:
+            lines.append(f"- [{place.words}] 取消继承 {name}（运行时不带这个变量）")
+        else:
+            lines.append(f"- [{place.words}] 设置 {name}：{_env_value(name, after[name])}")
+    code, traffic = _env_kinds(names)
+    if code:
+        lines.append(f"⚠️ 改变运行哪个程序或加载哪些代码：{', '.join(code)}")
+    if traffic:
+        lines.append(f"⚠️ 可能改变模型请求和凭据的去向（流量重定向）：{', '.join(traffic)}")
+    return lines
 
 
 def _values(arguments: Mapping[str, Any]) -> dict[str, Any]:
@@ -471,6 +636,14 @@ async def _vault_operator(call: Call) -> None:
         raise OpError(ErrorCode.FORBIDDEN, "knowledge vault settings are operator-only")
 
 
+async def _env_speaker(turn: Turn) -> None:
+    """Refuse an environment change whose speaker is not the operator: it is not offered for confirmation."""
+    from .service import _OperatorOnly, _not_operator
+
+    if turn.client_id is not None or _not_operator(turn):
+        raise _OperatorOnly(turn)
+
+
 async def _timeout(place: _Place) -> int | None:
     config = await db_roles.get_config(place.role.value) if place.role else None
     return config["timeout_seconds"] if config else None
@@ -483,14 +656,18 @@ async def _read(place: _Place) -> dict[str, Any]:
     return await answered(agent_settings.project_settings_view(place.project_id))
 
 
-async def _write(place: _Place, data: dict[str, Any]) -> dict[str, Any]:
-    """Set the place's layer as the dashboard does; the view it answers with (as ``_read``)."""
+async def _write(place: _Place, data: dict[str, Any],
+                 expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
+    """Set the place's layer as the dashboard does; the view it answers with (as ``_read``). With ``expected_env``,
+    only while the layer's environment is that one (``db_layers.EnvChanged`` otherwise)."""
     if place.layer is Layer.SYSTEM:
-        return await answered(agent_settings.update_system(data))
+        return await answered(agent_settings.update_system(data, expected_env=expected_env))
     if place.layer is Layer.ROLE:
-        return await answered(agent_settings.update_role(place.role.value if place.role else "", data))
+        return await answered(agent_settings.update_role(place.role.value if place.role else "", data,
+                                                         expected_env=expected_env))
     return await answered(agent_settings.update_project(place.project_id or "", data,
-                                                        role=place.role.value if place.role else None))
+                                                        role=place.role.value if place.role else None,
+                                                        expected_env=expected_env))
 
 
 def _own(place: _Place, view: Mapping[str, Any]) -> dict[str, Any]:
@@ -522,8 +699,18 @@ async def _set(call: Call) -> dict[str, Any]:
                                                place.layer, place.role, place.project_id))
     profiles = {row["id"]: row["name"] for row in await db_profiles.list_profiles()}
     before = _own(place, await _read(place))
+    expected_env: dict[str, str | None] | None = None
+    if "env" in data and not _direct(call.turn):
+        # What was checked (and confirmed) is this layer with this environment: anything else writes nothing.
+        expected_env = {entry["key"]: entry["value"] for entry in before["env"]}
+        if call.confirmation.get("env_binding") != _env_binding(place, expected_env):
+            raise OpError(ErrorCode.CONFLICT, _ENV_CHANGED)
     timeout_before = await _timeout(place)
-    view = await _write(place, data) if data else None
+    try:
+        # The write compares the environment again in its own transaction: a change since the read above wins.
+        view = await _write(place, data, expected_env) if data else None
+    except db_layers.EnvChanged:
+        raise OpError(ErrorCode.CONFLICT, _ENV_CHANGED) from None
     if "timeout_seconds" in values and place.role is not None:
         if await db_roles.set_config(place.role.value, {"timeout_seconds": values["timeout_seconds"] or 0}) is None:
             raise OpError(ErrorCode.NOT_FOUND, f"role {place.role.value!r} has no configuration")

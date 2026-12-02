@@ -584,7 +584,7 @@ class ConsultService:
         from ..db import activity as db_activity
 
         try:
-            await db_activity.insert_activity(task_id=task_id, worker=worker, kind="phase", summary=summary[:500])
+            await db_activity.insert_activity(task_id=task_id, worker=worker, kind="phase", category=db_activity.ActivityCategory.PROGRESS, summary=summary[:500])
         except Exception:
             logger.debug("could not note a consult", exc_info=True)
 

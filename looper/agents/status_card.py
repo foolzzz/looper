@@ -275,7 +275,7 @@ def session_activity(agent: Any) -> list[SessionActivity]:
     from .lanes import Lane
     from .tiers.manager_session import MAIN_SESSION
 
-    routing = session_routing.routes(agent.agent_id)
+    routing = session_routing.group_isolation(agent.agent_id) is session_routing.GroupIsolation.ISOLATED
     lanes_on = lanes_settings.enabled()
     sessions = sorted(agent._sessions.values(), key=lambda session: (session.key != MAIN_SESSION, session.key))
     found = []

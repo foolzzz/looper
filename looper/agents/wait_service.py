@@ -121,7 +121,7 @@ async def _user_move(task_id: str, label: str, *, cancel: bool, has_planner: boo
         outcome=None if cancel else "resumed", resolution=f"{verb.capitalize()} by the user from the dashboard.")
     if moved is None:
         raise RequestError("409 Conflict", f"wait {label} changed before this action: refresh and try again")
-    await db_activity.insert_activity(task_id=task_id, worker="planner", kind="phase",
+    await db_activity.insert_activity(task_id=task_id, worker="planner", kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                                       summary=f"Wait {label} {verb} by the user")
     if has_planner:
         await bus.publish(MessageEnvelope.create(
@@ -498,7 +498,7 @@ class WaitService:
             if not recorded:
                 return 0
             if result is CheckResult.ERROR and row["last_result"] != CheckResult.ERROR.value:
-                await db_activity.insert_activity(task_id=task_id, worker="planner", kind="phase",
+                await db_activity.insert_activity(task_id=task_id, worker="planner", kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                                                   summary=f"Wait {row['step_key']} check failed: {error[:200]}")
             if result is CheckResult.READY and row["due_at"] <= now:
                 moved = await db_waits.move(step_id, to="ready", expect=("waiting",), outcome="ready",
@@ -518,7 +518,7 @@ class WaitService:
                                         resolution=f"Timed out after {duration}.")
             if moved is not None:
                 await db_activity.insert_activity(
-                    task_id=task_id, worker="planner", kind="phase",
+                    task_id=task_id, worker="planner", kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                     summary=f"Wait {row['step_key']} timed out after {duration}: {row['topic']}; the Planner decides next")
                 await self._notify_timeout(row, seconds)
         if moved is None:

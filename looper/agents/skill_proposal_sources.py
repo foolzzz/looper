@@ -62,7 +62,7 @@ async def from_planner(task_id: str, project_id: str, items: Sequence[Any], reco
                 if any(entry["task"] == task_id for entry in evidence):
                     continue  # propose already wrote the creation activity for its evidence tasks.
                 summary = f"Skill proposal p-{proposal['proposal_id']} created for {proposal['name']!r}"
-            await activity.insert_activity(task_id=task_id, worker=f"planner-{task_id}", kind="phase", summary=summary[:500])
+            await activity.insert_activity(task_id=task_id, worker=f"planner-{task_id}", kind="phase", category=activity.ActivityCategory.PROGRESS, summary=summary[:500])
         except Exception:
             logger.warning("task %s: could not store a skill proposal", task_id, exc_info=True)
 
