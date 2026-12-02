@@ -194,6 +194,166 @@ def test_control_preemption_cleans_new_children_or_kills_the_resident(
     asyncio.run(run())
 
 
+_DELAYED_INIT = '''\
+import json, os, select, subprocess, sys
+def out(event):
+    print(json.dumps(event), flush=True)
+tool = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                        start_new_session=True)
+with open('tool.pid', 'w') as stream:
+    stream.write(str(tool.pid))
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get('type') == 'control_request':
+        out({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True,
+             'session_id': 'synthetic', 'total_cost_usd': 0, 'num_turns': 1})
+        continue
+    text = msg['message']['content']
+    if text == 'warmup':
+        out({'type': 'system', 'subtype': 'init', 'session_id': 'synthetic'})
+        old = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                               start_new_session=True)
+        with open('old.pid', 'w') as stream:
+            stream.write(str(old.pid))
+        out({'type': 'result', 'subtype': 'success', 'is_error': False,
+             'session_id': 'synthetic', 'result': str(os.getpid()), 'total_cost_usd': 0,
+             'num_turns': 1})
+        continue
+    if text == 'delayed':
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                 start_new_session=True)
+        with open('turn.pid', 'w') as stream:
+            stream.write(str(child.pid))
+        while True:
+            ready, _, _ = select.select([sys.stdin], [], [], 0.05)
+            if not ready:
+                continue
+            follow = sys.stdin.readline()
+            if not follow:
+                sys.exit(0)
+            nxt = json.loads(follow)
+            if nxt.get('type') == 'control_request':
+                out({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True,
+                     'session_id': 'synthetic', 'total_cost_usd': 0, 'num_turns': 1})
+                break
+        continue
+    out({'type': 'system', 'subtype': 'init', 'session_id': 'synthetic'})
+    out({'type': 'result', 'subtype': 'success', 'is_error': False,
+         'session_id': 'synthetic', 'result': str(os.getpid()), 'total_cost_usd': 0, 'num_turns': 1})
+'''
+
+
+def test_warm_preemption_before_init_keeps_the_resident(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    executable = fake_claude(tmp_path / "claude", _DELAYED_INIT)
+    monkeypatch.setattr(proc_tree, "TERM_GRACE_SEC", 0.2)
+
+    async def run():
+        resident = ResidentClaude(label="preemption-test")
+        await resident.start([executable], cwd=str(tmp_path), signature=None)
+        initial_pid = resident.pid
+
+        async def event(value):
+            return None
+
+        task = None
+        try:
+            await asyncio.wait_for(resident.run_turn("warmup", event), 5)
+            old = int((tmp_path / "old.pid").read_text())
+            tool = int((tmp_path / "tool.pid").read_text())
+            cancel = TurnCancel()
+            cancel.cleanup = StopCleanup.REQUIRED
+            task = asyncio.create_task(resident.run_turn("delayed", event, cancel=cancel))
+            for _ in range(500):
+                pid_file = tmp_path / "turn.pid"
+                if pid_file.exists() and pid_file.read_text():
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                raise AssertionError("the delayed turn did not start")
+            child = int(pid_file.read_text())
+            cancel.request()
+            result = await asyncio.wait_for(task, 8)
+            table = await asyncio.to_thread(proc_tree._snapshot)
+            assert table is not None and child not in table
+            assert result.stopped is StopMethod.CONTROL
+            assert old in table and tool in table and resident.pid == initial_pid
+            again = await asyncio.wait_for(resident.run_turn("next", event), 5)
+            assert again.result_event["result"] == str(initial_pid)
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            await resident.stop(kill=True)
+    asyncio.run(run())
+
+
+_COLD_STOP = '''\
+import json, os, sys, subprocess, time
+def out(event):
+    print(json.dumps(event), flush=True)
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get('type') == 'control_request':
+        out({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True,
+             'session_id': 'synthetic', 'total_cost_usd': 0, 'num_turns': 1})
+        continue
+    tool = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                            start_new_session=True)
+    with open('tool.pid', 'w') as stream:
+        stream.write(str(tool.pid))
+    while not os.path.exists('go-init'):
+        time.sleep(0.01)
+    out({'type': 'system', 'subtype': 'init', 'session_id': 'synthetic'})
+    follow = sys.stdin.readline()
+    if follow and json.loads(follow).get('type') == 'control_request':
+        out({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True,
+             'session_id': 'synthetic', 'total_cost_usd': 0, 'num_turns': 1})
+'''
+
+
+def test_cold_preemption_checkpoints_at_init_while_stopping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    executable = fake_claude(tmp_path / "claude", _COLD_STOP)
+    monkeypatch.setattr(proc_tree, "TERM_GRACE_SEC", 0.2)
+
+    async def run():
+        resident = ResidentClaude(label="preemption-test")
+        await resident.start([executable], cwd=str(tmp_path), signature=None)
+        initial_pid = resident.pid
+
+        async def event(value):
+            return None
+
+        task = None
+        try:
+            cancel = TurnCancel()
+            cancel.cleanup = StopCleanup.REQUIRED
+            task = asyncio.create_task(resident.run_turn("cold", event, cancel=cancel))
+            for _ in range(500):
+                pid_file = tmp_path / "tool.pid"
+                if pid_file.exists() and pid_file.read_text():
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                raise AssertionError("the cold turn did not start its tool")
+            tool = int(pid_file.read_text())
+            cancel.request()
+            (tmp_path / "go-init").touch()
+            result = await asyncio.wait_for(task, 8)
+            table = await asyncio.to_thread(proc_tree._snapshot)
+            assert table is not None and tool in table
+            assert result.stopped is StopMethod.CONTROL and resident.pid == initial_pid
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            await resident.stop(kill=True)
+    asyncio.run(run())
+
+
 def test_preempted_completion_note_and_metadata_are_once_and_bounded():
     token = _token()
     session = SimpleNamespace(stopped_notes=["first", "second", "third"])
