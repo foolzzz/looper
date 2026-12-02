@@ -100,10 +100,11 @@ own message in this turn (for example "do what A said"). Replies go to the group
 This session does not list ready tasks, open gates or goals; a missing section does not mean there are none."""
 # The default Manager's operator group session (profile on) is full-capability, but a tool that returns what was
 # stored in other chats or in the operator's notes (search of other sessions, message leads, the vault, the memory
-# inbox, the reminder list) is not listed or run there: a group reply must not carry them. Everything else is as in main.
+# inbox, the reminder list, the config export) is not listed or run there: a group reply must not carry them. Everything else is as in main.
 OPERATOR_GROUP_DENIED_TOOLS = frozenset({
     "looper_session_search", "looper_leads_search", "looper_vault_search", "looper_vault_read",
-    "looper_memory_propose", "looper_reminder_list"})
+    "looper_memory_propose", "looper_reminder_list",
+    "looper_config_export"})  # the export carries the persona's private fields (address, notes)
 SHARED_SPEAKERS_NOTE = "Several people may speak in this session; each message is labelled with its speaker."
 
 

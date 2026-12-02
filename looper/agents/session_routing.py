@@ -47,9 +47,11 @@ IDLE_RECLAIM_KEY = "manager.sessions.idle_reclaim_seconds"
 DEFAULT_IDLE_RECLAIM_SECONDS = 1800
 
 PROFILE_KEY = "manager.profile.enabled"  # the operator profile's switch (``operator_profile.ENABLED_KEY``)
+PROFILE_HELD_KEY = "manager.profile.main_session_holds"  # main's current session was given the profile ("true")
 
 _routing_enabled = DEFAULT_ROUTING_ENABLED
 _profile_isolation = False
+_main_holds_profile = False
 _max_resident = DEFAULT_MAX_RESIDENT
 _max_resident_total = DEFAULT_MAX_RESIDENT_TOTAL
 _idle_reclaim_seconds = DEFAULT_IDLE_RECLAIM_SECONDS
@@ -216,28 +218,59 @@ def profile_isolation() -> bool:
 
 def set_profile_isolation(value: bool) -> None:
     """Apply the operator profile's switch in memory (``chat_settings.load`` and ``operator_profile.update_enabled``
-    store and read it; tests use this directly). While it is on, the default Manager never runs a group turn in
-    main: ``routes`` answers True for it."""
+    store and read it; tests use this directly)."""
     global _profile_isolation
     _profile_isolation = bool(value)
 
 
-def operator_group_sessions(manager_id: str) -> bool:
-    """Whether the default Manager's operator keeps the profile in main, so main must not speak in groups: the
-    operator's own group turns then run in an operator group session of their own and every other sender's in the
-    routed group session."""
+def main_holds_profile() -> bool:
+    return _main_holds_profile
+
+
+def set_main_holds_profile(value: bool) -> None:
+    """Apply, in memory, whether main's current session was given the profile (``operator_profile.mark_main_holds``
+    and ``clear_main_holds`` store it first; ``apply_stored`` reads it at startup)."""
+    global _main_holds_profile
+    _main_holds_profile = bool(value)
+
+
+class IsolationReason(str, Enum):
+    ROUTING = "routing"  # the routing switch (or a scenario Manager's definition)
+    PROFILE_ON = "profile_on"  # the operator profile is on
+    MAIN_HOLDS_PROFILE = "main_holds_profile"  # the profile is off, but main's current session still holds it
+
+
+def profile_reason(manager_id: str) -> IsolationReason | None:
+    """The operator profile's own reason to keep the default Manager's group turns out of main, routing aside."""
     from .managers_api import DEFAULT_MANAGER_ID
 
-    return _profile_isolation and manager_id == DEFAULT_MANAGER_ID
+    if manager_id == DEFAULT_MANAGER_ID:
+        if _profile_isolation:
+            return IsolationReason.PROFILE_ON
+        if _main_holds_profile:
+            return IsolationReason.MAIN_HOLDS_PROFILE
+    return None
+
+
+def isolation_reason(manager_id: str) -> IsolationReason | None:
+    """Why ``manager_id``'s group turns are kept out of main now; None when they are not."""
+    return IsolationReason.ROUTING if routes(manager_id) else profile_reason(manager_id)
+
+
+def operator_group_sessions(manager_id: str) -> bool:
+    """Whether the default Manager's operator profile is in main (on, or still in its current session), so main must
+    not speak in groups: the operator's own group turns then run in an operator group session of their own and every
+    other sender's in the routed group session. Only group turns: direct chats follow ``routes``."""
+    return profile_reason(manager_id) is not None
 
 
 def routes(manager_id: str) -> bool:
-    """Default Manager: global switch, or the operator profile being on (``operator_group_sessions``). Scenario
-    Manager: its independent typed definition setting."""
+    """The real routing decision: the default Manager's global switch, or a scenario Manager's independent typed
+    definition setting. The operator profile does not change it (see ``group_isolation``)."""
     from .managers_api import DEFAULT_MANAGER_ID  # here: the Managers' definitions import the chat settings
 
     if manager_id == DEFAULT_MANAGER_ID:
-        return _routing_enabled or _profile_isolation
+        return _routing_enabled
     return _scenario_routing.get(manager_id) in ("per_chat", "scoped")
 
 
@@ -264,6 +297,7 @@ def apply_stored(stored: Mapping[str, str]) -> None:
     """Apply the stored settings (``system_settings`` rows); a missing or bad value is the default."""
     set_routing_enabled(stored.get(ROUTING_KEY) == "true")
     set_profile_isolation(stored.get(PROFILE_KEY) == "true")
+    set_main_holds_profile(stored.get(PROFILE_HELD_KEY) == "true")
     try:
         set_max_resident(int(stored.get(MAX_RESIDENT_KEY, DEFAULT_MAX_RESIDENT)))
     except ValueError:
@@ -280,6 +314,8 @@ def apply_stored(stored: Mapping[str, str]) -> None:
 
 
 def group_isolation(manager_id: str) -> GroupIsolation:
-    """How the group turns of Manager ``manager_id`` are kept apart now: while it routes, in sessions of their own
-    that start with only their own chat (``tiers.group_session``: ``ISOLATED``), else ``SHARED``."""
-    return GroupIsolation.ISOLATED if routes(manager_id) else GroupIsolation.SHARED
+    """How the group turns of Manager ``manager_id`` are kept apart now: in sessions of their own that start with only
+    their own chat (``tiers.group_session``: ``ISOLATED``) while it routes, or while the default Manager's operator
+    profile is on or still held by main's current session (``isolation_reason``), else ``SHARED``. Only group turns
+    and what depends on them follow it; ``routes`` stays the decision for everything else."""
+    return GroupIsolation.ISOLATED if isolation_reason(manager_id) is not None else GroupIsolation.SHARED

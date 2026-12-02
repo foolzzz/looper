@@ -393,7 +393,8 @@ async def load() -> bool:
             STOP_ENABLED_KEY, COMPLETION_TURNS_KEY, RESEARCH_ORDER_KEY, METRICS_ENABLED_KEY, DELIVERY_GUARD_KEY,
             MID_TURN_INPUT_KEY,
             TURN_CONTEXT_KEY, TIMEZONE_KEY, REPLY_LANGUAGE_KEY, OUTBOUND_ENABLED_KEY, DELIVERY_ENABLED_KEY,
-            session_routing.ROUTING_KEY, session_routing.PROFILE_KEY, session_routing.MAX_RESIDENT_KEY,
+            session_routing.ROUTING_KEY, session_routing.PROFILE_KEY, session_routing.PROFILE_HELD_KEY,
+            session_routing.MAX_RESIDENT_KEY,
             status_card.ENABLED_KEY,
             session_routing.MAX_RESIDENT_TOTAL_KEY, session_routing.IDLE_RECLAIM_KEY,
             receipts_settings.ENABLED_KEY,
@@ -518,8 +519,13 @@ async def update(body: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def session_routing_view() -> dict[str, Any]:
+    from .managers_api import DEFAULT_MANAGER_ID
+
+    reason = session_routing.isolation_reason(DEFAULT_MANAGER_ID)
     return {"session_routing_enabled": session_routing.routing_enabled(),
-            "max_resident": session_routing.max_resident()}
+            "max_resident": session_routing.max_resident(),
+            "group_turns_isolated": reason is not None,
+            "group_isolation_reason": None if reason is None else reason.value}
 
 
 def checked_session_routing(body: Mapping[str, Any]) -> dict[str, Any]:

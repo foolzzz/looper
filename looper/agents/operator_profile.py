@@ -595,15 +595,43 @@ async def enabled() -> bool:
     return (await db_settings.get_settings([ENABLED_KEY])).get(ENABLED_KEY) == "true"
 
 
-async def settings_view() -> dict[str, bool]:
-    return {"enabled": await enabled()}
+async def settings_view() -> dict[str, Any]:
+    from . import session_routing
+    from .managers_api import DEFAULT_MANAGER_ID
+
+    reason = session_routing.isolation_reason(DEFAULT_MANAGER_ID)
+    return {"enabled": await enabled(), "group_turns_isolated": reason is not None,
+            "group_isolation_reason": None if reason is None else reason.value}
 
 
-async def update_enabled(value: bool | None) -> dict[str, bool]:
+async def update_enabled(value: bool | None) -> dict[str, Any]:
+    """Store the switch, then apply it in memory (a failed write leaves the memory as it was). Turning it off does not
+    end the group isolation while main's current session holds the profile (``mark_main_holds``)."""
     if value is not None and not isinstance(value, bool):
         raise ProfileError("enabled must be true, false or null")
     await db_settings.put_settings({ENABLED_KEY: None if value is None else str(value).lower()})
     from . import session_routing
 
-    session_routing.set_profile_isolation(value is True)  # the default Manager's groups leave main with the profile
+    session_routing.set_profile_isolation(value is True)
     return await settings_view()
+
+
+async def mark_main_holds() -> None:
+    """Record, before profile content first enters main's input, that main's current session holds it. The write
+    comes first and may raise: the caller then injects nothing. It survives a restart."""
+    from . import session_routing
+
+    if session_routing.main_holds_profile():
+        return
+    await db_settings.put_settings({session_routing.PROFILE_HELD_KEY: "true"})
+    session_routing.set_main_holds_profile(True)
+
+
+async def clear_main_holds() -> None:
+    """Main started a new session (``/new``): it holds no profile now. Stored first; a failed write keeps the flag."""
+    from . import session_routing
+
+    if not session_routing.main_holds_profile():
+        return
+    await db_settings.put_settings({session_routing.PROFILE_HELD_KEY: None})
+    session_routing.set_main_holds_profile(False)

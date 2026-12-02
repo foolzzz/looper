@@ -13,7 +13,7 @@ from typing import Any
 
 from .. import session_routing
 from ..action_levels import ActionLevel
-from ..api_v1 import Operation, _array, _object, _STR, _BOOL
+from ..api_v1 import Operation, _array, _object, _STR, _BOOL, _NULL_STR
 from ..managers_api import DEFAULT_MANAGER_ID
 from ..ops import ErrorCode, OpError
 from ..session_routing import MAIN_KEY, SessionKey, SessionKind
@@ -30,7 +30,8 @@ _SESSION = _object({
     "resident": _BOOL, "last_active_at": {"type": ["string", "null"]}, "context_tokens": {"type": ["integer", "null"]},
     "cost_usd": _NULL_NUM, "scope": {"anyOf": [_SCOPE, {"type": "null"}]}, "retired": _BOOL,
 })
-VIEW = _object({"routing_enabled": _BOOL, "sessions": _array(_SESSION)})
+VIEW = _object({"routing_enabled": _BOOL, "group_turns_isolated": _BOOL, "group_isolation_reason": _NULL_STR,
+               "sessions": _array(_SESSION)})
 RESULTS = {}
 _RESET = "重置这个会话？管家会忘掉这里之前的对话，下一条消息开一个新会话。"
 OPERATIONS = (
@@ -154,7 +155,9 @@ async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "manager_sessions.list":
         manager_id = arguments.get("manager_id", DEFAULT_MANAGER_ID)
         agent = _default(server) if manager_id == DEFAULT_MANAGER_ID else _manager(server, manager_id)
-        return {"routing_enabled": session_routing.routes(agent.agent_id), "sessions": await _rows(agent)}
+        reason = session_routing.isolation_reason(agent.agent_id)
+        return {"routing_enabled": session_routing.routes(agent.agent_id), "group_turns_isolated": reason is not None,
+                "group_isolation_reason": None if reason is None else reason.value, "sessions": await _rows(agent)}
     agent = _default(server)
     try:
         key = parse_key(arguments["key"])

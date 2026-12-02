@@ -2293,8 +2293,9 @@ class ManagerAgent:
         elif not self._claude.started:
             # An idle library refresh may already have closed the resident before reaching this point.
             self._log_signature_change(prepared)
-        if not self._claude.started and (session_routing.routes(self.agent_id)
-                                         or session_routing.always_routed(session.route)):
+        if not self._claude.started and (
+                session_routing.group_isolation(self.agent_id) is session_routing.GroupIsolation.ISOLATED
+                or session_routing.always_routed(session.route)):
             # Room under the resident cap, or a wait for it (``SessionRouter.admit``).
             await token.step("resident_admission", self._router.admit(session, envelope))
         command = self._claude.command if self._claude.started else await token.step("claude_command", asyncio.to_thread(
@@ -2670,7 +2671,7 @@ class ManagerAgent:
             return
         await triage_background.dispatch(self, envelope, target)  # its own batch, claimed apart from task ends
         off = chat_settings.completion_turns() is chat_settings.CompletionTurns.OFF
-        routed = session_routing.routes(self.agent_id)
+        routed = session_routing.group_isolation(self.agent_id) is session_routing.GroupIsolation.ISOLATED
         try:
             if off or not self._takes_completion_turns:
                 await completion_events.fall_back(self._bus, self.agent_address, target=target,
@@ -3352,6 +3353,12 @@ class ManagerAgent:
             return previous[0], exc
         self._pending_switch = self._pending_handoff = None
         self._stopped_notes = []
+        if main and self.agent_id == DEFAULT_MANAGER_ID:
+            try:  # a clean new session holds no profile; a failed write keeps the group turns out of main
+                await operator_profile.clear_main_holds()
+            except Exception:
+                logger.warning("%s: could not clear the profile flag of main; group turns stay isolated", self._log,
+                               exc_info=True)
         if main:  # another session's /new leaves main's confirmations and remembered leads alone
             if self.ops is not None:
                 self.ops.forget_confirmations()
@@ -3989,6 +3996,13 @@ class ManagerAgent:
         if (self._profile_enabled and self.agent_id == DEFAULT_MANAGER_ID
                 and persona_scope is manager_persona_context.Scope.FULL):
             profile = await operator_profile.resident_text()
+            if profile and self._session_now().key == MAIN_SESSION:
+                try:  # the flag first: if it cannot be stored, the profile does not go in
+                    await operator_profile.mark_main_holds()
+                except Exception:
+                    logger.warning("%s: could not record that main holds the profile; omitting it", self._log,
+                                   exc_info=True)
+                    profile = ""
             if profile:
                 parts += [operator_profile.HEADING, *profile.split("\n"), ""]
         parts += await self._projects_section()

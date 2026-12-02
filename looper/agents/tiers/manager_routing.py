@@ -183,13 +183,25 @@ class SessionRouter:
 
     # --- Where a message goes ---
 
+    def _fronts(self) -> bool:
+        """Whether this router decides each message's session: routing is on, or the default Manager's group turns
+        are kept out of main (``session_routing.group_isolation``). With only the latter, the routed direct chats
+        stay in main (``_collapse``)."""
+        return session_routing.group_isolation(self._agent.agent_id) is session_routing.GroupIsolation.ISOLATED
+
+    def _collapse(self, key: SessionKey) -> SessionKey:
+        """A routed direct chat's session only exists while routing is on; under group isolation alone it is main's."""
+        if key.kind is SessionKind.DM and not session_routing.routes(self._agent.agent_id):
+            return session_routing.MAIN_KEY
+        return key
+
     async def target(self, envelope: MessageEnvelope) -> ManagerSession | RouteOutcome | None:
         """The session whose worker takes ``envelope``; None when the message loop handles it itself: one that runs
         no model turn, or any message while routing is off and main's worker holds none."""
         kind = envelope.message_type
         main = self._agent._sessions[MAIN_SESSION]
         if kind is MessageType.IDLE_CHECK_DUE:
-            return main if (lanes_settings.enabled() or session_routing.routes(self._agent.agent_id)
+            return main if (lanes_settings.enabled() or self._fronts()
                             or self.holds(main) or admission.enabled()) else None
         if kind not in (MessageType.USER_MESSAGE, MessageType.COMPLETION_DUE):
             return None
@@ -197,7 +209,7 @@ class SessionRouter:
             return client  # an API client has a session of its own, with routing on or off
         if kind is MessageType.COMPLETION_DUE and (lanes_settings.enabled() or admission.enabled()):
             return None  # claim in the loop; only the claimed batch joins the background lane
-        if not session_routing.routes(self._agent.agent_id):
+        if not self._fronts():
             return main if self.holds(main) or (kind is MessageType.USER_MESSAGE
                 and (mid_turn_input.enabled(self._agent.agent_id) or lanes_settings.enabled()
                      or admission.enabled())) else None
@@ -490,7 +502,7 @@ class SessionRouter:
 
         while True:
             try:
-                if not session_routing.routes(self._agent.agent_id):
+                if not self._fronts():
                     key, scope = session_routing.MAIN_KEY, None
                 elif isinstance(item, _Completion):
                     key = await self.completion_key(_completion_origin(item.rows[0], self._agent.agent_address, item.batch))
@@ -533,7 +545,7 @@ class SessionRouter:
         if self._agent.agent_id != DEFAULT_MANAGER_ID and not origin["group"]:
             return session_routing.MAIN_KEY
         operator = await self._operator_id(origin["channel_id"]) if not origin["group"] else None
-        return session_routing.session_key_for(origin, client_id=None, operator_id=operator)
+        return self._collapse(session_routing.session_key_for(origin, client_id=None, operator_id=operator))
 
     async def _user_key(self, envelope: MessageEnvelope) -> SessionKey:
         from .manager import _message_client, _message_origin
@@ -551,7 +563,7 @@ class SessionRouter:
                 and not (client_id and origin["channel"] == "web"):
             return await self._operator_group_key(envelope, origin)
         operator = await self._operator_id(origin["channel_id"]) if not origin["group"] else None
-        return session_routing.session_key_for(origin, client_id=client_id, operator_id=operator)
+        return self._collapse(session_routing.session_key_for(origin, client_id=client_id, operator_id=operator))
 
     async def _operator_group_key(self, envelope: MessageEnvelope, origin: dict[str, Any]) -> SessionKey:
         """The default Manager's group turn while the operator profile is on (never ``main``): the operator's own
@@ -564,7 +576,7 @@ class SessionRouter:
         who = operator_identity.group_sender(channel=origin["channel"], sender=origin["sender"], operator_id=operator,
                                              person=_sender_kind(envelope) is chat_scopes.PrincipalKind.PERSON)
         if who is not operator_identity.GroupSender.OPERATOR:
-            return session_routing.session_key_for(origin, client_id=None, operator_id=operator)
+            return self._collapse(session_routing.session_key_for(origin, client_id=None, operator_id=operator))
         resolved = chat_scopes.Resolved(chat_scopes.FULL, chat_scopes.ScopeAudience.OPERATOR,
                                         chat_scopes.PrincipalKind.PERSON, False)
         scope = await self._session_scope(resolved)
@@ -589,12 +601,13 @@ class SessionRouter:
                     and origin["channel_id"] and origin["chat"]:
                 key = SessionKey(SessionKind.DM, origin["channel_id"], origin["chat"])
             else:
-                key = session_routing.session_key_for(origin, client_id=None, operator_id=operator)
+                key = self._collapse(session_routing.session_key_for(origin, client_id=None, operator_id=operator))
             from ..managers_api import DEFAULT_MANAGER_ID
 
             if self._agent.agent_id != DEFAULT_MANAGER_ID and not origin["group"]:
                 key = session_routing.MAIN_KEY
-        session = (self.session(key, self._completion_scopes.get(key.text)) if session_routing.routes(self._agent.agent_id)
+        key = self._collapse(key)
+        session = (self.session(key, self._completion_scopes.get(key.text)) if self._fronts()
                    else self._agent._sessions[MAIN_SESSION])
         item = _Completion(envelope, rows, batch)
         self._completion_ids.add(envelope.message_id)
@@ -671,7 +684,7 @@ class SessionRouter:
         queue = self._queues[session.key]
         try:
             while agent._running:
-                if queue.empty() and not session_routing.routes(agent.agent_id):
+                if queue.empty() and not self._fronts():
                     break  # switched off: nothing left to keep in order here
                 item = await queue.get()
                 if session.retired is not None:
@@ -755,7 +768,7 @@ class SessionRouter:
         finally:
             if self._workers.get(session.key) is asyncio.current_task():
                 del self._workers[session.key]
-            if session.key != MAIN_SESSION and not session_routing.routes(agent.agent_id):
+            if session.key != MAIN_SESSION and not self._fronts():
                 await self._stop_idle(session)
 
     def queued(self, session: ManagerSession) -> bool:
@@ -804,7 +817,7 @@ class SessionRouter:
     async def admit(self, session: ManagerSession, envelope: MessageEnvelope | None) -> None:
         """Before ``session`` starts its process: make room under the cap, or wait for it (module docstring)."""
         agent = self._agent
-        if not session_routing.routes(agent.agent_id) and not session_routing.always_routed(session.route):
+        if not self._fronts() and not session_routing.always_routed(session.route):
             return
         if session_routing.scoped(agent.agent_id):
             await self._admit_scoped(session, envelope)
@@ -933,7 +946,7 @@ class SessionRouter:
 
     async def sweep(self) -> None:
         """Routing off: stop the idle processes of the sessions other than main (the Manager's idle sweep)."""
-        if session_routing.routes(self._agent.agent_id):
+        if self._fronts():
             return
         for session in list(self._agent._sessions.values()):
             if session.key != MAIN_SESSION:
