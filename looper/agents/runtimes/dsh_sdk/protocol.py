@@ -21,7 +21,10 @@ METHOD_NOT_FOUND = {"code": -32601, "message": "Method not found"}
 
 def dumps(frame: dict[str, Any]) -> bytes:
     """One frame, with a newline. No spaces, so a round trip is byte-stable."""
-    return json.dumps(frame, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
+    return (
+        json.dumps(frame, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        + b"\n"
+    )
 
 
 def parse_frame(line: str) -> dict[str, Any]:
@@ -59,10 +62,15 @@ def kind(frame: dict[str, Any]) -> str:
 
 
 def assistant_text(event: object) -> str:
-    """Text blocks of one ``assistant/message`` session event, or empty."""
+    """Text blocks of one ``assistant/message`` session event, or empty.
+
+    The message is ``event.data.message``. A frame that puts it directly on
+    ``event.message`` is not this event and yields no text.
+    """
     if not isinstance(event, dict) or event.get("type") != "assistant/message":
         return ""
-    message = event.get("message")
+    data = event.get("data")
+    message = data.get("message") if isinstance(data, dict) else None
     if not isinstance(message, dict):
         return ""
     content = message.get("content")
@@ -72,6 +80,10 @@ def assistant_text(event: object) -> str:
         return ""
     parts: list[str] = []
     for block in content:
-        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+        if (
+            isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        ):
             parts.append(block["text"])
     return "".join(parts)

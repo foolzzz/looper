@@ -6,9 +6,24 @@ import argparse
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
+
+_FIXTURE = (
+    Path(__file__).resolve().with_name("fixtures") / "dsh_sdk_0_2_2_rc_5_frames.json"
+)
+_ORPHAN = (
+    "import os, pathlib, sys, time\n"
+    "path = pathlib.Path(sys.argv[1])\n"
+    "child = os.fork()\n"
+    "if child == 0:\n"
+    "    os.setsid()\n"
+    "    os.execv('/bin/sleep', ['sleep', '311'])\n"
+    "path.write_text(str(child) + '\\n' + str(os.getpid()) + '\\n')\n"
+    "time.sleep(300)\n"
+)
 
 
 def log(path: str | None, word: str) -> None:
@@ -45,12 +60,28 @@ def hold() -> None:
         time.sleep(0.05)
 
 
+def assistant_event() -> dict:
+    """The ``assistant/message`` event recorded from dsh against the fake endpoint."""
+    frames = json.loads(_FIXTURE.read_text(encoding="utf-8"))
+    for frame in frames:
+        params = frame.get("params")
+        event = params.get("event") if isinstance(params, dict) else None
+        if isinstance(event, dict) and event.get("type") == "assistant/message":
+            return event
+    raise RuntimeError("recorded fixture has no assistant/message")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", required=True)
     parser.add_argument("--report")
     parser.add_argument("--log")
+    parser.add_argument("--marker")
     args, _rest = parser.parse_known_args()
+    if args.mode == "orphan":
+        if not args.marker:
+            raise SystemExit("orphan mode needs --marker")
+        subprocess.Popen([sys.executable, "-c", _ORPHAN, args.marker])
     if args.report:
         Path(args.report).write_text(
             json.dumps(
@@ -116,13 +147,7 @@ def main() -> None:
                     "method": "session.event",
                     "params": {
                         "sessionId": session_id,
-                        "event": {
-                            "type": "assistant/message",
-                            "message": {
-                                "role": "assistant",
-                                "content": [{"type": "text", "text": "pong"}],
-                            },
-                        },
+                        "event": assistant_event(),
                     },
                 }
             )

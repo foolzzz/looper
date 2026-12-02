@@ -13,7 +13,7 @@ import json
 import os
 import subprocess
 import threading
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -57,11 +57,36 @@ def remember(runtime_root: Path, pid: int) -> Path:
         return _remember_locked(runtime_root, pid)
 
 
-def end_tree(proc: subprocess.Popen[bytes], *, label: str) -> None:
-    """End ``proc`` and its tree. A process that has already exited is only forgotten."""
+def snapshot(pid: int) -> dict[int, str]:
+    """Pid and start time of ``pid`` and every descendant.
+
+    Taken before shutdown or stdin EOF. Once the process has exited, a
+    descendant that left its group is no longer reachable from it, so this
+    snapshot is the record of that descendant. The same identity is written
+    into the process record the next startup sweep reads.
+    """
+    with _LIFE:
+        return _snapshot_locked(pid)
+
+
+def end_tree(
+    proc: subprocess.Popen[bytes],
+    *,
+    label: str,
+    known: Mapping[int, str] | None = None,
+) -> None:
+    """End ``proc`` and the tree snapshotted before it was asked to exit.
+
+    ``known`` maps a pid to the start time ``snapshot`` recorded. Every
+    recorded pid that is still alive with that start time is ended, including
+    after ``proc`` has already exited. Without a snapshot, a process that has
+    already exited is only forgotten.
+    """
     with _LIFE:
         try:
-            if proc.poll() is None:
+            if known:
+                _end_known_locked(dict(known), label=label)
+            elif proc.poll() is None:
                 _run(proc_tree.end(_PopenAgent(proc), label=label))
         except Exception:
             if proc.poll() is None:
@@ -72,7 +97,47 @@ def end_tree(proc: subprocess.Popen[bytes], *, label: str) -> None:
                     pass
             raise
         finally:
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
             _forget_locked(proc.pid)
+
+
+def _snapshot_locked(pid: int) -> dict[int, str]:
+    table = proc_tree._snapshot()
+    if not table or pid not in table:
+        return {}
+    tree = proc_tree._tree(proc_tree._Orphan(pid), table, {})
+    starts = proc_tree._start_times(tree) or {}
+    known = {item: starts[item] for item in tree if item in starts}
+    recorded = proc_tree._recorded.get(pid)
+    if recorded is not None and proc_tree._server is not None and known:
+        path, started = recorded
+        proc_tree._write_record(
+            path.parent, pid, started, proc_tree._server, tree=known
+        )
+    return known
+
+
+def _end_known_locked(known: Mapping[int, str], *, label: str) -> None:
+    current = proc_tree._start_times(known) or {}
+    survivors = [
+        (pid, started) for pid, started in known.items() if current.get(pid) == started
+    ]
+    if not survivors:
+        return
+
+    async def work() -> None:
+        await asyncio.gather(
+            *(
+                proc_tree.end_orphan(pid, started, label=label)
+                for pid, started in survivors
+            )
+        )
+
+    _run(work())
 
 
 def _remember_locked(runtime_root: Path, pid: int) -> Path:
@@ -90,7 +155,11 @@ def _ensure_owner_locked(runtime_root: Path) -> None:
     root = Path(runtime_root).resolve()
     directory = root / proc_tree.RECORDS_DIR
     current = proc_tree._records
-    if current is not None and Path(current).resolve() == directory and proc_tree._server is not None:
+    if (
+        current is not None
+        and Path(current).resolve() == directory
+        and proc_tree._server is not None
+    ):
         return
     proc_tree.own_records(root)
     directory.mkdir(parents=True, exist_ok=True)

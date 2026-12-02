@@ -36,6 +36,7 @@ from looper.agents.runtimes.dsh_sdk import (
     set_capability,
 )
 from looper.agents.runtimes.dsh_sdk import manager as sdk_manager
+from looper.agents.runtimes.dsh_sdk import protocol as sdk_protocol
 from looper.agents.runtimes.runner.protocol import ErrorCode, ProtocolError
 
 FAKE = Path(__file__).with_name("dsh_sdk_fake_server.py")
@@ -43,13 +44,18 @@ _HEAP = sdk_manager.HEAP_CAP_BYTES
 
 
 def command(
-    mode: str, report: Path | None = None, log: Path | None = None
+    mode: str,
+    report: Path | None = None,
+    log: Path | None = None,
+    marker: Path | None = None,
 ) -> list[str]:
     argv = [sys.executable, str(FAKE), "--mode", mode]
     if report is not None:
         argv.extend(["--report", str(report)])
     if log is not None:
         argv.extend(["--log", str(log)])
+    if marker is not None:
+        argv.extend(["--marker", str(marker)])
     return argv
 
 
@@ -60,12 +66,13 @@ def manager(tmp_path: Path, *, ceiling: int = 4) -> SessionManager:
 def start(owned: SessionManager, session_id: str, cwd: Path, mode: str, **extra):
     report = extra.pop("report", None)
     log = extra.pop("log", None)
+    marker = extra.pop("marker", None)
     return owned.start(
         session_id,
         cwd=cwd,
         provider="deepseek-official",
         model="deepseek-flash",
-        command=command(mode, report, log),
+        command=command(mode, report, log, marker),
         patch=[{"id": "kept"}],
         **extra,
     )
@@ -730,3 +737,146 @@ def test_real_dsh_smoke(tmp_path):
         assert answer.text
     finally:
         owned.close()
+
+
+def _same_start(pid: int, started: str | None) -> bool:
+    if not started:
+        return False
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return proc_tree._start_time(pid) == started
+
+
+def test_recorded_dsh_frame_yields_the_answer_text():
+    frames = json.loads(
+        (
+            Path(__file__).parent / "fixtures" / "dsh_sdk_0_2_2_rc_5_frames.json"
+        ).read_text(encoding="utf-8")
+    )
+    texts = []
+    assistant = None
+    for frame in frames:
+        params = frame.get("params")
+        event = params.get("event") if isinstance(params, dict) else None
+        texts.append(sdk_protocol.assistant_text(event))
+        if isinstance(event, dict) and event.get("type") == "assistant/message":
+            assistant = event
+    assert assistant is not None
+    assert "message" not in assistant
+    assert "".join(texts) == "pong"
+
+
+def test_stop_ends_a_setsid_grandchild_after_the_process_exits(tmp_path):
+    marker = tmp_path / "grandchild.txt"
+    owned = manager(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    pids: list[int] = []
+    started: dict[int, str] = {}
+    try:
+        start(owned, "orphan", work, "orphan", marker=marker)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not marker.exists():
+            time.sleep(0.02)
+        assert marker.exists()
+        pids = [
+            int(line) for line in marker.read_text(encoding="utf-8").split() if line
+        ]
+        assert pids
+        for pid in pids:
+            stamp = proc_tree._start_time(pid)
+            assert stamp
+            started[pid] = stamp
+            assert _same_start(pid, stamp)
+        owned.shutdown("orphan", ShutdownBudget(response_s=2, eof_s=1))
+        assert not _same_start(pids[0], started[pids[0]])
+    finally:
+        owned.close()
+        for pid in pids:
+            if _same_start(pid, started.get(pid)):
+                os.kill(pid, 9)
+
+
+@pytest.mark.skipif(
+    os.environ.get("LOOPER_DSH_SDK_SMOKE") != "1", reason="opt-in real dsh smoke"
+)
+def test_real_dsh_stop_ends_a_setsid_grandchild(tmp_path):
+    if (
+        subprocess.call(
+            ["dsh", "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        != 0
+    ):
+        pytest.skip("real dsh smoke needs dsh")
+    from dsh_installed_stand_in import MessagesServer, tool
+    from looper.agents.runtimes import dsh_sdk_composition as composition
+
+    work = tmp_path / "work"
+    work.mkdir()
+    marker = work / "grandchild.txt"
+    command_text = (
+        'perl -e \'use POSIX; setsid(); exec "/bin/sleep", "311"\' & '
+        f"echo $! > {marker}; /bin/sleep 300"
+    )
+    grandchild = None
+    started = None
+    box: dict = {}
+    with MessagesServer(
+        [
+            [tool("bash", {"command": command_text, "description": "probe"})],
+            ["done"],
+            ["done"],
+        ]
+    ) as server:
+        assert ":8767" not in server.url
+        session_env = sdk_manager.session_environment(
+            tmp_path / "home", {"DEEPSEEK_API_KEY": "synthetic-key"}
+        )
+        rows = composition.sdk_patch(
+            role="worker",
+            route="deepseek-official",
+            model="deepseek-flash",
+            base_url=server.url,
+            workspace=work,
+            shell_env=composition.shell_environment_names(session_env),
+        )
+        owned = manager(tmp_path, ceiling=1)
+
+        def run() -> None:
+            try:
+                box["answer"] = owned.prompt("live", "go", timeout=90)
+            except Exception as exc:
+                box["error"] = exc
+
+        thread = threading.Thread(target=run)
+        started_thread = False
+        try:
+            owned.start(
+                "live",
+                cwd=work,
+                provider="deepseek-official",
+                model="deepseek-flash",
+                effort="high",
+                patch=rows,
+                env={"DEEPSEEK_API_KEY": "synthetic-key"},
+                initialize_timeout=40,
+            )
+            thread.start()
+            started_thread = True
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline and not marker.exists():
+                time.sleep(0.05)
+            assert marker.exists(), box
+            grandchild = int(marker.read_text(encoding="utf-8").split()[0])
+            started = proc_tree._start_time(grandchild)
+            assert started and _same_start(grandchild, started)
+            owned.shutdown("live", ShutdownBudget(response_s=5, eof_s=2))
+            assert not _same_start(grandchild, started)
+        finally:
+            if started_thread:
+                thread.join(timeout=5)
+            owned.close()
+            if grandchild is not None and _same_start(grandchild, started):
+                os.kill(grandchild, 9)

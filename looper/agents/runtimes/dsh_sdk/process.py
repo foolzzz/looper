@@ -281,7 +281,12 @@ class SdkProcess:
         return item.get("result")
 
     def shutdown(self, budget: ShutdownBudget | None = None) -> None:
-        """``shutdown``, then stdin EOF, then the process tree (SIGTERM, then SIGKILL after three seconds)."""
+        """Snapshot the tree, then ``shutdown``, then stdin EOF, then end that tree.
+
+        The snapshot is taken before the process is asked to exit. A descendant
+        that left its group is still ended after the process exits on its own.
+        What is still running gets SIGTERM, then SIGKILL after three seconds.
+        """
         budget = budget or ShutdownBudget()
         if (
             self.state in (ProcessState.ENDED, ProcessState.FAILED)
@@ -289,6 +294,7 @@ class SdkProcess:
         ):
             lifecycle.end_tree(self.proc, label=f"dsh sdk {self.session_id}")
             return
+        known = lifecycle.snapshot(self.proc.pid)
         self._shutting_down = True
         self._set_state(ProcessState.STOPPING)
         try:
@@ -301,11 +307,13 @@ class SdkProcess:
         try:
             self.proc.wait(timeout=budget.eof_s)
         except subprocess.TimeoutExpired:
-            lifecycle.end_tree(self.proc, label=f"dsh sdk {self.session_id}")
+            lifecycle.end_tree(
+                self.proc, label=f"dsh sdk {self.session_id}", known=known
+            )
         self._set_state(
             ProcessState.ENDED if self.error is None else ProcessState.FAILED
         )
-        lifecycle.end_tree(self.proc, label=f"dsh sdk {self.session_id}")
+        lifecycle.end_tree(self.proc, label=f"dsh sdk {self.session_id}", known=known)
         self._join_reader()
 
     def fail(self, exc: BaseException) -> None:
