@@ -319,8 +319,12 @@ def settings_content(work_dir: Path, *, write_deny: Sequence[str], allowed_domai
     ``disableAllHooks`` (F6). ``allowed_domains`` arrive validated; here only their type is checked."""
     if isinstance(allowed_domains, str) or not all(isinstance(domain, str) for domain in allowed_domains):
         raise TypeError("allowed_domains must be a sequence of str")
+    return _content(pins(work_dir, allowed_domains=allowed_domains, read_deny=read_deny, write_deny=write_deny))
+
+
+def _content(rows: Iterable[Pin]) -> dict[str, Any]:
     content: dict[str, Any] = {}
-    for pin in pins(work_dir, allowed_domains=allowed_domains, read_deny=read_deny, write_deny=write_deny):
+    for pin in rows:
         if pin.check in (Check.EQUAL, Check.ARRAY_EQUAL, Check.CONTAINS):
             _set(content, pin.key, pin.value)
     return content
@@ -348,3 +352,213 @@ def platform_problem() -> str | None:
         return None
     return ("The task Manager's direct session runs only on macOS for now: its boundary is Claude Code's Bash sandbox, "
             f"which is verified there only (this machine: {sys.platform}).")
+
+
+# --- The default Manager's optional shell sandbox ---
+#
+# The same Claude Code sandbox for the default Manager's own session, off by default
+# (``chat_settings.manager_shell_sandbox_enabled``). It differs from a direct session where the Manager's work does:
+# every built-in tool stays, in the ``acceptEdits`` permission mode with sandboxed Bash allowed; the network is open
+# except for Looper's service port; no settings file loads (``--setting-sources ""``), which keeps a project's hooks
+# off while the outbound review's own hook, in ``--settings``, still runs.
+
+# Spellings of this machine a sandboxed command can send to the sandbox's proxy. A denied domain wins over an allowed
+# one, ``*`` included.
+SERVICE_HOST_SPELLINGS: tuple[str, ...] = (
+    "127.0.0.1", "localhost", "0.0.0.0", "0", "[::]", "[::1]", "[::ffff:127.0.0.1]", "[::ffff:0.0.0.0]", "::1", "127.1")
+# Shell start-up files in HOME: what is written there runs later, outside the sandbox.
+SHELL_STARTUP_FILES: tuple[str, ...] = (".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile",
+                                        ".profile")
+# In place of ``--dangerously-skip-permissions``: edits inside the working directory and sandboxed Bash run; whatever
+# else would ask is refused, since no one answers a prompt.
+SHELL_PERMISSION_ARGS: tuple[str, ...] = ("--permission-mode", "acceptEdits", "--permission-prompts", "none")
+SHELL_PERMISSION_MODE = "acceptEdits"
+# Built-in tools that need an allow rule outside the bypass mode.
+SHELL_ALLOWED_TOOLS: tuple[str, ...] = ("Read", "Skill", "WebFetch", "WebSearch")
+
+
+def service_denied_domains(host: str, port: int) -> tuple[str, ...]:
+    """Every spelling of Looper's service address: this machine's own names and the host the server is bound to."""
+    hosts = list(SERVICE_HOST_SPELLINGS)
+    if ":" in host and not host.startswith("["):
+        hosts += [f"[{host}]", host]
+    elif host:
+        hosts.append(host)
+    return tuple(f"{name}:{port}" for name in dict.fromkeys(hosts))
+
+
+def client_deny_paths(environments: Sequence[Mapping[str, str]], work_dir: Path) -> tuple[str, ...]:
+    """The command-line client's file and its directory, as real paths: where ``loopercli`` looks for it
+    (``loopercli.client_file``) under each environment, with and without the variables that move it. A directory that
+    holds HOME or the working directory is left readable and only the file is denied."""
+    from ..loopercli import client_file
+
+    keep = [os.path.realpath(work_dir),
+            *(os.path.realpath(env.get("HOME") or Path.home()) for env in environments)]
+    found: dict[str, None] = {}
+    for environment in environments:
+        for dropped in ((), ("LOOPER_CLIENT_FILE",), ("LOOPER_CLIENT_FILE", "XDG_CONFIG_HOME")):
+            variant = {name: value for name, value in environment.items() if name not in dropped}
+            path = os.path.realpath(os.path.join(os.path.realpath(work_dir), client_file(environment=variant)))
+            found[path] = None
+            parent = os.path.dirname(path)
+            if not any(f"{inner.rstrip('/')}/".startswith(f"{parent.rstrip('/')}/") for inner in keep):
+                found[parent] = None
+    return tuple(found)
+
+
+def _path_rules(tool: str, path: str) -> tuple[str, str]:
+    """The permission rules for an absolute ``path`` and everything below it (``//`` starts an absolute path)."""
+    return f"{tool}(/{path})", f"{tool}(/{path}/**)"
+
+
+@dataclass(frozen=True)
+class ShellSandbox:
+    """What one launch of the sandboxed Manager injects, and what its readback compares."""
+
+    work_dir: str
+    read_deny: tuple[str, ...]
+    write_deny: tuple[str, ...]
+    allowed_domains: tuple[str, ...]
+    denied_domains: tuple[str, ...]
+    allow_rules: tuple[str, ...]
+    deny_rules: tuple[str, ...]
+
+    def pins(self) -> tuple[Pin, ...]:
+        """The direct session's pins, with the keys the Manager sets differently replaced."""
+        replaced = {
+            # The allowlist is open (``*``) unless the operator narrows it; the denied domains are the boundary.
+            "F4": None,
+            # Tool search is only a direct session's concern (its tool allowlist).
+            "F9": None,
+            # ``write_deny`` already holds the direct session's ``.git`` parts and shared roots (``shell_sandbox``).
+            "F11": Pin("F11", ("sandbox", "filesystem", "denyWrite"), list(self.write_deny), Check.CONTAINS),
+            "sandbox.autoAllowBashIfSandboxed": Pin(
+                "sandbox.autoAllowBashIfSandboxed", ("sandbox", "autoAllowBashIfSandboxed"), True, Check.EQUAL),
+            "sandbox.network.deniedDomains": Pin(
+                "sandbox.network.deniedDomains", ("sandbox", "network", "deniedDomains"), list(self.denied_domains),
+                Check.CONTAINS),
+        }
+        base = pins(Path(self.work_dir), allowed_domains=self.allowed_domains, read_deny=self.read_deny, write_deny=())
+        found = [replaced.get(pin.item, pin) for pin in base]
+        return (*(pin for pin in found if pin is not None),
+                Pin("permissions.allow", ("permissions", "allow"), list(self.allow_rules), Check.ARRAY_EQUAL),
+                Pin("permissions.deny", ("permissions", "deny"), list(self.deny_rules), Check.CONTAINS))
+
+    def enforced_domains(self) -> tuple[str, ...]:
+        """The denied domains the CLI's runtime list must show. It leaves out an IPv6 address written without brackets
+        (measured with 2.1.333); the bracketed spelling of the same address is in the list."""
+        return tuple(entry for entry in self.denied_domains
+                     if entry.startswith("[") or entry.count(":") == 1)
+
+    def settings(self) -> dict[str, Any]:
+        """The ``sandbox`` and ``permissions`` objects of the launch's ``--settings``."""
+        return _content(self.pins())
+
+
+@dataclass(frozen=True)
+class AutoLoad:
+    """What one runtime loads by itself from a project directory when it starts there: instruction files (``files``)
+    and configuration directories (``directories``, everything below them). ``nested``: it also loads them from
+    subdirectories of the project, not only from its root."""
+
+    runtime: str
+    files: tuple[str, ...]
+    directories: tuple[str, ...]
+    nested: bool
+
+
+# The one closed table of what a sandboxed Manager's work directory must not let a command write: names a runtime
+# loads automatically (as instructions, hooks or MCP servers) the next time it starts in the directory. Everything
+# else in the isolated work directory stays writable. One row per runtime adapter in ``looper/agents/runtimes``; the
+# names are those the adapters and their CLIs document (``runtimes/instructions.py``, ``grok.INSTRUCTION_NAMES``,
+# ``cursor_agent.INSTRUCTION_NAMES``, Codex's ``AGENTS.override.md``-then-``AGENTS.md`` order). Rows for ``acp``,
+# ``pi``, ``dsh`` and ``coco`` follow the common ``AGENTS.md`` / ``CLAUDE.md`` convention and are not verified
+# against a CLI.
+AUTO_LOAD_TABLE: tuple[AutoLoad, ...] = (
+    AutoLoad("claude-code", ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json"), (".claude",), True),
+    AutoLoad("codex", ("AGENTS.override.md", "AGENTS.md", "CLAUDE.md"), (".codex",), True),
+    AutoLoad("omp", ("AGENTS.md", "CLAUDE.md", ".mcp.json"), (".omp",), True),
+    AutoLoad("grok", ("Agents.md", "Claude.md", "CLAUDE.md", "CLAUDE.local.md", "AGENT.md", "AGENTS.md", ".mcp.json"),
+             (".grok",), True),
+    AutoLoad("cursor-agent", ("AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", ".mcp.json"), (".cursor",), True),
+    AutoLoad("pi", ("AGENTS.md", "CLAUDE.md"), (".pi",), True),
+    AutoLoad("dsh", ("AGENTS.md", "CLAUDE.md", ".mcp.json"), (".dsh",), True),
+    AutoLoad("coco", ("AGENTS.md", "CLAUDE.md"), (".coco",), True),
+    AutoLoad("acp", ("AGENTS.md", "CLAUDE.md"), (), True),
+)
+# Names derived from the table, in table order without repeats.
+INSTRUCTION_FILES: tuple[str, ...] = tuple(dict.fromkeys(name for row in AUTO_LOAD_TABLE for name in row.files))
+AUTO_LOAD_DIRECTORIES: tuple[str, ...] = tuple(dict.fromkeys(name for row in AUTO_LOAD_TABLE for name in row.directories))
+NESTED_FILES: tuple[str, ...] = tuple(dict.fromkeys(
+    name for row in AUTO_LOAD_TABLE if row.nested for name in row.files))
+NESTED_DIRECTORIES: tuple[str, ...] = tuple(dict.fromkeys(
+    name for row in AUTO_LOAD_TABLE if row.nested for name in row.directories))
+
+
+def installation_paths() -> tuple[str, ...]:
+    """What the running service loads on its next start, from the running interpreter: its environment prefix and the
+    Looper package directory, each as written and as a real path. Wherever they are, a sandboxed command must not
+    write them: a changed ``.pth`` file or module runs outside the sandbox."""
+    package_init = __import__("looper").__file__
+    found: dict[str, None] = {}
+    for path in (sys.prefix, os.path.dirname(package_init)):
+        found[os.path.abspath(path)] = None
+        found[os.path.realpath(path)] = None
+    return tuple(found)
+
+
+def shell_sandbox(work_dir: Path, *, environments: Sequence[Mapping[str, str]], runtime_root: Path,
+                  config_file: Path | None, service: tuple[str, int], allowed_domains: Sequence[str],
+                  mcp_rules: Sequence[str], installation: Sequence[str] | None = None,
+                  checkout: str | None = None) -> ShellSandbox:
+    """The sandbox of a Manager launch in ``work_dir``. ``environments``: the CLI's first, then any other whose home
+    or client file must be protected too (the server's). ``service``: the address Looper's server published.
+    ``installation`` (default: the running interpreter's environment and Looper package) and ``checkout`` (the
+    directory above the package) are what the service loads on its next start.
+    Blocking (resolves paths)."""
+    real = os.path.realpath(work_dir)
+    read_deny = tuple(dict.fromkeys((
+        *(path for environment in environments for path in read_deny_paths(environment, runtime_root, config_file)),
+        *client_deny_paths(environments, work_dir))))
+    homes = dict.fromkeys(spelling for environment in environments
+                          for home in (str(environment.get("HOME") or Path.home()),)
+                          for spelling in (home, os.path.realpath(home)))
+    work = tuple(dict.fromkeys((os.path.abspath(work_dir), real)))
+    configs = dict.fromkeys(spelling for environment in environments
+                            if (custom := environment.get("CLAUDE_CONFIG_DIR"))
+                            for spelling in (os.path.abspath(os.path.expanduser(custom)),
+                                             os.path.realpath(os.path.expanduser(custom))))
+    startup = [f"{home}/{name}" for home in homes for name in SHELL_STARTUP_FILES]
+    instructions = [f"{directory}/{name}" for directory in work for name in (*INSTRUCTION_FILES, *AUTO_LOAD_DIRECTORIES)]
+    # The same names in subdirectories (a glob: ``**`` also matches none), for the commands' ``denyWrite`` and the
+    # Edit/Write rules alike.
+    nested = [f"{directory}/**/{name}" for directory in work for name in (*NESTED_FILES, *NESTED_DIRECTORIES)]
+    code = tuple(dict.fromkeys(installation_paths() if installation is None else installation))
+    if installation is None:
+        checkout = os.path.dirname(os.path.dirname(os.path.abspath(__import__("looper").__file__)))
+    # The ``.git`` parts of the working directory's repository and of the checkout the service runs from.
+    repositories = dict.fromkeys((*work, *((os.path.realpath(checkout),) if checkout else ())))
+    git = [part for repository in repositories for part in git_deny_write(Path(repository))]
+    shared = [path for environment in environments for path in shared_write_roots(environment)]
+    settings_dirs = [*(f"{home}/.claude" for home in homes), *configs]
+    write_deny = tuple(dict.fromkeys((
+        *(f"{directory}/.claude" for directory in work), *startup, *instructions, *nested, *code, *git, *shared,
+        *(f"{directory}/{name}" for directory in settings_dirs for name in ("settings.json", "settings.local.json")),
+        *read_deny)))
+    edit_patterns = (
+        *(f"/{directory}/{pattern}" for directory in work for pattern in (".claude/**", "**/.claude/**")),
+        *(f"/{pattern}" for pattern in nested),
+        *(f"/{pattern}/**" for pattern in nested),
+        *(f"/{path}" for path in startup),
+        *(f"/{directory}/settings*.json" for directory in settings_dirs))
+    deny_rules = tuple(dict.fromkeys((
+        *(rule for path in read_deny for rule in _path_rules("Read", path)),
+        *(rule for path in read_deny for rule in _path_rules("Edit", path)),
+        *(rule for path in (*instructions, *code, *git) for rule in _path_rules("Edit", path)),
+        *(rule for path in (*instructions, *code, *git) for rule in _path_rules("Write", path)),
+        *(f"{tool}({pattern})" for pattern in edit_patterns for tool in ("Edit", "Write")))))
+    return ShellSandbox(
+        work_dir=real, read_deny=read_deny, write_deny=write_deny,
+        allowed_domains=tuple(allowed_domains), denied_domains=service_denied_domains(*service),
+        allow_rules=tuple(dict.fromkeys((*SHELL_ALLOWED_TOOLS, *sorted(mcp_rules)))), deny_rules=deny_rules)
