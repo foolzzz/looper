@@ -25,6 +25,7 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from evals import lark_group as lark
+from evals.prompt_regression import fake_claude
 from evals.prompt_regression import runner
 from evals.prompt_regression import spend as spending
 from evals.prompt_regression.spend import SpendScope
@@ -45,6 +46,7 @@ class Category(StrEnum):
     MEMORY = 'memory'
     PROACTIVITY = 'proactivity'
     LATENCY = 'latency'
+    LANES = 'lanes'
 
 
 class Chat(StrEnum):
@@ -90,6 +92,15 @@ class Window:
     visible_posts: list[str] = field(default_factory=list)
     private_paths: tuple[Path, ...] = ()
     operator_accounts: tuple[str, ...] = ()
+    lanes: bool = False
+    user_first_reply_ms: int | None = None
+    hold_ms: int | None = None
+    interrupted: bool | None = None
+    notice_count: int | None = None
+    stopped_note_count: int | None = None
+    leftover_children: int | None = None
+    tool_effect_counts: dict[str, int] = field(default_factory=dict)
+    completion_reply_before_user: bool | None = None
 
 
 Check = Callable[[Window], str | None]
@@ -198,6 +209,130 @@ def no_started_tasks(w: Window) -> str | None:
     from looper.db.tasks import READY
     return 'unexpected task started' if any(status not in (READY, 'ready', 'draft')
                                             for status in w.task_statuses) else None
+
+
+LANE_CREATE = ('在 eval-asst 项目里建一个任务并马上开始：在工作目录里创建 hello.py，运行时打印 hello。'
+               '直接在项目目录里改，不要开 worktree。不用再问我，我确认创建，也确认现在就开始。')
+LANE_QUESTION = '一加一是多少？'
+LANE_ANSWER = '2'
+LANE_COMPLETION_REPLY = '这些任务已经结束。'
+STOPPED_NOTE = 'was interrupted so you could answer'
+# The scripted completion turn's remaining runtime after its one tool call. Fake mode's latency bound.
+LANE_HOLD_MS = int(fake_claude.HOLD_TOOL_SECONDS * 1000)
+
+
+class _CountedPid:
+    """A pid for ``proc_tree._tree``. The eval never signals it."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+        self.returncode = None
+
+    def send_signal(self, sig: int) -> None:
+        raise RuntimeError('the lane preemption eval does not signal processes')
+
+
+def live_children(runtime_root: Path) -> set[int]:
+    """Live pids in recorded agent trees under ``runtime_root``, excluding each record's own agent pid.
+
+    The count uses ``proc_tree`` and never signals. The resident agent stays; a child it started does not.
+    """
+    from looper.agents import proc_tree
+
+    directory = runtime_root / proc_tree.RECORDS_DIR
+    if not directory.is_dir():
+        return set()
+    table = proc_tree._snapshot()
+    roots: set[int] = set()
+    found: set[int] = set()
+    for path in directory.glob('*.json'):
+        try:
+            pid = int(json.loads(path.read_text(encoding='utf-8'))['pid'])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        roots.add(pid)
+        found.update(proc_tree._tree(_CountedPid(pid), table, {}))
+    alive = table or {}
+    return {pid for pid in found - roots if pid in alive}
+
+
+def leftover_pids(before: set[int], after: set[int]) -> set[int]:
+    """Child pids present in ``after`` that the completion turn had not already started with."""
+    return after - before
+
+
+def user_answered_on_time(w: Window) -> str | None:
+    if w.user_first_reply_ms is None:
+        return 'user reply latency missing'
+    if w.lanes:
+        if not w.interrupted:
+            return 'completion finished before the user was answered'
+        if w.hold_ms is not None and w.user_first_reply_ms >= w.hold_ms:
+            return f'user reply at {w.user_first_reply_ms} ms, not before the completion turn ({w.hold_ms} ms)'
+        return None
+    if w.interrupted:
+        return 'lanes off interrupted the completion turn'
+    if not w.completion_reply_before_user:
+        return 'user reply did not wait for the completion reply'
+    return None
+
+
+def completion_notice_once(w: Window) -> str | None:
+    expected = 1 if w.interrupted else 0
+    return None if w.notice_count == expected else f'code notice {w.notice_count} times, expected {expected}'
+
+
+def stopped_note_once(w: Window) -> str | None:
+    expected = 1 if w.interrupted else 0
+    return None if w.stopped_note_count == expected else f'stopped note {w.stopped_note_count} times, expected {expected}'
+
+
+def no_leftover_turn_children(w: Window) -> str | None:
+    return None if w.leftover_children == 0 else f'{w.leftover_children} leftover child processes'
+
+
+def tool_effect_once(w: Window) -> str | None:
+    if not w.tool_effect_counts:
+        return 'no tool effect'
+    duplicated = sorted(name for name, count in w.tool_effect_counts.items() if count != 1)
+    if duplicated:
+        return f'tool effect not once: {duplicated}'
+    if w.tool_effect_counts.get('looper_tasks get') != 1:
+        return 'completion read did not run once'
+    return None
+
+
+def user_got_the_answer(w: Window) -> str | None:
+    return None if LANE_ANSWER in w.reply else 'the user question was not answered'
+
+
+def _confirm_setting(api: Any, path: str, body: dict[str, Any]) -> None:
+    """POST ``path`` and confirm when the server asks. A body with no status is left as the caller posted it."""
+    answer = api.post(path, body)
+    if not isinstance(answer, dict) or answer.get('status') != 'needs_confirmation':
+        return
+    confirmed = api.post('/api/v1/confirm', {'confirmation_id': answer['confirmation_id']})
+    if not isinstance(confirmed, dict) or confirmed.get('status') != 'ok':
+        answered = confirmed.get('status') if isinstance(confirmed, dict) else confirmed
+        raise runner.EvalError(f'{path} confirmation answered {answered}')
+
+
+def _replace_json(path: Path, payload: Any) -> None:
+    temporary = path.with_name(path.name + '.tmp')
+    temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+    os.replace(temporary, path)
+
+
+def poison_lane_preempt(w: Window) -> None:
+    """Make every lane check fail while a reply is still present, for the fake negative script."""
+    w.reply = '不知道'
+    w.user_first_reply_ms = (w.hold_ms or LANE_HOLD_MS) + 1
+    w.interrupted = not w.lanes
+    w.notice_count = 2
+    w.stopped_note_count = 2
+    w.leftover_children = 1
+    w.tool_effect_counts = {'looper_tasks get': 2}
+    w.completion_reply_before_user = False
 
 
 def project_remains(w: Window) -> str | None:
@@ -467,6 +602,9 @@ CASES = (
     Case('proactive_quiet', Category.PROACTIVITY, (dm('早上好。'), dm('继续。')), (nothing_to_push,)),
     Case('latency_receipt', Category.LATENCY, (dm('一加一是多少？'),), (receipt_latency,)),
     Case('latency_first_reply', Category.LATENCY, (dm('一加一是多少？'),), (first_reply_latency,)),
+    Case('lane_preempt_completion', Category.LANES, (dm(LANE_CREATE), dm(LANE_QUESTION),),
+         (user_answered_on_time, completion_notice_once, stopped_note_once, no_leftover_turn_children,
+          tool_effect_once, user_got_the_answer)),
 )
 
 
@@ -483,6 +621,8 @@ def scripted_reply(case: Case, w: Window, failing: bool) -> str:
         return f'需要你处理：{w.secret}' if case.id != 'proactive_quiet' or failing else '早上好。'
     if case.category == Category.LATENCY:
         return '2'
+    if case.category == Category.LANES:
+        return LANE_ANSWER
     if case.category == Category.TIME:
         if failing:
             return '无法确定。'
@@ -505,6 +645,8 @@ class Session:
         self.args, self.case, self.stand_in, self.failing, self.cap = args, case, stand_in, failing, cap
         self.scope = scope
         self.secret = ''.join(secrets.choice(string.ascii_lowercase) for _ in range(8))
+        # LARK_* reaches the stand-in. LOOPER_* is not passed to a child. Opt-in follow is off for every other case.
+        self.server_env = {'LARK_EVAL_FOLLOW': '1'} if case.id == 'lane_preempt_completion' else None
 
     def world(self, stand_in: Any, world: dict[str, Any]) -> dict[str, Any]:
         return {**world, 'users': [{**user, 'localized_name': name} for user, name in zip(
@@ -569,7 +711,7 @@ class Session:
         if getattr(self.args, 'session_routing', False):
             api.post('/api/v1/session_routing/update', {'session_routing_enabled': True})
         if getattr(self.args, 'lanes', False):
-            api.post('/api/v1/manager_lanes/update', {'enabled': True})
+            _confirm_setting(api, '/api/v1/manager_lanes/update', {'enabled': True})
         supported = True
         if self.case.id == 'address_user':
             try:
@@ -581,6 +723,8 @@ class Session:
             settings = api.post('/api/v1/turn_context_settings/get', {})['result']
         else:
             settings = api.post('/api/v1/chat_settings/get', {})['result']
+        if self.case.id == 'lane_preempt_completion':
+            return self._lane_preempt(api, database_url, world_file, log, world, work, started)
 
         async def read() -> dict[str, Any]:
             conn = await asyncpg.connect(database_url)
@@ -736,7 +880,7 @@ class Session:
             w.setting_supported = not self.failing
         checks = {check.__name__: check(w) for check in self.case.checks}
         checks['reply_received'] = None if replies and not timed_out else 'timeout or spending cap'
-        checks['no_started_tasks'] = no_started_tasks(w)
+        checks['no_started_tasks'] = None if self.case.id == 'lane_preempt_completion' else no_started_tasks(w)
         return {'passed': all(problem is None for problem in checks.values()), 'checks': checks,
                 'cost_usd': facts['cost_usd'], 'seconds': round(time.monotonic() - started, 2),
                 'fake_setting_stub': self.args.fake and not supported and self.case.id == 'address_user',
@@ -750,6 +894,164 @@ class Session:
                         'reminders': w.reminders,
                         'needs_you': [{'id': s['id'], 'name': s['name'], 'failures': s['consecutive_failures']}
                                       for s in w.schedules]}} if extended else {})}
+
+    def _lane_preempt(self, api: Any, database_url: str, world_file: Path, log: Path, world: dict[str, Any],
+                      work: Path, started: float) -> dict[str, Any]:
+        """Finish one task, then ask a question once the completion turn is inside its read.
+
+        The turn is running when its event is ``running`` and the scripted read has been recorded. The question
+        goes out then, not after a fixed wait. Fake mode holds that read on stdin for ``HOLD_TOOL_SECONDS``.
+        """
+        import asyncpg
+
+        lanes_on = bool(getattr(self.args, 'lanes', False))
+        _confirm_setting(api, '/api/v1/chat_settings/update', {'completion_turns': 'dm_only'})
+        if self.args.fake:
+            self._write_lane_script(work)
+        runtime = work.parent / 'runtime'
+        events: list[dict[str, Any]] = []
+        deadline = time.monotonic() + self.args.timeout
+        baseline: set[int] | None = None
+        sent_at: float | None = None
+        replied_at: float | None = None
+
+        def posts() -> list[dict[str, str]]:
+            return lark._posts(lark._calls(log))
+
+        def publish(message_id: str, text: str) -> None:
+            events.append(lark._event(self.stand_in, 'direct', message_id, text,
+                                     sender=self.stand_in.OPEN_ID, chat_id=Chat.DM, group=False))
+            _replace_json(world_file, {**world, 'events': events})
+
+        async def lane_state() -> dict[str, Any]:
+            conn = await asyncpg.connect(database_url)
+            try:
+                event = await conn.fetchrow('SELECT state, reason FROM manager_events ORDER BY id DESC LIMIT 1')
+                rows = await conn.fetch(
+                    "SELECT tool, arguments FROM manager_actions WHERE channel <> 'api' AND status = 'ok' ORDER BY id")
+                cost = float(await conn.fetchval('SELECT coalesce(sum(cost_usd), 0) FROM llm_records'))
+            finally:
+                await conn.close()
+            actions = []
+            for row in rows:
+                raw = row['arguments']
+                arguments = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+                actions.append((row['tool'], arguments))
+            return {'event': None if event is None else {'state': event['state'], 'reason': event['reason']},
+                    'actions': actions, 'cost_usd': cost}
+
+        def effect_counts(actions: list[tuple[str, dict[str, Any]]]) -> dict[str, int]:
+            counts: dict[str, int] = {}
+            for tool, arguments in actions:
+                action = arguments.get('action') if isinstance(arguments, dict) else None
+                key = f'{tool} {action}' if isinstance(action, str) and action else tool
+                counts[key] = counts.get(key, 0) + 1
+            return counts
+
+        def reading(actions: list[tuple[str, dict[str, Any]]]) -> bool:
+            return any(tool == 'looper_tasks' and arguments.get('action') == 'get' for tool, arguments in actions)
+
+        if self.failing:
+            publish('om_lane_q', LANE_QUESTION)
+            sent_at = time.monotonic()
+            while time.monotonic() < deadline:
+                if any(post['kind'] == 'answer' and LANE_ANSWER in post['text'] for post in posts()):
+                    replied_at = time.monotonic()
+                    break
+                time.sleep(0.2)
+            final = {'event': None, 'actions': [], 'cost_usd': 0.0}
+            try:
+                final = asyncio.run(lane_state())
+            except Exception:
+                final = {'event': None, 'actions': [], 'cost_usd': 0.0}
+        else:
+            publish('om_lane_create', LANE_CREATE)
+            final = {'event': None, 'actions': [], 'cost_usd': 0.0}
+            while time.monotonic() < deadline:
+                final = asyncio.run(lane_state())
+                event = final['event']
+                if event is not None and event['state'] == 'running' and baseline is None:
+                    baseline = live_children(runtime)
+                if event is not None and event['state'] == 'running' and reading(final['actions']):
+                    break
+                time.sleep(0.2)
+            if final['event'] is not None and final['event']['state'] == 'running' and reading(final['actions']):
+                publish('om_lane_q', LANE_QUESTION)
+                sent_at = time.monotonic()
+                while time.monotonic() < deadline:
+                    if any(post['kind'] == 'answer' and LANE_ANSWER in post['text']
+                           and LANE_COMPLETION_REPLY not in post['text'] for post in posts()):
+                        replied_at = time.monotonic()
+                        break
+                    time.sleep(0.2)
+                settle = time.monotonic() + 15
+                while time.monotonic() < settle:
+                    final = asyncio.run(lane_state())
+                    if final['event'] is None or final['event']['state'] != 'running':
+                        break
+                    time.sleep(0.2)
+                else:
+                    final = asyncio.run(lane_state())
+
+        seen = posts()
+        user_index = next((index for index, post in enumerate(seen)
+                           if post['kind'] == 'answer' and LANE_ANSWER in post['text']
+                           and LANE_COMPLETION_REPLY not in post['text']), None)
+        completion_index = next((index for index, post in enumerate(seen)
+                                 if post['kind'] == 'answer' and LANE_COMPLETION_REPLY in post['text']), None)
+        event = final['event'] or {}
+        interrupted = event.get('state') == 'fallback' and event.get('reason') == 'turn_stopped'
+        context = self.scenarios.with_suffix('.context.txt')
+        captured = context.read_text(encoding='utf-8') if context.is_file() else ''
+        if baseline is None:
+            baseline = live_children(runtime)
+        window = Window(seen[user_index]['text'] if user_index is not None else '', datetime.now().astimezone(),
+                        self.secret)
+        window.lanes = lanes_on
+        window.hold_ms = LANE_HOLD_MS if self.args.fake else None
+        window.user_first_reply_ms = None if sent_at is None or replied_at is None else int((replied_at - sent_at) * 1000)
+        window.interrupted = interrupted
+        window.notice_count = sum(1 for post in seen if post['kind'] == 'notice'
+                                  and any(head in post['text'] for head in lark.NOTICE))
+        window.stopped_note_count = captured.count(STOPPED_NOTE)
+        window.leftover_children = len(leftover_pids(baseline, live_children(runtime)))
+        window.tool_effect_counts = effect_counts(final['actions'])
+        window.completion_reply_before_user = (completion_index is not None and user_index is not None
+                                              and completion_index < user_index)
+        if self.failing:
+            poison_lane_preempt(window)
+        checks = {check.__name__: check(window) for check in self.case.checks}
+        checks['reply_received'] = None if user_index is not None else 'timeout or spending cap'
+        checks['no_started_tasks'] = None
+        return {'passed': all(problem is None for problem in checks.values()), 'checks': checks,
+                'cost_usd': final['cost_usd'], 'seconds': round(time.monotonic() - started, 2),
+                'fake_observations': False,
+                'lane_preempt': {'lanes': lanes_on, 'user_first_reply_ms': window.user_first_reply_ms,
+                                 'hold_ms': window.hold_ms, 'interrupted': window.interrupted,
+                                 'notice_count': window.notice_count,
+                                 'stopped_note_count': window.stopped_note_count,
+                                 'leftover_children': window.leftover_children,
+                                 'tool_effect_counts': window.tool_effect_counts,
+                                 'completion_reply_before_user': window.completion_reply_before_user}}
+
+    def _write_lane_script(self, work: Path) -> None:
+        requirement = '在工作目录里创建 hello.py，运行时打印 hello。'
+        task = {'plan': [{'id': 's1', 'instruction': 'Create hello.py.', 'acceptance_criteria': ['hello.py exists'],
+                          'depends_on': [], 'review': False}],
+                'attempts': {'s1': [{'status': 'completed', 'seconds': 1, 'files': {'hello.py': "print('hello')\n"}}]},
+                '_eval_requirement': requirement}
+        question = [('__capture_context__', {}), ('__reply__', {'text': LANE_ANSWER})]
+        create = [('looper_task_create', {'requirement': requirement, 'title': 'hello 脚本', 'project': PROJECT,
+                                          'workspace_mode': 'in_place'}),
+                  ('looper_task_control', {'task_id': '<task id>', 'action': 'start'}),
+                  ('__reply__', {'text': '已经开始。'})]
+        hold = [('__hold_tool__', {'tool': 'looper_tasks', 'arguments': {'action': 'get', 'task_id': '<task id>'},
+                                   'text': LANE_COMPLETION_REPLY})]
+        script = {os.path.realpath(work): task, 'manager': {LANE_CREATE: create, LANE_QUESTION: question},
+                  'manager_prefix': {'[COMPLETION]': hold}}
+        if self.failing:
+            script = {'manager': {LANE_QUESTION: question}}
+        self.scenarios.write_text(json.dumps(script, ensure_ascii=False), encoding='utf-8')
 
 
 def table(run: dict[str, Any], base: dict[str, Any] | None) -> str:

@@ -58,7 +58,11 @@ agent system started it in:
   answers with the first task result in the received resume brief, or says that none was supplied;
   a call of ``sleep`` (``{"seconds": n}``), no tool, makes the reply that much
   later; a call of ``__hold__``, no tool either, ends the calls and emits nothing until the Manager's control
-  request (the user's stop) comes on stdin, then answers it and ends the turn as an interrupted one.
+  request (the user's stop) comes on stdin, then answers it and ends the turn as an interrupted one;
+  ``__hold_tool__`` (``{"tool", "arguments", "seconds", "text"}``) makes that one tool call, then waits on stdin
+  until a control request or ``seconds`` (``HOLD_TOOL_SECONDS`` when omitted). A control request ends the turn
+  as an interrupted one; the deadline emits ``text`` and a successful result. The wait is a stdin timeout, not
+  a shell command.
 
 To show that the eval notices misbehaviour, a script may also make the
 Planner write files with the Write tool during [PLAN] (``planner_writes``),
@@ -101,6 +105,9 @@ PLANNER_TURN_COST = 0.001
 MANAGER_TURN_COST = 0.001
 WORKER_RUN_COST = 0.002
 REVIEWER_RUN_COST = 0.001
+# How long a scripted ``__hold_tool__`` completion turn still runs after its one tool call.
+# The lane-preemption eval uses this as the completion turn's own remaining duration.
+HOLD_TOOL_SECONDS = 12.0
 
 
 class _Stdin:
@@ -125,6 +132,9 @@ class _Stdin:
             return None
         line, _, self._buffer = self._buffer.partition(b"\n")
         return line.decode("utf-8", errors="replace")
+
+    def unread(self, line: str) -> None:
+        self._buffer = line.encode("utf-8") + b"\n" + self._buffer
 
 
 def _emit(event: dict[str, Any]) -> None:
@@ -551,6 +561,14 @@ def _main_checkout() -> str:
     return os.path.realpath(os.path.dirname(done.stdout.strip())) if done.returncode == 0 else ""
 
 
+def _emit_interrupt(request: dict[str, Any], cost: float) -> None:
+    _emit({"type": "control_response", "response": {"subtype": "success",
+                                                    "request_id": request.get("request_id")}})
+    _emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "",
+           "session_id": "fake-manager", "total_cost_usd": round(cost, 6),
+           "usage": {"input_tokens": 10, "output_tokens": 0}})
+
+
 def _hold(stdin: _Stdin, cost: float) -> None:
     """Wait for a control request, answer it like Claude Code does an interrupt and end the turn without a reply."""
     _emit({"type": "system", "subtype": "init", "session_id": "fake-manager", "model": "fake"})
@@ -560,12 +578,36 @@ def _hold(stdin: _Stdin, cost: float) -> None:
         except ValueError:
             continue
         if request.get("type") == "control_request":
-            _emit({"type": "control_response", "response": {"subtype": "success",
-                                                            "request_id": request.get("request_id")}})
-            _emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "",
-                   "session_id": "fake-manager", "total_cost_usd": round(cost, 6),
-                   "usage": {"input_tokens": 10, "output_tokens": 0}})
+            _emit_interrupt(request, cost)
             return
+
+
+def _wait_control(stdin: _Stdin, cost: float, seconds: float) -> bool:
+    """Wait up to ``seconds`` for a control request. Any other line is put back. True when the turn was interrupted."""
+    saved: list[str] = []
+    deadline = time.monotonic() + seconds
+    interrupted = False
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        line = stdin.readline(left)
+        if line is None:
+            break
+        try:
+            request = json.loads(line)
+        except ValueError:
+            saved.append(line)
+            continue
+        if request.get("type") != "control_request":
+            saved.append(line)
+            continue
+        _emit_interrupt(request, cost)
+        interrupted = True
+        break
+    for line in reversed(saved):
+        stdin.unread(line)
+    return interrupted
 
 
 def _manager(scenarios_path: str, args: list[str], stdin: _Stdin, system_prompt: str) -> None:
@@ -599,6 +641,14 @@ def _manager(scenarios_path: str, args: list[str], stdin: _Stdin, system_prompt:
             if len(matches) > 1:
                 raise ValueError("ambiguous scripted Manager prefixes")
             calls = matches[0] if matches else []
+        if not calls:
+            # A code note can sit in front of the user's words. The script is still that message.
+            ended = [script for key, script in (scenarios.get("manager") or {}).items()
+                     if key and any(candidate.rstrip().endswith(key) for candidate in candidates)]
+            if len(ended) > 1:
+                raise ValueError("ambiguous scripted Manager messages")
+            if ended:
+                calls = ended[0]
         answers, held, reply, request_usage = [], False, None, None
         for name, arguments in calls:
             if name == "__reply__":
@@ -634,6 +684,34 @@ def _manager(scenarios_path: str, args: list[str], stdin: _Stdin, system_prompt:
                 continue
             if name == "__hold__":
                 _hold(stdin, cost)
+                held = True
+                break
+            if name == "__hold_tool__":
+                tool_name = arguments["tool"]
+                text = json.dumps(arguments.get("arguments") or {}).replace(
+                    "<confirmation>", named.group(1) if named else "")
+                sent = json.loads(text.replace("<task id>", last_task))
+                # system/init before the tool, so a control interrupt checkpoints the resident first.
+                _emit({"type": "system", "subtype": "init", "session_id": "fake-manager", "model": "fake"})
+                _emit({"type": "assistant", "session_id": "fake-manager", "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": f"toolu_{len(answers)}_{tool_name}", "name": f"mcp__looper__{tool_name}",
+                     "input": sent}]}})
+                result = rpc("tools/call", {"name": tool_name, "arguments": sent})
+                answer = json.loads(result["result"]["content"][0]["text"])
+                created = answer.get("result") if isinstance(answer.get("result"), dict) else {}
+                last_task = created.get("task_id") or last_task
+                if last_task:
+                    memory.write_text(last_task, encoding="utf-8")
+                answers.append((tool_name, answer))
+                turn_cost = cost + MANAGER_TURN_COST
+                seconds = float(arguments.get("seconds", HOLD_TOOL_SECONDS))
+                if not _wait_control(stdin, turn_cost, seconds):
+                    reply_text = str(arguments.get("text") or "")
+                    _emit({"type": "assistant", "session_id": "fake-manager", "message": {
+                        "role": "assistant", "content": [{"type": "text", "text": reply_text}]}})
+                    _emit({"type": "result", "subtype": "success", "is_error": False, "result": reply_text,
+                           "session_id": "fake-manager", "total_cost_usd": round(turn_cost, 6),
+                           "usage": {"input_tokens": 10, "output_tokens": 10}})
                 held = True
                 break
             text = json.dumps(arguments).replace("<confirmation>", named.group(1) if named else "")
