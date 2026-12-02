@@ -7,6 +7,8 @@ import logging
 import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -16,9 +18,22 @@ from looper.agents import proc_tree, serve
 from looper.agents.runtimes import ADAPTERS, RuntimeUnsupported
 from looper.agents.runtimes import dsh, dsh_runner
 from looper.agents.runtimes.dsh_sdk import (
-    NotSupportedYet, ProcessFailed, ProcessState, ProtocolViolation, ResourceClass, RoleRefused,
-    SdkCapability, SessionManager, ShutdownBudget, capability, current, default_ceiling, enable,
-    patch_for_launch, set_capability,
+    NodeLaunchRefused,
+    NotSupportedYet,
+    ProcessFailed,
+    ProcessState,
+    ProtocolViolation,
+    ResourceClass,
+    RoleRefused,
+    SdkCapability,
+    SessionManager,
+    ShutdownBudget,
+    capability,
+    current,
+    default_ceiling,
+    enable,
+    patch_for_launch,
+    set_capability,
 )
 from looper.agents.runtimes.dsh_sdk import manager as sdk_manager
 from looper.agents.runtimes.runner.protocol import ErrorCode, ProtocolError
@@ -27,7 +42,9 @@ FAKE = Path(__file__).with_name("dsh_sdk_fake_server.py")
 _HEAP = sdk_manager.HEAP_CAP_BYTES
 
 
-def command(mode: str, report: Path | None = None, log: Path | None = None) -> list[str]:
+def command(
+    mode: str, report: Path | None = None, log: Path | None = None
+) -> list[str]:
     argv = [sys.executable, str(FAKE), "--mode", mode]
     if report is not None:
         argv.extend(["--report", str(report)])
@@ -44,8 +61,13 @@ def start(owned: SessionManager, session_id: str, cwd: Path, mode: str, **extra)
     report = extra.pop("report", None)
     log = extra.pop("log", None)
     return owned.start(
-        session_id, cwd=cwd, provider="deepseek-official", model="deepseek-flash",
-        command=command(mode, report, log), patch=[{"id": "kept"}], **extra,
+        session_id,
+        cwd=cwd,
+        provider="deepseek-official",
+        model="deepseek-flash",
+        command=command(mode, report, log),
+        patch=[{"id": "kept"}],
+        **extra,
     )
 
 
@@ -67,23 +89,32 @@ def test_default_ceiling_uses_measured_rss_not_a_fixed_resident_size():
 
 
 def test_macos_available_memory_is_free_plus_inactive_plus_speculative():
-    text = "\n".join([
-        "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
-        "Pages free:                                10.",
-        "Pages active:                               99.",
-        "Pages inactive:                             30.",
-        "Pages speculative:                          40.",
-        "Pages wired down:                           50.",
-    ])
+    text = "\n".join(
+        [
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+            "Pages free:                                10.",
+            "Pages active:                               99.",
+            "Pages inactive:                             30.",
+            "Pages speculative:                          40.",
+            "Pages wired down:                           50.",
+        ]
+    )
     assert sdk_manager._macos_available_bytes(text, 4096) == 80 * 4096
 
 
 def test_linux_available_memory_is_memavailable():
-    assert sdk_manager._linux_available_bytes("MemTotal: 1000 kB\nMemAvailable: 2048 kB\n") == 2048 * 1024
+    assert (
+        sdk_manager._linux_available_bytes("MemTotal: 1000 kB\nMemAvailable: 2048 kB\n")
+        == 2048 * 1024
+    )
 
 
 def test_free_memory_subtracts_the_reserve(monkeypatch):
-    monkeypatch.setattr(sdk_manager, "_gross_available_bytes", lambda: sdk_manager.MEMORY_RESERVE_BYTES + 10)
+    monkeypatch.setattr(
+        sdk_manager,
+        "_gross_available_bytes",
+        lambda: sdk_manager.MEMORY_RESERVE_BYTES + 10,
+    )
     assert sdk_manager.free_memory_bytes() == 10
     monkeypatch.setattr(sdk_manager, "_gross_available_bytes", lambda: 100)
     assert sdk_manager.free_memory_bytes() == 0
@@ -118,18 +149,25 @@ def test_default_off_render_and_adapter_stay(tmp_path):
 
 
 def test_sdk_setting_round_trip_and_pi_rejects_it(tmp_path):
-    config = ops.OpsConfig(runtime_root=tmp_path, path=tmp_path / ops.FILE, dsh_runtime="sdk")
+    config = ops.OpsConfig(
+        runtime_root=tmp_path, path=tmp_path / ops.FILE, dsh_runtime="sdk"
+    )
     text = ops.render(config)
     assert 'dsh = "sdk"' in text
     assert '# dsh = "runner"' not in text
     assert '# pi = "runner"' in text
     ops.write_private(config.path, text)
-    loaded = ops.load(ops.Flags(runtime_root=tmp_path), environ={}, dotenv=tmp_path / "absent")
+    loaded = ops.load(
+        ops.Flags(runtime_root=tmp_path), environ={}, dotenv=tmp_path / "absent"
+    )
     assert loaded.dsh_runtime == "sdk"
     ops.write_private(tmp_path / "pi.toml", '[runtimes]\npi = "sdk"\n')
     with pytest.raises(ops.OpsConfigError, match=r"runtimes\.pi"):
-        ops.load(ops.Flags(runtime_root=tmp_path, config=tmp_path / "pi.toml"),
-                 environ={}, dotenv=tmp_path / "absent")
+        ops.load(
+            ops.Flags(runtime_root=tmp_path, config=tmp_path / "pi.toml"),
+            environ={},
+            dotenv=tmp_path / "absent",
+        )
 
 
 def test_patch_generator_is_the_cli_one(monkeypatch):
@@ -146,11 +184,20 @@ def test_handshake_prompt_and_private_environment(tmp_path, monkeypatch):
     work.mkdir()
     owned = manager(tmp_path)
     try:
-        process = start(owned, "s1", work, "prompt", report=report)
+        process = start(
+            owned,
+            "s1",
+            work,
+            "prompt",
+            report=report,
+            env={"NODE_OPTIONS": "--require=/tmp/not-this.js"},
+        )
         assert process.state is ProcessState.READY
         assert process.server_info is not None
         assert (process.server_info.name, process.server_info.version) == (
-            "deepseek-harness-sdk-runtime", "0.0.1")
+            "deepseek-harness-sdk-runtime",
+            "0.0.1",
+        )
         answer = owned.prompt("s1", "hi")
         assert (answer.message_id, answer.text) == ("m1", "pong")
         assert process.state is ProcessState.READY
@@ -159,11 +206,14 @@ def test_handshake_prompt_and_private_environment(tmp_path, monkeypatch):
         assert body["home"] == str(home)
         assert Path(body["cwd"]) == work.resolve()
         assert body["has_api_key"] is False
-        assert body["node_options"] == sdk_manager.node_heap_option()
-        assert "--max-old-space-size=" in body["node_options"]
-        assert json.loads((tmp_path / "dsh-sdk" / "sessions" / "s1" / "patch.json").read_text()) == [
-            {"id": "kept"}]
-        assert "stderr-marker" in (tmp_path / "dsh-sdk" / "sessions" / "s1" / "stderr.log").read_text()
+        assert body["node_options"] is None
+        assert json.loads(
+            (tmp_path / "dsh-sdk" / "sessions" / "s1" / "patch.json").read_text()
+        ) == [{"id": "kept"}]
+        assert (
+            "stderr-marker"
+            in (tmp_path / "dsh-sdk" / "sessions" / "s1" / "stderr.log").read_text()
+        )
         with pytest.raises(NotSupportedYet):
             owned.cancel("s1")
         owned.shutdown("s1", ShutdownBudget(response_s=2, eof_s=1))
@@ -294,7 +344,9 @@ def test_classes_do_not_share_a_ceiling(tmp_path):
     work.mkdir()
     try:
         worker = start(owned, "w", work, "prompt")
-        resident = start(owned, "r", work, "prompt", resource_class=ResourceClass.RESIDENT)
+        resident = start(
+            owned, "r", work, "prompt", resource_class=ResourceClass.RESIDENT
+        )
         assert worker.state is ProcessState.READY
         assert resident.state is ProcessState.READY
         with pytest.raises(ProtocolError) as caught:
@@ -311,8 +363,12 @@ def test_idle_resident_is_reclaimed_before_capacity(tmp_path):
     work = tmp_path / "work"
     work.mkdir()
     try:
-        first = start(owned, "old", work, "prompt", resource_class=ResourceClass.RESIDENT)
-        second = start(owned, "new", work, "prompt", resource_class=ResourceClass.RESIDENT)
+        first = start(
+            owned, "old", work, "prompt", resource_class=ResourceClass.RESIDENT
+        )
+        second = start(
+            owned, "new", work, "prompt", resource_class=ResourceClass.RESIDENT
+        )
         assert first.state is ProcessState.ENDED
         assert first.proc.poll() is not None
         assert second.state is ProcessState.READY
@@ -320,14 +376,18 @@ def test_idle_resident_is_reclaimed_before_capacity(tmp_path):
         owned.close()
 
 
-def test_memory_shortfall_refuses_a_worker_without_stopping_a_resident(tmp_path, monkeypatch):
+def test_memory_shortfall_refuses_a_worker_without_stopping_a_resident(
+    tmp_path, monkeypatch
+):
     monkeypatch.setattr(sdk_manager, "free_memory_bytes", lambda: _HEAP)
-    monkeypatch.setattr(proc_tree, "tree_rss_bytes", lambda pid: _HEAP)
+    monkeypatch.setattr(proc_tree, "tree_rss_bytes", lambda pid: _HEAP + 1)
     owned = manager(tmp_path, ceiling=4)
     work = tmp_path / "work"
     work.mkdir()
     try:
-        resident = start(owned, "r", work, "prompt", resource_class=ResourceClass.RESIDENT)
+        resident = start(
+            owned, "r", work, "prompt", resource_class=ResourceClass.RESIDENT
+        )
         with pytest.raises(ProtocolError) as caught:
             start(owned, "w", work, "prompt")
         assert caught.value.code == ErrorCode.CAPACITY
@@ -341,16 +401,20 @@ def test_memory_shortfall_refuses_a_worker_without_stopping_a_resident(tmp_path,
 
 def test_memory_shortfall_reclaims_an_idle_resident(tmp_path, monkeypatch):
     monkeypatch.setattr(sdk_manager, "free_memory_bytes", lambda: _HEAP)
-    monkeypatch.setattr(proc_tree, "tree_rss_bytes", lambda pid: _HEAP)
+    monkeypatch.setattr(proc_tree, "tree_rss_bytes", lambda pid: _HEAP + 1)
     owned = manager(tmp_path, ceiling=4)
     work = tmp_path / "work"
     work.mkdir()
     try:
-        first = start(owned, "old", work, "prompt", resource_class=ResourceClass.RESIDENT)
-        # The first process is the only measured tree, so the next resident does not fit
-        # until that tree is gone. After it stops, the cost falls back to the heap cap,
-        # which equals the patched available memory, so the new resident fits.
-        second = start(owned, "new", work, "prompt", resource_class=ResourceClass.RESIDENT)
+        first = start(
+            owned, "old", work, "prompt", resource_class=ResourceClass.RESIDENT
+        )
+        # The running tree's RSS is larger than available memory, so the next resident
+        # does not fit until that tree is gone. After it stops, nothing is measured and
+        # the cost is the heap cap, which equals available memory, so the new resident fits.
+        second = start(
+            owned, "new", work, "prompt", resource_class=ResourceClass.RESIDENT
+        )
         assert first.state is ProcessState.ENDED
         assert first.proc.poll() is not None
         assert second.state is ProcessState.READY
@@ -358,12 +422,158 @@ def test_memory_shortfall_reclaims_an_idle_resident(tmp_path, monkeypatch):
         owned.close()
 
 
+def test_memory_fits_budgets_one_new_process_from_a_fixed_rss_sample(
+    tmp_path, monkeypatch
+):
+    """Available memory already excludes running trees. One more process costs the largest sample once."""
+    owned = manager(tmp_path)
+    samples = {"value": [400, 300]}
+    free = {"value": 1000}
+    monkeypatch.setattr(owned, "_rss_samples", lambda: list(samples["value"]))
+    monkeypatch.setattr(sdk_manager, "free_memory_bytes", lambda: free["value"])
+    assert owned._memory_fits() is True
+    samples["value"] = [400]
+    free["value"] = 400
+    assert owned._memory_fits() is True
+    free["value"] = 399
+    assert owned._memory_fits() is False
+    samples["value"] = []
+    free["value"] = _HEAP
+    assert owned._memory_fits() is True
+    free["value"] = _HEAP - 1
+    assert owned._memory_fits() is False
+
+
+def test_resident_in_a_turn_is_not_reclaimed(tmp_path):
+    owned = manager(tmp_path, ceiling=1)
+    work = tmp_path / "work"
+    work.mkdir()
+    thread: threading.Thread | None = None
+    try:
+        first = start(
+            owned, "busy", work, "busy", resource_class=ResourceClass.RESIDENT
+        )
+        box: dict[str, BaseException] = {}
+
+        def run() -> None:
+            try:
+                owned.prompt("busy", "hi", timeout=30)
+            except Exception as exc:
+                box["error"] = exc
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while first.state is not ProcessState.RUNNING and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert first.state is ProcessState.RUNNING
+        with pytest.raises(ProtocolError) as caught:
+            start(owned, "next", work, "prompt", resource_class=ResourceClass.RESIDENT)
+        assert caught.value.code == ErrorCode.CAPACITY
+        assert first.state is ProcessState.RUNNING
+        assert first.proc.poll() is None
+    finally:
+        owned.close()
+        if thread is not None:
+            thread.join(timeout=5)
+
+
+def test_turn_is_claimed_under_the_pool_lock(tmp_path, monkeypatch):
+    owned = manager(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    try:
+        process = start(owned, "s", work, "prompt")
+        seen: dict[str, bool] = {}
+        original = process.claim_turn
+
+        def wrapped() -> None:
+            seen["locked"] = owned._lock.locked()
+            original()
+
+        monkeypatch.setattr(process, "claim_turn", wrapped)
+        owned.prompt("s", "hi")
+        assert seen["locked"] is True
+        assert process.state is ProcessState.READY
+    finally:
+        owned.close()
+
+
+def test_heap_cap_is_on_the_node_command_not_in_the_environment(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    real = tmp_path / "lib" / "dsh.js"
+    real.parent.mkdir()
+    real.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    real.chmod(0o755)
+    (bin_dir / "dsh").symlink_to(real)
+    node = bin_dir / "node"
+    node.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    node.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+    monkeypatch.setenv("NODE_OPTIONS", "--require=/tmp/not-this.js")
+    patch = tmp_path / "patch.json"
+    argv = sdk_manager.sdk_command("dsh", patch)
+    assert argv == [
+        str(node),
+        sdk_manager.node_heap_option(),
+        str(real.resolve()),
+        "--profile",
+        "sdk",
+        "--patch",
+        str(patch),
+    ]
+    env = sdk_manager.session_environment(
+        tmp_path / "home", {"NODE_OPTIONS": "--max-old-space-size=999"}
+    )
+    assert "NODE_OPTIONS" not in env
+    assert sdk_manager.node_heap_option() not in env.values()
+
+
+def test_a_dsh_bin_that_is_not_a_node_script_is_refused(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "dsh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
+    node = bin_dir / "node"
+    node.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    node.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+    owned = manager(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    try:
+        with pytest.raises(NodeLaunchRefused) as caught:
+            owned.start(
+                "s", cwd=work, provider="deepseek-official", model="deepseek-flash"
+            )
+        assert caught.value.code == "node_launch_refused"
+        with pytest.raises(ProcessFailed):
+            owned.get("s")
+    finally:
+        owned.close()
+
+
+def test_missing_node_on_the_service_path_is_refused(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "dsh"
+    script.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    with pytest.raises(NodeLaunchRefused, match="node is not on the service PATH"):
+        sdk_manager.sdk_command("dsh", tmp_path / "patch.json")
+
+
 def test_waiting_resident_is_not_reclaimed(tmp_path):
     owned = manager(tmp_path, ceiling=1)
     work = tmp_path / "work"
     work.mkdir()
     try:
-        first = start(owned, "busy", work, "prompt", resource_class=ResourceClass.RESIDENT)
+        first = start(
+            owned, "busy", work, "prompt", resource_class=ResourceClass.RESIDENT
+        )
         owned.set_waiting("busy", True)
         with pytest.raises(ProtocolError) as caught:
             start(owned, "next", work, "prompt", resource_class=ResourceClass.RESIDENT)
@@ -374,7 +584,9 @@ def test_waiting_resident_is_not_reclaimed(tmp_path):
         owned.close()
 
 
-@pytest.mark.parametrize("role", ["manager", "planner", "worker", "reviewer", "explorer", "consult"])
+@pytest.mark.parametrize(
+    "role", ["manager", "planner", "worker", "reviewer", "explorer", "consult"]
+)
 def test_a_real_role_is_refused(tmp_path, role):
     previous = set_capability(SdkCapability(composition_ready=False))
     owned = manager(tmp_path)
@@ -413,8 +625,9 @@ def test_enable_refuses_real_roles_until_stop(tmp_path):
         assert current() is owned
         assert type(ADAPTERS["dsh"]).__name__ == "SdkBoundRuntime"
         with pytest.raises(RoleRefused, match="sdk transport") as caught:
-            ADAPTERS["dsh"].resident_command("dsh", cwd=tmp_path, prompt_file=tmp_path / "missing",
-                                             launch=object())
+            ADAPTERS["dsh"].resident_command(
+                "dsh", cwd=tmp_path, prompt_file=tmp_path / "missing", launch=object()
+            )
         assert caught.value.code == "role_refused"
         with pytest.raises(RoleRefused):
             ADAPTERS["dsh"].hosted_run("dsh")
@@ -427,44 +640,92 @@ def test_enable_refuses_real_roles_until_stop(tmp_path):
 
 
 def _write_record(records: Path, pid: int, started: str, server_pid: int) -> None:
-    (records / f"{pid}.json").write_text(json.dumps({
-        "pid": pid, "started": started, "server_pid": server_pid, "server_started": "not-this-server",
-    }) + "\n", encoding="utf-8")
+    (records / f"{pid}.json").write_text(
+        json.dumps(
+            {
+                "pid": pid,
+                "started": started,
+                "server_pid": server_pid,
+                "server_started": "not-this-server",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
 
 def test_serve_sdk_does_not_start_the_runner(tmp_path, monkeypatch):
     calls = []
-    monkeypatch.setattr(dsh_runner, "enable", lambda root: calls.append(("runner", root)) or None)
+    monkeypatch.setattr(
+        dsh_runner, "enable", lambda root: calls.append(("runner", root)) or None
+    )
 
     async def owned(**kwargs):
         calls.append(("owned", type(ADAPTERS["dsh"]).__name__, current() is not None))
         raise serve.StartupCheckFailed("fixture stop")
 
     monkeypatch.setattr(serve, "_run_agent_system_owned", owned)
-    config = ops.OpsConfig(runtime_root=tmp_path, path=tmp_path / ops.FILE, pi_runtime="cli", dsh_runtime="sdk")
+    config = ops.OpsConfig(
+        runtime_root=tmp_path,
+        path=tmp_path / ops.FILE,
+        pi_runtime="cli",
+        dsh_runtime="sdk",
+    )
     with pytest.raises(serve.StartupCheckFailed, match="fixture stop"):
         import asyncio
-        asyncio.run(serve._run_agent_system(ops=config, runtime_root=tmp_path, work_dir=tmp_path))
+
+        asyncio.run(
+            serve._run_agent_system(
+                ops=config, runtime_root=tmp_path, work_dir=tmp_path
+            )
+        )
     assert calls == [("owned", "SdkBoundRuntime", True)]
     assert current() is None
     assert type(ADAPTERS["dsh"]) is dsh.DshRuntime
 
 
-@pytest.mark.skipif(os.environ.get("LOOPER_DSH_SDK_SMOKE") != "1", reason="opt-in real dsh smoke")
+@pytest.mark.skipif(
+    os.environ.get("LOOPER_DSH_SDK_SMOKE") != "1", reason="opt-in real dsh smoke"
+)
 def test_real_dsh_smoke(tmp_path):
     url = os.environ.get("LOOPER_DSH_SDK_FAKE_URL")
-    if not url or subprocess.call(["dsh", "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
+    if (
+        not url
+        or subprocess.call(
+            ["dsh", "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        != 0
+    ):
         pytest.skip("real dsh smoke needs dsh and a fake endpoint URL")
     owned = manager(tmp_path, ceiling=1)
     work = tmp_path / "work"
     work.mkdir()
     try:
-        owned.start(
-            "smoke", cwd=work, provider="deepseek-official", model="deepseek-flash", effort="high",
-            patch=[{"id": "llm-deepseek", "config": {"baseURL": url, "apiKeyEnv": "DEEPSEEK_API_KEY",
-                                                     "models": [{"id": "deepseek-flash"}]}}],
-            env={"DEEPSEEK_API_KEY": "synthetic-key"}, initialize_timeout=20,
+        process = owned.start(
+            "smoke",
+            cwd=work,
+            provider="deepseek-official",
+            model="deepseek-flash",
+            effort="high",
+            patch=[
+                {
+                    "id": "llm-deepseek",
+                    "config": {
+                        "baseURL": url,
+                        "apiKeyEnv": "DEEPSEEK_API_KEY",
+                        "models": [{"id": "deepseek-flash"}],
+                    },
+                }
+            ],
+            env={"DEEPSEEK_API_KEY": "synthetic-key"},
+            initialize_timeout=20,
         )
+        assert process.argv[1] == sdk_manager.node_heap_option()
+        command_line = subprocess.check_output(
+            ["ps", "-p", str(process.pid), "-o", "command="],
+            text=True,
+        )
+        assert sdk_manager.node_heap_option() in command_line
         answer = owned.prompt("smoke", "hi", timeout=30)
         assert answer.text
     finally:

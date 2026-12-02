@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import threading
 from collections.abc import Mapping, Sequence
@@ -26,39 +27,71 @@ from typing import Any
 from .... import child_env
 from ... import proc_tree
 from ..runner.protocol import ErrorCode, ProtocolError
-from .errors import ProcessFailed, SessionExists
+from .errors import NodeLaunchRefused, ProcessFailed, SessionExists
 from .hooks import SdkHooks
-from .process import ProcessState, PromptAnswer, ResourceClass, SdkProcess, ShutdownBudget
+from .process import (
+    ProcessState,
+    PromptAnswer,
+    ResourceClass,
+    SdkProcess,
+    ShutdownBudget,
+)
 
 logger = logging.getLogger(__name__)
 
-# V8 old-space cap passed to the sdk process through NODE_OPTIONS. It is also the
-# cost of one new process until a running tree has a measured RSS. It is a cap,
-# not a stand-in for the old 250 MB resident-size constant.
+# V8 old-space cap placed on the sdk process's own node command line. It is also
+# the cost of one new process until a running tree has a measured RSS. It is a cap,
+# not a stand-in for the old 250 MB resident-size constant. It is never put in the
+# process environment: a shell that process starts would otherwise pass it to every
+# node it runs.
 MAX_OLD_SPACE_MIB = 256
 HEAP_CAP_BYTES = MAX_OLD_SPACE_MIB * 1024 * 1024
 # Bytes kept back from the available-memory reading before another process starts.
 MEMORY_RESERVE_BYTES = 256 * 1024 * 1024
 _MAX_SLOTS = 8
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
-_LIVE = frozenset({
-    ProcessState.STARTING, ProcessState.READY, ProcessState.RUNNING, ProcessState.STOPPING,
-})
+_LIVE = frozenset(
+    {
+        ProcessState.STARTING,
+        ProcessState.READY,
+        ProcessState.RUNNING,
+        ProcessState.STOPPING,
+    }
+)
 # inherited() may carry another runtime's credentials. This process gets a private home instead,
 # and those credentials are not part of a DSH session unless the caller passes them in ``env``.
-_DROPPED = frozenset({
-    "HOME", "TMPDIR", "TMP", "TEMP",
-    "DSH_HOME", "DSH_AGENTS_HOME",
-    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
-    "XDG_CONFIG_DIRS", "XDG_DATA_DIRS",
-    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
-    "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "GROK_AUTH",
-})
+_DROPPED = frozenset(
+    {
+        "HOME",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "DSH_HOME",
+        "DSH_AGENTS_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_DIRS",
+        "XDG_DATA_DIRS",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CODEX_API_KEY",
+        "CODEX_ACCESS_TOKEN",
+        "XAI_API_KEY",
+        "GROK_CODE_XAI_API_KEY",
+        "GROK_AUTH",
+    }
+)
 
 _current: SessionManager | None = None
 
 
-def default_ceiling(free_bytes: int | None = None, *, cost_bytes: int | None = None) -> int:
+def default_ceiling(
+    free_bytes: int | None = None, *, cost_bytes: int | None = None
+) -> int:
     """``min(8, free_bytes / cost)``. ``cost`` is measured tree RSS, or the heap cap.
 
     ``free_bytes`` is memory available to a new process, after the reserve.
@@ -79,7 +112,7 @@ def default_ceiling(free_bytes: int | None = None, *, cost_bytes: int | None = N
 
 
 def node_heap_option() -> str:
-    """The V8 flag the sdk process receives in ``NODE_OPTIONS``."""
+    """The V8 flag placed before the dsh entry on the node command line."""
     return f"--max-old-space-size={MAX_OLD_SPACE_MIB}"
 
 
@@ -109,7 +142,11 @@ def _gross_available_bytes() -> int:
     meminfo = Path("/proc/meminfo")
     if meminfo.is_file():
         return _linux_available_bytes(meminfo.read_text(encoding="utf-8"))
-    page_size = int(subprocess.check_output(["sysctl", "-n", "hw.pagesize"], text=True, timeout=2).strip())
+    page_size = int(
+        subprocess.check_output(
+            ["sysctl", "-n", "hw.pagesize"], text=True, timeout=2
+        ).strip()
+    )
     text = subprocess.check_output(["vm_stat"], text=True, timeout=2)
     return _macos_available_bytes(text, page_size)
 
@@ -146,8 +183,11 @@ def current() -> SessionManager | None:
 
 
 def enable(
-    runtime_root: Path, *, ceiling: int | None = None,
-    ceilings: Mapping[str, int] | None = None, executable: str = "dsh",
+    runtime_root: Path,
+    *,
+    ceiling: int | None = None,
+    ceilings: Mapping[str, int] | None = None,
+    executable: str = "dsh",
 ) -> SessionManager:
     """Sweep recorded processes, then keep the manager as this process's DSH sdk transport.
 
@@ -156,35 +196,105 @@ def enable(
     sdk transport cannot fall through to them.
     """
     global _current
-    manager = SessionManager(runtime_root, ceiling=ceiling, ceilings=ceilings, executable=executable)
+    manager = SessionManager(
+        runtime_root, ceiling=ceiling, ceilings=ceilings, executable=executable
+    )
     manager.reap_orphans()
     manager.bind_adapter()
     _current = manager
     return manager
 
 
-def session_environment(home: Path, extra: Mapping[str, str] | None = None) -> dict[str, str]:
-    """A child's environment: inherited names, minus other runtimes' credentials, plus this session's home."""
-    base = {key: value for key, value in child_env.inherited().items() if key not in _DROPPED}
-    private = _private_paths(home)
-    # Replaces any caller NODE_OPTIONS. The cap is the only Node flag this process gets.
-    private["NODE_OPTIONS"] = node_heap_option()
-    return {**base, **dict(extra or {}), **private}
+def session_environment(
+    home: Path, extra: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """A child's environment: inherited names, minus other runtimes' credentials, plus this session's home.
+
+    ``NODE_OPTIONS`` is removed. The heap cap is on this process's node command
+    line, so a shell it starts does not pass the cap to every node it runs.
+    """
+    base = {
+        key: value
+        for key, value in child_env.inherited().items()
+        if key not in _DROPPED
+    }
+    merged = {**base, **dict(extra or {}), **_private_paths(home)}
+    merged.pop("NODE_OPTIONS", None)
+    return merged
 
 
 def patch_for_launch(launch: Any, cwd: str | Path) -> list[dict[str, Any]]:
     """The patch the CLI path already builds. This layer does not invent a second one."""
     from ..dsh import _launch_patch
+
     return _launch_patch(launch, cwd)
 
 
 def sdk_command(executable: str, patch_file: Path) -> list[str]:
-    """``dsh --profile sdk --patch <file>``.
+    """``node --max-old-space-size=256 <dsh entry> --profile sdk --patch <file>``.
 
-    The heap cap is not an argv flag. ``session_environment`` puts
-    ``--max-old-space-size`` in ``NODE_OPTIONS``, which Node reads for this process.
+    ``node`` is resolved from the service PATH, the only PATH the sdk composition
+    allows. The dsh entry is the real path of ``executable``. A dsh executable
+    that is not a Node script is refused. The cap is not put in the environment.
     """
-    return [executable, "--profile", "sdk", "--patch", str(patch_file)]
+    node, entry = _node_launch(executable)
+    return [
+        node,
+        node_heap_option(),
+        entry,
+        "--profile",
+        "sdk",
+        "--patch",
+        str(patch_file),
+    ]
+
+
+def _service_path() -> str:
+    """The service PATH. A settings PATH is not consulted, matching the sdk composition."""
+    return child_env.inherited().get("PATH") or os.defpath
+
+
+def _node_launch(executable: str) -> tuple[str, str]:
+    path = _service_path()
+    node = shutil.which("node", path=path)
+    if not node:
+        raise NodeLaunchRefused("node is not on the service PATH")
+    entry = _resolve_on_path(executable, path)
+    if not _is_node_script(entry):
+        raise NodeLaunchRefused("the dsh executable is not a Node script")
+    return node, str(entry)
+
+
+def _resolve_on_path(executable: str, path: str) -> Path:
+    if os.path.isabs(executable):
+        candidate = Path(executable)
+    else:
+        found = shutil.which(executable, path=path)
+        if not found:
+            raise NodeLaunchRefused(f"{executable} is not on the service PATH")
+        candidate = Path(found)
+    try:
+        return candidate.resolve(strict=True)
+    except OSError as exc:
+        raise NodeLaunchRefused("the dsh executable is not a Node script") from exc
+
+
+def _is_node_script(path: Path) -> bool:
+    """True when ``path`` starts with a Node shebang (``node`` or ``env node``)."""
+    try:
+        with path.open("rb") as handle:
+            first = handle.readline(512)
+    except OSError:
+        return False
+    if not first.startswith(b"#!"):
+        return False
+    tokens = first.decode("utf-8", "replace").strip()[2:].split()
+    if not tokens:
+        return False
+    if Path(tokens[0]).name == "env":
+        arguments = [item for item in tokens[1:] if not item.startswith("-")]
+        return bool(arguments) and Path(arguments[0]).name == "node"
+    return Path(tokens[0]).name == "node"
 
 
 def _private_paths(home: Path) -> dict[str, str]:
@@ -206,7 +316,9 @@ def _private_paths(home: Path) -> dict[str, str]:
 
 def _check_session_id(session_id: str) -> str:
     if not isinstance(session_id, str) or _SESSION_ID.fullmatch(session_id) is None:
-        raise ProcessFailed("session id must be 1 to 80 letters, digits, dots, underscores or hyphens")
+        raise ProcessFailed(
+            "session id must be 1 to 80 letters, digits, dots, underscores or hyphens"
+        )
     return session_id
 
 
@@ -214,8 +326,12 @@ class SessionManager:
     """The sessions this process owns. Startup sweeps records left by a previous one."""
 
     def __init__(
-        self, runtime_root: Path, *, ceiling: int | None = None,
-        ceilings: Mapping[str, int] | None = None, executable: str = "dsh",
+        self,
+        runtime_root: Path,
+        *,
+        ceiling: int | None = None,
+        ceilings: Mapping[str, int] | None = None,
+        executable: str = "dsh",
     ) -> None:
         self.runtime_root = Path(runtime_root)
         self.executable = executable
@@ -253,6 +369,7 @@ class SessionManager:
         left for that server. Nothing is selected by executable name.
         """
         from . import lifecycle
+
         lifecycle.sweep(self.runtime_root)
 
     def start(
@@ -278,6 +395,7 @@ class SessionManager:
         """
         if role is not None:
             from .runtime import RoleRefused, real_role_allowed
+
             if not real_role_allowed():
                 raise RoleRefused(role)
         if not isinstance(resource_class, ResourceClass):
@@ -298,7 +416,11 @@ class SessionManager:
             rows = self.hooks.read_only.apply(rows)
             patch_path = directory / "patch.json"
             _write_private(patch_path, json.dumps(rows, separators=(",", ":")))
-            argv = list(command) if command is not None else sdk_command(self.executable, patch_path)
+            argv = (
+                list(command)
+                if command is not None
+                else sdk_command(self.executable, patch_path)
+            )
             process = SdkProcess(
                 session_id=session_id,
                 argv=argv,
@@ -321,16 +443,29 @@ class SessionManager:
             try:
                 process.close()
             except Exception:
-                logger.info("dsh sdk session %s did not close after a failed handshake", session_id)
+                logger.info(
+                    "dsh sdk session %s did not close after a failed handshake",
+                    session_id,
+                )
             raise
         return process
 
-    def prompt(self, session_id: str, text: str, *, timeout: float = 30.0) -> PromptAnswer:
-        """One plain prompt. A second prompt while the turn is running is refused, not steered."""
+    def prompt(
+        self, session_id: str, text: str, *, timeout: float = 30.0
+    ) -> PromptAnswer:
+        """One plain prompt. A second prompt while the turn is running is refused, not steered.
+
+        The turn is claimed under the pool lock before the request is sent, the
+        same lock that selects an idle resident. A resident in a turn is not idle.
+        """
         session_id = _check_session_id(session_id)
-        process = self.get(session_id)
         self.hooks.admission.before_prompt(session_id, text)
-        return process.prompt(text, timeout=timeout)
+        with self._lock:
+            process = self._sessions.get(session_id)
+            if not isinstance(process, SdkProcess):
+                raise ProcessFailed(f"no sdk session {session_id}")
+            process.claim_turn()
+        return process.prompt(text, timeout=timeout, claimed=True)
 
     def set_waiting(self, session_id: str, waiting: bool) -> None:
         """A resident waiting on other work is not idle and is not reclaimed."""
@@ -357,6 +492,7 @@ class SessionManager:
         if self._bound:
             return
         from .runtime import install
+
         self._previous_adapter = install()
         self._bound = True
 
@@ -379,6 +515,7 @@ class SessionManager:
                 logger.info("dsh sdk session %s did not close", process.session_id)
         if self._bound:
             from .runtime import restore
+
             restore(self._previous_adapter)
             self._bound = False
         if _current is self:
@@ -399,8 +536,13 @@ class SessionManager:
                 with self._lock:
                     existing = self._sessions.get(session_id)
                     if existing is not None and existing.state in _LIVE:
-                        raise SessionExists(f"session {session_id} already has a process")
-                    slot_free = self._live_count(resource_class) < self._ceilings[resource_class]
+                        raise SessionExists(
+                            f"session {session_id} already has a process"
+                        )
+                    slot_free = (
+                        self._live_count(resource_class)
+                        < self._ceilings[resource_class]
+                    )
                     if slot_free and fits:
                         if isinstance(existing, SdkProcess):
                             retiring = existing
@@ -411,6 +553,8 @@ class SessionManager:
                         if slot_free:
                             raise self._memory_capacity()
                         raise self._capacity(resource_class)
+                    # This lock is the one ``prompt`` holds while it claims the turn,
+                    # so the ready check and the claim cannot interleave.
                     self._sessions.pop(victim.session_id, None)
                 victims.append(victim)
                 _stop_quiet(victim)
@@ -423,38 +567,44 @@ class SessionManager:
     def _memory_fits(self) -> bool:
         """True when one more process of the measured cost fits.
 
+        Available memory already excludes the RSS of running processes. The
+        samples only estimate the next process. They are not added again.
         An unreadable memory reading does not refuse the start.
         """
         try:
             usable = free_memory_bytes()
         except OSError:
             return True
-        samples = self._rss_samples()
-        cost = process_cost(samples)
+        cost = process_cost(self._rss_samples())
         if cost <= 0:
             return True
-        return sum(samples) + cost <= usable
+        return cost <= usable
 
     def _rss_samples(self) -> list[int]:
         with self._lock:
             processes = [
-                item for item in self._sessions.values()
-                if isinstance(item, SdkProcess) and item.state in _LIVE and item.proc.poll() is None
+                item
+                for item in self._sessions.values()
+                if isinstance(item, SdkProcess)
+                and item.state in _LIVE
+                and item.proc.poll() is None
             ]
         return [proc_tree.tree_rss_bytes(process.pid) for process in processes]
 
     def _live_count(self, resource_class: ResourceClass) -> int:
         return sum(
-            1 for item in self._sessions.values()
+            1
+            for item in self._sessions.values()
             if item.state in _LIVE and item.resource_class is resource_class
         )
 
     def _oldest_idle(self, resource_class: ResourceClass) -> SdkProcess | None:
-        """The oldest resident in this class with no turn and not waiting. Other classes have none."""
+        """The oldest ready resident in this class that is not waiting. A turn in progress is not idle."""
         if resource_class is not ResourceClass.RESIDENT:
             return None
         idle = [
-            item for item in self._sessions.values()
+            item
+            for item in self._sessions.values()
             if isinstance(item, SdkProcess)
             and item.resource_class is ResourceClass.RESIDENT
             and item.state is ProcessState.READY
@@ -484,7 +634,10 @@ class SessionManager:
     def _drop(self, session_id: str) -> None:
         with self._lock:
             current_process = self._sessions.get(session_id)
-            if isinstance(current_process, SdkProcess) and current_process.state in _LIVE:
+            if (
+                isinstance(current_process, SdkProcess)
+                and current_process.state in _LIVE
+            ):
                 return
             self._sessions.pop(session_id, None)
 
@@ -508,11 +661,16 @@ def _stop_quiet(process: SdkProcess) -> None:
     try:
         process.shutdown(ShutdownBudget(response_s=2.0, eof_s=1.0))
     except Exception:
-        logger.info("dsh sdk session %s did not stop while freeing a slot", process.session_id)
+        logger.info(
+            "dsh sdk session %s did not stop while freeing a slot", process.session_id
+        )
         try:
             process.close()
         except Exception:
-            logger.info("dsh sdk session %s did not close while freeing a slot", process.session_id)
+            logger.info(
+                "dsh sdk session %s did not close while freeing a slot",
+                process.session_id,
+            )
 
 
 def _private_tree(path: Path) -> None:
@@ -525,5 +683,3 @@ def _write_private(path: Path, text: str) -> None:
     temporary.write_text(text, encoding="utf-8")
     os.chmod(temporary, 0o600)
     os.replace(temporary, path)
-
-

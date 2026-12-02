@@ -52,12 +52,17 @@ def main() -> None:
     parser.add_argument("--log")
     args, _rest = parser.parse_known_args()
     if args.report:
-        Path(args.report).write_text(json.dumps({
-            "home": os.environ.get("HOME"),
-            "cwd": os.getcwd(),
-            "has_api_key": "DEEPSEEK_API_KEY" in os.environ,
-            "node_options": os.environ.get("NODE_OPTIONS"),
-        }), encoding="utf-8")
+        Path(args.report).write_text(
+            json.dumps(
+                {
+                    "home": os.environ.get("HOME"),
+                    "cwd": os.getcwd(),
+                    "has_api_key": "DEEPSEEK_API_KEY" in os.environ,
+                    "node_options": os.environ.get("NODE_OPTIONS"),
+                }
+            ),
+            encoding="utf-8",
+        )
     sys.stderr.write("stderr-marker\n")
     sys.stderr.flush()
     if args.mode == "hang":
@@ -76,33 +81,71 @@ def main() -> None:
             return
         method = frame.get("method")
         if method == "initialize" and args.mode == "reverse":
-            send({"jsonrpc": "2.0", "id": "host-1", "method": "approval/request",
-                  "params": {"sessionId": "s", "toolName": "bash"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "host-1",
+                    "method": "approval/request",
+                    "params": {"sessionId": "s", "toolName": "bash"},
+                }
+            )
             reply = read_frame()
             log(args.log, json.dumps(reply))
         if method == "initialize":
-            result(frame, {"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "0.0.1"}})
+            result(
+                frame,
+                {
+                    "serverInfo": {
+                        "name": "deepseek-harness-sdk-runtime",
+                        "version": "0.0.1",
+                    }
+                },
+            )
             continue
         if method == "session/prompt":
             if args.mode == "crash":
                 os._exit(1)
             session_id = frame.get("params", {}).get("sessionId")
             result(frame, {"messageId": "m1"})
-            send({"jsonrpc": "2.0", "method": "session.event", "params": {
-                "sessionId": session_id,
-                "event": {"type": "assistant/message", "message": {
-                    "role": "assistant", "content": [{"type": "text", "text": "pong"}],
-                }},
-            }})
-            send({"jsonrpc": "2.0", "method": "session.status",
-                  "params": {"sessionId": session_id, "status": "idle"}})
+            if args.mode == "busy":
+                hold()
+                return
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session.event",
+                    "params": {
+                        "sessionId": session_id,
+                        "event": {
+                            "type": "assistant/message",
+                            "message": {
+                                "role": "assistant",
+                                "content": [{"type": "text", "text": "pong"}],
+                            },
+                        },
+                    },
+                }
+            )
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session.status",
+                    "params": {"sessionId": session_id, "status": "idle"},
+                }
+            )
             continue
         if method == "shutdown":
             log(args.log, "shutdown")
             result(frame, {})
             continue
         if "id" in frame:
-            send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32601, "message": "method not found"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "error": {"code": -32601, "message": "method not found"},
+                }
+            )
 
 
 if __name__ == "__main__":

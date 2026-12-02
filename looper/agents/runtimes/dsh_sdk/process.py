@@ -131,12 +131,16 @@ class SdkProcess:
             lifecycle.remember(runtime_root, self.pid)
         except Exception:
             try:
-                lifecycle.end_tree(self.proc, label=f"dsh sdk {session_id} record failed")
+                lifecycle.end_tree(
+                    self.proc, label=f"dsh sdk {session_id} record failed"
+                )
             finally:
                 self._close_stderr()
             raise
         assert self.proc.stdout is not None
-        self._reader = threading.Thread(target=self._read, name=f"dsh-sdk-{session_id}", daemon=True)
+        self._reader = threading.Thread(
+            target=self._read, name=f"dsh-sdk-{session_id}", daemon=True
+        )
         self._reader.start()
         logger.info("dsh sdk session %s starting pid=%s", session_id, self.pid)
 
@@ -157,8 +161,12 @@ class SdkProcess:
 
     def _set_state(self, state: ProcessState) -> None:
         with self._lock:
-            if self._state in (ProcessState.ENDED, ProcessState.FAILED) and state not in (
-                ProcessState.ENDED, ProcessState.FAILED,
+            if self._state in (
+                ProcessState.ENDED,
+                ProcessState.FAILED,
+            ) and state not in (
+                ProcessState.ENDED,
+                ProcessState.FAILED,
             ):
                 return
             self._state = state
@@ -167,42 +175,81 @@ class SdkProcess:
     def initialize(self, params: Mapping[str, Any], *, timeout: float) -> ServerInfo:
         result = self.request("initialize", params, timeout=timeout)
         info = result.get("serverInfo") if isinstance(result, dict) else None
-        if (not isinstance(info, dict) or not isinstance(info.get("name"), str)
-                or not isinstance(info.get("version"), str) or not info["name"] or not info["version"]):
+        if (
+            not isinstance(info, dict)
+            or not isinstance(info.get("name"), str)
+            or not isinstance(info.get("version"), str)
+            or not info["name"]
+            or not info["version"]
+        ):
             self.fail(ProtocolViolation("initialize result has no serverInfo"))
             raise self.error  # type: ignore[misc]
         self.server_info = ServerInfo(info["name"], info["version"])
         self._set_state(ProcessState.READY)
         return self.server_info
 
-    def prompt(self, text: str, *, timeout: float) -> PromptAnswer:
-        if self.state is not ProcessState.READY:
-            raise SdkError(f"session {self.session_id} is {self.state.value}, not ready")
-        self._set_state(ProcessState.RUNNING)
+    def claim_turn(self) -> None:
+        """Move ``ready`` to ``running``.
+
+        The session manager calls this while it holds the pool lock, so an idle
+        scan cannot observe ``ready`` and then stop a turn that has started.
+        """
+        with self._lock:
+            if self._state is not ProcessState.READY:
+                raise SdkError(
+                    f"session {self.session_id} is {self._state.value}, not ready"
+                )
+            self._state = ProcessState.RUNNING
+        logger.info(
+            "dsh sdk session %s %s", self.session_id, ProcessState.RUNNING.value
+        )
+
+    def prompt(
+        self, text: str, *, timeout: float, claimed: bool = False
+    ) -> PromptAnswer:
+        if not claimed:
+            self.claim_turn()
+        elif self.state is not ProcessState.RUNNING:
+            raise SdkError(
+                f"session {self.session_id} is {self.state.value}, not ready"
+            )
         try:
             result = self.request(
                 "session/prompt",
-                {"sessionId": self.session_id, "contentBlocks": [{"type": "text", "text": text}]},
+                {
+                    "sessionId": self.session_id,
+                    "contentBlocks": [{"type": "text", "text": text}],
+                },
                 timeout=timeout,
             )
         except Exception:
             self.fail(self.error or ProcessFailed("prompt was not accepted"))
             raise
-        if not isinstance(result, dict) or not isinstance(result.get("messageId"), str) or not result["messageId"]:
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("messageId"), str)
+            or not result["messageId"]
+        ):
             self.fail(ProtocolViolation("session/prompt result has no messageId"))
             raise self.error  # type: ignore[misc]
         answer = self._wait_until_idle(timeout=timeout)
         self._set_state(ProcessState.READY)
         return PromptAnswer(result["messageId"], answer)
 
-    def request(self, method: str, params: Mapping[str, Any] | None = None, *, timeout: float) -> Any:
+    def request(
+        self, method: str, params: Mapping[str, Any] | None = None, *, timeout: float
+    ) -> Any:
         self._raise_if_failed()
         with self._lock:
             request_id = self._next_id
             self._next_id += 1
             waiter: queue.Queue[Any] = queue.Queue(maxsize=1)
             self._pending[request_id] = waiter
-        frame: dict[str, Any] = {"jsonrpc": protocol.JSONRPC, "id": request_id, "method": method}
+        frame: dict[str, Any] = {
+            "jsonrpc": protocol.JSONRPC,
+            "id": request_id,
+            "method": method,
+        }
         if params is not None:
             frame["params"] = dict(params)
         try:
@@ -223,15 +270,23 @@ class SdkProcess:
         if not isinstance(item, dict):
             raise ProtocolViolation(f"{method} response is not an object")
         if "error" in item:
-            payload = item["error"] if isinstance(item["error"], dict) else {"message": str(item["error"])}
+            payload = (
+                item["error"]
+                if isinstance(item["error"], dict)
+                else {"message": str(item["error"])}
+            )
             from .errors import SdkError as _Sdk
+
             raise _Sdk(str(payload.get("message") or "rpc error"))
         return item.get("result")
 
     def shutdown(self, budget: ShutdownBudget | None = None) -> None:
         """``shutdown``, then stdin EOF, then the process tree (SIGTERM, then SIGKILL after three seconds)."""
         budget = budget or ShutdownBudget()
-        if self.state in (ProcessState.ENDED, ProcessState.FAILED) and self.proc.poll() is not None:
+        if (
+            self.state in (ProcessState.ENDED, ProcessState.FAILED)
+            and self.proc.poll() is not None
+        ):
             lifecycle.end_tree(self.proc, label=f"dsh sdk {self.session_id}")
             return
         self._shutting_down = True
@@ -239,27 +294,36 @@ class SdkProcess:
         try:
             self.request("shutdown", None, timeout=budget.response_s)
         except Exception:
-            logger.info("dsh sdk session %s shutdown request did not complete", self.session_id)
+            logger.info(
+                "dsh sdk session %s shutdown request did not complete", self.session_id
+            )
         self._close_stdin()
         try:
             self.proc.wait(timeout=budget.eof_s)
         except subprocess.TimeoutExpired:
             lifecycle.end_tree(self.proc, label=f"dsh sdk {self.session_id}")
-        self._set_state(ProcessState.ENDED if self.error is None else ProcessState.FAILED)
+        self._set_state(
+            ProcessState.ENDED if self.error is None else ProcessState.FAILED
+        )
         lifecycle.end_tree(self.proc, label=f"dsh sdk {self.session_id}")
         self._join_reader()
 
     def fail(self, exc: BaseException) -> None:
         """Record ``exc`` and end the process tree. Idempotent."""
         with self._lock:
-            already = self.error is not None or self._state in (ProcessState.FAILED, ProcessState.ENDED)
+            already = self.error is not None or self._state in (
+                ProcessState.FAILED,
+                ProcessState.ENDED,
+            )
             if self.error is None:
                 self.error = exc
             self._state = ProcessState.FAILED
             waiters = list(self._pending.values())
             self._pending.clear()
         if not already:
-            logger.info("dsh sdk session %s failed: %s", self.session_id, type(exc).__name__)
+            logger.info(
+                "dsh sdk session %s failed: %s", self.session_id, type(exc).__name__
+            )
         for waiter in waiters:
             waiter.put(exc)
         self._close_stdin()
@@ -286,17 +350,27 @@ class SdkProcess:
                 note = self._notes.get(timeout=min(0.05, max(0.0, remaining)))
             except queue.Empty:
                 if self.proc.poll() is not None:
-                    self.fail(ProcessFailed(f"process exited {self.proc.returncode} during the turn"))
+                    self.fail(
+                        ProcessFailed(
+                            f"process exited {self.proc.returncode} during the turn"
+                        )
+                    )
                     raise self.error  # type: ignore[misc]
                 continue
             if note.get("method") == "session.event":
                 params = note.get("params")
-                if isinstance(params, dict) and params.get("sessionId") in (None, self.session_id):
+                if isinstance(params, dict) and params.get("sessionId") in (
+                    None,
+                    self.session_id,
+                ):
                     parts.append(protocol.assistant_text(params.get("event")))
             if note.get("method") == "session.status":
                 params = note.get("params")
-                if (isinstance(params, dict) and params.get("status") == "idle"
-                        and params.get("sessionId") == self.session_id):
+                if (
+                    isinstance(params, dict)
+                    and params.get("status") == "idle"
+                    and params.get("sessionId") == self.session_id
+                ):
                     return "".join(parts)
         self.fail(SdkError("prompt timed out before the session was idle"))
         raise self.error  # type: ignore[misc]
@@ -313,8 +387,15 @@ class SdkProcess:
                     return
                 self._dispatch(frame)
         finally:
-            if not self._shutting_down and self.error is None and self.state not in (
-                ProcessState.ENDED, ProcessState.FAILED, ProcessState.STOPPING,
+            if (
+                not self._shutting_down
+                and self.error is None
+                and self.state
+                not in (
+                    ProcessState.ENDED,
+                    ProcessState.FAILED,
+                    ProcessState.STOPPING,
+                )
             ):
                 code = self.proc.poll()
                 self.fail(ProcessFailed(f"stdout closed (exit {code})"))
@@ -324,15 +405,23 @@ class SdkProcess:
         if kind == "request":
             # No host handler is registered. Every server request is the same error.
             method = frame.get("method")
-            logger.warning("dsh sdk session %s has no host handler for %s", self.session_id, method)
+            logger.warning(
+                "dsh sdk session %s has no host handler for %s", self.session_id, method
+            )
             try:
-                self._send({
-                    "jsonrpc": protocol.JSONRPC,
-                    "id": frame.get("id"),
-                    "error": protocol.METHOD_NOT_FOUND,
-                })
+                self._send(
+                    {
+                        "jsonrpc": protocol.JSONRPC,
+                        "id": frame.get("id"),
+                        "error": protocol.METHOD_NOT_FOUND,
+                    }
+                )
             except Exception as exc:
-                self.fail(exc if isinstance(exc, SdkError) else ProcessFailed("could not answer a server request"))
+                self.fail(
+                    exc
+                    if isinstance(exc, SdkError)
+                    else ProcessFailed("could not answer a server request")
+                )
             return
         if kind == "response":
             with self._lock:
@@ -375,5 +464,9 @@ class SdkProcess:
 
     def _join_reader(self) -> None:
         reader = self._reader
-        if reader is not None and reader.is_alive() and reader is not threading.current_thread():
+        if (
+            reader is not None
+            and reader.is_alive()
+            and reader is not threading.current_thread()
+        ):
             reader.join(timeout=1.0)

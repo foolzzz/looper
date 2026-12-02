@@ -31,3 +31,13 @@ class SessionExists(SdkError):
     """This manager already has a live process for that session id."""
 
     code = "session_exists"
+
+
+class NodeLaunchRefused(SdkError):
+    """The sdk process cannot take the heap cap on its node command line.
+
+    Raised when ``node`` is not on the service PATH, or the dsh executable is
+    not a Node script. The transport does not put the cap in the environment.
+    """
+
+    code = "node_launch_refused"
