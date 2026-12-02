@@ -2900,6 +2900,21 @@ Manager tools.
   the pool grows on demand to four runners per kind (128 slots), then returns `CAPACITY`. Records store
   `looper-runner` Descriptors of kind `dsh`, rather than DSH CLI commands.
 
+  `[runtimes] dsh = "sdk"` is a separate path, off unless the ops file says so.
+  It does not replace the runner or the CLI, and it does not run profiles on
+  either of them. While it is selected, one `dsh --profile sdk` process is
+  started per session, with its own working directory and home, and answers a
+  plain prompt over newline-delimited JSON-RPC. The concurrency ceiling is
+  `min(8, free memory / 250 MB)`; a process that has ended or failed does not
+  hold a slot. A stdout line that is not a JSON-RPC frame ends that process
+  with `protocol_violation`. A request the server sends is answered with a
+  typed "not supported yet" error. Shutdown sends `shutdown`, closes stdin,
+  then SIGTERM, and SIGKILL only after that wait. A message sent while a turn
+  is running is a follow-up for the next turn, not an in-trace steer. Platform
+  tools, admission, the read-only guard, plugins and cancel have no behaviour
+  on this path yet. Selecting `"sdk"` does not start the Node runner, and a
+  runner failure still does not fall back to the CLI.
+
   Manager, Workers and Reviewers have `read`, `glob`, `grep`, `write`, `edit`
   and `bash`; Planner and consults have only `read`, `glob` and `grep` with
   a read-only guard. Exact `looper_*` platform tools are registered in-process

@@ -583,7 +583,13 @@ Pi 1.3.0 配 loopback provider 的定向测试已覆盖每会话 ModelRuntime/ke
 - **引导进入模型的信号：** `steer_applied` 对应含 steer 消息的模型 HTTP 请求实际发送，留在原 trace；尚未发送就结束的消息标为 dropped，fork seed 不继承它。
 - **仍开放：** 完整 composition 的长期内存与容量数字、进程级 exit hook 的长期影响、RC 后接口变化。版本门禁保持精确匹配，短时专项通过不代替这些结论。
 
-全角色默认走 SDK runner，显式 `[runtimes] dsh = "cli"` 是退路，启动读取一次。runner 池每成员 32 会话、按需最多 4 个成员（128 个槽位），满池后 `CAPACITY`。首个或后续池成员起不来（Node 不受支持，须 22.19+；`@deepseek-ai/dsh` 不是 0.2.1-rc.2；可执行文件缺失），包括服务启动后依赖发生变化时，启动失败信息写明具体原因，并说明安装支持的版本，或在 ops 文件设置 `[runtimes] dsh = "cli"` 后重启。维护者已用真实 DeepSeek 验收：对照都在门禁内，当前 main 上真实 smoke 5/5。本卡未重跑真实模型；合并前 lead 对无 flag 的 runner 再跑一次真实 smoke。⑤（按 provider binding 分运行器）和 ⑦（删除 CLI 路径）未完成。对照命令见 [evals/README.md](../../../evals/README.md#dsh-validation)。
+全角色默认走 SDK runner，显式 `[runtimes] dsh = "cli"` 是退路，启动读取一次。`[runtimes] dsh = "sdk"` 是第三个显式值，默认关闭，不改变 runner 和 CLI 的行为，也不把 Profile 挪到那条路径（见第 10.7 节）。runner 池每成员 32 会话、按需最多 4 个成员（128 个槽位），满池后 `CAPACITY`。首个或后续池成员起不来（Node 不受支持，须 22.19+；`@deepseek-ai/dsh` 不是 0.2.1-rc.2；可执行文件缺失），包括服务启动后依赖发生变化时，启动失败信息写明具体原因，并说明安装支持的版本，或在 ops 文件设置 `[runtimes] dsh = "cli"` 后重启。维护者已用真实 DeepSeek 验收：对照都在门禁内，当前 main 上真实 smoke 5/5。本卡未重跑真实模型；合并前 lead 对无 flag 的 runner 再跑一次真实 smoke。⑤（按 provider binding 分运行器）和 ⑦（删除 CLI 路径）未完成。对照命令见 [evals/README.md](../../../evals/README.md#dsh-validation)。
+
+### 10.7 官方 stdio 传输（默认关闭）
+
+第 10.1 节的 Node runner 仍然不用 DSH 的 SDK stdio wire。`[runtimes] dsh = "sdk"` 是旁边的另一条路径：文件没写成这个值时，启动参数、提示和工具列表与原来逐字节相同。写成这个值时，每个会话启动一个 `dsh --profile sdk` 进程（带上 Looper 已经生成的 `--patch`），用换行分隔的 JSON-RPC 做一次 `initialize` 并回答一条普通提示。它不在 runner 上跑 Profile，也不退回 CLI。
+
+并发上限默认是 `min(8, 空闲内存 / 250 MB)`，读不到空闲内存时用 8。已结束或失败的进程不占名额。标准输出上任何不是 JSON-RPC 帧的一行都以 `protocol_violation` 结束该进程。服务端在请求进行中发来的 `approval/request` 和 `user-question/ask` 得到应用错误 `-32001`（`data.type` 为 `not_supported_yet`）。关闭顺序是 `shutdown`、关闭标准输入、SIGTERM，等待之后才 SIGKILL。回合进行中再发的 `session/prompt` 留给下一回合，不是插话。取消、平台工具、准入、只读保护和插件在这条路径上还没有行为。
 
 ## 11. Norma 运行器（Go）
 
