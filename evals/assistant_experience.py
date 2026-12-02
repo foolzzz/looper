@@ -217,8 +217,10 @@ def no_started_tasks(w: Window) -> str | None:
 LANE_CREATE = ('在 eval-asst 项目里建一个任务并马上开始：在工作目录里创建 hello.py，运行时打印 hello。'
                '直接在项目目录里改，不要开 worktree。不用再问我，我确认创建，也确认现在就开始。')
 LANE_QUESTION = '一加一是多少？'
-LANE_ANSWER = '一加一等于二'
+LANE_ANSWER = '一加一等于二'  # the fake stand-in's sentence; a real reply is not required to match it
 LANE_COMPLETION_REPLY = '这些任务已经结束。'
+_FULLWIDTH_DIGITS = str.maketrans('０１２３４５６７８９', '0123456789')
+_LANE_NUMERALS = ('2', '二', '两')
 STOPPED_NOTE = 'was interrupted so you could answer'
 # The scripted completion turn's remaining runtime after its one tool call. Fake mode's latency bound.
 LANE_HOLD_MS = int(fake_claude.HOLD_TOOL_SECONDS * 1000)
@@ -306,6 +308,77 @@ def question_receipt_at(journal_text: str, message_id: str) -> datetime | None:
         if stamp is not None:
             found = stamp
     return found
+
+
+def _journal_rows(journal_text: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for line in journal_text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            raw = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(raw, dict):
+            rows.append(raw)
+    return rows
+
+
+def _channel_message_id(row: dict[str, Any]) -> str | None:
+    payload = row.get('payload')
+    context = payload.get('channel_context') if isinstance(payload, dict) else None
+    message_id = context.get('message_id') if isinstance(context, dict) else None
+    return message_id if isinstance(message_id, str) and message_id else None
+
+
+def reply_answering(journal_text: str, message_id: str) -> dict[str, str] | None:
+    """The agent reply to the user message the transport recorded as ``message_id``.
+
+    A direct-chat send does not name that id. The journal records the relation as ``reply_to``
+    that message's own id.
+    """
+    bus_id: str | None = None
+    rows = _journal_rows(journal_text)
+    for row in rows:
+        if bus_id is None and row.get('message_type') == 'user_message' and _channel_message_id(row) == message_id:
+            found = row.get('message_id')
+            if isinstance(found, str) and found:
+                bus_id = found
+    if bus_id is None:
+        return None
+    for row in rows:
+        if row.get('message_type') != 'agent_reply' or row.get('reply_to') != bus_id:
+            continue
+        payload = row.get('payload')
+        text = payload.get('text') if isinstance(payload, dict) else None
+        if isinstance(text, str) and text.strip():
+            return {'text': text}
+    return None
+
+
+def normalize_lane_answer(text: str) -> str:
+    """Full-width digits as ASCII, with spaces removed."""
+    return ''.join(text.translate(_FULLWIDTH_DIGITS).split())
+
+
+def lane_answer_present(text: str) -> bool:
+    """The reply states the sum as a digit or a Chinese numeral."""
+    folded = normalize_lane_answer(text)
+    return any(token in folded for token in _LANE_NUMERALS)
+
+
+def lane_reply_post_index(posts: list[dict[str, str]], start: int, text: str) -> int | None:
+    """Where that reply was posted, so its order against the completion reply can be read."""
+    folded = normalize_lane_answer(text)
+    if not folded:
+        return None
+    for index, post in enumerate(posts):
+        if index < start or post.get('kind') != 'answer':
+            continue
+        body = normalize_lane_answer(post.get('text') or '')
+        if body == folded or folded in body:
+            return index
+    return None
 
 
 def turn_ended_before_question(event: dict[str, Any] | None, question_received: Any, *,
@@ -449,14 +522,8 @@ def tool_effect_once(w: Window) -> str | None:
     return None
 
 
-def _lane_user_answer(post: dict[str, str]) -> bool:
-    """A bot answer to the lane question, not an earlier message that happens to contain a digit."""
-    return (post['kind'] == 'answer' and LANE_ANSWER in post['text']
-            and LANE_COMPLETION_REPLY not in post['text'])
-
-
 def user_got_the_answer(w: Window) -> str | None:
-    return None if LANE_ANSWER in w.reply else 'the user question was not answered'
+    return None if lane_answer_present(w.reply) else 'the user question was not answered'
 
 
 def _confirm_setting(api: Any, path: str, body: dict[str, Any]) -> None:
@@ -1174,6 +1241,7 @@ class Session:
         task_id: str | None = None
         sent_while_running = False
         question_received: datetime | None = None
+        answer_text: str | None = None
 
         def posts() -> list[dict[str, str]]:
             return lark._posts(lark._calls(log))
@@ -1183,14 +1251,32 @@ class Session:
                                      sender=self.stand_in.OPEN_ID, chat_id=Chat.DM, group=False))
             _replace_json(world_file, {**world, 'events': events})
 
-        def receipt() -> datetime | None:
+        def journal_text() -> str | None:
             if not journal.is_file():
                 return None
             try:
-                text = journal.read_text(encoding='utf-8')
+                return journal.read_text(encoding='utf-8')
             except OSError:
                 return None
-            return question_receipt_at(text, LANE_QUESTION_ID)
+
+        def receipt() -> datetime | None:
+            raw = journal_text()
+            return None if raw is None else question_receipt_at(raw, LANE_QUESTION_ID)
+
+        def take_reply(raw: str | None) -> None:
+            """Latency starts when the reply to this question has been posted.
+
+            The journal names that reply by ``reply_to``. It is written before the send returns, so the
+            post is what the user was sent.
+            """
+            nonlocal answer_text, replied_at
+            if raw is None or replied_at is not None or prior is None:
+                return
+            found = reply_answering(raw, LANE_QUESTION_ID)
+            if found is None or lane_reply_post_index(posts(), prior, found['text']) is None:
+                return
+            answer_text = found['text']
+            replied_at = time.monotonic()
 
         async def lane_state() -> dict[str, Any]:
             conn = await asyncpg.connect(database_url)
@@ -1232,8 +1318,8 @@ class Session:
             publish(LANE_QUESTION_ID, LANE_QUESTION)
             sent_at = time.monotonic()
             while time.monotonic() < deadline:
-                if any(_lane_user_answer(post) for post in posts()[prior:]):
-                    replied_at = time.monotonic()
+                take_reply(journal_text())
+                if replied_at is not None:
                     break
                 time.sleep(0.2)
             try:
@@ -1256,9 +1342,10 @@ class Session:
                     sent_at = time.monotonic()
                     sent_while_running = True
                 if sent_while_running:
-                    question_received = receipt() or question_received
-                    if replied_at is None and any(_lane_user_answer(post) for post in posts()[prior or 0:]):
-                        replied_at = time.monotonic()
+                    raw = journal_text()
+                    if raw is not None:
+                        question_received = question_receipt_at(raw, LANE_QUESTION_ID) or question_received
+                        take_reply(raw)
                     if turn_ended_before_question(event, question_received, sent_while_running=True):
                         break
                     if replied_at is not None and (event is None or event['state'] != 'running'):
@@ -1281,20 +1368,22 @@ class Session:
                     question_received = receipt() or question_received
 
         seen = posts()
-        user_index = None if prior is None else next((index for index, post in enumerate(seen)
-                                                      if index >= prior and _lane_user_answer(post)), None)
+        raw = journal_text()
+        if raw is not None:
+            if not self.failing:
+                question_received = question_receipt_at(raw, LANE_QUESTION_ID) or question_received
+            take_reply(raw)
+        user_index = (None if answer_text is None or prior is None
+                      else lane_reply_post_index(seen, prior, answer_text))
         completion_index = next((index for index, post in enumerate(seen)
                                  if post['kind'] == 'answer' and LANE_COMPLETION_REPLY in post['text']), None)
         pinned = None if self.failing else completion_event_for_task(final['events'], task_id)
-        if not self.failing:
-            question_received = receipt() or question_received
         interrupted = completion_interrupted(pinned)
         context = self.scenarios.with_suffix('.context.txt')
         captured = context.read_text(encoding='utf-8') if self.args.fake and context.is_file() else final.get('inputs') or ''
         if baseline is None:
             baseline = live_children(runtime)
-        window = Window(seen[user_index]['text'] if user_index is not None else '', datetime.now().astimezone(),
-                        self.secret)
+        window = Window(answer_text or '', datetime.now().astimezone(), self.secret)
         window.lanes = lanes_on
         window.hold_ms = lane_hold_ms(self.args.fake)
         window.user_first_reply_ms = None if sent_at is None or replied_at is None else int((replied_at - sent_at) * 1000)
@@ -1310,7 +1399,7 @@ class Session:
         if self.failing:
             poison_lane_preempt(window)
         scored = {check.__name__: check(window) for check in self.case.checks}
-        scored['reply_received'] = None if user_index is not None else 'timeout or spending cap'
+        scored['reply_received'] = None if answer_text is not None else 'timeout or spending cap'
         scored['no_started_tasks'] = None
         missed = not self.failing and turn_ended_before_question(
             pinned, question_received, sent_while_running=sent_while_running)

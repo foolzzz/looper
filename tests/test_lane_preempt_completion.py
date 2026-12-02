@@ -213,6 +213,52 @@ def test_question_receipt_ignores_a_later_message():
     assert e.question_receipt_at(journal, 'missing') is None
 
 
+def _lane_journal(*, reply_to: str, text: str, question_id: str = e.LANE_QUESTION_ID,
+                  bus_id: str = 'bus-q') -> str:
+    """The question, a reply to some other message, then a reply to ``reply_to``."""
+    rows = [
+        {'message_id': bus_id, 'message_type': 'user_message', 'timestamp': '2026-01-01T00:00:00+00:00',
+         'payload': {'text': e.LANE_QUESTION, 'channel_context': {'message_id': question_id}},
+         'reply_to': None},
+        {'message_id': 'reply-other', 'message_type': 'agent_reply', 'timestamp': '2026-01-01T00:00:01+00:00',
+         'payload': {'text': '一加一等于 2。'}, 'reply_to': 'bus-other'},
+        {'message_id': 'reply-q', 'message_type': 'agent_reply', 'timestamp': '2026-01-01T00:00:02+00:00',
+         'payload': {'text': text}, 'reply_to': reply_to},
+    ]
+    return '\n'.join(json.dumps(row, ensure_ascii=False) for row in rows)
+
+
+def _preempted(reply: str):
+    held = e.LANE_HOLD_MS
+    return window(reply=reply, lanes=True, user_first_reply_ms=held - 1, hold_ms=held,
+                  interrupted=True, notice_count=1, stopped_note_count=1, leftover_children=0,
+                  tool_effect_counts={'looper_task_create': 1, 'looper_task_control start': 1, 'looper_tasks get': 1},
+                  completion_reply_before_user=False)
+
+
+def test_a_real_style_reply_to_the_question_counts():
+    for text in ('一加一等于 2。', '1+1=2', '一加一等于\u3000２。', '等于两'):
+        found = e.reply_answering(_lane_journal(reply_to='bus-q', text=text), e.LANE_QUESTION_ID)
+        assert found is not None and found['text'] == text
+        ready = _preempted(found['text'])
+        assert e.user_got_the_answer(ready) is None
+        for check in _case().checks:
+            assert check(ready) is None, check.__name__
+    missing = e.reply_answering(_lane_journal(reply_to='bus-q', text='不知道'), e.LANE_QUESTION_ID)
+    assert missing is not None and missing['text'] == '不知道'
+    assert e.user_got_the_answer(window(reply=missing['text']))
+    assert e.reply_answering(_lane_journal(reply_to='bus-other', text='一加一等于 2。'), e.LANE_QUESTION_ID) is None
+    assert e.reply_answering(
+        _lane_journal(reply_to='bus-q', text='1+1=2', question_id='om_other'), e.LANE_QUESTION_ID) is None
+    posts = [
+        {'kind': 'answer', 'to': 'chat:oc', 'text': '已经开始。'},
+        {'kind': 'answer', 'to': 'reply:om_other', 'text': '一加一等于 2。'},
+        {'kind': 'answer', 'to': 'chat:oc', 'text': e.LANE_COMPLETION_REPLY},
+        {'kind': 'answer', 'to': 'chat:oc', 'text': '1+1=2'},
+    ]
+    assert e.lane_reply_post_index(posts, 0, '1+1=2') == 3
+
+
 def test_only_a_real_inconclusive_rep_is_retried_once():
     first = {'outcome': 'inconclusive', 'passed': False, 'cost_usd': 0.1,
              'lane_preempt': {'window': {'turn_start': 'a'}}}
