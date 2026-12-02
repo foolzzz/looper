@@ -298,6 +298,31 @@ def _error_type(error: Mapping[str, Any]) -> str | None:
     return TIMEOUT if error.get("subtype") == "timeout" else error.get("type")
 
 
+# lark-cli classifies a failure before the request is written as ``network`` with one of these subtypes
+# (errs/subtypes.go, classifyNetworkSubtype). ``transport`` is the fallback and includes connection refused
+# and a reset after the request may already have been written, so it does not prove the send did not happen.
+_UNSENT_NETWORK = frozenset({"dns", "tls"})
+
+
+def _parsed_error(payload: bytes | str | Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    """lark-cli's ``error`` object, or None when the output has none."""
+    if isinstance(payload, Mapping):
+        error = payload.get("error") if "error" in payload else payload
+    else:
+        text = payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else (payload or "")
+        try:
+            parsed = json.loads(text)
+        except (ValueError, AttributeError):
+            return None
+        error = parsed.get("error") if isinstance(parsed, Mapping) else None
+    return error if isinstance(error, Mapping) else None
+
+
+def _unsent_network(error: Mapping[str, Any] | None) -> bool:
+    """Whether lark-cli's own type says the call never left this process."""
+    return error is not None and error.get("type") == "network" and error.get("subtype") in _UNSENT_NETWORK
+
+
 def environment() -> dict[str, str]:
     """What lark-cli starts with: a child's variables (``child_env``) and the server's ``LARK_*``."""
     return {**child_env.inherited(), **{k: v for k, v in os.environ.items() if k.startswith("LARK_")}}
@@ -494,12 +519,11 @@ async def run(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS, cwd: Pa
     except asyncio.TimeoutError:
         raise LarkCliError(f"lark-cli did not answer within {timeout:g} s", error_type=TIMEOUT) from None
     if process.returncode != 0:
-        try:
-            error_type = _error_type(json.loads(stderr or b"{}").get("error", {}))
-        except (ValueError, AttributeError):
-            error_type = None
+        parsed = _parsed_error(stderr or b"")
         raise LarkCliError(f"lark-cli exited {process.returncode}: {failure(stderr or b'')}",
-                           code=failure_code(stderr or b""), error_type=error_type)
+                           code=failure_code(stderr or b""),
+                           error_type=_error_type(parsed) if parsed is not None else None,
+                           not_sent=_unsent_network(parsed))
     return stdout
 
 
@@ -513,9 +537,10 @@ async def run_json(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS,
     if not isinstance(data, dict):
         raise LarkCliOutputError("lark-cli printed JSON that is not an object")
     if data.get("ok") is False:
-        error = data.get("error") or {}
+        error = _parsed_error(data) or {}
         raise LarkCliError(failure(out) or "lark-cli answered ok: false",
-                           code=failure_code(out), error_type=_error_type(error))
+                           code=failure_code(out), error_type=_error_type(error),
+                           not_sent=_unsent_network(error))
     return data
 
 

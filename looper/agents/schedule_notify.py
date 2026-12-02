@@ -14,8 +14,11 @@ recorded as ``sent``, ``failed`` or ``dashboard``. An alert and its recovery
 are one episode of one kind: it opens and closes where the alert's switch
 flips, wherever the notice goes, and each notice has a row in
 ``schedule_notice_retries``. A refused send is
-tried again a few times; a send that may have gone is ``uncertain`` and is
-not sent again. A notice still in flight is described as maybe not delivered.
+tried again a few times. A send that may have gone is ``uncertain`` and is
+not sent again, unless the channel was already failing to deliver and the
+row is still inside Lark's one-hour idempotency window: then it is sent
+again with the same key. A notice still in flight is described as maybe not
+delivered, and one that is queued to go out again as being resent.
 Completion notices are not rows of that table: a failed one is sent again
 the next time the run ends, and an accepted one is not sent twice. The
 scheduler loop runs the retries as one background task and does not wait
@@ -61,6 +64,10 @@ SNIPPET_CHARS = 300
 # attempts are already on the row when this one fails (the first send is 0).
 RETRY_LIMIT = 3
 RETRY_BACKOFF = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=15))
+# Feishu POST /open-apis/im/v1/messages ``uuid`` sends at most one message per key within an hour
+# (https://open.feishu.cn/document/server-docs/im-v1/message/create). lark-cli maps ``--idempotency-key`` to that
+# field. A row exactly one hour old is not sent again.
+LARK_IDEMPOTENCY_WINDOW = timedelta(hours=1)
 # Longer than a down-alert notify (20s): one attempt that does not return must not stop the scheduler's ticks.
 SEND_TIMEOUT_SECONDS = 30
 SEND_TIMEOUT_ERROR = "the send timed out"
@@ -335,10 +342,20 @@ def _outcome(result: tuple[bool, str | None]) -> tuple[PostOutcome, str | None]:
     return PostOutcome.REJECTED, error
 
 
-def _retry_state(outcome: PostOutcome, retries: int, now: datetime) -> tuple[str, datetime | None]:
+def notice_idempotency_key(row_id: int) -> str:
+    """The Lark key of one notice row. The same row, and every later try, uses this same key."""
+    return f"looper-notice-{row_id}"
+
+
+def _inside_idempotency_window(created_at: datetime, now: datetime) -> bool:
+    return now - created_at < LARK_IDEMPOTENCY_WINDOW
+
+
+def _retry_state(outcome: PostOutcome, retries: int, now: datetime, *,
+                 resend_unknown: bool = False) -> tuple[str, datetime | None]:
     if outcome is PostOutcome.SENT:
         return "sent", None
-    if outcome is PostOutcome.UNKNOWN:
+    if outcome is PostOutcome.UNKNOWN and not resend_unknown:
         return "uncertain", None
     if retries >= RETRY_LIMIT:
         return "gave_up", None
@@ -348,13 +365,18 @@ def _retry_state(outcome: PostOutcome, retries: int, now: datetime) -> tuple[str
 def _summary_line(alert: Mapping[str, Any], zone_name: str) -> str:
     """The recovery's supplement. Empty when the alert was delivered, or was only ever for the dashboard.
 
-    A notice that is still ``sending`` may have gone out, same as ``uncertain``. A refused or superseded one
-    did not.
+    A notice that is still ``sending`` may have gone out, same as ``uncertain``. One still ``pending`` is
+    queued to go out again. A refused or superseded one did not go out.
     """
     if alert["state"] in ("sent", "dashboard"):
         return ""
     when = _local(alert["created_at"], zone_name)
-    verb = "可能没有送达" if alert["state"] in ("uncertain", "sending") else "没有送达"
+    if alert["state"] == "pending":
+        verb = "正在补发"
+    elif alert["state"] in ("uncertain", "sending"):
+        verb = "可能没有送达"
+    else:
+        verb = "没有送达"
     noun = "失败告警" if alert.get("kind") == "failures" else "告警"
     line = f"补充：{when} 的{noun}{verb}"
     if alert.get("failures") is not None and alert.get("kind") == "failures":
@@ -728,11 +750,18 @@ class Notifier:
             try:
                 await asyncio.wait_for(self._retry_one(row, now), SEND_TIMEOUT_SECONDS)
             except TimeoutError:
-                if claimed := await db_notice.settle_if_sending(
-                        pool, row["id"], state="uncertain", error=SEND_TIMEOUT_ERROR, now=now):
-                    logger.warning("schedule %s: the %s notice send timed out", row["schedule_id"],
-                                   db_notice.outbox_kind(row))
-                    await self._record_unfinished(claimed, SEND_TIMEOUT_ERROR)
+                current = await pool.fetchrow("SELECT * FROM schedule_notice_retries WHERE id = $1", row["id"])
+                if current is not None and current["state"] == "sending":
+                    resend = await self._should_resend_unknown(current, now)
+                    state, nxt = _retry_state(PostOutcome.UNKNOWN, int(current["retries"]), now,
+                                              resend_unknown=resend)
+                    settled = await db_notice.finish_send(
+                        pool, int(current["id"]), outcome="unknown", error=SEND_TIMEOUT_ERROR, now=now,
+                        rejected_state=state, rejected_at=nxt)
+                    logger.warning("schedule %s: the %s notice send timed out%s", row["schedule_id"],
+                                   db_notice.outbox_kind(row),
+                                   "; it will be sent again" if settled == "pending" else "")
+                    await self._record_unfinished(current, SEND_TIMEOUT_ERROR)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -758,9 +787,22 @@ class Notifier:
             return
         row, alert = claimed
         text = row["text"]
-        if row["role"] == "recovery":
+        if db_notice.resend_pending(row["error"]) and not _inside_idempotency_window(row["created_at"], now):
+            error = db_notice.unmarked_error(row["error"])
+            await db_notice.finish_send(
+                pool, int(row["id"]), outcome="unknown", error=error, now=now,
+                rejected_state="uncertain", rejected_at=None)
+            await self._record_outbox(schedule, db_notice.outbox_kind(row), text, row["run_id"], channel, chat,
+                                      "failed", error)
+            logger.warning("schedule %s: the %s message to %s may not have been sent; it is not sent again",
+                           schedule["id"], db_notice.outbox_kind(row), channel)
+            return
+        if row["role"] == "alert" and int(row["retries"]) >= 1 and db_notice.resend_pending(row["error"]):
+            text = f"补发：原定 {_local(row['created_at'], schedule['timezone'])} 发出\n{text}"
+        elif row["role"] == "recovery":
             text = _recovery_text(text, alert, schedule["timezone"])
-        outcome = await self._call_sender(channel, chat, text, row["run_id"], schedule)
+        outcome = await self._call_sender(channel, chat, text, row["run_id"], schedule,
+                                          idempotency_key=notice_idempotency_key(int(row["id"])))
         if outcome is None:
             return  # the claim stays sending; the next start settles it to uncertain
         await self._finish(row, schedule, channel, chat, text, outcome[0], outcome[1], now)
@@ -876,8 +918,32 @@ class Notifier:
         await self._record_outbox(schedule, kind.value, text, run_id, channel, chat, "dashboard", error)
         return "dashboard"
 
+    async def _should_resend_unknown(self, row: Mapping[str, Any], now: datetime) -> bool:
+        """An unknown send goes out again only inside Lark's hour, and only when delivery was already failing
+        before this claim. A streak that starts during the send does not count: the first attempt may have landed."""
+        created = row["created_at"]
+        if created is None or not _inside_idempotency_window(created, now):
+            return False
+        channel = row["channel"]
+        if not channel:
+            return False
+        try:
+            channel_id = builtin_channel_id(channel)
+        except ValueError:
+            return False
+        from ..db import system_settings
+        from .channels.down_alerts import STATE_KEY, Outage
+
+        key = STATE_KEY + channel_id
+        failed_since = Outage.read((await system_settings.get_settings([key])).get(key)).failed_since
+        if failed_since is None:
+            return False
+        started = row["updated_at"] or now
+        return failed_since <= started
+
     async def _call_sender(self, channel: str, chat: str, text: str, run_id: str | None,
-                           schedule: Mapping[str, Any]) -> tuple[PostOutcome, str | None] | None:
+                           schedule: Mapping[str, Any], *,
+                           idempotency_key: str | None = None) -> tuple[PostOutcome, str | None] | None:
         """None when the send was cancelled and the claim must stay ``sending``."""
         from .subscription_runs import push_target
 
@@ -885,7 +951,7 @@ class Notifier:
         try:
             with turn_metrics.proactive_send(turn_metrics.ProactiveSource.SCHEDULE, run_id, schedule.get("manager_id"),
                                              group=push_target(channel, chat).group):
-                result = await self._sender(builtin_channel_id(channel), chat, text)
+                result = await self._sender(builtin_channel_id(channel), chat, text, idempotency_key=idempotency_key)
         except asyncio.CancelledError:
             task = asyncio.current_task()
             if task is not None and task.cancelling():
@@ -899,7 +965,8 @@ class Notifier:
                       outcome: PostOutcome, error: str | None, now: datetime) -> str:
         if outcome is PostOutcome.REJECTED and not error:
             error = "the channel refused the send"
-        state, nxt = _retry_state(outcome, int(row["retries"]), now)
+        resend = outcome is PostOutcome.UNKNOWN and await self._should_resend_unknown(row, now)
+        state, nxt = _retry_state(outcome, int(row["retries"]), now, resend_unknown=resend)
         kind = db_notice.outbox_kind(row)
         await db_notice.finish_send(
             db_connection.get_pool(), int(row["id"]), outcome=outcome.value,
@@ -907,7 +974,10 @@ class Notifier:
         status = "sent" if outcome is PostOutcome.SENT else "failed"
         await self._record_outbox(schedule, kind, text, row["run_id"], channel, chat, status,
                                   None if outcome is PostOutcome.SENT else error)
-        if outcome is PostOutcome.UNKNOWN:
+        if outcome is PostOutcome.UNKNOWN and resend and state == "pending":
+            logger.warning("schedule %s: the %s message to %s timed out during a channel outage; it will be sent again",
+                           schedule["id"], kind, channel)
+        elif outcome is PostOutcome.UNKNOWN:
             logger.warning("schedule %s: the %s message to %s may not have been sent; it is not sent again",
                            schedule["id"], kind, channel)
         elif outcome is not PostOutcome.SENT:
