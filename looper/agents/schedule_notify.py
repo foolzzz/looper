@@ -18,7 +18,10 @@ tried again a few times. A send that may have gone is ``uncertain`` and is
 not sent again, unless the channel was already failing to deliver and the
 row is still inside Lark's one-hour idempotency window: then it is sent
 again with the same key. A notice still in flight is described as maybe not
-delivered, and one that is queued to go out again as being resent.
+delivered, and one that is queued to go out again as being resent. A queued
+resend that fails again after the recovery keeps those retries inside the
+hour. When the hour ends or the retries are used, the row is ``gave_up``
+and the chat is told the resend was not delivered.
 Completion notices are not rows of that table: a failed one is sent again
 the next time the run ends, and an accepted one is not sent twice. The
 scheduler loop runs the retries as one background task and does not wait
@@ -351,6 +354,18 @@ def _inside_idempotency_window(created_at: datetime, now: datetime) -> bool:
     return now - created_at < LARK_IDEMPOTENCY_WINDOW
 
 
+def _resend_continues(row: Mapping[str, Any], now: datetime, outcome: PostOutcome) -> bool:
+    """A resend already queued keeps its backoff inside the hour, streak or not.
+
+    The streak decides the first unknown. A later try of that same row is still one message for the key.
+    """
+    if outcome is PostOutcome.SENT:
+        return False
+    created = row["created_at"]
+    return bool(db_notice.resend_pending(row["error"]) and created is not None
+                and _inside_idempotency_window(created, now))
+
+
 def _retry_state(outcome: PostOutcome, retries: int, now: datetime, *,
                  resend_unknown: bool = False) -> tuple[str, datetime | None]:
     if outcome is PostOutcome.SENT:
@@ -366,11 +381,14 @@ def _summary_line(alert: Mapping[str, Any], zone_name: str) -> str:
     """The recovery's supplement. Empty when the alert was delivered, or was only ever for the dashboard.
 
     A notice that is still ``sending`` may have gone out, same as ``uncertain``. One still ``pending`` is
-    queued to go out again. A refused or superseded one did not go out.
+    queued to go out again. A refused or superseded one did not go out. A queued resend that has ended
+    says it was not delivered.
     """
     if alert["state"] in ("sent", "dashboard"):
         return ""
     when = _local(alert["created_at"], zone_name)
+    if db_notice.failed_resend(alert.get("error")):
+        return f"补发失败，未送达：原定 {when} 发出"
     if alert["state"] == "pending":
         verb = "正在补发"
     elif alert["state"] in ("uncertain", "sending"):
@@ -752,7 +770,8 @@ class Notifier:
             except TimeoutError:
                 current = await pool.fetchrow("SELECT * FROM schedule_notice_retries WHERE id = $1", row["id"])
                 if current is not None and current["state"] == "sending":
-                    resend = await self._should_resend_unknown(current, now)
+                    resend = _resend_continues(current, now, PostOutcome.UNKNOWN) or (
+                        await self._should_resend_unknown(current, now))
                     state, nxt = _retry_state(PostOutcome.UNKNOWN, int(current["retries"]), now,
                                               resend_unknown=resend)
                     settled = await db_notice.finish_send(
@@ -762,6 +781,10 @@ class Notifier:
                                    db_notice.outbox_kind(row),
                                    "; it will be sent again" if settled == "pending" else "")
                     await self._record_unfinished(current, SEND_TIMEOUT_ERROR)
+                    if settled == "gave_up":
+                        schedule = await db_schedules.get_schedule(row["schedule_id"])
+                        if schedule is not None:
+                            await self._announce_failed_resend(current, schedule)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -789,13 +812,18 @@ class Notifier:
         text = row["text"]
         if db_notice.resend_pending(row["error"]) and not _inside_idempotency_window(row["created_at"], now):
             error = db_notice.unmarked_error(row["error"])
-            await db_notice.finish_send(
+            settled = await db_notice.finish_send(
                 pool, int(row["id"]), outcome="unknown", error=error, now=now,
                 rejected_state="uncertain", rejected_at=None)
             await self._record_outbox(schedule, db_notice.outbox_kind(row), text, row["run_id"], channel, chat,
                                       "failed", error)
-            logger.warning("schedule %s: the %s message to %s may not have been sent; it is not sent again",
-                           schedule["id"], db_notice.outbox_kind(row), channel)
+            if settled == "gave_up":
+                await self._announce_failed_resend(row, schedule)
+                logger.warning("schedule %s: the %s resend to %s was not delivered",
+                               schedule["id"], db_notice.outbox_kind(row), channel)
+            else:
+                logger.warning("schedule %s: the %s message to %s may not have been sent; it is not sent again",
+                               schedule["id"], db_notice.outbox_kind(row), channel)
             return
         if row["role"] == "alert" and int(row["retries"]) >= 1 and db_notice.resend_pending(row["error"]):
             text = f"补发：原定 {_local(row['created_at'], schedule['timezone'])} 发出\n{text}"
@@ -965,24 +993,71 @@ class Notifier:
                       outcome: PostOutcome, error: str | None, now: datetime) -> str:
         if outcome is PostOutcome.REJECTED and not error:
             error = "the channel refused the send"
-        resend = outcome is PostOutcome.UNKNOWN and await self._should_resend_unknown(row, now)
-        state, nxt = _retry_state(outcome, int(row["retries"]), now, resend_unknown=resend)
+        created = row["created_at"]
+        marked_late = bool(db_notice.resend_pending(row["error"]) and created is not None
+                           and not _inside_idempotency_window(created, now))
+        if marked_late:
+            # The send was already inside the channel's hands. Do not queue another try past the hour.
+            resend, state, nxt = False, "uncertain", None
+        else:
+            resend = _resend_continues(row, now, outcome) or (
+                outcome is PostOutcome.UNKNOWN and await self._should_resend_unknown(row, now))
+            state, nxt = _retry_state(outcome, int(row["retries"]), now, resend_unknown=resend)
         kind = db_notice.outbox_kind(row)
-        await db_notice.finish_send(
+        settled = await db_notice.finish_send(
             db_connection.get_pool(), int(row["id"]), outcome=outcome.value,
             error=None if outcome is PostOutcome.SENT else error, now=now, rejected_state=state, rejected_at=nxt)
         status = "sent" if outcome is PostOutcome.SENT else "failed"
         await self._record_outbox(schedule, kind, text, row["run_id"], channel, chat, status,
                                   None if outcome is PostOutcome.SENT else error)
-        if outcome is PostOutcome.UNKNOWN and resend and state == "pending":
+        if outcome is PostOutcome.UNKNOWN and settled == "pending":
             logger.warning("schedule %s: the %s message to %s timed out during a channel outage; it will be sent again",
                            schedule["id"], kind, channel)
-        elif outcome is PostOutcome.UNKNOWN:
+        elif outcome is PostOutcome.UNKNOWN and settled != "gave_up":
             logger.warning("schedule %s: the %s message to %s may not have been sent; it is not sent again",
                            schedule["id"], kind, channel)
         elif outcome is not PostOutcome.SENT:
             logger.warning("schedule %s: the %s message to %s could not be sent", schedule["id"], kind, channel)
+        if settled == "gave_up":
+            await self._announce_failed_resend(row, schedule)
         return status
+
+    async def _announce_failed_resend(self, row: Any, schedule: Mapping[str, Any]) -> None:
+        """One plain line when a queued resend ends undelivered after the recovery already spoke.
+
+        A recovery that is still ``pending`` uses the same line as its supplement, so this sends nothing
+        then. The line has its own key: the alert's key would drop it as a duplicate inside the hour.
+        """
+        pool = db_connection.get_pool()
+        fresh = await pool.fetchrow("SELECT * FROM schedule_notice_retries WHERE id = $1", int(row["id"]))
+        if fresh is None or not db_notice.failed_resend(fresh["error"]):
+            return
+        recovery = await pool.fetchrow(
+            "SELECT state FROM schedule_notice_retries WHERE schedule_id = $1 AND kind = $2 AND episode = $3 "
+            "AND role = 'recovery'", fresh["schedule_id"], fresh["kind"], fresh["episode"])
+        if recovery is None or recovery["state"] in ("pending", "superseded", "dashboard"):
+            return
+        line = _summary_line(fresh, schedule["timezone"])
+        if not line:
+            return
+        kind = db_notice.outbox_kind(fresh)
+        if await pool.fetchval(
+                "SELECT 1 FROM schedule_notifications WHERE schedule_id = $1 AND kind = $2 AND text = $3",
+                schedule["id"], kind, line):
+            return
+        channel, chat = schedule.get("notify_channel"), schedule.get("notify_chat")
+        if not channel or not chat or self._sender is None:
+            return
+        sent = await self._call_sender(
+            channel, chat, line, fresh["run_id"], schedule,
+            idempotency_key=f"{notice_idempotency_key(int(fresh['id']))}-undelivered")
+        if sent is None:
+            return
+        outcome, error = sent
+        await self._record_outbox(
+            schedule, kind, line, fresh["run_id"], channel, chat,
+            "sent" if outcome is PostOutcome.SENT else "failed",
+            None if outcome is PostOutcome.SENT else error)
 
     async def _record_unfinished(self, row: Any, error: str) -> None:
         """The outbox row of a send that gave no result. It holds the stored text, without a recovery's
