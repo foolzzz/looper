@@ -77,6 +77,17 @@ const SCROLL_KEY = "looper.work.scroll";
 const SELECTION_KEY = "looper.work.selection";
 const COLLAPSED_KEY = "looper.work.collapsed-projects";
 const ENDED_OPEN_KEY = "looper.work.ended-open";
+const COL_LEFT = "looper.work.col-left";
+const COL_RIGHT = "looper.work.col-right";
+const RIGHT_COLLAPSED = "looper.work.right-collapsed";
+
+/** A stored column width in rem. Missing or unreadable values keep the fallback; out-of-range values clamp. */
+export function columnRem(raw: string | null, fallback: number, min: number, max: number): number {
+  if (raw === null || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
 
 function readStore(store: Storage, key: string): string | null {
   try {
@@ -131,6 +142,12 @@ export const workStorage = {
   setCollapsed: (ids: string[]) => writeStore(localStorage, COLLAPSED_KEY, JSON.stringify(ids)),
   endedOpen: () => readStore(localStorage, ENDED_OPEN_KEY) === "true",
   setEndedOpen: (open: boolean) => writeStore(localStorage, ENDED_OPEN_KEY, open ? "true" : "false"),
+  colLeft: () => columnRem(readStore(localStorage, COL_LEFT), 20, 16, 28),
+  setColLeft: (rem: number) => writeStore(localStorage, COL_LEFT, String(rem)),
+  colRight: () => columnRem(readStore(localStorage, COL_RIGHT), 18, 16, 32),
+  setColRight: (rem: number) => writeStore(localStorage, COL_RIGHT, String(rem)),
+  rightCollapsed: () => readStore(localStorage, RIGHT_COLLAPSED) === "true",
+  setRightCollapsed: (collapsed: boolean) => writeStore(localStorage, RIGHT_COLLAPSED, collapsed ? "true" : "false"),
 };
 
 function done<T>(value: T | V1PendingConfirmation): T {

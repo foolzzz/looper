@@ -1,0 +1,321 @@
+// @vitest-environment happy-dom
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WorkConversation, type WorkConversationProps } from "@/components/work-conversation";
+import type { TaskDetail } from "@/lib/api";
+import { clearWorkConversationMemory } from "@/lib/use-work-conversation-state";
+import { WorkPage } from "@/pages/work";
+
+const api = vi.hoisted(() => ({
+  fetchTaskDetail: vi.fn(),
+  fetchChatMessages: vi.fn(),
+  fetchChatTargets: vi.fn(),
+  fetchTaskActivityWindow: vi.fn(),
+  streamTaskActivity: vi.fn(),
+  fetchGateThread: vi.fn(),
+}));
+vi.mock("@/lib/api", async (original) => ({ ...await original<typeof import("@/lib/api")>(), ...api }));
+vi.mock("@/components/work-list", () => ({ WorkList: () => <aside>Tasks</aside> }));
+vi.mock("@/components/work-switcher", () => ({ WorkSwitcher: () => null }));
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const LONG_TITLE = "Refund a payment that already settled across two ledgers and a very long review title";
+const LONG_PATH = "https://example.test/reviews/1234567890/files/src/payments/reconcile-settled-ledger.ts";
+
+function detail(partial: Partial<TaskDetail> = {}): TaskDetail {
+  return {
+    task_id: "task 1", title: LONG_TITLE, group: "in_progress", status: "running",
+    project_name: "Payments / North America / Production", created_at: "2026-01-01T00:00:00Z",
+    steps: [], gates: [],
+    ...partial,
+  } as TaskDetail;
+}
+
+let host: HTMLDivElement;
+let root: Root;
+
+async function settle() {
+  for (let i = 0; i < 8; i += 1) await act(async () => { await Promise.resolve(); });
+}
+
+async function show(node: ReactNode) {
+  await act(async () => { root.render(node); });
+  await settle();
+}
+
+/** Storage and matchMedia are read on mount, so a second case needs a new tree. */
+async function reopen(width = window.innerWidth) {
+  window.innerWidth = width;
+  act(() => root.unmount());
+  root = createRoot(host);
+  await show(<WorkPage sub="task/task%201" onNavigate={vi.fn()} />);
+}
+
+function button(label: string): HTMLButtonElement | undefined {
+  return [...host.querySelectorAll("button")].find((item) => item.textContent === label);
+}
+
+function page(): HTMLElement {
+  return host.firstElementChild as HTMLElement;
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  sessionStorage.clear();
+  clearWorkConversationMemory();
+  api.fetchTaskDetail.mockReset();
+  api.fetchChatMessages.mockReset();
+  api.fetchChatTargets.mockReset();
+  api.fetchTaskActivityWindow.mockReset();
+  api.streamTaskActivity.mockReset();
+  api.fetchGateThread.mockReset();
+  api.fetchTaskDetail.mockResolvedValue(detail());
+  api.fetchChatMessages.mockResolvedValue([]);
+  api.fetchChatTargets.mockResolvedValue([]);
+  api.fetchTaskActivityWindow.mockResolvedValue({ events: [], hasMore: false });
+  api.streamTaskActivity.mockReturnValue(() => {});
+  api.fetchGateThread.mockResolvedValue({ messages: [] });
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json({
+    status: "ok",
+    result: String(url).endsWith("/changes")
+      ? { task_id: "task 1", kind: "ok", scope: "task_branch", truncated: false, reason: null, files: [
+        { path: LONG_PATH, status: "modified", old_path: null },
+      ] }
+      : { activity: [{ seq: 1 }] },
+  })));
+  window.innerWidth = 1440;
+  window.innerHeight = 900;
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("work window columns", () => {
+  it("restores clamped column widths and a separate collapsed state", async () => {
+    localStorage.setItem("looper.work.col-left", "24");
+    localStorage.setItem("looper.work.col-right", "30");
+    await show(<WorkPage sub="task/task%201" onNavigate={vi.fn()} />);
+    const list = host.querySelector('aside[aria-label="任务列表"]') as HTMLElement;
+    const panel = host.querySelector('aside[aria-label="任务详情"]') as HTMLElement;
+    expect(list.style.width).toBe("24rem");
+    expect(panel.style.width).toBe("30rem");
+    expect(panel.getAttribute("role")).toBeNull();
+    expect(button("收起")).toBeTruthy();
+    expect(button("任务详情")).toBeUndefined();
+
+    localStorage.setItem("looper.work.col-left", "abc");
+    localStorage.setItem("looper.work.col-right", "");
+    localStorage.setItem("looper.work.right-collapsed", "true");
+    await reopen();
+    expect((host.querySelector('aside[aria-label="任务列表"]') as HTMLElement).style.width).toBe("20rem");
+    expect(host.querySelector('aside[aria-label="任务详情"]')).toBeNull();
+    expect(button("任务详情")?.getAttribute("aria-haspopup")).toBeNull();
+    expect(button("收起")).toBeUndefined();
+
+    localStorage.setItem("looper.work.col-left", "100");
+    localStorage.setItem("looper.work.col-right", "1");
+    localStorage.setItem("looper.work.right-collapsed", "false");
+    await reopen();
+    expect((host.querySelector('aside[aria-label="任务列表"]') as HTMLElement).style.width).toBe("28rem");
+    expect((host.querySelector('aside[aria-label="任务详情"]') as HTMLElement).style.width).toBe("16rem");
+  });
+
+  it("keeps dragging when storage throws", async () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("denied"); });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("denied"); });
+    await show(<WorkPage sub="task/task%201" onNavigate={vi.fn()} />);
+    const list = host.querySelector('aside[aria-label="任务列表"]') as HTMLElement;
+    const panel = host.querySelector('aside[aria-label="任务详情"]') as HTMLElement;
+    expect(list.style.width).toBe("20rem");
+    expect(panel.style.width).toBe("18rem");
+    expect(host.textContent).toContain(LONG_TITLE);
+    const handle = host.querySelector('[aria-label="调整左栏宽度"]') as HTMLElement;
+    await act(async () => {
+      handle.dispatchEvent(new PointerEvent("pointerdown", { clientX: 0, button: 0, pointerId: 1, bubbles: true }));
+      handle.dispatchEvent(new PointerEvent("pointermove", { clientX: 32, button: 0, pointerId: 1, bubbles: true }));
+    });
+    expect(list.style.width).toBe("22rem");
+    expect(panel.style.width).toBe("18rem");
+  });
+
+  it("remembers a drag and arrow-key width for this browser", async () => {
+    await show(<WorkPage sub="task/task%201" onNavigate={vi.fn()} />);
+    const list = host.querySelector('aside[aria-label="任务列表"]') as HTMLElement;
+    const handle = host.querySelector('[aria-label="调整左栏宽度"]') as HTMLElement;
+    expect(host.querySelectorAll('[role="separator"]')).toHaveLength(2);
+    await act(async () => {
+      handle.dispatchEvent(new PointerEvent("pointerdown", { clientX: 0, button: 0, pointerId: 1, bubbles: true }));
+      handle.dispatchEvent(new PointerEvent("pointermove", { clientX: 16, button: 0, pointerId: 1, bubbles: true }));
+    });
+    await act(async () => {
+      handle.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(list.style.width).toBe("22rem");
+    expect(localStorage.getItem("looper.work.col-left")).toBe("22");
+    await act(async () => { button("收起")?.click(); });
+    expect(host.querySelector('aside[aria-label="任务详情"]')).toBeNull();
+    expect(localStorage.getItem("looper.work.right-collapsed")).toBe("true");
+    expect(localStorage.getItem("looper.work.col-right")).toBeNull();
+    await act(async () => { button("任务详情")?.click(); });
+    expect((host.querySelector('aside[aria-label="任务详情"]') as HTMLElement).style.width).toBe("18rem");
+    expect(localStorage.getItem("looper.work.right-collapsed")).toBe("false");
+  });
+});
+
+describe("work window breakpoints and drawers", () => {
+  it("keeps three columns at 1440 and a fixed left column with a right drawer at 900", async () => {
+    window.innerWidth = 1440;
+    await show(<WorkPage sub="task/task%201" onNavigate={vi.fn()} />);
+    const panel = host.querySelector('aside[aria-label="任务详情"]') as HTMLElement;
+    expect(page().className).toContain("overflow-x-hidden");
+    expect(host.querySelectorAll('[role="separator"]')).toHaveLength(2);
+    expect(panel.getAttribute("role")).toBeNull();
+    expect(panel.className).not.toContain("fixed");
+
+    await reopen(900);
+    const list = host.querySelector('aside[aria-label="任务列表"]') as HTMLElement;
+    expect(list.style.width).toBe("20rem");
+    expect(list.className).not.toContain("fixed");
+    expect(host.querySelectorAll('[role="separator"]')).toHaveLength(0);
+    expect(host.querySelector('aside[aria-label="任务详情"]')).toBeNull();
+    await act(async () => { button("任务详情")?.click(); });
+    await settle();
+    const drawer = host.querySelector('[role="dialog"]') as HTMLElement;
+    expect(drawer.getAttribute("aria-modal")).toBe("true");
+    expect(drawer.className).toContain("fixed");
+    expect(drawer.className).not.toContain("inset-0");
+    expect(drawer.className).toContain("w-[min(24rem,calc(100vw-3rem))]");
+    expect(drawer.contains(host.querySelector('textarea[aria-label="消息"]'))).toBe(false);
+    const path = drawer.querySelector("li span[title]") as HTMLElement;
+    expect(path.title).toBe(LONG_PATH);
+    expect(path.className).toContain("[overflow-wrap:anywhere]");
+  });
+
+  it("opens drawers from the narrow page, traps focus, and closes only the top layer", async () => {
+    window.innerWidth = 700;
+    await show(<WorkPage sub="task/task%201" onNavigate={vi.fn()} />);
+    const heading = host.querySelector("h1") as HTMLElement;
+    const project = heading.parentElement?.parentElement?.querySelector("p") as HTMLElement;
+    const link = host.querySelector('a[href="#tasks/task%201"]') as HTMLAnchorElement;
+    const status = heading.nextElementSibling as HTMLElement;
+    expect(page().className).toContain("overflow-x-hidden");
+    expect(heading.className).toContain("truncate");
+    expect(heading.title).toBe(LONG_TITLE);
+    expect(heading.textContent).toBe(LONG_TITLE);
+    expect(status.textContent).toContain("运行中");
+    expect(status.compareDocumentPosition(project) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(project.className).toContain("truncate");
+    expect(project.title).toContain("Payments");
+    expect(project.compareDocumentPosition(link) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(link.className).toContain("truncate");
+    expect(link.title).toBe("#tasks/task 1");
+    expect(link.textContent).toBe("打开任务页面");
+    const slot = host.querySelector("[data-work-now]") as HTMLElement;
+    const history = host.querySelector('[aria-label="对话历史"]') as HTMLElement;
+    const composer = host.querySelector('textarea[aria-label="消息"]') as HTMLElement;
+    expect(history.contains(slot)).toBe(false);
+    expect(history.contains(composer)).toBe(false);
+    expect(slot.compareDocumentPosition(history) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(history.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(history.className).toContain("overflow-y-auto");
+    const list = host.querySelector('aside[aria-label="任务列表"]') as HTMLElement;
+    expect(list.hidden).toBe(true);
+    expect(list.getAttribute("role")).toBeNull();
+    expect(list.textContent).toContain("Tasks");
+
+    const listOpener = button("任务列表") as HTMLButtonElement;
+    const detailOpener = button("任务详情") as HTMLButtonElement;
+    await act(async () => { listOpener.click(); });
+    expect(list.getAttribute("role")).toBe("dialog");
+    expect(list.getAttribute("aria-modal")).toBe("true");
+    expect(document.activeElement).toBe(button("关闭"));
+    expect(host.querySelector('textarea[aria-label="消息"]')?.closest("[inert]")).not.toBeNull();
+    expect(list.className).toContain("w-[min(20rem,calc(100vw-3rem))]");
+
+    await act(async () => { detailOpener.click(); });
+    const detail = host.querySelector('aside[aria-label="任务详情"]') as HTMLElement;
+    expect(detail.getAttribute("role")).toBe("dialog");
+    expect(detail.className).toContain("w-[min(20rem,calc(100vw-3rem))]");
+    expect(Number(detail.style.zIndex)).toBeGreaterThan(Number(list.style.zIndex));
+    expect(document.activeElement?.textContent).toBe("关闭任务详情");
+    const focusable = [...detail.querySelectorAll<HTMLElement>("button:not(:disabled), a[href], summary")];
+    focusable.at(-1)?.focus();
+    await act(async () => { detail.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true })); });
+    expect(document.activeElement).toBe(focusable[0]);
+
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(host.querySelector('aside[aria-label="任务详情"]')).toBeNull();
+    expect(list.getAttribute("role")).toBe("dialog");
+    expect(document.activeElement).toBe(button("关闭"));
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(list.hidden).toBe(true);
+    expect(list.getAttribute("role")).toBeNull();
+    expect(document.activeElement).toBe(listOpener);
+    expect(host.querySelector('textarea[aria-label="消息"]')?.closest("[inert]")).toBeNull();
+  });
+});
+
+describe("work window message scroll", () => {
+  function geometry() {
+    let height = 120;
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.getAttribute("aria-label") === "对话历史" ? height : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute("aria-label") !== "对话历史") return 0;
+      return [...this.querySelectorAll<HTMLElement>("[data-feed-key]")].length * 60;
+    });
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  }
+
+  const message = (id: string) => ({ id, role: "assistant", content: id, created_at: "2026-01-01T00:00:00Z" });
+  function pane(ids: string[], extra: Partial<WorkConversationProps> = {}) {
+    return <WorkConversation identity={{ kind: "planner", taskId: "jump" }} canSend messages={ids.map(message)}
+      history="ready" draft="" onDraft={() => {}} staged={[]} onStaged={() => {}} onSend={() => {}} {...extra} />;
+  }
+  const history = () => host.querySelector('[aria-label="对话历史"]') as HTMLElement;
+  const jump = () => button("跳到最新");
+  const flush = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+  it("lands a fresh conversation on the newest row and offers a jump only after newer rows arrive", async () => {
+    geometry();
+    await act(async () => { root.render(pane(["1", "2", "3", "4", "5"])); });
+    await flush();
+    expect(history().scrollTop).toBe(history().scrollHeight);
+    expect(jump()).toBeUndefined();
+    history().scrollTop = 0;
+    await act(async () => { history().dispatchEvent(new Event("scroll")); });
+    expect(jump()).toBeUndefined();
+    const stayed = history().scrollTop;
+    await act(async () => { root.render(pane(["1", "2", "3", "4", "5", "6"])); });
+    await flush();
+    expect(history().scrollHeight - history().scrollTop - history().clientHeight).toBeGreaterThan(48);
+    expect(history().scrollTop).toBe(stayed);
+    expect(jump()).toBeTruthy();
+    await act(async () => { jump()?.click(); });
+    expect(history().scrollTop).toBe(history().scrollHeight);
+    expect(jump()).toBeUndefined();
+  });
+
+  it("hides the jump control when the reader returns to the bottom", async () => {
+    geometry();
+    await act(async () => { root.render(pane(["1", "2", "3", "4", "5"])); });
+    await flush();
+    history().scrollTop = 0;
+    await act(async () => { history().dispatchEvent(new Event("scroll")); });
+    await act(async () => { root.render(pane(["1", "2", "3", "4", "5", "6"])); });
+    await flush();
+    expect(jump()).toBeTruthy();
+    history().scrollTop = history().scrollHeight;
+    await act(async () => { history().dispatchEvent(new Event("scroll")); });
+    expect(jump()).toBeUndefined();
+  });
+});
