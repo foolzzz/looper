@@ -5316,14 +5316,21 @@ export async function updateVaultSettings(body: {
   return result;
 }
 
-export async function fetchResidentProfileSettings(): Promise<{ enabled: boolean }> {
-  const result = await callV1<{ enabled: boolean }>("/api/v1/profile_settings/get", {});
+export interface ResidentProfileSettings {
+  enabled: boolean;
+  /** Group turns run outside the main session: the profile is on, or main's session still holds it. */
+  group_turns_isolated: boolean;
+  group_isolation_reason: "routing" | "profile_on" | "main_holds_profile" | null;
+}
+
+export async function fetchResidentProfileSettings(): Promise<ResidentProfileSettings> {
+  const result = await callV1<ResidentProfileSettings>("/api/v1/profile_settings/get", {});
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
 
-export async function updateResidentProfileSettings(enabled: boolean): Promise<{ enabled: boolean }> {
-  const result = await callV1<{ enabled: boolean }>("/api/v1/profile_settings/update", { enabled });
+export async function updateResidentProfileSettings(enabled: boolean): Promise<ResidentProfileSettings> {
+  const result = await callV1<ResidentProfileSettings>("/api/v1/profile_settings/update", { enabled });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }

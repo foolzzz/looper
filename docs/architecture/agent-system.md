@@ -203,20 +203,35 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     dashboard and generated CLI use these operations; `chat_settings` keeps
     only reply stopping, completion turns, research order and the ledger.
     Lark and Telegram need no new configuration command.
-  - With the operator profile on (`manager.profile.enabled`), the default Manager
-    routes whatever the routing switch says (`session_routing.routes`), and a
-    group turn never runs in main. The operator's own group turn
+  - Group turns of the default Manager never run in a main session that holds the operator
+    profile (`session_routing.group_isolation`). That is so while the profile is on
+    (`manager.profile.enabled`) and, after it goes off, while main's current session still holds
+    it: the flag `manager.profile.main_session_holds` is stored before the profile first enters
+    main's input (if it cannot be stored, the profile is not injected), survives a restart, and is
+    cleared only when main starts a new session with `/new`. Once the profile has been on, group
+    turns return to main only when the profile is off AND main has started a new session. A new
+    main session with the profile still on is injected and flagged again. Main sessions that
+    existed before the flag have neither it nor the profile; nothing is backfilled. The routing
+    status and the profile view show `group_turns_isolated` and its reason (`routing`,
+    `profile_on`, `main_holds_profile`).
+    Group isolation alone is not routing: `session_routing.routes` stays the real routing switch
+    (and a scenario Manager's definition), and ops call-binding enforcement, the cross-chat merge
+    rule of mid-turn input and other senders' direct chats getting sessions of their own follow
+    only it. Under isolation alone those direct chats stay in main as before. What follows
+    isolation: the session key of group turns (`_user_key`, `completion_key`), the router being the
+    front door (`SessionRouter._fronts`: queueing, worker lifetime, idle sweep), resident admission,
+    group completion dispatch, the session-search gate and the startup reclaim of session
+    directories. The operator's own group turn
     (`operator_identity.group_sender`: a person on a bot channel whose sender id
     equals the bot's `operator_sender_id`) runs in an operator group session of
     that chat: a full-capability scoped session (`OPERATOR_GROUP_INPUTS`,
     `OPERATOR_GROUP_CONTRACT`) that holds only that chat, with no profile, persona,
     handoff or main history, and without the tools that return stored content
-    (`session_visibility.OPERATOR_GROUP_DENIED_TOOLS`). Any other sender's group
-    turn, and group completions, run in the routed group session. A shell in the
+    (`session_visibility.OPERATOR_GROUP_DENIED_TOOLS`, including `looper_config_export`). Any other
+    sender's group turn, and group completions, run in the routed group session. A shell in the
     operator group session can still read what main's shell can (the profile's
-    source note, main's transcripts, the Looper database); closing that is the
-    default-Manager sandbox's read-deny list. Other senders' direct chats also
-    route while the profile is on.
+    source note, main's transcripts, the Looper database and the runtime root's Looper API and
+    MCP credential files); closing that is the default-Manager sandbox's read-deny list.
   - A scenario Manager's independent `managers.session_routing` setting is
     `off` by default, `per_chat` or `scoped` (stored but not yet selectable through the operation). The operator-only
     `scenario_session_routing.get` operation takes `{"manager_id": "manager-example"}`;

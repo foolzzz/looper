@@ -284,7 +284,7 @@ export function ChatSettingsSection() {
               分会话：群和其他人的私聊各用一个会话
             </label>
             <p id={`${id}-routing-help`} className="text-xs text-muted-foreground">
-              默认关闭。只对默认管家生效：打开后每个飞书/Telegram 群和每个其他允许发送者的私聊有自己的会话，与主会话并行运行；关掉后全部回到主会话。
+              默认关闭。只对默认管家生效：打开后每个飞书/Telegram 群和每个其他允许发送者的私聊有自己的会话，与主会话并行运行；关掉后私聊回到主会话；群聊回合是否回到主会话取决于管家画像：画像开着，或主会话还保留着画像时，群聊继续与主会话隔离（见「设置 → 知识库」）。
             </p>
             {routingError && <p role="alert" className="break-words text-sm text-destructive">{routingError}</p>}
             {routingBots.length > 0 && <BotsNotice text={ROUTING_NOTICE} bots={routingBots} />}
