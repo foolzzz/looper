@@ -83,6 +83,8 @@
  "dsh_plugins.list": "inside",
  "dsh_plugins.register": "inside",
  "dsh_plugins.select": "inside",
+ "dsh_plugins.switch_get": "inside",
+ "dsh_plugins.switch_update": "inside",
  "dsh_plugins.unregister": "inside",
  "engine_settings.get": "inside",
  "engine_settings.update": "inside",

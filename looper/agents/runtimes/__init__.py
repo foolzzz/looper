@@ -525,6 +525,9 @@ class RuntimeAdapter(ABC):
     supported_models: ClassVar[frozenset[str] | None] = None
     # None uses the registry's shared effort levels; a tuple is this adapter's exact choices.
     effort_levels: ClassVar[tuple[str, ...] | None] = None
+    # Loads the local DSH plugins an Agent Profile's engine options name (``engine_options``): only the DSH runtime,
+    # and only on its sdk entry.
+    supports_plugins: ClassVar[bool] = False
     isolation_id: ClassVar[str]  # names its isolation flags in each run's record
     # The environment variables its provider binding owns: a provider's own variables (``ProviderSpec.env``)
     # cannot set them.

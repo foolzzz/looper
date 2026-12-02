@@ -48,7 +48,8 @@ if TYPE_CHECKING:
 PROVIDER_ID = "deepseek-official"
 KEY_ENV = "DEEPSEEK_API_KEY"
 DEFAULT_BASE_URL = "https://api.deepseek.com/anthropic"
-EFFORT_LEVELS = ("low", "high", "max")
+# ``off`` turns the model's reasoning off; empty keeps the default, ``high``.
+EFFORT_LEVELS = ("off", "low", "high", "max")
 # Catalog aliases whose wire id differs. Any other model id is sent unchanged:
 # DSH passes ids through, so a gateway's own models need no entry here.
 MODEL_MAP = {
@@ -363,6 +364,7 @@ class DshRuntime(RuntimeAdapter):
     protocols = frozenset({ApiProtocol.ANTHROPIC_MESSAGES})
     auth_kinds = frozenset({AuthKind.API_KEY})
     effort_levels = EFFORT_LEVELS
+    supports_plugins = True
     isolation_id = HOME_LAYOUT_ID
     provider_env_owned = frozenset({KEY_ENV, *_DIRECTORY_VARS})
     run_input = False
@@ -1573,7 +1575,7 @@ def validate_provider(provider: ProviderSpec, model: str, effort: str | None = N
     if not model.strip():
         raise RuntimeUnsupported("DSH requires a model id")
     if effort not in (None, "", *EFFORT_LEVELS):
-        raise RuntimeUnsupported("DSH effort must be low, high or max, or empty for high")
+        raise RuntimeUnsupported("DSH effort must be off, low, high or max, or empty for high")
     try:
         _base_url(provider.base_url)
     except RegistryError as exc:

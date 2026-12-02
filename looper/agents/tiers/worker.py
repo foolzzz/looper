@@ -2365,13 +2365,27 @@ class WorkerPool:
         agent_settings = agent_settings or await load_agent_settings(
             agent, project_id, parent_task_id or None, step_id=payload.get("task_id") or None,
             task_role=(task_role.key, task_role.version) if task_role is not None and parent_task_id else None)
+        room_for_plugins = ProjectExecution.from_row(project).room_on
+
+        async def plugins_checked(settings: AgentSettings) -> AgentSettings:
+            # A profile that loads DSH plugins runs only where they load: checked again here (old data, imports),
+            # and again for every profile a fallback moves to.
+            if settings.profile_error or not settings.profile.engine_options:
+                return settings
+            from ..runtimes import dsh_sdk_launch
+
+            if problem := await dsh_sdk_launch.launch_problem(settings.profile, agent.value, room_on=room_for_plugins):
+                return replace(settings, profile_error=problem)
+            return settings
+
+        agent_settings = await plugins_checked(agent_settings)
         fallbacks = fallbacks if fallbacks is not None else []
         while agent_settings.profile_error and agent_settings.profile.runtime.type != "acp":
             next_settings = await self._fallback_profile(agent_settings, agent, fallbacks, "profile_error",
                                                          parent_task_id, worker_id)
             if next_settings is None:
                 break
-            agent_settings = next_settings
+            agent_settings = await plugins_checked(next_settings)
         if agent_settings.profile_error and agent_settings.profile.runtime.type != "acp":
             logger.error("worker %s: %s", worker_id, agent_settings.profile_error)
             if parent_task_id:

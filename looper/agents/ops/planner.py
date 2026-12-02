@@ -579,6 +579,12 @@ async def _profile_set(call: PlannerCall) -> dict[str, Any]:
                                                f"you may choose: {', '.join(p['name'] for p in allowed) or 'none'}")
         try:
             await check_selection(profile["id"], [role.value])
+            if role is AgentType.WORKER:
+                # A plugin profile cannot run this task's Worker while its project's agent room is on.
+                from ..profile_registry import check_plugin_room
+
+                project = await db_projects.get_project(project_id) if project_id else None
+                await check_plugin_room(profile["id"], ProjectExecution.from_row(project).room_on)
         except RegistryError as exc:
             raise OpError(ErrorCode.INVALID, str(exc)) from None
     step_id = step["id"] if step else None

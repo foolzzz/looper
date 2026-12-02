@@ -126,7 +126,7 @@ def test_bridge_normalization_preserves_evidence_and_matches_fresh(bridge_source
                     # database has them.
                     added = ("agent-claude-code-fable-5-2", "agent-claude-code-sonnet-5-5", "agent-claude-code-haiku-5-5")
                     assert [r for r in after[table] if r["id"] not in added] == [
-                        {**r, "fallback_profile_id": None, "web_search": True} for r in before[table]]
+                        {**r, "fallback_profile_id": None, "web_search": True, "engine_options": "{}"} for r in before[table]]
                     assert [{**r, "created_at": None, "updated_at": None} for r in after[table] if r["id"] in added] == [
                         {**r, "created_at": None, "updated_at": None} for r in fresh_rows[table] if r["id"] in added]
                 elif table == "task_user_gates":

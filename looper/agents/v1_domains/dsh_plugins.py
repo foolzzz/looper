@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from ...db.connection import get_pool
-from .. import dsh_plugins
-from ..api_v1 import Operation, _array, _object
+from .. import dsh_plugin_switch, dsh_plugins
+from ..api_v1 import Operation, _array, _object, _BOOL
 from ..ops import ErrorCode, OpError
 
 _STR = {"type": "string", "minLength": 1}
@@ -33,7 +33,21 @@ _REMOVED = _object({"name": {"type": "string"}, "removed_versions": {"type": "in
 RESULTS: dict[str, Any] = {}
 # Level (outbound-review RFC, section 4): inside. Each operation reads or writes only Looper's own plugin store; the
 # plugin is not run by Looper's tools and nothing leaves the machine.
+_SWITCH = _object({"enabled": _BOOL}, closed=True)
+SWITCH_DESCRIPTION = (
+    "Experimental. Local DSH plugins on an Agent Profile are off until this switch is on, and they run only in a "
+    "Worker on the DSH sdk entry. 插件工具不受 DSH 沙箱约束，在进程内以操作者身份执行。"
+    + dsh_plugins.KEY_WARNING)
 OPERATIONS = (
+    Operation("dsh_plugins.switch_get", "POST", "/api/v1/dsh_plugins/switch_get",
+              "Read the experimental DSH plugins switch.",
+              "Read the experimental DSH plugins switch. It is off by default. " + SWITCH_DESCRIPTION,
+              _object({}, closed=True), _SWITCH, risk="read", operator_only=True),
+    Operation("dsh_plugins.switch_update", "POST", "/api/v1/dsh_plugins/switch_update",
+              "Turn the experimental DSH plugins switch on or off.",
+              "Turn the experimental DSH plugins switch on or off. A null restores the default (off). " + SWITCH_DESCRIPTION,
+              _object({"enabled": {"type": ["boolean", "null"]}}, ["enabled"], closed=True), _SWITCH,
+              risk="high", confirms=True, operator_only=True),
     Operation("dsh_plugins.list", "POST", "/api/v1/dsh_plugins/list",
               "List the registered local DSH plugins.",
               "List the registered local DSH plugins. Each shows its versions and the tools it registers; the built-in "
@@ -58,12 +72,14 @@ OPERATIONS = (
 ProfileReferences = Callable[[str], Awaitable[list[str]]]
 
 
-async def no_profile_references(name: str) -> list[str]:
-    """The Profiles that reference ``name``. No Profile field carries plugins yet; the field's change replaces this."""
-    return []
+async def stored_profile_references(name: str) -> list[str]:
+    """The Profiles whose engine options load ``name``."""
+    from ...db import profile_registry as db
+
+    return await db.profiles_loading_plugin(name)
 
 
-profile_references: ProfileReferences = no_profile_references
+profile_references: ProfileReferences = stored_profile_references
 engine_factory: Callable[[], dsh_plugins.Engine] = dsh_plugins.DshEngine
 installer: dsh_plugins.Runner = dsh_plugins.run_process
 
@@ -105,6 +121,12 @@ async def _blocking(function: Callable[..., Any], *args: Any, **kwargs: Any) -> 
 
 
 async def impact(server, operation, arguments, principal, headers, confirmation: dict[str, Any] | None = None):
+    if operation.operation_id == "dsh_plugins.switch_update":
+        value = arguments["enabled"]
+        state = "off" if value is None else ("on" if value else "off")
+        return (f"把实验开关「Agent Profile 的 DSH 插件」设为{'开' if state == 'on' else '关'}。"
+                f"{dsh_plugins.SANDBOX_WARNING}{dsh_plugins.KEY_WARNING}"
+                "开关只影响之后的保存和启动；已保存的 Profile 不变。")
     if operation.operation_id not in ("dsh_plugins.register", "dsh_plugins.unregister"):
         return None  # reads and selecting a version are not confirmed
     root = _root(server)
@@ -125,6 +147,10 @@ async def impact(server, operation, arguments, principal, headers, confirmation:
 
 
 async def run(server, operation, arguments, principal, headers, confirmation: dict[str, Any] | None = None):
+    if operation.operation_id == "dsh_plugins.switch_get":
+        return await dsh_plugin_switch.view()
+    if operation.operation_id == "dsh_plugins.switch_update":
+        return await dsh_plugin_switch.update(arguments["enabled"])
     root = _root(server)
     registry = dsh_plugins.Registry(root)
     match operation.operation_id:

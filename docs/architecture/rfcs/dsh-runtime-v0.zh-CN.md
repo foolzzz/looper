@@ -71,7 +71,7 @@ owner 数据位于 `<runtime_root>/.local/dsh/owners/<opaque-owner>/`，其下�
 
 - `auth=API_KEY` 且含 `ANTHROPIC_MESSAGES`；纯 `OPENAI_CHAT`、Responses、OAuth 拒绝。
 - 精确模型映射：`deepseek-flash` / `deepseek-flash[1m]` → `deepseek-flash`；`deepseek-v4-pro` / `deepseek-v4-pro[1m]` → `deepseek-v4-pro`。保留原 provider catalog 的成员校验。其他别名直接拒绝，不做前缀或日期后缀猜测。（已取代：现在接受 provider 下保存的任何模型，模型 id 原样发送，只有两个 `[1m]` 别名在发送时去掉后缀；registry view 的 DSH `supported_models` 为 null。）
-- effort：未设则采用 dsh 默认 `high`；dsh 包本身接受 `off / low / high / max`，但 Looper 当前设置入口没有 `off`，v0 对外仅接受 `low / high / max`；拒绝 `off/medium/xhigh`，不静默映射，也不扩大共享 effort 枚举。
+- effort：未设则采用 dsh 默认 `high`；dsh 包本身接受 `off / low / high / max`，Looper 同样接受 `off`（关闭思考；默认仍是 `high`），拒绝 `medium/xhigh`，不静默映射，也不扩大共享 effort 枚举。
 - `baseURL` 取绑定 provider 的 `base_url`，为空才用 `https://api.deepseek.com/anthropic`。沿用 URL 校验；传给 dsh 由其追加 `/v1/messages`，已有最终 `/v1` 不重复。不能把 OpenAI `/v1/chat/completions` 根改写成 Messages 根。[D8]
 
 同一 adapter 校验函数在 Profile 创建/更新、provider 更新影响检查、运行时绑定调用；registry view 增加可选 `supported_models`（其他 runtime 为 null），UI 消费同一精确集合。无需新 DB 厂商字段。DeepSeek preset 已有 Messages API 和 `[1m]` catalog；无需改其默认模型。
@@ -232,4 +232,16 @@ DSH 插件是引擎属性，不进能力目录。本节只描述登记：把操�
 - **冒烟**：用本地假端点启动一次 `dsh --profile` 副本，stdout 出现非协议行则以 `stdout_polluted` 拒绝登记；工具集与不带插件的基线启动做差得到该插件注册的工具；插件工具与内置工具同名（定义不同，或同名出现两次）时记录并以 `tool_name_collision` 拒绝，不会被集合差悄悄吃掉（定义逐字节相同的同名工具无法区分，属已知限制）。冒烟没有沙箱，环境从空构造（私有 HOME 与 DSH home，无操作者令牌与数据库地址，本地假模型端点）。
 - **版本**：同名重登是新的不可变版本并成为默认选择，旧版本保留给运行中的会话；回滚是 `select` 旧版本；被 Profile 引用的插件不能卸载，错误里点名这些 Profile（引用查询随 Profile 字段落地，当前没有 Profile 字段，返回空）。
 - **可选内置插件**：显式白名单（代码常量，逐个评审），排除 hooks 桥和 MCP 客户端；config 键必须已知，路径型取值必须是绝对路径并通过与源目录相同的检查，config 进指纹，导出时凡键名含 key/token/secret/pass/pwd/jwt/private/auth/credential/cookie/session 的字符串、对象和数组整体掩码，形如 `Bearer …` 的取值掩码，URL 里的用户名密码和查询串/片段里名字像秘密的参数值替换，形如 JWT、常见令牌前缀、长令牌样 blob 或自带 token/secret 字样的无空白取值整体掩码，名字像秘密的键下的数字掩码（`max`、`limit`、`timeout` 这类计数键除外），路径值只留哈希。
-- **未包含**：Profile 字段与 patch 生成、启动时调用 `verify_registered`、dashboard 页面、网关与平台工具。
+- **未包含**：dashboard 页面、网关与平台工具；使用见第 11 节。
+
+
+## 11. Profile 使用本地插件（实验，默认关闭）
+
+`engine_options.dsh_plugins: [{id, name, version, fingerprint, config}]` 是 Agent Profile 的类型化字段；旧行读作空列表，存 `{}`。config 进指纹和启动清单，导出时掩码（附 `config_sha256`；导入时掩码值按哈希从已存 Profile 还原，否则拒绝）。只有声明支持的运行时（DSH）接受它。
+
+- **写入**：和 `env` 同一个按路径的写保护（`env_guard`，含配置导入）：模型和 API 客户端不能写，原样回传的已存值被丢弃，操作者照常写。
+- **拒绝（保存时，所有 agent_setting_layers 层、任务与计划选择、Manager 会话、导入和 Profile 更新都经 `check_roles`，启动时再查一次，失败即关闭）**：带插件的 Profile 只能给 Worker；已绑到其他角色的 Profile 不能加插件；开启 agent room 的任务若会走 sdk 路径被拒。explorer 与 consult 拿到去掉插件的 Profile，并写一条审计行。
+- **Reviewer**：以 `Access.FULL` 启动（`Launch.access_level` 只对 Planner 返回只读），因此不给 Reviewer 绑定带插件的 Profile。
+- **启动计划**（纯函数 `dsh_sdk_launch.plan_launch`）：对每个插件 `verify_registered`；patch 的 insert 条目与 #1990 的组合合并；插件树从存储只读引用到每次新建的 home；守卫白名单只多出记录在案的插件工具；清单含每个插件的名称、版本、指纹、config 哈希和 patch 哈希。已固定的旧指纹仍可启动，只有「没有选中版本」算未选。
+- **开关**：操作者专用的 `dsh_plugins.switch_get` 与 `switch_update`，说明里写明「在准入网关上线之前，插件还能读到这个 Profile 的模型 API key。」
+- **未包含**：sdk 入口本身（#1989）；在它合入前 `sdk_entry_enabled` 恒为假，带插件的 Profile 启动即拒绝。
