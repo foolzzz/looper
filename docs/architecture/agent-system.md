@@ -611,16 +611,32 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     `AGENTS.md` at the root of the working directory into the system prompt, fenced as untrusted;
   - `--permission-mode acceptEdits --permission-prompts none` with sandboxed Bash allowed; allow rules for `Read`,
     `Skill`, `WebFetch`, `WebSearch` and the launch's MCP servers; deny rules for reading and editing the protected
-    paths, and for editing `.claude/**` in the working directory, shell start-up files and Claude Code's settings.
+    paths, and for editing `.claude/**` in the working directory, shell start-up files and Claude Code's settings;
+  - writes refused to the Write/Edit tools and to sandboxed commands: `CLAUDE.md`, `AGENTS.md` and `CLAUDE.local.md`
+    at the root of the working directory (a later start without this sandbox loads them as instructions); the
+    running service's environment (`sys.prefix`) and Looper package directory, resolved from the running interpreter
+    wherever they are (a changed `.pth` file or module would run outside the sandbox at the next service start); and
+    the `.git` parts and shared write roots the direct session also pins (`git_deny_write`, `shared_write_roots`) for
+    the working directory's repository and for the checkout the service runs from. Inside a directory that is
+    writable as a whole this list is a second layer, not the boundary: the default Manager's working directory is
+    the directory the service runs from, and moving it elsewhere is a separate decision, required before anyone
+    turns the switch on, so that the writable area no longer contains the service's code;
+  - other local CLIs' login material in the home directory is readable by a sandboxed command unless it is on the
+    read deny list; whether to list more of it is a pending operator choice and this switch does not decide it.
 
   Before every user turn Looper reads the effective settings, sandbox, permission rules and hooks back (and the
-  permission mode at a launch or resume). A mismatch, an unanswered request or a launch that cannot be built refuses
-  the turn: the process is killed, the message is not written, the reply names the failed check and the log has the
-  detail. There is no unsandboxed fallback. A change takes effect from the next message; turns the CLI starts on its
+  permission mode at a launch or resume). A mismatch, an unanswered request, a launch that cannot be built or a
+  machine that cannot run the sandbox refuses the turn: the process is killed, the message is not written, the reply
+  names the failed check and a typed reason (`manager_shell_sandbox.RefusalReason`: `sandbox_unavailable`,
+  `launch_not_built`, `settings_mismatch`, `readback_unanswered`), the turn's record and the chat's status line start
+  with `shell_sandbox/<reason>`, and the log has the detail. There is no unsandboxed fallback. A change takes effect from the next message; turns the CLI starts on its
   own between messages run in the process as it was started. Verified on macOS only, by the opt-in
   `tests/test_manager_shell_sandbox_probe.py`. The sandbox covers Bash and its children: file tools are held by the
   permission rules, and MCP servers, hooks and web tools run outside it. Off, command lines, settings, prompts and
-  behaviour are unchanged.
+  behaviour are unchanged. With it on, commands that write a temporary file (`mktemp`, `/tmp`), write a cache in the
+  home directory, connect to the service port directly, or are compound (`git -c … commit`, `$(…)`) fail or are
+  refused as needing approval; read-only git, version checks, Python, pipes, HTTPS to an allowed host, writes inside
+  the working directory and Looper's MCP tools work.
 - **Delivery guard** (`delivery_guard.py`, `delivery_guard_manager.py`, `manager.delivery_guard.enabled`, default off):
   the pure policy defines a user's delivery debt (`owed`, then `paid` on non-empty top-level text),
   exempts completion and autonomous turns, and permits at most two hidden follow-ups after a successful
