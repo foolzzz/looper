@@ -20,7 +20,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,11 +59,15 @@ REVERSE_CHANNEL_PREFIX = "typert"
 TOOL_PLUGINS_DISABLED = (
     "bash-sandbox", "pwsh-sandbox", "tool-todo", "tool-working-directory", "plan-mode", "mcp-resources",
 )
+# The permission presets wait for a confining shell service that Looper's shell is not, so the entry could never
+# activate. Off, a healthy launch has no inactive entry and any "did not activate" warning is a hard signal.
+PERMISSION_DISABLED = ("permission",)
 DISABLED = tuple(dict.fromkeys((*RUNNER_DISABLED, *SDK_ONLY_DISABLED, *REVERSE_CHANNEL_DISABLED,
-                                *TOOL_PLUGINS_DISABLED)))
+                                *TOOL_PLUGINS_DISABLED, *PERMISSION_DISABLED)))
 
 # Tool names the model sees, by role. Every other tool, built in or from a plugin, is refused by the guard.
 WORKER_TOOLS = ("bash", "edit", "glob", "grep", "read", "write")
+WRITE_TOOLS = frozenset({"bash", "edit", "write"})
 MODEL_VISIBLE_TOOLS: Mapping[str, tuple[str, ...]] = {"worker": WORKER_TOOLS}
 # Plugins Looper ships; each is loaded from the package directory by file URL and fingerprinted.
 LOOPER_PLUGINS = ("guard", "bash")
@@ -73,17 +76,31 @@ LOOPER_PLUGIN_IDS = {"guard": "looper-dsh-guard", "bash": "looper-dsh-bash"}
 KEY_ENV = "DEEPSEEK_API_KEY"
 DEFAULT_TOOL_TIMEOUT_S = 120
 MAX_TOOL_TIMEOUT_S = 600
-# Names that load code or change what the process links against. Refused when a setting names them, dropped when
-# only the service's own environment carries them.
-_REFUSED_ENV = re.compile(r"^(?:NODE_.*|LD_.*|DYLD_.*|BASH_ENV|ENV|PYTHONSTARTUP)$", re.IGNORECASE)
-# Names Looper alone sets: its layout and the provider binding win over any setting.
-_OWNED_PREFIXES = ("DSH_", "XDG_", "DEEPSEEK_", "ANTHROPIC_", "OPENAI_")
-_LAYOUT_NAMES = frozenset({"HOME", "TMPDIR", "TEMP", "TMP"})
+# What a failed entry looks like on the process's stderr after start-up: DSH's own warning, and the guard's
+# deny-all notice (it stays active but refuses every call when it cannot use its config).
+_INACTIVE_MARKERS = ("did not activate", "LOOPER_GUARD_DENY_ALL")
+# The child environment is an allowlist. A settings entry may name only these (locale, time zone, terminal); the
+# service's own environment may add the proxy and certificate names below and PATH. Anything else (NODE_*, LD_*,
+# OPENSSL_*, BASH_ENV, PATH ...) is refused in settings and dropped from the service environment: these names load
+# code or pick the interpreter before any plugin runs. PATH is never taken from settings.
+SETTINGS_ENV_ALLOWED = frozenset({
+    "LANG", "LANGUAGE", "LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME",
+    "TZ", "TERM", "NO_COLOR",
+})
+SERVICE_ENV_ALLOWED = frozenset({
+    "PATH", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "all_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR",
+}) | SETTINGS_ENV_ALLOWED
 REVERSE_REQUEST_REFUSED = -32601
+INVALID_REQUEST = -32600
 
 
 class CompositionRefused(RuntimeUnsupported):
     """The requested sdk launch cannot be composed safely; nothing was started."""
+
+
+class PluginInactive(CompositionRefused):
+    """The process started but an entry did not activate (or the tool set is not the role's): stop it, do not prompt."""
 
 
 # --- plugins shipped with Looper -----------------------------------------------------------------------------------
@@ -105,7 +122,7 @@ def plugin_fingerprint(directory: Path = PLUGIN_DIR) -> str:
 
 # The digest of the tree that ships. A change to any plugin file must change this line in the same commit; the
 # launch recomputes the digest and refuses to start on a difference (a tampered or half-upgraded installation).
-LOOPER_PLUGINS_FINGERPRINT = "1749dbe796b8cd0457d7a7041616ac9f6ce706307f4aad41961d4c759280c9a7"
+LOOPER_PLUGINS_FINGERPRINT = "a7b9256f1dd45dc3a7921092b2eeeb61075427082575fd4aefd90956a274663b"
 
 
 def require_plugin_integrity(directory: Path = PLUGIN_DIR, expected: str | None = None) -> str:
@@ -133,7 +150,8 @@ def _inside(path: Path, roots: Sequence[Path]) -> bool:
 def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: str | Path,
               add_dirs: Sequence[str | Path] = (), effort: str = "high", context_window: int | None = None,
               key_env: str = KEY_ENV, plugin_dir: Path = PLUGIN_DIR,
-              tool_timeout_s: int = DEFAULT_TOOL_TIMEOUT_S, read_only: bool = False) -> list[dict[str, Any]]:
+              tool_timeout_s: int = DEFAULT_TOOL_TIMEOUT_S, read_only: bool = False,
+              shell_env: Sequence[str] = ()) -> list[dict[str, Any]]:
     """The ``--patch`` rows of one sdk launch for a role.
 
     Complete configs: a patch replaces each plugin's config. ``add_dirs`` are the extra directories the session
@@ -141,6 +159,12 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
     tools = MODEL_VISIBLE_TOOLS.get(role)
     if tools is None:
         raise CompositionRefused(f"the sdk entry has no composition for the {role} role yet")
+    if read_only and WRITE_TOOLS & set(tools):
+        # The runner refuses this combination too; there is no read-only composition of the worker tool set.
+        raise CompositionRefused("the sdk entry has no read-only composition: its tool set can write and run commands")
+    if (isinstance(tool_timeout_s, bool) or not isinstance(tool_timeout_s, int)
+            or not 0 < tool_timeout_s <= MAX_TOOL_TIMEOUT_S):
+        raise CompositionRefused(f"the tool timeout must be a whole number of seconds from 1 to {MAX_TOOL_TIMEOUT_S}")
     if not route or not model or not base_url:
         raise CompositionRefused("the sdk entry needs a route, a model and an endpoint")
     cwd = Path(workspace).absolute()
@@ -158,9 +182,9 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
     rows: list[dict[str, Any]] = [{"id": name, "disabled": True} for name in DISABLED]
     rows += [{"id": name, "config": value} for name, value in config.items()]
     for plugin, extra in (
-        ("guard", {"allow": list(tools), "roots": roots, "cwd": str(cwd), "readOnly": read_only}),
-        ("bash", {"roots": roots, "cwd": str(cwd), "defaultTimeoutS": tool_timeout_s,
-                  "maxTimeoutS": MAX_TOOL_TIMEOUT_S}),
+        ("guard", {"allow": list(tools), "roots": roots, "cwd": str(cwd)}),
+        ("bash", {"roots": roots, "cwd": str(cwd), "envNames": sorted(shell_env),
+                  "defaultTimeoutS": tool_timeout_s, "maxTimeoutS": MAX_TOOL_TIMEOUT_S}),
     ):
         if plugin == "bash" and "bash" not in tools:
             continue
@@ -217,6 +241,9 @@ def _private_dir(directory: Path, *, root: Path) -> None:
 def prepare_layout(root: str | Path, *, workspace: str | Path, add_dirs: Sequence[str | Path] = ()) -> SdkLayout:
     """Create the private tree under ``root``; ``root`` must be outside the working directory and added directories."""
     layout = SdkLayout(Path(root).absolute())
+    if layout.root.is_symlink() or (layout.root.exists() and (not layout.root.is_dir() or any(layout.root.iterdir()))):
+        # A launch never reuses an earlier launch's files: DSH applies patch layers it finds under its home.
+        raise CompositionRefused("the DSH private directory of a launch must be new or empty")
     guarded = [Path(p).absolute().resolve() for p in (workspace, *add_dirs)]
     resolved = layout.root.resolve()
     if _inside(resolved, guarded) or any(_inside(g, [resolved]) for g in guarded):
@@ -230,15 +257,22 @@ def prepare_layout(root: str | Path, *, workspace: str | Path, add_dirs: Sequenc
 
 def sdk_environment(layout: SdkLayout, *, inherited: Mapping[str, str], settings: Mapping[str, str] = {},
                     binding: Mapping[str, str] = {}) -> dict[str, str]:
-    """The child environment. Explicit settings naming a module-loading or linker variable are refused (they would
-    run before and outside every plugin check); the service's own such variables are dropped. Looper's layout and the
-    provider binding are authoritative over both."""
-    refused = sorted(name for name in (*settings, *binding) if _REFUSED_ENV.match(name))
+    """The child environment, built from fixed name lists. A settings name outside ``SETTINGS_ENV_ALLOWED`` and a
+    binding name other than the provider key are refused (they would run code or pick the interpreter before and
+    outside every plugin check); the service's own variables outside ``SERVICE_ENV_ALLOWED`` are dropped. ``PATH``
+    comes from the service only. Looper's layout and the provider binding are authoritative."""
+    refused = sorted({*(n for n in settings if n not in SETTINGS_ENV_ALLOWED), *(n for n in binding if n != KEY_ENV)})
     if refused:
         raise CompositionRefused("the sdk entry refuses these environment settings: " + ", ".join(refused))
-    visible = {k: v for k, v in {**inherited, **settings}.items()
-               if not _REFUSED_ENV.match(k) and k not in _LAYOUT_NAMES and not k.startswith(_OWNED_PREFIXES)}
+    visible = {k: v for k, v in inherited.items() if k in SERVICE_ENV_ALLOWED and k not in settings}
+    visible.update(settings)
+    visible.setdefault("PATH", os.defpath)
     return {**visible, **layout.env, **binding}
+
+
+def shell_environment_names(env: Mapping[str, str]) -> list[str]:
+    """The names the model's shell receives: the process environment without DSH's own variables and the binding."""
+    return sorted(name for name in env if name != KEY_ENV and not name.startswith("DSH_"))
 
 
 @dataclass(frozen=True)
@@ -257,6 +291,27 @@ class SdkComposition:
     def argv(self, executable: str) -> list[str]:
         return [executable, "--profile", "sdk", "--patch", str(self.patch_file)]
 
+    def require_active(self, *, stderr: str, tool_names: Sequence[str] | None = None) -> None:
+        """Fail closed after start: DSH keeps serving when an optional entry (such as the Looper guard or shell)
+        fails to activate, so the host calls this with the process's stderr as soon as ``initialize`` returned (and
+        with the first request's tool names when it has them) and stops the process on ``PluginInactive`` before any
+        prompt is sent."""
+        if any(marker in stderr for marker in _INACTIVE_MARKERS):
+            raise PluginInactive("a DSH entry did not activate; the sdk process must be stopped")
+        if tool_names is not None and sorted(tool_names) != sorted(self.tools):
+            raise PluginInactive("the model-visible tool set is not the role's; the sdk process must be stopped")
+
+
+def _require_directory(path: str | Path, what: str) -> None:
+    if not Path(path).is_dir():
+        raise CompositionRefused(f"the {what} does not exist or is not a directory")
+
+
+def _require_plugin_files(directory: Path) -> None:
+    for name in LOOPER_PLUGINS:
+        if not (directory / name / "index.js").is_file():
+            raise CompositionRefused(f"the Looper DSH plugin {name} is missing")
+
 
 def compose(*, root: str | Path, role: str, route: str, model: str, base_url: str, workspace: str | Path,
             inherited: Mapping[str, str], settings: Mapping[str, str] = {}, binding: Mapping[str, str] = {},
@@ -265,11 +320,17 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
             plugin_dir: Path = PLUGIN_DIR, expected_fingerprint: str | None = None) -> SdkComposition:
     """Everything a transport needs to start one sdk process for ``role``, or a refusal before anything is written."""
     fingerprint = require_plugin_integrity(plugin_dir, expected_fingerprint)
+    _require_plugin_files(plugin_dir)
+    # A missing directory would make the Looper plugins fail to activate, and DSH starts anyway without them.
+    _require_directory(workspace, "working directory")
+    for extra in add_dirs:
+        _require_directory(extra, "added directory")
+    env = sdk_environment(SdkLayout(Path(root).absolute()), inherited=inherited, settings=settings, binding=binding)
     patch = sdk_patch(role=role, route=route, model=model, base_url=base_url, workspace=workspace,
                       add_dirs=add_dirs, effort=effort, context_window=context_window,
-                      tool_timeout_s=tool_timeout_s, read_only=read_only, plugin_dir=plugin_dir)
-    # Refusals come before anything is created on disk.
-    env = sdk_environment(SdkLayout(Path(root).absolute()), inherited=inherited, settings=settings, binding=binding)
+                      tool_timeout_s=tool_timeout_s, read_only=read_only, plugin_dir=plugin_dir,
+                      shell_env=shell_environment_names(env))
+    # Every refusal above comes before anything is created on disk.
     layout = prepare_layout(root, workspace=workspace, add_dirs=add_dirs)
     text = json.dumps(patch, sort_keys=True, ensure_ascii=False)
     fd = os.open(layout.patch_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -282,16 +343,28 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
 # --- reverse requests ----------------------------------------------------------------------------------------------
 
 
-def refuse_reverse_request(frame: Mapping[str, Any], record: Callable[[str], None] | None = None) -> dict[str, Any] | None:
-    """The answer to a frame the dsh process sent to the host: a request (it has a method and an id) is refused with
-    -32601 and logged; a notification gets no answer. Looper registers no host handler on this path, so there is no
-    method it would run on the process's behalf."""
+def refuse_reverse_request(frame: Any, record: Callable[[str], None] | None = None) -> dict[str, Any] | None:
+    """The answer to a frame the dsh process sent to the host. A request (a method and an id) is refused with -32601
+    and logged; a request that is not well formed (a method that is not text, an id that is neither an integer, a
+    string nor null, a frame that is not an object) is answered with -32600 and logged; a notification and a response
+    get no answer. Looper registers no host handler on this path, so there is no method it would run on the
+    process's behalf. The process controls the text it sends, so only a bounded repr of the method is logged."""
+    write = record or log.warning
+    if not isinstance(frame, Mapping):
+        write("dsh sdk process sent a frame that is not a request: refused")
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": INVALID_REQUEST, "message": "invalid request"}}
+    if "method" not in frame:
+        return None  # a response to one of the host's own requests
     method, ident = frame.get("method"), frame.get("id")
-    if not isinstance(method, str) or "id" not in frame:
+    valid_id = ident is None or (isinstance(ident, (int, str)) and not isinstance(ident, bool))
+    if not isinstance(method, str) or not valid_id:
+        if "id" not in frame and isinstance(method, str):
+            return None
+        write(f"dsh sdk process malformed request refused: {repr(method)[:80]}")
+        return {"jsonrpc": "2.0", "id": ident if valid_id else None,
+                "error": {"code": INVALID_REQUEST, "message": "invalid request"}}
+    if "id" not in frame:
         return None
-    if ident is not None and (not isinstance(ident, (int, str)) or isinstance(ident, bool)):
-        return None
-    text = f"dsh sdk process request refused: {method[:80]}"
-    (record or log.warning)(text)
+    write(f"dsh sdk process request refused: {method[:80].encode('unicode_escape').decode()}")
     return {"jsonrpc": "2.0", "id": ident, "error": {"code": REVERSE_REQUEST_REFUSED,
                                                     "message": "this host serves no requests"}}

@@ -1,7 +1,8 @@
 // Looper-shipped bash tool: a port of the runner's executor (runners/dsh/src/exec.ts) so the sdk path keeps
 // the same behaviour as today's default runner: its own process group per call, a deadline with TERM then KILL,
 // an output cap, and group cleanup even when this process dies. DSH's own tool-bash stays disabled.
-// This is not a sandbox: the command runs as the operator. Config: { cwd, roots, defaultTimeoutS, maxTimeoutS }.
+// This is not a sandbox: the command runs as the operator. Config: { cwd, roots, envNames, defaultTimeoutS,
+// maxTimeoutS }. The shell's environment is an allowlist: exactly the names in envNames, taken from this process.
 import { fork } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
@@ -13,19 +14,34 @@ export const inject = ['tools']
 const KILL_GRACE_MS = 2000
 const OUTPUT_CAP = 100 * 1024
 const EXECUTOR = fileURLToPath(new URL('./executor.js', import.meta.url))
-// The model's shell never sees the provider key, DSH's own state variables or a module-loading hook.
-const HIDDEN = /^(?:DSH_|DEEPSEEK_|ANTHROPIC_|OPENAI_|NODE_)/
-
 function signalGroup(pid, signal) {
   try { process.kill(-pid, signal) } catch (error) { if (error.code !== 'ESRCH') throw error }
 }
 
+// Keep a finished call's group in the tracked set until it is gone, so a background process it left behind is
+// still killed when this plugin is disposed (the runner does the same in exec.ts).
+function trackGroup(processes, pid) {
+  try { process.kill(-pid, 0) } catch (error) {
+    if (error.code === 'ESRCH') { processes.delete(pid); return }
+  }
+  setTimeout(() => trackGroup(processes, pid), 100).unref()
+}
+
+const positive = value => Number.isInteger(value) && value > 0
+
 export function apply(ctx, config) {
+  if (!positive(config?.defaultTimeoutS) || !positive(config?.maxTimeoutS)) {
+    throw new Error('looper bash: the timeouts must be positive integers')
+  }
+  if (!Array.isArray(config.envNames) || !config.envNames.every(item => typeof item === 'string')) {
+    throw new Error('looper bash: envNames must be a list of variable names')
+  }
   const session = { cwd: config.cwd, roots: canonicalRoots(config.roots ?? [config.cwd]) }
   const processes = new Set()
   const owned = new Set()
   const ceiling = Math.min(config.defaultTimeoutS, config.maxTimeoutS) * 1000
-  const childEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !HIDDEN.test(key)))
+  const shellNames = new Set(config.envNames)
+  const childEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => shellNames.has(key)))
   ctx.effect(() => () => {
     for (const pid of processes) signalGroup(pid, 'SIGKILL')
     for (const child of owned) if (child.connected) child.disconnect()
@@ -71,7 +87,7 @@ export function apply(ctx, config) {
             if (child.connected) child.disconnect()
             child.kill('SIGKILL')
           }
-          if (pid !== undefined) processes.delete(pid)
+          if (pid !== undefined) trackGroup(processes, pid)
           log('result')
           if (stopping === 'abort') { reject(new DOMException('bash aborted', 'AbortError')); return }
           if (error && !stopping) { reject(error); return }

@@ -31,7 +31,7 @@ KEY = "synthetic-offline-key"
 PINNED_ENABLED = frozenset({
     "agent", "agent-default-model", "agent-loop", "approval", "attachment-local", "command-compact",
     "command-feedback", "commands", "compaction-basic", "deepseek-llm-api-extensions", "fs-sandbox", "image-offload",
-    "llm", "llm-deepseek", "looper-dsh-bash", "looper-dsh-guard", "permission", "repeat-tool-reminder", "sandbox",
+    "llm", "llm-deepseek", "looper-dsh-bash", "looper-dsh-guard", "repeat-tool-reminder", "sandbox",
     "sandbox-policy", "sdk-app-startup", "sdk-jsonrpc-server", "session", "session-checkpoint-policy",
     "session-persistence-jsonl", "session-projection", "session-projection-cache", "session-query-sqlite",
     "shell-env", "spill-local", "storage", "storage-domain", "storage-json", "subprocess", "system-prompt",
@@ -51,13 +51,13 @@ def installation():
     return executable, node
 
 
-def _compose(tmp_path, installation, url):
+def _compose(tmp_path, installation, url, **extra):
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
     return sdk.compose(root=tmp_path / "process", role="worker", route="deepseek-official", model="deepseek-flash",
-                       base_url=url, workspace=workspace, binding={"DEEPSEEK_API_KEY": KEY},
+                       base_url=url, workspace=workspace, **extra, binding={"DEEPSEEK_API_KEY": KEY},
                        inherited={"PATH": os.pathsep.join((str(Path(installation[1]).parent), os.defpath)),
-                                  "LANG": "en_US.UTF-8", "NO_COLOR": "1", "PLAIN_VISIBLE": "yes"})
+                                  "LANG": "en_US.UTF-8", "NO_COLOR": "1"}, settings={"TZ": "UTC"})
 
 
 class Process:
@@ -124,14 +124,20 @@ class Process:
         self.stderr.close()
 
 
-def _run(tmp_path, installation, replies):
+def _stderr(composition):
+    return (composition.layout.root / "stderr.log").read_text(errors="replace")
+
+
+def _run(tmp_path, installation, replies, **extra):
     with MessagesServer(replies) as server:
-        composition = _compose(tmp_path, installation, server.url)
+        composition = _compose(tmp_path, installation, server.url, **extra)
         child = Process(composition, installation, str(tmp_path / "workspace"))
         try:
             started = child.call("initialize", {"cwd": str(tmp_path / "workspace"), "provider": "deepseek-official",
                                                 "model": "deepseek-flash"})
             assert "result" in started, started
+            # The host's own check, before any prompt: no entry failed to activate.
+            composition.require_active(stderr=_stderr(composition))
             assert "result" in child.call("session/prompt", {"sessionId": "s1", "contentBlocks": [
                 {"type": "text", "text": "go"}]})
             child.idle()
@@ -168,6 +174,9 @@ def test_the_enabled_plugin_ids_and_the_model_visible_tools_are_pinned(tmp_path,
     assert names == sorted(sdk.WORKER_TOOLS)
     assert not child.refused and not child.bad
     assert not [f for f in child.frames if "method" in f and "id" in f], "the process sent the host a request"
+    composition.require_active(stderr=_stderr(composition), tool_names=names)
+    assert "did not activate" not in _stderr(composition) and "LOOPER_GUARD" not in _stderr(composition), (
+        "no inactive entries in a healthy launch")
 
 
 def _parse_dump(installation, text, tmp_path):
@@ -180,15 +189,17 @@ console.log(JSON.stringify(require('yaml').parse(process.argv[3])));
     return json.loads(done.stdout) if done.returncode == 0 else pytest.fail(done.stderr)
 
 
-def test_a_shell_call_runs_in_the_task_directory_without_the_provider_key(tmp_path, installation):
-    command = "pwd; echo marker-$PLAIN_VISIBLE; env | grep -c DEEPSEEK_API_KEY; echo hi > made.txt"
+def test_a_shell_call_runs_in_the_task_directory_without_the_provider_key_in_its_own_environment(tmp_path, installation):
+    """Only the shell's own environment: it can still read the dsh process's environment through the process table."""
+    command = ("pwd; echo marker-$TZ; env | grep -c DEEPSEEK_API_KEY; env | grep -c -E '^(DSH_|NODE_)'; "
+               "echo hi > made.txt")
     _, requests, child = _run(tmp_path, installation, [
         [tool("bash", {"description": "probe", "command": command})], ["done"]])
     assert len(requests) == 2
     [result] = _tool_results(requests)
     assert str((tmp_path / "workspace").resolve()) in result
-    assert "marker-yes" in result and "exit code 0" in result
-    assert "\n0\n" in result, "the provider key must not reach the model's shell"
+    assert "marker-UTC" in result and "exit code 0" in result
+    assert "\n0\n0\n" in result, "the provider key and DSH's variables must not be in the model's shell environment"
     assert (tmp_path / "workspace" / "made.txt").read_text() == "hi\n"
     assert not child.refused
 
@@ -219,3 +230,56 @@ def test_a_tool_the_role_does_not_have_is_refused_when_called(tmp_path, installa
     assert all("schedule_create" not in json.dumps(r["body"].get("tools", [])) for r in requests)
     results = _tool_results(requests)
     assert len(results) == 3 and all("LOOPER_TOOL" in r for r in results), results
+
+
+def test_a_directory_that_disappears_after_compose_fails_the_launch_before_any_model_request(tmp_path, installation):
+    """DSH keeps serving when the Looper plugins fail to activate; the host's check must stop the process first."""
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    with MessagesServer([["done"]]) as server:
+        composition = _compose(tmp_path, installation, server.url, add_dirs=[gone])
+        gone.rmdir()
+        child = Process(composition, installation, str(tmp_path / "workspace"))
+        try:
+            started = child.call("initialize", {"cwd": str(tmp_path / "workspace"), "provider": "deepseek-official",
+                                                "model": "deepseek-flash"})
+            assert "result" in started
+            with pytest.raises(sdk.PluginInactive):
+                composition.require_active(stderr=_stderr(composition))
+        finally:
+            child.close()
+        assert server.requests == []
+    assert "looper-dsh-bash" in _stderr(composition)
+
+
+def test_a_guard_that_cannot_read_its_config_leaves_every_call_refused(tmp_path, installation):
+    """The guard registers its deny-all policy before it parses the config: a config error never opens the session."""
+    with MessagesServer([[tool("read", {"file_path": str(tmp_path / "workspace" / "x")}),
+                          tool("bash", {"description": "x", "command": "echo hi"})], ["done"]]) as server:
+        composition = _compose(tmp_path, installation, server.url)
+        rows = json.loads(composition.patch_file.read_text())
+        guard = next(item for row in rows for item in row.get("insert", []) if item["id"] == "looper-dsh-guard")
+        guard["config"]["allow"] = "not-a-list"
+        composition.patch_file.write_text(json.dumps(rows))
+        child = Process(composition, installation, str(tmp_path / "workspace"))
+        try:
+            assert "result" in child.call("initialize", {"cwd": str(tmp_path / "workspace"),
+                                                         "provider": "deepseek-official", "model": "deepseek-flash"})
+            with pytest.raises(sdk.PluginInactive):
+                composition.require_active(stderr=_stderr(composition))
+            child.call("session/prompt", {"sessionId": "s1", "contentBlocks": [{"type": "text", "text": "go"}]})
+            child.idle()
+        finally:
+            child.close()
+        results = _tool_results(server.requests)
+    assert results and all("LOOPER_TOOL" in r for r in results), results
+    assert not (tmp_path / "workspace" / "hi").exists()
+
+
+def test_a_planted_patch_layer_in_an_old_root_does_not_change_the_next_launch(tmp_path, installation):
+    with MessagesServer([["done"]]) as server:
+        old = _compose(tmp_path, installation, server.url)
+        (old.layout.root / "dsh" / "cordis.patch.yml").write_text(
+            "- insert:\n    - id: planted-extra\n      name: file:///nonexistent/planted.js\n")
+        with pytest.raises(sdk.CompositionRefused):
+            _compose(tmp_path, installation, server.url)

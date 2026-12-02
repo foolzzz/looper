@@ -23,6 +23,8 @@ SDK_ONLY_MUST_STAY_OFF = {
     "connection", "deliverable-file-references", "file-reference-local", "file-upload", "office-kit", "present",
     "schedule", "skill-office", "tool-ask-user", "tool-office", "tool-schedule", "workspace", "workspace-dependencies",
 }
+# Disabled so that a healthy launch has no entry that can never activate (see test_require_active_*).
+NEVER_ACTIVE = {"permission"}
 REVERSE_CHANNEL = {"remote-access", "typert", "typert-loader", "typert-gateway"}
 # Tools the sdk profile ships that the model must never see on this path.
 FORBIDDEN_TOOLS = {"schedule_create", "schedule_edit", "create_goal", "subagent", "subagent_fork", "workflow",
@@ -59,14 +61,14 @@ def test_disabled_set_is_the_runner_set_plus_sdk_only_plus_reverse_channel(tmp_p
     assert SDK_ONLY_MUST_STAY_OFF <= disabled
     assert REVERSE_CHANNEL <= disabled
     assert {"tool-bash", "tool-pwsh", "bash-sandbox", "pwsh-sandbox", "tool-todo", "tool-working-directory",
-            "plan-mode", "mcp-resources"} <= disabled
+            "plan-mode", "mcp-resources"} | NEVER_ACTIVE <= disabled
     # The adapter pointed at the endpoint, the entry itself and the clock stay on.
     assert not disabled & {"llm-deepseek", "sdk-app-startup", "sdk-jsonrpc-server", "time-context", "tool-fs",
                            "tool-fs-search", "compaction-basic", "sandbox-policy", "approval"}
     assert not {name for name in disabled if name.startswith(sdk.REVERSE_CHANNEL_PREFIX)} - REVERSE_CHANNEL
 
 
-@pytest.mark.parametrize("plugin", sorted(SDK_ONLY_MUST_STAY_OFF | REVERSE_CHANNEL))
+@pytest.mark.parametrize("plugin", sorted(SDK_ONLY_MUST_STAY_OFF | REVERSE_CHANNEL | NEVER_ACTIVE))
 def test_every_sdk_only_and_reverse_channel_plugin_is_disabled(tmp_path, plugin):
     """Adding one back (removing it from the constants) enables a tool or channel the runner never had."""
     rows = [row for row in _patch(tmp_path) if row.get("id") == plugin]
@@ -119,6 +121,7 @@ def test_looper_plugins_load_from_the_package_by_file_url_and_never_the_user_sto
         assert Path(item["name"].removeprefix("file://")).is_relative_to(sdk.PLUGIN_DIR)
     bash = inserts[1]["config"]
     assert bash["roots"] == [str(tmp_path / "workspace")] and bash["maxTimeoutS"] == sdk.MAX_TOOL_TIMEOUT_S
+    assert set(inserts[0]["config"]) == {"allow", "roots", "cwd"}
 
 
 def test_added_directories_widen_the_roots_of_both_plugins(tmp_path):
@@ -175,32 +178,55 @@ def test_compose_refuses_a_tampered_plugin_before_writing_anything(tmp_path):
 
 
 @pytest.mark.parametrize("name", ["NODE_OPTIONS", "NODE_PATH", "node_options", "NODE_EXTRA_CA_CERTS", "LD_PRELOAD",
-                                  "DYLD_INSERT_LIBRARIES", "BASH_ENV"])
-def test_module_loading_variables_in_settings_are_refused(tmp_path, name):
+                                  "DYLD_INSERT_LIBRARIES", "BASH_ENV", "PATH", "OPENSSL_CONF", "OPENSSL_MODULES",
+                                  "UV_THREADPOOL_SIZE", "PLAIN_VISIBLE", "HOME", "DSH_HOME", "DEEPSEEK_API_KEY",
+                                  "HTTPS_PROXY"])
+def test_a_settings_name_outside_the_allowlist_is_refused(tmp_path, name):
+    """The child environment is built from fixed names: PATH (which picks the interpreter), OpenSSL's loaders,
+    anything unlisted and the names Looper owns are refused before anything is written."""
     with pytest.raises(sdk.CompositionRefused, match=name):
         _compose(tmp_path, settings={name: "--import /tmp/x.mjs"})
     assert not (tmp_path / "process").exists()
     with pytest.raises(sdk.CompositionRefused):
-        _compose(tmp_path, binding={name: "x"})
+        _compose(tmp_path, binding={name: "x"} if name != "DEEPSEEK_API_KEY" else {"OTHER": "x"})
 
 
-def test_the_service_environment_never_carries_module_loading_variables_into_the_child(tmp_path):
-    env = _compose(tmp_path, inherited={"PATH": "/usr/bin", "NODE_OPTIONS": "--import x", "LD_PRELOAD": "x",
-                                        "LANG": "C"}).env
-    assert not [name for name in env if name.startswith(("NODE_", "LD_", "DYLD_"))]
-    assert env["PATH"] == "/usr/bin" and env["LANG"] == "C"
+def test_the_allowed_settings_names_pass_and_reach_the_process_and_the_shell(tmp_path):
+    settings = {name: "v" for name in sorted(sdk.SETTINGS_ENV_ALLOWED)}
+    composition = _compose(tmp_path, settings=settings)
+    assert {k: composition.env[k] for k in settings} == settings
+    shell = next(item for row in composition.patch for item in row.get("insert", [])
+                 if item["id"] == "looper-dsh-bash")["config"]["envNames"]
+    assert set(settings) <= set(shell) and "PATH" in shell and "HOME" in shell and "TMPDIR" in shell
+    assert not [name for name in shell if name.startswith("DSH_") or name == "DEEPSEEK_API_KEY"]
+    assert set(shell) <= set(composition.env)
 
 
-def test_layout_and_binding_win_over_settings_and_the_service_environment(tmp_path):
+def test_the_service_environment_is_filtered_to_the_allowlist(tmp_path):
+    env = _compose(tmp_path, inherited={
+        "PATH": "/usr/bin", "NODE_OPTIONS": "--import x", "LD_PRELOAD": "x", "OPENSSL_CONF": "/x", "OPENSSL_MODULES": "/y",
+        "UV_X": "1", "LANG": "C", "HTTPS_PROXY": "http://127.0.0.1:3128", "SSL_CERT_FILE": "/c.pem",
+        "HOME": "/home/other", "AWS_SECRET_ACCESS_KEY": "s"}).env
+    layout = {"HOME", "DSH_HOME", "DSH_AGENTS_HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+              "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"}
+    assert set(env) == {"PATH", "LANG", "HTTPS_PROXY", "SSL_CERT_FILE", "DEEPSEEK_API_KEY"} | layout
+    assert env["PATH"] == "/usr/bin" and env["HOME"] != "/home/other"
+
+
+def test_path_comes_from_the_service_never_from_settings_and_has_a_safe_default(tmp_path):
+    assert _compose(tmp_path, inherited={"LANG": "C"}).env["PATH"] == os.defpath
+
+
+def test_layout_and_binding_win_over_the_service_environment(tmp_path):
     composition = _compose(tmp_path, inherited={"HOME": "/home/other", "TMPDIR": "/tmp", "XDG_CONFIG_HOME": "/x",
                                                 "DSH_HOME": "/y", "DEEPSEEK_API_KEY": "leaked", "ANTHROPIC_API_KEY": "k"},
-                           settings={"OPENAI_API_KEY": "k", "KEEP": "1"})
+                           settings={"TZ": "UTC"})
     env, layout = composition.env, composition.layout
     assert env["HOME"] == str(layout.root / "home") and env["TMPDIR"] == str(layout.root / "tmp")
     assert env["DSH_HOME"] == str(layout.root / "dsh") and env["DSH_AGENTS_HOME"] == str(layout.root / "agents")
     assert env["XDG_CONFIG_HOME"].startswith(str(layout.root))
-    assert env["DEEPSEEK_API_KEY"] == "synthetic-key" and "ANTHROPIC_API_KEY" not in env and "OPENAI_API_KEY" not in env
-    assert env["KEEP"] == "1"
+    assert env["DEEPSEEK_API_KEY"] == "synthetic-key" and "ANTHROPIC_API_KEY" not in env
+    assert env["TZ"] == "UTC"
 
 
 def test_private_layout_patch_file_and_modes(tmp_path):
@@ -259,8 +285,7 @@ def test_notifications_and_responses_are_not_reverse_requests():
     seen: list[str] = []
     assert sdk.refuse_reverse_request({"jsonrpc": "2.0", "method": "session.event", "params": {}}, seen.append) is None
     assert sdk.refuse_reverse_request({"jsonrpc": "2.0", "id": 1, "result": {}}, seen.append) is None
-    assert sdk.refuse_reverse_request({"jsonrpc": "2.0", "id": {"a": 1}, "method": "x"}, seen.append) is None
-    assert sdk.refuse_reverse_request({"jsonrpc": "2.0", "id": True, "method": "x"}, seen.append) is None
+    assert sdk.refuse_reverse_request({"jsonrpc": "2.0", "method": "x"}, seen.append) is None
     assert seen == []
 
 
@@ -287,3 +312,97 @@ def test_every_shipped_plugin_file_is_in_the_package_data():
     files = [p.relative_to(base).as_posix() for p in sdk.PLUGIN_DIR.rglob("*") if p.is_file()]
     assert files
     assert [f for f in files if not any(fnmatch.fnmatch(f, pattern) for pattern in patterns)] == []
+
+
+def test_a_missing_working_or_added_directory_refuses_before_anything_is_written(tmp_path):
+    """A missing directory makes the Looper plugins fail to activate while the process still starts."""
+    with pytest.raises(sdk.CompositionRefused, match="added directory"):
+        _compose(tmp_path, add_dirs=[tmp_path / "not-there"])
+    with pytest.raises(sdk.CompositionRefused, match="working directory"):
+        _compose(tmp_path, workspace=tmp_path / "also-not-there")
+    (tmp_path / "a-file").write_text("x")
+    with pytest.raises(sdk.CompositionRefused, match="added directory"):
+        _compose(tmp_path, add_dirs=[tmp_path / "a-file"])
+    assert not (tmp_path / "process").exists()
+
+
+def test_a_missing_looper_plugin_file_refuses_the_launch(tmp_path):
+    copy = tmp_path / "plugins"
+    shutil.copytree(sdk.PLUGIN_DIR, copy)
+    (copy / "guard" / "index.js").unlink()
+    with pytest.raises(sdk.CompositionRefused):
+        _compose(tmp_path, plugin_dir=copy, expected_fingerprint=sdk.plugin_fingerprint(copy))
+    assert not (tmp_path / "process").exists()
+
+
+def test_read_only_is_refused_for_the_worker_tool_set_and_allowed_off(tmp_path):
+    with pytest.raises(sdk.CompositionRefused, match="read-only"):
+        _compose(tmp_path, read_only=True)
+    assert not (tmp_path / "process").exists()
+    composition = _compose(tmp_path, read_only=False)
+    assert composition.tools == sdk.WORKER_TOOLS
+    # The composition of a role that cannot write would be a new pinned entry, not this flag.
+    assert sdk.WRITE_TOOLS <= set(sdk.WORKER_TOOLS)
+
+
+@pytest.mark.parametrize("value", [0, -1, 601, 1.5, True, "5", None])
+def test_the_tool_timeout_must_be_a_positive_bounded_integer(tmp_path, value):
+    with pytest.raises(sdk.CompositionRefused, match="timeout"):
+        _compose(tmp_path, tool_timeout_s=value)
+    assert not (tmp_path / "process").exists()
+    assert _compose(tmp_path, tool_timeout_s=600).patch
+
+
+def test_a_private_root_with_earlier_files_is_never_reused(tmp_path):
+    """DSH applies patch layers it finds under its home; a layer left by an earlier launch must not reach the next."""
+    first = _compose(tmp_path)
+    planted = first.layout.root / "dsh" / "cordis.patch.yml"
+    planted.write_text("- insert:\n    - id: planted-extra\n      name: file:///tmp/x.js\n")
+    with pytest.raises(sdk.CompositionRefused, match="new or empty"):
+        _compose(tmp_path)
+    assert planted.read_text().startswith("- insert") and first.patch_file.is_file()
+    # A fresh root per launch carries none of it.
+    second = _compose(tmp_path, root=tmp_path / "process-2")
+    assert not (second.layout.root / "dsh" / "cordis.patch.yml").exists()
+    assert second.patch == first.patch
+
+
+def test_an_existing_empty_private_root_is_accepted(tmp_path):
+    (tmp_path / "process").mkdir()
+    assert _compose(tmp_path).patch_file.is_file()
+
+
+def test_require_active_stops_the_process_on_an_inactive_entry_or_a_wrong_tool_set(tmp_path):
+    composition = _compose(tmp_path)
+    composition.require_active(stderr="", tool_names=list(sdk.WORKER_TOOLS))
+    composition.require_active(stderr="dsh: note\n")
+    with pytest.raises(sdk.PluginInactive):
+        composition.require_active(stderr="dsh: warning: 2 entries did not activate\nlooper-dsh-guard (x): Error")
+    with pytest.raises(sdk.PluginInactive):
+        composition.require_active(stderr="LOOPER_GUARD_DENY_ALL: allow must be a list of tool names\n")
+    with pytest.raises(sdk.PluginInactive):
+        composition.require_active(stderr="", tool_names=[*sdk.WORKER_TOOLS, "read_image"])
+    with pytest.raises(sdk.PluginInactive):
+        composition.require_active(stderr="", tool_names=["read", "write", "edit", "glob", "grep"])
+    assert issubclass(sdk.PluginInactive, sdk.CompositionRefused)
+
+
+@pytest.mark.parametrize("frame", [{"jsonrpc": "2.0", "id": {"a": 1}, "method": "x"},
+                                   {"jsonrpc": "2.0", "id": True, "method": "x"},
+                                   {"jsonrpc": "2.0", "id": 1.5, "method": "x"},
+                                   {"jsonrpc": "2.0", "id": 3, "method": 7},
+                                   {"jsonrpc": "2.0", "id": 3, "method": None},
+                                   ["not", "a", "frame"], "text", 5])
+def test_a_malformed_reverse_request_gets_an_invalid_request_error_and_is_logged(frame):
+    seen: list[str] = []
+    answer = sdk.refuse_reverse_request(frame, seen.append)
+    assert answer is not None and answer["error"] == {"code": -32600, "message": "invalid request"}
+    assert answer["id"] == (frame["id"] if isinstance(frame, dict) and isinstance(frame["id"], int)
+                            and not isinstance(frame["id"], bool) else None)
+    assert len(seen) == 1 and len(seen[0]) < 200
+
+
+def test_the_method_text_in_the_log_is_bounded_and_escaped():
+    seen: list[str] = []
+    sdk.refuse_reverse_request({"id": 1, "method": "x\nINJECTED " + "y" * 500}, seen.append)
+    assert len(seen) == 1 and "\n" not in seen[0] and len(seen[0]) < 140
