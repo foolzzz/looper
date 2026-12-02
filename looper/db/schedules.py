@@ -267,6 +267,19 @@ async def update_schedule(conn: asyncpg.Connection, schedule_id: str, fields: Ma
         await _set_task_limits(conn, schedule_id, task_limits)
 
 
+async def add_untrusted_inputs(conn: asyncpg.Connection, schedule_id: str, sources: Sequence[str]) -> None:
+    """Note that content from elsewhere (``db.tasks.UntrustedInput``) went into the schedule; never removed."""
+    await conn.executemany("INSERT INTO schedule_untrusted_inputs (schedule_id, source) VALUES ($1, $2) "
+                           "ON CONFLICT DO NOTHING", [(schedule_id, str(source)) for source in sources])
+
+
+async def untrusted_inputs(conn: asyncpg.Connection, schedule_id: str) -> tuple[str, ...]:
+    """The content from elsewhere that went into the schedule; none for one no model wrote."""
+    rows = await conn.fetch("SELECT source FROM schedule_untrusted_inputs WHERE schedule_id = $1 ORDER BY source",
+                            schedule_id)
+    return tuple(row["source"] for row in rows)
+
+
 async def delete_schedule(schedule_id: str, *, pool: Db | None = None) -> bool:
     """Delete a schedule and its runs; its tasks stay, without it."""
     db = pool or get_pool()

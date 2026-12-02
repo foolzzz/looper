@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from enum import Enum
+from enum import Enum, StrEnum
 from types import MappingProxyType
 from typing import Any
 
@@ -884,16 +884,45 @@ async def status_counts(*, manager_id: str | None = None, project_ids: Sequence[
     return [dict(r) for r in rows]
 
 
-UNTRUSTED_SOURCES = ("leads", "intent")
+class UntrustedInput(StrEnum):
+    """Content from elsewhere that a Manager session read, or that went into a task."""
+
+    LEADS = "leads"  # message leads a search found
+    INTENT = "intent"  # an intent's background (the task it built)
+    VAULT_INBOX = "vault_inbox"  # imported notes in the vault's inbox/ area
+    CHAT_HISTORY = "chat_history"  # passages the session search returned
+    CHAT_CONTENT = "chat_content"  # another person's message, quoted messages, attachments, stored chat messages
+    RECORDS = "records"  # a turn Looper wrote from what others wrote (idle check, important events)
+    UNKNOWN = "unknown"  # the session's reads could not be looked up
+
+
+UNTRUSTED_SOURCES = tuple(source.value for source in UntrustedInput)
 
 
 async def mark_untrusted(task_id: str, source: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> None:
-    """Note that outside content (``source``: leads or an intent) went into the task; a mark is never removed."""
+    """Note that outside content (``source``, an ``UntrustedInput``) went into the task; a mark is never removed."""
     if source not in UNTRUSTED_SOURCES:
         raise ValueError(f"untrusted input is one of {', '.join(UNTRUSTED_SOURCES)}")
     pool = pool or get_pool()
     await pool.execute("UPDATE tasks SET untrusted_inputs = untrusted_inputs || ARRAY[$2]::text[] "
                        "WHERE id = $1 AND NOT ($2 = ANY(untrusted_inputs))", task_id, source)
+
+
+async def add_prompt_untrusted_inputs(text_sha256: str, sources: Sequence[str], *,
+                                      pool: asyncpg.Pool | asyncpg.Connection | None = None) -> None:
+    """Note that outside content (``UntrustedInput``) went into the prompt text of that hash; never removed."""
+    pool = pool or get_pool()
+    await pool.executemany("INSERT INTO prompt_untrusted_inputs (text_sha256, source) VALUES ($1, $2) "
+                           "ON CONFLICT DO NOTHING", [(text_sha256, str(source)) for source in sources])
+
+
+async def prompt_untrusted_inputs(hashes: Sequence[str], *,
+                                  pool: asyncpg.Pool | asyncpg.Connection | None = None) -> tuple[str, ...]:
+    """The outside content that went into any of the prompt texts of those hashes."""
+    pool = pool or get_pool()
+    rows = await pool.fetch("SELECT DISTINCT source FROM prompt_untrusted_inputs WHERE text_sha256 = ANY($1::text[]) "
+                            "ORDER BY source", list(hashes))
+    return tuple(row["source"] for row in rows)
 
 
 async def untrusted_inputs(task_id: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> tuple[str, ...]:

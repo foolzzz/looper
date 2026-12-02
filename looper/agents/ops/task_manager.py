@@ -18,7 +18,7 @@ from typing import Any
 
 from .. import git_safe
 from ...db import tasks
-from .. import outbound_hook, projects, task_conversations_settings
+from .. import outbound_hook, projects, task_conversations_settings, task_provenance
 from ..message import task_manager_address
 from ..untrusted import Source, fence
 from . import ErrorCode, OpError, Risk, Tool, check_arguments
@@ -46,9 +46,10 @@ async def _status(call: Any) -> dict[str, Any]:
 
 
 async def _requirement_set(call: Any) -> dict[str, Any]:
-    return await projects.edit_requirement(call.task_id, dict(call.arguments), task_router=call.platform.task_router,
-                                           bus=call.platform.bus, source=task_manager_address(call.task_id),
-                                           via="task_manager")
+    # What this task Manager's session read is not tracked: its words are marked as not computed.
+    return await task_provenance.write(None, lambda: projects.edit_requirement(
+        call.task_id, dict(call.arguments), task_router=call.platform.task_router, bus=call.platform.bus,
+        source=task_manager_address(call.task_id), via="task_manager"), task_id=lambda _: call.task_id)
 
 
 TOOLS = (

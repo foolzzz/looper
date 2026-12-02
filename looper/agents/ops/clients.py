@@ -28,6 +28,7 @@ from ..managers_api import DEFAULT_MANAGER_ID
 from ..message import CancelBy, channel_address
 from ..tiers.journal import clip
 from ..user_gates import MESSAGE_MAX_CHARS
+from ..task_provenance import DIRECT
 from . import API_CHANNEL, Call, ErrorCode, OpError, Risk, Tool, Turn, check_arguments
 from .config import answered
 from .service import (CONFIRM_TOOL, CONFIRMATION_CHATS, CONFIRMATION_SECONDS, MANAGER_TOOLS, Platform, _created_task,
@@ -240,7 +241,7 @@ class ClientOps:
             if principal.kind != "operator" and risk is not Risk.READ \
                     and (blocked := await self._outbound_check(principal, turn, tool, arguments, risk, level_of)):
                 return blocked
-            call = Call(arguments, turn, self._platform)
+            call = Call(arguments, turn, self._platform, provenance=DIRECT)  # the client's key is the operator's
             impact = await receipts.escalate(tool, call, watch)
             if impact is not None:
                 risk = Risk.HIGH
@@ -293,8 +294,8 @@ class ClientOps:
             return _with_notes(_error(expired.code, str(expired)), turn)
         tool, arguments = pending.tool, pending.arguments
         try:
-            result = await self._run(tool, Call(arguments, turn, self._platform, confirmation=pending.confirmation),
-                                     watch)
+            result = await self._run(tool, Call(arguments, turn, self._platform, confirmation=pending.confirmation,
+                                                provenance=DIRECT), watch)
         except OpError as exc:
             _refused(watch, turn, tool, arguments, exc)
             await self._record(turn, tool, arguments, Risk.HIGH, "error", error_code=exc.code.value,

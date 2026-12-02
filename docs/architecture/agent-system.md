@@ -459,7 +459,24 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   when the user's message asks, in the turn answering it; never ask for, take
   or repeat a key, token or password; before creating a
   task, know its project (never presented as decided before the user chose
-  it) and its directory (never picked by Claude); a task under way gets what
+  it) and its directory (never picked by Claude), and have the user's
+  confirmation (with create-and-start on, below: create it in the turn that asks
+  for it, with `start` unless the user said not to start it yet, without asking;
+  `start` takes effect only for the operator's own message, and a speaker the
+  turn context names as not the operator is asked first, the task then created
+  without `start`; for a project that does not exist yet, one confirmation names the new project, the task and its start, and the
+  confirmed call creates both and starts the task, unless content from elsewhere was read in the asking turn or since, in which
+  case the confirmation is the creation's alone and the task stays ready). **Create-and-start** is the operator's switch
+  `manager.create_and_start.enabled`, off by default (`create_and_start.get` and
+  `create_and_start.update`). Off, the Manager's prompt, contracts, tool
+  definitions and the answers of creating and starting a task are as without it,
+  but for one refusal that is on whatever the switch says: a task created in a turn
+  is not started in that turn (`looper_task_control` or `looper_chat_task_control`
+  `start`) once content from elsewhere has gone into it or the session has read
+  some; it stays ready, and the user's next message can start it. On,
+  `looper_task_create` takes `start`, `TOOLS_CONTRACT`, the template and leads
+  contracts and the unedited built-in role prompt say so, and a start held for
+  repeating a create is held for the whole turn too; a task under way gets what
   the user adds as a supplement; the user's answer to an open gate goes to it
   with `looper_task_gate_reply`, which sends the user's own message (asking
   first which gate when it could be more than one), and nothing else does; refer to what Looper writes itself instead
@@ -685,10 +702,13 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   See the [operator profile RFC](rfcs/operator-profile-v0.zh-CN.md) for the original compiler design.
 - The reply is Claude's words, then what Looper itself writes to the user in
   that turn (`Turn.blocks`): a new task's configuration with the question
-  whether to start it, and what an operation needing confirmation does. In a
-  group chat (`Turn.group`) a new task or schedule adds only the question
+  whether to start it (headed 「任务已创建并启动：」 instead, without the question,
+  when the creating call started it), and what an operation needing
+  confirmation does. In a group chat (`Turn.group`) a new task or schedule adds
+  only the question
   (「现在开始吗？@我回复「开始」就会启动。」, 「要启用吗？@我回复「启用」就启用…」),
-  and nothing once the turn started the task: the configuration (directories,
+  「任务已创建并启动。」 for a task its creating call started, and nothing once a
+  later call of the turn started the task: the configuration (directories,
   profiles, caps) is the operator's, and the tool's `shown_to_user` says so. A
   turn that fails still shows what a tool did before it failed
 - A new task is named by the tool's required `title`: a few words in the
@@ -822,7 +842,8 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   all, without the message being answered (found by the chat's stored session
   id, `_session_key`, in every channel); an answer its channel did not deliver
   reads `- assistant (not delivered): …`. Nothing new to say, no brief. The
-  Runs record's input holds the brief
+  Runs record's input holds the brief. What the brief brings from elsewhere
+  marks the new session (see "Tasks outside content went into" under [Reviews of outbound actions](#reviews-of-outbound-actions))
 - Telegram and Lark turns are stored in `chat_messages` (the web chat's by
   the web channel and the chat API): the user's message, `/new` included, by
   the Manager before Claude is called, as `<message_id>`; an answer by its
@@ -6709,8 +6730,8 @@ contract 5.3 KB (5,309 bytes of `TOOLS_CONTRACT`).
 |---|---|---|
 | `looper_overview` | Task counts by group, the running tasks (with their own Worker and Reviewer limits, when set) and step runs, each active project's load against its limits, today's spend, unhealthy components | read |
 | `looper_tasks` | `list` (newest first; by `query` words in the id, name, requirement or project, by `group`, by `project`; at most `limit`) or `get` one task: status, phase, directory, requirement, steps, supplements (delivered or not), latest progress note, result, cost, and its Worker and Reviewer concurrency limits with their source (as `GET /api/tasks/:id` gives them) | read |
-| `looper_task_create` | Create a ready task: `requirement`, `title`, `project` (matched by name ignoring case), `work_dir` (its workspace; else the project's default; a new project, or one without a default, needs one), `workspace_mode` and `base` (only when the user asks: [Task workspaces](#task-workspaces)), `goal_id`, `profiles` (an Agent Profile by id or name for some roles), and `workflow` (a preset key, or `none` to disable the project default). The task records the chat it came from (its progress, and in Telegram or Lark its end notice) and whether it is a group chat. Looper adds the configuration block (how the task runs in its directory and each warning, the settings in effect for the task, with the layer each came from, the project's review policy, spend cap, lessons setting and the task's Worker and Reviewer limits) and the start question; in a group chat only the start question | write; a new project is high |
-| `looper_task_control` | `start` a ready task (`TASK_START`); `stop` a running one; `restart` a stopped, failed or cancelled one, going on from its saved plan (`TASK_RESTART` `continue`); `start_over` one, planned anew with its steps, plan and Planner session deleted (`start_over`; the confirmation says how many accepted steps it deletes); `cancel` a running one | write; start_over and cancel are high |
+| `looper_task_create` | Create a ready task: `requirement`, `title`, `project` (matched by name ignoring case), `work_dir` (its workspace; else the project's default; a new project, or one without a default, needs one), `workspace_mode` and `base` (only when the user asks: [Task workspaces](#task-workspaces)), `goal_id`, `profiles` (an Agent Profile by id or name for some roles), and `workflow` (a preset key, or `none` to disable the project default). With create-and-start on, `start` (the Manager's own tool only; the API's `task_create` stays ready-only) the call also starts the task as `looper_task_control` `start` does, only for the operator's own message (`service.operator_call`, or the operator in a group chat by the classified `Turn.speaker`) in a project that existed and did not need the new-project confirmation, when no content from elsewhere goes into the task (`Call.untrusted`, which also marks the task before the call answers: see below), when this turn has not already created and started a task with the same arguments, and not when it would run in place in the files of an in-place task in progress; otherwise the task stays ready and the answer's `not_started` names why (`StartHeld`: `not_operator`, `new_project`, `untrusted_inputs`, `repeated`, `shared_in_place`, `start_failed`). What counts as content from elsewhere is typed (`db.tasks.UntrustedInput`), whatever `untrusted_fence.enabled` says: message leads a search found (`leads`); a note of the vault's `inbox/` the Manager searched or read (`vault_inbox`); passages the session search returned (`chat_history`); in a turn's input, a bot-channel message of someone other than the operator, quoted messages, attachments (also the operator's own), group activity and a new group or direct-chat session's excerpt (`chat_content`); and the `[IDLE CHECK]` and important-events turns (`records`). Each reader adds its kind to `Turn.untrusted`, and `ManagerOps` keeps it for the Manager's session (`manager_untrusted_reads`) until a new session starts; a tool's read that cannot be recorded is not handed on. One test (`ManagerOps._takes_outside`: the turn's reads and those of the call's own session) both marks the tasks a call writes and holds starts; a session whose reads cannot be looked up counts as `unknown`, and so does a write whose reads nobody computed (see "Tasks outside content went into"). With create-and-start on, a start held for `untrusted_inputs` or `repeated` is held for the whole turn: `looper_task_control` `start` refuses a task that turn created (`not_started` with the same reason; the start question stays in the reply), also when the content was read after the create, and the user's next message can start it. These holds ask instead of starting; none is an authorization boundary, since `looper_task_control` `start` checks no speaker (whoever the channel lets reach the Manager can start a ready task), a ready task of an earlier turn starts as before, and a chat session's `looper_chat_task_control` is held the same way for a task its own turn created. The task records the chat it came from (its progress, and in Telegram or Lark its end notice) and whether it is a group chat. Looper adds the configuration block (how the task runs in its directory and each warning, the settings in effect for the task, with the layer each came from, the project's review policy, spend cap, lessons setting and the task's Worker and Reviewer limits) and the start question, or for a task the call started the block headed 「任务已创建并启动：」; in a group chat only the start question, or 「任务已创建并启动。」 | write; a new project is high |
+| `looper_task_control` | `start` a ready task (`TASK_START`; not one the same turn created and holds, see `looper_task_create`); `stop` a running one; `restart` a stopped, failed or cancelled one, going on from its saved plan (`TASK_RESTART` `continue`); `start_over` one, planned anew with its steps, plan and Planner session deleted (`start_over`; the confirmation says how many accepted steps it deletes); `cancel` a running one | write; start_over and cancel are high |
 | `looper_task_instruct` | Add the user's words to a running task as a supplement (`via` `manager:<channel>`), delivered to its Planner like any ([Changes to a task](#changes-to-a-task)) | write |
 | `looper_task_gate_reply` | Add the user's message this turn answers to a user gate waiting for them (`task_id`, `gate`, `end` to end the discussion), as the task page does: Looper sends the message itself, or the `excerpt` of it the model names, which must be in it word for word; a turn that answers no message is refused. The channel message it is is kept, so the Planner's reply goes under it when it came from the gate's chat ([User gates](#user-gates)) | write |
 | `looper_task_update` | Change a task: its `title` in any task (one line, at most 60 characters; a label, so an ended task can be renamed; recorded in the task's history as a delivered supplement `via` `manager:<channel>`), its `requirement` while it has not ended (a new version, as on the task page), its `work_dir` (a task not started only), its `profiles` in any task but a completed one (a profile per role, `null` to drop the task's choice, checked and written as `PUT /api/tasks/:id/agents` does; a Worker or Reviewer uses it from its next step, the Planner at its next turn after a handoff; a stopped, failed or cancelled task's restart runs with it), and its `system_prompt_modes` (`append` or `replace` per role, `null` to drop the task's choice; the same write as `profiles`, in the same call) | write |
@@ -6846,9 +6867,10 @@ tool's description says when to use it. It is a
 its own refusal text, and its listing's hash is in the process signature. Until the Manager keeps a session per
 conversation, the user's own turns are what keeps it to the session key `main`: it searches, of the default
 Manager's threads without an API client, the dashboard chat, the dashboard's chats with the Planners of the tasks it
-created, and the Lark and Telegram direct chats whose recorded sender is the bot's `operator_sender_id` now. While the
-switch or idle checks are on, storing a direct chat's user message records who the chat is with
-(`chat_direct_threads`, the first record stays); a group chat, another sender's direct chat, a scenario Manager's or
+created, and the Lark and Telegram direct chats whose recorded sender is the bot's `operator_sender_id` now. Storing a
+direct chat's user message records who the chat is with whether or not the switch or idle checks are on
+(`chat_direct_threads`, the first record stays; a forward, a quote or an attachment replaces the sender with a marker
+for good, so the chat is no longer the operator's own); a group chat, another sender's direct chat, a scenario Manager's or
 an API client's thread is never searched. Candidates come from `idx_chat_messages_search`, a GIN index on the messages' tokens
 (`array_to_tsvector(looper_search_tokens(content))`, built online on upgrade): each word brings at most its 2,000
 newest messages in scope, and only those are read and scored, with JIT off for the query. Every passage it returns is
@@ -7123,7 +7145,7 @@ Project Execution settings select `default_workflow`. The task form preselects
 it, summarizes the preset and displays its fixed Profiles read-only; task
 details show the immutable workflow. The Manager lists workflow keys and names
 only when presets exist, offers those keys and `none` in its creation tool,
-and names the selected workflow in the creation confirmation. It uses a preset
+and names the selected workflow in the new task's configuration block. It uses a preset
 only when requested or supplied by the project default. `looper_projects`
 can update `dependency_conditions`; get and list return its stored value.
 
@@ -9479,13 +9501,63 @@ Reading these pages creates no setting or review and starts no classifier.
   is not reviewed again. A task's Planner has no `external` tool, so its entry has no check.
 - **Tasks outside content went into** (`tasks.untrusted_inputs`).
   - **How a task gets marked:**
-    - When a Manager's leads search finds leads, its session is marked (`agent_sessions.leads_session_id`).
-    - In that session, the tasks it creates or writes into get `leads`: `looper_task_create`,
-      `looper_task_instruct`, `looper_task_gate_reply`, and `looper_task_update` with a new requirement, confirmed
-      ones too. A new session drops the mark.
-    - A mark that cannot be written fails its call: a leads search hands on no leads, and a task write reports
-      that it was made but not marked.
-    - A task an intent builds gets `intent`. Marks are only added.
+    - When a Manager's session reads content from elsewhere (`db.tasks.UntrustedInput`; the kinds and their
+      readers are listed with `looper_task_create` in the Manager's tools), the kind is stored for that session
+      (`manager_untrusted_reads`; leads also in `agent_sessions.leads_session_id`).
+    - The tasks it creates or writes into then get each kind. Every write that puts content into a task for a model
+      goes through one function (`task_provenance.write`) with a typed provenance: the computed reads
+      (`Read`), `DIRECT` for the operator's own actions, or nothing computed, which marks `unknown`.
+      - Computed: `looper_task_create`, `looper_task_instruct`, `looper_task_gate_reply` and `looper_task_update`
+        with a new requirement (a title alone marks nothing), in the Manager's own calls, a chat session's `looper_chat_task_create` and
+        `looper_chat_task_instruct` (with that session's reads), and confirmed calls. A confirmation keeps what
+        the asking turn had read, also on its card, and takes it together with the session's reads when it runs;
+        one an earlier release stored without it counts as `unknown`.
+      - Not computed (`unknown`): a task Manager's `task_requirement_set` (its session's reads are not tracked)
+        and a replayed task request.
+      - Schedules: what was read when a model created or changed a schedule is kept with it
+        (`schedule_untrusted_inputs`), and each task it fires is marked with it. A firing still starts its task. A
+        schedule with nothing stored (the dashboard's, an import's, one from an earlier release) marks nothing.
+      - Prompts that go into later tasks: when a model writes a project's background, an Agent Profile's custom
+        prompt, or a settings layer's harness prompt or boundaries (`looper_projects`, `looper_agent_profiles`,
+        `looper_settings`, confirmed calls too; `task_provenance.write_prompt`), the call's reads are stored with
+        the text, before the change is made (`prompt_untrusted_inputs`, keyed by the text's SHA-256, so a copy of the
+        text keeps them). A model's new text also keeps what the text it replaces was marked with, since it may
+        carry it along. The operator's own writes store nothing: a different text from them has no marks (saving
+        the same text again does not remove its marks).
+      - A task takes the marks of those texts as its Planner's, Workers' and Reviewers' settings resolve (their
+        Agent Profiles, those of its own roles, and every fallback a run can walk to) when it is created, when a
+        schedule fires it, and when it is started, restarted or taken up again after a server restart
+        (`task_provenance.mark_prompt_inputs`). A `looper_task_create` with `start` in such a case is held as
+        `untrusted_inputs`. A scheduled firing still starts its task.
+      - And where a text is used (`task_provenance.mark_used_prompts`): before each Planner turn and each Worker
+        or Reviewer run (fallback ones too, before the outbound review's check) the task takes the marks of the
+        very texts that turn or run composes. A turn or run whose marks cannot be recorded does not start.
+      - A Manager's session counts the marks of its own system prompt's harness and profile prompt as read
+        (`task_provenance.prompt_marks`, after any session switch).
+      - Reading a marked project background back (`looper_projects`) counts its marks as the turn's read.
+      - Not covered: a text stored without marks (an earlier release's value, a configuration import) marks
+        nothing; a marked text copied with changes is another text; marked Agent Profile and settings texts read
+        back through their tools are not counted as read; the prompts of the helper roles (Explorers, the advisor
+        and advice check, the processor) mark nothing of their own; a Worker process already running keeps the check
+        it started with.
+      - Intents and intent rules: `intent`.
+      - Direct, never marked from a Manager's reads: the dashboard, `/api/v1`, API clients' tools (their key is
+        the operator's), a person's own gate reply or Planner chat message. A shell command that reaches these
+        with the operator's credentials counts as direct too.
+      - Not marked by design: the text of task results (completion turns, `looper_tasks` reads, a rotated brief's
+        recent results).
+    - A new session starts with none of the old one's, with two exceptions that mark it before its
+      first turn:
+      - its resume brief quotes a chat that is not the operator's own (`chat_content`). The operator's own are the
+        dashboard's and their direct chat, told by the Telegram chat id, the chat's recorded sender
+        (`chat_direct_threads`, equal to the operator's id; one that had a forward, a quote or an attachment is not) or the message being answered, when that came through the chat's own bot (a dashboard
+        turn that names a bot chat's thread does not count); a chat nothing tells, a group's included, is not;
+      - its brief carries the old session's handoff: what that session had read is stored in
+        `manager_untrusted_reads` under the handoff's hash, and the new session takes it (`unknown` when it cannot
+        be read). A handoff whose reads cannot be stored fails the switch, and the old session stays.
+    - A mark that cannot be written fails its call: a tool's read that cannot be recorded is not handed on, and a
+      task write reports that it was made but not marked.
+    - Marks are only added.
   - **While the review is on,** each Worker and Reviewer run of a marked task carries the hook with its run's token
     (`RoomOps.tool_hook`; the token's grant has no room tools when the room is off). Its calls are checked as its
     task's (`outbound_hook.task_placed`):
@@ -9852,7 +9924,7 @@ PostgreSQL is a hard startup dependency. All data paths:
 | `manager_actions` | The Manager's tool calls (`looper/agents/ops`), one row each: `manager_id`, `channel`, `chat` and `message_id` of the turn (empty for a turn Claude ran on its own), `tool`, `arguments` (secret values masked), `risk` (`read`, `write`, `high`), `status` (`ok`, `needs_confirmation`, `error` with `error_code`), `result` (of a change; a read's is not kept), `confirmation_id` (the call that asked, on a confirmed one), `task_id` (the task it acted on, no foreign key), and `sender_id`, `sender_kind`, `initiator_sender_id`, `initiator_kind` (who started the turn and who asked, nullable) |
 | `activity` | Execution trace events (SSE streaming to frontend) |
 | `chat_messages` | Chat conversation history of every channel: `session_id` (the web session or stable bot/chat/Manager thread described above; not Telegram groups), `message_id`, `role`, `content`, `channel` (`web`, `telegram`, `lark` or `lark_bot`; rows from before it read `web`), `delivery_failure` and `delivery_error` (a Lark or Telegram answer its channel did not deliver: `no_chat` or `send_failed`, and the channel's error; NULL otherwise), and nullable provenance columns `manager_session` (the writing Manager's session key, including `main`), `sender_kind` (`person` or `bot`) and `sender_name` (the channel's raw display name). New Manager user rows and recorded ordinary, autonomous and completion replies carry the answering session: `_persist_chat` writes user provenance and `record_reply` writes assistant provenance. Idle replies are stored directly by `idle_checks._remember` with `main`. Fleet retirement replies preserve the session of interrupted turns and messages already routed into a session queue; messages still in the fleet's unrouted queue are answered on `main`. Assistant sender fields remain NULL. Historical rows, replayed delivery records without provenance, and the web/API history-writing paths may leave provenance NULL; those unknown sessions remain eligible for `activity_since`. No runtime consumes this provenance yet; a new Manager session's resume brief reads the recent chats that are not a task's Planner thread (`planner-<task_id>`) |
-| `chat_direct_threads` | Who a stored Lark or Telegram direct chat (`session_id`) is with: its bot (`channel_id`) and `sender_id`, recorded when one of their messages is stored while session search or idle checks are on, the first record kept; the session search counts the chat as the user's own while the sender is the bot's `operator_sender_id` |
+| `chat_direct_threads` | Who a stored Lark or Telegram direct chat (`session_id`) is with: its bot (`channel_id`) and `sender_id`, recorded when one of their messages is stored (whether or not session search or idle checks are on), the first record kept, replaced for good by a marker once a forward, a quote or an attachment came into the chat; the session search counts the chat as the user's own while the sender is the bot's `operator_sender_id` |
 | `llm_records` | One row per agent run: input and output text, status (`running`, `completed`, `failed`, `interrupted`), the run's own `cost_usd` and its `cost_source` (`runtime` or `provider_price`), `input_tokens`, `output_tokens`, `cache_read_tokens` and `cache_creation_tokens`, its final `context_tokens` and its `compactions`; `metadata` holds the exact argv (`command`), `cwd`, the supplied `system_prompt`, its `system_prompt_mode` (`append` for old records without it), its `system_prompt_sha256`, its `prompt_layers`, the `profile` (`agent` on runs recorded before the rename), the `model_choice`, the Settings `env` names, the `library` items loaded, the `project_instructions` the runtime was given and a task agent's `project_skills`, and for a Worker's or Reviewer's run its `outcome` (`completed`, `reported_failed`, `files_mismatch`, `passed`, `not_passed`, `contract`, `run_failed`; `worker.RunOutcome`); `run_kind` (`manager`, `planner`, `worker`, `reviewer`, `processor`, `consult`, `advisor`, `advice_check`, `outbound_check`, `leads_check`: what the record's agent id says, or what a spawned run names; null on rows from before it, which no migration rewrites: readers take those rows' kind from their agent id, `llm_records.RUN_KIND`) and `parent_record_id` (the run that started it: a spawned run's parent) |
 | `role_configs` | Each role's own settings, keyed by `role` (`manager`, `planner`, `worker`, `reviewer`): display name, role prompt and its recommended `default_prompt`, turns, timeout, enabled |
 | `agent_setting_layers` | Agent settings by layer: `scope` (`system`, `role`, `project`, `role_project`), `role`, `project_id` (goes with its project), and the nullable `harness_prompt`, `profile_id` (the effort is the profile's), `env` (ordered `[{key, value}]`, `null` value = unset), `run_budget_usd`, `max_concurrency` (the `worker` or `reviewer` `role` layer only: the default for every task) and `system_prompt_mode` (`append` or `replace`, the `role` layers only, enforced by a CHECK; null: the role's built-in value); one row per layer and place |

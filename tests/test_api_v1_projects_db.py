@@ -7,6 +7,7 @@ from looper.db import projects
 from tests.db_support import DSN, run_db, v1_api
 from tests.test_api_v1_project_role_templates_db import _api
 from tests.test_ops_tasks_db import _task
+from looper.agents.task_provenance import DIRECT
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 EXECUTION = {
@@ -103,8 +104,8 @@ def test_a_client_directory_change_asks_first_when_command_schedules_run_in_it(t
         project = await projects.create_project(name="Example", work_dir="/srv/a", pool=pool)
         made = await schedules.create_schedule(project["id"], {
             "name": "pull", "cron": "0 * * * *", "timezone": "UTC", "kind": "command", "command": "git pull",
-            "requirement": ""})
-        await schedules.update_schedule(made["schedule"]["schedule_id"], {"enabled": True})
+            "requirement": ""}, provenance=DIRECT)
+        await schedules.update_schedule(made["schedule"]["schedule_id"], {"enabled": True}, provenance=DIRECT)
         body = {"project_id": project["id"], "fields": {"work_dir": "/srv/b"}} if path == "project_admin.update" else {
             "project": "Example", "work_dir": "/srv/b"}
         async with _api(tmp_path, pool) as call:
@@ -129,16 +130,16 @@ def test_a_client_directory_confirmation_refuses_changed_command_configuration(t
         project = await projects.create_project(name="Example", work_dir="/srv/a", pool=pool)
         made = await schedules.create_schedule(project["id"], {
             "name": "pull", "cron": "0 * * * *", "timezone": "UTC", "kind": "command", "command": "git pull",
-            "requirement": ""})
+            "requirement": ""}, provenance=DIRECT)
         sid = made["schedule"]["schedule_id"]
-        await schedules.update_schedule(sid, {"enabled": True})
+        await schedules.update_schedule(sid, {"enabled": True}, provenance=DIRECT)
         body = {"project_id": project["id"], "fields": {"work_dir": "/srv/b"}} if path == "project_admin.update" else {
             "project": "Example", "work_dir": "/srv/b"}
         async with _api(tmp_path, pool) as call:
             status, answer = await call(path, body, client=True)
             assert status == 202 and answer["status"] == "needs_confirmation", answer
             if change == "command":
-                await schedules.update_schedule(sid, {"command": "git fetch"})
+                await schedules.update_schedule(sid, {"command": "git fetch"}, provenance=DIRECT)
             else:
                 # Another actor reaches the requested destination before this answer; it is still stale.
                 await projects.update_project(project["id"], work_dir="/srv/b", pool=pool)
@@ -231,7 +232,7 @@ def test_project_delete_confirms_tasks_and_schedules_but_refuses_template_use(tm
             await _task(pool, "task-example", "running", row)
         elif occupancy == "schedule":
             await schedules.create_schedule(row["id"], {"name": "Hourly", "cron": "0 * * * *",
-                "timezone": "UTC", "requirement": "Read reports", "work_dir": "/srv/example"})
+                "timezone": "UTC", "requirement": "Read reports", "work_dir": "/srv/example"}, provenance=DIRECT)
         else:
             await pool.execute("INSERT INTO manager_task_templates (manager_id, key, name, project_id) "
                 "VALUES ('manager', 'example', 'Example', $1)", row["id"])

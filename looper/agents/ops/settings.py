@@ -27,7 +27,7 @@ from typing import Any
 from ...db import agent_sessions as db_agent_sessions, system_settings
 from ...db import agent_setting_layers as db_layers, profile_registry as db_profiles, role_configs as db_roles
 from ...db import projects as db_projects
-from .. import agent_settings, projects, schedules, scheduler_settings, vault, wait_service, waits
+from .. import agent_settings, projects, schedules, scheduler_settings, task_provenance, vault, wait_service, waits
 from ..agent_settings import (
     CONCURRENCY_MAX, EMPTY_LAYER, PROJECT_ROLES, TASK_ROLES, TOOL_ROLES, AgentType, Layer, LayerValues,
     SettingsError,
@@ -35,6 +35,7 @@ from ..agent_settings import (
 from ..agent_settings import default_concurrency, index_layers, layer_update, resolve
 from ..llmrec import settings as llmrec_settings
 from ..project_execution import format_usd
+from ..task_provenance import Provenance
 from ..tiers.journal import clip
 from ..tiers.worker import recheck_limits
 from . import Call, ErrorCode, OpError, Risk, Tool, prompt_fields
@@ -483,14 +484,19 @@ async def _read(place: _Place) -> dict[str, Any]:
     return await answered(agent_settings.project_settings_view(place.project_id))
 
 
-async def _write(place: _Place, data: dict[str, Any]) -> dict[str, Any]:
-    """Set the place's layer as the dashboard does; the view it answers with (as ``_read``)."""
+async def _write(place: _Place, data: dict[str, Any], provenance: Provenance) -> dict[str, Any]:
+    """Set the place's layer as the dashboard does, its prompt texts marked with ``provenance``; the view it answers
+    with (as ``_read``)."""
+    checked, own = _checked(place, data), (await _layers(place)).get((place.layer, place.role), EMPTY_LAYER)
+    texts = tuple((checked.get(name), getattr(own, name)) for name in ("harness_prompt", "boundaries"))
     if place.layer is Layer.SYSTEM:
-        return await answered(agent_settings.update_system(data))
+        return await task_provenance.write_prompt(provenance, texts, lambda: answered(
+            agent_settings.update_system(data)))
     if place.layer is Layer.ROLE:
-        return await answered(agent_settings.update_role(place.role.value if place.role else "", data))
-    return await answered(agent_settings.update_project(place.project_id or "", data,
-                                                        role=place.role.value if place.role else None))
+        return await task_provenance.write_prompt(provenance, texts, lambda: answered(
+            agent_settings.update_role(place.role.value if place.role else "", data)))
+    return await task_provenance.write_prompt(provenance, texts, lambda: answered(agent_settings.update_project(
+        place.project_id or "", data, role=place.role.value if place.role else None)))
 
 
 def _own(place: _Place, view: Mapping[str, Any]) -> dict[str, Any]:
@@ -523,7 +529,7 @@ async def _set(call: Call) -> dict[str, Any]:
     profiles = {row["id"]: row["name"] for row in await db_profiles.list_profiles()}
     before = _own(place, await _read(place))
     timeout_before = await _timeout(place)
-    view = await _write(place, data) if data else None
+    view = await _write(place, data, call.provenance) if data else None
     if "timeout_seconds" in values and place.role is not None:
         if await db_roles.set_config(place.role.value, {"timeout_seconds": values["timeout_seconds"] or 0}) is None:
             raise OpError(ErrorCode.NOT_FOUND, f"role {place.role.value!r} has no configuration")

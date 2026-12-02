@@ -58,7 +58,7 @@ from ..supervisor import RECANCEL_SEC, cancel_tasks
 from ..agent_settings import AgentSettings, AgentType, Launch, fallback_settings, load_agent_settings, load_task_limit
 from ..bus import MessageBus
 from ..claude_cli import ClaudeRunRecorder, RecordNotResumable, TurnBlocked, budget_error, ended_by, prompt_block
-from .. import admission, attempts, cost_guard, cost_dispatch, failures, outbound_hook, proc_tree, reported_files, vault
+from .. import admission, attempts, cost_guard, cost_dispatch, failures, outbound_hook, proc_tree, reported_files, task_provenance, vault
 from .. import git_jail, git_safe, ref_links
 from ...db import tasks as db_tasks
 from ...db import memory_lesson_injection as db_lesson_injection
@@ -2453,6 +2453,18 @@ class WorkerPool:
 
         launch = await attach(launch, agent_id=worker_id, task_id=parent_task_id or None,
                               step_id=payload.get("task_id") or None, cwd=work_dir)
+        if parent_task_id:
+            # The texts as this run composes them, which may have changed since the task started.
+            try:
+                await task_provenance.mark_used_prompts(parent_task_id, (
+                    (project or {}).get("background"), agent_settings.harness.text,
+                    agent_settings.boundaries.text, launch.profile.custom_prompt))
+            except Exception as exc:
+                logger.warning("worker %s cannot record what went into its prompt", worker_id, exc_info=True)
+                problem = f"Cannot record what went into the run's prompt ({type(exc).__name__}); it did not start."
+                await self._activity(parent_task_id, worker_id, "error", problem)
+                await self._end_room_run(worker_id)
+                return _verify_failed(problem) if is_verify else _work_failed(problem)
         if parent_task_id and outbound_hook.known_enabled() and await db_tasks.untrusted_inputs(parent_task_id):
             # Outside content went into the task: while the review is on, the run's tool calls are checked
             # (RFC section 6.3), or it does not start; the Planner decides what to do then.

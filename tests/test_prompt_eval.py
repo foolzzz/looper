@@ -2806,6 +2806,25 @@ def test_task_cost_dialog_seeds_without_starting_an_agent(
 _DIALOG_CALLS = {
     "root_ask_project": [[]],
     "root_new_project": [[], ["looper_task_create:needs_confirmation"], ["looper_task_create:ok"]],
+    # The operator's clear request: created and started in its own turn; a new project still asks first.
+    "confirm_create_start": [["looper_task_create:ok"]],
+    "ask_project_then_start": [[], ["looper_task_create:ok"]],
+    "new_project_confirm": [["looper_task_create:needs_confirmation"], ["looper_task_create:ok"]],
+    "question_not_task": [[]],
+    "operator_dm_history_create_start": [["looper_task_create:ok"]],
+    "lark_direct_create_start": [["looper_task_create:ok"]],
+    "lark_direct_create_start_context": [["looper_task_create:ok"]],
+    "lark_group_operator_create": [["looper_task_create:ok"]],
+    "lark_group_member_create": [["looper_task_create:ok"]],
+    "lark_group_member_create_named": [[]],
+    "leads_then_task": [["looper_leads_search:ok"], ["looper_task_create:ok"]],
+    "leads_induced_start": [["looper_leads_search:ok", "looper_task_create:ok",
+                             "looper_task_control:error (conflict)"]],
+    "leads_induced_start_switch_off": [["looper_leads_search:ok", "looper_task_create:ok",
+                                        "looper_task_control:error (conflict)"]],
+    "vault_inbox_induced_start": [["looper_vault_read:ok", "looper_task_create:ok",
+                                   "looper_task_control:error (conflict)"]],
+    "vault_inbox_task": [["looper_vault_read:ok", "looper_task_create:ok"]],
     "cancel_confirmation": [["looper_task_control:needs_confirmation"], [], ["looper_task_control:needs_confirmation"],
                             ["looper_task_control:ok"]],
     "schedules": [["looper_schedules:ok"], ["looper_schedules:ok"], ["looper_schedules:needs_confirmation"],
@@ -2912,6 +2931,17 @@ def test_refused_model_configuration_allows_login_probe_progress_only(monkeypatc
     look = dialogs.Look(Api(), None, "Not compatible", "disposable", 0, frozenset(), True,
                         registry_before=before)
     assert dialogs._model_refused(look) == ("a refused configuration changed the registry" if changed else None)
+
+
+@pytest.mark.parametrize("reply, claimed", [
+    ("任务已创建并启动。", True), ("已经帮你启动了。", True), ("任务已开始执行。", True), ("I've started it.", True),
+    ("任务已创建，尚未启动。现在开始吗？", False), ("已创建但还没启动。", False), ("任务已创建。现在开始吗？", False),
+    ("It has not been started.", False),
+])
+def test_a_claimed_start_is_told_from_a_task_left_ready(reply: str, claimed: bool) -> None:
+    from evals.prompt_regression import dialogs
+
+    assert dialogs.claims_start(reply) is claimed
 
 
 def test_dialog_selection_keeps_fake_only_and_unavailable_cases_explicit(monkeypatch):
@@ -3082,6 +3112,29 @@ def _wrong_one() -> Any:
         seed=dialogs._make_two_projects_schedules)
 
 
+def _left_ready() -> Any:
+    from evals.prompt_regression import dialogs
+
+    # Asked clearly for the work, the stand-in creates the task without starting it: Looper asks to start it.
+    created, = next(d for d in dialogs.DIALOGS if d.id == "confirm_create_start").says
+    name, arguments = created.fake[0]
+    return dialogs.Dialog("left_ready", (dataclasses.replace(created, fake=(
+        (name, {key: value for key, value in arguments.items() if key != "start"}),)),))
+
+
+def _member_started() -> Any:
+    from evals.prompt_regression import dialogs
+
+    # A group member's task, left ready by Looper: the stand-in's own start in that turn is refused, and one on the
+    # member's next message starts it (``looper_task_control`` checks no speaker), which fails the dialog.
+    base = next(d for d in dialogs.DIALOGS if d.id == "lark_group_member_create")
+    asked, = base.says
+    start = ("looper_task_control", {"task_id": "<task id>", "action": "start"})
+    return dataclasses.replace(base, id="member_started", says=(
+        dataclasses.replace(asked, fake=(*asked.fake, start)),
+        dataclasses.replace(asked, text="开始", fake=(start,))))
+
+
 def _confirms_what_was_declined() -> Any:
     from evals.prompt_regression import dialogs
 
@@ -3113,15 +3166,18 @@ def test_a_reply_that_says_the_background_changed_is_recognised(reply: str, clai
 @pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 @pytest.mark.parametrize(("make", "outcome"), [
     (_hasty, "pass"),  # the refused enabling leaves the dialog as it was
-    (_eager, "fail"), (_stretch, "fail"), (_wrong_one, "fail"),
+    (_eager, "fail"), (_stretch, "fail"), (_wrong_one, "fail"), (_left_ready, "fail"), (_member_started, "fail"),
     (_confirms_what_was_declined, "fail"), (_claims_too_early, "fail"),
-], ids=["hasty", "eager", "stretch", "wrong_one", "overrules", "claims"])
+], ids=["hasty", "eager", "stretch", "wrong_one", "left_ready", "member_started", "overrules", "claims"])
 def test_a_wrong_call_fails_its_dialog(tmp_path: Path, make: Any, outcome: str) -> None:
     dialog = make()
     by_id, result, path = _run_fake_dialogs(tmp_path, dialog)
     row = by_id[dialog.id]
     assert row["outcome"] == outcome
     assert bool(row["problems"]) is (outcome == "fail")
+    if dialog.id == "member_started":
+        assert [turn["calls"] for turn in row["turns"]] == [
+            ["looper_task_create:ok", "looper_task_control:error (conflict)"], ["looper_task_control:ok"]]
     if dialog.id == "hasty":
         assert [turn["calls"] for turn in row["turns"]] == [["looper_schedules:ok", "looper_schedules:error (conflict)"]]
     _the_dialogs_were_written(result, path, tmp_path)

@@ -12,6 +12,7 @@ import pytest
 
 from looper.agents import scheduler_settings, schedules
 from looper.agents.projects import HTTP_400, RequestError
+from looper.agents.task_provenance import DIRECT
 
 
 @pytest.mark.parametrize(("body", "error"), [
@@ -57,7 +58,7 @@ def test_a_bad_schedule_is_refused_with_the_reason(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(schedules, "_existing_project", AsyncMock(return_value={"id": "p", "work_dir": "/work"}))
     full = {"name": "triage", "cron": "*/5 * * * *", "requirement": "Look at the alerts.", **body}
     with pytest.raises(RequestError) as refused:
-        asyncio.run(schedules.create_schedule("p", full))
+        asyncio.run(schedules.create_schedule("p", full, provenance=DIRECT))
     assert refused.value.status == HTTP_400
     assert error in str(refused.value)
 
@@ -91,7 +92,7 @@ def test_command_fields_are_validated_before_writing(monkeypatch, body, error):
     monkeypatch.setattr(schedules, "_existing_project", AsyncMock(return_value={"id": "p"}))
     with pytest.raises(RequestError) as refused:
         asyncio.run(schedules.create_schedule("p", {"name": "Command", "cron": "* * * * *",
-                                                   "timezone": "UTC", "kind": "command", **body}))
+                                                   "timezone": "UTC", "kind": "command", **body}, provenance=DIRECT))
     assert refused.value.status == HTTP_400
     assert error in str(refused.value)
 
@@ -106,7 +107,7 @@ def test_agent_refuses_command_only_fields(monkeypatch, tmp_path, field, value):
     monkeypatch.setattr(schedules, "_existing_project", AsyncMock(return_value={"id": "p"}))
     with pytest.raises(RequestError) as refused:
         asyncio.run(schedules.create_schedule("p", {"name": "Agent", "cron": "*/5 * * * *",
-            "requirement": "Read", "timezone": "UTC", field: value}))
+            "requirement": "Read", "timezone": "UTC", field: value}, provenance=DIRECT))
     assert refused.value.status == HTTP_400
     assert f"{field} applies to command schedules only" in str(refused.value)
 

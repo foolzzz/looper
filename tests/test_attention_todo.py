@@ -62,7 +62,7 @@ class _World:
                 bus = MessageBus(runtime_root=root)
                 manager = ManagerAgent(config=ManagerConfig(claude_bin="claude", work_dir=root), runtime_root=root)
                 manager._bus = bus
-                manager.ops = SimpleNamespace(
+                manager.ops = SimpleNamespace(note_input=lambda turn, *sources: None, 
                     platform=SimpleNamespace(managers="the fleet", task_router=SimpleNamespace(
                         has_planner=lambda task_id: True)),
                     tools_problem=AsyncMock(return_value=None), asks_in=lambda message_id: False,

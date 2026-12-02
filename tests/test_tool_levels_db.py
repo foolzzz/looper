@@ -13,6 +13,7 @@ import pytest
 
 from looper.agents.action_levels import ActionLevel
 from tests.db_support import DSN, run_db
+from looper.agents.task_provenance import DIRECT
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -40,9 +41,10 @@ async def _stored(pool: Any) -> tuple[str, str]:
     project = await projects.create_project(name="calc", work_dir="/w", pool=pool)
     agent = await schedules.create_schedule(project["id"], {"name": "daily", "cron": "0 9 * * *",
                                                             "requirement": "Summarize.", "notify_target": PARTNERS},
-                                            created_via="manager")
+                                            created_via="manager", provenance=DIRECT)
     command = await schedules.create_schedule(project["id"], {"name": "backup", "cron": "0 3 * * *", "kind": "command",
-                                                              "command": "make backup"}, created_via="manager")
+                                                              "command": "make backup"}, created_via="manager",
+        provenance=DIRECT)
     return agent["schedule"]["schedule_id"], command["schedule"]["schedule_id"]
 
 

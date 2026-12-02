@@ -14,6 +14,7 @@ from looper.db import api_clients, projects, schedules as db_schedules
 from tests.db_support import DSN, run_db
 from tests.test_api_v1_auth import _bearer, _send, _serving
 from tests.test_operator_auth import TOKEN
+from looper.agents.task_provenance import DIRECT
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -41,7 +42,7 @@ async def _api(tmp_path, pool):
 async def _seed(pool, *, now=None):
     project = await projects.create_project(name="Example", work_dir="/srv/example")
     view = (await schedules.create_schedule(project["id"], {"name": "Hourly", "cron": "0 * * * *",
-        "timezone": "UTC", "requirement": "Read the project reports. " * 100}))["schedule"]
+        "timezone": "UTC", "requirement": "Read the project reports. " * 100}, provenance=DIRECT))["schedule"]
     sid = view["schedule_id"]
     now = now if now is not None else datetime.now(timezone.utc)
     await pool.execute("INSERT INTO tasks (id, project_id, title, requirement, work_dir, status) "
@@ -107,7 +108,7 @@ def test_run_cursor_paging_has_no_duplicates_or_loss_and_rejects_foreign_cursors
             ids.append(await db_schedules.insert_run(pool, schedule_id=sid, scheduled_for=now,
                 trigger="scheduled", status="skipped_budget", created_at=now + timedelta(seconds=i)))
         other = (await schedules.create_schedule(pid, {"name": "Other", "cron": "0 * * * *",
-            "requirement": "Read", "timezone": "UTC"}))["schedule"]["schedule_id"]
+            "requirement": "Read", "timezone": "UTC"}, provenance=DIRECT))["schedule"]["schedule_id"]
         async with _api(tmp_path, pool) as call:
             seen, before = [], None
             while True:

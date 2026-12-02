@@ -13,6 +13,7 @@ from looper.agents import cron, schedule_notify, schedules
 from looper.db import schedules as db_schedules
 from tests.db_support import DSN
 from tests.schedule_support import UTC, TELEGRAM_CHAT, ScheduleEnv, allow_telegram, run_scheduled, with_sender
+from looper.agents.task_provenance import DIRECT
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 LA = cron.zone("America/Los_Angeles")
@@ -260,8 +261,8 @@ def test_changing_deadline_starts_a_new_window(monkeypatch, tmp_path):
         sid = (await env.enabled(cron="30 5 * * *"))["schedule_id"]
         env.clock.now = local(15, 9)
         with pytest.raises(schedules.RequestError, match="success_deadline"):
-            await schedules.update_schedule(sid, {"success_deadline": "24:00"}, now=env.clock.now)
-        await schedules.update_schedule(sid, {"success_deadline": "08:00"}, now=env.clock.now)
+            await schedules.update_schedule(sid, {"success_deadline": "24:00"}, now=env.clock.now, provenance=DIRECT)
+        await schedules.update_schedule(sid, {"success_deadline": "08:00"}, now=env.clock.now, provenance=DIRECT)
         row = await db_schedules.get_schedule(sid)
         assert row["success_deadline"] == "08:00" and row["rule_changed_at"] == env.clock.now
         await env.scheduler._notifier.check_deadlines(env.clock.now)
@@ -269,7 +270,7 @@ def test_changing_deadline_starts_a_new_window(monkeypatch, tmp_path):
         await env.scheduler._notifier.check_deadlines(local(16, 8))
         await env.scheduler.idle()
         assert [n["kind"] for n in await notices(env, sid)] == ["deadline_alert"]
-        await schedules.update_schedule(sid, {"enabled": False}, now=local(16, 9))
+        await schedules.update_schedule(sid, {"enabled": False}, now=local(16, 9), provenance=DIRECT)
         await env.pool.execute("UPDATE schedules SET deadline_alert_at=NULL WHERE id=$1", sid)
         await env.scheduler._notifier.check_deadlines(local(17, 8))
         assert len(await notices(env, sid)) == 1

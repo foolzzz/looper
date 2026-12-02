@@ -14,6 +14,7 @@ enters it on the dashboard.
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from collections.abc import Awaitable, Iterable, Mapping, Sequence
@@ -23,7 +24,8 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from ...db import llm_records as db_llm_records, projects as db_projects, managers as db_managers
-from .. import catalog, profile_registry, projects
+from ...db.tasks import UntrustedInput
+from .. import catalog, profile_registry, projects, task_provenance
 from ..agent_settings import SettingsError, SettingsNotFound
 from ..model_names import MODEL_NAME_SCHEMA
 from ..run_usage import CostStatus
@@ -35,6 +37,7 @@ from ..tiers.journal import clip
 from . import API_CHANNEL, Call, ErrorCode, OpError, Risk, Tool, check_arguments, prompt_fields
 from .tasks import _TASK_ID, _request_error, _task, _task_argument
 
+logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 # How many of a project's tasks looper_costs lists, most first.
@@ -145,8 +148,19 @@ def _model_project(view: Mapping[str, Any]) -> dict[str, Any]:
 async def _projects(call: Call) -> dict[str, Any]:
     answer = await _project_action(call)
     if isinstance(answer.get("project"), Mapping):
+        await _note_marked(call, (answer["project"].get("background"),))
         return {**answer, "project": _model_project(answer["project"])}
     return answer
+
+
+async def _note_marked(call: Call, texts: Sequence[str | None]) -> None:
+    """The answer shows these stored prompt texts: what went into them counts as read by the turn."""
+    try:
+        sources: Sequence[str] = await task_provenance.prompt_marks(texts)
+    except Exception:
+        logger.warning("cannot read what went into the texts this answer shows", exc_info=True)
+        sources = (UntrustedInput.UNKNOWN.value,)
+    call.turn.untrusted.update(sources)
 
 
 async def _project_action(call: Call) -> dict[str, Any]:
@@ -154,12 +168,15 @@ async def _project_action(call: Call) -> dict[str, Any]:
     f = call.scope.tasks
     if action == "list":
         listed = await projects.list_projects(manager_id=f.manager_id, project_ids=f.project_ids)
+        await _note_marked(call, [p["background"] for p in listed["projects"]])
         return {"projects": [_project_listed(p) for p in listed["projects"]],
                 **({"projects_root": listed["projects_root"]} if listed["projects_root"] else {})}
     if action == "create":
         _required(arguments, action, "name")
         fields = {"name": arguments["name"], **_given(arguments, ("work_dir", "background"))}
-        return {"project": await answered(projects.create_project(fields))}
+        return {"project": await task_provenance.write_prompt(
+            call.provenance, ((fields.get("background"), None),),
+            lambda: answered(projects.create_project(fields)))}
     _required(arguments, action, "project")
     if call.confirmation.get("project_id"):
         project = await db_projects.get_project(call.confirmation["project_id"],
@@ -173,9 +190,11 @@ async def _project_action(call: Call) -> dict[str, Any]:
     if action == "update":
         fields = _given(arguments, ("name", "work_dir", "background", "dependency_conditions"),
                         clears=("dependency_conditions",))
-        return {"project": await answered(projects.update_project(
-            project["id"], fields, manager_id=call.manager_id if call.scoped else None,
-            expected_directory_version=call.confirmation.get("directory_version")))}
+        return {"project": await task_provenance.write_prompt(
+            call.provenance, ((fields.get("background"), project["background"]),),
+            lambda: answered(projects.update_project(
+                project["id"], fields, manager_id=call.manager_id if call.scoped else None,
+                expected_directory_version=call.confirmation.get("directory_version"))))}
     if action == "move":
         return await answered(projects.move_project_dir(
             project["id"], _given(arguments, ("to", "link_old")),
@@ -437,9 +456,13 @@ async def _profiles(call: Call) -> dict[str, Any]:
                   **await _profile_parts(registry, arguments)}
         manager_id = call.manager_id if call.scoped else None
         if action == "create":
-            return _profile_answer(await answered(profile_registry.create_profile(fields, manager_id=manager_id)), registry)
-        return _profile_answer(await answered(profile_registry.update_profile(profile["profile_id"], fields,
-                                                                              manager_id=manager_id)), registry)
+            return _profile_answer(await task_provenance.write_prompt(
+                call.provenance, ((fields.get("custom_prompt"), None),),
+                lambda: answered(profile_registry.create_profile(fields, manager_id=manager_id))), registry)
+        return _profile_answer(await task_provenance.write_prompt(
+            call.provenance, ((fields.get("custom_prompt"), profile.get("custom_prompt")),),
+            lambda: answered(profile_registry.update_profile(profile["profile_id"], fields, manager_id=manager_id))),
+            registry)
     await _unshared(call, profile_registry.delete_profile(profile["profile_id"]), profile)
     return {"deleted": profile["name"]}
 

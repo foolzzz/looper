@@ -23,6 +23,11 @@ The Manager behavior is wired separately; its v1 operations are ``delivery_guard
 ``manager.mid_turn_input.enabled``: whether the default Manager merges eligible operator messages into a
 running user turn; disabled by default, configured only through ``mid_turn_input.get/update``.
 
+``manager.create_and_start.enabled``: whether the Manager creates a task the operator clearly asks for and starts it
+in the same turn (``looper_task_create`` takes ``start``, its contracts say so, and a start held for outside content is
+held for the whole turn); off by default. Operator-only, through ``create_and_start.get`` and
+``create_and_start.update``. The marks of content from elsewhere are kept and merged whatever it says.
+
 ``ledger.enabled``: whether the ledger records what waits for the user, what was decided and who does what
 (off by default). The ledger reads it from the database (``db.ledger.enabled``); this module does not keep a
 second copy. Turning it on names the enabled bots that have no operator id.
@@ -73,6 +78,8 @@ METRICS_ENABLED_KEY = "manager.metrics.enabled"
 DEFAULT_METRICS_ENABLED = False
 DELIVERY_GUARD_KEY = "manager.delivery_guard.enabled"
 DEFAULT_DELIVERY_GUARD_ENABLED = False
+CREATE_AND_START_KEY = "manager.create_and_start.enabled"
+DEFAULT_CREATE_AND_START_ENABLED = False
 MID_TURN_INPUT_KEY = "manager.mid_turn_input.enabled"
 DEFAULT_MID_TURN_INPUT_ENABLED = False
 OUTBOUND_ENABLED_KEY = "channels.outbound.enabled"
@@ -133,6 +140,7 @@ _metrics_enabled = DEFAULT_METRICS_ENABLED
 _outbound_enabled = DEFAULT_OUTBOUND_ENABLED
 _outbound_limits = dict(OUTBOUND_DEFAULTS)
 _delivery_guard_enabled = DEFAULT_DELIVERY_GUARD_ENABLED
+_create_and_start_enabled = DEFAULT_CREATE_AND_START_ENABLED
 _mid_turn_input_enabled = DEFAULT_MID_TURN_INPUT_ENABLED
 _delivery_enabled = DEFAULT_DELIVERY_ENABLED
 _morning_brief_enabled = DEFAULT_MORNING_BRIEF_ENABLED
@@ -208,6 +216,29 @@ def outbound_limits() -> dict[str, float | int]:
 
 def outbound_view() -> dict[str, Any]:
     return {"outbound_enabled": outbound_enabled(), **outbound_limits()}
+
+
+def create_and_start_enabled() -> bool:
+    return _create_and_start_enabled
+
+
+def set_create_and_start_enabled(value: bool) -> None:
+    """Apply a value in memory only (``load`` and ``update_create_and_start`` store it; tests use this directly)."""
+    global _create_and_start_enabled
+    _create_and_start_enabled = value
+
+
+def create_and_start_view() -> dict[str, bool]:
+    return {"enabled": _create_and_start_enabled}
+
+
+async def update_create_and_start(value: bool | None) -> dict[str, bool]:
+    """Persist the operator-only switch, separately from client chat settings; null restores the default, off."""
+    if value is not None and not isinstance(value, bool):
+        raise ValueError("enabled must be true, false or null")
+    await db_settings.put_settings({CREATE_AND_START_KEY: None if value is None else ("true" if value else "false")})
+    set_create_and_start_enabled(DEFAULT_CREATE_AND_START_ENABLED if value is None else value)
+    return create_and_start_view()
 
 
 def delivery_guard_enabled() -> bool:
@@ -390,7 +421,8 @@ async def load() -> bool:
     global _turn_context_enabled, _timezone, _reply_language
     try:
         stored = await db_settings.get_settings([
-            STOP_ENABLED_KEY, COMPLETION_TURNS_KEY, RESEARCH_ORDER_KEY, METRICS_ENABLED_KEY, DELIVERY_GUARD_KEY,
+            STOP_ENABLED_KEY, COMPLETION_TURNS_KEY, RESEARCH_ORDER_KEY, METRICS_ENABLED_KEY,
+            DELIVERY_GUARD_KEY, CREATE_AND_START_KEY,
             MID_TURN_INPUT_KEY,
             TURN_CONTEXT_KEY, TIMEZONE_KEY, REPLY_LANGUAGE_KEY, OUTBOUND_ENABLED_KEY, DELIVERY_ENABLED_KEY,
             session_routing.ROUTING_KEY, session_routing.MAX_RESIDENT_KEY, status_card.ENABLED_KEY,
@@ -414,6 +446,7 @@ async def load() -> bool:
     set_metrics_enabled(stored.get(METRICS_ENABLED_KEY) == "true")
     set_research_order(stored.get(RESEARCH_ORDER_KEY) == "true")
     set_delivery_guard_enabled(stored.get(DELIVERY_GUARD_KEY) == "true")
+    set_create_and_start_enabled(stored.get(CREATE_AND_START_KEY) == "true")
     set_mid_turn_input_enabled(stored.get(MID_TURN_INPUT_KEY) == "true")
     set_delivery_enabled(stored.get(DELIVERY_ENABLED_KEY) == "true")
     set_morning_brief_enabled(stored.get(MORNING_BRIEF_ENABLED_KEY) == "true")

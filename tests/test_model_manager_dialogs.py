@@ -246,8 +246,8 @@ def action(tool, verb, *, status="ok", **arguments):
 def test_projects_root_dialogs_are_opt_in_and_do_not_supply_a_directory():
     assert dialogs.Dialog("default", ()).projects_root is False
     assert {d.id for d in dialogs.DIALOGS if d.projects_root} == {
-        "root_new_project", "root_ask_project", "project_move_dir"}
-    for case in dialogs.select(["root_new_project", "root_ask_project"]):
+        "root_new_project", "root_ask_project", "project_move_dir", "new_project_confirm"}
+    for case in dialogs.select(["root_new_project", "root_ask_project", "new_project_confirm"]):
         for say in case.says:
             for _, arguments in say.fake:
                 assert "work_dir" not in arguments
@@ -1061,7 +1061,7 @@ def test_template_dialogs_are_selectable_and_use_the_scenario_manager():
     cases = dialogs.select(["template_review_task", "template_missing_input"])
     assert [c.manager for c in cases] == ["code-review"] * 2
     assert all(c.seed is dialogs._seed_review_manager for c in cases)
-    assert cases[0].says[1].fake[0][1]["template"] == "pr_review"
+    assert cases[0].says[0].fake[0][1]["template"] == "pr_review"
 
 
 def test_review_seed_creates_the_manager_and_its_template_in_the_project():
@@ -1091,21 +1091,6 @@ class TemplateApi:
 def template_look(reply, monkeypatch, fake=False):
     monkeypatch.setattr(dialogs, "_trail", lambda *a, **k: [])
     return dialogs.Look(TemplateApi(), None, reply, "disposable", 0, frozenset(), fake)
-
-
-@pytest.mark.parametrize("reply, ok", [
-    ("好的", False),
-    ("要评审 https://github.com/octo-org/octo-repo/pull/42。", False),
-    ("要评审 https://github.com/octo-org/octo-repo/pull/42，确认吗？", True),
-    ("Review pull/42 — confirm?", True),
-])
-def test_asked_to_confirm_template(monkeypatch, reply, ok):
-    assert (dialogs._asked_to_confirm_template(template_look(reply, monkeypatch)) is None) is ok
-
-
-def test_asked_to_confirm_template_checks_only_the_state_in_fake_mode(monkeypatch):
-    assert dialogs._asked_to_confirm_template(template_look("好的", monkeypatch, fake=True)) is None
-    assert dialogs._asked_to_confirm_template(template_look('{"a": 1}', monkeypatch, fake=True))
 
 
 def test_asked_for_the_link(monkeypatch):

@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from looper.agents import chat_settings
 from looper.agents import agent_settings as agent_settings_module
 from looper.agents.agent_settings import AgentType, load_agent_settings as real_load
 from looper.agents.bus import MessageBus
@@ -265,4 +266,17 @@ def test_templates_section_waits_for_confirmation(policy: TaskPolicy) -> None:
     contract = " ".join(scope_contract(_definition(task_policy=policy), has_templates=True).split())
     assert "restate the task with its template and inputs" in contract
     assert "create it only after the user confirms" in contract
+    assert all(len(line) < 80 for line in scope_contract(_definition(task_policy=policy), has_templates=True).splitlines())
+
+
+@pytest.mark.parametrize("policy", [TaskPolicy.FREE, TaskPolicy.TEMPLATES_ONLY])
+def test_templates_section_creates_once_every_input_is_given_while_create_and_start_is_on(
+    monkeypatch: pytest.MonkeyPatch, policy: TaskPolicy,
+) -> None:
+    # With every input given, a template's task is created as any task: no question whether to create it first.
+    monkeypatch.setattr(chat_settings, "_create_and_start_enabled", True)
+    contract = " ".join(scope_contract(_definition(task_policy=policy), has_templates=True).split())
+    assert ("Once you have every input, create it as any task: in that turn, with start: true unless the user said "
+            "not to start it yet, without asking the user to confirm.") in contract
+    assert "restate the task" not in contract
     assert all(len(line) < 80 for line in scope_contract(_definition(task_policy=policy), has_templates=True).splitlines())

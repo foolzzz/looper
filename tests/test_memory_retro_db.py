@@ -8,6 +8,7 @@ import pytest
 
 from looper.agents.memory_lessons_model import parse_settings
 from looper.db import memory_retro as retro
+from looper.db.tasks import UNTRUSTED_SOURCES
 from tests.db_support import DSN, run_db
 
 pytestmark = pytest.mark.skipif(not DSN, reason="requires disposable LOOPER_TEST_DATABASE_URL")
@@ -138,7 +139,7 @@ def test_daily_budget_is_reserved_across_consumers_and_survives_run_deletion():
     run_db(check)
 
 
-@pytest.mark.parametrize("taint", [[], ["leads"], ["intent"]])
+@pytest.mark.parametrize("taint", [[], ["intent"], *([source] for source in UNTRUSTED_SOURCES if source != "intent")])
 def test_source_trust_cannot_be_laundered_by_reinforcement(taint):
     async def check(pool):
         settings = await configure(pool, auto=True)

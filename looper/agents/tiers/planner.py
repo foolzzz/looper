@@ -139,7 +139,7 @@ from ..claude_cli import (
 )
 from .. import knowledge as project_knowledge
 from .. import attempts, failures, session_switch
-from .. import untrusted, task_budget
+from .. import untrusted, task_budget, task_provenance
 from .. import scheduler_settings
 from ..schedule_session import SessionBound, session_bound
 from ..llmrec import LlmrecRoute, control as llmrec
@@ -5388,6 +5388,15 @@ class PlannerAgent:
         system_prompt = self._system_prompt(plan, settings, knowledge, launch.settings.harness,
                                             custom_prompt=launch.profile.custom_prompt)
         await self._note_background(plan.project_background)
+        try:
+            await task_provenance.mark_used_prompts(self._task_id, (
+                plan.project_background, launch.settings.harness.text, launch.settings.boundaries.text,
+                launch.profile.custom_prompt))
+        except Exception as exc:
+            logger.warning("planner %s cannot record what went into its prompt", self.agent_id, exc_info=True)
+            raise PlannerTurnError("cannot record what went into the system prompt "
+                                   f"({type(exc).__name__}); the turn did not start",
+                                   failure=failures.start_failure(exc)) from None
         try:
             prompt_file = system_prompt.write_file(self._runtime_root)
         except OSError as exc:

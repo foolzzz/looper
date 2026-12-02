@@ -32,6 +32,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from .. import task_provenance
 from .. import admission, attempts, step_workspaces, task_workspaces
 from ..room import remove_run_sessions
 from ..kept_run import AdoptResult, RunHold
@@ -383,6 +384,7 @@ class TaskRouter:
                 continue
             task = Task.from_row(task_id, row)
             self._tasks[task_id] = task
+            await self._mark_recovered(task)
             envelope = MessageEnvelope.create(
                 source=TASK_ROUTER_ADDRESS,
                 target=TASK_ROUTER_ADDRESS,
@@ -408,6 +410,7 @@ class TaskRouter:
                 continue
             task = Task.from_row(task_id, row)
             self._tasks[task_id] = task
+            await self._mark_recovered(task)
             carry_on = bool(saved and saved.get("steps"))
             await self._start(task, MessageEnvelope.create(
                 source=TASK_ROUTER_ADDRESS,
@@ -420,6 +423,14 @@ class TaskRouter:
                 correlation_id=task.correlation_id,
                 metadata={"origin_channel_id": task.origin_channel_id},
             ))
+
+    async def _mark_recovered(self, task: Task) -> None:
+        """A task taken up again takes the stored prompt texts' marks as a start does. A failure only logs: each of
+        its Planner turns and runs marks what it composes, and does not start when it cannot."""
+        try:
+            await task_provenance.mark_prompt_inputs(task.task_id, task.project_id)
+        except Exception:
+            logger.warning("cannot record what went into the prompts of task %s", task.task_id, exc_info=True)
 
     async def _handle_task_request(self, envelope: MessageEnvelope) -> None:
         """Create the requested task ready, without a Planner; it runs once a user starts it (``TASK_START``)."""
@@ -434,7 +445,8 @@ class TaskRouter:
         # creates it once.
         task_id = payload.get("task_id") or f"task-{uuid.uuid4().hex[:12]}"
         try:
-            await db_tasks.create_task(
+            # A request carries no record of what its sender read.
+            await task_provenance.write(None, lambda: db_tasks.create_task(
                 task_id=task_id,
                 requirement=payload.get("requirement", ""),
                 goal_id=payload.get("goal_id", ""),
@@ -446,7 +458,7 @@ class TaskRouter:
                 chat_id=payload.get("chat_id") or None,
                 original_user_text=payload.get("original_user_text") or None,
                 title=payload.get("title"),
-            )
+            ), task_id=lambda _: task_id)
         except Exception:
             logger.exception("failed to persist task %s", task_id)
             return
@@ -471,6 +483,9 @@ class TaskRouter:
             if not allowed:
                 return
             try:
+                # Prompt texts may have changed since it was created: marked before it can run.
+                if not await self._marked_for_start(task_id, snapshot["project_id"]):
+                    return
                 row = await db_tasks.start_ready_task(task_id)
             except Exception:
                 logger.exception("failed to start task %s", task_id)
@@ -490,6 +505,22 @@ class TaskRouter:
                 correlation_id=task.correlation_id,
                 metadata={"origin_channel_id": task.origin_channel_id},
             ))
+
+    async def _marked_for_start(self, task_id: str, project_id: str) -> bool:
+        """Mark the task with what went into the prompt texts it will run with. When that fails the task does not
+        start and stays as it was; the failure is an error activity of the task, so it is not silent."""
+        try:
+            await task_provenance.mark_prompt_inputs(task_id, project_id)
+            return True
+        except Exception as exc:
+            logger.exception("cannot mark task %s before it starts; not starting it", task_id)
+            try:
+                await db_activity.insert_activity(
+                    task_id=task_id, worker="planner", kind="error",
+                    summary=f"Not started: its prompt texts' marks could not be recorded ({exc})."[:500])
+            except Exception:
+                logger.warning("cannot record why task %s did not start", task_id, exc_info=True)
+            return False
 
     async def _start(self, task: Task, envelope: MessageEnvelope) -> None:
         """Give ``task`` its Planner now, unless it has one."""
@@ -918,6 +949,8 @@ class TaskRouter:
             if not allowed:
                 return None
             try:
+                if not await self._marked_for_start(task_id, snapshot["project_id"]):  # as a start does
+                    return None
                 claimed = await self._claim_restart(task_id, mode)
             except Exception:
                 logger.exception("failed to reset task %s for restart", task_id)

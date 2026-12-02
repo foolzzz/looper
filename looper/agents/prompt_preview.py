@@ -85,13 +85,13 @@ async def preview(profile_id: str, role: str, project_id: str | None = None) -> 
         notes.append("Injected project instruction files use the project directory; a task may use another directory.")
     launch = Launch(settings, knowledge=knowledge, role=agent)
     if agent is AgentType.MANAGER:
-        from .tiers.manager import TOOLS_CONTRACT, root_adjusted
+        from .tiers.manager import root_adjusted, tools_contract
 
-        contract_name, contract = "TOOLS_CONTRACT", root_adjusted(TOOLS_CONTRACT)
-        from .ops.leads import LEADS_CONTRACT, leads_on
+        contract_name, contract = "TOOLS_CONTRACT", root_adjusted(tools_contract())
+        from .ops.leads import contract as leads_contract, leads_on
 
         if await leads_on():  # the default Manager's, as ManagerAgent._composed_prompt adds it
-            contract_name, contract = "TOOLS_CONTRACT+LEADS_CONTRACT", contract + "\n" + LEADS_CONTRACT
+            contract_name, contract = "TOOLS_CONTRACT+LEADS_CONTRACT", contract + "\n" + leads_contract()
         from .ops.intents_recognize import CONTRACT as RECOGNIZE_CONTRACT, enabled as recognize_enabled
 
         if await recognize_enabled():

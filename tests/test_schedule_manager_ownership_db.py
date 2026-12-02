@@ -17,6 +17,7 @@ from tests.db_support import DSN
 from tests.schedule_support import (
     TELEGRAM_CHAT, ScheduleEnv, allow_telegram, run_scheduled, with_sender,
 )
+from looper.agents.task_provenance import DIRECT
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -102,7 +103,7 @@ def test_templates_only_owner_requires_a_template_when_saving(monkeypatch: pytes
                                "VALUES ('manager-review', 'Review', 'templates_only', 'Review alerts')")
         with pytest.raises(RequestError, match="requires a template"):
             await schedules.create_schedule(env.project_id, {"name": "Review", "cron": "*/5 * * * *",
-                "requirement": "Inspect alerts", "manager_id": "manager-review"})
+                "requirement": "Inspect alerts", "manager_id": "manager-review"}, provenance=DIRECT)
         assert await env.pool.fetchval("SELECT count(*) FROM schedules") == 0
 
     run_scheduled(test, monkeypatch, tmp_path)
@@ -115,7 +116,7 @@ def test_policy_change_prevents_enabling_free_form_schedule(monkeypatch: pytest.
         sid = (await env.schedule(manager_id="manager-review"))["schedule_id"]
         await env.pool.execute("UPDATE managers SET task_policy = 'templates_only' WHERE id = 'manager-review'")
         with pytest.raises(RequestError, match="requires a template"):
-            await schedules.update_schedule(sid, {"enabled": True})
+            await schedules.update_schedule(sid, {"enabled": True}, provenance=DIRECT)
         assert not await env.pool.fetchval("SELECT enabled FROM schedules WHERE id = $1", sid)
 
     run_scheduled(test, monkeypatch, tmp_path)
@@ -128,9 +129,9 @@ def test_templates_only_policy_refuses_free_form_edits_but_allows_disabling(monk
                                "VALUES ('manager-review', 'Review', 'Review alerts')")
         sid = (await env.enabled(manager_id="manager-review"))["schedule_id"]
         await env.pool.execute("UPDATE managers SET task_policy = 'templates_only' WHERE id = 'manager-review'")
-        assert not (await schedules.update_schedule(sid, {"enabled": False}))["schedule"]["enabled"]
+        assert not (await schedules.update_schedule(sid, {"enabled": False}, provenance=DIRECT))["schedule"]["enabled"]
         with pytest.raises(RequestError, match="requires a template"):
-            await schedules.update_schedule(sid, {"requirement": "Changed free-form task"})
+            await schedules.update_schedule(sid, {"requirement": "Changed free-form task"}, provenance=DIRECT)
         assert await env.pool.fetchval("SELECT requirement FROM schedules WHERE id = $1", sid) == "Look at the new alerts."
 
     run_scheduled(test, monkeypatch, tmp_path)
@@ -143,7 +144,8 @@ def test_owner_patch_is_refused_even_for_disabled_schedules(monkeypatch: pytest.
         await env.pool.execute("INSERT INTO managers (id, name, system_prompt) VALUES ('manager-review', 'Review', 'Review alerts')")
         schedule = await (env.enabled() if enabled else env.schedule())
         with pytest.raises(RequestError, match="owner cannot change"):
-            await schedules.update_schedule(schedule["schedule_id"], {"manager_id": "manager-review"})
+            await schedules.update_schedule(schedule["schedule_id"], {"manager_id": "manager-review"},
+                provenance=DIRECT)
         assert await env.pool.fetchval("SELECT manager_id FROM schedules WHERE id = $1", schedule["schedule_id"]) == "manager"
 
     run_scheduled(test, monkeypatch, tmp_path)
@@ -179,7 +181,8 @@ def test_delete_create_race_preserves_owner_reference(monkeypatch: pytest.Monkey
                     await conn.fetchrow("SELECT id FROM managers WHERE id = 'manager-review' FOR UPDATE")
                     await conn.execute("UPDATE managers SET enabled = false, deleted_at = now() WHERE id = 'manager-review'")
                     pending = asyncio.create_task(schedules.create_schedule(env.project_id,
-                        {"name": "Review", "cron": "*/5 * * * *", "requirement": "Inspect", "manager_id": "manager-review"}))
+                        {"name": "Review", "cron": "*/5 * * * *", "requirement": "Inspect", "manager_id": "manager-review"},
+                        provenance=DIRECT))
                 with pytest.raises(asyncio.TimeoutError):
                     await asyncio.wait_for(asyncio.shield(pending), 0.1)
                 await tx.commit()

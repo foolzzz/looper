@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from ..task_provenance import Provenance, marks
 from ..message import AgentAddress, MessageEnvelope, manager_address
 
 if TYPE_CHECKING:
@@ -104,6 +105,14 @@ class OpError(Exception):
         self.field = field
 
 
+class StartRefused(OpError):
+    """A start this turn holds, with the typed reason (``tasks.StartHeld``) the answer and the trail carry."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(ErrorCode.CONFLICT, f"not_started: {reason}: {message}")
+        self.not_started = {"reason": reason, "message": message}
+
+
 class PublicOpError(OpError):
     """A domain refusal safe to show even when the operation accepts credentials.
 
@@ -159,6 +168,9 @@ class Turn:
     cards: list[dict[str, Any]] = field(default_factory=list)
     # Created in this turn: their ready configuration blocks can change after a successful start.
     created_task_blocks: dict[str, str] = field(default_factory=dict)
+    # The tasks this turn's calls created and started at once (``start``), by the call's arguments: the same create
+    # again in the turn leaves its task ready.
+    started_creates: dict[str, str] = field(default_factory=dict)
     # What this turn's calls created (a schedule's id): the user sees it only after this turn's reply.
     created: set[str] = field(default_factory=set)
     # Schedules whose delete this turn refused while their command ran: disabling one asks the user first.
@@ -190,6 +202,11 @@ class Turn:
     debt: DeliveryDebt | None = None
     # The outside content its calls brought in (source, text), as the outbound review reads it: the leads it found.
     outside: list[tuple[str, str]] = field(default_factory=list)
+    # The kinds of content from elsewhere (``db.tasks.UntrustedInput``) it read: each reader adds its own, and
+    # ``ManagerOps`` keeps them for the session (``ManagerOps.note_input``, ``_takes_outside``).
+    untrusted: set[str] = field(default_factory=set)
+    # The tasks it created whose start it holds for the rest of the turn, with why (``tasks.StartHeld``, detail).
+    held_starts: dict[str, tuple[str, str]] = field(default_factory=dict)
     # The receipts whose lines are among ``blocks`` (``agents.receipts``); empty while receipts are off.
     receipts: list[Any] = field(default_factory=list)
 
@@ -221,6 +238,9 @@ class Call:
     scope: OpsScope = None  # type: ignore[assignment]
     # Trusted state captured while composing a confirmation, carried to its execution; never tool arguments.
     confirmation: dict[str, Any] = field(default_factory=dict)
+    # Where what this call writes came from (``task_provenance``), as ``ManagerOps`` knows it before the call runs;
+    # None, not computed, counts as outside content.
+    provenance: Provenance = None
     # The marks of outside content the turn holds (``ManagerOps._outside_content``), set for the tools that write
     # prompt texts (``prompt_fields``); empty for none.
     outside: tuple[str, ...] = ()
@@ -230,6 +250,11 @@ class Call:
             from .service import DEFAULT_SCOPE
 
             object.__setattr__(self, "scope", DEFAULT_SCOPE)
+
+    @property
+    def untrusted(self) -> tuple[str, ...]:
+        """The kinds a task this call writes is marked with; such a task is not started in this turn."""
+        return marks(self.provenance)
 
     @property
     def manager_id(self) -> str:

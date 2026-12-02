@@ -132,7 +132,8 @@ def test_draft_start(monkeypatch, tmp_path):
         bus.publish.assert_not_awaited()
         from looper.agents.ops import tasks as manager_tasks
         with pytest.raises(OpError) as caught:
-            await manager_tasks._control(SimpleNamespace(arguments={"task_id": task_id, "action": "start"}))
+            await manager_tasks._control(SimpleNamespace(arguments={"task_id": task_id, "action": "start"},
+                                                         turn=SimpleNamespace(created_task_blocks={})))
         assert caught.value.code is ErrorCode.CONFLICT
         assert str(caught.value) == (f"task {task_id} is draft, not ready: start only starts a task that "
                                      "was created and never started")

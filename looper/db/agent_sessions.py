@@ -179,3 +179,20 @@ async def set_leads_session(agent_id: str, session_id: str, *,
     await pool.execute("INSERT INTO agent_sessions (agent_id, leads_session_id) VALUES ($1, $2) "
                        "ON CONFLICT (agent_id) DO UPDATE SET leads_session_id = EXCLUDED.leads_session_id", agent_id,
                        session_id)
+
+
+async def untrusted_reads(agent_id: str, session_id: str, *,
+                          pool: asyncpg.Pool | asyncpg.Connection | None = None) -> set[str]:
+    """The kinds of content from elsewhere ``session_id`` of ``agent_id`` (a Manager) read."""
+    pool = pool or get_pool()
+    rows = await pool.fetch("SELECT source FROM manager_untrusted_reads WHERE agent_id = $1 AND session_id = $2",
+                            agent_id, session_id)
+    return {row["source"] for row in rows}
+
+
+async def add_untrusted_read(agent_id: str, session_id: str, source: str, *,
+                             pool: asyncpg.Pool | asyncpg.Connection | None = None) -> None:
+    """``session_id`` of ``agent_id`` read content of the kind ``source``; never removed."""
+    pool = pool or get_pool()
+    await pool.execute("INSERT INTO manager_untrusted_reads (agent_id, session_id, source) VALUES ($1, $2, $3) "
+                       "ON CONFLICT DO NOTHING", agent_id, session_id, source)

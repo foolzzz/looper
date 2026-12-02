@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from looper.agents.task_provenance import Read
 from looper.agents.api_v1 import OPERATOR
 from looper.agents.bus import MessageBus
 from looper.agents.http_server import AgentHTTPServer
@@ -65,7 +66,7 @@ def test_both_create_entries_preserve_all_task_configuration(
         result = await _create(Call(platform=platform, turn=turn, arguments={
             **fields, "project": "Manager project" if new_project else "Existing",
             "profiles": {"worker": "profile-worker"},
-        }))
+        }, provenance=Read()))  # a turn that read nothing, as the console's create is the operator's own
         manager = await tasks.get_task(result["task_id"])
         ignored = {"id", "created_at", "updated_at", "project_id"} if new_project else {
             "id", "created_at", "updated_at"}

@@ -8,6 +8,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -536,7 +537,7 @@ def test_comparison_runs_only_affected_cases_at_documented_tiers(tmp_path: Path,
     ledger = (COMPARISON_STATE / "latest" / "ledger.txt").read_text()
     total = len(TASKS.split(",")) * 2 + len(PLANNER_TASKS.split(",")) + len(DIALOGS.split(",")) * 3
     readme = (REPO / "evals/README.md").read_text()
-    assert f"{total} case/reps" in readme and "48 case/reps" not in readme
+    assert f"{total} case/reps" in readme and not re.search(r"(?<!\d)48 case/reps", readme)
     for term in (f"{total} 个 case/rep", "planner_denials", "planner_modified_files", "positive control", "unverified",
                  "Responses", "DeepSeek", "runtime_notes", "context", "schema", "fake"):
         assert term in ledger

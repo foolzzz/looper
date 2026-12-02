@@ -36,6 +36,7 @@ import asyncpg
 
 from ..db import agent_setting_layers as db_layers, connection as db_connection, llm_records as db_llm_records
 from ..db import ledger as db_ledger, projects as db_projects, schedules as db_schedules, tasks as db_tasks
+from . import task_provenance
 from .agent_settings import CONCURRENCY_MAX, PLANNER_CHOICE_ROLES, TASK_LIMIT_ROLES, AgentType, SettingsError
 from .agent_settings import concurrency, index_layers, task_agents_view
 from .agent_settings import TASK_ROLES, AgentSettings, Layer, resolve, resolve_task_concurrency
@@ -675,6 +676,8 @@ async def create_task_core(
                     **role, "reason": f"from {source} {source_name}", "via": source},
                     {"step_id": "", "kind": JournalKind.ROLE_DEFINED.value,
                      "summary": clip(summary, SUMMARY_MAX_CHARS), "learnings": []})
+        # What went into the stored prompts the task will run with goes into the task.
+        await task_provenance.mark_prompt_inputs(task["task_id"], project["id"], pool=conn)
         return created, task, workspace
 
     try:
