@@ -13,7 +13,12 @@ export function VaultSettingsSection() {
   const [settings, setSettings] = useState<VaultSettings | null>(null);
   const [loadError, setLoadError] = useState("");
   const [attempt, setAttempt] = useState(0);
+  const [backend, setBackend] = useState<"files" | "obs-srv">("files");
   const [path, setPath] = useState("");
+  const [obsUrl, setObsUrl] = useState("");
+  const [token, setToken] = useState("");
+  const [tokenFile, setTokenFile] = useState("");
+  const [obsVault, setObsVault] = useState("");
   const [writable, setWritable] = useState("");
   const [rulesFile, setRulesFile] = useState("");
   const [profileSource, setProfileSource] = useState("关于我.md");
@@ -23,7 +28,12 @@ export function VaultSettingsSection() {
 
   const apply = (value: VaultSettings) => {
     setSettings(value);
+    setBackend(value.backend ?? "files");
     setPath(value.path ?? "");
+    setObsUrl(value.obs_srv_url ?? "");
+    setToken("");
+    setTokenFile(value.obs_srv_token_file ?? "");
+    setObsVault(value.obs_srv_vault ?? "");
     setWritable(value.writable.join(", "));
     setRulesFile(value.rules_file ?? "");
     setProfileSource(value.profile_source ?? "关于我.md");
@@ -62,6 +72,8 @@ export function VaultSettingsSection() {
   const Icon = settings?.problem ? AlertTriangle : settings?.configured ? CheckCircle2 : CircleOff;
   const status = settings?.problem || (!settings?.configured
     ? "Not configured: agents have no vault."
+    : settings.backend === "obs-srv"
+      ? "Configured: an obs-srv server; it makes its own commit for each write."
     : settings.git
       ? "Configured: a git repository; each write is a commit."
       : "Configured: not a git repository; writes are not committed.");
@@ -81,14 +93,22 @@ export function VaultSettingsSection() {
         <form className="space-y-4" onSubmit={(event) => {
           event.preventDefault();
           if (!saving) void save({
-            path: path.trim() || null,
+            ...(backend === "obs-srv" ? {
+              backend: "obs-srv" as const,
+              obs_srv_url: obsUrl.trim(),
+              obs_srv_vault: obsVault.trim() || null,
+              // The token is write-only: a typed one replaces the stored token or file; with neither typed the
+              // server keeps what it has.
+              ...(token.trim() ? { obs_srv_token: token.trim() }
+                : tokenFile.trim() ? { obs_srv_token_file: tokenFile.trim() } : {}),
+            } : { path: path.trim() || null }),
             writable: writable.split(",").map((folder) => folder.trim()).filter(Boolean),
             rules_file: rulesFile.trim() || null,
             // Omit the default so an older vault without a profile can still be saved.
             ...(profileSource.trim() && profileSource.trim() !== "关于我.md"
               ? { profile_source: profileSource.trim() } : {}),
             ...(settings.manager_read ? { manager_read: true } : {}),
-            ...(path.trim() && settings.worktree_root ? { worktree_root: settings.worktree_root } : {}),
+            ...(backend === "files" && path.trim() && settings.worktree_root ? { worktree_root: settings.worktree_root } : {}),
           });
         }}>
           <p role={settings.problem ? "alert" : "status"}
@@ -97,11 +117,56 @@ export function VaultSettingsSection() {
             <span className="min-w-0">{status}</span>
           </p>
           <div className="space-y-1.5">
-            <label htmlFor={`${id}-path`} className="text-xs font-medium text-muted-foreground">Vault folder</label>
-            <Input id={`${id}-path`} value={path} onChange={(event) => setPath(event.target.value)}
-                   placeholder="/absolute/path/to/vault" disabled={saving} aria-describedby={`${id}-path-help`} />
-            <p id={`${id}-path-help`} className="text-xs text-muted-foreground">Absolute path to the vault folder on the server.</p>
+            <label htmlFor={`${id}-backend`} className="text-xs font-medium text-muted-foreground">Backend</label>
+            <select id={`${id}-backend`} value={backend} disabled={saving}
+                    onChange={(event) => setBackend(event.target.value as "files" | "obs-srv")}
+                    className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm">
+              <option value="files">Local folder</option>
+              <option value="obs-srv">obs-srv server</option>
+            </select>
           </div>
+          {backend === "files" ? (
+            <div className="space-y-1.5">
+              <label htmlFor={`${id}-path`} className="text-xs font-medium text-muted-foreground">Vault folder</label>
+              <Input id={`${id}-path`} value={path} onChange={(event) => setPath(event.target.value)}
+                     placeholder="/absolute/path/to/vault" disabled={saving} aria-describedby={`${id}-path-help`} />
+              <p id={`${id}-path-help`} className="text-xs text-muted-foreground">Absolute path to the vault folder on the server.</p>
+            </div>
+          ) : (<>
+            <div className="space-y-1.5">
+              <label htmlFor={`${id}-url`} className="text-xs font-medium text-muted-foreground">obs-srv URL</label>
+              <Input id={`${id}-url`} value={obsUrl} onChange={(event) => setObsUrl(event.target.value)}
+                     placeholder="http://127.0.0.1:8080" disabled={saving} />
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor={`${id}-token`} className="text-xs font-medium text-muted-foreground">obs-srv token</label>
+              <Input id={`${id}-token`} type="password" autoComplete="new-password" value={token}
+                     onChange={(event) => setToken(event.target.value)} disabled={saving}
+                     placeholder={settings.token_configured ? "Configured; type a new token to replace it" : "Paste the key's token"}
+                     aria-describedby={`${id}-token-help`} />
+              <p id={`${id}-token-help`} className="text-xs text-muted-foreground">
+                {settings.token_configured ? "A token is configured. " : "No token yet. "}
+                The token is write-only: it is never shown again. Create a key with
+                {" "}<code>obs-cli admin key add --user looper --name looper --vault default</code>.
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor={`${id}-token-file`} className="text-xs font-medium text-muted-foreground">Token file</label>
+              <Input id={`${id}-token-file`} value={tokenFile} onChange={(event) => setTokenFile(event.target.value)}
+                     placeholder="/absolute/path/to/token-file" disabled={saving} aria-describedby={`${id}-token-file-help`} />
+              <p id={`${id}-token-file-help`} className="text-xs text-muted-foreground">
+                Alternative to the token: an absolute path to a file holding it. Use one of the two; a typed token replaces the file.
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor={`${id}-obs-vault`} className="text-xs font-medium text-muted-foreground">obs-srv vault</label>
+              <Input id={`${id}-obs-vault`} value={obsVault} onChange={(event) => setObsVault(event.target.value)}
+                     placeholder="default" disabled={saving} aria-describedby={`${id}-obs-vault-help`} />
+              <p id={`${id}-obs-vault-help`} className="text-xs text-muted-foreground">
+                The vault to use when the key is bound to several. Optional for a key bound to one.
+              </p>
+            </div>
+          </>)}
           <div className="space-y-1.5">
             <label htmlFor={`${id}-writable`} className="text-xs font-medium text-muted-foreground">Writable folders</label>
             <Input id={`${id}-writable`} value={writable} onChange={(event) => setWritable(event.target.value)}
