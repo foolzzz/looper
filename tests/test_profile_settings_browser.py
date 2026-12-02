@@ -30,6 +30,8 @@ def test_profile_source_and_switch_roundtrip_in_settings(tmp_path, staged_dashbo
                                 log_path=tmp_path / "serve.log", home=tmp_path / "home") as api:
                 page = browser.new_page(viewport={"width": 1280, "height": 900}, reduced_motion="reduce")
                 page.set_default_timeout(10000)
+                from tests.dashboard_sign_in import sign_in_playwright
+                sign_in_playwright(page, api.base_url, api.token)
                 page.goto(f"{api.base_url}/#settings/vault")
                 # The dashboard keeps an SSE connection open; wait for the actual form below.
                 source = page.get_by_label("画像文件", exact=True)
