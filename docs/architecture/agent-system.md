@@ -639,7 +639,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   `knowledge_vault.profile_source`, relative to the configured vault root (default `关于我.md`). Settings →
   Knowledge vault exposes the path; `knowledge_vault.get/update` are operator-only, as are the source aliases
   `profile_source.get/update`. The aliases now take a relative file rather than an absolute directory; null
-  restores the default. The old `manager.profile.source` directory setting is no longer read. A replacement
+  restores the default. The old `manager.profile.source` directory setting is no longer read. With the obs-srv vault backend the note is read through obs-srv (see The knowledge vault). A replacement
   knowledge-vault update without `profile_source` restores `关于我.md`. Existing vault settings without the key
   remain valid even when that default note is absent. An explicitly saved source must be an existing regular
   `.md` file whose resolved path, including symlinks, stays inside the vault. Every compilation checks again;
@@ -4021,13 +4021,29 @@ The tools are Looper's MCP tools, the same on every runtime.
 - **The obs-srv backend** (optional; `backend` defaults to `files`, which is
   everything above and unchanged, and is not stored). `backend: "obs-srv"` points
   the same three tools at an [obs-srv](https://github.com/foolzzz/obs-srv)
-  service instead of a local directory: `obs_srv_url` (http or https, no
-  credentials) and `obs_srv_token_file` (an absolute path to a file holding the
-  bearer token; the token itself is never stored, returned or logged, and the
-  setting view shows only `token_configured`). `path` and `worktree_root` are
-  not accepted; `writable`, `rules_file`, `manager_read` and `profile_source`
-  keep their meaning, and `writable` is Looper's own policy on top of obs-srv's
-  zones. Search maps to `/v1/search` (same `limit` 1 to 30; `words` is obs-srv's
+  service instead of a local directory. Its settings:
+  - `obs_srv_url` (http or https, no credentials);
+  - the bearer token, in exactly one of `obs_srv_token` (stored with Looper's
+    settings; write-only: accepted on update, never returned by the API or the
+    dashboard and never logged, the view shows only `token_configured`) or
+    `obs_srv_token_file` (an absolute path to a file holding it, read at each
+    call; its path is shown). Naming both is refused. An update that names
+    neither keeps the stored one; naming either replaces whichever was stored.
+    The Manager's settings action refuses `obs_srv_token` (a conversation is a
+    transcript): use the token file, or the dashboard or the API;
+  - `obs_srv_vault` (optional; 1 to 32 of lowercase letters, digits and `-`):
+    every request then carries the `Obs-Vault` header. Unset, no header is sent,
+    which works for a key bound to one vault. When obs-srv answers
+    `vault_required` (a key bound to several vaults and none named), the tool
+    error lists the candidate vaults and names `obs_srv_vault` as the setting
+    to fill.
+
+  To get a key: `obs-cli admin key add --user looper --name looper --vault
+  default` prints the token once; paste it into the dashboard's token field.
+
+  `path` and `worktree_root` are not accepted; `writable`, `rules_file`,
+  `manager_read` and `profile_source` keep their meaning, and `writable` is
+  Looper's own policy on top of obs-srv's spaces. Search maps to `/v1/search` (same `limit` 1 to 30; `words` is obs-srv's
   matched terms, `matches` its total, `truncated` when there are more), read to
   `/v1/read` (first 64 KiB, `sha256` of the whole file as obs-srv reports it) and
   write to one `/v1/apply` `write` op (`expected_sha256` null is obs-srv's
@@ -4036,11 +4052,17 @@ The tools are Looper's MCP tools, the same on every runtime.
   `forbidden`, 400 `invalid`, 404 `not_found`, 429 `rate_limited`; 401, other
   statuses, network errors and the 15 s timeout are `unavailable` with a clear
   message. Writes are never retried. Notes obs-srv marks untrusted, and
-  `inbox/`, are fenced like imported material. Features that need a local
-  directory (memory, the operator profile, project `knowledge_dir`) report
-  that the vault does not use the `files` backend and stay off. The dashboard
-  form edits the `files` settings only; saving it there switches back to
-  `files`, so set obs-srv through the API or the Manager's settings action.
+  `inbox/`, are fenced like imported material. The operator profile works
+  through the backend: it is compiled from the `profile_source` note read over
+  `/v1/read` (at most 64 KiB, as for the tools), with the same compiler and
+  output as the `files` backend. Changing `profile_source` checks the note can
+  be read. Memory (the write path that stages candidates and commits them
+  through a local git worktree) and project `knowledge_dir` need a local
+  directory and still report that the vault does not use the `files` backend.
+  The dashboard form (Settings, Knowledge vault) has a Backend choice: Local
+  folder, or obs-srv server with URL, a password-type token field (shows only
+  whether one is configured; typing a new one replaces it), token file and
+  vault.
 - **Who gets the tools.** A task's Planner, Workers and Reviewers, when the
   task's project has `vault` on and the setting holds. The default Manager gets
   `looper_vault_search` and `looper_vault_read`, never a write, when the
