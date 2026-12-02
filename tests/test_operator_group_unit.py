@@ -73,6 +73,9 @@ def test_the_held_flag_is_read_at_load(clean_isolation: None) -> None:
     assert session_routing.PROFILE_HELD_KEY not in (session_routing.PROFILE_KEY, session_routing.ROUTING_KEY)
     session_routing.apply_stored({session_routing.PROFILE_HELD_KEY: "true"})
     assert session_routing.main_holds_profile()
+    session_routing.apply_stored({})  # a reload never lowers it: the flag may exist only in memory
+    assert session_routing.main_holds_profile()
+    session_routing.set_main_holds_profile(False)  # only /new lowers it
     session_routing.apply_stored({})
     assert not session_routing.main_holds_profile()
 

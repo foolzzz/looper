@@ -353,6 +353,48 @@ def test_the_startup_flag_holds_in_memory_when_it_cannot_be_stored(store, monkey
     assert session_routing.main_holds_profile()  # the safe direction
 
 
+def test_a_main_turn_stores_a_flag_row_that_only_memory_had(store, monkeypatch, caplog) -> None:
+    from looper.agents import session_routing
+
+    saved, _, writes = store
+    session_routing.set_main_holds_profile(True)  # a failed startup backfill left it in memory only
+    key = session_routing.PROFILE_HELD_KEY
+
+    async def failing(values):
+        raise RuntimeError("database unavailable")
+
+    real_put = operator_profile.db_settings.put_settings
+    monkeypatch.setattr(operator_profile.db_settings, "put_settings", failing)
+    with caplog.at_level("WARNING"):
+        asyncio.run(operator_profile.mark_main_holds())
+        asyncio.run(operator_profile.mark_main_holds())
+    assert session_routing.main_holds_profile() and key not in saved  # memory stays true; the failure does not stop the turn
+    assert sum("kept in memory" in r.message for r in caplog.records) == 1  # logged once, not per turn
+    monkeypatch.setattr(operator_profile.db_settings, "put_settings", real_put)
+    asyncio.run(operator_profile.mark_main_holds())
+    assert saved[key] == "true"
+    before = len(writes)
+    asyncio.run(operator_profile.mark_main_holds())
+    assert len(writes) == before  # the row exists: no write per turn
+
+
+def test_a_reload_keeps_a_flag_that_only_memory_had_until_main_starts_a_new_session(store) -> None:
+    from looper.agents import session_routing
+
+    saved, _, _ = store
+    session_routing.set_main_holds_profile(True)
+    session_routing.apply_stored({})  # profile off, no row: a settings save, an import or a restart
+    assert session_routing.main_holds_profile()
+    assert session_routing.isolation_reason("manager") is session_routing.IsolationReason.MAIN_HOLDS_PROFILE
+    asyncio.run(operator_profile.mark_main_holds())
+    assert saved[session_routing.PROFILE_HELD_KEY] == "true"
+    session_routing.apply_stored(dict(saved))
+    assert session_routing.main_holds_profile()
+    asyncio.run(operator_profile.clear_main_holds())  # /new clears memory and row together
+    session_routing.apply_stored(dict(saved))
+    assert not session_routing.main_holds_profile() and session_routing.PROFILE_HELD_KEY not in saved
+
+
 def test_with_the_profile_off_and_no_flag_the_status_is_plain_routing_state(monkeypatch) -> None:
     from looper.agents import session_routing
 

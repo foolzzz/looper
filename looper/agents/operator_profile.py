@@ -638,12 +638,26 @@ async def backfill_held(stored: Mapping[str, str]) -> None:
         logger.warning("could not store that main holds the operator profile; kept in memory", exc_info=True)
 
 
+_persist_failure_logged = False
+
+
 async def mark_main_holds() -> None:
     """Record, before profile content first enters main's input, that main's current session holds it. The write
-    comes first and may raise: the caller then injects nothing. It survives a restart."""
+    comes first and may raise: the caller then injects nothing. It survives a restart. When memory already says held
+    (a failed startup backfill), the missing row is stored now; that write may fail without stopping the turn."""
+    global _persist_failure_logged
     from . import session_routing
 
     if session_routing.main_holds_profile():
+        key = session_routing.PROFILE_HELD_KEY
+        try:
+            if (await db_settings.get_settings([key])).get(key) != "true":
+                await db_settings.put_settings({key: "true"})
+            _persist_failure_logged = False
+        except Exception:
+            if not _persist_failure_logged:
+                _persist_failure_logged = True
+                logger.warning("could not store that main holds the operator profile; kept in memory", exc_info=True)
         return
     await db_settings.put_settings({session_routing.PROFILE_HELD_KEY: "true"})
     session_routing.set_main_holds_profile(True)

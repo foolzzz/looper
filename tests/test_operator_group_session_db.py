@@ -641,3 +641,50 @@ def test_an_instance_upgraded_with_the_profile_on_keeps_group_turns_out_of_main_
         assert len(rig.main.turns) == before
 
     _run(test, monkeypatch, tmp_path)
+
+
+def test_a_failed_backfill_write_does_not_let_a_reload_send_group_turns_back_to_main(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        await rig.reply(await _published(rig, _web(f"私下告诉你：{MAIN_MARKER}")))
+        await system_settings.put_settings({session_routing.PROFILE_HELD_KEY: None})  # upgraded: switch on, no row
+        monkeypatch.setattr(session_routing, "_main_holds_profile", False)
+        monkeypatch.setattr(session_routing, "_profile_isolation", False)
+        real_put = system_settings.put_settings
+
+        async def failing(values: Any) -> None:
+            raise RuntimeError("database unavailable")
+
+        monkeypatch.setattr(operator_profile.db_settings, "put_settings", failing)
+        await chat_settings.load()  # the startup backfill's write fails: the flag exists only in memory
+        monkeypatch.setattr(operator_profile.db_settings, "put_settings", real_put)
+        assert session_routing.main_holds_profile()
+        assert (await system_settings.get_settings([session_routing.PROFILE_HELD_KEY])) == {}
+        await operator_profile.update_enabled(False)
+        monkeypatch.setattr(rig.manager, "_profile_enabled", False)
+        await system_settings.put_settings({session_routing.PROFILE_HELD_KEY: None})  # still no row
+        await chat_settings.load()  # a settings save / import / restart-time reload with the switch off
+        assert session_routing.main_holds_profile()
+        before = len(rig.main.turns)
+        await rig.reply(await _published(rig, _group(rig, "群里问一句", GROUP_A, OPEN_ID)))
+        assert captured.turns[-1]["key"] != "main" and len(rig.main.turns) == before
+
+    _run(test, monkeypatch, tmp_path)
+
+
+def test_the_next_main_turn_stores_the_flag_a_failed_backfill_left_in_memory(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        await system_settings.put_settings({session_routing.PROFILE_HELD_KEY: None})
+        session_routing.set_main_holds_profile(True)
+        await rig.reply(await _published(rig, _web("你好")))
+        assert (await system_settings.get_settings([session_routing.PROFILE_HELD_KEY])) \
+            == {session_routing.PROFILE_HELD_KEY: "true"}
+        await operator_profile.update_enabled(False)
+        await chat_settings.load()
+        assert session_routing.main_holds_profile()  # the row now carries it across a reload
+        await rig.reply(await _published(rig, _web("/new")))
+        assert not session_routing.main_holds_profile()
+        assert (await system_settings.get_settings([session_routing.PROFILE_HELD_KEY])) == {}
+
+    _run(test, monkeypatch, tmp_path)

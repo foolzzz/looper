@@ -229,7 +229,7 @@ def main_holds_profile() -> bool:
 
 def set_main_holds_profile(value: bool) -> None:
     """Apply, in memory, whether main's current session was given the profile (``operator_profile.mark_main_holds``
-    and ``clear_main_holds`` store it first; ``apply_stored`` reads it at startup)."""
+    and ``clear_main_holds`` store it first; ``apply_stored`` reads it but never lowers it)."""
     global _main_holds_profile
     _main_holds_profile = bool(value)
 
@@ -297,7 +297,8 @@ def apply_stored(stored: Mapping[str, str]) -> None:
     """Apply the stored settings (``system_settings`` rows); a missing or bad value is the default."""
     set_routing_enabled(stored.get(ROUTING_KEY) == "true")
     set_profile_isolation(stored.get(PROFILE_KEY) == "true")
-    set_main_holds_profile(stored.get(PROFILE_HELD_KEY) == "true")
+    # A reload never lowers the held flag: it may exist only in memory (its write failed). Only /new clears it.
+    set_main_holds_profile(stored.get(PROFILE_HELD_KEY) == "true" or _main_holds_profile)
     try:
         set_max_resident(int(stored.get(MAX_RESIDENT_KEY, DEFAULT_MAX_RESIDENT)))
     except ValueError:
