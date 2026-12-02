@@ -198,6 +198,42 @@ def test_a_profile_is_a_name(raw: str) -> None:
     assert lark_cli.profile_name("  cli_a945b6dd.prod@x ") == "cli_a945b6dd.prod@x"
 
 
+@pytest.mark.parametrize(("subtype", "unsent"), [
+    ("dns", True), ("tls", True), ("transport", False), ("timeout", False), ("server_error", False),
+])
+def test_only_dns_and_tls_prove_a_lark_call_was_not_sent(monkeypatch: pytest.MonkeyPatch, subtype: str,
+                                                         unsent: bool) -> None:
+    """Connection refused is ``network`` / ``transport``: lark-cli has no subtype that proves it was unsent."""
+    from looper.agents.channels.lark_transport import CliTransport
+
+    payload = json.dumps({"ok": False, "error": {"type": "network", "subtype": subtype, "message": "synthetic"}})
+    monkeypatch.setattr(lark_cli, "send_command", lambda **_: ["/bin/sh", "-c",
+                                                               f"printf '%s\\n' {json.dumps(payload)} >&2; exit 1"])
+
+    async def main() -> None:
+        with pytest.raises(LarkCliError) as failure:
+            await CliTransport().send(chat_id="oc_synthetic", text="synthetic")
+        error = failure.value
+        assert error.not_sent is unsent and error.refused is unsent
+        assert error.error_type == ("timeout" if subtype == "timeout" else "network")
+
+    asyncio.run(main())
+
+
+def test_a_schedule_notice_key_reaches_lark_cli(tmp_path: Path, lark_cli_stand_in: Path) -> None:
+    from looper.agents.channels.outbound import derived_key
+
+    adapter = _adapter(tmp_path)
+    long_text = "a" * 2000 + "\n" + "b" * 2000
+    assert asyncio.run(adapter.notify(OPEN_ID, "告警", idempotency_key="looper-notice-7")).success
+    assert asyncio.run(adapter.notify(OPEN_ID, "告警", idempotency_key="looper-notice-7")).success
+    assert asyncio.run(adapter.notify("oc_synthetic", long_text, idempotency_key="looper-notice-7")).success
+    calls = _calls(lark_cli_stand_in)
+    keys = [call[call.index("--idempotency-key") + 1] for call in calls]
+    expect = [derived_key(adapter.channel_id, "looper-notice-7", part) for part in (0, 1)]
+    assert keys == ["looper-notice-7", "looper-notice-7", *expect]
+
+
 def test_replies_go_as_markdown_to_their_chat_and_messages_as_text_to_a_user(tmp_path: Path,
                                                                               lark_cli_stand_in: Path) -> None:
     adapter = _adapter(tmp_path, profile="other")
