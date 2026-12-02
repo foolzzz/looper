@@ -894,7 +894,8 @@ class AgentHTTPServer:
         requires_consent = cost_consent or principal.kind == "client" or name in (
             "manager_chat_bindings.put", "chat_scope_overrides.put", "chat_scope_overrides.delete",
             "managers.update", "memory.settings_put", "memory_lessons.settings_put",
-            "tasks.hold_release", "engine_settings.update", "dsh_plugins.register", "dsh_plugins.unregister")
+            "tasks.hold_release", "engine_settings.update", "dsh_plugins.register", "dsh_plugins.unregister",
+            "dsh_plugins.switch_update")
         return await self._client_ops.call(principal, session, name, data,
                                           require_confirmation=requires_consent, **kwargs)
 

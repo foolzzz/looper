@@ -322,9 +322,16 @@ def config_fingerprint(config: Mapping[str, Any]) -> str:
                           .encode()).hexdigest()
 
 
+def config_digest(config: Mapping[str, Any]) -> str:
+    """The hash of a plugin config that is shown, exported and recorded: of the config with every secret masked
+    (``mask_config``), so the hash never depends on a secret and a low-entropy one cannot be guessed from it offline.
+    A changed secret therefore leaves it unchanged; any other change to the config changes it."""
+    return config_fingerprint(mask_config(config))
+
+
 def launch_fingerprint(tree: str, config: Mapping[str, Any]) -> str:
-    """What a launch pins: the installed tree and the config it is started with."""
-    return hashlib.sha256(f"{tree}\0{config_fingerprint(config)}".encode()).hexdigest()
+    """What a launch pins: the installed tree and the config it is started with, secrets masked (``config_digest``)."""
+    return hashlib.sha256(f"{tree}\0{config_digest(config)}".encode()).hexdigest()
 
 
 # --- copy ----------------------------------------------------------------------------------------------------------

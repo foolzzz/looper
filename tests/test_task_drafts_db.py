@@ -347,7 +347,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "capability_sets.get", "capability_sets.list", "chat_scope_overrides.delete", "chat_scope_overrides.list",
         "chat_scope_overrides.put", "resident_limits.get", "resident_limits.update",
         # Local DSH plugin registration: operator-only, no Manager tool.
-        "dsh_plugins.list", "dsh_plugins.register", "dsh_plugins.select", "dsh_plugins.unregister"}
+        "dsh_plugins.list", "dsh_plugins.register", "dsh_plugins.select", "dsh_plugins.unregister",
+        # The experimental switch for plugins on an Agent Profile: operator-only, no Manager tool.
+        "dsh_plugins.switch_get", "dsh_plugins.switch_update"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

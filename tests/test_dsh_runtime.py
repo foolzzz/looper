@@ -279,6 +279,7 @@ def dsh_policy(monkeypatch: pytest.MonkeyPatch):
 # The model and the effort are checked apart: every model and every effort once, none of them crossed.
 @pytest.mark.parametrize("model,effort", [
     (MODELS[0], None), (MODELS[1], ""), (MODELS[2], "low"), (MODELS[3], "high"), (MODELS[0], "max"),
+    (MODELS[1], "off"),  # thinking off: sent as is, the default (high) is unchanged
     ("gateway/custom-model-v2", "high"),
 ])
 def test_dsh_pairing_and_binding_accept_exact_models_without_reading_a_key(dsh_policy, model, effort):
@@ -302,7 +303,6 @@ def test_dsh_pairing_and_binding_accept_exact_models_without_reading_a_key(dsh_p
     ({"protocols": frozenset({ApiProtocol.OPENAI_RESPONSES})}, "deepseek-flash", None),
     ({}, "", None),
     ({}, "   ", None),
-    ({}, "deepseek-flash", "off"),
     ({}, "deepseek-flash", "medium"),
     ({}, "deepseek-flash", "xhigh"),
     ({"base_url": "ftp://gateway.example"}, "deepseek-flash", None),

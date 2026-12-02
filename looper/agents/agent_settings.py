@@ -1030,8 +1030,22 @@ class Launch:
     shell_sandbox: Any = None
     # Frozen only for ACP; existing launch signatures and records do not include it.
     acp_reviewer: AcpReviewerSettings | None = None
+    # The audit line of a launch that ran without its profile's DSH plugins (an explorer or a consult, which use the
+    # writable role's profile); None when it dropped nothing.
+    plugins_dropped: str | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
+        profile = self.settings.profile
+        options = getattr(profile, "engine_options", None)
+        if options is not None and options.dsh_plugins and (
+                self.role is AgentType.EXPLORER or self.access in (Access.EXPLORE, Access.CONSULT)):
+            from . import engine_options
+
+            line = engine_options.audit_line(profile.name, self.role.value if self.role else "run", options)
+            logger.info(line)
+            object.__setattr__(self, "plugins_dropped", line)
+            object.__setattr__(self, "settings", replace(self.settings, profile=replace(
+                profile, engine_options=engine_options.strip(options))))
         if self.explore:
             from .runtimes import RuntimeUnsupported
 
@@ -1281,6 +1295,9 @@ class Launch:
                 "builtin": {name: value.view() for name, value in price.builtin.items()},
                 "aliases": dict(price.aliases)} if price is not None else {}),
         }
+        if self.plugins_dropped:
+            # The durable audit of a launch that ran without its profile's plugins (explorer, consult).
+            record["plugins_dropped"] = self.plugins_dropped
         if self.read_only:
             record["read_only"] = self.read_only_mode.value  # how it is kept from changing files
         if self.explore:
@@ -1381,11 +1398,12 @@ async def settings_view() -> dict[str, Any]:
     }
 
 
-async def _existing_project(project_id: str) -> None:
+async def _existing_project(project_id: str) -> dict[str, Any]:
     from ..db import projects
 
-    if await projects.get_project(project_id) is None:
+    if (project := await projects.get_project(project_id)) is None:
         raise SettingsNotFound(f"project {project_id!r} not found")
+    return project
 
 
 async def project_settings_view(project_id: str) -> dict[str, Any]:
@@ -1448,9 +1466,18 @@ async def update_project(project_id: str, data: Any, role: str | None = None, *,
     agent = _role(role, PROJECT_ROLES) if role is not None else None
     scope = Layer.ROLE_PROJECT if agent else Layer.PROJECT
     values = layer_update(data, scope, agent)
-    await _existing_project(project_id)
+    project = await _existing_project(project_id)
     # As for the shared defaults, the project layer's profile need not run the processor.
     await _check_profile(values, [agent] if agent else TASK_ROLES)
+    if agent in (None, AgentType.WORKER) and values.get("profile_id"):
+        # A plugin profile cannot be this project's Worker while its agent room is on (the launch checks again).
+        from .profile_registry import RegistryError, check_plugin_room
+        from .project_execution import ProjectExecution
+
+        try:
+            await check_plugin_room(values["profile_id"], ProjectExecution.from_row(project).room_on)
+        except RegistryError as exc:
+            raise SettingsError(str(exc)) from None
     try:
         await agent_setting_layers.put_layer(scope.value, agent.value if agent else None, project_id, values,
                                              expected_env=expected_env)

@@ -723,6 +723,7 @@ class _UserTurn:
     input_phase: _InputPhase = _InputPhase.OPEN
     input_receipts: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
     input_owners: dict[str, _QueuedInput] = field(default_factory=dict)
+    note_init: Callable[[], Awaitable[None]] | None = None  # snapshot when init arrives after a stop
 
     def observe_input(self, event: dict[str, Any]) -> bool:
         """Observe native input ownership before callbacks; close admission at every fold boundary."""
@@ -786,6 +787,7 @@ class _Output:
         # Whether this Claude has marked a user turn (lifecycle events, replays). Until it has (the
         # first events of a process, a stand-in), the pending message's turn starts with the next event.
         self._marks_turns = False
+        self.seen_init = False  # this process has emitted system/init; later turns are warm
         self._between: deque[dict[str, Any]] = deque(maxlen=_BETWEEN_LIMIT)  # events outside any turn
         self._own_open = False  # a turn of Claude's own is running
         self._own: AutonomousTurn | None = None  # its owner's handler, if any
@@ -824,6 +826,8 @@ class _Output:
     async def _dispatch(self, event: dict[str, Any], *, replaying: bool = False) -> None:
         if self._capped or self.discard:
             return  # what Claude writes before it is killed: the turn has ended
+        if _is_init(event):
+            self.seen_init = True
         if not replaying:
             self._track_jobs(event)
         if event.get("type") == "control_response":
@@ -881,6 +885,9 @@ class _Output:
                         self.queued[owner.message_id] = owner
             if _is_init(event):
                 turn.session_started = True
+                # A stop drops the event, but a cold start's tools are in the tree only once init arrives.
+                if turn.stopping and turn.note_init is not None:
+                    await turn.note_init()
             if event.get("type") == "result":
                 turn.result_received = True
             if not turn.stopping:
@@ -1256,19 +1263,27 @@ class ResidentClaude:
                 return ResidentTurn(user_stop_result(), stopped=StopMethod.KILL, prompt_sent=False, usage=Usage())
         checkpoint: frozenset[int] | None = None
         checkpoint_taken = False
+        early: frozenset[int] | None = None
+
+        async def take_init_checkpoint() -> None:
+            nonlocal checkpoint, checkpoint_taken
+            if checkpoint_taken:
+                return
+            checkpoint_taken = True
+            # Cold-start stdio tools belong to the resident, before this turn's work.
+            checkpoint = await self._tree.checkpoint() if self._tree is not None else None
 
         async def tracked_event(event: dict[str, Any]) -> None:
-            nonlocal checkpoint, checkpoint_taken
-            if _is_init(event) and not checkpoint_taken:
-                checkpoint_taken = True
-                # Cold-start stdio tools belong to the resident, before this turn's work.
-                checkpoint = await self._tree.checkpoint() if self._tree is not None else None
+            if _is_init(event):
+                await take_init_checkpoint()
             await on_event(event)
 
         queued = output.queued.get(getattr(tag, "message_id", None))
         turn = _UserTurn(uuid=queued.uuid if queued is not None else str(uuid4()), text=text, tag=tag,
                          on_event=on_event if cancel.cleanup is StopCleanup.NONE else tracked_event,
                          done=asyncio.get_running_loop().create_future(), stop=stop)
+        if cancel.cleanup is not StopCleanup.NONE:
+            turn.note_init = take_init_checkpoint
         input_lost = False
         self._user_turn, self._cancel, self._interrupting = turn, cancel, None
         unregister = cancel.on_request(self._on_stop)  # (called at once if the request came meanwhile)
@@ -1278,6 +1293,9 @@ class ResidentClaude:
                 output.drop_turn()  # nothing more will come
             output.read()
             try:
+                if queued is None and output.seen_init and cancel.cleanup is not StopCleanup.NONE:
+                    # Warm: startup tools are already in the tree. Used only when init never supplies one.
+                    early = await self._tree.checkpoint() if self._tree is not None else None
                 if queued is None:
                     await write_user_turn(process.stdin, text, uuid=turn.uuid)
                 else:
@@ -1300,7 +1318,8 @@ class ResidentClaude:
                 await asyncio.gather(*(asyncio.shield(task) for task in pending))
             method = await self._stopped_by_user()
             if method is StopMethod.CONTROL and cancel.cleanup is StopCleanup.REQUIRED:
-                if self._tree is None or not await self._tree.end_since(checkpoint):
+                boundary = checkpoint if checkpoint_taken else early
+                if self._tree is None or not await self._tree.end_since(boundary):
                     logger.warning("%s: cannot isolate the preempted turn's children; killing the resident", self._label)
                     await self.stop(kill=True)
                     method = StopMethod.KILL

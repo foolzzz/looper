@@ -473,9 +473,13 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   callback and the worker claim a typed queue state atomically. The completion's
   running token is registered before loading task facts, so arrivals can interrupt
   preparation too. Control interrupts clean children first observed after the turn's
-  `system/init` checkpoint, preserving tools initialized by a cold resident;
-  uncertain process ownership or a missing checkpoint falls
-  back to killing the resident and resuming the session on the next turn.
+  process checkpoint. A resident that has already emitted `system/init` snapshots
+  before the prompt is written, and that snapshot is used when the turn ends
+  without one from init. A cold start still snapshots at `system/init`, including
+  when the turn is already stopping, so tools started during startup stay with the
+  resident; that init snapshot is the boundary when it exists. Uncertain process
+  ownership or a missing checkpoint falls back to killing the resident and
+  resuming the session on the next turn.
   The operator-only `manager_lanes.get/update` operations and generated
   `loopercli manager-lanes get/update` commands manage the switch. Update is high
   risk and requires confirmation; null restores off. Configuration export/import
@@ -2807,7 +2811,10 @@ Manager tools.
   before this one); the two must move together.
   An operator can register a local DSH plugin directory by copy into a content-addressed, immutable store
   (`loopercli dsh-plugins register`, operator-only, confirmed with the file list and fingerprint; see
-  [the RFC](rfcs/dsh-runtime-v0.zh-CN.md), section 10). Nothing loads a registered plugin yet.
+  [the RFC](rfcs/dsh-runtime-v0.zh-CN.md), section 10). An Agent Profile may pin registered plugins in
+  `engine_options.dsh_plugins` (experimental, off until an operator turns on the `dsh.plugins.enabled` switch; see
+  section 11 of the RFC). Only a Worker may run such a profile, and the DSH `sdk` entry that loads them is not yet
+  launchable, so a launch with plugins fails closed. The DSH effort accepts `off`, `low`, `high` and `max`; empty stays `high`.
   Any saved model of the provider is accepted and its id is sent unchanged,
   so a gateway's own model ids work; only the catalog aliases
   `deepseek-flash[1m]` and `deepseek-v4-pro[1m]` lose their `[1m]` suffix on
