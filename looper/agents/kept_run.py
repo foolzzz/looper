@@ -23,6 +23,21 @@ from .runtimes.channel import RunStartError, RunStartTimeout
 
 logger = logging.getLogger(__name__)
 
+# How long a kept run waits for its keeper to open the control socket.
+KEEPER_START_TIMEOUT_S = 30
+_KEEPER_LOG_TAIL_BYTES = 4096
+
+
+def _keeper_log_tail(path: Path) -> str:
+    try:
+        with path.open("rb") as source:
+            source.seek(0, os.SEEK_END)
+            size = source.tell()
+            source.seek(max(0, size - _KEEPER_LOG_TAIL_BYTES))
+            return source.read().decode("utf-8", errors="replace")
+    except OSError as exc:
+        return f"<unreadable: {exc}>"
+
 
 class KeptRunState(StrEnum):
     STARTING = "starting"
@@ -396,6 +411,11 @@ class KeptRun:
     def _active(self):
         return self.state in (KeptRunState.STARTING, KeptRunState.ATTACHED)
 
+    async def _start_timeout_evidence(self) -> str:
+        tail = await asyncio.to_thread(_keeper_log_tail, self.run_dir / keeper.LOG)
+        state = await keeper.read_json_off_loop(self.run_dir / keeper.STATE)
+        return f"state={state!r} keeper.log={' '.join(tail.split())!r}"
+
     def _stale(self):
         if self._active():
             self.fence()
@@ -421,6 +441,7 @@ class KeptRun:
                 keeper.write_json(self.run_dir / keeper.GRANT, self._grant)
             fd = os.open(self.run_dir / keeper.LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
+                spawned = asyncio.get_running_loop().time()
                 self._keeper_process = await asyncio.create_subprocess_exec(
                     *keeper.boot_argv(sys.executable, Path(looper.__file__).resolve().parent.parent,
                                       self.run_dir, self._runtime_root, str(self._cwd), self.command),
@@ -428,19 +449,27 @@ class KeptRun:
                     stdout=asyncio.subprocess.DEVNULL, stderr=fd, cwd=self.run_dir, start_new_session=True)
             finally:
                 os.close(fd)
-            deadline = asyncio.get_running_loop().time() + 10
+            deadline = spawned + KEEPER_START_TIMEOUT_S
             while True:
                 self._check_launch()
                 if self._keeper_process.returncode is not None:
+                    code = self._keeper_process.returncode
                     state = await keeper.read_json_off_loop(self.run_dir / keeper.STATE) or {}
-                    raise RunStartError(state.get("error") or "keeper exited before connecting")
+                    detail = state.get("error") or "keeper exited before connecting"
+                    raise RunStartError(f"{detail} (exit status {code})")
                 try:
                     await self._client.connect(self.run_dir / keeper.SOCKET, timeout=0.1)
                     break
                 except OSError:
                     if asyncio.get_running_loop().time() >= deadline:
-                        raise RunStartTimeout("keeper did not open its control socket within 10 s") from None
+                        evidence = await self._start_timeout_evidence()
+                        logger.error("keeper did not open its control socket for %s within %s s; %s",
+                                     self._label, KEEPER_START_TIMEOUT_S, evidence)
+                        raise RunStartTimeout(
+                            "keeper did not open its control socket within "
+                            f"{KEEPER_START_TIMEOUT_S} s for {self._label}; {evidence}") from None
                     await asyncio.sleep(0.05)
+            socket_ms = int((asyncio.get_running_loop().time() - spawned) * 1000)
             self._check_launch()
             result = await self._client.initialize(epoch=self._epoch, looper_version=looper.__version__)
             self._check_launch()
@@ -454,6 +483,8 @@ class KeptRun:
             self.state = KeptRunState.ATTACHED
             self._channel = self._runtime.run_channel(self._process, launch=self._launch, cwd=self._cwd,
                                                       session_dir=self._session_dir)
+            logger.info("keeper control socket open for %s (run %s) in %d ms",
+                        self._label, self.run_dir.name, socket_ms)
         except BaseException as exc:
             if isinstance(exc, KeeperError) and exc.code == ErrorCode.STALE_CONTROLLER:
                 self._stale()
