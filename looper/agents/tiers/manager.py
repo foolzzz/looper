@@ -1585,12 +1585,20 @@ class ManagerAgent:
                 self._last_activity = self._clock()
             try:
                 token.advance(TurnPhase.PREPARING)
-                await self._answer_user_message(envelope, token)
             except TurnStopped as stopped:
-                if token.ops_turn is None:  # stopped before the model's turn took over (that one answers itself)
-                    await self._answer_stopped_early(envelope, token, stopped)
-                else:
-                    raise
+                # Stopped while it waited for its turn (a follow-up the resident already took as native input is
+                # waiting behind an earlier turn): no model turn started to answer it, so the reply says so.
+                logger.info("%s: %s was stopped before its turn began (%s)", self._log, envelope.message_id,
+                            type(stopped).__name__)
+                await self._answer_stopped_early(envelope, token, stopped)
+            else:
+                try:
+                    await self._answer_user_message(envelope, token)
+                except TurnStopped as stopped:
+                    if token.ops_turn is None:  # stopped before the model's turn took over (that one answers itself)
+                        await self._answer_stopped_early(envelope, token, stopped)
+                    else:
+                        raise
         finally:
             self._persisted.discard(envelope.message_id)
             try:
