@@ -195,6 +195,7 @@ export function WorkList({
             tasks={open.items}
             paging={Boolean(open.next)}
             counts={open.counts}
+            needsYouTotal={open.needsYouTotal}
             selection={selection}
             waitingOpen={waitingOpen}
             onToggleWaiting={() => setWaitingOpen((openNow) => !openNow)}
@@ -210,7 +211,7 @@ export function WorkList({
               data-schedules-entry=""
               className={`mx-3 my-2 flex items-center rounded-md px-3 py-2 text-sm pointer-coarse:min-h-11 ${FOCUS} hover:bg-accent`}
             >
-              {scheduleSummary(schedules.items, Boolean(schedules.next))}
+              {scheduleSummary(schedules.failingTotal, schedules.items, Boolean(schedules.next))}
             </a>
           )}
         </section>
@@ -244,6 +245,7 @@ function AttentionGroups({
   tasks,
   paging,
   counts,
+  needsYouTotal,
   selection,
   waitingOpen,
   onToggleWaiting,
@@ -252,6 +254,7 @@ function AttentionGroups({
   tasks: WorkTask[];
   paging: boolean;
   counts: Record<string, number> | null;
+  needsYouTotal: number | null;
   selection: { kind: "manager" } | { kind: "task"; taskId: string };
   waitingOpen: boolean;
   onToggleWaiting: () => void;
@@ -265,12 +268,13 @@ function AttentionGroups({
   const waitingExpanded = waitingOpen || selectedInWaiting;
   const total = waitingTotal(counts);
   const showWaiting = waiting.length > 0 || (total !== null && total > 0);
+  const showNeedsYou = needsYou.length > 0 || (typeof needsYouTotal === "number" && needsYouTotal > 0);
   const current = (task: WorkTask) => task.task_id === selectedId;
   return (
     <>
-      {needsYou.length > 0 && (
+      {showNeedsYou && (
         <div data-work-group="needs_you">
-          <h2 className="px-3 pt-3 text-xs font-medium text-muted-foreground">{needsYouHeading(needsYou.length, paging)}</h2>
+          <h2 className="px-3 pt-3 text-xs font-medium text-muted-foreground">{needsYouHeading(needsYouTotal, needsYou.length, paging)}</h2>
           {needsYou.map((task) => (
             <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} />
           ))}

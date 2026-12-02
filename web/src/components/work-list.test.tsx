@@ -29,11 +29,11 @@ const OPEN: WorkTask[] = [
   task({ task_id: "t-b1", title: "Beta new", status: "running", group: "in_progress", unseen: true, last_seq: 7 }),
   task({
     task_id: "t-a1", title: "Alpha wait", project_id: "p-alpha", project_name: "Alpha",
-    status: "waiting_user", group: "needs_you", needs_you: true, waiting_gates: 2,
+    status: "waiting_user", group: "needs_you", needs_you: true, waiting_gates: 2, gate_question: "Which database?",
   }),
   task({ task_id: "t-b2", title: "", status: "init", group: "ready" }),
-  task({ task_id: "t-exec", title: "Still running", status: "executing", group: "in_progress", waiting_gates: 1, needs_you: false }),
-  task({ task_id: "t-budget", title: "Approve spend", status: "awaiting_budget", group: "needs_you", needs_you: false }),
+  task({ task_id: "t-exec", title: "Still running", status: "executing", group: "in_progress", waiting_gates: 1, needs_you: false, gate_question: "Ship this build?" }),
+  task({ task_id: "t-budget", title: "Approve spend", status: "awaiting_budget", group: "needs_you", needs_you: false, gate_question: null }),
   task({ task_id: "t-wait", title: "Quiet wait", status: "waiting", group: "in_progress", needs_you: false, project_id: "p-gamma", project_name: "Gamma" }),
   task({ task_id: "t-pend", title: "In queue", status: "pending", group: "ready", needs_you: false, project_id: "p-gamma", project_name: "Gamma" }),
 ];
@@ -58,6 +58,7 @@ let missingDraft = false;
 let missingSelect = false;
 let openCursor: string | null = null;
 let scheduleCursor: string | null = null;
+let withTotals = true;
 
 function answer(url: string, method: string, body: Record<string, unknown>): Answer {
   if (method === "GET" && url.includes("create_draft") && missingDraft) {
@@ -72,8 +73,18 @@ function answer(url: string, method: string, body: Record<string, unknown>): Ans
     if (body.section === "schedules" && failSchedules) {
       return { status: 500, body: { status: "error", error: { code: "unavailable", message: "database unavailable" } } };
     }
-    if (body.section === "open") return { status: 200, body: { status: "ok", result: { items: OPEN, next_cursor: openCursor, counts: OPEN_COUNTS } } };
-    if (body.section === "schedules") return { status: 200, body: { status: "ok", result: { schedules: [SCHEDULE], next_cursor: scheduleCursor } } };
+    if (body.section === "open") {
+      return { status: 200, body: { status: "ok", result: {
+        items: OPEN, next_cursor: openCursor, counts: OPEN_COUNTS,
+        ...(withTotals ? { needs_you_total: 4 } : {}),
+      } } };
+    }
+    if (body.section === "schedules") {
+      return { status: 200, body: { status: "ok", result: {
+        schedules: [SCHEDULE], next_cursor: scheduleCursor,
+        ...(withTotals ? { failing_total: 2 } : {}),
+      } } };
+    }
     const page = ENDED[String(body.cursor ?? "")] ?? ENDED[""];
     return { status: 200, body: { status: "ok", result: page } };
   }
@@ -115,6 +126,7 @@ beforeEach(() => {
   missingSelect = false;
   openCursor = null;
   scheduleCursor = null;
+  withTotals = true;
   handler = answer;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
@@ -153,7 +165,7 @@ describe("Work list", () => {
 
   it("uses Chinese for list controls and schedule status", async () => {
     await show();
-    for (const text of ["新建任务", "查找任务", "管家", "进行中", "定时任务", "最近完成", "失败 3", "有任务在跑"]) {
+    for (const text of ["新建任务", "查找任务", "管家", "进行中", "定时任务", "最近完成", "失败共 2", "共 4", "有任务在跑"]) {
       expect(host.textContent + host.querySelector("input")?.getAttribute("placeholder")).toContain(text);
     }
     expect(host.textContent).not.toMatch(/New task|Manager|Schedules|Unseen|Failed|Running/);
@@ -181,6 +193,11 @@ describe("Work list", () => {
     expect([...active.querySelectorAll("[data-task-title]")].map((item) => item.textContent)).toEqual(["Beta new", expect.stringContaining("未命名任务")]);
     expect(active.textContent).toContain("运行中");
     expect(active.textContent).toContain("未读");
+    expect(needsYou.querySelector("h2")?.textContent).toBe("等你回复 · 共 4");
+    expect(needsYou.querySelector('a[href="#work/task/t-a1"] [data-gate-question]')?.textContent).toBe("Which database?");
+    expect(needsYou.querySelector('a[href="#work/task/t-exec"] [data-gate-question]')?.textContent).toBe("Ship this build?");
+    expect(needsYou.querySelector('a[href="#work/task/t-budget"] [data-gate-question]')).toBeNull();
+    expect(active.querySelector("[data-gate-question]")).toBeNull();
     expect(needsYou.textContent).toContain("等你回复 (2)");
     expect(needsYou.textContent?.match(/等你回复/g)).toHaveLength(2);
     expect(waiting.querySelector("a")).toBeNull();
@@ -195,7 +212,7 @@ describe("Work list", () => {
     const schedules = host.querySelector('[aria-label="定时任务"]')!;
     const entry = schedules.querySelector("[data-schedules-entry]")!;
     expect(entry.getAttribute("href")).toBe("#schedules");
-    expect(entry.textContent).toBe("定时任务 · 失败 3 · 有任务在跑");
+    expect(entry.textContent).toBe("定时任务 · 失败共 2 · 有任务在跑");
     expect(schedules.querySelector("a[href^='#work/task/']")).toBeNull();
     expect(calls.some((call) => call.url.includes("/tasks/page"))).toBe(false);
     expect(host.querySelector('[aria-label="最近完成"]')?.textContent).toContain("最近完成");
@@ -208,8 +225,9 @@ describe("Work list", () => {
     const waiting = host.querySelector('[data-work-group="waiting"]')!;
     expect(waiting.querySelector("button")?.textContent).toBe("等待中 · 5");
     expect(waiting.textContent).not.toContain("已加载");
-    expect(host.querySelector('[data-work-group="needs_you"] h2')?.textContent).toBe("等你回复 · 已加载 3");
-    expect(host.querySelector("[data-schedules-entry]")?.textContent).toBe("定时任务 · 失败 3（已加载） · 有任务在跑");
+    expect(host.querySelector('[data-work-group="needs_you"] h2')?.textContent).toBe("等你回复 · 共 4");
+    expect(host.querySelector("[data-schedules-entry]")?.textContent).toBe("定时任务 · 失败共 2 · 有任务在跑");
+    expect(host.textContent).not.toContain("已加载");
     await click(button(waiting, "等待中"));
     expect(waiting.querySelector('a[href="#work/task/t-wait"]')).not.toBeNull();
     expect(waiting.querySelector('a[href="#work/task/t-wait"] [data-project-label]')?.textContent).toBe("Gamma");
@@ -230,6 +248,46 @@ describe("Work list", () => {
     expect(selected.querySelector('a[href="#work/task/t-wait"]')).not.toBeNull();
   });
 
+  it("does not keep a total the latest page left out", async () => {
+    window.sessionStorage.setItem("looper.work.pages.open::", "2");
+    window.sessionStorage.setItem("looper.work.pages.schedules::", "2");
+    const seen = { open: 0, schedules: 0 };
+    handler = (url, method, body) => {
+      if (url.includes("tasks/work_list") && body.section === "open") {
+        seen.open += 1;
+        const first = seen.open === 1;
+        return { status: 200, body: { status: "ok", result: {
+          items: first ? OPEN : [], next_cursor: first ? "more-open" : null, counts: OPEN_COUNTS,
+          ...(first ? { needs_you_total: 9 } : {}),
+        } } };
+      }
+      if (url.includes("tasks/work_list") && body.section === "schedules") {
+        seen.schedules += 1;
+        const first = seen.schedules === 1;
+        return { status: 200, body: { status: "ok", result: {
+          schedules: first ? [SCHEDULE] : [], next_cursor: first ? "more-schedules" : null,
+          ...(first ? { failing_total: 8 } : {}),
+        } } };
+      }
+      return answer(url, method, body);
+    };
+    await show();
+    expect(seen).toEqual({ open: 2, schedules: 2 });
+    expect(host.querySelector('[data-work-group="needs_you"] h2')?.textContent).toBe("等你回复");
+    expect(host.querySelector("[data-schedules-entry]")?.textContent).toBe("定时任务 · 失败 3 · 有任务在跑");
+    expect(host.textContent).not.toMatch(/共|已加载/);
+  });
+
+  it("does not call a loaded count a total when the response has no total", async () => {
+    withTotals = false;
+    openCursor = "more-open";
+    scheduleCursor = "more-schedules";
+    await show();
+    expect(host.querySelector('[data-work-group="needs_you"] h2')?.textContent).toBe("等你回复 · 已加载 3");
+    expect(host.querySelector("[data-schedules-entry]")?.textContent).toBe("定时任务 · 失败 3（已加载） · 有任务在跑");
+    expect(host.textContent).not.toMatch(/共/);
+  });
+
   it("degrades", async () => {
     failSchedules = true;
     missingDraft = true;
@@ -243,7 +301,7 @@ describe("Work list", () => {
     expect(schedules.querySelector('[role="alert"]')).not.toBeNull();
     failSchedules = false;
     await click(button(schedules, "重试"));
-    expect(schedules.textContent).toContain("定时任务 · 失败 3");
+    expect(schedules.textContent).toContain("定时任务 · 失败共 2");
     expect(schedules.textContent).not.toContain("database unavailable");
     const draft = button(host, "新建任务");
     expect(draft.disabled).toBe(true);

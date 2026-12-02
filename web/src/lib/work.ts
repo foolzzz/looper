@@ -31,6 +31,8 @@ export interface WorkTask {
   waiting_gates: number;
   needs_you: boolean;
   unseen: boolean;
+  /** First line of the open gate's question. Null when this row has no unanswered gate. */
+  gate_question?: string | null;
 }
 
 export interface WorkSchedule {
@@ -52,6 +54,10 @@ export interface WorkListResult {
   schedules?: WorkSchedule[];
   next_cursor: string | null;
   counts?: Record<string, number>;
+  /** Tasks that need a reply, across every page of this section. Absent on older responses. */
+  needs_you_total?: number;
+  /** Failing schedules, across every page. Absent on older responses. */
+  failing_total?: number;
 }
 
 export interface SelectCandidate {
@@ -231,20 +237,6 @@ export function workSelection(sub: string): { kind: "manager" } | { kind: "task"
   return match ? { kind: "task", taskId: decodeURIComponent(match[1]) } : { kind: "manager" };
 }
 
-export function groupByProject(tasks: WorkTask[]): { id: string; name: string; tasks: WorkTask[] }[] {
-  const groups: { id: string; name: string; tasks: WorkTask[] }[] = [];
-  for (const task of tasks) {
-    const id = task.project_id ?? "";
-    let group = groups.find((item) => item.id === id);
-    if (!group) {
-      group = { id, name: task.project_name || "无项目", tasks: [] };
-      groups.push(group);
-    }
-    group.tasks.push(task);
-  }
-  return groups;
-}
-
 /** Open-list bucket. Ended rows stay in the ended section and are not passed here. */
 export function workAttention(task: WorkTask): "needs_you" | "active" | "waiting" {
   if (task.needs_you || task.waiting_gates > 0 || task.status === "awaiting_budget") return "needs_you";
@@ -258,7 +250,9 @@ export function waitingTotal(counts: Record<string, number> | null | undefined):
   return (counts.waiting ?? 0) + (counts.pending ?? 0);
 }
 
-export function needsYouHeading(loaded: number, paging: boolean): string {
+/** `total` is needs_you_total. Without it, a later page is not called a total. */
+export function needsYouHeading(total: number | null, loaded: number, paging: boolean): string {
+  if (typeof total === "number") return `等你回复 · 共 ${total}`;
   return paging ? `等你回复 · 已加载 ${loaded}` : "等你回复";
 }
 
@@ -267,13 +261,17 @@ export function waitingHeading(total: number | null, loaded: number, paging: boo
   return paging ? `等待中 · 已加载 ${loaded}` : `等待中 · ${loaded}`;
 }
 
-/** Failure sum of the schedules in this response. A later page is not a total. */
-export function scheduleSummary(schedules: WorkSchedule[], paging: boolean): string {
-  const failures = schedules.reduce((sum, item) => sum + item.consecutive_failures, 0);
+/**
+ * `failingTotal` is the schedules page's failing_total (every page). Without it, a sum of the
+ * loaded rows is labelled as loaded whenever another page exists.
+ */
+export function scheduleSummary(failingTotal: number | null, schedules: WorkSchedule[], paging: boolean): string {
   const running = schedules.some((item) => item.running);
+  const run = running ? " · 有任务在跑" : "";
+  if (typeof failingTotal === "number") return `定时任务 · 失败共 ${failingTotal}${run}`;
+  const failures = schedules.reduce((sum, item) => sum + item.consecutive_failures, 0);
   const loaded = paging ? "（已加载）" : "";
   const fail = failures > 0 ? ` · 失败 ${failures}${loaded}` : paging ? " · 已加载" : "";
-  const run = running ? " · 有任务在跑" : "";
   return `定时任务${fail}${run}`;
 }
 
@@ -293,6 +291,10 @@ export interface WorkSection<T> {
   next: string | null;
   /** Status totals for the whole section. Null when this response did not include them. */
   counts: Record<string, number> | null;
+  /** needs_you_total from the latest page of this section, or null when the response omitted it. */
+  needsYouTotal: number | null;
+  /** failing_total from the latest page of this section, or null when the response omitted it. */
+  failingTotal: number | null;
   error: string | null;
   missing: boolean;
   loading: boolean;
@@ -310,6 +312,8 @@ export function useWorkSection<T>(
   const [items, setItems] = useState<T[]>([]);
   const [next, setNext] = useState<string | null>(null);
   const [counts, setCounts] = useState<Record<string, number> | null>(null);
+  const [needsYouTotal, setNeedsYouTotal] = useState<number | null>(null);
+  const [failingTotal, setFailingTotal] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [missing, setMissing] = useState(false);
   const [loading, setLoading] = useState(active);
@@ -333,6 +337,8 @@ export function useWorkSection<T>(
     const request = async () => {
       const rows: T[] = [];
       let cursor: string | null = null;
+      let latestNeeds: number | null = null;
+      let latestFailing: number | null = null;
       const wanted = workStorage.pages(storageKey);
       pageCount.current = 0;
       do {
@@ -344,10 +350,17 @@ export function useWorkSection<T>(
         }, ctrl.signal);
         if (token !== seq.current) return;
         rows.push(...((section === "schedules" ? page.schedules : page.items) ?? []) as T[]);
-        setCounts(page.counts ?? null);
+        // The latest page replaces both totals. A page that omits one leaves it null, so a
+        // previous response's "共 N" cannot outlive a response that did not give that total.
+        latestNeeds = typeof page.needs_you_total === "number" ? page.needs_you_total : null;
+        latestFailing = typeof page.failing_total === "number" ? page.failing_total : null;
+        if (page.counts) setCounts(page.counts);
         cursor = page.next_cursor;
         pageCount.current++;
       } while (cursor && pageCount.current < wanted);
+      if (token !== seq.current) return;
+      setNeedsYouTotal(latestNeeds);
+      setFailingTotal(latestFailing);
       setItems(rows);
       nextRef.current = cursor;
       setNext(cursor);
@@ -370,6 +383,12 @@ export function useWorkSection<T>(
     };
   }, [active, section, projectId, status, generation, storageKey]);
 
+  function rememberPageTotals(page: WorkListResult) {
+    if (page.counts) setCounts(page.counts);
+    if (typeof page.needs_you_total === "number") setNeedsYouTotal(page.needs_you_total);
+    if (typeof page.failing_total === "number") setFailingTotal(page.failing_total);
+  }
+
   const loadMore = useCallback(() => {
     if (!nextRef.current || loadingRef.current) return;
     const ctrl = new AbortController();
@@ -388,7 +407,7 @@ export function useWorkSection<T>(
       if (token !== seq.current) return;
       const rows = (section === "schedules" ? page.schedules : page.items) ?? [];
       setItems((prev) => [...prev, ...(rows as T[])]);
-      if (page.counts) setCounts(page.counts);
+      rememberPageTotals(page);
       workStorage.setPages(storageKey, ++pageCount.current);
       nextRef.current = page.next_cursor;
       setNext(page.next_cursor);
@@ -403,5 +422,5 @@ export function useWorkSection<T>(
   }, [section, projectId, status, storageKey]);
 
   const retry = useCallback(() => setGeneration((n) => n + 1), []);
-  return { items, next, counts, error, missing, loading, ready, retry, loadMore };
+  return { items, next, counts, needsYouTotal, failingTotal, error, missing, loading, ready, retry, loadMore };
 }

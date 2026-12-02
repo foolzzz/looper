@@ -37,11 +37,25 @@ describe("Work task row", () => {
     expect(link.textContent).not.toMatch(/Waits for you|Waiting for you/);
     expect(link.querySelector('span[aria-hidden="true"]')?.classList.contains("bg-warning")).toBe(true);
     expect(link.querySelector("[data-project-label]")?.textContent).toBe("Example");
+    expect(link.querySelector("[data-gate-question]")).toBeNull();
     expect(link.getAttribute("aria-current")).toBe("page");
     expect(link.className).toContain("focus-visible:ring-1");
     expect(link.className).toContain("bg-primary/10");
     link.focus();
     expect(document.activeElement).toBe(link);
+  });
+
+  it("shows a gate question under the title only when the row has one", () => {
+    const question = "Which database should this task use?";
+    act(() => root.render(<WorkTaskLink task={{ ...base, gate_question: question }} current={false} onActivate={vi.fn()} />));
+    const line = host.querySelector("[data-gate-question]") as HTMLElement;
+    const title = host.querySelector("[data-task-title]") as HTMLElement;
+    expect(line.textContent).toBe(question);
+    expect(line.getAttribute("title")).toBe(question);
+    expect(line.className).toContain("truncate");
+    expect(title.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    act(() => root.render(<WorkTaskLink task={{ ...base, gate_question: "   " }} current={false} onActivate={vi.fn()} />));
+    expect(host.querySelector("[data-gate-question]")).toBeNull();
   });
 
   it("uses the local creation time for an untitled task without displaying its id", () => {
