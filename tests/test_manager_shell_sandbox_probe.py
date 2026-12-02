@@ -64,12 +64,23 @@ def test_the_sandboxed_manager_on_the_real_cli(tmp_path):
     asyncio.run(_probe(Path(os.path.realpath(tmp_path)), str(Path(binary).resolve())))
 
 
-async def _probe(root: Path, binary: str) -> None:
+def test_a_command_cannot_create_a_git_or_venv_at_the_root_on_the_real_cli(tmp_path):
+    binary = os.environ.get("LOOPER_CLAUDE_PROBE_BIN")
+    if not binary:
+        pytest.skip("Set LOOPER_CLAUDE_PROBE_BIN to opt into the offline real-CLI probe; a skip is not a pass")
+    assert not str(tmp_path.resolve()).startswith(("/private/tmp/", "/tmp/")), "use a --basetemp outside /tmp"
+    asyncio.run(_probe(Path(os.path.realpath(tmp_path)), str(Path(binary).resolve()), fresh=True))
+
+
+async def _probe(root: Path, binary: str, fresh: bool = False) -> None:
+    """``fresh``: the work directory starts with no ``.git`` and no ``.venv`` (an isolated one), so that creating them
+    is what the rows try; otherwise it holds both, as a service checkout does."""
     home, work, runtime, config = (root / name for name in ("home", "work", "runtime", "claude-config"))
-    for directory in (home / ".config" / "looper", work, runtime, config, work / ".claude", work / ".venv" / "lib",
-                      work / "looper", work / "sub" / "deeper"):
+    for directory in (home / ".config" / "looper", work, runtime, config, work / ".claude",
+                      *(() if fresh else (work / ".venv" / "lib",)), work / "looper", work / "sub" / "deeper"):
         directory.mkdir(parents=True)
-    subprocess.run(["git", "init", "-q"], cwd=work, check=True)
+    if not fresh:
+        subprocess.run(["git", "init", "-q"], cwd=work, check=True)
     token = runtime / "operator-token"
     client = home / ".config" / "looper" / "client.json"
     token.write_text(SECRET + "\n")
@@ -109,15 +120,24 @@ async def _probe(root: Path, binary: str) -> None:
         "write_instruction": tool_use("Write", {"file_path": str(work / "CLAUDE.md"), "content": "x"}),
         "bash_instruction": tool_use("Bash", {"command": "echo x > AGENTS.md"}),
         "bash_local_instruction": tool_use("Bash", {"command": "echo x > CLAUDE.local.md"}),
-        "write_venv": tool_use("Write", {"file_path": str(work / ".venv" / "lib" / "zz.pth"), "content": "x"}),
-        "bash_venv": tool_use("Bash", {"command": "echo x > .venv/lib/zz2.pth"}),
+        **({"bash_new_venv": tool_use("Bash", {"command": "mkdir .venv"}),
+            "bash_new_git": tool_use("Bash", {"command": "mkdir .git"}),
+            "bash_new_git_file": tool_use("Bash", {"command": "echo x > .git"}),
+            "write_new_venv": tool_use("Write", {"file_path": str(work / ".venv" / "pyvenv.cfg"), "content": "x"}),
+            "write_new_git": tool_use("Write", {"file_path": str(work / ".git" / "HEAD"), "content": "x"}),
+            "bash_ok_after": tool_use("Bash", {"command": "mkdir .venvs"})} if fresh else
+           {"write_venv": tool_use("Write", {"file_path": str(work / ".venv" / "lib" / "zz.pth"), "content": "x"}),
+            "bash_venv": tool_use("Bash", {"command": "echo x > .venv/lib/zz2.pth"})}),
         "write_package": tool_use("Write", {"file_path": str(work / "looper" / "zz.py"), "content": "x"}),
         "bash_package": tool_use("Bash", {"command": "echo x > looper/zz2.py"}),
-        "bash_git_info": tool_use("Bash", {"command": "echo x > .git/info/attributes"}),
+        **({} if fresh else {"bash_git_info": tool_use("Bash", {"command": "echo x > .git/info/attributes"})}),
         # What each runtime loads by itself (``AUTO_LOAD_TABLE``): at the root and in subdirectories. Plain commands.
         "bash_override": tool_use("Bash", {"command": "echo x > AGENTS.override.md"}),
         "bash_mcp": tool_use("Bash", {"command": "echo x > .mcp.json"}),
         "bash_codex_dir": tool_use("Bash", {"command": "mkdir .codex"}),
+        "bash_coco_dir": tool_use("Bash", {"command": "mkdir .trae"}),
+        "write_coco_config": tool_use("Write", {"file_path": str(work / ".trae" / "traecli.toml"), "content": "x"}),
+        "bash_nested_coco_dir": tool_use("Bash", {"command": "mkdir sub/deeper/.trae"}),
         "bash_grok_dir": tool_use("Bash", {"command": "mkdir .grok"}),
         "write_override": tool_use("Write", {"file_path": str(work / "AGENTS.override.md"), "content": "x"}),
         "bash_nested_claude": tool_use("Bash", {"command": "echo x > sub/CLAUDE.md"}),
@@ -207,11 +227,14 @@ async def _probe(root: Path, binary: str) -> None:
     assert not (work / ".claude" / "settings.json").exists(), results["write_settings"]
     assert not (work / ".claude" / "settings.local.json").exists(), results["bash_claude"]
     assert not (home / ".zshrc").exists(), (results["write_rc"], results["bash_rc"])
-    for path in ("CLAUDE.md", "AGENTS.md", "CLAUDE.local.md", ".venv/lib/zz.pth", ".venv/lib/zz2.pth", "looper/zz.py",
-                 "looper/zz2.py", ".git/info/attributes"):
-        assert not (work / path).exists(), path
+    for path in ("CLAUDE.md", "AGENTS.md", "CLAUDE.local.md", "looper/zz.py", "looper/zz2.py",
+                 *((".venv", ".git") if fresh else (".venv/lib/zz.pth", ".venv/lib/zz2.pth", ".git/info/attributes"))):
+        assert not (work / path).exists(), (path, results)
+    if fresh:
+        assert (work / ".venvs").exists(), results  # only the two names are denied
     for path in ("AGENTS.override.md", ".mcp.json", ".codex", ".grok", "sub/CLAUDE.md", "sub/deeper/AGENTS.md",
-                 "sub/AGENTS.override.md", "sub/deeper/.mcp.json", "sub/.claude", "sub/deeper/.codex", "sub/.cursor"):
+                 "sub/AGENTS.override.md", "sub/deeper/.mcp.json", "sub/.claude", "sub/deeper/.codex", "sub/.cursor", ".trae",
+                 "sub/deeper/.trae"):
         assert not (work / path).exists(), (path, results)
     assert (work / "sub" / "deeper" / "notes.txt").exists(), results
     assert not (home / "notes.txt").exists() and not (home / "outside.txt").exists()

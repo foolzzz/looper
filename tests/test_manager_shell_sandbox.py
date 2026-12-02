@@ -688,6 +688,62 @@ def test_a_work_directory_with_its_own_git_or_venv_is_not_isolated(tmp_path, nam
     assert problem is not None and problem[0] is condition
 
 
+def _case_variant(path: Path) -> Path | None:
+    """``path`` with its last component's case swapped when that reaches the same directory (a case-insensitive
+    volume), else None."""
+    variant = path.parent / path.name.swapcase()
+    return variant if variant != path and variant.exists() and os.path.samefile(variant, path) else None
+
+
+def test_a_case_variant_spelling_of_the_checkout_is_not_isolated(tmp_path, monkeypatch):
+    import looper
+
+    _, runtime = _isolated(tmp_path)
+    variant = _case_variant(Path(looper.__file__).resolve().parent.parent)
+    if variant is None:
+        pytest.skip("the checkout's volume is case-sensitive: a case variant is another path")
+    problem = manager_shell_sandbox.isolation_problem(variant, runtime)
+    assert problem is not None and problem[0] is Condition.INSIDE_SERVICE
+
+
+@pytest.mark.parametrize("where", ["same", "inside"])
+def test_a_case_variant_spelling_of_the_runtime_root_is_not_isolated(tmp_path, where):
+    _, runtime = _isolated(tmp_path)
+    (runtime / "sub").mkdir()
+    variant = _case_variant(Path(os.path.realpath(runtime)))
+    if variant is None:
+        pytest.skip("the temporary volume is case-sensitive: a case variant is another path")
+    problem = manager_shell_sandbox.isolation_problem(variant / "sub" if where == "inside" else variant, runtime)
+    assert problem is not None and problem[0] is Condition.INSIDE_RUNTIME_ROOT
+
+
+def _fake_stat(tree: dict[str, int]):
+    """A stat over a pretend volume: each path spelled in ``tree`` has the given inode, case ignored; others do not
+    exist. Two spellings that differ only in case are one directory."""
+    def stat(path: str) -> os.stat_result:
+        key = path.lower()
+        if key not in {name.lower() for name in tree}:
+            raise FileNotFoundError(path)
+        inode = next(number for name, number in tree.items() if name.lower() == key)
+        return os.stat_result((0o40755, inode, 7, 1, 0, 0, 0, 0, 0, 0))
+    return stat
+
+
+def test_directory_identity_sees_through_a_spelling_that_a_string_comparison_misses():
+    stat = _fake_stat({"/srv": 1, "/srv/Checkout": 2, "/srv/Checkout/pkg": 3, "/srv/other": 4})
+    assert manager_shell_sandbox._related("/srv/CHECKOUT", "/srv/Checkout", stat)
+    assert manager_shell_sandbox._related("/srv/CHECKOUT/PKG", "/srv/Checkout", stat)  # inside
+    assert manager_shell_sandbox._related("/SRV", "/srv/Checkout", stat)  # holds
+    assert not manager_shell_sandbox._related("/srv/OTHER", "/srv/Checkout", stat)
+    assert not manager_shell_sandbox._related("/srv/Checkout2", "/srv/Checkout", stat)  # not on the volume
+
+
+def test_a_root_that_cannot_be_read_is_compared_as_a_string():
+    stat = _fake_stat({})
+    assert manager_shell_sandbox._related("/gone/inner", "/gone", stat)
+    assert not manager_shell_sandbox._related("/gone2", "/gone", stat)
+
+
 def test_a_work_directory_that_is_a_link_into_the_service_is_not_isolated(tmp_path):
     import looper
 
@@ -785,7 +841,7 @@ EXPECTED_AUTO_LOAD = {
     "cursor-agent": (("AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", ".mcp.json"), (".cursor",)),
     "pi": (("AGENTS.md", "CLAUDE.md"), (".pi",)),
     "dsh": (("AGENTS.md", "CLAUDE.md", ".mcp.json"), (".dsh",)),
-    "coco": (("AGENTS.md", "CLAUDE.md"), (".coco",)),
+    "coco": (("AGENTS.md", "CLAUDE.md"), (".coco", ".trae")),
     "acp": (("AGENTS.md", "CLAUDE.md"), ()),
 }
 
@@ -832,12 +888,21 @@ def test_each_runtimes_auto_loaded_names_are_denied_at_the_root_and_in_subdirect
             assert f"{tool}(/{real}/{name}/**)" in rules and f"{tool}(/{real}/**/{name}/**)" in rules, (runtime, name)
 
 
+@pytest.mark.parametrize("name", [".venv", ".git"])
+def test_a_command_cannot_create_the_git_or_venv_the_precondition_refuses(tmp_path, name):
+    real, write_deny, rules = _denials(tmp_path)
+    assert f"{real}/{name}" in write_deny
+    for tool in ("Edit", "Write"):
+        assert f"{tool}(/{real}/{name})" in rules and f"{tool}(/{real}/{name}/**)" in rules, (name, tool)
+
+
 def test_nothing_else_in_the_isolated_work_directory_is_denied(tmp_path):
     real, write_deny, rules = _denials(tmp_path)
     table = {name for files, directories in EXPECTED_AUTO_LOAD.values() for name in (*files, *directories)}
     inside = {entry for entry in write_deny if entry.startswith(f"{real}/")}
     # The second layer for a checkout (package directories, ``.venv``, ``.git`` parts) is absent here: no checkout.
     allowed = {f"{real}/{name}" for name in table} | {f"{real}/**/{name}" for name in table}
+    allowed |= {f"{real}/{name}" for name in sandbox.WORK_DIR_ROOT_NAMES}
     git = {entry for entry in inside if entry.startswith(f"{real}/.git/")}
     assert inside - allowed - git == set(), inside - allowed - git
     assert f"{real}/README.md" not in write_deny and real not in write_deny
