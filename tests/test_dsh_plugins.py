@@ -918,3 +918,170 @@ def test_a_tree_that_changes_while_it_is_moved_into_the_store_is_removed_again(t
     refused("fingerprint_mismatch", plugins.commit, staged, runtime_root=runtime_root, engine=FakeEngine(),
             expected=staged.fingerprint)
     assert not list((runtime_root / "dsh-plugins" / "store").glob("*"))
+
+
+# --- hardening follow-ups: ambiguous manifests, half-registered trees, masking gaps, copy races -------------------------
+
+
+def _dual_tgz(where: Path, name: str, first_dir: str, hidden: dict) -> Path:
+    """A tarball with TWO top-level package.json members: a clean one in ``first_dir`` and one with ``hidden`` deps."""
+    import io
+
+    target = where / "dual-1.0.0.tgz"
+    where.mkdir(parents=True, exist_ok=True)
+    clean = json.dumps({"name": name, "version": "1.0.0", "main": "index.js"}).encode()
+    other = json.dumps({"name": name, "version": "1.0.0", "main": "index.js", "dependencies": hidden}).encode()
+    with tarfile.open(target, "w:gz") as archive:
+        for member, data in ((f"{first_dir}/package.json", clean), ("package/package.json", other),
+                             ("package/index.js", b"module.exports = 1\n")):
+            info = tarfile.TarInfo(member)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return target
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+@pytest.mark.parametrize("first_dir", ["aaa", "package"])  # another top-level directory / the same member twice
+def test_a_tarball_with_more_than_one_top_level_manifest_is_refused_before_the_install(tmp_path, runtime_root, first_dir):
+    source = _plugin_with(tmp_path, {})
+    lib = _dual_tgz(source / "vendor", "@synthetic/lib", first_dir, {"hidden": "^1.0.0"})
+    (source / "package.json").write_text(json.dumps({**json.loads((source / "package.json").read_text()),
+                                                      "dependencies": {"@synthetic/lib": f"file:{lib}"}}))
+    recorder = Recorder()
+    error = refused("dependency_not_offline", stage, source, runtime_root, runner=recorder)
+    assert "dual-1.0.0.tgz" in str(error) and recorder.calls == []
+    assert not list((runtime_root / "dsh-plugins" / "staging").glob("*"))
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_a_tarball_with_one_manifest_and_nested_package_json_files_is_still_accepted(tmp_path, runtime_root):
+    source = _plugin_with(tmp_path, {})
+    lib = _tgz(source / "vendor", "@synthetic/lib")
+    (source / "package.json").write_text(json.dumps({**json.loads((source / "package.json").read_text()),
+                                                      "dependencies": {"@synthetic/lib": f"file:{lib}"}}))
+    assert stage(source, runtime_root).fingerprint
+
+
+class FailingFingerprint:
+    """Makes the fingerprint of anything inside the store raise, as a changed entry would."""
+
+    def __init__(self, monkeypatch) -> None:
+        original = plugins.tree_fingerprint
+
+        def flaky(path):
+            if "store" in Path(path).parts:
+                raise PluginError("symlink_escapes", "an entry changed into a link leading out of the tree")
+            return original(path)
+
+        monkeypatch.setattr(plugins, "tree_fingerprint", flaky)
+        self.undo = lambda: monkeypatch.setattr(plugins, "tree_fingerprint", original)
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_a_failed_check_after_the_move_leaves_nothing_in_the_store_and_the_same_tree_registers_again(
+        tmp_path, runtime_root, source, monkeypatch):
+    staged = stage(source, runtime_root)
+    failing = FailingFingerprint(monkeypatch)
+    refused("symlink_escapes", plugins.commit, staged, runtime_root=runtime_root, engine=FakeEngine(),
+            expected=staged.fingerprint)
+    assert not list((runtime_root / "dsh-plugins" / "store").glob("*"))
+    failing.undo()
+    again = stage(source, runtime_root)
+    version = plugins.commit(again, runtime_root=runtime_root, engine=FakeEngine(), expected=again.fingerprint)
+    assert version.fingerprint == again.fingerprint
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_a_registry_write_that_fails_after_the_commit_removes_the_stored_tree(tmp_path, runtime_root, source, monkeypatch):
+    staged = stage(source, runtime_root)
+    version = plugins.commit(staged, runtime_root=runtime_root, engine=FakeEngine(), expected=staged.fingerprint)
+    stored = runtime_root / "dsh-plugins" / "store" / version.fingerprint
+    assert stored.is_dir()
+    registry = plugins.Registry(runtime_root)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(registry, "_write", lambda data: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError):
+            registry.add("@synthetic/ro", version)
+    assert not stored.exists()
+    again = stage(source, runtime_root)
+    assert plugins.commit(again, runtime_root=runtime_root, engine=FakeEngine(), expected=again.fingerprint)
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_a_tree_changed_between_the_smoke_launch_and_the_move_is_never_moved(tmp_path, runtime_root, source, monkeypatch):
+    moved: list[tuple[str, str]] = []
+    real_replace = os.replace
+    monkeypatch.setattr(plugins.os, "replace", lambda src, dst: (moved.append((str(src), str(dst))), real_replace(src, dst))[1])
+    engine = TreeWritingEngine()
+    staged = stage(source, runtime_root, engine=engine)
+    refused("fingerprint_mismatch", plugins.commit, staged, runtime_root=runtime_root, engine=engine,
+            expected=staged.fingerprint)
+    assert not [m for m in moved if "store" in Path(m[1]).parts and "staging" not in Path(m[1]).parts]
+    assert not list((runtime_root / "dsh-plugins" / "store").glob("*"))
+
+
+def test_export_masks_tokens_in_urls_bare_tokens_pwd_jwt_and_digits_under_secret_keys():
+    masked = plugins.mask_config({
+        "url": "https://example.invalid/path?id=7&token=synthetic-q&x=1", "hook": "https://example.invalid/?a=1&api_key=synthetic-k",
+        "frag": "https://example.invalid/#access_token=synthetic-f",
+        "X-Custom": "synthetic-raw-token", "blob": "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+        "pwd": "synthetic-pwd", "jwt": "eyJhbGciOi.synthetic.sig", "bare": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln",
+        "password": 123456, "secret": 9.5, "pin_token": 42, "keyList": [1, 2],
+        "maxTokens": 100, "tokenLimit": 5, "timeout": 30, "enabled": True, "limit": 3, "note": "the usage is high",
+        "list": ["https://example.invalid/?secret=synthetic-l"], "plain": "https://example.invalid/path?page=2"})
+    text = json.dumps(masked)
+    for leaked in ("synthetic-q", "synthetic-k", "synthetic-f", "synthetic-raw-token", "A1b2C3d4", "synthetic-pwd",
+                   "eyJhbGci", "123456", "9.5", "synthetic-l"):
+        assert leaked not in text, leaked
+    assert masked["url"] == "https://example.invalid/path?id=7&token=***&x=1"
+    assert masked["plain"] == "https://example.invalid/path?page=2"
+    assert masked["pin_token"] == "***" and masked["keyList"] == "***"
+    assert masked["maxTokens"] == 100 and masked["tokenLimit"] == 5 and masked["timeout"] == 30  # counts stay readable
+    assert masked["enabled"] is True and masked["limit"] == 3 and masked["note"] == "the usage is high"
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_package_json_is_read_from_the_copy_not_from_the_source(tmp_path, runtime_root, source, monkeypatch):
+    original = plugins._read_package
+    calls: list[Path] = []
+
+    def read_then_swap(directory):
+        calls.append(directory)
+        if len(calls) == 2:  # the read after the copy: the source changed in between
+            data = original(source)
+            (source / "package.json").write_text(json.dumps({**data, "name": "@synthetic/swapped", "version": "9.9.9"}))
+        return original(directory)
+
+    monkeypatch.setattr(plugins, "_read_package", read_then_swap)
+    staged = stage(source, runtime_root)
+    copied = json.loads((staged.tree / plugins.PLUGIN_DIR / "package.json").read_text())
+    assert (staged.manifest.name, staged.manifest.version) == (copied["name"], copied["version"])
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+@pytest.mark.parametrize("target", ["file", "directory"])
+def test_a_link_that_appears_after_the_listing_is_refused_not_followed(tmp_path, runtime_root, source, monkeypatch, target):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "inner.js").write_text("export const x = 'outside'\n")
+    (outside / "index.js").write_text("export const x = 'outside'\n")
+    (source / "lib").mkdir()
+    (source / "lib" / "inner.js").write_text("export const x = 1\n")
+    real_walk = os.walk
+    swapped: list[str] = []
+
+    def walking(path, *args, **kwargs):
+        yield from real_walk(path, *args, **kwargs)
+        if not swapped and Path(path).resolve() == source.resolve():
+            swapped.append("done")  # the listing is complete: now replace an entry with a link
+            if target == "file":
+                (source / "index.js").unlink()
+                os.symlink(outside / "index.js", source / "index.js")
+            else:
+                shutil.rmtree(source / "lib")
+                os.symlink(outside, source / "lib")
+
+    monkeypatch.setattr(plugins.os, "walk", walking)
+    error = refused("symlink", stage, source, runtime_root)
+    assert "outside" not in str(error) and swapped
+    assert not list((runtime_root / "dsh-plugins" / "staging").glob("*"))
