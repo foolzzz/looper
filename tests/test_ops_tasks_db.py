@@ -24,7 +24,7 @@ from looper.agents.ops import Turn, TurnOrigin
 from looper.agents.chat_scopes import Principal, PrincipalKind, ScopeAudience
 from looper.agents.turn_context import SpeakerKind
 from looper.agents.ops.service import ManagerOps, Platform
-from looper.agents.ops.tasks import GROUP_START_QUESTION, START_QUESTION
+from looper.agents.ops.tasks import GROUP_START_QUESTION, START_QUESTION, STARTED_HEAD
 from tests.db_support import DSN, run_db
 from tests.test_usage_api_db import _get
 from tests.builtin_support import BUILTIN_PROFILE_NAMES
@@ -318,13 +318,13 @@ async def _resolved(value: Any) -> Any:
     return value
 
 
-@pytest.mark.parametrize("case", ["new_project", "new_project_made_meanwhile", "shared_in_place", "refused", "failed",
+@pytest.mark.parametrize("case", ["new_project_made_meanwhile", "shared_in_place", "refused", "failed",
                                   "leads_session", "leads_this_turn", "repeated", "autonomous"])
 def test_a_task_asked_to_start_is_left_ready_when_it_cannot_start(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str,
 ) -> None:
-    """The operator's own message on the dashboard, each time: a new project still asks first and its confirmed task
-    is not started, also when the project was made meanwhile; a task that takes message leads (found in this session
+    """The operator's own message on the dashboard, each time: a project made meanwhile, after the confirmation named
+    it as new, does not start the task (``test_a_new_project_needs_one_confirmation_to_create_and_start``); a task that takes message leads (found in this session
     or read in this turn) is marked before the call answers and left ready; the same create again in a turn is not
     started; a start that would overwrite a running in-place task's files, or that fails after the creation, leaves
     the task ready and says why; a turn no user started creates nothing."""
@@ -394,6 +394,77 @@ def test_a_task_asked_to_start_is_left_ready_when_it_cannot_start(
 
 async def _raise(exc: Exception) -> Any:
     raise exc
+
+
+_NEW_PROJECT_START = {**_CREATE_AND_START, "project": "Tetris", "work_dir": "/srv/tetris"}
+
+
+def _new_project_arguments(case: str) -> dict[str, Any]:
+    """Off, ``start`` is not an argument of the tool: the creation is asked and then the start."""
+    return {k: v for k, v in _NEW_PROJECT_START.items() if k != "start" or case != "switch_off"}
+
+
+@pytest.mark.parametrize("case", ["clean", "outside_content", "switch_off"])
+def test_a_new_project_needs_one_confirmation_to_create_and_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str,
+) -> None:
+    """Switch on, a clean turn of the operator's own message: one confirmation names the new project, the task and
+    its start, and the confirmed call creates both and starts the task. Outside content read in the turn: the
+    confirmation is today's (it does not mention a start) and the task is left ready. Switch off: today's two
+    confirmations, the start asked about after the creation."""
+    from looper.db import tasks
+
+    if case == "switch_off":
+        monkeypatch.setattr(chat_settings, "_create_and_start_enabled", False)
+
+    async def test(pool: Any) -> None:
+        ops, bus = _ops(tmp_path)
+        async with _turn_in("dashboard", ops) as turn:
+            if case == "outside_content":
+                turn.untrusted.add("leads")
+            asked = await ops.call("looper_task_create", _new_project_arguments(case))
+        assert asked["status"] == "needs_confirmation", asked
+        assert await pool.fetchval("SELECT count(*) FROM tasks") == 0 and _starts(bus) == []
+        async with _turn_in("dashboard", ops) as turn:
+            created = await ops.call("looper_confirm", {"confirmation_id": asked["confirmation_id"]})
+        assert created["status"] == "ok", created
+        result = created["result"]
+        assert result["project_created"] is True
+        row = await tasks.get_task(result["task_id"], pool=pool)
+        if case == "clean":
+            assert result["status"] == "started" and "not_started" not in result, result
+            assert _starts(bus) == [result["task_id"]]
+            assert turn.blocks[-1].startswith(STARTED_HEAD)
+        else:
+            assert result["status"] == "ready", result
+            assert result.get("not_started", {}).get("reason") == (None if case == "switch_off" else "new_project")
+            assert _starts(bus) == [] and row["status"] == "init"
+            assert turn.blocks[-1].endswith(f"\n\n{START_QUESTION}")
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("case", ["clean", "outside_content", "switch_off"])
+def test_the_new_project_confirmation_names_the_start_only_when_it_covers_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str,
+) -> None:
+    if case == "switch_off":
+        monkeypatch.setattr(chat_settings, "_create_and_start_enabled", False)
+
+    async def test(pool: Any) -> None:
+        ops, _ = _ops(tmp_path)
+        async with _turn_in("dashboard", ops) as turn:
+            if case == "outside_content":
+                turn.untrusted.add("leads")
+            asked = await ops.call("looper_task_create", _new_project_arguments(case))
+            text = "\n".join(turn.blocks)
+        assert "「Tetris」" in text and "「计算器」" in text
+        assert ("立即启动" in text) is (case == "clean")
+        if case == "switch_off":  # today's text, byte for byte
+            assert text.startswith("需要你确认：\n项目「Tetris」还不存在。要新建这个项目（默认目录 /srv/tetris），并在里面创建任务「计算器」吗？")
+        assert asked["status"] == "needs_confirmation"
+
+    run_db(test, monkeypatch)
 
 
 # --- Starts after content from elsewhere ---

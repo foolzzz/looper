@@ -464,7 +464,9 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   for it, with `start` unless the user said not to start it yet, without asking;
   `start` takes effect only for the operator's own message, and a speaker the
   turn context names as not the operator is asked first, the task then created
-  without `start`). **Create-and-start** is the operator's switch
+  without `start`; for a project that does not exist yet, one confirmation names the new project, the task and its start, and the
+  confirmed call creates both and starts the task, unless content from elsewhere was read in the asking turn or since, in which
+  case the confirmation is the creation's alone and the task stays ready). **Create-and-start** is the operator's switch
   `manager.create_and_start.enabled`, off by default (`create_and_start.get` and
   `create_and_start.update`). Off, the Manager's prompt, contracts, tool
   definitions and the answers of creating and starting a task are as without it,

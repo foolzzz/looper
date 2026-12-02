@@ -63,13 +63,17 @@ STARTED_HEAD = "任务已创建并启动："
 GROUP_STARTED = "任务已创建并启动。"
 
 
+# The key of ``Call.confirmation`` that says the confirmation named the start of the task with its new project.
+START_WITH_PROJECT = "start_with_project"
+
+
 class StartHeld(str, Enum):
     """Why a task asked to start as it was created (``start``) was left ready, and the start asked about instead.
     ``UNTRUSTED_INPUTS`` and ``REPEATED`` also hold ``looper_task_control`` ``start`` for the rest of the turn. None of
     them is an authorization boundary: ``looper_task_control`` ``start`` checks no speaker."""
 
     NOT_OPERATOR = "not_operator"  # not the operator's own message (``_operators_own``)
-    NEW_PROJECT = "new_project"  # its project was created with it, or the call went through that confirmation
+    NEW_PROJECT = "new_project"  # its project was created with it, or the call went through a confirmation that did not name the start
     UNTRUSTED_INPUTS = "untrusted_inputs"  # content from elsewhere goes into it (``Call.untrusted``)
     REPEATED = "repeated"  # this turn already created and started a task with the same arguments
     SHARED_IN_PLACE = "shared_in_place"  # it would run in place in the files of an in-place task in progress
@@ -78,7 +82,7 @@ class StartHeld(str, Enum):
 
 _HELD = {
     StartHeld.NOT_OPERATOR: "only the operator's own message starts a task as it is created",
-    StartHeld.NEW_PROJECT: "a task in a project created with it is not started at once",
+    StartHeld.NEW_PROJECT: "a task in a project created without the user confirming its start is not started at once",
     StartHeld.UNTRUSTED_INPUTS: "this session read outside content that goes into the task",
     StartHeld.REPEATED: "this turn already created and started a task with the same arguments",
     StartHeld.SHARED_IN_PLACE: "another task in progress runs in place in the same directory, and this one would "
@@ -368,12 +372,20 @@ async def _new_project(call: Call) -> str | None:
     await _profile_choices(call.arguments.get("profiles"), clearing=False)
     if placement.project is not None:
         return None
-    call.confirmation["new_project"] = True  # its confirmed creation does not start the task either
+    call.confirmation["new_project"] = True
     name, work_dir = placement.name, placement.work_dir
     if not work_dir:
         work_dir = f"由 {project_ops.projects_root()} 自动分配"
-    lines = [f"项目「{name}」还不存在。要新建这个项目（默认目录 {work_dir}），并在里面创建任务"
-             f"「{db_tasks.task_title(call.arguments.get('title')) or ''}」吗？"]
+    title = db_tasks.task_title(call.arguments.get("title")) or ""
+    # A clean turn of the operator's own message asking to start: this one confirmation covers the start too. The start's
+    # other guards (content read since, a repeat, files in use) still run when the confirmed call is made.
+    if (call.arguments.get("start") is True and chat_settings.create_and_start_enabled() and not call.untrusted
+            and await _operators_own(call.turn)):
+        call.confirmation[START_WITH_PROJECT] = True
+        lines = [f"项目「{name}」还不存在。要新建这个项目（默认目录 {work_dir}），在里面创建任务「{title}」，"
+                 "并在创建后立即启动它吗？"]
+    else:
+        lines = [f"项目「{name}」还不存在。要新建这个项目（默认目录 {work_dir}），并在里面创建任务「{title}」吗？"]
     try:
         projects = await db_projects.list_projects()
     except Exception:
@@ -476,8 +488,10 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
     taken = tuple(dict.fromkeys((*call.untrusted, *await task_provenance.taken_inputs(task_id))))
     # A call confirmed after the switch went off still carries ``start``: it does not start the task then.
     asked = arguments.get("start") is True and chat_settings.create_and_start_enabled()
-    held = await _start_created(call, task_id, created or call.confirmation.get("new_project") is True,
-                                result["workspace"], taken) if asked else None
+    # The confirmation of a new project that named the start is the user's answer to it; a project made meanwhile is not.
+    confirmed_start = created and call.confirmation.get(START_WITH_PROJECT) is True
+    held = await _start_created(call, task_id, (created or call.confirmation.get("new_project") is True)
+                                and not confirmed_start, result["workspace"], taken) if asked else None
     # A start held for what went into the task, or for a repeat, is held for the whole turn (``_control``).
     if taken:
         turn.held_starts[task_id] = (StartHeld.UNTRUSTED_INPUTS, "、".join(taken))
@@ -975,15 +989,16 @@ def start_tool(tool: Tool) -> Tool:
     return dataclasses.replace(
         tool,
         description="Create a task; with start, also start it. A project that does not exist is created only after "
-                    "the user confirms it (the answer is needs_confirmation). Looper adds the task's configuration to "
-                    "your reply, with the question whether to start it when it did not start."
+                    "the user confirms it, with the start when you asked for it (the answer is needs_confirmation). "
+                    "Looper adds the task's configuration to your reply, with the question whether to start it when it did not start."
                     + tool.description.removeprefix(_CREATE_TOOL.description),
         schema={**tool.schema, "properties": {
             **{name: value for name, value in properties.items() if name in own},
             "start": {"type": "boolean",
                       "description": "true: start it now too. Looper starts it only for the operator's own message, "
-                                     "in an existing project, and not in the files of an in-place task in progress; "
-                                     "otherwise it is created ready and not_started says why."},
+                                     "and not in the files of an in-place task in progress; a new project needs the user's "
+                                     "confirmation, which also covers the start; otherwise it is created ready "
+                                     "and not_started says why."},
             **{name: value for name, value in properties.items() if name not in own}}})
 
 
