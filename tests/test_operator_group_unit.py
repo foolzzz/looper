@@ -35,14 +35,46 @@ def test_scoped_resolution_uses_the_same_comparison() -> None:
         assert (resolved.audience is ScopeAudience.OPERATOR) is is_operator_sender(sender, operator)
 
 
-def test_the_profile_switch_makes_the_default_manager_route_and_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(session_routing, "_routing_enabled", False)
-    monkeypatch.setattr(session_routing, "_profile_isolation", False)
-    assert not session_routing.routes(DEFAULT_MANAGER_ID) and not session_routing.operator_group_sessions(DEFAULT_MANAGER_ID)
+@pytest.fixture
+def clean_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("_routing_enabled", "_profile_isolation", "_main_holds_profile"):
+        monkeypatch.setattr(session_routing, name, False)
+
+
+def test_the_profile_isolates_group_turns_and_leaves_routing_alone(clean_isolation: None) -> None:
+    Reason = session_routing.IsolationReason
+    assert session_routing.isolation_reason(DEFAULT_MANAGER_ID) is None
+    assert session_routing.group_isolation(DEFAULT_MANAGER_ID) is session_routing.GroupIsolation.SHARED
     session_routing.set_profile_isolation(True)
-    assert session_routing.routes(DEFAULT_MANAGER_ID) and session_routing.operator_group_sessions(DEFAULT_MANAGER_ID)
-    assert not session_routing.routing_enabled()  # the routing switch itself is unchanged
-    assert not session_routing.routes("some-scenario") and not session_routing.operator_group_sessions("some-scenario")
+    assert session_routing.isolation_reason(DEFAULT_MANAGER_ID) is Reason.PROFILE_ON
+    assert session_routing.group_isolation(DEFAULT_MANAGER_ID) is session_routing.GroupIsolation.ISOLATED
+    assert session_routing.operator_group_sessions(DEFAULT_MANAGER_ID)
+    assert not session_routing.routes(DEFAULT_MANAGER_ID)  # the real routing decision does not move
+    assert not session_routing.routing_enabled()
+    assert session_routing.isolation_reason("some-scenario") is None
+    assert not session_routing.operator_group_sessions("some-scenario")
+
+
+def test_the_isolation_outlives_the_switch_while_main_holds_the_profile(clean_isolation: None) -> None:
+    Reason = session_routing.IsolationReason
+    session_routing.set_profile_isolation(True)
+    session_routing.set_main_holds_profile(True)
+    session_routing.set_profile_isolation(False)
+    assert session_routing.isolation_reason(DEFAULT_MANAGER_ID) is Reason.MAIN_HOLDS_PROFILE
+    assert session_routing.operator_group_sessions(DEFAULT_MANAGER_ID) and not session_routing.routes(DEFAULT_MANAGER_ID)
+    session_routing.set_main_holds_profile(False)
+    assert session_routing.isolation_reason(DEFAULT_MANAGER_ID) is None
+    session_routing.set_routing_enabled(True)  # the routing switch outranks both reasons in the report
+    session_routing.set_profile_isolation(True)
+    assert session_routing.isolation_reason(DEFAULT_MANAGER_ID) is Reason.ROUTING
+
+
+def test_the_held_flag_is_read_at_load(clean_isolation: None) -> None:
+    assert session_routing.PROFILE_HELD_KEY not in (session_routing.PROFILE_KEY, session_routing.ROUTING_KEY)
+    session_routing.apply_stored({session_routing.PROFILE_HELD_KEY: "true"})
+    assert session_routing.main_holds_profile()
+    session_routing.apply_stored({})
+    assert not session_routing.main_holds_profile()
 
 
 def test_the_stored_profile_switch_is_applied_at_load(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -59,7 +91,7 @@ def test_the_stored_profile_switch_is_applied_at_load(monkeypatch: pytest.Monkey
 def test_denied_tools_are_the_stored_content_readers() -> None:
     assert session_visibility.OPERATOR_GROUP_DENIED_TOOLS == frozenset({
         session_search.TOOL_NAME, leads.LEADS_TOOL, *manager_vault.TOOL_NAMES, memory_propose.TOOL_NAME,
-        reminders.LIST})
+        reminders.LIST, "looper_config_export"})
     key = f"group:channel-lark:oc_x~{'a' * 16}"
     assert session_visibility.denied_tools(key, manager_id=DEFAULT_MANAGER_ID) == session_visibility.OPERATOR_GROUP_DENIED_TOOLS
     for other in ("main", "group:channel-lark:oc_x", "client:api:c1", "dm:channel-lark:oc_x"):

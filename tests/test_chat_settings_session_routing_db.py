@@ -16,12 +16,16 @@ from tests.db_support import DSN, run_db
 from tests.test_api_v1_chat_session_controls_db import _api
 from tests.test_chat_settings_ledger_db import _call
 
+NOT_ISOLATED = {"group_turns_isolated": False, "group_isolation_reason": None}
+
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
 
 @pytest.fixture(autouse=True)
 def _off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(session_routing, "_routing_enabled", False)
+    monkeypatch.setattr(session_routing, "_profile_isolation", False)
+    monkeypatch.setattr(session_routing, "_main_holds_profile", False)
     monkeypatch.setattr(session_routing, "_max_resident", session_routing.DEFAULT_MAX_RESIDENT)
 
 
@@ -35,12 +39,15 @@ def test_turning_routing_on_stores_it_applies_it_and_lists_the_bots_without_an_o
             json.dumps({"operator_sender_id": "12345"}))
         async with _api(tmp_path, pool, None) as (call, _):
             status, answer = await call("session_routing.get")
-            assert status == 200 and answer["result"] == {"session_routing_enabled": False, "max_resident": 2}
+            assert status == 200 and answer["result"] == {"session_routing_enabled": False, "max_resident": 2,
+                                                          **NOT_ISOLATED}
             status, answer = await call("session_routing.update", {"session_routing_enabled": True, "max_resident": 3})
             assert status == 200
             result = answer["result"]
             status, answer = await call("session_routing.get")
-            assert status == 200 and answer["result"] == {"session_routing_enabled": True, "max_resident": 3}
+            assert status == 200 and answer["result"] == {"session_routing_enabled": True, "max_resident": 3,
+                                                          "group_turns_isolated": True,
+                                                          "group_isolation_reason": "routing"}
         assert (result["session_routing_enabled"], result["max_resident"]) == (True, 3)
         assert result["missing_operator_ids"] == [
             {"channel_id": "channel-lark", "channel_type": "lark", "name": "Example Lark"}]

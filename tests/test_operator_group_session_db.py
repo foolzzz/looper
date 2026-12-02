@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from looper.agents import operator_identity, operator_profile, session_routing, session_visibility
+from looper.agents import chat_settings, operator_identity, operator_profile, session_routing, session_visibility
 from looper.agents.agent_settings import Access
 from looper.agents.message import MessageEnvelope
 from looper.agents.ops import service as service_module
@@ -74,6 +74,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rig: _Rig, *, prof
     monkeypatch.setattr(service_module, "operator_sender_id", operator_id)  # imported by name: the operator-turn check
     monkeypatch.setattr(session_routing, "_routing_enabled", False)
     monkeypatch.setattr(session_routing, "_profile_isolation", profile, raising=False)  # absent on origin/main
+    monkeypatch.setattr(session_routing, "_main_holds_profile", False, raising=False)
     monkeypatch.setattr(session_routing, "_max_resident", 4)
     if stub_profile:
         monkeypatch.setattr(operator_profile, "resident_text", resident_text)
@@ -163,6 +164,14 @@ def test_operator_group_turn_runs_in_its_own_session_without_profile_or_main(mon
             names = {tool["name"] for tool in turn["tools"]}
             assert "looper_task_create" in names  # full capabilities
             assert not names & session_visibility.OPERATOR_GROUP_DENIED_TOOLS
+        # What the resident process actually received on its first turn (the resume brief included), per session.
+        for chat in (GROUP_A, GROUP_B):
+            received = "\n".join(_operator_group(rig, chat).claude.turns)
+            assert received.strip() and "群里问一句" in received  # positive control: the group's own turn arrived
+            for secret in (PROFILE_MARKER, MAIN_MARKER, HANDOFF_MARKER, operator_profile.HEADING):
+                assert secret not in received, (chat, secret)
+        main_received = "\n".join(rig.main.turns)
+        assert MAIN_MARKER in main_received or PROFILE_MARKER in main_received  # control: the check can see markers
         # Main's profile still reaches main in the operator's own direct chat.
         await rig.reply(await _published(rig, _person(_lark("私聊问一句", DM_CHAT, OPEN_ID, group=False))))
         assert captured.turns[-1]["key"] == "main" and PROFILE_MARKER in _everything(captured.turns[-1], rig.main)
@@ -359,17 +368,39 @@ def test_the_operators_direct_and_dashboard_turns_keep_every_tool_and_the_group_
     _run(test, monkeypatch, tmp_path)
 
 
-def test_other_senders_direct_chat_has_a_session_of_its_own_without_shell_or_tools(monkeypatch: pytest.MonkeyPatch,
-                                                                                    tmp_path: Path) -> None:
+def test_other_senders_direct_chat_stays_in_main_while_only_the_profile_is_on(monkeypatch: pytest.MonkeyPatch,
+                                                                           tmp_path: Path) -> None:
+    """Other senders' direct chats get a session of their own only with the routing switch (as before the profile)."""
     async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        assert not session_routing.routes("manager") and not session_routing.routing_enabled()
         await rig.reply(await _published(rig, _person(_lark("你好", "oc_synthetic_dm_other", OTHER, group=False))))
         turn = captured.turns[-1]
-        assert turn["key"] == f"dm:{LARK.agent_id}:oc_synthetic_dm_other" and turn["scope"] is None and not rig.main.turns
-        assert turn["prepared"].launch.access is Access.PLATFORM_TOOLS  # no shell
-        assert turn["tools"] == []  # no tools while manager.session_tools.enabled is off
-        assert session_visibility.for_session(turn["key"], manager_id="manager") is session_visibility.NON_MAIN_ALLOWLIST
+        assert turn["key"] == "main" and rig.main.turns and list(rig.manager._sessions) == ["main"]
         text = _everything(turn, rig.main)
-        assert PROFILE_MARKER not in text and operator_profile.HEADING not in text
+        assert PROFILE_MARKER not in text and operator_profile.HEADING not in text  # main's persona scope omits it
+        # Positive control: with the routing switch on the same message does get its own session.
+        monkeypatch.setattr(session_routing, "_routing_enabled", True)
+        await rig.reply(await _published(rig, _person(_lark("再问", "oc_synthetic_dm_other", OTHER, group=False))))
+        assert captured.turns[-1]["key"] == f"dm:{LARK.agent_id}:oc_synthetic_dm_other"
+
+    _run(test, monkeypatch, tmp_path)
+
+
+def test_the_profile_does_not_turn_on_the_routing_only_behaviours(monkeypatch: pytest.MonkeyPatch,
+                                                                  tmp_path: Path) -> None:
+    """Call-binding enforcement and the cross-chat merge rule follow the routing switch alone."""
+    from looper.agents import mid_turn_input
+
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        assert session_routing.group_isolation("manager") is session_routing.GroupIsolation.ISOLATED
+        assert not session_routing.routes("manager")
+        assert ops.binding_report()["enforced"] is False
+        import inspect
+
+        source = inspect.getsource(mid_turn_input)
+        assert "not session_routing.routes(self.agent.agent_id) and self._chat(envelope)" in source
+        monkeypatch.setattr(session_routing, "_routing_enabled", True)  # positive control: the real switch moves them
+        assert ops.binding_report()["enforced"] is True
 
     _run(test, monkeypatch, tmp_path)
 
@@ -469,5 +500,94 @@ def test_main_is_admitted_while_group_sessions_are_busy_and_a_busy_operator_grou
             held.claude.release.set()
         await rig.reply(first)
         await rig.reply(second)
+
+    _run(test, monkeypatch, tmp_path)
+
+
+# --- turning the profile off must not put group turns back into a main session that holds it ---
+
+def test_group_turns_stay_out_of_main_after_the_profile_goes_off_until_main_starts_a_new_session(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        await rig.reply(await _published(rig, _web(f"私下告诉你：{MAIN_MARKER}")))
+        assert PROFILE_MARKER in _everything(captured.turns[-1], rig.main)  # the profile entered main's input
+        assert session_routing.main_holds_profile()
+        assert (await system_settings.get_settings([session_routing.PROFILE_HELD_KEY])) \
+            == {session_routing.PROFILE_HELD_KEY: "true"}  # stored, so a restart keeps it
+        await operator_profile.update_enabled(False)
+        monkeypatch.setattr(rig.manager, "_profile_enabled", False)
+        assert session_routing.isolation_reason("manager") is session_routing.IsolationReason.MAIN_HOLDS_PROFILE
+        before = len(rig.main.turns)
+        for chat, sender in ((GROUP_A, OPEN_ID), (GROUP_B, OTHER)):
+            await rig.reply(await _published(rig, _group(rig, "群里问一句", chat, sender)))
+            assert captured.turns[-1]["key"].startswith(f"group:{LARK.agent_id}:{chat}")
+        assert len(rig.main.turns) == before  # profile off, and still no group turn in the session that holds it
+        # The service restarts: the stored flag is applied again.
+        monkeypatch.setattr(session_routing, "_main_holds_profile", False)
+        await chat_settings.load()
+        assert session_routing.main_holds_profile()
+        # Main starts a new session: group turns rejoin main.
+        await rig.reply(await _published(rig, _web("/new")))
+        assert not session_routing.main_holds_profile()
+        assert (await system_settings.get_settings([session_routing.PROFILE_HELD_KEY])) == {}
+        assert session_routing.group_isolation("manager") is session_routing.GroupIsolation.SHARED
+        before = len(rig.main.turns)
+        await rig.reply(await _published(rig, _group(rig, "群里再问一句", GROUP_A, OPEN_ID)))
+        assert len(rig.main.turns) == before + 1 and captured.turns[-1]["key"] == "main"
+        assert PROFILE_MARKER not in _everything(captured.turns[-1], rig.main)
+
+    _run(test, monkeypatch, tmp_path)
+
+
+def test_a_new_main_session_with_the_profile_still_on_is_flagged_again(monkeypatch: pytest.MonkeyPatch,
+                                                                       tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        await rig.reply(await _published(rig, _web("你好")))
+        assert session_routing.main_holds_profile()
+        await rig.reply(await _published(rig, _web("/new")))
+        assert not session_routing.main_holds_profile()
+        await rig.reply(await _published(rig, _web("新会话里问一句")))
+        assert PROFILE_MARKER in _everything(captured.turns[-1], rig.main) and session_routing.main_holds_profile()
+
+    _run(test, monkeypatch, tmp_path)
+
+
+def test_the_profile_is_not_injected_when_the_flag_cannot_be_stored(monkeypatch: pytest.MonkeyPatch,
+                                                                    tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        events: list[str] = []
+
+        async def failing() -> None:
+            events.append("flag")
+            raise RuntimeError("database unavailable")
+
+        monkeypatch.setattr(operator_profile, "mark_main_holds", failing)
+        await rig.reply(await _published(rig, _web("你好")))
+        assert events == ["flag"]  # the flag is tried first
+        text = _everything(captured.turns[-1], rig.main)
+        assert PROFILE_MARKER not in text and operator_profile.HEADING not in text
+        assert not session_routing.main_holds_profile()
+
+    _run(test, monkeypatch, tmp_path)
+
+
+def test_the_flag_is_written_before_the_profile_is_injected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        order: list[str] = []
+        real = operator_profile.mark_main_holds
+
+        async def marking() -> None:
+            order.append("flag")
+            await real()
+            order.append("flag stored")
+
+        async def resident_text() -> str:
+            order.append("text")
+            return PROFILE_MARKER
+
+        monkeypatch.setattr(operator_profile, "mark_main_holds", marking)
+        monkeypatch.setattr(operator_profile, "resident_text", resident_text)
+        await rig.reply(await _published(rig, _web("你好")))
+        assert order[:3] == ["text", "flag", "flag stored"] and PROFILE_MARKER in _everything(captured.turns[-1], rig.main)
 
     _run(test, monkeypatch, tmp_path)
