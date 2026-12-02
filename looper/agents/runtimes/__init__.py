@@ -525,6 +525,9 @@ class RuntimeAdapter(ABC):
     supported_models: ClassVar[frozenset[str] | None] = None
     # None uses the registry's shared effort levels; a tuple is this adapter's exact choices.
     effort_levels: ClassVar[tuple[str, ...] | None] = None
+    # Loads the local DSH plugins an Agent Profile's engine options name (``engine_options``): only the DSH runtime,
+    # and only on its sdk entry.
+    supports_plugins: ClassVar[bool] = False
     isolation_id: ClassVar[str]  # names its isolation flags in each run's record
     # The environment variables its provider binding owns: a provider's own variables (``ProviderSpec.env``)
     # cannot set them.
@@ -811,6 +814,13 @@ class RuntimeAdapter(ABC):
     def instruction_files(self, cwd: str | Path) -> tuple[InstructionFile, ...]:
         """Which of its project's own instruction files (``CLAUDE.md``, ``AGENTS.md``) a run in ``cwd`` is given,
         and how (``instructions``)."""
+
+    def given_instructions(self, cwd: str | Path, command: Sequence[str]) -> list[dict[str, Any]]:
+        """What the record of a run of ``command`` in ``cwd`` says of the project's instruction files
+        (``instructions.record``): those that run is given."""
+        from .instructions import record
+
+        return record(self.instruction_files(cwd), cwd)
 
     # --- The record ---
 

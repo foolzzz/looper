@@ -60,6 +60,11 @@ def mask_secrets(text: str) -> str:
     return _SECRETS.sub("***", text)
 
 
+def secret_spans(text: str) -> list[tuple[int, int]]:
+    """Where ``text`` holds what ``mask_secrets`` masks."""
+    return [found.span() for found in _SECRETS.finditer(text)]
+
+
 _PATHS = re.compile(
     # any absolute path of two or more segments, whatever its root and case; a home path; a Windows drive or
     # network path

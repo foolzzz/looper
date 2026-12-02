@@ -36,7 +36,8 @@ _MAX_RESIDENT = {"type": "integer", "minimum": chat_settings.session_routing.MAX
                  "maximum": chat_settings.session_routing.MAX_RESIDENT_RANGE[1]}
 CHAT_SETTINGS = _object({"stop_enabled": _BOOL, "completion_turns": COMPLETION_TURNS, "research_order": _BOOL,
                          "ledger_enabled": _BOOL})
-SESSION_ROUTING = _object({"session_routing_enabled": _BOOL, "max_resident": _MAX_RESIDENT})
+SESSION_ROUTING = _object({"session_routing_enabled": _BOOL, "max_resident": _MAX_RESIDENT,
+                          "group_turns_isolated": _BOOL, "group_isolation_reason": _NULL_STR})
 SESSION_ROUTING_UPDATED = _object({**SESSION_ROUTING["properties"], "missing_operator_ids": _array(_MISSING_BOT)},
                                   required=SESSION_ROUTING["required"])
 CHAT_SETTINGS_UPDATED = _object({**CHAT_SETTINGS["properties"], "missing_operator_ids": _array(_MISSING_BOT)},
@@ -159,7 +160,8 @@ async def impact(server, operation, arguments, principal, headers):
         else:
             changes.append(f"Set manager.session_routing.enabled to false"
                            f"{' (built-in default)' if value is None else ''}? New messages go to the main session "
-                           "again; replies under way finish, and the other sessions stop once idle.")
+                           "again; replies under way finish, and the other sessions stop once idle."
+                           + _isolation_tail())
     if "max_resident" in values:
         value = values["max_resident"]
         count = chat_settings.session_routing.DEFAULT_MAX_RESIDENT if value is None else value
@@ -167,6 +169,21 @@ async def impact(server, operation, arguments, principal, headers):
                        "At most this many sessions keep a process running; an idle one beyond it is stopped and "
                        "resumes on its next message.")
     return " ".join(changes)
+
+
+def _isolation_tail() -> str:
+    """What switching routing off does not undo: group turns stay out of main while the operator profile keeps them
+    there (the switch says 'back to main' only when that is true)."""
+    from ..managers_api import DEFAULT_MANAGER_ID
+
+    reason = chat_settings.session_routing.profile_reason(DEFAULT_MANAGER_ID)
+    if reason is chat_settings.session_routing.IsolationReason.PROFILE_ON:
+        return (" Group turns do not go back to main: the operator profile is on, so they stay in sessions of their "
+                "own (each group's own session, never main).")
+    if reason is chat_settings.session_routing.IsolationReason.MAIN_HOLDS_PROFILE:
+        return (" Group turns do not go back to main: main's current session still holds the operator profile. "
+                "They return after main starts a new session (/new).")
+    return ""
 
 
 def _check_operator(values, principal):

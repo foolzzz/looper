@@ -50,7 +50,7 @@ def classify_arrival(running_origin: TurnOrigin | None, can_interrupt: bool, mid
 
 
 def prepare_background(session: ManagerSession, token: TurnToken) -> None:
-    """Request an after-init process checkpoint only for enabled background turns."""
+    """Track an enabled background turn's process boundary so a control stop can clean its children."""
     from . import lanes_settings
 
     if lanes_settings.enabled() and token.ops_turn is not None \

@@ -141,7 +141,7 @@ looper mcp-server（子进程，薄客户端）
 | `looper_schedules` | 列出、查看（含最近的运行）、启用、停用、删除（looper #160）；新建（停用）、修改、立即运行（第 7.1 节） | 列出、查看 read；write；启用、立即运行、删除、提高或取消花费上限的修改 high | T3 |
 | `looper_config_export` | 把配置导出成文件，放在 Looper 自己的目录里，不含密钥（第 7.1 节） | read | T3 |
 
-提高花费上限（项目的单任务上限、定时任务的每日上限）一律算 high。T2 里还有：`looper_settings` 改并发上限（Worker、Reviewer 角色层，即每个任务的默认值；2026-10-17 起项目和项目里的角色没有并发上限）、提高或取消每次运行的花费上限（按各层解析后、该层任一角色的运行会拿到更高的上限或没有上限）算 high。一个工具里只列出、查看的动作（`list`、`get`、`view`）算 read，自主轮里也能调用。任何工具都不接受名字像密钥的参数（key、token、secret、password、credential），返回 `forbidden` 并说明去界面填。
+提高花费上限（项目的单任务上限、定时任务的每日上限）一律算 high。T2 里还有：`looper_settings` 改并发上限（Worker、Reviewer 角色层，即每个任务的默认值；2026-10-17 起项目和项目里的角色没有并发上限）、提高或取消每次运行的花费上限（按各层解析后、该层任一角色的运行会拿到更高的上限或没有上限）算 high。任意层环境变量的新增、修改、删除也算 high（代码里免确认的变量名单目前为空）：只有主人能发起，其他人（含 API 客户端）直接 `forbidden`；主人用自己的令牌调 `/api/v1` 是直接写入，不变。确认说明列出变量名、所在层、新值长度；名字以 `_URL`、`_URI`、`_HOST`、`_ENDPOINT`、`_API_BASE`、`_PROXY` 结尾的变量，值能严格解析成地址时另显示协议、主机和端口（用户信息、路径、查询、片段不显示；解析不了就只说写法不常规），其他变量的值一概不显示；确认时在写入的同一事务里锁行比对，该层的环境变量与确认说明所依据的不一致则 `conflict`、什么都不写。一个工具里只列出、查看的动作（`list`、`get`、`view`）算 read，自主轮里也能调用。任何工具都不接受名字像密钥的参数（key、token、secret、password、credential），返回 `forbidden` 并说明去界面填。这一轮的上下文里有外部内容时，改项目背景、Agent Profile 的 `custom_prompt`、各层的 `harness_prompt` 和 `boundaries` 也要先经用户确认（[架构文档](../agent-system.md#prompt-texts-after-outside-content)）。
 
 ### 7.1 T3：定时任务的新建、修改、立即运行和配置导出
 

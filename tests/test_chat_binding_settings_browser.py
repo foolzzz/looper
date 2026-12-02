@@ -119,6 +119,8 @@ def test_real_settings_restart_and_encoded_history_keep_stored_owner(tmp_path, d
                     try:
                         page = context.new_page()
                         page.set_default_timeout(10000)
+                        from tests.dashboard_sign_in import sign_in_playwright
+                        sign_in_playwright(page, api.base_url, api.token)
                         _settings_roundtrip(page, api.base_url)
                         result = api.post("/api/v1/channel_chats/list", {"channel_id": CHANNEL})["result"]
                         assert result["bound_chats_only"] is True
@@ -131,6 +133,8 @@ def test_real_settings_restart_and_encoded_history_keep_stored_owner(tmp_path, d
                     try:
                         page = context.new_page()
                         page.set_default_timeout(10000)
+                        from tests.dashboard_sign_in import sign_in_playwright
+                        sign_in_playwright(page, api.base_url, api.token)
                         page.goto(f"{api.base_url}/#settings/channels")
                         expect(bindings(page).get_by_label("Bind Synthetic room to", exact=True)).to_have_value("manager")
                         expect(bindings(page).get_by_role("switch", name="Only bound chats", exact=True)).to_have_attribute(

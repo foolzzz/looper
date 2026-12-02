@@ -174,13 +174,13 @@ async def run(planner: Any, plan: Any, ended: str) -> None:
             return
         entries = [JournalEntry.from_row(row) for row in await db_journal.list_entries(planner._task_id)]
         if not entries:
-            await planner._activity("phase", "No memory closeout: the task journal is empty")
+            await planner._activity("phase", "No memory closeout: the task journal is empty", category=activity.ActivityCategory.PROGRESS)
             return
         cap = await planner._cap_reached()
         if cap is not None:
             await planner._activity(
                 "error", f"Warning: no memory closeout: the task has spent its "
-                         f"${format_usd(cap)} cap (task_budget_usd)"[:500])
+                         f"${format_usd(cap)} cap (task_budget_usd)"[:500], category=activity.ActivityCategory.PROGRESS)
             return
         # One fence around the whole log. Per-entry fencing would leave Worker steps outside it.
         lines, ids = journal.numbered_lessons_journal(entries)
@@ -198,7 +198,7 @@ async def run(planner: Any, plan: Any, ended: str) -> None:
                     TurnKind.MEMORY, memory_message(ended, lines, kinds),
                     lambda text: parse_memory(text, ids, kinds))
             except PlannerTurnError as exc:
-                await planner._activity("error", f"Warning: the Planner's memory closeout failed: {exc}"[:500])
+                await planner._activity("error", f"Warning: the Planner's memory closeout failed: {exc}"[:500], category=activity.ActivityCategory.PROGRESS)
                 return
         finally:
             if mark_read_only is not None and planner._token is not None:
@@ -216,13 +216,13 @@ async def run(planner: Any, plan: Any, ended: str) -> None:
                 proposed.append(model.format_id(created))
             except db_memory.MemoryRefused as exc:
                 dropped[exc.code] += 1
-        await planner._activity("phase", _closeout_line(proposed, reply.note, dropped)[:500])
+        await planner._activity("phase", _closeout_line(proposed, reply.note, dropped)[:500], category=activity.ActivityCategory.PROGRESS)
     except TurnBlocked:
         raise
     except Exception as exc:
         logger.warning("planner memory closeout failed", exc_info=True)
         try:
-            await planner._activity("error", f"Warning: the Planner's memory closeout failed: {exc}"[:500])
+            await planner._activity("error", f"Warning: the Planner's memory closeout failed: {exc}"[:500], category=activity.ActivityCategory.PROGRESS)
         except Exception:
             logger.warning("planner memory closeout could not record its warning", exc_info=True)
 
@@ -251,6 +251,6 @@ async def note_written(conn: Any, row: Mapping[str, Any], commit: str) -> None:
             "JOIN task_journal j ON j.id = s.journal_id WHERE s.candidate_id = $1", row["id"])
         for task in tasks:
             await activity.insert_activity(
-                task_id=task["task_id"], worker="memory", kind="phase", summary=summary, pool=conn)
+                task_id=task["task_id"], worker="memory", kind="phase", category=activity.ActivityCategory.PROGRESS, summary=summary, pool=conn)
     except Exception:
         logger.warning("could not record a memory write on its task", exc_info=True)

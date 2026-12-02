@@ -5295,6 +5295,12 @@ export interface VaultSettings {
   worktree_root?: string | null;
   git: boolean;
   problem: string | null;
+  /** Present for the obs-srv backend. The token itself is never returned, only whether one is configured. */
+  backend?: "obs-srv";
+  obs_srv_url?: string | null;
+  token_configured?: boolean;
+  obs_srv_token_file?: string | null;
+  obs_srv_vault?: string | null;
 }
 
 export async function fetchVaultSettings(): Promise<VaultSettings> {
@@ -5304,7 +5310,13 @@ export async function fetchVaultSettings(): Promise<VaultSettings> {
 }
 
 export async function updateVaultSettings(body: {
-  path: string | null;
+  path?: string | null;
+  backend?: "files" | "obs-srv";
+  obs_srv_url?: string;
+  /** Write-only: sent to set or replace the token, omitted to keep the stored one. */
+  obs_srv_token?: string;
+  obs_srv_token_file?: string;
+  obs_srv_vault?: string | null;
   writable?: string[];
   rules_file?: string | null;
   profile_source?: string;
@@ -5316,14 +5328,21 @@ export async function updateVaultSettings(body: {
   return result;
 }
 
-export async function fetchResidentProfileSettings(): Promise<{ enabled: boolean }> {
-  const result = await callV1<{ enabled: boolean }>("/api/v1/profile_settings/get", {});
+export interface ResidentProfileSettings {
+  enabled: boolean;
+  /** Group turns run outside the main session: the profile is on, or main's session still holds it. */
+  group_turns_isolated: boolean;
+  group_isolation_reason: "routing" | "profile_on" | "main_holds_profile" | null;
+}
+
+export async function fetchResidentProfileSettings(): Promise<ResidentProfileSettings> {
+  const result = await callV1<ResidentProfileSettings>("/api/v1/profile_settings/get", {});
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
 
-export async function updateResidentProfileSettings(enabled: boolean): Promise<{ enabled: boolean }> {
-  const result = await callV1<{ enabled: boolean }>("/api/v1/profile_settings/update", { enabled });
+export async function updateResidentProfileSettings(enabled: boolean): Promise<ResidentProfileSettings> {
+  const result = await callV1<ResidentProfileSettings>("/api/v1/profile_settings/update", { enabled });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }

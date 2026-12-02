@@ -132,6 +132,53 @@ describe("Knowledge vault settings", () => {
     expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("knowledge_vault"))).toHaveLength(2);
   });
 
+  const OBS: VaultSettings = {
+    configured: true, backend: "obs-srv", obs_srv_url: "http://obs.local:9000", token_configured: true,
+    obs_srv_token_file: null, obs_srv_vault: "work", path: null, writable: ["codex-mem"], rules_file: null,
+    profile_source: "关于我.md", git: false, problem: null,
+  };
+
+  it("selects obs-srv, sends the typed token once and never shows it back", async () => {
+    await render();
+    await act(async () => {
+      const select = container.querySelector("select")!;
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(select, "obs-srv");
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await edit("obs-srv URL", " http://obs.local:9000 ");
+    await edit("obs-srv token", "tok-123");
+    await edit("obs-srv vault", "work");
+    expect((field("obs-srv token") as HTMLInputElement).type).toBe("password");
+    put = async () => Response.json({ status: "ok", result: OBS });
+    await submit();
+    expect(JSON.parse(String(sent().body))).toEqual({
+      backend: "obs-srv", obs_srv_url: "http://obs.local:9000", obs_srv_vault: "work", obs_srv_token: "tok-123",
+      writable: [], rules_file: null });
+    expect(field("obs-srv token").value).toBe("");
+    expect(container.innerHTML).not.toContain("tok-123");
+    expect(container.textContent).toContain("A token is configured.");
+  });
+
+  it("keeps the stored token when the form is saved without a new one", async () => {
+    settings = { ...OBS };
+    await render();
+    expect(field("obs-srv URL").value).toBe("http://obs.local:9000");
+    expect(field("obs-srv vault").value).toBe("work");
+    await edit("obs-srv vault", "");
+    await submit();
+    expect(JSON.parse(String(sent().body))).toEqual({
+      backend: "obs-srv", obs_srv_url: "http://obs.local:9000", obs_srv_vault: null, writable: ["codex-mem"],
+      rules_file: null });
+  });
+
+  it("sends the token file when that is what is filled in", async () => {
+    settings = { ...OBS, obs_srv_token_file: "/etc/obs/token" };
+    await render();
+    await submit();
+    expect(JSON.parse(String(sent().body))).toMatchObject({ obs_srv_token_file: "/etc/obs/token" });
+    expect(JSON.parse(String(sent().body))).not.toHaveProperty("obs_srv_token");
+  });
+
   it("saves parsed folders and empty rules, then uses the returned form values", async () => {
     await render();
     await edit("Vault folder", " /srv/notes/ ");

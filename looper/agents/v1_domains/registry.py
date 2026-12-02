@@ -96,10 +96,15 @@ PROFILE_MODEL = _object({name: MODEL["properties"][name]
                          for name in ("model_id", "name", "protocol", "provider_id")}, closed=True)
 PROFILE_PROVIDER = _object({name: PROVIDER["properties"][name]
                             for name in ("provider_id", "name", "vendor_type", "auth", "enabled")}, closed=True)
+PLUGIN_VIEW = _object({"id": _STR, "name": _STR, "version": _STR, "fingerprint": _STR, "config_sha256": _STR},
+                      closed=True)
+# What a read shows of a profile's engine options: plugin names, versions and short fingerprints, never the config.
+ENGINE_OPTIONS_VIEW = _object({"dsh_plugins": _array(PLUGIN_VIEW), "unreadable": _STR}, ["dsh_plugins"], closed=True)
 AGENT_PROFILE = _object({
     "profile_id": _STR, "name": _STR, "model_id": _STR, "model": PROFILE_MODEL,
     "model_path": {"type": "string", "enum": ["direct", "translated"]},
     "effort": _NULL_STR, "agent_teams": _BOOL, "web_search": _BOOL, "custom_prompt": _STR, "fallback_profile_id": _NULL_STR,
+    "engine_options": ENGINE_OPTIONS_VIEW,
     "runtime_id": _STR, "runtime_name": _STR, "runtime_type": _STR,
     "provider_id": _STR, "provider_name": _STR, "provider": PROFILE_PROVIDER,
     "builtin": _BOOL, "roles": _array(ROLE), "used_by": PROFILE_USED_BY,

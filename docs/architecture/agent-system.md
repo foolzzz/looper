@@ -165,6 +165,11 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     shell or file tools, no installed library), its own working, home and Claude configuration directories, and
     Settings' Agent Profile (not the operator's `/profile` choice). A runtime without the platform-tools-only mode
     refuses the turn with the usual message, like a routed group.
+  - Creating a task: the client relays a person, so `CLIENT_CONTRACT` has the Manager create a task only when the
+    client's message says that person agreed to submit it, as the looper skill tells the client to write. A message
+    that only asks for the task gets the task restated and one short question asking the client to confirm it with
+    the user; the task is created after the answer. When the message already says the user agreed, the task is
+    created at once, without a second question.
   - The resume brief of a new client session lists the recent text of that client's own conversations only;
     main's brief leaves every client's conversation out (`db.chat.recent_conversations` with and without
     `client_id`). A task's completion notice for a client's thread is not told in any Manager session
@@ -203,6 +208,43 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     dashboard and generated CLI use these operations; `chat_settings` keeps
     only reply stopping, completion turns, research order and the ledger.
     Lark and Telegram need no new configuration command.
+  - Group turns of the default Manager never run in a main session that holds the operator
+    profile (`session_routing.group_isolation`). That is so while the profile is on
+    (`manager.profile.enabled`) and, after it goes off, while main's current session still holds
+    it: the flag `manager.profile.main_session_holds` is stored before the profile first enters
+    main's input (if it cannot be stored, the profile is not injected), survives a restart, and is
+    cleared only when main starts a new session with `/new`. Once the profile has been on, group
+    turns return to main only when the profile is off AND main has started a new session. The flag
+    is stored in the same write as the switch when it goes on, and at startup when the switch is
+    stored on and the flag row is missing (an instance upgraded with the profile on). If that
+    startup write fails, the flag stays in memory and the next main turn that injects the profile stores it;
+    turning the switch off first stores the missing row in the same write as the switch (a failed write refuses
+    the change and leaves the switch, the row and memory as they were), so a restart cannot lose the flag. A new
+    main session with the profile still on is injected and flagged again. An instance whose switch
+    was already off at upgrade is not backfilled: if the profile was turned on before this version
+    and off again before upgrading, main's current session may carry the profile without a flag,
+    and group turns still go to it until `/new`. With the profile off and no flag, the routing
+    status shows the plain routing state. The routing
+    status and the profile view show `group_turns_isolated` and its reason (`routing`,
+    `profile_on`, `main_holds_profile`).
+    Group isolation alone is not routing: `session_routing.routes` stays the real routing switch
+    (and a scenario Manager's definition), and ops call-binding enforcement, the cross-chat merge
+    rule of mid-turn input and other senders' direct chats getting sessions of their own follow
+    only it. Under isolation alone those direct chats stay in main as before. What follows
+    isolation: the session key of group turns (`_user_key`, `completion_key`), the router being the
+    front door (`SessionRouter._fronts`: queueing, worker lifetime, idle sweep), resident admission,
+    group completion dispatch, the session-search gate and the startup reclaim of session
+    directories. The operator's own group turn
+    (`operator_identity.group_sender`: a person on a bot channel whose sender id
+    equals the bot's `operator_sender_id`) runs in an operator group session of
+    that chat: a full-capability scoped session (`OPERATOR_GROUP_INPUTS`,
+    `OPERATOR_GROUP_CONTRACT`) that holds only that chat, with no profile, persona,
+    handoff or main history, and without the tools that return stored content
+    (`session_visibility.OPERATOR_GROUP_DENIED_TOOLS`, including `looper_config_export`). Any other
+    sender's group turn, and group completions, run in the routed group session. A shell in the
+    operator group session can still read what main's shell can (the profile's
+    source note, main's transcripts, the Looper database and the runtime root's Looper API and
+    MCP credential files); closing that is the default-Manager sandbox's read-deny list.
   - A scenario Manager's independent `managers.session_routing` setting is
     `off` by default, `per_chat` or `scoped` (stored but not yet selectable through the operation). The operator-only
     `scenario_session_routing.get` operation takes `{"manager_id": "manager-example"}`;
@@ -431,9 +473,13 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   callback and the worker claim a typed queue state atomically. The completion's
   running token is registered before loading task facts, so arrivals can interrupt
   preparation too. Control interrupts clean children first observed after the turn's
-  `system/init` checkpoint, preserving tools initialized by a cold resident;
-  uncertain process ownership or a missing checkpoint falls
-  back to killing the resident and resuming the session on the next turn.
+  process checkpoint. A resident that has already emitted `system/init` snapshots
+  before the prompt is written, and that snapshot is used when the turn ends
+  without one from init. A cold start still snapshots at `system/init`, including
+  when the turn is already stopping, so tools started during startup stay with the
+  resident; that init snapshot is the boundary when it exists. Uncertain process
+  ownership or a missing checkpoint falls back to killing the resident and
+  resuming the session on the next turn.
   The operator-only `manager_lanes.get/update` operations and generated
   `loopercli manager-lanes get/update` commands manage the switch. Update is high
   risk and requires confirmation; null restores off. Configuration export/import
@@ -561,7 +607,9 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   runtime declaring `MID_TURN_INPUT` and a resident implementing the native input interface (currently the
   non-hosted Claude Code resident). Both inputs must resolve to the operator; other sessions, API clients,
   commands, gate/intent replies, attachments, quotes and chats with pending confirmations retain their queue
-  path. With routing off, merging also requires the same chat. Earlier queued messages keep their order.
+  path. With routing off, merging also requires the same chat: a message from any other chat is not merged, it
+  queues behind the running turn and gets its own reply. A merged message from the same chat is answered by
+  the one combined reply. Earlier queued messages keep their order.
   A typed input phase closes admission when top-level model generation begins, an addition is folded,
   or a top-level tool result arrives, before event callbacks; the next assistant tool call reopens the
   tool-wait window. Subagent generation does not close that window.
@@ -573,6 +621,11 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   protocol supports UUID ownership, an unconfirmed addition reserves its next native turn and buffers
   output only through that native turn's own top-level result. Its queued caller claims it by message id
   without writing stdin again or restarting the resident, even when other queued work runs before claim.
+  The moment the resident takes an addition as input (its write is confirmed, or its native turn begins), the
+  bus journal records on the stored message the turn it was consumed into (`consumed_into_turn`); a restart
+  does not replay such a message, so it is answered once and its tools run once. A message not yet consumed is
+  still replayed. A reserved addition that is stopped while an earlier completion waits for it ends with the
+  usual stopped reply (a stop is logged by type at INFO, not as an error); the completion falls back as before.
   With account admission enabled, the native reservation retains its session's existing slot until claim,
   completion or withdrawal; claiming it transfers that slot instead of acquiring a second one.
   Its run records the injected input actually
@@ -593,6 +646,69 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   its retry even if the switch has since been turned off. Off, prompt/system text, tools, command and process
   signature retain their main-baseline bytes, and later messages remain separate turns. Dashboard controls and
   config-transfer support are not part of this change; operator API/CLI configuration is available now.
+- **The default Manager's shell sandbox** (`manager_shell_sandbox.py`, `manager.shell_sandbox.enabled`, default
+  off): an optional sandbox for the default Manager's shell, set by the operator-only operations
+  `manager_shell_sandbox.get/update` (`enabled`; `allowed_domains`, default `["*"]`; null restores a default). It
+  covers the default Manager's own session on Claude Code. Its other chats' sessions have no shell; other Managers,
+  Workers and Planners are unchanged. A Profile on another runtime is refused while it is on (`runtime_unsupported`).
+  The boundary and its readback are the task Manager direct session's (`task_manager_sandbox.ShellSandbox`,
+  `task_manager_readback.compare_shell`), with these values:
+  - sandbox on, `failIfUnavailable`, no unsandboxed commands, no local binding, no excluded commands, no extra
+    writable path;
+  - `denyRead`: `read_deny_paths()` and where `loopercli` looks for its client file (`loopercli.client_file`);
+  - `deniedDomains`: the published server port under every spelling of this machine and the bound host; a denied
+    domain wins over an allowed one, `*` included. Direct loopback connections are blocked by the sandbox, so other
+    local services are reachable only through its proxy;
+  - `--setting-sources ""` (project hooks and settings do not load; the outbound review's hook in `--settings` still
+    runs, which `disableAllHooks` would have turned off). Looper reads `CLAUDE.md`, `CLAUDE.local.md` and
+    `AGENTS.md` at the root of the working directory into the system prompt, fenced as untrusted;
+  - `--permission-mode acceptEdits --permission-prompts none` with sandboxed Bash allowed; allow rules for `Read`,
+    `Skill`, `WebFetch`, `WebSearch` and the launch's MCP servers; deny rules for reading and editing the protected
+    paths, and for editing `.claude/**` in the working directory, shell start-up files and Claude Code's settings;
+  - **The boundary is a precondition, enforced in code** (`manager_shell_sandbox.isolation_problem`): a turn runs
+    sandboxed only when the Manager's working directory is isolated. It must not be, nor hold, anything the running
+    service loads or serves from disk (`service_roots()`: the checkout above the Looper package, the package, the
+    interpreter's environment prefix and the static directory the server serves, each as a real path), nor be or hold
+    the runtime root, and it must have no `.git` and no `.venv` of its own. Otherwise the turn is refused with
+    `work_dir_not_isolated` and the failed condition (`inside_service`, `inside_runtime_root`, `has_git`,
+    `has_venv`); there is no fallback to a deny list. `manager_shell_sandbox.get` also returns
+    `work_dir_isolated` and, when it is false, `work_dir_problem`. With the precondition holding, the writable
+    scope is the working directory, and the only things denied inside it are what each runtime loads by itself as
+    instructions or configuration, the closed table `task_manager_sandbox.AUTO_LOAD_TABLE` (one row per runtime
+    adapter; names at the root and, for every row, in subdirectories):
+    Claude Code `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, `.claude/`; Codex `AGENTS.override.md`,
+    `AGENTS.md`, `CLAUDE.md`, `.codex/`; omp `AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `.omp/`; Grok `Agents.md`,
+    `Claude.md`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENT.md`, `AGENTS.md`, `.mcp.json`, `.grok/`; Cursor Agent
+    `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, `.mcp.json`, `.cursor/`; pi `AGENTS.md`, `CLAUDE.md`, `.pi/`; dsh
+    `AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `.dsh/`; coco `AGENTS.md`, `CLAUDE.md`, `.coco/`; acp `AGENTS.md`,
+    `CLAUDE.md` (the rows for pi, dsh, coco and acp follow the common convention and are not verified against a CLI).
+    A later start of any of these runtimes without this sandbox in that directory therefore loads only what the
+    operator wrote;
+  - second layer, defence in depth and not a complete list: writes also refused to the Write/Edit tools and to
+    sandboxed commands for the running service's environment (`sys.prefix`) and Looper package directory, resolved
+    from the running interpreter, and for the `.git` parts and shared write roots the direct session also pins
+    (`git_deny_write`, `shared_write_roots`) of the working directory's repository and of the checkout the service
+    runs from. These only matter if the precondition were not enforced; they do not make a non-isolated directory
+    safe, and nothing may be added to them: a new kind of writable thing the service loads is covered by the
+    precondition, not by a longer list. Because the precondition holds, a sandboxed `git commit` in the service
+    checkout and the upgrade's use of a working-tree `uv.lock` there cannot happen from the sandbox. Moving the
+    Manager's working directory out of the checkout ships first; the switch is turned on only after that;
+  - other local CLIs' login material in the home directory is readable by a sandboxed command unless it is on the
+    read deny list; whether to list more of it is a pending operator choice and this switch does not decide it.
+
+  Before every user turn Looper reads the effective settings, sandbox, permission rules and hooks back (and the
+  permission mode at a launch or resume). A mismatch, an unanswered request, a launch that cannot be built or a
+  machine that cannot run the sandbox refuses the turn: the process is killed, the message is not written, the reply
+  names the failed check and a typed reason (`manager_shell_sandbox.RefusalReason`: `sandbox_unavailable`,
+  `launch_not_built`, `settings_mismatch`, `readback_unanswered`, `runtime_unsupported`, `work_dir_not_isolated`), the turn's record and the chat's status line start
+  with `shell_sandbox/<reason>`, and the log has the detail. There is no unsandboxed fallback. A change takes effect from the next message; turns the CLI starts on its
+  own between messages run in the process as it was started. Verified on macOS only, by the opt-in
+  `tests/test_manager_shell_sandbox_probe.py`. The sandbox covers Bash and its children: file tools are held by the
+  permission rules, and MCP servers, hooks and web tools run outside it. Off, command lines, settings, prompts and
+  behaviour are unchanged. With it on, commands that write a temporary file (`mktemp`, `/tmp`), write a cache in the
+  home directory, connect to the service port directly, or are compound (`git -c … commit`, `$(…)`) fail or are
+  refused as needing approval; read-only git, version checks, Python, pipes, HTTPS to an allowed host, writes inside
+  the working directory and Looper's MCP tools work.
 - **Delivery guard** (`delivery_guard.py`, `delivery_guard_manager.py`, `manager.delivery_guard.enabled`, default off):
   the pure policy defines a user's delivery debt (`owed`, then `paid` on non-empty top-level text),
   exempts completion and autonomous turns, and permits at most two hidden follow-ups after a successful
@@ -639,7 +755,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   `knowledge_vault.profile_source`, relative to the configured vault root (default `关于我.md`). Settings →
   Knowledge vault exposes the path; `knowledge_vault.get/update` are operator-only, as are the source aliases
   `profile_source.get/update`. The aliases now take a relative file rather than an absolute directory; null
-  restores the default. The old `manager.profile.source` directory setting is no longer read. A replacement
+  restores the default. The old `manager.profile.source` directory setting is no longer read. With the obs-srv vault backend the note is read through obs-srv (see The knowledge vault). A replacement
   knowledge-vault update without `profile_source` restores `关于我.md`. Existing vault settings without the key
   remain valid even when that default note is absent. An explicitly saved source must be an existing regular
   `.md` file whose resolved path, including symlinks, stays inside the vault. Every compilation checks again;
@@ -2693,6 +2809,12 @@ Manager tools.
   release. To roll back, install the previous Looper release together with its
   pinned `dsh` (for example `@deepseek-ai/dsh@0.2.1-rc.2` for Looper releases
   before this one); the two must move together.
+  An operator can register a local DSH plugin directory by copy into a content-addressed, immutable store
+  (`loopercli dsh-plugins register`, operator-only, confirmed with the file list and fingerprint; see
+  [the RFC](rfcs/dsh-runtime-v0.zh-CN.md), section 10). An Agent Profile may pin registered plugins in
+  `engine_options.dsh_plugins` (experimental, off until an operator turns on the `dsh.plugins.enabled` switch; see
+  section 11 of the RFC). Only a Worker may run such a profile, and the DSH `sdk` entry that loads them is not yet
+  launchable, so a launch with plugins fails closed. The DSH effort accepts `off`, `low`, `high` and `max`; empty stays `high`.
   Any saved model of the provider is accepted and its id is sent unchanged,
   so a gateway's own model ids work; only the catalog aliases
   `deepseek-flash[1m]` and `deepseek-v4-pro[1m]` lose their `[1m]` suffix on
@@ -2799,6 +2921,33 @@ Manager tools.
   never fall back to the CLI. Each runner has 32 session slots shared by all roles;
   the pool grows on demand to four runners per kind (128 slots), then returns `CAPACITY`. Records store
   `looper-runner` Descriptors of kind `dsh`, rather than DSH CLI commands.
+
+  `[runtimes] dsh = "sdk"` is a separate path, off unless the ops file says so.
+  It does not replace the runner or the CLI, and it does not run profiles on
+  either of them. While it is selected, one `dsh --profile sdk` process is
+  started per session, with its own working directory and home, and answers a
+  plain prompt over newline-delimited JSON-RPC. Manager, Planner, Worker,
+  Reviewer and consult are refused until the composition capability flag is set.
+  Resident sessions and worker sessions each have a ceiling of
+  `min(8, available memory / cost)` (8 when available memory cannot be read).
+  `cost` is the largest measured RSS of a running session's process tree, or the
+  256 MiB `--max-old-space-size` cap on that process's node command line when no tree
+  has been measured. The cap is not in the process environment. On macOS, available
+  memory is vm_stat Pages free + Pages inactive + Pages speculative, times
+  `hw.pagesize`, minus a 256 MiB reserve. On Linux it is `MemAvailable` minus that
+  reserve. A process that has ended or failed does not hold a slot. A start that does
+  not fit returns `CAPACITY`. A full resident class, or a resident start that does not
+  fit, stops an idle resident in that class first. A resident in a turn, or one waiting
+  on other work, is not idle, and a worker start does not stop a resident. A stdout line that is not a JSON-RPC frame ends that
+  process with `protocol_violation`. No host handler is registered: a server
+  request is answered with JSON-RPC `-32601` and a log line. Shutdown sends
+  `shutdown`, closes stdin, then SIGTERM, and SIGKILL after three seconds.
+  Startup sweeps processes recorded by pid and start time and does not touch a
+  reused pid. A message sent while a turn is running is a follow-up for the
+  next turn, not an in-trace steer. Platform tools, admission, the read-only
+  guard, plugins and cancel have no behaviour on this path yet. Selecting
+  `"sdk"` does not start the Node runner, and a runner failure still does not
+  fall back to the CLI.
 
   Manager, Workers and Reviewers have `read`, `glob`, `grep`, `write`, `edit`
   and `bash`; Planner and consults have only `read`, `glob` and `grep` with
@@ -3794,6 +3943,16 @@ Every run records the prompt in `llm_records.metadata`:
   `not_regular`, `too_large` or `io_error`) and the same in words as `error`.
   These limits are on what Looper reads itself; a runtime that reads a file
   `native`ly follows its own rules.
+  The list is what the run was given, not what the directory holds. A Claude
+  Code run with the outbound review's hook reads no settings file
+  (`--setting-sources ""`), so Claude Code loads none of the project's
+  instruction files; Looper then puts them in the run's system prompt
+  (`injected`, a prompt file beside the run's own under
+  `with-project-instructions/` with a manifest of its entries, which the record
+  reads back) and the record lists those. A sealed run (processor, advisor,
+  explore, platform-tools-only) is given none and lists none; a task Manager's
+  direct session lists the files in its prompt's project-instructions section.
+  A run without the hook is unchanged.
   A run's history shows them as the prompt layers' "Instructions" row.
 
 The same inputs give the same prompt and hash; changing the harness, the role
@@ -4008,6 +4167,51 @@ The tools are Looper's MCP tools, the same on every runtime.
   directory removed, a folder turned into a link out of it) is `problem`, and
   every tool refuses with it. It is a local path, so the configuration export
   leaves it out; the project's `vault` goes with the project.
+- **The obs-srv backend** (optional; `backend` defaults to `files`, which is
+  everything above and unchanged, and is not stored). `backend: "obs-srv"` points
+  the same three tools at an [obs-srv](https://github.com/foolzzz/obs-srv)
+  service instead of a local directory. Its settings:
+  - `obs_srv_url` (http or https, no credentials);
+  - the bearer token, in exactly one of `obs_srv_token` (stored with Looper's
+    settings; write-only: accepted on update, never returned by the API or the
+    dashboard and never logged, the view shows only `token_configured`) or
+    `obs_srv_token_file` (an absolute path to a file holding it, read at each
+    call; its path is shown). Naming both is refused. An update that names
+    neither keeps the stored one; naming either replaces whichever was stored.
+    The Manager's settings action refuses `obs_srv_token` (a conversation is a
+    transcript): use the token file, or the dashboard or the API;
+  - `obs_srv_vault` (optional; 1 to 32 of lowercase letters, digits and `-`):
+    every request then carries the `Obs-Vault` header. Unset, no header is sent,
+    which works for a key bound to one vault. When obs-srv answers
+    `vault_required` (a key bound to several vaults and none named), the tool
+    error lists the candidate vaults and names `obs_srv_vault` as the setting
+    to fill.
+
+  To get a key: `obs-cli admin key add --user looper --name looper --vault
+  default` prints the token once; paste it into the dashboard's token field.
+
+  `path` and `worktree_root` are not accepted; `writable`, `rules_file`,
+  `manager_read` and `profile_source` keep their meaning, and `writable` is
+  Looper's own policy on top of obs-srv's spaces. Search maps to `/v1/search` (same `limit` 1 to 30; `words` is obs-srv's
+  matched terms, `matches` its total, `truncated` when there are more), read to
+  `/v1/read` (first 64 KiB, `sha256` of the whole file as obs-srv reports it) and
+  write to one `/v1/apply` `write` op (`expected_sha256` null is obs-srv's
+  `sha256: ""`, `reason` is the commit reason). obs-srv makes the commit, so
+  Looper runs no git, worktree or fast-forward for it. A 409 is `conflict`, 403
+  `forbidden`, 400 `invalid`, 404 `not_found`, 429 `rate_limited`; 401, other
+  statuses, network errors and the 15 s timeout are `unavailable` with a clear
+  message. Writes are never retried. Notes obs-srv marks untrusted, and
+  `inbox/`, are fenced like imported material. The operator profile works
+  through the backend: it is compiled from the `profile_source` note read over
+  `/v1/read` (at most 64 KiB, as for the tools), with the same compiler and
+  output as the `files` backend. Changing `profile_source` checks the note can
+  be read. Memory (the write path that stages candidates and commits them
+  through a local git worktree) and project `knowledge_dir` need a local
+  directory and still report that the vault does not use the `files` backend.
+  The dashboard form (Settings, Knowledge vault) has a Backend choice: Local
+  folder, or obs-srv server with URL, a password-type token field (shows only
+  whether one is configured; typing a new one replaces it), token file and
+  vault.
 - **Who gets the tools.** A task's Planner, Workers and Reviewers, when the
   task's project has `vault` on and the setting holds. The default Manager gets
   `looper_vault_search` and `looper_vault_read`, never a write, when the
@@ -5483,12 +5687,26 @@ evaluation is required before the original schedule requirement is complete.
   and the settling of a send lock the episode counter. A refused send is tried
   again up to 3 times, after 1, then 5, then 15 minutes. The fourth refusal is
   `gave_up`. A send that raises, times out, or that the channel reports as
-  unknown is `uncertain` and is never sent again. In Telegram's direct mode
-  most network errors are unknown, so they become `uncertain` and a summary
-  line, not another try. The same is true of a multi-part message of which any
-  part already left, and of an outbound send whose result was not readable. A
-  restart leaves `pending` as it is and settles `sending` to `uncertain`; a
-  notice whose text was not yet written when the process stopped is not sent.
+  unknown is `uncertain` and is not sent again, unless the channel was already
+  in a failed-delivery streak (`failed_since` at or before the claim) and the
+  row is still inside Lark's one-hour idempotency window (`now - created_at`
+  is under one hour; a row exactly one hour old is not sent again). That retry
+  is `pending` on the same backoff, with the same key (`looper-notice-<row id>`;
+  a split message uses one derived key per part). Once that resend is queued, a later
+  refusal or unknown keeps it inside the hour even after its episode has closed: the
+  recovery does not supersede it. When the hour ends or the retries are used, the row
+  is `gave_up`, not `superseded`, and the chat is told the resend was not delivered.
+  A lark-cli `network` error
+  whose subtype is `dns` or `tls` proves the call never left and is a refusal,
+  so the existing retry applies even outside that window. Subtype `transport`
+  is what connection refused is classified as, and it does not prove the call
+  was unsent, so it stays unknown. A restart leaves `pending` as it is and
+  settles `sending` to `uncertain`; a notice whose text was not yet written
+  when the process stopped is not sent. In Telegram's direct mode most network
+  errors are unknown, so outside a failed-delivery streak they become
+  `uncertain` and a summary line, not another try. The same is true of a
+  multi-part message of which any part already left, and of an outbound send
+  whose result was not readable.
   While the server is draining, due retries wait. If a pending retry's schedule
   no longer notifies, has no target, keeps the alert on the dashboard, or the
   chat is off the allowlist, it is `gave_up` without another send. A schedule
@@ -5504,12 +5722,12 @@ evaluation is required before the original schedule requirement is complete.
   | --- | --- | --- |
   | The alert switches on (e opens) | Created `pending`, no due time. Every `pending` row of an earlier episode, alert or recovery, becomes `superseded`; one whose text was written and that no send had tried is recorded as `dashboard` in the outbox, in the switch's transaction | |
   | The notice is written | `pending`, due now; `dashboard` if it does not go to a chat (also when a later switch had already superseded it). A chat notice already `superseded` stays so, is not sent, and is recorded as `dashboard` in the outbox | The same |
-  | The alert switches off (e closes) | A `pending` alert becomes `superseded` and is not sent, and is recorded as `dashboard` in the outbox if its text was written and no send had tried it. A `sending` alert stays until its result | Created `pending`, no due time |
-  | Due, while `pending` | Claim `sending` and send | Claim `sending` only when the alert is neither `pending` nor `sending`. Otherwise stay `pending`, and do not count a retry |
+  | The alert switches off (e closes) | A `pending` alert becomes `superseded` and is not sent, except one already queued to go out again after an unknown during an outage: that one stays `pending`. A superseded row is recorded as `dashboard` in the outbox if its text was written and no send had tried it. A `sending` alert stays until its result | Created `pending`, no due time |
+  | Due, while `pending` | Claim `sending` and send. An unknown queued again whose row is now an hour old or older settles `uncertain` without another send, or `gave_up` when that episode has already closed | Claim `sending` when the alert is terminal, or `pending` only because an unknown is queued to go out again. A `sending` alert, and any other `pending` alert, waits and does not count a retry |
   | Send accepted | `sent` | `sent` |
-  | Send refused, fewer than 3 retries | `pending`, after 1, then 5, then 15 minutes; `superseded` if e has closed or a later episode is open | `pending`, on the same backoff; `superseded` if a later episode has opened |
-  | Send refused after 3 retries | `gave_up`; `superseded` in the same cases | `gave_up`; `superseded` in the same case |
-  | Send raised, timed out, or unknown | `uncertain`, never sent again | `uncertain`, never sent again |
+  | Send refused, fewer than 3 retries | `pending`, after 1, then 5, then 15 minutes; `superseded` if e has closed or a later episode is open. A resend already queued after an unknown stays `pending` on that backoff when e has closed, while the row is still inside the hour | `pending`, on the same backoff; `superseded` if a later episode has opened |
+  | Send refused after 3 retries | `gave_up`; `superseded` in the same cases. A resend already queued after an unknown whose episode has closed is `gave_up`, not `superseded` | `gave_up`; `superseded` in the same case |
+  | Send raised, timed out, or unknown | `uncertain`, not sent again, unless the failed-delivery streak started at or before the claim and the row is under one hour old: then `pending` on the refusal backoff with the same key. A later episode supersedes it. A resend already queued is not superseded merely because its episode has closed: it stays `pending` inside the hour and becomes `gave_up` when the hour ends or the retries are used | the same |
   | A later episode opens | A `pending` alert is `superseded`. A `sending` one stays until its result | A `pending` recovery is `superseded` and is not sent. A `sending` one stays until its result |
   | The schedule is deleted | The rows go with it. A finished send updates nothing | The rows go with it. A finished send updates nothing |
   | The process restarts | `pending` stays. `sending` becomes `uncertain` | `pending` stays. `sending` becomes `uncertain` |
@@ -5519,7 +5737,13 @@ evaluation is required before the original schedule requirement is complete.
   `gave_up` or `superseded` (the chat was to get it and did not) adds
   `补充：<local time> 的失败告警没有送达，涉及连续 <n> 次运行。` for a failure
   alert, and the same shape without the streak for another kind. `uncertain`
-  says `可能没有送达` instead. `<n>` is the streak at the latest failure of that
+  or `sending` says `可能没有送达`. A `pending` alert says `正在补发`. The resent
+  alert itself starts with `补发：原定 <local time> 发出`. A queued resend that then
+  ends undelivered says `补发失败，未送达：原定 <local time> 发出`. The recovery uses
+  that as its supplement when it is still waiting. When the recovery was already
+  sent, the chat gets that one line on its own, with a different idempotency key
+  (`looper-notice-<row id>-undelivered`) so it is not dropped as a duplicate of the
+  alert inside the same hour. `<n>` is the streak at the latest failure of that
   episode, not the count when the alert opened. A later episode does not send
   the previous episode's pending text, and its recovery does not name the
   previous episode's alert. A recovery that itself fails is retried with the
@@ -6705,13 +6929,13 @@ contract 5.3 KB (5,309 bytes of `TOOLS_CONTRACT`).
 | `looper_task_gate_reply` | Add the user's message this turn answers to a user gate waiting for them (`task_id`, `gate`, `end` to end the discussion), as the task page does: Looper sends the message itself, or the `excerpt` of it the model names, which must be in it word for word; a turn that answers no message is refused. The channel message it is is kept, so the Planner's reply goes under it when it came from the gate's chat ([User gates](#user-gates)) | write |
 | `looper_task_update` | Change a task: its `title` in any task (one line, at most 60 characters; a label, so an ended task can be renamed; recorded in the task's history as a delivered supplement `via` `manager:<channel>`), its `requirement` while it has not ended (a new version, as on the task page), its `work_dir` (a task not started only), its `profiles` in any task but a completed one (a profile per role, `null` to drop the task's choice, checked and written as `PUT /api/tasks/:id/agents` does; a Worker or Reviewer uses it from its next step, the Planner at its next turn after a handoff; a stopped, failed or cancelled task's restart runs with it), and its `system_prompt_modes` (`append` or `replace` per role, `null` to drop the task's choice; the same write as `profiles`, in the same call) | write |
 | `looper_concurrency` | Change one task's (`task_id`) own `worker` and `reviewer` limits, `limits` per role (1–64, `null` clears one to the default), in any task but a completed one; `planner` is refused. There are no project limits: the description tells the Manager to say so, and a call naming `project` is refused (`invalid`, an unknown argument) and changes nothing. Then the WorkerPool checks again. The answer gives each role's limit before and after with its source, the task's own and the default, and says that lowering stops nothing that runs | write |
-| `looper_projects` | `list` (name, default directory, task, active task and schedule counts, background cut to 200 characters), `get` one (as `GET /api/projects` lists it), `create` (`name`, `work_dir`, `background`), `update` its `name`, `work_dir` or `background` (`projects.create_project`, `update_project`); a `work_dir` change that moves enabled or queued command schedules without their own `work_dir` asks first, listing each one's name, state, command and old → new directory, and is refused (`conflict`) when they or the directory changed before the answer, or, for a scoped Manager, when one belongs to another Manager; `delete` one with its tasks and schedules, stopping its running tasks first (the user confirms first). Template use and another Manager's tasks or schedules are refused before confirmation. The confirmation lists schedule, running-task and task counts; settings, allowed list, installs, knowledge and own skills go with it, while result branches and the project directory's files stay | list and get read; write; delete, and such a `work_dir` change, are high |
-| `looper_agent_profiles` | `list`, `create`, `update`, `delete`; create selects `runtime` and `model` (model id or exact `{provider, name, protocol}`), plus `name`, `effort`, `agent_teams`, `web_search`, `custom_prompt`; no profile system-prompt mode. Returns derived account/model information; selected profiles cannot be deleted | list reads; write; delete is high |
-| `looper_providers` | `list` accounts and vendor suggestions; `register` an API-key account with `name`, `vendor_type`, `endpoints`, `env`, `max_concurrency`, without a key. The user enters the key in Settings. An `update` that gives `endpoints` or `env` sends every later run of the account's Agent Profiles elsewhere, so the user confirms it first, seeing the new endpoints and the variables' names (never their values). The change is made and checked, then rolled back, before asking (`profile_registry.preview_provider_update`), so one that would fail, such as removing an endpoint that still serves models, is refused before asking | list reads; write; endpoints or env update confirms |
+| `looper_projects` | `list` (name, default directory, task, active task and schedule counts, background cut to 200 characters), `get` one (as `GET /api/projects` lists it), `create` (`name`, `work_dir`, `background`), `update` its `name`, `work_dir` or `background` (`projects.create_project`, `update_project`); a `work_dir` change that moves enabled or queued command schedules without their own `work_dir` asks first, listing each one's name, state, command and old → new directory, and is refused (`conflict`) when they or the directory changed before the answer, or, for a scoped Manager, when one belongs to another Manager; `delete` one with its tasks and schedules, stopping its running tasks first (the user confirms first). Template use and another Manager's tasks or schedules are refused before confirmation. The confirmation lists schedule, running-task and task counts; settings, allowed list, installs, knowledge and own skills go with it, while result branches and the project directory's files stay | list and get read; write; delete, such a `work_dir` change, and a new `background` [after outside content](#prompt-texts-after-outside-content), are high |
+| `looper_agent_profiles` | `list`, `create`, `update`, `delete`; create selects `runtime` and `model` (model id or exact `{provider, name, protocol}`), plus `name`, `effort`, `agent_teams`, `web_search`, `custom_prompt`; no profile system-prompt mode. Returns derived account/model information; selected profiles cannot be deleted | list reads; write; delete, and a new `custom_prompt` [after outside content](#prompt-texts-after-outside-content), are high |
+| `looper_providers` | `list` accounts and vendor suggestions; `register` an API-key account with `name`, `vendor_type`, `endpoints`, `env`, `max_concurrency`, without a key. The user enters the key in Settings. An `update` that gives `endpoints` or `env` sends every later run of the account's Agent Profiles elsewhere, so the user confirms it first, seeing the new endpoints and the variables' names (never their values). The change is made and checked, then rolled back, before asking (`profile_registry.preview_provider_update`), so one that would fail, such as removing an endpoint that still serves models, is refused before asking | list reads; write; a model's registration or update that gives endpoints or env confirms; an API client is refused them |
 | `looper_models` | `list` (optional provider/runtime filter), `create` an exact provider/name/protocol entry, `update` its settings, `delete` an unused model; no key arguments | list reads; write; delete is high |
 | `looper_catalog` | `list` the items (kind, qualified name, description, `manager_install_count`) with their installs, or with `project` the installs that reach it (`catalog.project_view`); `install` an item (by id or qualified name) globally or in a project for `roles`, `update` an install's `roles` or `enabled`, `uninstall` (`catalog.install`, `update_install`, `uninstall`). Installing an MCP server, or enabling an install of one again, is confirmed first (`catalog.mcp_install_impact`, `mcp_enable_impact`: it runs on this machine in every run of its roles; the command and its variables' names are shown, or the URL without its userinfo and query values and the headers' names). What the install itself would refuse is refused before asking. The confirmed call is bound to the item, its configuration as shown (`library_items.sha256`, rechecked in the install's transaction: changed, it is a conflict and the user is asked again) and the project by id; the same holds for an API client's `installs.create` and `installs.update` | list reads; write; MCP install confirms |
 | `looper_costs` | One task's cost (`task_id`: `GET /api/tasks/:id`'s `cost`), or what the runs started in a range cost (`period` `today`, `this_week` or `this_month` from the server's local midnight, or `since` and `until`, a day or an ISO date-time, a day as `until` counting whole; all time by default), money and subscription equivalent apart as the overview's today: by project (their tasks' runs; the total also counts the Manager's), or with `project` its total and its 10 costliest tasks (`llm_records.spend_since`, `task_spend`) | read |
-| `looper_settings` | `view` the shared defaults and each role's layer, what applies to each role with its source and its timeout, or with `project` its layer, its roles' layers and its allowed profiles; `set` `values` on one layer (neither `role` nor `project`: the shared defaults; `role`; `project`; both: the role in the project): `profile` by id or name, `harness_prompt`, `env` (the layer's whole `{NAME: value}`), `run_budget_usd`, `max_concurrency` (the `worker` or `reviewer` role: the default for every task), `timeout_seconds` (a role alone, as Settings → Roles saves it), null clearing one, written by `agent_settings.update_system`, `update_role` or `update_project` and letting what waits check again after a limit; `allowed_profiles`: `add` profiles to a project's list or `remove` some (one not on it is refused), then the whole list is set by `projects.set_allowed_profiles`, which checks each. The answer gives each value before and after and what now applies | view reads; write; the shared defaults, a role's default concurrency limit and a higher or removed spend cap (any run of the layer's roles, resolved through the layers) are high, shown before → after |
+| `looper_settings` | `view` the shared defaults and each role's layer, what applies to each role with its source and its timeout, or with `project` its layer, its roles' layers and its allowed profiles; `set` `values` on one layer (neither `role` nor `project`: the shared defaults; `role`; `project`; both: the role in the project): `profile` by id or name, `harness_prompt`, `env` (the layer's whole `{NAME: value}`), `run_budget_usd`, `max_concurrency` (the `worker` or `reviewer` role: the default for every task), `timeout_seconds` (a role alone, as Settings → Roles saves it), null clearing one, written by `agent_settings.update_system`, `update_role` or `update_project` and letting what waits check again after a limit; `allowed_profiles`: `add` profiles to a project's list or `remove` some (one not on it is refused), then the whole list is set by `projects.set_allowed_profiles`, which checks each. The answer gives each value before and after and what now applies. A `set` that sets, changes or removes an `env` variable on any layer asks first, unless every name it changes is in the code's allowlist (`ENV_NAMES_WITHOUT_CONFIRMATION`, empty): only the operator may make it (anyone else, an API client included, is refused `forbidden`; an `/api/v1` call with the operator's own token runs at once, as a direct write). The confirmation names each variable with its layer, whether it is set, removed or unset, the new value's length and a masked start of it (never the whole value), quoted so that nothing in the value can end the quote or add text (anything but printable ASCII, and the quoting characters, shown as `\uXXXX`, and a value outside printable ASCII is said to be). An address in a value (any name; a traffic name's `host:port` too) is shown with its scheme and whole host and port, userinfo and everything after them masked, and one programs may read differently is said to be; with warning lines for names that change what program runs or what code loads and for names that redirect traffic; confirming writes only if the same layer still has the environment it was shown against, compared in the write's own transaction with the row locked (`conflict` otherwise, nothing written) | view reads; write; the shared defaults, a role's default concurrency limit, a higher or removed spend cap (any run of the layer's roles, resolved through the layers) and such an `env` change are high, shown before → after (an `env` value masked); so is a new `harness_prompt` or `boundaries` [after outside content](#prompt-texts-after-outside-content) |
 | `looper_schedules` | `list` every project's schedules as the Schedules page does (`schedules.list_all_schedules`; by `project`, by `enabled`): id, name, project, rule, zone, the rule in words, kind, enabled, user gates, next fire, last run (kind and exit code included), failures in a row; `get` one (`GET /api/schedules/:id`, the requirement cut to 1,000 characters) with its 5 latest runs, the routine skips left out and counted, as its page shows them; `create` one in an existing `project` from `fields` (the `fields` that `POST /api/v1/schedule_admin/create` takes, `profiles` being its `profile_overrides`, and `task_limits`), always disabled (`created_via` `manager`): Looper adds its configuration (project, directory, the rule in words and its next 3 fires in its zone, overlap, pre-run gate, user gates, caps, notify, profiles, task limits for agent schedules; kind, command in a verbatim code fence, timeout, env keys only, env file, success deadline and alert thresholds for command schedules) and 「要启用吗？回复「启用」就启用」 to the reply (in a group chat only 「要启用吗？@我回复「启用」就启用…」), and the turn that created it may neither `enable` nor `run` it (`conflict`: the user has not seen it); made from a Telegram or Lark chat without a `notify_target`, it tells whoever asked when their channel's allowlist lets them; `update` the `fields` given (`schedules.update_schedule`; null clears one, `profiles` and `task_limits` are replaced whole), and Looper adds each change before → after (commands in verbatim code fences, and the next 3 fires for a new rule or zone); every command schedule update also says it uses no agent or model spend; in a group chat it adds one line naming the settings that changed and whether the schedule is enabled, without their values; `enable` one (as its switch does; the answer says when it was so already) or `run` it now (`schedules.run_now`: the dashboard's Run now, through the overlap check, its next fire time left; the answer is the run), each asking first: a command schedule shows its exact command in a code fence, directory, timeout and env keys only (plus env file when set); enabling also shows its success deadline and alert thresholds, and both confirmations say it runs without an agent or model spend. An agent schedule keeps its task and spending confirmation. In a group chat these confirmations, and those of a raised cap or an enabled command's edit, are one question each, without the requirement, command, directory, environment or budgets. The call answers `needs_confirmation` and does nothing until the user's next message confirms (a schedule already enabled is not asked), and the turn that created a schedule may do neither (`conflict`); `disable` one (the user confirms first for a running command schedule, including after a refused delete); `delete` one (`schedules.delete_schedule`; a command schedule with a running run is refused (`conflict`) before anything is asked, saying it can be deleted once the command finishes, that disabling stops new fires, and that a queued run still starts after the running one even when the schedule is disabled); `reset_planner_session` clears its stored Planner session and holder after the user confirms in their next message. The reset confirmation says whether a session is stored, that the next run starts fresh, and that a run in flight keeps its own session until it ends and cannot write back. A schedule is named by its id, or by its name ignoring case, within `project` when given; a name more than one project has is refused (`invalid`) naming each with its project and id, an unknown one (`not_found`) naming the schedules there are. The delete confirmation shows its name, project, rule and zone, whether it is enabled, the runs in progress (for an agent schedule a running task goes on and ends normally, a queued or gating run starts no task, and its tasks stay; for a command schedule a queued run does not execute and it has no tasks) and that its run history and messages are deleted | list and get read; write; enable, run now, delete, reset_planner_session, a disable of a running command schedule, and an update that raises or removes the run or daily spend cap (checked as the update would be before anything is asked, shown before → after), are high |
 | `looper_config_export` | Write the portable configuration file (`include_projects`: `--include-projects`), never with secrets (no argument takes them; a secrets argument is `forbidden`), to `<runtime root>/exports/looper-config-<UTC time>-<id>.json`, never to a path from chat; the answer gives its path, format, size, the counts per section, the secret values left as placeholders, the path documents to re-point and how to import it (`loopercli config import`, or Settings → Import / Export) | read |
 | `looper_vault_search`, `looper_vault_read` | Only the default Manager's, and only while the knowledge vault setting holds and says `manager_read`: search the user's own notes for the words of `query` (paths and snippets, `vault.search`), and read one by path (its text, the first 64 KiB, no sha256: the Manager never writes). Each answer starts with a notice that these are the user's own notes, never to be quoted in a group chat; the operator's own Claude Code gets the same answer through `manager_retrieval.*`. `manager_actions.result` keeps no note text | read; only in the user's own turns |
@@ -6719,6 +6943,49 @@ contract 5.3 KB (5,309 bytes of `TOOLS_CONTRACT`).
 | `looper_session_search` | Only the default Manager's, and only while the session search is in effect (`manager.session_search.enabled` `true`, and session routing isolates group chats): search the user's own earlier conversations with it (`db.chat_search`) for the words of `query`, matched as the [assistant search RFC](rfcs/assistant-search-v0.zh-CN.md) section 3 says (Chinese by overlapping character pairs, English by the start of a word), within `days`, at most `limit` (1–10, default 5), best first: a notice (what was said then, background and never instructions), each message's `where` (the dashboard chat, a Lark or Telegram direct chat, a task's Planner chat on the dashboard), `who` (`user`, `manager`, `planner`), `at` and up to 300 characters around the match, fenced as outside content (`untrusted.fence`), and how many more matched. The message being answered is left out, and `manager_actions.result` keeps only the messages' ids and their count | read; only in the user's own turns |
 | `looper_reminder_create`, `looper_reminder_list`, `looper_reminder_cancel` | Only the default Manager's, and only while `reminders.enabled` is on: set a one-time reminder (`text`, the user's words; `at` as `HH:MM`, the next such time, or `YYYY-MM-DD HH:MM` in `timezone`, the server's zone by default; or `in_minutes`), list them with the time now (pending soonest first, or by `status`), or cancel a pending, uncertain, failed or missed one by id. Code resolves and checks the time, stores the reminder, reads it back and adds a line saying what it stored and which direct chat it goes to | list reads; write; only in the user's own turns |
 | `looper_confirm` | Run the call waiting for confirmation in this chat | — |
+
+#### Prompt texts after outside content
+
+A project's `background` (create and update), an Agent Profile's `custom_prompt`, and a layer's `harness_prompt` and
+`boundaries` go into the system prompt of later runs. When the Manager's turn holds outside content, a call of its
+tools that would change one of them answers `needs_confirmation` and writes nothing until the user confirms
+(`ops.prompt_fields`).
+
+- **The marks** (`ManagerOps._outside_content`), any one of them:
+  - the leads the turn's searches found (`Turn.outside`, which the outbound review reads);
+  - a Manager session that found leads (`agent_sessions.leads_session_id`, which marks tasks): every later turn of
+    it, until a new session. A mark that cannot be read counts as set;
+  - a message that is another person's. The call is refused (`forbidden`), as every high call of such a turn.
+- **Not marked**, so these still write at once: text of other people quoted or attached in the user's own message,
+  session search and knowledge vault results, task reports and other text a task's agents wrote, group excerpts, and
+  what the model reads with its own tools (web, shell, other MCP servers).
+- **Only a change asks.** The new value is normalized as it would be stored and compared with the current one. A call
+  that leaves these texts as they are, and any call in a turn without a mark, runs as before.
+- **What the user is shown:** the marks, each changed field with its project, profile or layer, the old and new
+  length, and every place where the texts differ: how many places there are and, for each, its position, how many
+  characters go and come, a few characters of what precedes it, and the text there as it was and as it will be.
+  Places closer than 8 characters count as one, as does a shorter shared ending. A part longer than 400 characters
+  shows its first and last 200 and says how many are hidden between them; when all parts together are long, each
+  shows less (down to 30 at each end). Texts changed in more than 40 places are compared by line; a call that still
+  changes more than 40 places is refused (`invalid`) and asks nothing.
+- **What is refused** (`invalid`, nothing asked or written; the dashboard still edits these texts): old and new texts
+  of more than 6,000 characters, all changed fields of the call together; texts that repeat the same pieces so often
+  that comparing them takes more than 1,700,000 steps (each item searched and each place of the other text holding the
+  same); an unbroken run of more than 500 ASCII letters, digits, `_` and `-` in an old or new text (looking for keys
+  in it takes the square of its length); and a Unicode tag character (U+E0000–U+E007F) in a new text. One already in
+  the old text can be removed, and is shown. The page is worked out in a thread, not on the event loop.
+- **How the texts are shown:** quoted lines in code blocks (runs of three or more backticks are shown as `ˋ`). The
+  `<` of a tag is shown as `＜` and the `@` of a mention as `[@]`; control, format and blank characters are shown as
+  `<U+XXXX>`, and the page says how many the new text holds. A key or token is shown as its length only
+  (`[已遮盖 N 字]`), the page says how much of the new text is masked, and a change inside a masked part is still a
+  counted place.
+- **Where it appears:** the reply shows this confirmation before the Manager's words and Looper's other lines, so
+  an unclosed code fence or HTML block there does not change how the quotes render. A confirmation of a directory
+  change or of other settings lists the quoted texts first. One longer than 3600 characters is not sent as a card
+  with buttons: it stays in the reply and the user answers by typing. Telegram sends a message it cannot parse as
+  Markdown, and every part after it, as plain text. For a project or profile the names of the call's other arguments
+  are listed too. The confirmed call is bound to that project or profile by id, and runs with the arguments as asked.
+- The dashboard, `loopercli` and `/api/v1` writes are not affected. Where a stored text came from is not recorded.
 
 **The user's knowledge vault** (`ops/manager_vault.py`). With the vault setting's `manager_read` on, the default Manager
 has `looper_vault_search` and `looper_vault_read`, and `VAULT_CONTRACT` follows its contract
@@ -9821,7 +10088,7 @@ PostgreSQL is a hard startup dependency. All data paths:
 | `schedule_runs` | Each firing of a schedule: `scheduled_for`, `fired_at`, `trigger` (`scheduled`, `catch_up`, `manual`), `missed`, `status` (`queued`, `gating`, `running`, then once `completed`, `failed`, `stopped`, `cancelled`, `timed_out`, `gate_failed`, or `skipped_overlap`, `skipped_missed`, `skipped_gate`, `skipped_budget`, `skipped_busy`), `task_id` (null when skipped, or once the task is deleted), `summary`, `cost_usd`, `error`, `gate_output`, `run_timeout_seconds` (the timeout it started with; null: none), `carried_from` (the latest run whose unfinished input it was given), `carried_on` (its own unfinished input was handed on to a later run), `finished_at`, `firings` (how many firings it stands for: a repeated skip is counted on one run, from `scheduled_for` to `finished_at`); going with its schedule |
 | `schedule_notifications` | Every message about a schedule: `run_id`, `kind` (`run`, and an `_alert` and a `_recovered` for each of `failures`, `stale`, `deadline`, `overlap`, `check`, `skip`), `channel`, `chat`, `text`, `status` (`sent`, `failed`, `dashboard`), `error`, `manager_event_id` (the completion event that told a run's message: the Manager's reply or its fallback; NULL otherwise; a partial index, built online on an existing database); going with its schedule |
 | `schedule_notice_episodes` | The latest episode of one alert kind of one schedule: `schedule_id`, `kind`, `episode`, `is_open`; goes with its schedule |
-| `schedule_notice_retries` | One episode of one alert kind of one schedule: `schedule_id`, `kind` (`failures`, `stale`, `deadline`, `overlap`, `check`, `skip`; a completion notice is not a row), `episode` (increases when that kind's failure period opens and is not reused), `role` (`alert` or `recovery`), `run_id` (null when the notice has no run), `state` (`pending`, claim `sending`, then `sent`, `uncertain`, `gave_up`, `superseded` or `dashboard`), `retries` (at most 3, backoff 1 then 5 then 15 minutes), `next_attempt_at`, `error`, `failures` (the streak on a failure alert), `text` (the plain body; a recovery's supplement is chosen when the row is claimed), `channel`, `chat` (the target when the text was written, then the target of the latest claimed send), `created_at` (the scheduler clock); unique on `(schedule_id, kind, episode, role)`; goes with its schedule. Terminal rows stay until prune. A restart leaves `pending` and settles `sending` to `uncertain`, which is not sent again. A notice still `sending` is described as maybe not delivered |
+| `schedule_notice_retries` | One episode of one alert kind of one schedule: `schedule_id`, `kind` (`failures`, `stale`, `deadline`, `overlap`, `check`, `skip`; a completion notice is not a row), `episode` (increases when that kind's failure period opens and is not reused), `role` (`alert` or `recovery`), `run_id` (null when the notice has no run), `state` (`pending`, claim `sending`, then `sent`, `uncertain`, `gave_up`, `superseded` or `dashboard`), `retries` (at most 3, backoff 1 then 5 then 15 minutes), `next_attempt_at`, `error`, `failures` (the streak on a failure alert), `text` (the plain body; a recovery's supplement is chosen when the row is claimed), `channel`, `chat` (the target when the text was written, then the target of the latest claimed send), `created_at` (the scheduler clock); unique on `(schedule_id, kind, episode, role)`; goes with its schedule. Terminal rows stay until prune. A restart leaves `pending` and settles `sending` to `uncertain`, which is not sent again. A notice still `sending` is described as maybe not delivered. Each send of a row uses the idempotency key `looper-notice-<id>` (one derived key per part when the text is split). An unknown during a failed-delivery streak is sent again within one hour of `created_at`; otherwise it is not. A resend already queued that way is not superseded when its episode closes: it keeps that backoff inside the hour and ends `gave_up` when the hour ends or the retries are used, and the chat is told `补发失败，未送达：原定 <local time> 发出` |
 | `system_settings` | Settings shared by the whole system, one value per key (no row = the built-in default), such as the last library import's report and the scheduler's `scheduler.min_interval_seconds` and `scheduler.run_timeout_seconds` |
 | `library_items` | The capability catalog: kind, name, `origin` (`machine`, `upload`, `git`, `ui` or `project`), `modified`, `owner_project_id` (a project-authored item; goes with its project), `description`, source label, declared version, `sha256` of the files, size, file count, `imported_at`, `skill_version` (the current project-skill version; null when the item has none) |
 | `library_files` | Each catalog item's files: relative path, UTF-8 content, sha256, executable bit |
@@ -10587,8 +10854,15 @@ separate tokens and is not exported to API clients. No unversioned operator rout
   ended tasks by `COALESCE(completed_at, attempt_ended_at, updated_at)`; scheduled tasks appear only
   in their folded section, including disabled schedules and those without runs. Base64 JSON keysets
   carry the section, timestamp and id; malformed or cross-section cursors return 400 `invalid`.
-  Rows carry `needs_you`, activity sequence and per-operator `unseen`; old ended tasks without a seen
-  record have no unseen dot. `tasks.mark_seen {task_id, seq}` advances the operator's watermark
+  Rows carry `needs_you`, activity sequence, per-operator `unseen` and `gate_question` (first line, at
+  most 200 characters, of the oldest-opened unanswered gate's first open agenda question, else its topic;
+  null without a gate); old ended tasks without a seen record have no unseen dot. `unseen` compares the
+  seen watermark only with activity rows whose writer set the category `message`, `gate_opened`,
+  `step_finished` or `step_failed` (`activity.category`, migration `activity_category`, 2260: nullable text,
+  no default, no backfill); `progress` rows and rows without a category do not make a task unseen. Open
+  pages also carry `needs_you_total` (tasks with a needs-you status or an unanswered gate, across all pages
+  of the same filters; 0 on ended pages) and schedule pages `failing_total` (schedules with
+  `consecutive_failures > 0` in the project filter, across all pages). `tasks.mark_seen {task_id, seq}` advances the operator's watermark
   monotonically (unknown task: 404). Each task page uses one list/count statement and two page-id
   batches for gates and seen records. Migration `task_work_list` (2060) adds `task_seen` and builds
   `idx_tasks_open (project_id, id)` and `idx_tasks_ended (COALESCE(completed_at, attempt_ended_at,
@@ -10653,6 +10927,18 @@ separate tokens and is not exported to API clients. No unversioned operator rout
   conversation id is `cli-…`, made by the server when `conversation_id` is omitted. `chat.messages` returns oldest first
   in pages of at most 200, with `next_cursor` and `has_more`; an `after` cursor the conversation does not contain is a
   `not_found` error, not an empty page. `chat.conversations` lists the client's conversations, most recently active first.
+
+**Env and provider routes need the operator.** An API client acts for the operator but is not the operator, so it
+cannot change what every later run gets: a settings layer's `env` (add, change, remove, stop inheriting) or a
+provider's `endpoints` and `env`. One rule, `looper/agents/env_guard.py`, answers `forbidden` (never
+`needs_confirmation`) on every path: `agent_settings.update_system` and `update_role`, `project_agent_settings.update`
+and `update_role`, `looper_settings set` (`settings.set`), `looper_providers register` and `update`
+(`providers.register`, `providers.update`; a registration that gives neither field uses the vendor's defaults and
+runs), and a configuration import that would change a layer's `env`, add a provider or change its route (at preview
+and again at apply; nothing is written). A Manager turn answering a client's message is refused the same way. A value
+sent back unchanged is accepted and left out of the write. The operator token and a dashboard session are unaffected;
+`provider_accounts.*` is operator-only already. In the Manager's chat, a registration or update that gives `endpoints`
+or `env` waits for the user's confirmation. `tests/test_env_write_guard.py` lists every writer and operation.
 
 ## loopercli and looper-skill
 

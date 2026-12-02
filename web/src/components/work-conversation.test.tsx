@@ -239,8 +239,8 @@ describe("work conversation", () => {
   });
 
   it("names the Planner who answers a task, in Chinese and English, and sends there", async () => {
-    expect(taskConversationHint("zh")).toBe("发送消息与这个任务的规划者对话。");
-    expect(taskConversationHint("en")).toBe("Send a message to this task's Planner.");
+    expect(taskConversationHint("zh")).toBe("发给这个任务正在运行的规划者。它处理完手头这一轮才会看，没有固定回复时间。");
+    expect(taskConversationHint("en")).toBe("This goes to the Planner running this task. It looks at the message after it finishes its current turn, and there is no fixed reply time.");
     expect(taskConversationAddress("t1")).toEqual({
       target: { kind: "planner", task_id: "t1" },
       threadId: "planner-t1",
@@ -260,7 +260,7 @@ describe("work conversation", () => {
   });
 
   it.each([
-    ["unavailable", "这个任务的规划者当前不可用，暂时无法接收消息。", "This task's Planner is unavailable and cannot take messages right now."],
+    ["unavailable", "规划者现在没在运行。消息发不出去，也不会把它唤醒。", "The Planner is not running. The message cannot be sent, and it will not wake the Planner."],
     ["ended", "任务已结束，这个任务的规划者不再接收消息。", "This task has ended, so its Planner no longer takes messages."],
     ["handing_back", "任务正在交还，这个任务的规划者暂时不接收消息。", "This task is being handed back, so its Planner is not taking messages for now."],
     ["before_start", "继续发送会追加到需求。点击「开始」后，这个任务的规划者才会启动。", "Further messages append to the requirement. This task's Planner starts only after you click Start."],
@@ -272,6 +272,21 @@ describe("work conversation", () => {
     expect(zh).not.toContain("任务管家");
     expect(en).toContain("Planner");
     expect(en).not.toContain("任务管家");
+  });
+
+  it("tells a waiting task the truth about its planner", async () => {
+    api.fetchChatTargets.mockResolvedValueOnce([planner("t1", true)]);
+    await show(<PlannerWorkConversation taskId="t1" detail={{ group: "needs_you", status: "waiting" }} />);
+    expect(input().disabled).toBe(false);
+    expect(container.textContent).toContain(taskConversationHint("zh", "ready"));
+    expect(container.textContent).not.toContain(taskConversationHint("zh", "unavailable"));
+
+    api.fetchChatTargets.mockResolvedValueOnce([planner("wait-off", false)]);
+    await remount(<PlannerWorkConversation taskId="wait-off" detail={{ group: "needs_you", status: "waiting" }} />);
+    expect(input().disabled).toBe(true);
+    expect(container.textContent).toContain(taskConversationHint("zh", "unavailable"));
+    expect(container.textContent).not.toContain(taskConversationHint("zh", "ready"));
+    expect(api.sendChat).not.toHaveBeenCalled();
   });
 
   it("sends the original text to the planner thread with the original message id", async () => {
@@ -354,14 +369,14 @@ describe("work conversation", () => {
     api.fetchChatTargets.mockResolvedValueOnce([planner("other")]);
     await remount(<PlannerWorkConversation taskId="t1" detail={{ group: "in_progress", status: "running" }} />);
     expect(container.textContent).toContain(taskConversationHint("zh", "unavailable"));
-    expect(container.textContent).toContain("这个任务的规划者当前不可用，暂时无法接收消息。");
+    expect(container.textContent).toContain("规划者现在没在运行。消息发不出去，也不会把它唤醒。");
     expect(container.textContent).not.toContain("任务管家");
     expect(input().disabled).toBe(true);
     expect(container.querySelector('a[href="#chat"]')).toBeNull();
 
     api.fetchChatTargets.mockResolvedValueOnce([planner("t1", false)]);
     await remount(<PlannerWorkConversation taskId="t1" detail={{ group: "in_progress", status: "running" }} />);
-    expect(container.textContent).toContain("这个任务的规划者当前不可用，暂时无法接收消息。");
+    expect(container.textContent).toContain("规划者现在没在运行。消息发不出去，也不会把它唤醒。");
     expect(container.textContent).not.toContain("任务已结束");
     expect(container.textContent).not.toContain("任务管家");
     expect(input().disabled).toBe(true);

@@ -272,7 +272,7 @@ async def _one(*, task_id: str, step_id: str, check: Check, attempt: int, work_d
         if finished is None:
             raise EvidenceUnavailable("evidence record no longer running")
         logger.info("acceptance check %s %s exit=%s", check.id, finished["state"], finished["exit_code"])
-        await activity.insert_activity(task_id=task_id, kind="acceptance_check", summary=(
+        await activity.insert_activity(task_id=task_id, kind="acceptance_check", category=activity.ActivityCategory.PROGRESS, summary=(
             f"Check {check.id} {finished['state']}" + (f": {finished['error_kind']}" if finished["error_kind"] else
                                                      f" (exit {finished['exit_code']})")))
         return finished

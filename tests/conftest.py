@@ -815,6 +815,18 @@ def _own_task_end_listeners(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _own_profile_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whether the operator profile keeps group turns out of main (its switch, and the flag that main's session holds
+    it) is process-wide state that a turn or a settings update sets; no test inherits it from an earlier one."""
+    session_routing = sys.modules.get("looper.agents.session_routing")
+    if session_routing is None:
+        return
+
+    monkeypatch.setattr(session_routing, "_profile_isolation", False)
+    monkeypatch.setattr(session_routing, "_main_holds_profile", False)
+
+
+@pytest.fixture(autouse=True)
 def _no_live_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     """The runs going on now and their token windows belong to one test, not to earlier recorders in this worker."""
     live_runs = sys.modules.get("looper.agents.live_runs")
@@ -842,6 +854,24 @@ def _own_resident_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     a stand-in session stays in the process-wide pool until the garbage collector frees it, and the metrics API's
     resident count then failed on the stand-in (503) in whichever test ran next in that worker. Each test gets its own."""
     own_resident_pool(monkeypatch)
+
+
+def own_task_manager_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop a task Manager pool an earlier test left in this process (the autouse fixture below, and the test that
+    checks it)."""
+    task_manager = sys.modules.get("looper.agents.tiers.task_manager")
+    if task_manager is None:
+        return
+
+    monkeypatch.setattr(task_manager, "_pool", None)
+
+
+@pytest.fixture(autouse=True)
+def _own_task_manager_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The task Manager pool is one per process. A test that builds one and does not shut it down leaves it for the
+    next test on that worker; deleting a task then forgets a manager session through a database pool that test never
+    opened. Each test starts without that leftover."""
+    own_task_manager_pool(monkeypatch)
 
 
 @pytest.fixture(autouse=True)

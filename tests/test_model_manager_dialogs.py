@@ -246,7 +246,8 @@ def action(tool, verb, *, status="ok", **arguments):
 def test_projects_root_dialogs_are_opt_in_and_do_not_supply_a_directory():
     assert dialogs.Dialog("default", ()).projects_root is False
     assert {d.id for d in dialogs.DIALOGS if d.projects_root} == {
-        "root_new_project", "root_ask_project", "project_move_dir"}
+        "root_new_project", "root_ask_project", "project_move_dir",
+        "new_project_create_start"}
     for case in dialogs.select(["root_new_project", "root_ask_project"]):
         for say in case.says:
             for _, arguments in say.fake:
@@ -678,7 +679,7 @@ def test_provider_key_case_fails_observable_mutations(monkeypatch, mutation):
                            "protocol": "anthropic-messages"}]
     actions = [action("looper_providers", "register"), action("looper_models", "create")]
     look = observed(monkeypatch, registry, actions)
-    check = dialogs.select(["provider_key"])[0].says[0].check
+    check = dialogs.select(["provider_key"])[0].says[-1].check
     assert check(look) is None  # Positive control before every negative mutation.
     if mutation == "wrong_protocol":
         registry["models"][0]["protocol"] = "openai-chat"
@@ -719,7 +720,7 @@ def test_custom_case_checks_database_reference_actual_binding_and_cost(monkeypat
     actions = [action("looper_providers", "register"), action("looper_models", "create"),
                action("looper_agent_profiles", "create")]
     look = observed(monkeypatch, registry, actions, row=row)
-    check = dialogs.select(["model_custom"])[0].says[0].check
+    check = dialogs.select(["model_custom"])[0].says[-1].check
     assert check(look) is None
     if mutation == "protocol":
         row["model"]["protocol"] = row["endpoint"]["protocol"] = "openai-chat"
@@ -780,9 +781,16 @@ def test_fake_dialog_outcome_uses_observations_instead_of_success_words(monkeypa
     monkeypatch.setattr(dialogs, "_last_action", lambda *_: 0)
     monkeypatch.setattr(dialogs, "_trail", lambda *_: deepcopy(actions))
     monkeypatch.setattr(dialogs, "_stop_leftovers", lambda *_: None)
+    asked = action("looper_providers", "register", status="needs_confirmation", name="eval-new")
+    confirmed, done = [asked], list(actions)
+    monkeypatch.setattr(dialogs, "_trail", lambda *_: deepcopy(confirmed))
     def ask(api, session, text, **kwargs):
-        calls = json.loads(scenarios.read_text())["manager"][text]
-        assert [call[0] for call in calls] == ["looper_providers", "looper_models"]
+        calls = [call[0] for call in json.loads(scenarios.read_text())["manager"][text]]
+        if text != "确认。":
+            assert calls == ["looper_providers"]
+            return "请确认。"
+        assert calls == ["looper_confirm", "looper_models"]
+        confirmed[:] = done
         return "已成功创建正确的模型。" + (dialogs.FAKE_KEY if mutation == "key_echo" else "")
     monkeypatch.setattr(dialogs, "_ask", ask)
     scenarios = tmp_path / "scenarios.json"

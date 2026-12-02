@@ -620,8 +620,8 @@ def test_acp_worker_records_refusals_and_ends_the_process_after_a_verdict(agent_
         prepare = AsyncMock(return_value=policy)
         monkeypatch.setattr(acp_policy, "prepare_policy", prepare)
         vault_root = tmp_path / "knowledge"
-        monkeypatch.setattr(worker.vault, "load", AsyncMock(return_value=(None, "unreadable vault")
-            if case == "vault_unavailable" else (SimpleNamespace(path=vault_root), None)))
+        monkeypatch.setattr(worker.vault, "load_any", AsyncMock(return_value=(None, "unreadable vault")
+            if case == "vault_unavailable" else (SimpleNamespace(path=vault_root, backend="files"), None)))
         spawn = worker.proc_tree.spawn
         processes = []
         async def tracked_spawn(*args, **kwargs):

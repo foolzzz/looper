@@ -385,6 +385,7 @@ function WorkPageContent({
         className={wide ? "min-h-0 w-72 shrink-0 overflow-y-auto border-l border-border"
           : "fixed inset-0 z-50 overflow-y-auto bg-background"}>
         {!wide && <div className="border-b border-border p-3"><Button variant="outline" onClick={closePanel}>关闭任务详情</Button></div>}
+        <WorkSteps task={selected} onOpenGate={step => openGate(step.step_key)} />
         {!draftControls && <WorkControls task={selected} onRefresh={refreshDetail} />}
         <WorkRequirement task={selected} onRefresh={async () => { await refreshDetail(); }} />
         <WorkTaskManagerModel
@@ -394,7 +395,6 @@ function WorkPageContent({
           onReread={() => Promise.reject(new Error("task manager profile read is not available"))}
         />
         <WorkTaskSandbox projectId={selected.project_id ?? null} />
-        <WorkSteps task={selected} onOpenGate={step => openGate(step.step_key)} />
         <WorkGates task={selected} onOpenGate={openGate} />
         <div className="p-4"><WorkChanges taskId={taskId} visible pendingWorkspace={isUnstartedTask(selected.status)}
           awaitingWorkspace={awaitingTaskWorkspace(selected.status)} /></div>

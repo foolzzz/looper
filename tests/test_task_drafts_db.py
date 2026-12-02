@@ -338,13 +338,18 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "tasks.task_manager_branch_set", "tasks.task_manager_ref_report_resolve",  # operator-only, no Manager tool
         "projects.task_manager_sandbox_get", "projects.task_manager_sandbox_update",  # operator-only, no Manager tool
         "network_pause.get", "network_pause.update",
+        "manager_shell_sandbox.get", "manager_shell_sandbox.update",  # operator-only, no Manager tool
         # worker.interrupted_hint.enabled (default off; these only read and store it)
         "worker_interrupted_hint.get", "worker_interrupted_hint.update",
         # Chat-scope members, all operator-only with no Manager tool; they read or write settings that only act
         # once scoped routing is on (operations member: capability_sets.*, chat_scope_overrides.*; resident-cap
         # member: resident_limits.*).
         "capability_sets.get", "capability_sets.list", "chat_scope_overrides.delete", "chat_scope_overrides.list",
-        "chat_scope_overrides.put", "resident_limits.get", "resident_limits.update"}
+        "chat_scope_overrides.put", "resident_limits.get", "resident_limits.update",
+        # Local DSH plugin registration: operator-only, no Manager tool.
+        "dsh_plugins.list", "dsh_plugins.register", "dsh_plugins.select", "dsh_plugins.unregister",
+        # The experimental switch for plugins on an Agent Profile: operator-only, no Manager tool.
+        "dsh_plugins.switch_get", "dsh_plugins.switch_update"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

@@ -487,7 +487,7 @@ class GateReminders:
             waited = _hours(gate.get("opened_at"))
             text = f"Still waiting for you ({waited} h): {gate['topic']}"
             await db_user_gates.record_reminder(gate["step_id"], gate["task_id"], text)
-            await db_activity.insert_activity(task_id=gate["task_id"], worker="planner", kind="phase",
+            await db_activity.insert_activity(task_id=gate["task_id"], worker="planner", kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                                               summary=f"Gate {gate['step_key']} still waits for the user "
                                                       f"(waited {waited} h); reminder noted"[:500])
         return len(due)

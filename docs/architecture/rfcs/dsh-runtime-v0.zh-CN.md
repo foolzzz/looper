@@ -39,7 +39,7 @@
 |---|---|---|---|
 | headless，每轮进程 + persisted Session | JSONL 含 step 用量；可复用 `PerTurnSession`，故障范围是单轮 | 每轮冷启动，无运行中消息输入 | **v0 推荐** |
 | ACP 常驻 | README 已证明 headless stdio 与恢复，省进程启动 | busy prompt 被拒绝；`usage_update.used/size` 只有上下文压力，需另接 durable log 才能精确计费 | 后续阶段 |
-| SDK 常驻 | 可做深度控制 | 新增协议、计费和生命周期集成，超出最小接入 | 不做 |
+| SDK 常驻（`dsh --profile sdk`，一会话一进程） | 官方 stdio JSON-RPC，每个会话一个进程 | 只覆盖传输和生命周期；真实角色在组合能力标志打开前拒绝启动；工具、准入、只读、插件和取消仍无行为。启动组合见 5.1 | 传输已实现，默认关闭。`[runtimes] dsh = "sdk"` 不把 Profile 挪到这条路径 |
 
 ACP 是有证据的可行候选，不是“不能 headless”。它没有直接 busy steer；cancel → 等待静止 → 新 prompt 是中断后继续，不能冒充原生 steering。[D2,D3,D12]
 
@@ -71,7 +71,7 @@ owner 数据位于 `<runtime_root>/.local/dsh/owners/<opaque-owner>/`，其下�
 
 - `auth=API_KEY` 且含 `ANTHROPIC_MESSAGES`；纯 `OPENAI_CHAT`、Responses、OAuth 拒绝。
 - 精确模型映射：`deepseek-flash` / `deepseek-flash[1m]` → `deepseek-flash`；`deepseek-v4-pro` / `deepseek-v4-pro[1m]` → `deepseek-v4-pro`。保留原 provider catalog 的成员校验。其他别名直接拒绝，不做前缀或日期后缀猜测。（已取代：现在接受 provider 下保存的任何模型，模型 id 原样发送，只有两个 `[1m]` 别名在发送时去掉后缀；registry view 的 DSH `supported_models` 为 null。）
-- effort：未设则采用 dsh 默认 `high`；dsh 包本身接受 `off / low / high / max`，但 Looper 当前设置入口没有 `off`，v0 对外仅接受 `low / high / max`；拒绝 `off/medium/xhigh`，不静默映射，也不扩大共享 effort 枚举。
+- effort：未设则采用 dsh 默认 `high`；dsh 包本身接受 `off / low / high / max`，Looper 同样接受 `off`（关闭思考；默认仍是 `high`），拒绝 `medium/xhigh`，不静默映射，也不扩大共享 effort 枚举。
 - `baseURL` 取绑定 provider 的 `base_url`，为空才用 `https://api.deepseek.com/anthropic`。沿用 URL 校验；传给 dsh 由其追加 `/v1/messages`，已有最终 `/v1` 不重复。不能把 OpenAI `/v1/chat/completions` 根改写成 Messages 根。[D8]
 
 同一 adapter 校验函数在 Profile 创建/更新、provider 更新影响检查、运行时绑定调用；registry view 增加可选 `supported_models`（其他 runtime 为 null），UI 消费同一精确集合。无需新 DB 厂商字段。DeepSeek preset 已有 Messages API 和 `[1m]` catalog；无需改其默认模型。
@@ -119,6 +119,22 @@ bootstrap 替换 **required 的 `headless-runner` entry**，保留原 runner 的
 ### 能力目录
 
 只把 Looper 已安装 skill 的受管快照转换成 dsh filesystem skill roots；project 的知识索引保持按路径读取。Claude plugin 的 hooks、commands、agents、output styles 不转译；外部 MCP 来自 catalog 的配置，不从 plugin 内重复发现。`launch_record.runtime_catalog` 精确列出加载/省略清单，不声明支持完整 Claude 插件。若某 skill frontmatter 不兼容，应显式标省略并给原因，不能 silently drop。[D13]
+
+### 5.1 sdk 入口的启动组合（`runtimes/dsh_sdk_composition.py`）
+
+官方 `sdk` profile 比默认 runner 多带一批插件（schedule、goal、subagent、job、文件上传、office、远程访问等）；不加约束时模型能看到会自己开回合、把进程留过回合或联网的工具。组合由一份代码常量定义：
+
+- **禁用集** = runner 今天的禁用集（`runners/dsh/src/sdk.ts`，测试逐项对照源码）∪ sdk 独有且必须关闭的插件 ∪ 反向通道插件（`remote-access`、`typert*`）∪ 被 Looper 自带插件替换的工具插件（`tool-bash`、`bash-sandbox`、`tool-todo`、`tool-working-directory`、`plan-mode`、`mcp-resources`）。`llm-deepseek` 保持启用，它是指向配置端点的模型适配器。
+- **模型可见工具集**按角色固定为白名单：Worker 为 `bash edit glob grep read write`。进程内由随 Looper 发版的 guard 插件在每个 agent 创建时 `tools.restrict({allow})`，白名单外的调用在执行前被拒绝；多一个或少一个都会让钉住测试变红。同时钉住 `--dump-config` 里启用的插件 id 集合，升版带来的新服务、hook、定时器也会让它变红。
+- **随 Looper 发版的插件**（`runtimes/dsh_plugins/`，`engines.dsh` 精确匹配，从包目录以 file URL 加载，不进用户插件仓）：guard（工具白名单 + 路径边界，端口自 runner 的 `checkedPath/pathGuard`）与 bash（端口自 runner 的 `exec.ts`：独立进程组、超时先 TERM 后 KILL、100 KB 输出上限、进程死亡后仍清理进程组，调用结束后继续跟踪进程组直到它消失；超时必须是正整数且有上限；shell 的环境是白名单，只含 Looper 在配置里列出的名字，不含模型 key 和 `DSH_` 变量）。整个目录有内容指纹，启动时重算，与代码里的常量不一致就拒绝启动；工作目录或附加目录不存在、插件文件缺失也在启动前拒绝。guard 在读配置之前就登记「全部拒绝」，配置不可用时保持这个状态并在 stderr 报告，不抛错（DSH 对可选条目的激活失败只告警，抛错会丢掉它已登记的限制）。启动后由宿主检查：stderr 出现未激活条目或 guard 的全部拒绝告警、或首个请求的工具集不等于角色白名单，就停掉进程、不发提示。`permission` 条目永远无法激活，所以显式禁用，健康启动不应有任何未激活条目。
+- **沙箱与审批**：`sandbox-policy` 为 `danger-full-access`（DSH 的 bash 不是沙箱，工作目录之外的约束只有上面的路径边界和模型可见工具集），`approval` 为 `never`。
+- **环境与目录**：进程环境由固定名单构造：服务进程的 `PATH`（设置里的 `PATH` 一律拒绝，不能选 node）、代理和证书名、语言/时区/终端名，加上 Looper 的私有目录和 provider 绑定；设置里只能写语言/时区/终端名，其他名字（`NODE_*`、`LD_*`、`OPENSSL_*`、`BASH_ENV`、未列出的任何名字）在启动前拒绝，服务进程自带的名单外变量被丢弃。每次启动用一个新的（或空的）私有根，不复用上一次的文件，所以残留的 patch 层不会影响下一次；私有 `HOME`/`DSH_HOME`/`TMPDIR`/XDG 目录 0700，不得是符号链接，不得在工作目录或附加目录之内；patch 文件放在私有 `control` 目录（0600），会话的文件工具够不到。`read_only` 与 Worker 工具集（含 bash、edit、write）的组合直接拒绝。
+- **反向请求**：进程发给宿主的请求一律回 `-32601` 并记日志；格式不合法的请求（method 不是文本、id 类型不对、帧不是对象）回 `-32600` 并记日志；通知和响应不应答；宿主不注册任何处理器。
+- 一次性的无工具启动（advisor、judge）不使用这份组合，补丁字节不变。
+
+- **已知限制**：shell 的环境里没有模型 key，但 shell 仍可通过进程表（`ps -E`）读到 dsh 进程的环境，包括 key；把 key 移出进程环境属于后续的准入网关切片（P2a）。shell 不是沙箱，命令以操作者身份运行。
+
+目前只有 Worker 有组合，其他角色请求时拒绝。传输层已落地且默认关闭（`[runtimes] dsh = "sdk"`），真实角色在组合能力标志打开前拒绝启动；选择该值不会加载这份组合。
 
 ## 6. 平台 MCP：保留现有桥
 
@@ -204,3 +220,28 @@ CLI 的 serve/PATH 探测已泛化，无新专属参数。Telegram/Lark 与 Dash
 | UI 浏览器、真实渠道和费用完整性 | **untested，待验收** | Dashboard/Telegram/Lark 共用 adapter；渠道仅替身，未真发。浏览器截图/build 本切片未重跑；有效 append 的 Claude/OMP 对照、官方 reader 与 root observed cost 的真实对账、summary/search/child/consult 费用覆盖均未知。 |
 
 排障时实际复现了任务超时、consult 启动/费用拒绝及审计回读失败；修复后上述完整 smoke 通过。原始阻塞是依赖 Claude 的健康检查误重启并取消 Reviewer；后续发现并修复无 MCP consult、受限 consult 计费、Worker 等待未来 Reviewer 的循环和审计 command 的 owner 不符。官方 Session reader 仍为 unavailable（9 个 owner 不可读），未宣称完整费用对账通过；其他未执行范围仍保持 untested。CLI 无专属参数，Dashboard、Telegram、Lark 的共享入口无需新增渠道参数或发送逻辑。
+
+## 10. 本地插件登记（登记一步，使用在后续 PR）
+
+DSH 插件是引擎属性，不进能力目录。本节只描述登记：把操作者指定的本地插件目录**复制**进 Looper 管理的内容寻址不可变存储，登记之后源目录不再被读取。实现在 `looper/agents/dsh_plugins.py`，入口是仅操作者可用的 v1 操作 `dsh_plugins.list / register / select / unregister`（`loopercli dsh-plugins …`）；不是 Manager 工具，API 客户端一律被拒（与 `#1963` 同一规则）。
+
+- **顺序**：`register` 先暂存（复制、离线安装、算指纹，**不运行任何插件代码**），答 `needs_confirmation`，确认文本列出文件清单、整棵已安装插件目录的指纹和两条原文警示（「插件工具不受 DSH 沙箱约束，在进程内以操作者身份执行。」「在准入网关上线之前，插件还能读到这个 Profile 的模型 API key。」）以及诚实边界（路径检查只防误改和间接注入，防不住同一操作系统用户的攻击者）。确认由服务端强制：没有走过确认暂存的调用在 `run` 里被拒。确认后才在一份临时副本（临时 DSH home 里）启动一次、记录工具与配置键；存入的是冒烟前的那棵树，复核等于确认过的指纹，冒烟写下的任何东西随临时副本丢弃。移入存储之后的复核或写注册表失败时，存储里的目录随即删除，不留半登记的目录，同一棵树可以再次登记。被拒绝的登记也可能已经运行过插件代码，并可能留下脱离进程组的子进程。
+- **复制规则**：整包目录，不带 `node_modules` 和 `.git`；插件自己的 `package.json` 从副本读取；复制时不跟随链接（列清单之后新出现的链接拒绝）；符号链接、`.npmrc`、`.pnpmfile.cjs`/`.pnpmfile.mjs`、`pnpm-workspace.yaml`、非常规文件一律拒绝并列出；源目录必须是绝对路径，且不在、也不包含运行时根目录或任何已知工作目录（项目、任务、计划任务、模板、步骤工作区）。
+- **安装**：`pnpm install --offline --ignore-scripts --ignore-pnpmfile`，干净的 HOME 和 `npm_config_*`（从空环境构造，不继承 `NODE_*`、令牌或操作者的 `~/.npmrc`），存储目录在临时 HOME 内、按副本导入。依赖只接受绝对 `file:` 路径指向的 tarball，且其真实路径必须在插件自己的源目录之内（随副本复制、列入文件清单和哈希，包管理器从副本读取），其他写法登记时拒绝；tarball 清单里的传递依赖按同一规则逐个检查（顶层有不止一个 `package.json` 的 tarball 无法确定包管理器会读哪一个，安装前拒绝），路径、link、git、URL、workspace 写法一律拒绝，版本范围写法离线装不上（直接依赖拒绝，传递依赖使安装失败）；安装后再按锁文件和已安装树里的每个 `package.json` 复核；位于引擎自带范围（`@deepseek-ai/`、`@looper/`）的依赖拒绝（防同名遮蔽）；同名依赖指向两个不同 tarball 拒绝。安装/构建脚本不执行，确认文本里列出它们。
+- **指纹与存储**：存储里只有插件树（插件副本、它的 `node_modules`、锁文件、安装清单 `package.json`），没有 DSH home、`cordis*.yml` 或任何 profile 文件。sha256 覆盖的正是移入存储的那一遍遍历；文件内容、可执行位、符号链接目标都算；符号链接逐跳解析后指向树外的拒绝。`verify_registered` 对同一遍历重算并返回插件树路径，缺失、新增或改动任一字节都拒绝。封存后的存储保持只读：启动时每次新建一个可写的 DSH home，其 profile 用符号链接引用存储里的插件树（`place_tree`），引擎自己写的文件落在新 home 里；启动前必须先过 `verify_registered`，供后续 Agent Profile 启动调用。
+- **冒烟**：用本地假端点启动一次 `dsh --profile` 副本，stdout 出现非协议行则以 `stdout_polluted` 拒绝登记；工具集与不带插件的基线启动做差得到该插件注册的工具；插件工具与内置工具同名（定义不同，或同名出现两次）时记录并以 `tool_name_collision` 拒绝，不会被集合差悄悄吃掉（定义逐字节相同的同名工具无法区分，属已知限制）。冒烟没有沙箱，环境从空构造（私有 HOME 与 DSH home，无操作者令牌与数据库地址，本地假模型端点）。
+- **版本**：同名重登是新的不可变版本并成为默认选择，旧版本保留给运行中的会话；回滚是 `select` 旧版本；被 Profile 引用的插件不能卸载，错误里点名这些 Profile（引用查询随 Profile 字段落地，当前没有 Profile 字段，返回空）。
+- **可选内置插件**：显式白名单（代码常量，逐个评审），排除 hooks 桥和 MCP 客户端；config 键必须已知，路径型取值必须是绝对路径并通过与源目录相同的检查，config 进指纹，导出时凡键名含 key/token/secret/pass/pwd/jwt/private/auth/credential/cookie/session 的字符串、对象和数组整体掩码，形如 `Bearer …` 的取值掩码，URL 里的用户名密码和查询串/片段里名字像秘密的参数值替换，形如 JWT、常见令牌前缀、长令牌样 blob 或自带 token/secret 字样的无空白取值整体掩码，名字像秘密的键下的数字掩码（`max`、`limit`、`timeout` 这类计数键除外），路径值只留哈希。
+- **未包含**：dashboard 页面、网关与平台工具；使用见第 11 节。
+
+
+## 11. Profile 使用本地插件（实验，默认关闭）
+
+`engine_options.dsh_plugins: [{id, name, version, fingerprint, config}]` 是 Agent Profile 的类型化字段；旧行读作空列表，存 `{}`。config 进指纹和启动清单，导出时掩码（附 `config_sha256`；导入时掩码值按哈希从已存 Profile 还原，否则拒绝）。只有声明支持的运行时（DSH）接受它。
+
+- **写入**：和 `env` 同一个按路径的写保护（`env_guard`，含配置导入）：模型和 API 客户端不能写，原样回传的已存值被丢弃，操作者照常写。
+- **拒绝（保存时，所有 agent_setting_layers 层、任务与计划选择、Manager 会话、导入和 Profile 更新都经 `check_roles`，启动时再查一次，失败即关闭）**：带插件的 Profile 只能给 Worker；已绑到其他角色的 Profile 不能加插件；开启 agent room 的任务若会走 sdk 路径被拒。explorer 与 consult 拿到去掉插件的 Profile，并写一条审计行。
+- **Reviewer**：以 `Access.FULL` 启动（`Launch.access_level` 只对 Planner 返回只读），因此不给 Reviewer 绑定带插件的 Profile。
+- **启动计划**（纯函数 `dsh_sdk_launch.plan_launch`）：对每个插件 `verify_registered`；patch 的 insert 条目与 #1990 的组合合并；插件树从存储只读引用到每次新建的 home；守卫白名单只多出记录在案的插件工具；清单含每个插件的名称、版本、指纹、config 哈希和 patch 哈希。已固定的旧指纹仍可启动，只有「没有选中版本」算未选。
+- **开关**：操作者专用的 `dsh_plugins.switch_get` 与 `switch_update`，说明里写明「在准入网关上线之前，插件还能读到这个 Profile 的模型 API key。」
+- **未包含**：sdk 入口本身（#1989）；在它合入前 `sdk_entry_enabled` 恒为假，带插件的 Profile 启动即拒绝。

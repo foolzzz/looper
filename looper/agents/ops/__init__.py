@@ -132,6 +132,12 @@ class TurnOrigin(str, Enum):
     TRIAGE = "triage"
 
 
+class QuotingBlock(str):
+    """A confirmation among ``Turn.blocks`` that quotes texts. The reply shows it before everything else, so that
+    nothing the model or another line leaves open (a code fence, an HTML block) changes how its quotes are
+    rendered."""
+
+
 @dataclass
 class Turn:
     """The Manager turn calls belong to: the message it answers and its chat, one Claude runs on its own, or a
@@ -215,6 +221,12 @@ class Call:
     scope: OpsScope = None  # type: ignore[assignment]
     # Trusted state captured while composing a confirmation, carried to its execution; never tool arguments.
     confirmation: dict[str, Any] = field(default_factory=dict)
+    # The marks of outside content the turn holds (``ManagerOps._outside_content``), set for the tools that write
+    # prompt texts (``prompt_fields``); empty for none.
+    outside: tuple[str, ...] = ()
+    # Marks a task as having taken leads (``ManagerOps._mark_task``); a task started as it is created needs the mark
+    # written before the start. None where there is nothing to mark (a Planner's tool, a test).
+    mark_task: Callable[[str | None], Awaitable[None]] | None = None
 
     def __post_init__(self) -> None:
         if self.scope is None:

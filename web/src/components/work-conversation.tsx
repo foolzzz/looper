@@ -117,12 +117,12 @@ export type TaskConversationHintState =
 /** Work renders Chinese. English is the same answerer's other language. */
 const TASK_CONVERSATION_HINTS: Record<TaskConversationHintState, Record<"zh" | "en", (name: string) => string>> = {
   ready: {
-    zh: (name) => `发送消息与这个任务的${name}对话。`,
-    en: (name) => `Send a message to this task's ${name}.`,
+    zh: (name) => `发给这个任务正在运行的${name}。它处理完手头这一轮才会看，没有固定回复时间。`,
+    en: (name) => `This goes to the ${name} running this task. It looks at the message after it finishes its current turn, and there is no fixed reply time.`,
   },
   unavailable: {
-    zh: (name) => `这个任务的${name}当前不可用，暂时无法接收消息。`,
-    en: (name) => `This task's ${name} is unavailable and cannot take messages right now.`,
+    zh: (name) => `${name}现在没在运行。消息发不出去，也不会把它唤醒。`,
+    en: (name) => `The ${name} is not running. The message cannot be sent, and it will not wake the ${name}.`,
   },
   ended: {
     zh: (name) => `任务已结束，这个任务的${name}不再接收消息。`,
@@ -393,9 +393,11 @@ export function PlannerWorkConversation({
       const address = taskConversationAddress(taskId);
       const party = targets.find((target) => target.kind === address.target.kind && target.task_id === taskId);
       const status = taskStatus ?? party?.status ?? "";
+      // can_send is whether this task's planner process is running, not the reported task status.
+      // A waiting task still accepts a message when its planner is running; a stopped planner is not woken.
       setAvailability({
         canSend: party?.can_send ?? false,
-        reason: party?.can_send ? taskConversationHint("zh") : taskConversationRefusal(status),
+        reason: party?.can_send ? taskConversationHint("zh", "ready") : taskConversationRefusal(status),
       });
     }).catch((error: unknown) => {
       if (ctrl.signal.aborted || turn !== gen.current || (error instanceof Error && error.name === "AbortError")) return;

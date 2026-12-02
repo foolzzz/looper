@@ -9,6 +9,7 @@ from the turn's typed fields; no model can claim it. Setting and checking the fi
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 
 OPERATOR_KEY = "operator_sender_id"
 
@@ -30,6 +31,28 @@ def is_operator(*, channel: str | None, group: bool, sender: str | None, client_
     if channel == "web":
         return client_id is None
     return not group and operator_id is not None and sender is not None and sender == operator_id
+
+
+def is_operator_sender(sender: str | None, operator_id: str | None) -> bool:
+    """The one id comparison behind every in-group operator check: both ids set (non-empty strings) and equal."""
+    return (isinstance(sender, str) and isinstance(operator_id, str) and bool(sender) and bool(operator_id)
+            and sender == operator_id)
+
+
+class GroupSender(StrEnum):
+    OPERATOR = "operator"
+    OTHER = "other"
+
+
+def group_sender(*, channel: str | None, sender: str | None, operator_id: str | None, person: bool) -> GroupSender:
+    """Who wrote a group message: OPERATOR only for a person on a bot channel (Lark or Telegram) whose sender id
+    equals the bot's ``operator_id``; anything missing, unknown or not a person is OTHER. The only in-group operator
+    check: the scoped sessions and the default Manager's operator group session both use it."""
+    from .message import BOT_CHANNEL_TYPES
+
+    if channel in BOT_CHANNEL_TYPES and person and is_operator_sender(sender, operator_id):
+        return GroupSender.OPERATOR
+    return GroupSender.OTHER
 
 
 _DM_LABELS = {"telegram": "Telegram", "lark": "Lark", "lark_bot": "Lark"}

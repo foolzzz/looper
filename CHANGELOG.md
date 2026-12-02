@@ -18,6 +18,38 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.52] - 2026-12-01
+
+A frontend-only patch release on top of v2.15.51, cut from the `v2.15.51` tag with the three work-page pull requests below. The release body is [docs/releases/v2.15.52.md](docs/releases/v2.15.52.md). No backend, API, database or dependency change; a v2.15.51 backend serves it.
+
+### Changed
+
+- **The work page shows the current state and folds repeated progress** ([#1975](https://github.com/foolzzz/looper/pull/1975)): a "现在" block states what the task waits for, the latest conclusion and what you need to do; consecutive progress updates are one row; by default only messages, gates, step lines and errors are shown.
+- **The work page's right column leads with the plan and shows only usable controls** ([#1977](https://github.com/foolzzz/looper/pull/1977)): steps, then controls, then the requirement; the hint above the message box says whether the message can reach the task's planner.
+- **Four follow-up fixes to the "现在" block and the folded progress** ([#1978](https://github.com/foolzzz/looper/pull/1978)): hidden rows no longer split a run, an expanded row stays open, the block fits a phone with an open gate, and a failed wait check shows one short line.
+
+## [2.15.51] - 2026-12-01
+
+Frozen at `e469b43c2` (the merge of [#1960](https://github.com/foolzzz/looper/pull/1960)): everything merged to main after tag `v2.15.50`, up to that commit. The release body is [docs/releases/v2.15.51.md](docs/releases/v2.15.51.md). No database migration and no dependency change. Read Before you upgrade in the release body first.
+
+### Changed
+
+- **The dashboard signs a browser in only on an explicit sign-in** ([#1960](https://github.com/foolzzz/looper/pull/1960)): a page load never signs a browser in. `looper dashboard` (`--print` prints the one-time link) or the password signs in; sessions last 7 days, survive restarts and end with `looper auth sign-out-everywhere`, a password change or clear, or a new operator token. Every browser signed in before the upgrade must sign in again once, and the old token cookie no longer signs in.
+- **The git confinement denies reading other processes' information** ([#1968](https://github.com/foolzzz/looper/pull/1968)) from this release on; v2.15.49 and v2.15.50 did not. The confinement is inactive on the default configuration.
+- **The direct-session sandbox also denies the CLI client credential directory** ([#1964](https://github.com/foolzzz/looper/pull/1964)), also when `XDG_CONFIG_HOME` moves it.
+
+### Added
+
+- **`loopercli model-uses list`** ([#1957](https://github.com/foolzzz/looper/pull/1957)), read-only: where Looper calls a model, which global Agent Profile applies and why another would not.
+
+### Fixed
+
+- **A schedule notice whose send outcome is unknown is logged as "may not have been sent"** ([#1969](https://github.com/foolzzz/looper/pull/1969)); it is not sent again, behaviour unchanged.
+
+### Tests and evaluation tooling
+
+- Assistant experience eval `--stable-context` ([#1961](https://github.com/foolzzz/looper/pull/1961)) and settling an eval launch at its reported cost when only `command_lifecycle` follows the result ([#1967](https://github.com/foolzzz/looper/pull/1967)); no runtime change.
+
 ## [2.15.50] - 2026-12-01
 
 Frozen at `dbc9453f7` (the merge of [#1948](https://github.com/foolzzz/looper/pull/1948)): everything merged to main after tag `v2.15.49`, up to that commit, including [#1937](https://github.com/foolzzz/looper/pull/1937) (tests only). The release body is [docs/releases/v2.15.50.md](docs/releases/v2.15.50.md). No database migration and no dependency change. Read Before you upgrade in the release body first.
