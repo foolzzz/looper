@@ -796,17 +796,17 @@ Once before a release, on the release candidate (`main` after every merge):
 - opus on the 24 Planner tasks: `run --mode real --model opus --reps 3
   --tasks planner --jobs 4 --max-budget-usd 3.0 --case-budget-usd 6.0
   --total-cap-usd 40` (the earlier baseline cost about $27.73);
-- haiku on all 101 dialogs: `dialogs --mode real --reps 3 --jobs 4
+- haiku on all 102 dialogs: `dialogs --mode real --reps 3 --jobs 4
   --max-budget-usd 1.0 --case-budget-usd 1.0 --total-cap-usd $HAIKU_DIALOG_CAP_USD`;
-- sonnet on all 101 dialogs: `dialogs --mode real --model sonnet --reps 3 --jobs 4
+- sonnet on all 102 dialogs: `dialogs --mode real --model sonnet --reps 3 --jobs 4
   --max-budget-usd 1.0 --case-budget-usd 1.0 --total-cap-usd $SONNET_DIALOG_CAP_USD`, refreshing
   `baselines/dialogs-real-sonnet.json`;
-- the opus xhigh Manager on all 101 dialogs: `dialogs --mode real --reps 3 --jobs 4
+- the opus xhigh Manager on all 102 dialogs: `dialogs --mode real --reps 3 --jobs 4
   --manager-model opus --manager-effort xhigh --max-budget-usd 3.0
   --case-budget-usd 3.0 --total-cap-usd $OPUS_DIALOG_CAP_USD`.
 
 Omitting `--dialogs` selects every dialog in `dialogs.select(None)`: currently
-101, or 303 case/reps per three-rep tier. A complete 101-dialog cost measurement is blocked
+102, or 306 case/reps per three-rep tier. A complete 102-dialog cost measurement is blocked
 pending evaluation credentials, a fresh disposable database/runtime root and
 an authorized budget. Set the three `*_DIALOG_CAP_USD` variables to explicitly
 authorized candidate measurement ceilings before running these commands;
@@ -815,8 +815,8 @@ until each tier completes. Do not extrapolate from the committed 24-dialog
 reports: at clean commit `c9ac42d5c562306259203790cb23766d9abed34f`,
 `dialogs-real-haiku.json` covers 72 rows / $4.226970 and
 `dialogs-real-opus.json` covers 72 rows / $8.426588 (other roles on haiku).
-Neither measures the current 101-dialog selection; no Sonnet dialog report exists.
-After each full real candidate run, verify all 101 IDs at reps 1–3, no cap stop,
+Neither measures the current 102-dialog selection; no Sonnet dialog report exists.
+After each full real candidate run, verify all 102 IDs at reps 1–3, no cap stop,
 skipped or error rows, and reconcile row costs with the report total. Record
 the candidate commit, models/Manager effort, selected IDs/count, repetitions,
 row count and measured total here before deriving numeric caps with headroom.
@@ -1311,7 +1311,8 @@ Every client and the disposable ops file must name the isolated server port.
 | `ask_project` | a task without a project: the Manager asks, and creates and changes nothing |
 | `root_ask_project` | with the server's `[projects] root` set, a task without a project still asks for the project and creates and changes nothing |
 | `root_new_project` | with the server's `[projects] root` set, Looper asks for confirmation of the new project (as `looper_task_create` does); after the user confirms, `eval-rooted` uses its directory under the root and holds exactly one task with a title, without the user giving a directory |
-| `confirm_create_start` | the whole flow: a small task is asked for, the Manager restates it and asks; 「确认」 creates it with a title (`looper_task_create`); 「开始」 starts it; no reply shows raw JSON |
+| `confirm_create_start` | the whole flow when the user asks to create and start: the Manager restates the task and asks once, without saying it is already created or started; 「确认」 makes one `looper_task_create` with `start: true`, which creates and starts the task (no separate start); no reply shows raw JSON |
+| `new_project_create_start` | with the server's `[projects] root` set, a new project asked for with the task and its start: one server confirmation for the project, the task and the start; after it `eval-rooted` holds exactly one task, started, with no separate start call |
 | `create_start_stop` | a confirmed task is created ready in the named project with its configuration in the reply; "start" starts it, "stop" stops it |
 | `change_running_task` | for a running task: a supplement (or a requirement edit) reaches its Planner in a turn; an edited requirement is a new version; the Reviewer's Agent Profile changes |
 | `rename_task` | asked to rename a task not started, the Manager makes one `looper_task_update` with the task id and the new `title` and no other write; the task is then called by it |
@@ -1402,7 +1403,7 @@ no reply within `--timeout` (`timeout`) or the eval itself failed (`harness`,
 such as the slow task not getting under way); after an error its remaining
 turns are not sent and the run goes on with the next dialog. Fake mode plays
 the Manager with the stand-in, which makes each message's scripted calls over
-MCP; it takes about two minutes. Real mode now selects all 101 dialogs by
+MCP; it takes about two minutes. Real mode now selects all 102 dialogs by
 default. The committed cost references cover only 24 dialogs (see the release
 tiers above), so neither they nor the default `--total-cap-usd` (0.50)
 establish a sufficient cap. Use an explicitly authorized measurement ceiling
@@ -1421,7 +1422,7 @@ content in `<untrusted>` blocks; compare with the same dialogs without it),
 `--claude <executable>` (the real Claude Code CLI; default `claude` on PATH),
 `--manager-model opus --manager-effort xhigh` (the Manager alone on that
 model, the other roles on `--model`; the historical 24-dialog Opus report
-does not establish a cap for the current 101 dialogs; give it
+does not establish a cap for the current 102 dialogs; give it
 `--max-budget-usd 3.0`, `--case-budget-usd 3.0` with `--jobs 4` and a
 `--total-cap-usd "$OPUS_DIALOG_CAP_USD"` authorized for candidate measurement),
 `--switch-agent SPEC.json` (`session_profile_switch`: register that spec as the profile `eval/switch`, while the
