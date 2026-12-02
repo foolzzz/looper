@@ -1,7 +1,10 @@
+import { useState } from "react";
 import { TaskGates } from "@/components/task-gates";
+import { Button } from "@/components/ui/button";
 import type { TaskDetail, TaskStep, TaskWait, UserGate } from "@/lib/api";
 import { isActiveTask } from "@/lib/api";
 import { gateWaitsOn, isGateShown, isGateWaiting } from "@/lib/gates";
+import { cn } from "@/lib/utils";
 import { formatWhen } from "@/lib/work";
 import type { WorkPaneMessage } from "./work-conversation";
 
@@ -11,6 +14,22 @@ export interface NowCopy {
   conclusion: string;
   /** An open gate, or a discussion whose turn is the user's. */
   needsYou: boolean;
+  /** The wait's full last_error, when the sentence is that wait. Empty otherwise. */
+  errorDetail: string;
+}
+
+const ERROR_LINE = 80;
+const STACK_LINE = /^(?:traceback \(most recent call last\):|stack trace:|caused by:|\s*at\s+.+\(.+:\d+|file ".+", line \d+)/i;
+
+/** First plain line of a wait error, bounded. A stack trace is not the line the sentence shows. */
+function plainError(raw: string): { short: string; full: string } | null {
+  const full = raw.replace(/\r\n/g, "\n").trim();
+  if (!full) return null;
+  const lines = full.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+  const plain = lines.find((line) => !STACK_LINE.test(line));
+  if (!plain) return { short: "", full };
+  const short = plain.length > ERROR_LINE ? `${plain.slice(0, ERROR_LINE)}…` : plain;
+  return { short, full };
 }
 
 const OPEN_WAIT = new Set<TaskWait["state"]>(["waiting", "timed_out", "cancel_requested"]);
@@ -67,13 +86,17 @@ const WAIT_RESULT: Record<NonNullable<TaskWait["last_result"]>, string> = {
   error: "出错",
 };
 
-function waitSentence(wait: TaskWait): string {
+function waitSentence(wait: TaskWait): { sentence: string; errorDetail: string } {
   const result = wait.last_result ? WAIT_RESULT[wait.last_result] : "尚无结果";
-  const error = wait.last_result === "error" && wait.last_error ? `（${wait.last_error}）` : "";
+  const plain = wait.last_result === "error" && wait.last_error ? plainError(wait.last_error) : null;
+  const error = plain?.short ? `（${plain.short}）` : "";
   const last = wait.last_checked_at ? `${formatWhen(wait.last_checked_at)}，结果${result}${error}` : "尚未检查";
   const next = wait.next_check_at ? formatWhen(wait.next_check_at) : "没有安排";
   const why = wait.state === "timed_out" ? "已超时，仍在等规划助手处理" : wait.state === "cancel_requested" ? "已请求取消" : "直到" + checkClause(wait);
-  return `正在等待「${wait.step}」：${wait.topic}，${why}，上次检查 ${last}，下次检查 ${next}`;
+  return {
+    sentence: `正在等待「${wait.step}」：${wait.topic}，${why}，上次检查 ${last}，下次检查 ${next}`,
+    errorDetail: plain?.full ?? "",
+  };
 }
 
 function userGate(task: TaskDetail): UserGate | undefined {
@@ -81,49 +104,59 @@ function userGate(task: TaskDetail): UserGate | undefined {
   return (task.gates ?? []).find((gate) => isGateShown(gate) && isGateWaiting(gate) && gateWaitsOn(gate, active) === "user");
 }
 
-/** One sentence of the task's current wait, from fields the task detail already carries. */
-export function nowState(task: TaskDetail): string {
+function described(task: TaskDetail): { state: string; errorDetail: string } {
   if (task.network_pause) {
     const pause = task.network_pause;
-    return `任务因网络暂停，直到 ${formatWhen(pause.deadline) || pause.deadline}，原因：${pause.reason}`;
+    return { state: `任务因网络暂停，直到 ${formatWhen(pause.deadline) || pause.deadline}，原因：${pause.reason}`, errorDetail: "" };
   }
   const yours = userGate(task);
   if (yours) {
     const question = yours.agenda.find((item) => item.status === "open")?.question;
-    return question ? `正在等你回复关卡「${yours.step}」：${question}` : `正在等你回复关卡「${yours.step}」：${yours.topic}`;
+    const state = question ? `正在等你回复关卡「${yours.step}」：${question}` : `正在等你回复关卡「${yours.step}」：${yours.topic}`;
+    return { state, errorDetail: "" };
   }
   const active = isActiveTask(task);
   const planner = (task.gates ?? []).find((gate) => isGateWaiting(gate) && gateWaitsOn(gate, active) === "planner");
-  if (planner) return `正在等规划助手回复关卡「${planner.step}」：${planner.topic}`;
+  if (planner) return { state: `正在等规划助手回复关卡「${planner.step}」：${planner.topic}`, errorDetail: "" };
   const wait = (task.waits ?? []).find((item) => OPEN_WAIT.has(item.state))
     ?? ((task.status === "waiting" || task.phase === "waiting")
       ? (task.waits ?? []).find((item) => item.state === "ready")
       : undefined);
-  if (wait) return waitSentence(wait);
-  if (task.status === "failed") return `任务失败：${text(task.error) || text(task.result_summary) || "没有错误说明"}`;
-  if (task.status === "completed") return text(task.result_summary) ? `任务已完成：${text(task.result_summary)}` : "任务已完成";
-  if (task.status === "stopped") return "任务已停止";
-  if (task.status === "cancelled") return "任务已取消";
-  if (task.status === "waiting_user") return "任务在等你回复，但没有待答关卡";
+  if (wait) {
+    const spoken = waitSentence(wait);
+    return { state: spoken.sentence, errorDetail: spoken.errorDetail };
+  }
+  if (task.status === "failed") return { state: `任务失败：${text(task.error) || text(task.result_summary) || "没有错误说明"}`, errorDetail: "" };
+  if (task.status === "completed") return { state: text(task.result_summary) ? `任务已完成：${text(task.result_summary)}` : "任务已完成", errorDetail: "" };
+  if (task.status === "stopped") return { state: "任务已停止", errorDetail: "" };
+  if (task.status === "cancelled") return { state: "任务已取消", errorDetail: "" };
+  if (task.status === "waiting_user") return { state: "任务在等你回复，但没有待答关卡", errorDetail: "" };
   const steps = task.steps ?? [];
-  if (UNSTARTED.has(task.status) && steps.length === 0) return "任务尚未开始";
+  if (UNSTARTED.has(task.status) && steps.length === 0) return { state: "任务尚未开始", errorDetail: "" };
   const running = steps.find((step) => RUNNING_STEP.has(step.status));
   const now = text(task.progress?.[0]?.now);
   const phase = text(task.phase) || text(task.status);
-  if (running && now) return `正在执行步骤「${running.step_key}」：${now}`;
-  if (running) return `正在执行步骤「${running.step_key}」，阶段 ${phase}`;
-  if (now) return `正在进行：${now}`;
-  if (task.status === "waiting" || task.phase === "waiting") return `任务在等待，阶段 ${phase}`;
-  if (phase) return `任务进行中，阶段 ${phase}`;
-  return "还没有状态";
+  if (running && now) return { state: `正在执行步骤「${running.step_key}」：${now}`, errorDetail: "" };
+  if (running) return { state: `正在执行步骤「${running.step_key}」，阶段 ${phase}`, errorDetail: "" };
+  if (now) return { state: `正在进行：${now}`, errorDetail: "" };
+  if (task.status === "waiting" || task.phase === "waiting") return { state: `任务在等待，阶段 ${phase}`, errorDetail: "" };
+  if (phase) return { state: `任务进行中，阶段 ${phase}`, errorDetail: "" };
+  return { state: "还没有状态", errorDetail: "" };
+}
+
+/** One sentence of the task's current wait, from fields the task detail already carries. */
+export function nowState(task: TaskDetail): string {
+  return described(task).state;
 }
 
 export function nowCopy(task: TaskDetail, messages: WorkPaneMessage[]): NowCopy {
   const gates = (task.gates ?? []).filter(isGateShown);
+  const describedState = described(task);
   return {
-    state: nowState(task),
+    state: describedState.state,
     conclusion: nowConclusion(task, messages),
     needsYou: gates.some((gate) => isGateWaiting(gate) && gateWaitsOn(gate, isActiveTask(task)) === "user"),
+    errorDetail: describedState.errorDetail,
   };
 }
 
@@ -136,18 +169,34 @@ export function WorkNow({ task, messages, onGateChanged }: {
   const copy = nowCopy(task, messages);
   const shown = (task.gates ?? []).filter(isGateShown);
   const waiting = shown.some(isGateWaiting);
+  const [open, setOpen] = useState(false);
+  // Below 800px the narrative is one line until "展开". The gate stays outside that line, and the block is not
+  // capped at 50dvh, so the question and the answer box are not clipped.
   return (
-    <section aria-label="现在" data-now="" className="max-h-[50dvh] space-y-2 overflow-y-auto py-3">
-      <h2 className="text-sm font-semibold">现在</h2>
-      <p data-now-state className="text-sm [overflow-wrap:anywhere]">{copy.state}</p>
-      <h3 className="text-xs font-medium text-muted-foreground">最新结论</h3>
-      <p data-now-conclusion className="whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">{copy.conclusion}</p>
+    <section aria-label="现在" data-now="" className="space-y-2 py-3 max-[800px]:max-h-none max-[800px]:overflow-visible min-[801px]:max-h-[50dvh] min-[801px]:overflow-y-auto">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold">现在</h2>
+        <Button type="button" variant="outline" className="min-[801px]:hidden" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+          {open ? "收起" : "展开"}
+        </Button>
+      </div>
+      <p data-now-state className={cn("text-sm [overflow-wrap:anywhere]", !open && "max-[800px]:line-clamp-1")}>{copy.state}</p>
+      {copy.errorDetail && (
+        <details data-now-error className="text-sm">
+          <summary className="min-h-11 cursor-pointer py-2 text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring">详情</summary>
+          <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{copy.errorDetail}</p>
+        </details>
+      )}
+      <div data-now-extra className={cn(!open && "max-[800px]:hidden")}>
+        <h3 className="text-xs font-medium text-muted-foreground">最新结论</h3>
+        <p data-now-conclusion className="whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">{copy.conclusion}</p>
+      </div>
       <h3 className="text-xs font-medium text-muted-foreground">需要你做什么</h3>
       {/* One TaskGates for the whole life of the block, so a reply still being typed survives the gate closing. */}
       {shown.length > 0 && onGateChanged && (
         <TaskGates key="now-gates" task={task} onChanged={onGateChanged} language="zh-CN" />
       )}
-      {!waiting && <p data-now-idle>不需要你操作</p>}
+      {!waiting && <p data-now-idle className={cn(!open && "max-[800px]:hidden")}>不需要你操作</p>}
     </section>
   );
 }
