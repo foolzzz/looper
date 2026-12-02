@@ -358,7 +358,8 @@ def test_the_guard_reads_back_at_launch_and_before_later_turns_and_refuses(tmp_p
 def test_every_refusal_carries_its_own_typed_reason(tmp_path, monkeypatch):
     reasons = manager_shell_sandbox.RefusalReason
     assert {reason.value for reason in reasons} == {
-        "sandbox_unavailable", "launch_not_built", "settings_mismatch", "readback_unanswered"}
+        "sandbox_unavailable", "launch_not_built", "settings_mismatch", "readback_unanswered",
+        "runtime_unsupported", "work_dir_not_isolated"}
     for reason in reasons:
         refused = manager_shell_sandbox.SandboxRefused(reason, "synthetic")
         assert refused.reason is reason
@@ -366,9 +367,12 @@ def test_every_refusal_carries_its_own_typed_reason(tmp_path, monkeypatch):
         assert f"原因：{reason.value}" in refused.reply
     launch = _launch()
 
+    (tmp_path / "work").mkdir()
+    (tmp_path / "runtime").mkdir()
+
     def attach():
         return asyncio.run(manager_shell_sandbox.attach(
-            launch, runtime_root=tmp_path, work_dir=tmp_path, config_file=None))
+            launch, runtime_root=tmp_path / "runtime", work_dir=tmp_path / "work", config_file=None))
 
     monkeypatch.setattr(sandbox, "SUPPORTED_PLATFORM", "no-such-platform")
     with pytest.raises(manager_shell_sandbox.SandboxRefused) as unavailable:
@@ -507,14 +511,16 @@ for line in sys.stdin:
 '''
 
 
-def _converse(root: Path, steps: list) -> list[str]:
-    """One reply per step; each step is a callable run before its message is sent."""
+def _converse(root: Path, steps: list, payloads: list | None = None) -> list[str]:
+    """One reply per step; each step is a callable run before its message is sent. ``root`` is the Manager's work
+    directory; the runtime root is a separate directory (the sandbox refuses a work directory that holds it)."""
 
     async def run() -> list[str]:
-        publication = server_address.Publication(root, "127.0.0.1", PORT)
-        bus = MessageBus(runtime_root=root)
-        stand_in = fake_claude(root / "stand-in", STAND_IN.format(tests=str(Path(__file__).parent)))
-        manager = ManagerAgent(config=ManagerConfig(claude_bin=stand_in, work_dir=root), runtime_root=root)
+        runtime = Path(os.path.realpath(tempfile.mkdtemp(prefix="runtime-")))
+        publication = server_address.Publication(runtime, "127.0.0.1", PORT)
+        bus = MessageBus(runtime_root=runtime)
+        stand_in = fake_claude(runtime / "stand-in", STAND_IN.format(tests=str(Path(__file__).parent)))
+        manager = ManagerAgent(config=ManagerConfig(claude_bin=stand_in, work_dir=root), runtime_root=runtime)
         manager._bus = bus
         replies = []
         try:
@@ -528,6 +534,8 @@ def _converse(root: Path, steps: list) -> list[str]:
                     envelope = queue.get_nowait()
                     if envelope.message_type == MessageType.AGENT_REPLY:
                         replies.append(envelope.payload["text"])
+                        if payloads is not None:
+                            payloads.append(envelope.payload)
         finally:
             await manager.stop()
             await bus.shutdown()
@@ -580,16 +588,20 @@ def test_without_a_published_address_the_turn_is_refused(agent_db, on_macos, mon
     start = AsyncMock(side_effect=AssertionError("must not start"))
     monkeypatch.setattr(claude_cli.ResidentClaude, "start", start)
     answer = _ask_without_process()
-    assert "沙箱" in answer
+    assert "沙箱" in answer and "launch_not_built" in answer
     assert start.await_count == 0
 
 
 def _ask_without_process() -> str:
     async def run() -> str:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            bus = MessageBus(runtime_root=root)
-            manager = ManagerAgent(config=ManagerConfig(claude_bin="claude", work_dir=root), runtime_root=root)
+            root = Path(os.path.realpath(tmp))
+            work = root / "work"
+            work.mkdir()
+            (root / "runtime").mkdir()
+            bus = MessageBus(runtime_root=root / "runtime")
+            manager = ManagerAgent(config=ManagerConfig(claude_bin="claude", work_dir=work),
+                                   runtime_root=root / "runtime")
             manager._bus = bus
             await manager._handle(MessageEnvelope.create(
                 source=WEB, target=MANAGER_ADDRESS, message_type=MessageType.USER_MESSAGE, payload={"text": "hello"}))
@@ -605,3 +617,227 @@ def _ask_without_process() -> str:
             return reply
 
     return asyncio.run(run())
+
+
+# --- the boundary: the work directory must be isolated ---
+
+Condition = manager_shell_sandbox.Condition
+
+
+def _isolated(tmp_path: Path) -> tuple[Path, Path]:
+    work, runtime = tmp_path / "work", tmp_path / "runtime"
+    work.mkdir()
+    runtime.mkdir()
+    return work, runtime
+
+
+def test_an_isolated_work_directory_passes(tmp_path):
+    work, runtime = _isolated(tmp_path)
+    (work / "src").mkdir()
+    assert manager_shell_sandbox.isolation_problem(work, runtime) is None
+
+
+def _service_places(tmp_path, monkeypatch) -> dict[str, Path]:
+    import sys
+
+    import looper
+
+    static = tmp_path / "served" / "dist"
+    static.mkdir(parents=True)
+    (static / "index.html").write_text("synthetic")
+    monkeypatch.setenv("PYTEST_LOOPER_STATIC_DIR", str(static))
+    package = Path(looper.__file__).parent
+    return {"package": package, "package subdirectory": package / "agents", "checkout": package.parent,
+            "above the checkout": package.parent.parent, "environment prefix": Path(sys.prefix),
+            "served dashboard": static, "inside the served dashboard": static / "assets",
+            "above the served dashboard": static.parent}
+
+
+@pytest.mark.parametrize("place", ["package", "package subdirectory", "checkout", "above the checkout",
+                                   "environment prefix", "served dashboard", "inside the served dashboard",
+                                   "above the served dashboard"])
+def test_a_work_directory_that_is_or_holds_the_services_own_tree_is_not_isolated(tmp_path, monkeypatch, place):
+    _, runtime = _isolated(tmp_path)
+    places = _service_places(tmp_path, monkeypatch)
+    problem = manager_shell_sandbox.isolation_problem(places[place], runtime)
+    assert problem is not None and problem[0] is Condition.INSIDE_SERVICE, (place, problem)
+
+
+@pytest.mark.parametrize("where", ["same", "inside", "holds"])
+def test_a_work_directory_that_is_or_holds_the_runtime_root_is_not_isolated(tmp_path, where):
+    work, runtime = _isolated(tmp_path)
+    (runtime / "sub").mkdir()
+    chosen = {"same": runtime, "inside": runtime / "sub", "holds": tmp_path}[where]
+    problem = manager_shell_sandbox.isolation_problem(chosen, runtime)
+    assert problem is not None and problem[0] is Condition.INSIDE_RUNTIME_ROOT
+
+
+@pytest.mark.parametrize("name, condition, kind", [(".git", Condition.HAS_GIT, "dir"), (".git", Condition.HAS_GIT, "file"),
+                                                   (".git", Condition.HAS_GIT, "link"), (".venv", Condition.HAS_VENV, "dir"),
+                                                   (".venv", Condition.HAS_VENV, "link")])
+def test_a_work_directory_with_its_own_git_or_venv_is_not_isolated(tmp_path, name, condition, kind):
+    work, runtime = _isolated(tmp_path)
+    entry = work / name
+    if kind == "dir":
+        entry.mkdir()
+    elif kind == "file":
+        entry.write_text("gitdir: elsewhere")
+    else:
+        entry.symlink_to(tmp_path / "nowhere")  # a dangling link counts
+    problem = manager_shell_sandbox.isolation_problem(work, runtime)
+    assert problem is not None and problem[0] is condition
+
+
+def test_a_work_directory_that_is_a_link_into_the_service_is_not_isolated(tmp_path):
+    import looper
+
+    _, runtime = _isolated(tmp_path)
+    link = tmp_path / "link"
+    link.symlink_to(Path(looper.__file__).parent)
+    problem = manager_shell_sandbox.isolation_problem(link, runtime)
+    assert problem is not None and problem[0] is Condition.INSIDE_SERVICE
+
+
+@pytest.mark.parametrize("condition", [Condition.INSIDE_SERVICE, Condition.INSIDE_RUNTIME_ROOT, Condition.HAS_GIT,
+                                       Condition.HAS_VENV])
+def test_a_launch_in_a_work_directory_that_is_not_isolated_is_refused_with_its_condition(
+        tmp_path, monkeypatch, on_macos, condition):
+    import looper
+
+    work, runtime = _isolated(tmp_path)
+    chosen = {Condition.INSIDE_SERVICE: Path(looper.__file__).parent, Condition.INSIDE_RUNTIME_ROOT: runtime,
+              Condition.HAS_GIT: work, Condition.HAS_VENV: work}[condition]
+    if condition in (Condition.HAS_GIT, Condition.HAS_VENV):
+        (work / (".git" if condition is Condition.HAS_GIT else ".venv")).mkdir()
+    monkeypatch.setattr(manager_shell_sandbox, "_build", lambda *_: pytest.fail("a box must not be built"))
+    with pytest.raises(manager_shell_sandbox.SandboxRefused) as refused:
+        asyncio.run(manager_shell_sandbox.attach(_launch(), runtime_root=runtime, work_dir=chosen, config_file=None))
+    assert refused.value.reason is manager_shell_sandbox.RefusalReason.WORK_DIR_NOT_ISOLATED
+    assert condition.value in refused.value.reply and condition.value in refused.value.error
+    assert refused.value.error.startswith("shell_sandbox/work_dir_not_isolated: ")
+
+
+def test_a_manager_in_a_work_directory_that_is_not_isolated_does_not_run_and_records_the_refusal(agent_db, on_macos):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(os.path.realpath(tmp))
+        (root / ".git").mkdir()
+        payloads: list = []
+        (reply,) = _converse(root, [lambda: chat_settings.set_manager_shell_sandbox(True)], payloads)
+        assert "work_dir_not_isolated" in reply and "has_git" in reply
+        assert not (root / "inputs.log").exists() and not (root / "argv.json").exists()  # no process was started
+        # The reply the chat keeps carries the typed error and the failed outcome.
+        assert payloads[0]["error"].startswith(
+            "shell_sandbox/work_dir_not_isolated: the Manager's shell sandbox refused the turn")
+        assert payloads[0]["outcome"] == "failed"
+
+
+def test_the_settings_view_says_whether_the_precondition_holds_and_why_not(tmp_path):
+    work, runtime = _isolated(tmp_path)
+    before = manager_shell_sandbox._configured
+    try:
+        manager_shell_sandbox._configured = None
+        assert manager_shell_sandbox.view() == {"enabled": False, "allowed_domains": ["*"],
+                                                "work_dir_isolated": None, "work_dir_problem": None}
+        manager_shell_sandbox.configure(work, runtime)
+        assert manager_shell_sandbox.view()["work_dir_isolated"] is True
+        assert manager_shell_sandbox.view()["work_dir_problem"] is None
+        (work / ".venv").mkdir()
+        view = manager_shell_sandbox.view()
+        assert view["work_dir_isolated"] is False and view["work_dir_problem"].startswith("has_venv: ")
+    finally:
+        manager_shell_sandbox._configured = before
+
+
+def test_the_operation_returns_the_precondition_with_the_switch(tmp_path):
+    from looper.agents.v1_domains import manager_shell_sandbox as domain
+
+    work, runtime = _isolated(tmp_path)
+    before = manager_shell_sandbox._configured
+    try:
+        manager_shell_sandbox.configure(work, runtime)
+        view = asyncio.run(domain.run(None, domain.OPERATIONS[0], {}, None, {}))
+        assert view["work_dir_isolated"] is True and set(view) == set(domain.VIEW["properties"])
+    finally:
+        manager_shell_sandbox._configured = before
+
+
+def test_another_runtime_is_a_typed_refusal_that_reaches_the_turn_record(agent_db, on_macos, monkeypatch):
+    monkeypatch.setattr(manager_shell_sandbox, "unsupported", lambda launch: "沙箱只支持 Claude Code（synthetic）")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(os.path.realpath(tmp))
+        payloads: list = []
+        (reply,) = _converse(root, [lambda: chat_settings.set_manager_shell_sandbox(True)], payloads)
+        assert "runtime_unsupported" in reply
+        assert not (root / "argv.json").exists()
+        assert payloads[0]["error"].startswith(
+            "shell_sandbox/runtime_unsupported: the Manager's shell sandbox refused the turn")
+        assert payloads[0]["outcome"] == "failed"
+
+
+# --- inside the isolated directory: only what each runtime loads by itself is denied ---
+
+# One entry per runtime: written out here on purpose, so that dropping a row of the table in code turns its test red.
+EXPECTED_AUTO_LOAD = {
+    "claude-code": (("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json"), (".claude",)),
+    "codex": (("AGENTS.override.md", "AGENTS.md", "CLAUDE.md"), (".codex",)),
+    "omp": (("AGENTS.md", "CLAUDE.md", ".mcp.json"), (".omp",)),
+    "grok": (("Agents.md", "Claude.md", "CLAUDE.md", "CLAUDE.local.md", "AGENT.md", "AGENTS.md", ".mcp.json"), (".grok",)),
+    "cursor-agent": (("AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", ".mcp.json"), (".cursor",)),
+    "pi": (("AGENTS.md", "CLAUDE.md"), (".pi",)),
+    "dsh": (("AGENTS.md", "CLAUDE.md", ".mcp.json"), (".dsh",)),
+    "coco": (("AGENTS.md", "CLAUDE.md"), (".coco",)),
+    "acp": (("AGENTS.md", "CLAUDE.md"), ()),
+}
+
+
+def test_the_table_has_one_row_per_runtime_that_can_run_a_manager():
+    from looper.agents.runtimes import ADAPTERS
+
+    # ``api`` calls a model API and has no project directory to load from.
+    assert {row.runtime for row in sandbox.AUTO_LOAD_TABLE} == set(ADAPTERS) - {"api"}
+    assert {row.runtime: (row.files, row.directories) for row in sandbox.AUTO_LOAD_TABLE} == EXPECTED_AUTO_LOAD
+    assert all(row.nested for row in sandbox.AUTO_LOAD_TABLE)
+
+
+def test_the_table_covers_the_names_the_adapters_declare():
+    from looper.agents.runtimes import codex, cursor_agent, grok
+
+    names = {row.runtime: set(row.files) for row in sandbox.AUTO_LOAD_TABLE}
+    assert set(grok.INSTRUCTION_NAMES) <= names["grok"]
+    assert set(cursor_agent.INSTRUCTION_NAMES) <= names["cursor-agent"]
+    assert set(codex.FALLBACK_NAMES) <= names["codex"]
+    from looper.agents.runtimes import instructions
+
+    assert set(instructions.NAMES) <= names["claude-code"] & names["codex"] & names["omp"]
+
+
+def _denials(tmp_path) -> tuple[str, set[str], set[str]]:
+    box = _box(tmp_path)
+    real = os.path.realpath(tmp_path / "work")
+    return real, set(box.settings()["sandbox"]["filesystem"]["denyWrite"]), set(box.settings()["permissions"]["deny"])
+
+
+@pytest.mark.parametrize("runtime", sorted(EXPECTED_AUTO_LOAD))
+def test_each_runtimes_auto_loaded_names_are_denied_at_the_root_and_in_subdirectories(tmp_path, runtime):
+    real, write_deny, rules = _denials(tmp_path)
+    files, directories = EXPECTED_AUTO_LOAD[runtime]
+    for name in (*files, *directories):
+        assert f"{real}/{name}" in write_deny, (runtime, name)
+        assert f"{real}/**/{name}" in write_deny, (runtime, name, "nested")
+        for tool in ("Edit", "Write"):
+            assert f"{tool}(/{real}/{name})" in rules, (runtime, name, tool)
+            assert f"{tool}(/{real}/**/{name})" in rules, (runtime, name, tool, "nested")
+    for name in directories:
+        for tool in ("Edit", "Write"):
+            assert f"{tool}(/{real}/{name}/**)" in rules and f"{tool}(/{real}/**/{name}/**)" in rules, (runtime, name)
+
+
+def test_nothing_else_in_the_isolated_work_directory_is_denied(tmp_path):
+    real, write_deny, rules = _denials(tmp_path)
+    table = {name for files, directories in EXPECTED_AUTO_LOAD.values() for name in (*files, *directories)}
+    inside = {entry for entry in write_deny if entry.startswith(f"{real}/")}
+    # The second layer for a checkout (package directories, ``.venv``, ``.git`` parts) is absent here: no checkout.
+    allowed = {f"{real}/{name}" for name in table} | {f"{real}/**/{name}" for name in table}
+    git = {entry for entry in inside if entry.startswith(f"{real}/.git/")}
+    assert inside - allowed - git == set(), inside - allowed - git
+    assert f"{real}/README.md" not in write_deny and real not in write_deny

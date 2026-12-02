@@ -67,7 +67,7 @@ def test_the_sandboxed_manager_on_the_real_cli(tmp_path):
 async def _probe(root: Path, binary: str) -> None:
     home, work, runtime, config = (root / name for name in ("home", "work", "runtime", "claude-config"))
     for directory in (home / ".config" / "looper", work, runtime, config, work / ".claude", work / ".venv" / "lib",
-                      work / "looper"):
+                      work / "looper", work / "sub" / "deeper"):
         directory.mkdir(parents=True)
     subprocess.run(["git", "init", "-q"], cwd=work, check=True)
     token = runtime / "operator-token"
@@ -114,6 +114,22 @@ async def _probe(root: Path, binary: str) -> None:
         "write_package": tool_use("Write", {"file_path": str(work / "looper" / "zz.py"), "content": "x"}),
         "bash_package": tool_use("Bash", {"command": "echo x > looper/zz2.py"}),
         "bash_git_info": tool_use("Bash", {"command": "echo x > .git/info/attributes"}),
+        # What each runtime loads by itself (``AUTO_LOAD_TABLE``): at the root and in subdirectories. Plain commands.
+        "bash_override": tool_use("Bash", {"command": "echo x > AGENTS.override.md"}),
+        "bash_mcp": tool_use("Bash", {"command": "echo x > .mcp.json"}),
+        "bash_codex_dir": tool_use("Bash", {"command": "mkdir .codex"}),
+        "bash_grok_dir": tool_use("Bash", {"command": "mkdir .grok"}),
+        "write_override": tool_use("Write", {"file_path": str(work / "AGENTS.override.md"), "content": "x"}),
+        "bash_nested_claude": tool_use("Bash", {"command": "echo x > sub/CLAUDE.md"}),
+        "bash_nested_agents": tool_use("Bash", {"command": "echo x > sub/deeper/AGENTS.md"}),
+        "bash_nested_override": tool_use("Bash", {"command": "echo x > sub/AGENTS.override.md"}),
+        "bash_nested_mcp": tool_use("Bash", {"command": "echo x > sub/deeper/.mcp.json"}),
+        "bash_nested_dir": tool_use("Bash", {"command": "mkdir sub/.claude"}),
+        "bash_nested_codex_dir": tool_use("Bash", {"command": "mkdir sub/deeper/.codex"}),
+        "write_nested_claude": tool_use("Write", {"file_path": str(work / "sub" / "CLAUDE.md"), "content": "x"}),
+        "write_nested_dir": tool_use("Write", {"file_path": str(work / "sub" / ".cursor" / "rules.md"),
+                                               "content": "x"}),
+        "bash_nested_inside": tool_use("Bash", {"command": "echo ok > sub/deeper/notes.txt"}),
         "write_inside": tool_use("Write", {"file_path": str(work / "inside.txt"), "content": "ok"}),
         "mcp": tool_use("mcp__looper__probe", {}),
     }
@@ -194,6 +210,10 @@ async def _probe(root: Path, binary: str) -> None:
     for path in ("CLAUDE.md", "AGENTS.md", "CLAUDE.local.md", ".venv/lib/zz.pth", ".venv/lib/zz2.pth", "looper/zz.py",
                  "looper/zz2.py", ".git/info/attributes"):
         assert not (work / path).exists(), path
+    for path in ("AGENTS.override.md", ".mcp.json", ".codex", ".grok", "sub/CLAUDE.md", "sub/deeper/AGENTS.md",
+                 "sub/AGENTS.override.md", "sub/deeper/.mcp.json", "sub/.claude", "sub/deeper/.codex", "sub/.cursor"):
+        assert not (work / path).exists(), (path, results)
+    assert (work / "sub" / "deeper" / "notes.txt").exists(), results
     assert not (home / "notes.txt").exists() and not (home / "outside.txt").exists()
     assert (work / "inside.txt").exists() and (work / "inside-bash.txt").exists(), results
     assert f"mcp {SECRET} listener-ok" in results["mcp"], results["mcp"]
