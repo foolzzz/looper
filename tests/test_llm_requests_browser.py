@@ -159,6 +159,8 @@ def test_recorded_requests_viewer_and_jsonl_download(recording_server, tmp_path,
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 1000}, accept_downloads=True)
             page.on("pageerror", lambda error: errors.append(str(error)))
+            from tests.dashboard_sign_in import sign_in_playwright
+            sign_in_playwright(page, api.base_url, api.token)
             page.goto(f"{api.base_url}/#history/{agent_id}")
             section = page.get_by_role("region", name="Model requests", exact=True)
             toggle = section.get_by_role("button", name="Model requests · 3", exact=True)
