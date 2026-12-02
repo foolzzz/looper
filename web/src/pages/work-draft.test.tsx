@@ -82,7 +82,12 @@ it.each(["draft", "init"])("appends two %s messages through requirement_update a
   task = { ...task, status, requirement: initial.trim() };
   await show();
   expect(input().disabled).toBe(false);
-  expect(button("开始").disabled).toBe(status === "draft");
+  if (status === "draft") {
+    expect(button("开始")).toBeUndefined();
+    expect(host.textContent).toContain("请先填写需求");
+  } else {
+    expect(button("开始").disabled).toBe(false);
+  }
   expect(host.querySelector('[data-work-detail]')?.textContent).not.toContain("任务已结束");
   if (status === "init") expect(host.querySelector('[aria-label="需求草稿"]')?.textContent).toContain("版本 1");
   await send("First requirement");
@@ -161,13 +166,13 @@ it.each(["pending", "assigned", "running", "planning", "executing", "verifying",
   await show();
   expect(input().disabled).toBe(false);
   expect(host.textContent).toContain(taskConversationHint("zh", "ready"));
-  expect(host.textContent).toContain("发送消息与这个任务的规划者对话。");
+  expect(host.textContent).toContain("发给这个任务正在运行的规划者。它处理完手头这一轮才会看，没有固定回复时间。");
   expect(host.querySelector('[data-work-detail]')?.textContent).not.toContain("任务已结束");
   act(() => root.unmount()); root = createRoot(host);
   plannerAvailable = false;
   await show();
   expect(input().disabled).toBe(true);
-  expect(taskConversationHint("zh", "unavailable")).toBe("这个任务的规划者当前不可用，暂时无法接收消息。");
+  expect(taskConversationHint("zh", "unavailable")).toBe("规划者现在没在运行。消息发不出去，也不会把它唤醒。");
   const unavailable = host.querySelector("[data-work-detail]")!;
   expect(unavailable.textContent).toContain(taskConversationHint("zh", "unavailable"));
   expect(unavailable.textContent).not.toContain("任务管家");
@@ -193,7 +198,7 @@ it.each(["handing_back", "unknown"])("does not describe unavailable %s as ended"
   const state = status === "handing_back" ? "handing_back" : "unavailable";
   expect(taskConversationHint("zh", state)).toBe(status === "handing_back"
     ? "任务正在交还，这个任务的规划者暂时不接收消息。"
-    : "这个任务的规划者当前不可用，暂时无法接收消息。");
+    : "规划者现在没在运行。消息发不出去，也不会把它唤醒。");
   const detail = host.querySelector("[data-work-detail]")!;
   expect(detail.textContent).toContain(taskConversationHint("zh", state));
   expect(detail.textContent).not.toContain("任务管家");
