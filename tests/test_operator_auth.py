@@ -1655,20 +1655,30 @@ def test_concurrent_writers_lose_no_session_and_a_clear_ends_the_earlier_ones(tm
     def valid(session_id: str) -> bool:
         return operator_auth.Sessions(tmp_path, token=TOKEN).valid(session_id, operator_auth.LINK_SESSION)
 
+    def stored_count() -> int:
+        # A clear that runs last unlinks the store. No file means no sessions.
+        try:
+            text = path.read_text()
+        except FileNotFoundError:
+            return 0
+        return len(json.loads(text)["sessions"])
+
     for _ in range(3):
         before = run_all([create] * count)
-        assert len(json.loads(path.read_text())["sessions"]) == count
+        assert stored_count() == count
         assert all(valid(session_id) for session_id in before)
         # A clear racing with more sign-ins: each racer is either wiped or kept, and the store stays whole.
         racers = run_all([operator_auth.Sessions(tmp_path, token=TOKEN).clear, *[create] * count])[1:]
         assert not any(valid(session_id) for session_id in before)
         survivors = [session_id for session_id in racers if valid(session_id)]
-        assert len(json.loads(path.read_text())["sessions"]) == len(survivors)
+        if not survivors:
+            assert not path.exists() or stored_count() == 0
+        assert stored_count() == len(survivors)
         operator_auth.Sessions(tmp_path, token=TOKEN).clear()
         after = run_all([create] * count)
         assert not any(valid(session_id) for session_id in before + racers)
         assert all(valid(session_id) for session_id in after)
-        assert len(json.loads(path.read_text())["sessions"]) == count
+        assert stored_count() == count
         operator_auth.Sessions(tmp_path, token=TOKEN).clear()
 
 
