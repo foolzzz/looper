@@ -155,7 +155,7 @@ function ResidentProfileSwitch() {
   }, [attempt]);
   const save = async (next: boolean) => {
     if (!confirm(next
-      ? "开启管家画像？这会在你自己的主会话中加入画像内容，并且群聊回合不再进入主会话：每个群有自己的会话，只看得到该群的对话，看不到你的私聊。私聊和其他设置不变。"
+      ? "开启管家画像？这会在你自己的主会话中加入画像内容，并且群聊回合不再进入主会话：每个群有自己的会话，只看得到该群的对话，看不到你的私聊。私聊仍在主会话；已保存为开启的会话检索会随之生效。"
       : "关闭管家画像？后续主会话回合不再加入画像。资料开启过之后，只有「资料关闭」且「主会话已开启新会话」，群聊回合才会回到主会话。"
         + "\nOnce the profile has been on, group turns return to main only when the profile is off AND main has started a new session.")) return;
     setSaving(true);

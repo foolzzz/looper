@@ -66,7 +66,7 @@ async def impact(server, operation, arguments, principal, headers):
             return (f"Set {operator_profile.ENABLED_KEY} to true? The compiled profile goes into the Manager's private "
                     "resident content of the main session, so group turns no longer run in main: each group gets "
                     "sessions of its own that hold only that group's chat, and groups no longer see your direct chats. "
-                    "Direct chats and every other setting are unchanged.")
+                    "A session search setting that is stored as enabled takes effect while this holds. Direct chats stay in main.")
         return (f"Set {operator_profile.ENABLED_KEY} to false? New main turns get no profile. "
                 f"{HOLD_RULE_EN} Until then group turns stay in sessions of their own, because main's current "
                 f"session keeps what it was given. {HOLD_RULE_ZH}")

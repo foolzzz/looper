@@ -591,3 +591,53 @@ def test_the_flag_is_written_before_the_profile_is_injected(monkeypatch: pytest.
         assert order[:3] == ["text", "flag", "flag stored"] and PROFILE_MARKER in _everything(captured.turns[-1], rig.main)
 
     _run(test, monkeypatch, tmp_path)
+
+
+def test_turning_the_profile_on_and_off_with_no_turn_between_keeps_group_turns_out_of_main(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The rule is "once the profile has been on": main need not have received the profile first."""
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        await operator_profile.update_enabled(None)  # start from a clean state: off, no flag, nobody spoke to main
+        await system_settings.put_settings({session_routing.PROFILE_HELD_KEY: None})
+        session_routing.set_main_holds_profile(False)
+        assert session_routing.group_isolation("manager") is session_routing.GroupIsolation.SHARED
+        await operator_profile.update_enabled(True)
+        await operator_profile.update_enabled(False)
+        monkeypatch.setattr(rig.manager, "_profile_enabled", False)
+        assert (await system_settings.get_settings([session_routing.PROFILE_HELD_KEY])) \
+            == {session_routing.PROFILE_HELD_KEY: "true"}
+        before = len(rig.main.turns)
+        await rig.reply(await _published(rig, _group(rig, "群里问一句", GROUP_A, OPEN_ID)))
+        assert captured.turns[-1]["key"].startswith(f"group:{LARK.agent_id}:{GROUP_A}")
+        assert len(rig.main.turns) == before
+        await rig.reply(await _published(rig, _web("/new")))  # main starts a new session: group turns rejoin it
+        await rig.reply(await _published(rig, _group(rig, "群里再问一句", GROUP_A, OPEN_ID)))
+        assert captured.turns[-1]["key"] == "main"
+
+    _run(test, monkeypatch, tmp_path)
+
+
+@pytest.mark.parametrize("flag_row", [False, True], ids=["upgraded-without-flag-row", "control-with-flag-row"])
+def test_an_instance_upgraded_with_the_profile_on_keeps_group_turns_out_of_main_after_it_goes_off(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag_row: bool) -> None:
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        # main's saved session holds the profile (injected since before the flag existed); the switch is stored on
+        await rig.reply(await _published(rig, _web(f"私下告诉你：{MAIN_MARKER}")))
+        assert PROFILE_MARKER in _everything(captured.turns[-1], rig.main)
+        await system_settings.put_settings({session_routing.PROFILE_HELD_KEY: "true" if flag_row else None})
+        # the upgraded service starts and applies what is stored
+        monkeypatch.setattr(session_routing, "_main_holds_profile", False)
+        monkeypatch.setattr(session_routing, "_profile_isolation", False)
+        await chat_settings.load()
+        assert session_routing.profile_isolation() and session_routing.main_holds_profile()
+        assert (await system_settings.get_settings([session_routing.PROFILE_HELD_KEY])) \
+            == {session_routing.PROFILE_HELD_KEY: "true"}  # stored too, so the next restart keeps it
+        await operator_profile.update_enabled(False)  # before main's next operator turn
+        monkeypatch.setattr(rig.manager, "_profile_enabled", False)
+        before = len(rig.main.turns)
+        for chat, sender in ((GROUP_A, OPEN_ID), (GROUP_B, OTHER)):
+            await rig.reply(await _published(rig, _group(rig, "群里问一句", chat, sender)))
+            assert captured.turns[-1]["key"] != "main"
+        assert len(rig.main.turns) == before
+
+    _run(test, monkeypatch, tmp_path)

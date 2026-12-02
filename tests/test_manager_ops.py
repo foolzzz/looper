@@ -845,6 +845,19 @@ def test_a_call_bound_to_a_stopped_turn_is_refused_even_while_another_turn_is_cu
     assert ops.ran == [({"n": 2}, "m2")]
 
 
+def test_profile_isolation_alone_does_not_enforce_the_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enforcement follows the routing switch (and stop), not the operator profile's group isolation: with only the
+    profile on and no group turn running, an unbound call still runs in the turn that is running."""
+    from looper.agents import session_routing
+
+    monkeypatch.setattr(session_routing, "_routing_enabled", False)
+    monkeypatch.setattr(session_routing, "_profile_isolation", True)
+    ops = _Ops()
+    ops.ops.begin_turn(_turn("m1"), binding="b1")
+    answer = _bound(ops, "t_write", {"n": 1}, None)
+    assert answer["status"] == "ok" and ops.ran == [({"n": 1}, "m1")]
+
+
 @pytest.mark.usefixtures("_enforced")
 def test_a_call_bound_to_an_ended_turn_has_expired() -> None:
     ops = _Ops()

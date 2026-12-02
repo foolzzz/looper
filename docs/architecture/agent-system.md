@@ -209,9 +209,14 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     it: the flag `manager.profile.main_session_holds` is stored before the profile first enters
     main's input (if it cannot be stored, the profile is not injected), survives a restart, and is
     cleared only when main starts a new session with `/new`. Once the profile has been on, group
-    turns return to main only when the profile is off AND main has started a new session. A new
-    main session with the profile still on is injected and flagged again. Main sessions that
-    existed before the flag have neither it nor the profile; nothing is backfilled. The routing
+    turns return to main only when the profile is off AND main has started a new session. The flag
+    is stored in the same write as the switch when it goes on, and at startup when the switch is
+    stored on and the flag row is missing (an instance upgraded with the profile on). A new
+    main session with the profile still on is injected and flagged again. An instance whose switch
+    was already off at upgrade is not backfilled: if the profile was turned on before this version
+    and off again before upgrading, main's current session may carry the profile without a flag,
+    and group turns still go to it until `/new`. With the profile off and no flag, the routing
+    status shows the plain routing state. The routing
     status and the profile view show `group_turns_isolated` and its reason (`routing`,
     `profile_on`, `main_holds_profile`).
     Group isolation alone is not routing: `session_routing.routes` stays the real routing switch

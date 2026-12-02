@@ -605,15 +605,37 @@ async def settings_view() -> dict[str, Any]:
 
 
 async def update_enabled(value: bool | None) -> dict[str, Any]:
-    """Store the switch, then apply it in memory (a failed write leaves the memory as it was). Turning it off does not
-    end the group isolation while main's current session holds the profile (``mark_main_holds``)."""
+    """Store the switch, then apply it in memory (a failed write leaves the setting and the memory as they were).
+    Turning it on also records, in the same write, that main's current session holds the profile (the rule is: once
+    the profile has been on, group turns stay out of main until main starts a new session). Turning it off does not
+    end the group isolation while that flag stands."""
     if value is not None and not isinstance(value, bool):
         raise ProfileError("enabled must be true, false or null")
-    await db_settings.put_settings({ENABLED_KEY: None if value is None else str(value).lower()})
     from . import session_routing
 
+    values: dict[str, str | None] = {ENABLED_KEY: None if value is None else str(value).lower()}
+    if value is True:
+        values[session_routing.PROFILE_HELD_KEY] = "true"
+    await db_settings.put_settings(values)
     session_routing.set_profile_isolation(value is True)
+    if value is True:
+        session_routing.set_main_holds_profile(True)
     return await settings_view()
+
+
+async def backfill_held(stored: Mapping[str, str]) -> None:
+    """At startup, with the switch stored on and no flag row (an instance upgraded with the profile on: it has been
+    in main's input since it shipped), record that main holds it. A failed write still holds the flag in memory:
+    the safe direction is to keep group turns out of main."""
+    from . import session_routing
+
+    if stored.get(ENABLED_KEY) != "true" or stored.get(session_routing.PROFILE_HELD_KEY) == "true":
+        return
+    session_routing.set_main_holds_profile(True)
+    try:
+        await db_settings.put_settings({session_routing.PROFILE_HELD_KEY: "true"})
+    except Exception:
+        logger.warning("could not store that main holds the operator profile; kept in memory", exc_info=True)
 
 
 async def mark_main_holds() -> None:

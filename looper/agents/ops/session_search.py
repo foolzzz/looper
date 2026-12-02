@@ -52,9 +52,9 @@ class GroupSessions(StrEnum):
 
 
 # What the operator is told when turning the search on is refused.
-NOT_ISOLATED = ("the session search can be turned on only once group chats run in a session of their own (session "
-                "routing): today every chat shares the Manager's one session, so a passage found in your own chat "
-                "could reach a group chat")
+NOT_ISOLATED = ("the session search can be turned on only once group chats are kept out of the main session: "
+                "session routing is off and the operator profile gives no group isolation either, so today every "
+                "chat shares the Manager's one session and a passage found in your own chat could reach a group chat")
 
 
 def group_sessions() -> GroupSessions:

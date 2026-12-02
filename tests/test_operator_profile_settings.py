@@ -20,6 +20,7 @@ from tests.test_operator_auth import TOKEN
 
 OFF = {"enabled": False, "group_turns_isolated": False, "group_isolation_reason": None}
 ON = {"enabled": True, "group_turns_isolated": True, "group_isolation_reason": "profile_on"}
+HELD = {"enabled": False, "group_turns_isolated": True, "group_isolation_reason": "main_holds_profile"}
 
 
 @pytest.fixture(autouse=True)
@@ -145,7 +146,9 @@ def test_source_confirmation_is_read_only_and_switch_default_is_off(store, tmp_p
         assert "knowledge_vault.profile_source" in text and "关于我.md" in text
         assert not writes
         assert await operator_profile.update_enabled(True) == ON
-        assert await operator_profile.update_enabled(False) == OFF
+        # on, then off with no turn between: main's session is held, so group turns stay isolated until /new
+        assert await operator_profile.update_enabled(False) == HELD
+        await operator_profile.clear_main_holds()
         saved[operator_profile.ENABLED_KEY] = "True"
         assert await operator_profile.enabled() is False
         assert await operator_profile.update_enabled(None) == OFF
@@ -224,7 +227,7 @@ def test_operator_v1_reads_the_profile_and_controls_injection(tmp_path, monkeypa
             assert (await post("profile/get", {}))["text"] == "Name: Ada"
             assert await post("profile_settings/get", {}) == OFF
             assert await post("profile_settings/update", {"enabled": True}) == ON
-            assert await post("profile_settings/update", {"enabled": None}) == OFF
+            assert await post("profile_settings/update", {"enabled": None}) == HELD  # main still holds it until /new
             status, _, answer = await _send(server, "POST /api/v1/profile_source/update", _bearer(TOKEN),
                                             json.dumps({"source": "missing.md"}))
             assert status == 400 and answer["error"]["code"] == "invalid"
@@ -237,6 +240,8 @@ def test_the_confirmation_texts_state_what_the_profile_switch_does_to_group_turn
         operation = api_v1.find("POST", "/api/v1/profile_settings/update")
         on = await profile_api.impact(None, operation, {"enabled": True}, api_v1.OPERATOR, {})
         assert "no longer run in main" in on and "no longer see your direct chats" in on
+        assert "every other setting" not in on and "unchanged" not in on
+        assert "session search setting that is stored as enabled takes effect" in on
         off = await profile_api.impact(None, operation, {"enabled": False}, api_v1.OPERATOR, {})
         assert profile_api.HOLD_RULE_EN in off and profile_api.HOLD_RULE_ZH in off
         assert profile_api.HOLD_RULE_EN == ("Once the profile has been on, group turns return to main only when the "
@@ -278,3 +283,97 @@ def test_the_routing_view_shows_the_isolation_and_its_reason(monkeypatch) -> Non
     view = chat_settings.session_routing_view()
     assert view["session_routing_enabled"] is False  # not "off" by omission: the isolation says why groups stay apart
     assert view["group_turns_isolated"] is True and view["group_isolation_reason"] == "main_holds_profile"
+
+
+def test_switching_the_profile_on_stores_the_held_flag_in_the_same_write(store) -> None:
+    saved, _, writes = store
+    held = session_routing_key()
+
+    async def check():
+        await operator_profile.update_enabled(True)
+        assert writes[-1] == ("settings", {operator_profile.ENABLED_KEY: "true", held: "true"})  # one write, both rows
+        assert saved[held] == "true"
+        await operator_profile.update_enabled(False)  # off writes no flag and clears none
+        assert saved[held] == "true" and saved[operator_profile.ENABLED_KEY] == "false"
+        assert writes[-1] == ("settings", {operator_profile.ENABLED_KEY: "false"})
+
+    asyncio.run(check())
+
+
+def test_a_failed_write_fails_the_switch_on_and_changes_nothing(store, monkeypatch) -> None:
+    from looper.agents import session_routing
+
+    saved, _, _ = store
+
+    async def failing(values):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(operator_profile.db_settings, "put_settings", failing)
+
+    async def check():
+        with pytest.raises(RuntimeError):
+            await operator_profile.update_enabled(True)
+        assert not saved and not session_routing.profile_isolation() and not session_routing.main_holds_profile()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("stored, flagged, writes_flag", [
+    ({"manager.profile.enabled": "true"}, True, True),  # upgraded with the profile on: no flag row yet
+    ({"manager.profile.enabled": "true", "manager.profile.main_session_holds": "true"}, True, False),
+    ({}, False, False),  # never on: nothing is marked
+    ({"manager.profile.enabled": "false"}, False, False),  # off at upgrade: no backfill
+    ({"manager.profile.enabled": "True"}, False, False),  # only the literal true counts
+])
+def test_startup_flags_main_when_the_switch_is_stored_on_without_a_flag_row(store, stored, flagged, writes_flag) -> None:
+    from looper.agents import session_routing
+
+    saved, _, writes = store
+    saved.update(stored)
+    session_routing.apply_stored(stored)
+    before = len(writes)
+
+    async def check():
+        await operator_profile.backfill_held(stored)
+
+    asyncio.run(check())
+    assert session_routing.main_holds_profile() is flagged
+    assert (len(writes) > before) is writes_flag
+    assert (saved.get(session_routing.PROFILE_HELD_KEY) == "true") is flagged
+
+
+def test_the_startup_flag_holds_in_memory_when_it_cannot_be_stored(store, monkeypatch) -> None:
+    from looper.agents import session_routing
+
+    async def failing(values):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(operator_profile.db_settings, "put_settings", failing)
+    asyncio.run(operator_profile.backfill_held({"manager.profile.enabled": "true"}))
+    assert session_routing.main_holds_profile()  # the safe direction
+
+
+def test_with_the_profile_off_and_no_flag_the_status_is_plain_routing_state(monkeypatch) -> None:
+    from looper.agents import session_routing
+
+    monkeypatch.setattr(session_routing, "_max_resident", 4)
+    view = chat_settings.session_routing_view()
+    assert view == {"session_routing_enabled": False, "max_resident": 4, "group_turns_isolated": False,
+                    "group_isolation_reason": None}  # nothing affirmative about the profile
+    assert session_routing.isolation_reason("manager") is None
+    from looper.agents.v1_domains import chat_controls
+
+    assert chat_controls._isolation_tail() == ""
+
+
+def test_the_session_search_refusal_names_both_causes() -> None:
+    from looper.agents.ops import session_search
+
+    text = session_search.NOT_ISOLATED
+    assert "session routing is off" in text and "operator profile gives no group isolation" in text
+
+
+def session_routing_key() -> str:
+    from looper.agents import session_routing
+
+    return session_routing.PROFILE_HELD_KEY

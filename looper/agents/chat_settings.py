@@ -384,7 +384,7 @@ async def load() -> bool:
     """Read the stored settings. Called at startup and again when settings are saved or a configuration import is
     applied. A missing value is the default. A failed re-read turns the in-memory browser switches off while the
     stored rows may stay on, and still raises. Answers whether stopping a reply is on."""
-    from . import receipts_settings, status_card
+    from . import operator_profile, receipts_settings, status_card
     from .browser import browser_settings
 
     global _turn_context_enabled, _timezone, _reply_language
@@ -407,6 +407,7 @@ async def load() -> bool:
         browser_settings.note_unreadable(exc)
         raise
     session_routing.apply_stored(stored)
+    await operator_profile.backfill_held(stored)
     _turn_context_enabled = stored.get(TURN_CONTEXT_KEY) == "true"
     _timezone = stored.get(TIMEZONE_KEY)
     _reply_language = stored.get(REPLY_LANGUAGE_KEY, "zh-CN")
