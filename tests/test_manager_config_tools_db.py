@@ -413,7 +413,7 @@ def test_deleting_an_agent_profile_asks_first_and_one_in_use_is_refused(
 def test_a_provider_is_registered_without_a_key_and_the_user_told_where_to_enter_it(monkeypatch, tmp_path):
     async def test(pool):
         chat = _Chat(tmp_path)
-        answer = await _tool(chat, "looper_providers", action="register", name="deepseek", vendor_type="deepseek",
+        answer = await _confirmed(chat, "looper_providers", action="register", name="deepseek", vendor_type="deepseek",
                              env=[{"key": "API_TIMEOUT_MS", "value": "3000000"}])
         provider = answer["provider"]
         assert (provider["auth"], provider["model_count"], provider["api_key"]) == (
@@ -449,7 +449,8 @@ def test_registering_a_vendor_and_its_suggested_models_reads_back_defaults(monke
                                     for e in defaults.endpoints] or
                                    [{"protocol": "openai-chat", "base_url": "https://example.com/v1"}])
         chat = _Chat(tmp_path)
-        provider = (await _tool(chat, "looper_providers", action="register", **fields))["provider"]
+        register = _confirmed if "endpoints" in fields else _tool  # its own endpoints are confirmed first
+        provider = (await register(chat, "looper_providers", action="register", **fields))["provider"]
         assert provider["model_count"] == 0
         for model in defaults.models:
             await _tool(chat, "looper_models", action="create", provider=provider["provider_id"], name=model.name,
@@ -475,7 +476,7 @@ def test_changing_a_providers_endpoints_or_env_asks_first_and_other_changes_do_n
     confirms them, seeing where to and which variables (never their values); a rename or a limit applies at once."""
     async def test(pool):
         chat = _Chat(tmp_path)
-        await _tool(chat, "looper_providers", action="register", name="custom", vendor_type="glm-bigmodel",
+        await _confirmed(chat, "looper_providers", action="register", name="custom", vendor_type="glm-bigmodel",
                     endpoints=[{"protocol": "openai-chat", "base_url": "https://example.com/v1"}])
         renamed = await _tool(chat, "looper_providers", action="update", provider="custom", name="custom-2",
                               max_concurrency=3)
@@ -503,7 +504,7 @@ def test_changing_a_providers_endpoints_or_env_asks_first_and_other_changes_do_n
 def test_provider_explicit_overrides_win(monkeypatch, tmp_path):
     async def test(pool):
         chat = _Chat(tmp_path)
-        provider = (await _tool(chat, "looper_providers", action="register", name="custom", vendor_type="glm-bigmodel",
+        provider = (await _confirmed(chat, "looper_providers", action="register", name="custom", vendor_type="glm-bigmodel",
             endpoints=[{"protocol": "openai-chat", "base_url": "https://example.com/v1"}],
             env=[{"key": "API_TIMEOUT_MS", "value": "1234"}]))["provider"]
         model = (await _tool(chat, "looper_models", action="create", provider="custom", name="custom-model",
@@ -1212,7 +1213,7 @@ def test_an_endpoint_change_that_cannot_apply_is_refused_before_asking(monkeypat
     asked."""
     async def test(pool):
         chat = _Chat(tmp_path)
-        provider = (await _tool(chat, "looper_providers", action="register", name="custom", vendor_type="glm-bigmodel",
+        provider = (await _confirmed(chat, "looper_providers", action="register", name="custom", vendor_type="glm-bigmodel",
                                 endpoints=[{"protocol": "openai-chat", "base_url": "https://example.com/v1"}]))
         await _model(name="glm-x", provider=provider["provider"]["provider_id"], protocol="openai-chat")
         (asked,) = await chat.say("去掉 endpoint", ("looper_providers", {

@@ -11,7 +11,8 @@ defaults, a role's default concurrency limit (how many of each task's Workers or
 Reviewers run at once when the task sets none) or raises a spend cap (a run's
 cap any role would run with goes up, or away):
 the user is shown each value before and after, and confirms first. A knowledge vault change always asks first
-too: it lets a project's agents read the notes and write in its writable folders. A limit
+too: it lets a project's agents read the notes and write in its writable folders. In a turn that holds outside
+content, so does a new harness prompt or boundaries (``prompt_fields``). A limit
 set lets what waits check again (``recheck_limits``), as the dashboard does.
 
 An environment variable of any layer reaches every later run that inherits it, so a call that sets, changes or
@@ -34,6 +35,7 @@ from typing import Any
 
 from ...db import agent_sessions as db_agent_sessions, system_settings
 from ...db import agent_setting_layers as db_layers, profile_registry as db_profiles, role_configs as db_roles
+from ...db import projects as db_projects
 from .. import agent_settings, projects, schedules, scheduler_settings, vault, wait_service, waits
 from ..advice_lint import mask_secrets
 from ..log_redaction import redact
@@ -46,7 +48,7 @@ from ..llmrec import settings as llmrec_settings
 from ..project_execution import format_usd
 from ..tiers.journal import clip
 from ..tiers.worker import recheck_limits
-from . import API_CHANNEL, Call, ErrorCode, OpError, Risk, Tool, Turn
+from . import API_CHANNEL, Call, ErrorCode, OpError, Risk, Tool, Turn, prompt_fields
 from .concurrency import COUNTS, shown
 from .config import answered, by_id_or_name, project_named
 
@@ -58,6 +60,8 @@ FIELD_WORDS = {"harness_prompt": "Harness prompt", "profile_id": "Agent Profile"
                "run_budget_usd": "每次运行的花费上限", "max_concurrency": "并发上限", "timeout_seconds": "超时",
                "boundaries": "规划者定义的角色的边界"}
 LIMIT_NOTE = "调低不会停止正在运行的工作：超出的运行完为止，新的会等待；调高后排队的会立即开始。"
+# The values that are text in later runs' system prompts.
+_PROMPT_FIELDS = ("harness_prompt", "boundaries")
 # The roles this tool sets and shows: the processor is configured on the dashboard.
 _TOOL_ROLES = tuple(role.value for role in TOOL_ROLES)
 
@@ -107,13 +111,18 @@ class _Place:
         return f"项目「{name}」的设置" if self.layer is Layer.PROJECT else f"项目「{name}」里 {role} 的设置"
 
 
-async def _place(arguments: Mapping[str, Any]) -> _Place:
+async def _place(arguments: Mapping[str, Any], project_id: str | None = None) -> _Place:
+    """The layer the arguments name; ``project_id``: the project the user was shown when asked to confirm."""
     role = AgentType(arguments["role"]) if arguments.get("role") else None
     if arguments.get("project") is None:
         return _Place(Layer.ROLE if role else Layer.SYSTEM, role, None)
     if role is AgentType.MANAGER:
         raise OpError(ErrorCode.INVALID, "the manager spans every project: set it without project")
-    return _Place(Layer.ROLE_PROJECT if role else Layer.PROJECT, role, await project_named(arguments["project"]))
+    if project_id is None:
+        project = await project_named(arguments["project"])
+    elif (project := await db_projects.get_project(project_id)) is None:
+        raise OpError(ErrorCode.NOT_FOUND, "the project no longer exists")
+    return _Place(Layer.ROLE_PROJECT if role else Layer.PROJECT, role, project)
 
 
 async def _layers(place: _Place) -> dict[Any, LayerValues]:
@@ -409,7 +418,13 @@ async def _confirming(call: Call) -> str | None:
         return None
     place = await _place(call.arguments)
     values = _values(call.arguments)
-    checked = _checked(place, await _layer_data(place, values))
+    data = await _layer_data(place, values)
+    from .. import env_guard
+
+    # Refused before anyone is asked to confirm.
+    await answered(env_guard.layer_data(call.turn.client_id is not None, data, place.layer, place.role,
+                                        place.project_id))
+    checked = _checked(place, data)
     layers = await _layers(place)
     raises = _raises_a_cap(place, layers, checked)
     env_asks = False
@@ -423,12 +438,20 @@ async def _confirming(call: Call) -> str | None:
         env_asks = any(name not in ENV_NAMES_WITHOUT_CONFIRMATION for name in _env_changed(env_before, env_after))
         if env_asks:
             await _env_speaker(call.turn)
-    if place.layer is not Layer.SYSTEM and "max_concurrency" not in checked and not raises and not env_asks:
-        return None
-    profiles = {row["id"]: row["name"] for row in await db_profiles.list_profiles()}
     now = layers.get((place.layer, place.role), EMPTY_LAYER).view()
+    prompts = {name: prompt_fields.Change(FIELD_WORDS[name], place.words, now[name] or "", checked[name] or "")
+               for name in _PROMPT_FIELDS
+               if call.outside and name in checked and (checked[name] or "") != (now[name] or "")}
+    if (place.layer is not Layer.SYSTEM and "max_concurrency" not in checked and not raises and not prompts
+            and not env_asks):
+        return None
+    if prompts and place.project_id is not None:
+        call.confirmation["project_id"] = place.project_id
+    profiles = {row["id"]: row["name"] for row in await db_profiles.list_profiles()}
     lines = [f"要修改{place.words}吗？"]
     for name, value in checked.items():
+        if name in prompts:
+            continue  # shown below, masked and quoted
         if name == "env" and by_model:
             lines.extend(_env_lines(place, env_before, env_after))
         elif name == "max_concurrency" and place.role is not None:
@@ -445,6 +468,10 @@ async def _confirming(call: Call) -> str | None:
         lines.append("这会提高（或取消）运行的花费上限。")
     if "max_concurrency" in checked:
         lines.append(LIMIT_NOTE)
+    if prompts:
+        # The quoted texts first: nothing another value holds comes before them.
+        call.confirmation[prompt_fields.QUOTES] = True
+        lines.insert(0, await prompt_fields.confirmation(prompts.values(), call.outside))
     return "\n".join(lines)
 
 
@@ -473,7 +500,7 @@ _TRAFFIC_NAMES = frozenset({
 _TRAFFIC_SUFFIXES = ("_URL", "_PROXY", "_ENDPOINT", "_API_BASE", "_HOST")
 # Only variables with one of these name endings (any case) may show a host in the confirmation; every other value is
 # shown by its length alone.
-ADDRESS_NAME_SUFFIXES = ("_URL", "_URI", "_HOST", "_ENDPOINT", "_BASE", "_PROXY")
+ADDRESS_NAME_SUFFIXES = ("_URL", "_URI", "_HOST", "_ENDPOINT", "_API_BASE", "_PROXY")
 _ADDRESS = re.compile(r"(?P<host>[^/:\s]+|\[[0-9A-Fa-f:.]{2,45}\])"
                       r"(?::(?P<port>[0-9]{1,5}))?(?:/\S*)?")
 _DNS_LABEL = re.compile(r"[A-Za-z0-9-]{1,63}")
@@ -664,9 +691,12 @@ async def _manager_session(profiles: Mapping[str, str], manager_id: str) -> dict
 
 
 async def _set(call: Call) -> dict[str, Any]:
-    place = await _place(call.arguments)
+    place = await _place(call.arguments, call.confirmation.get("project_id"))
     values = _values(call.arguments)
-    data = await _layer_data(place, values)
+    from .. import env_guard
+
+    data = await answered(env_guard.layer_data(call.turn.client_id is not None, await _layer_data(place, values),
+                                               place.layer, place.role, place.project_id))
     profiles = {row["id"]: row["name"] for row in await db_profiles.list_profiles()}
     before = _own(place, await _read(place))
     expected_env: dict[str, str | None] | None = None

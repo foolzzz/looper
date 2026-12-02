@@ -102,6 +102,12 @@ describe("task conversation", () => {
   async function show(node: ReactNode) {
     await act(async () => { root.render(node); });
     await flush();
+    // Detail rows stay behind the work-page toggle. These tests read those rows.
+    const toggle = button("显示全部活动");
+    if (toggle && toggle.getAttribute("aria-pressed") !== "true") {
+      await act(async () => { toggle.click(); });
+      await flush();
+    }
   }
   const button = (label: string) => [...container.querySelectorAll("button")].find((item) => item.textContent === label);
   const stopButton = () => container.querySelector('[aria-label="停止回复（Esc）"]');

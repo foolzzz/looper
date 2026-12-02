@@ -84,7 +84,7 @@ def test_receiving_imports_reserve_only_their_callers_capacity(tmp_path, monkeyp
         imports = config_imports.ConfigImports(tmp_path)
         started, release = asyncio.Event(), asyncio.Event()
 
-        async def preview(data, *, apply):
+        async def preview(data, *, apply, client):
             started.set()
             await release.wait()
             return config_transfer.Plan()
