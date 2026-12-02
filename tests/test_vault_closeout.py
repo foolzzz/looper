@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from looper.agents.tiers import planner, planner_protocol as protocol
+from looper.db.activity import ActivityCategory
 from looper.agents.tiers.journal import JournalEntry
 
 
@@ -65,7 +66,8 @@ def test_vault_closeout_asks_once_and_records_it(tmp_path: Path, monkeypatch: py
     asyncio.run(agent._vault_closeout(plan, "completed"))
     agent._ask.assert_awaited_once()
     assert agent._ask.await_args.args[0] is protocol.TurnKind.VAULT
-    agent._activity.assert_awaited_once_with("phase", "Vault closeout: kept the build quirk")
+    agent._activity.assert_awaited_once_with("phase", "Vault closeout: kept the build quirk",
+                                             category=ActivityCategory.PROGRESS)
 
 
 @pytest.mark.usefixtures("agent_db")
@@ -159,7 +161,8 @@ def test_vault_closeout_skips_an_empty_journal(tmp_path: Path, monkeypatch: pyte
     plan.journal.clear()
     asyncio.run(agent._vault_closeout(plan, "completed"))
     agent._ask.assert_not_awaited()
-    agent._activity.assert_awaited_once_with("phase", "No vault closeout: the task journal is empty")
+    agent._activity.assert_awaited_once_with("phase", "No vault closeout: the task journal is empty",
+                                             category=ActivityCategory.PROGRESS)
 
 
 def test_vault_closeout_skips_at_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -168,7 +171,8 @@ def test_vault_closeout_skips_at_budget(tmp_path: Path, monkeypatch: pytest.Monk
     asyncio.run(agent._vault_closeout(plan, "completed"))
     agent._ask.assert_not_awaited()
     agent._activity.assert_awaited_once_with(
-        "error", "Warning: no vault closeout: the task has spent its $2.5 cap (task_budget_usd)")
+        "error", "Warning: no vault closeout: the task has spent its $2.5 cap (task_budget_usd)",
+        category=ActivityCategory.PROGRESS)
 
 
 def test_vault_closeout_warns_and_uses_fallback_when_rules_are_unreadable(

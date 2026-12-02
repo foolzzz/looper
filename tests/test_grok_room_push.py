@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from looper.db.activity import ActivityCategory
 from looper.agents.agent_settings import Launch
 from looper.agents.room import MemberKind, RoomDelivery, RoomInput, RoomService, Seat, room_section
 from looper.agents.runtimes import ADAPTERS, Capability, RoomPush
@@ -189,7 +190,7 @@ def test_grok_room_push_can_accept_while_worker_consumes_a_tool_event(tmp_path, 
             assert await room.delivery("task", seat) is None
             requests = [json.loads(line) for line in (tmp_path / "steer-requests.jsonl").read_text().splitlines()]
             activity.assert_any_await("task", "w1", "phase", "Room messages delivered: #42",
-                                      metadata={"room_delivery": {"ids": [42], "through": 42,
+                                      category=ActivityCategory.PROGRESS, metadata={"room_delivery": {"ids": [42], "through": 42,
                                                                  "chars": len(requests[0]["params"]["text"])}})
             assert [r["method"] for r in requests] == ["_x.ai/interject"]
             assert process.returncode == 0

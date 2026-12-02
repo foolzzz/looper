@@ -117,8 +117,8 @@ async def recover_finished(conn, *, settings: LessonSettings, now: datetime, lim
 
 async def _finish_streak(conn, task_id: str, *, failed: bool, failure: str = "execution") -> None:
     if failed:
-        await conn.execute("INSERT INTO activity(task_id,worker,kind,summary) "
-                           "VALUES($1,'memory_retro','memory_retro',$2)", task_id,
+        await conn.execute("INSERT INTO activity(task_id,worker,kind,summary,category) "
+                           "VALUES($1,'memory_retro','memory_retro',$2,'progress')", task_id,
                            "Lessons: retrospective failed (" + failure + ")")
         await conn.execute("UPDATE memory_retro_activation SET failure_tasks=CASE WHEN $1=ANY(failure_tasks) "
                            "THEN failure_tasks WHEN cardinality(failure_tasks)<3 THEN array_append(failure_tasks,$1) ELSE failure_tasks END WHERE id", task_id)
@@ -365,7 +365,7 @@ async def apply_reply(conn, run_id: int, token: UUID, reply, retro_input, *, set
         summary = (f"Lessons: {counts['in_effect']} in effect" +
                    (" (" + ", ".join(format_id(number) for number in result_ids) + ")" if result_ids else "") +
                    f", {counts['held']} held, {counts['reinforced']} reinforced: {reply.note}")
-        await conn.execute("INSERT INTO activity(task_id,worker,kind,summary,created_at) "
-                           "VALUES($1,'memory_retro','memory_retro',$2,$3)", task["id"], summary, now)
+        await conn.execute("INSERT INTO activity(task_id,worker,kind,summary,created_at,category) "
+                           "VALUES($1,'memory_retro','memory_retro',$2,$3,'progress')", task["id"], summary, now)
         await _finish_streak(conn, task["id"], failed=False)
         return {"state": "done", "counts": safe_counts, "candidate_ids": result_ids, "summary": summary}

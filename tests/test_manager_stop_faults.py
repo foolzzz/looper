@@ -77,6 +77,10 @@ def _setup(name: str, manager: ManagerAgent, session: _Session, agent_db: Any,
             monkeypatch.setattr(session_routing, "_routing_enabled", True)
         case "tool_listing" | "outbound_review":  # a Manager without ops reads neither
             _with_ops(manager)
+        case "shell_sandbox":  # only with the default Manager's shell sandbox on
+            from looper.agents import chat_settings
+
+            monkeypatch.setattr(chat_settings, "_shell_sandbox_enabled", True)
         case "switch_session":
             manager._session_loaded = True
             manager._sessions["main"].session_id, manager._sessions["main"].session_runtime = "old-session", "omp"
@@ -130,6 +134,7 @@ def test_a_stop_at_each_preparation_step(name: str, agent_db: Any, monkeypatch: 
             session.started = False
             manager._sessions["main"].session_id = None
             monkeypatch.setattr("looper.agents.tiers.turn_token.FAULTS", None)
+            monkeypatch.setattr("looper.agents.chat_settings._shell_sandbox_enabled", False)
             await asyncio.wait_for(manager._handle(_web("再来一个", 1)), 5)
             (answer,) = _replies(queue)
             assert answer["text"] == "好的" and answer["outcome"] == "answered"

@@ -529,3 +529,41 @@ def test_dsh_materialized_skills_survive_catalog_copy_reclamation(tmp_path: Path
     assert all(not Path(path).exists() for path in installed.plugin_dirs)
     assert (Path(catalog.skill_dirs[0]) / "deploy/SKILL.md").read_text().endswith(
         "Read the managed deployment guide.\n")
+
+
+@pytest.mark.parametrize("reason", ["routing", "profile_on", "main_holds_profile"])
+def test_operator_group_and_routed_group_sessions_keep_their_directories_under_every_isolation_reason(
+    tmp_path: Path, content: _Content, monkeypatch, reason: str,
+) -> None:
+    """A non-Claude runtime's session directories of the operator group session (its label carries the scope
+    fingerprint) and of the routed group session stay while group turns are isolated, whichever way."""
+    from looper.agents import session_routing
+    from looper.agents.runtimes.per_turn import session_dir_name
+    from looper.agents.session_routing import SessionKey, SessionKind, resident_label
+    from looper.db import manager_sessions
+
+    for name, value in (("_routing_enabled", reason == "routing"), ("_profile_isolation", reason == "profile_on"),
+                        ("_main_holds_profile", reason == "main_holds_profile")):
+        monkeypatch.setattr(session_routing, name, value)
+    rows = [{"kind": "group", "channel_id": "bot-test", "chat": "group-a", "runtime_type": "codex",
+             "session_id": "saved-operator", "scope_fingerprint": "0123456789abcdef"},
+            {"kind": "group", "channel_id": "bot-test", "chat": "group-b", "runtime_type": "codex",
+             "session_id": "saved-routed", "scope_fingerprint": None}]
+    monkeypatch.setattr(manager_sessions, "list", AsyncMock(return_value=rows))
+    monkeypatch.setattr(read_only_copies, "command_lines", lambda: [])
+    keys = [SessionKey(SessionKind.GROUP, "bot-test", "group-a", scope_fingerprint="0123456789abcdef"),
+            SessionKey(SessionKind.GROUP, "bot-test", "group-b")]
+    directories = []
+    for key in keys:
+        directory = tmp_path / ".local" / "codex" / "sessions" / session_dir_name(resident_label("manager", key))
+        directory.mkdir(parents=True)
+        (directory / "state").write_text("saved conversation")
+        directories.append(directory)
+    # Control: a label without the fingerprint is not the operator session's and is reclaimed.
+    stray = tmp_path / ".local" / "codex" / "sessions" / session_dir_name(
+        resident_label("manager", SessionKey(SessionKind.GROUP, "bot-test", "group-a")))
+    stray.mkdir(parents=True)
+    (stray / "state").write_text("no saved session names this")
+
+    assert asyncio.run(reclaim_unused(tmp_path)) == [stray]
+    assert all((directory / "state").read_text() == "saved conversation" for directory in directories)

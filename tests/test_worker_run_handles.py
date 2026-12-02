@@ -156,7 +156,7 @@ def test_frozen_account_waiter_does_not_block_drain(tmp_path, monkeypatch, agent
         drain = DrainState()
         run = ScriptedRun(_events(), hold=True)
         async with _pool(tmp_path, monkeypatch, run, drain=drain) as (pool, _, results):
-            async def activity(*args):
+            async def activity(*args, **kwargs):
                 if c.waiters:
                     waiting.set()
 

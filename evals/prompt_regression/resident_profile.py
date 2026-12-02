@@ -267,7 +267,7 @@ def check(look: dialogs.Look, *, question: str, state: str) -> str | None:
     source = look.api.post("/api/v1/profile_source/get", {})["result"]
     setting = look.api.post("/api/v1/profile_settings/get", {})["result"]
     compiled = look.api.post("/api/v1/profile/get", {})["result"]["text"]
-    if source != {"source": SOURCE} or setting != {"enabled": state.endswith("-on")}:
+    if source != {"source": SOURCE} or setting.get("enabled") is not state.endswith("-on"):
         return "synthetic source or injection switch readback mismatch"
     if bool(compiled) != state.startswith("present"):
         return "synthetic profile presence readback mismatch"

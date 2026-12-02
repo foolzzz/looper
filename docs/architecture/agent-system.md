@@ -203,6 +203,43 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     dashboard and generated CLI use these operations; `chat_settings` keeps
     only reply stopping, completion turns, research order and the ledger.
     Lark and Telegram need no new configuration command.
+  - Group turns of the default Manager never run in a main session that holds the operator
+    profile (`session_routing.group_isolation`). That is so while the profile is on
+    (`manager.profile.enabled`) and, after it goes off, while main's current session still holds
+    it: the flag `manager.profile.main_session_holds` is stored before the profile first enters
+    main's input (if it cannot be stored, the profile is not injected), survives a restart, and is
+    cleared only when main starts a new session with `/new`. Once the profile has been on, group
+    turns return to main only when the profile is off AND main has started a new session. The flag
+    is stored in the same write as the switch when it goes on, and at startup when the switch is
+    stored on and the flag row is missing (an instance upgraded with the profile on). If that
+    startup write fails, the flag stays in memory and the next main turn that injects the profile stores it;
+    turning the switch off first stores the missing row in the same write as the switch (a failed write refuses
+    the change and leaves the switch, the row and memory as they were), so a restart cannot lose the flag. A new
+    main session with the profile still on is injected and flagged again. An instance whose switch
+    was already off at upgrade is not backfilled: if the profile was turned on before this version
+    and off again before upgrading, main's current session may carry the profile without a flag,
+    and group turns still go to it until `/new`. With the profile off and no flag, the routing
+    status shows the plain routing state. The routing
+    status and the profile view show `group_turns_isolated` and its reason (`routing`,
+    `profile_on`, `main_holds_profile`).
+    Group isolation alone is not routing: `session_routing.routes` stays the real routing switch
+    (and a scenario Manager's definition), and ops call-binding enforcement, the cross-chat merge
+    rule of mid-turn input and other senders' direct chats getting sessions of their own follow
+    only it. Under isolation alone those direct chats stay in main as before. What follows
+    isolation: the session key of group turns (`_user_key`, `completion_key`), the router being the
+    front door (`SessionRouter._fronts`: queueing, worker lifetime, idle sweep), resident admission,
+    group completion dispatch, the session-search gate and the startup reclaim of session
+    directories. The operator's own group turn
+    (`operator_identity.group_sender`: a person on a bot channel whose sender id
+    equals the bot's `operator_sender_id`) runs in an operator group session of
+    that chat: a full-capability scoped session (`OPERATOR_GROUP_INPUTS`,
+    `OPERATOR_GROUP_CONTRACT`) that holds only that chat, with no profile, persona,
+    handoff or main history, and without the tools that return stored content
+    (`session_visibility.OPERATOR_GROUP_DENIED_TOOLS`, including `looper_config_export`). Any other
+    sender's group turn, and group completions, run in the routed group session. A shell in the
+    operator group session can still read what main's shell can (the profile's
+    source note, main's transcripts, the Looper database and the runtime root's Looper API and
+    MCP credential files); closing that is the default-Manager sandbox's read-deny list.
   - A scenario Manager's independent `managers.session_routing` setting is
     `off` by default, `per_chat` or `scoped` (stored but not yet selectable through the operation). The operator-only
     `scenario_session_routing.get` operation takes `{"manager_id": "manager-example"}`;
@@ -593,6 +630,69 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   its retry even if the switch has since been turned off. Off, prompt/system text, tools, command and process
   signature retain their main-baseline bytes, and later messages remain separate turns. Dashboard controls and
   config-transfer support are not part of this change; operator API/CLI configuration is available now.
+- **The default Manager's shell sandbox** (`manager_shell_sandbox.py`, `manager.shell_sandbox.enabled`, default
+  off): an optional sandbox for the default Manager's shell, set by the operator-only operations
+  `manager_shell_sandbox.get/update` (`enabled`; `allowed_domains`, default `["*"]`; null restores a default). It
+  covers the default Manager's own session on Claude Code. Its other chats' sessions have no shell; other Managers,
+  Workers and Planners are unchanged. A Profile on another runtime is refused while it is on (`runtime_unsupported`).
+  The boundary and its readback are the task Manager direct session's (`task_manager_sandbox.ShellSandbox`,
+  `task_manager_readback.compare_shell`), with these values:
+  - sandbox on, `failIfUnavailable`, no unsandboxed commands, no local binding, no excluded commands, no extra
+    writable path;
+  - `denyRead`: `read_deny_paths()` and where `loopercli` looks for its client file (`loopercli.client_file`);
+  - `deniedDomains`: the published server port under every spelling of this machine and the bound host; a denied
+    domain wins over an allowed one, `*` included. Direct loopback connections are blocked by the sandbox, so other
+    local services are reachable only through its proxy;
+  - `--setting-sources ""` (project hooks and settings do not load; the outbound review's hook in `--settings` still
+    runs, which `disableAllHooks` would have turned off). Looper reads `CLAUDE.md`, `CLAUDE.local.md` and
+    `AGENTS.md` at the root of the working directory into the system prompt, fenced as untrusted;
+  - `--permission-mode acceptEdits --permission-prompts none` with sandboxed Bash allowed; allow rules for `Read`,
+    `Skill`, `WebFetch`, `WebSearch` and the launch's MCP servers; deny rules for reading and editing the protected
+    paths, and for editing `.claude/**` in the working directory, shell start-up files and Claude Code's settings;
+  - **The boundary is a precondition, enforced in code** (`manager_shell_sandbox.isolation_problem`): a turn runs
+    sandboxed only when the Manager's working directory is isolated. It must not be, nor hold, anything the running
+    service loads or serves from disk (`service_roots()`: the checkout above the Looper package, the package, the
+    interpreter's environment prefix and the static directory the server serves, each as a real path), nor be or hold
+    the runtime root, and it must have no `.git` and no `.venv` of its own. Otherwise the turn is refused with
+    `work_dir_not_isolated` and the failed condition (`inside_service`, `inside_runtime_root`, `has_git`,
+    `has_venv`); there is no fallback to a deny list. `manager_shell_sandbox.get` also returns
+    `work_dir_isolated` and, when it is false, `work_dir_problem`. With the precondition holding, the writable
+    scope is the working directory, and the only things denied inside it are what each runtime loads by itself as
+    instructions or configuration, the closed table `task_manager_sandbox.AUTO_LOAD_TABLE` (one row per runtime
+    adapter; names at the root and, for every row, in subdirectories):
+    Claude Code `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, `.claude/`; Codex `AGENTS.override.md`,
+    `AGENTS.md`, `CLAUDE.md`, `.codex/`; omp `AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `.omp/`; Grok `Agents.md`,
+    `Claude.md`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENT.md`, `AGENTS.md`, `.mcp.json`, `.grok/`; Cursor Agent
+    `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, `.mcp.json`, `.cursor/`; pi `AGENTS.md`, `CLAUDE.md`, `.pi/`; dsh
+    `AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `.dsh/`; coco `AGENTS.md`, `CLAUDE.md`, `.coco/`; acp `AGENTS.md`,
+    `CLAUDE.md` (the rows for pi, dsh, coco and acp follow the common convention and are not verified against a CLI).
+    A later start of any of these runtimes without this sandbox in that directory therefore loads only what the
+    operator wrote;
+  - second layer, defence in depth and not a complete list: writes also refused to the Write/Edit tools and to
+    sandboxed commands for the running service's environment (`sys.prefix`) and Looper package directory, resolved
+    from the running interpreter, and for the `.git` parts and shared write roots the direct session also pins
+    (`git_deny_write`, `shared_write_roots`) of the working directory's repository and of the checkout the service
+    runs from. These only matter if the precondition were not enforced; they do not make a non-isolated directory
+    safe, and nothing may be added to them: a new kind of writable thing the service loads is covered by the
+    precondition, not by a longer list. Because the precondition holds, a sandboxed `git commit` in the service
+    checkout and the upgrade's use of a working-tree `uv.lock` there cannot happen from the sandbox. Moving the
+    Manager's working directory out of the checkout ships first; the switch is turned on only after that;
+  - other local CLIs' login material in the home directory is readable by a sandboxed command unless it is on the
+    read deny list; whether to list more of it is a pending operator choice and this switch does not decide it.
+
+  Before every user turn Looper reads the effective settings, sandbox, permission rules and hooks back (and the
+  permission mode at a launch or resume). A mismatch, an unanswered request, a launch that cannot be built or a
+  machine that cannot run the sandbox refuses the turn: the process is killed, the message is not written, the reply
+  names the failed check and a typed reason (`manager_shell_sandbox.RefusalReason`: `sandbox_unavailable`,
+  `launch_not_built`, `settings_mismatch`, `readback_unanswered`, `runtime_unsupported`, `work_dir_not_isolated`), the turn's record and the chat's status line start
+  with `shell_sandbox/<reason>`, and the log has the detail. There is no unsandboxed fallback. A change takes effect from the next message; turns the CLI starts on its
+  own between messages run in the process as it was started. Verified on macOS only, by the opt-in
+  `tests/test_manager_shell_sandbox_probe.py`. The sandbox covers Bash and its children: file tools are held by the
+  permission rules, and MCP servers, hooks and web tools run outside it. Off, command lines, settings, prompts and
+  behaviour are unchanged. With it on, commands that write a temporary file (`mktemp`, `/tmp`), write a cache in the
+  home directory, connect to the service port directly, or are compound (`git -c … commit`, `$(…)`) fail or are
+  refused as needing approval; read-only git, version checks, Python, pipes, HTTPS to an allowed host, writes inside
+  the working directory and Looper's MCP tools work.
 - **Delivery guard** (`delivery_guard.py`, `delivery_guard_manager.py`, `manager.delivery_guard.enabled`, default off):
   the pure policy defines a user's delivery debt (`owed`, then `paid` on non-empty top-level text),
   exempts completion and autonomous turns, and permits at most two hidden follow-ups after a successful
@@ -639,7 +739,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   `knowledge_vault.profile_source`, relative to the configured vault root (default `关于我.md`). Settings →
   Knowledge vault exposes the path; `knowledge_vault.get/update` are operator-only, as are the source aliases
   `profile_source.get/update`. The aliases now take a relative file rather than an absolute directory; null
-  restores the default. The old `manager.profile.source` directory setting is no longer read. A replacement
+  restores the default. The old `manager.profile.source` directory setting is no longer read. With the obs-srv vault backend the note is read through obs-srv (see The knowledge vault). A replacement
   knowledge-vault update without `profile_source` restores `关于我.md`. Existing vault settings without the key
   remain valid even when that default note is absent. An explicitly saved source must be an existing regular
   `.md` file whose resolved path, including symlinks, stays inside the vault. Every compilation checks again;
@@ -4018,6 +4118,51 @@ The tools are Looper's MCP tools, the same on every runtime.
   directory removed, a folder turned into a link out of it) is `problem`, and
   every tool refuses with it. It is a local path, so the configuration export
   leaves it out; the project's `vault` goes with the project.
+- **The obs-srv backend** (optional; `backend` defaults to `files`, which is
+  everything above and unchanged, and is not stored). `backend: "obs-srv"` points
+  the same three tools at an [obs-srv](https://github.com/foolzzz/obs-srv)
+  service instead of a local directory. Its settings:
+  - `obs_srv_url` (http or https, no credentials);
+  - the bearer token, in exactly one of `obs_srv_token` (stored with Looper's
+    settings; write-only: accepted on update, never returned by the API or the
+    dashboard and never logged, the view shows only `token_configured`) or
+    `obs_srv_token_file` (an absolute path to a file holding it, read at each
+    call; its path is shown). Naming both is refused. An update that names
+    neither keeps the stored one; naming either replaces whichever was stored.
+    The Manager's settings action refuses `obs_srv_token` (a conversation is a
+    transcript): use the token file, or the dashboard or the API;
+  - `obs_srv_vault` (optional; 1 to 32 of lowercase letters, digits and `-`):
+    every request then carries the `Obs-Vault` header. Unset, no header is sent,
+    which works for a key bound to one vault. When obs-srv answers
+    `vault_required` (a key bound to several vaults and none named), the tool
+    error lists the candidate vaults and names `obs_srv_vault` as the setting
+    to fill.
+
+  To get a key: `obs-cli admin key add --user looper --name looper --vault
+  default` prints the token once; paste it into the dashboard's token field.
+
+  `path` and `worktree_root` are not accepted; `writable`, `rules_file`,
+  `manager_read` and `profile_source` keep their meaning, and `writable` is
+  Looper's own policy on top of obs-srv's spaces. Search maps to `/v1/search` (same `limit` 1 to 30; `words` is obs-srv's
+  matched terms, `matches` its total, `truncated` when there are more), read to
+  `/v1/read` (first 64 KiB, `sha256` of the whole file as obs-srv reports it) and
+  write to one `/v1/apply` `write` op (`expected_sha256` null is obs-srv's
+  `sha256: ""`, `reason` is the commit reason). obs-srv makes the commit, so
+  Looper runs no git, worktree or fast-forward for it. A 409 is `conflict`, 403
+  `forbidden`, 400 `invalid`, 404 `not_found`, 429 `rate_limited`; 401, other
+  statuses, network errors and the 15 s timeout are `unavailable` with a clear
+  message. Writes are never retried. Notes obs-srv marks untrusted, and
+  `inbox/`, are fenced like imported material. The operator profile works
+  through the backend: it is compiled from the `profile_source` note read over
+  `/v1/read` (at most 64 KiB, as for the tools), with the same compiler and
+  output as the `files` backend. Changing `profile_source` checks the note can
+  be read. Memory (the write path that stages candidates and commits them
+  through a local git worktree) and project `knowledge_dir` need a local
+  directory and still report that the vault does not use the `files` backend.
+  The dashboard form (Settings, Knowledge vault) has a Backend choice: Local
+  folder, or obs-srv server with URL, a password-type token field (shows only
+  whether one is configured; typing a new one replaces it), token file and
+  vault.
 - **Who gets the tools.** A task's Planner, Workers and Reviewers, when the
   task's project has `vault` on and the setting holds. The default Manager gets
   `looper_vault_search` and `looper_vault_read`, never a write, when the
@@ -6732,7 +6877,7 @@ contract 5.3 KB (5,309 bytes of `TOOLS_CONTRACT`).
 | `looper_models` | `list` (optional provider/runtime filter), `create` an exact provider/name/protocol entry, `update` its settings, `delete` an unused model; no key arguments | list reads; write; delete is high |
 | `looper_catalog` | `list` the items (kind, qualified name, description, `manager_install_count`) with their installs, or with `project` the installs that reach it (`catalog.project_view`); `install` an item (by id or qualified name) globally or in a project for `roles`, `update` an install's `roles` or `enabled`, `uninstall` (`catalog.install`, `update_install`, `uninstall`). Installing an MCP server, or enabling an install of one again, is confirmed first (`catalog.mcp_install_impact`, `mcp_enable_impact`: it runs on this machine in every run of its roles; the command and its variables' names are shown, or the URL without its userinfo and query values and the headers' names). What the install itself would refuse is refused before asking. The confirmed call is bound to the item, its configuration as shown (`library_items.sha256`, rechecked in the install's transaction: changed, it is a conflict and the user is asked again) and the project by id; the same holds for an API client's `installs.create` and `installs.update` | list reads; write; MCP install confirms |
 | `looper_costs` | One task's cost (`task_id`: `GET /api/tasks/:id`'s `cost`), or what the runs started in a range cost (`period` `today`, `this_week` or `this_month` from the server's local midnight, or `since` and `until`, a day or an ISO date-time, a day as `until` counting whole; all time by default), money and subscription equivalent apart as the overview's today: by project (their tasks' runs; the total also counts the Manager's), or with `project` its total and its 10 costliest tasks (`llm_records.spend_since`, `task_spend`) | read |
-| `looper_settings` | `view` the shared defaults and each role's layer, what applies to each role with its source and its timeout, or with `project` its layer, its roles' layers and its allowed profiles; `set` `values` on one layer (neither `role` nor `project`: the shared defaults; `role`; `project`; both: the role in the project): `profile` by id or name, `harness_prompt`, `env` (the layer's whole `{NAME: value}`), `run_budget_usd`, `max_concurrency` (the `worker` or `reviewer` role: the default for every task), `timeout_seconds` (a role alone, as Settings → Roles saves it), null clearing one, written by `agent_settings.update_system`, `update_role` or `update_project` and letting what waits check again after a limit; `allowed_profiles`: `add` profiles to a project's list or `remove` some (one not on it is refused), then the whole list is set by `projects.set_allowed_profiles`, which checks each. The answer gives each value before and after and what now applies | view reads; write; the shared defaults, a role's default concurrency limit and a higher or removed spend cap (any run of the layer's roles, resolved through the layers) are high, shown before → after; so is a new `harness_prompt` or `boundaries` [after outside content](#prompt-texts-after-outside-content) |
+| `looper_settings` | `view` the shared defaults and each role's layer, what applies to each role with its source and its timeout, or with `project` its layer, its roles' layers and its allowed profiles; `set` `values` on one layer (neither `role` nor `project`: the shared defaults; `role`; `project`; both: the role in the project): `profile` by id or name, `harness_prompt`, `env` (the layer's whole `{NAME: value}`), `run_budget_usd`, `max_concurrency` (the `worker` or `reviewer` role: the default for every task), `timeout_seconds` (a role alone, as Settings → Roles saves it), null clearing one, written by `agent_settings.update_system`, `update_role` or `update_project` and letting what waits check again after a limit; `allowed_profiles`: `add` profiles to a project's list or `remove` some (one not on it is refused), then the whole list is set by `projects.set_allowed_profiles`, which checks each. The answer gives each value before and after and what now applies. A `set` that sets, changes or removes an `env` variable on any layer asks first, unless every name it changes is in the code's allowlist (`ENV_NAMES_WITHOUT_CONFIRMATION`, empty): only the operator may make it (anyone else, an API client included, is refused `forbidden`; an `/api/v1` call with the operator's own token runs at once, as a direct write). The confirmation names each variable with its layer, whether it is set, removed or unset, the new value's length and a masked start of it (never the whole value), quoted so that nothing in the value can end the quote or add text (anything but printable ASCII, and the quoting characters, shown as `\uXXXX`, and a value outside printable ASCII is said to be). An address in a value (any name; a traffic name's `host:port` too) is shown with its scheme and whole host and port, userinfo and everything after them masked, and one programs may read differently is said to be; with warning lines for names that change what program runs or what code loads and for names that redirect traffic; confirming writes only if the same layer still has the environment it was shown against, compared in the write's own transaction with the row locked (`conflict` otherwise, nothing written) | view reads; write; the shared defaults, a role's default concurrency limit, a higher or removed spend cap (any run of the layer's roles, resolved through the layers) and such an `env` change are high, shown before → after (an `env` value masked); so is a new `harness_prompt` or `boundaries` [after outside content](#prompt-texts-after-outside-content) |
 | `looper_schedules` | `list` every project's schedules as the Schedules page does (`schedules.list_all_schedules`; by `project`, by `enabled`): id, name, project, rule, zone, the rule in words, kind, enabled, user gates, next fire, last run (kind and exit code included), failures in a row; `get` one (`GET /api/schedules/:id`, the requirement cut to 1,000 characters) with its 5 latest runs, the routine skips left out and counted, as its page shows them; `create` one in an existing `project` from `fields` (the `fields` that `POST /api/v1/schedule_admin/create` takes, `profiles` being its `profile_overrides`, and `task_limits`), always disabled (`created_via` `manager`): Looper adds its configuration (project, directory, the rule in words and its next 3 fires in its zone, overlap, pre-run gate, user gates, caps, notify, profiles, task limits for agent schedules; kind, command in a verbatim code fence, timeout, env keys only, env file, success deadline and alert thresholds for command schedules) and 「要启用吗？回复「启用」就启用」 to the reply (in a group chat only 「要启用吗？@我回复「启用」就启用…」), and the turn that created it may neither `enable` nor `run` it (`conflict`: the user has not seen it); made from a Telegram or Lark chat without a `notify_target`, it tells whoever asked when their channel's allowlist lets them; `update` the `fields` given (`schedules.update_schedule`; null clears one, `profiles` and `task_limits` are replaced whole), and Looper adds each change before → after (commands in verbatim code fences, and the next 3 fires for a new rule or zone); every command schedule update also says it uses no agent or model spend; in a group chat it adds one line naming the settings that changed and whether the schedule is enabled, without their values; `enable` one (as its switch does; the answer says when it was so already) or `run` it now (`schedules.run_now`: the dashboard's Run now, through the overlap check, its next fire time left; the answer is the run), each asking first: a command schedule shows its exact command in a code fence, directory, timeout and env keys only (plus env file when set); enabling also shows its success deadline and alert thresholds, and both confirmations say it runs without an agent or model spend. An agent schedule keeps its task and spending confirmation. In a group chat these confirmations, and those of a raised cap or an enabled command's edit, are one question each, without the requirement, command, directory, environment or budgets. The call answers `needs_confirmation` and does nothing until the user's next message confirms (a schedule already enabled is not asked), and the turn that created a schedule may do neither (`conflict`); `disable` one (the user confirms first for a running command schedule, including after a refused delete); `delete` one (`schedules.delete_schedule`; a command schedule with a running run is refused (`conflict`) before anything is asked, saying it can be deleted once the command finishes, that disabling stops new fires, and that a queued run still starts after the running one even when the schedule is disabled); `reset_planner_session` clears its stored Planner session and holder after the user confirms in their next message. The reset confirmation says whether a session is stored, that the next run starts fresh, and that a run in flight keeps its own session until it ends and cannot write back. A schedule is named by its id, or by its name ignoring case, within `project` when given; a name more than one project has is refused (`invalid`) naming each with its project and id, an unknown one (`not_found`) naming the schedules there are. The delete confirmation shows its name, project, rule and zone, whether it is enabled, the runs in progress (for an agent schedule a running task goes on and ends normally, a queued or gating run starts no task, and its tasks stay; for a command schedule a queued run does not execute and it has no tasks) and that its run history and messages are deleted | list and get read; write; enable, run now, delete, reset_planner_session, a disable of a running command schedule, and an update that raises or removes the run or daily spend cap (checked as the update would be before anything is asked, shown before → after), are high |
 | `looper_config_export` | Write the portable configuration file (`include_projects`: `--include-projects`), never with secrets (no argument takes them; a secrets argument is `forbidden`), to `<runtime root>/exports/looper-config-<UTC time>-<id>.json`, never to a path from chat; the answer gives its path, format, size, the counts per section, the secret values left as placeholders, the path documents to re-point and how to import it (`loopercli config import`, or Settings → Import / Export) | read |
 | `looper_vault_search`, `looper_vault_read` | Only the default Manager's, and only while the knowledge vault setting holds and says `manager_read`: search the user's own notes for the words of `query` (paths and snippets, `vault.search`), and read one by path (its text, the first 64 KiB, no sha256: the Manager never writes). Each answer starts with a notice that these are the user's own notes, never to be quoted in a group chat; the operator's own Claude Code gets the same answer through `manager_retrieval.*`. `manager_actions.result` keeps no note text | read; only in the user's own turns |
@@ -10651,8 +10796,15 @@ separate tokens and is not exported to API clients. No unversioned operator rout
   ended tasks by `COALESCE(completed_at, attempt_ended_at, updated_at)`; scheduled tasks appear only
   in their folded section, including disabled schedules and those without runs. Base64 JSON keysets
   carry the section, timestamp and id; malformed or cross-section cursors return 400 `invalid`.
-  Rows carry `needs_you`, activity sequence and per-operator `unseen`; old ended tasks without a seen
-  record have no unseen dot. `tasks.mark_seen {task_id, seq}` advances the operator's watermark
+  Rows carry `needs_you`, activity sequence, per-operator `unseen` and `gate_question` (first line, at
+  most 200 characters, of the oldest-opened unanswered gate's first open agenda question, else its topic;
+  null without a gate); old ended tasks without a seen record have no unseen dot. `unseen` compares the
+  seen watermark only with activity rows whose writer set the category `message`, `gate_opened`,
+  `step_finished` or `step_failed` (`activity.category`, migration `activity_category`, 2260: nullable text,
+  no default, no backfill); `progress` rows and rows without a category do not make a task unseen. Open
+  pages also carry `needs_you_total` (tasks with a needs-you status or an unanswered gate, across all pages
+  of the same filters; 0 on ended pages) and schedule pages `failing_total` (schedules with
+  `consecutive_failures > 0` in the project filter, across all pages). `tasks.mark_seen {task_id, seq}` advances the operator's watermark
   monotonically (unknown task: 404). Each task page uses one list/count statement and two page-id
   batches for gates and seen records. Migration `task_work_list` (2060) adds `task_seen` and builds
   `idx_tasks_open (project_id, id)` and `idx_tasks_ended (COALESCE(completed_at, attempt_ended_at,

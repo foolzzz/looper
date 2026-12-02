@@ -815,6 +815,18 @@ def _own_task_end_listeners(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _own_profile_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whether the operator profile keeps group turns out of main (its switch, and the flag that main's session holds
+    it) is process-wide state that a turn or a settings update sets; no test inherits it from an earlier one."""
+    session_routing = sys.modules.get("looper.agents.session_routing")
+    if session_routing is None:
+        return
+
+    monkeypatch.setattr(session_routing, "_profile_isolation", False)
+    monkeypatch.setattr(session_routing, "_main_holds_profile", False)
+
+
+@pytest.fixture(autouse=True)
 def _no_live_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     """The runs going on now and their token windows belong to one test, not to earlier recorders in this worker."""
     live_runs = sys.modules.get("looper.agents.live_runs")

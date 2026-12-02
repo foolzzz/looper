@@ -194,6 +194,8 @@
  "manager_sessions.assign_task": "inside",
  "manager_sessions.list": "inside",
  "manager_sessions.reset": "inside",
+ "manager_shell_sandbox.get": "inside",
+ "manager_shell_sandbox.update": "inside",
  "manager_templates.delete": "inside",
  "manager_templates.put": "inside",
  "managers.create": "inside",

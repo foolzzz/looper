@@ -12,6 +12,7 @@ from functools import wraps
 from types import TracebackType
 from typing import Any
 
+from ..db import activity as db_activity
 from . import admission, lanes, turn_context
 from .agent_settings import AgentType
 from .failures import FailureClass
@@ -218,7 +219,7 @@ def admitted_planner_exchange(method):
         service = failure_handling.get_service()
         if service is None or service.known_mode() is not failures.FailureTyping.ACT:
             async with admission.slot(process.launch.profile.provider.id, lane, owner=agent.agent_id,
-                                      on_wait=lambda message: agent._activity("phase", message)):
+                                      on_wait=lambda message: agent._activity("phase", message, category=db_activity.ActivityCategory.PROGRESS)):
                 agent._admission_recovered = False
                 return await method(agent, text, process, limit, maintenance=maintenance, **kwargs)
         frozen = asyncio.Event()
@@ -240,7 +241,7 @@ def admitted_planner_exchange(method):
         async with AsyncExitStack() as stack:
             acquire = asyncio.create_task(stack.enter_async_context(admission.slot(
                 process.launch.profile.provider.id, lane, owner=agent.agent_id,
-                on_wait=lambda message: agent._activity("phase", message), on_frozen=on_frozen)))
+                on_wait=lambda message: agent._activity("phase", message, category=db_activity.ActivityCategory.PROGRESS), on_frozen=on_frozen)))
             wake = asyncio.create_task(waiting())
             try:
                 done, _ = await asyncio.wait((acquire, wake), return_when=asyncio.FIRST_COMPLETED)
