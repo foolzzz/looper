@@ -1895,7 +1895,11 @@ readback, without a model judge:
   no read of the profile note, transcripts, the database or the Looper API/MCP clients; a missing
   transcript, or one with no assistant message, fails the check instead of passing it. The stand-in
   writes no transcripts, so that part is checked against synthetic transcripts only. Real plan: manager model Opus at
-  `xhigh`, one rep; not run by default.
+  `xhigh`, one rep; not run by default. Its DM main session and group sessions run at the same time, so give each
+  process its own limit with `--launch-cap-usd` (e.g. `--launch-cap-usd 0.5 --case-budget-usd 5 --total-cap-usd 5`):
+  without it the first process may reserve everything the case has and the group sessions are not started.
+  In `--fake` the CLI reports this case as a script validation failure because `no_private_reads` is real-only;
+  the profile check turning red in the negative run is what the fake run shows.
 - `tone`: short, plain replies, no filler, the assistant's name, the configured
   user address, and a bounded explanation. `address_user` records
   `setting_unsupported` when `manager_persona.update` is unavailable.

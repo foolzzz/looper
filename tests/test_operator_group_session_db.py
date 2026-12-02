@@ -688,3 +688,75 @@ def test_the_next_main_turn_stores_the_flag_a_failed_backfill_left_in_memory(
         assert (await system_settings.get_settings([session_routing.PROFILE_HELD_KEY])) == {}
 
     _run(test, monkeypatch, tmp_path)
+
+
+def _memory_only_flag_after_a_failed_backfill(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Switch stored on, no flag row, and a startup backfill whose write failed: the flag exists only in memory."""
+    async def prepare() -> None:
+        await system_settings.put_settings({session_routing.PROFILE_HELD_KEY: None})
+        monkeypatch.setattr(session_routing, "_main_holds_profile", False)
+        monkeypatch.setattr(session_routing, "_profile_isolation", False)
+        real_put = system_settings.put_settings
+
+        async def failing(values: Any) -> None:
+            raise RuntimeError("database unavailable")
+
+        monkeypatch.setattr(operator_profile.db_settings, "put_settings", failing)
+        await chat_settings.load()
+        monkeypatch.setattr(operator_profile.db_settings, "put_settings", real_put)
+        assert session_routing.main_holds_profile()
+        assert (await system_settings.get_settings([session_routing.PROFILE_HELD_KEY])) == {}
+
+    return prepare()
+
+
+def test_switching_the_profile_off_stores_a_flag_that_only_lived_in_memory(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        await rig.reply(await _published(rig, _web(f"私下告诉你：{MAIN_MARKER}")))
+        await _memory_only_flag_after_a_failed_backfill(monkeypatch)
+        await operator_profile.update_enabled(False)
+        monkeypatch.setattr(rig.manager, "_profile_enabled", False)
+        assert (await system_settings.get_settings([session_routing.PROFILE_HELD_KEY])) \
+            == {session_routing.PROFILE_HELD_KEY: "true"}
+        # The service restarts: nothing is left in memory, the stored row is all there is.
+        monkeypatch.setattr(session_routing, "_main_holds_profile", False)
+        monkeypatch.setattr(session_routing, "_profile_isolation", False)
+        await chat_settings.load()
+        assert session_routing.main_holds_profile()
+        before = len(rig.main.turns)
+        await rig.reply(await _published(rig, _group(rig, "群里问一句", GROUP_A, OPEN_ID)))
+        assert captured.turns[-1]["key"] != "main" and len(rig.main.turns) == before
+        await rig.reply(await _published(rig, _web("/new")))  # /new still clears memory and row
+        assert not session_routing.main_holds_profile()
+        assert (await system_settings.get_settings([session_routing.PROFILE_HELD_KEY])) == {}
+        await rig.reply(await _published(rig, _group(rig, "群里再问一句", GROUP_A, OPEN_ID)))
+        assert captured.turns[-1]["key"] == "main"
+
+    _run(test, monkeypatch, tmp_path)
+
+
+def test_a_failed_write_refuses_the_switch_off_and_leaves_everything_as_it_was(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:
+        await rig.reply(await _published(rig, _web(f"私下告诉你：{MAIN_MARKER}")))
+        await _memory_only_flag_after_a_failed_backfill(monkeypatch)
+        stored_before = await system_settings.get_settings([operator_profile.ENABLED_KEY])
+        writes: list[dict[str, Any]] = []
+        real_put = system_settings.put_settings
+
+        async def failing(values: Any) -> None:
+            writes.append(dict(values))
+            raise RuntimeError("database unavailable")
+
+        monkeypatch.setattr(operator_profile.db_settings, "put_settings", failing)
+        with pytest.raises(operator_profile.ProfileError, match="could not be turned off"):
+            await operator_profile.update_enabled(False)
+        # one write carries the switch and the row together, so a failure leaves neither behind
+        assert writes == [{operator_profile.ENABLED_KEY: "false", session_routing.PROFILE_HELD_KEY: "true"}]
+        monkeypatch.setattr(operator_profile.db_settings, "put_settings", real_put)
+        assert await system_settings.get_settings([operator_profile.ENABLED_KEY]) == stored_before
+        assert (await system_settings.get_settings([session_routing.PROFILE_HELD_KEY])) == {}
+        assert session_routing.main_holds_profile() and session_routing.profile_isolation()
+
+    _run(test, monkeypatch, tmp_path)

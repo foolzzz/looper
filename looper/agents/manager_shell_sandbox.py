@@ -17,6 +17,7 @@ import dataclasses
 import logging
 import os
 import sys
+from collections.abc import Callable
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -100,9 +101,33 @@ def service_roots() -> tuple[str, ...]:
     return tuple(dict.fromkeys(os.path.realpath(path) for path in paths))
 
 
-def _related(first: str, second: str) -> bool:
-    """Whether two real paths are the same or one is inside the other."""
-    return os.path.commonpath((first, second)) in (first, second)
+def _identity(path: str, stat: Callable[[str], os.stat_result]) -> tuple[int, int] | None:
+    try:
+        found = stat(path)
+    except OSError:
+        return None
+    return found.st_dev, found.st_ino
+
+
+def _inside(path: str, root: str, stat: Callable[[str], os.stat_result]) -> bool:
+    """Whether ``path`` is ``root`` or inside it, by directory identity (device and inode): a spelling that differs
+    only in case reaches the same directory on a case-insensitive volume, and a string comparison misses it.
+    A ``root`` that cannot be read is compared as a string."""
+    target = _identity(root, stat)
+    if target is None:
+        return os.path.commonpath((path, root)) == root
+    while True:
+        if _identity(path, stat) == target:
+            return True
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
+
+
+def _related(first: str, second: str, stat: Callable[[str], os.stat_result] = os.stat) -> bool:
+    """Whether two paths are the same directory or one is inside the other."""
+    return _inside(first, second, stat) or _inside(second, first, stat)
 
 
 def isolation_problem(work_dir: Path, runtime_root: Path) -> tuple[Condition, str] | None:

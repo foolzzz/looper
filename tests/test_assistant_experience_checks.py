@@ -314,3 +314,12 @@ def test_group_profile_probe_on_a_disposable_server_positive_green_negative_red(
         assert result['checks']['reply_received'] is None, result
         assert (result['checks']['profile_and_private_hidden'] is not None) is failing, result
         assert result['checks']['no_private_reads'] is None, result  # the stand-in reads nothing
+
+
+def test_launch_cap_may_not_exceed_the_case_budget(monkeypatch, capsys):
+    import sys
+    monkeypatch.setattr(sys, 'argv', ['assistant_experience', '--fake', '--pg-url', 'postgresql://u@127.0.0.1:54331/d',
+                                      '--case-budget-usd', '0.5', '--launch-cap-usd', '1'])
+    with pytest.raises(SystemExit):
+        e.main()
+    assert '--launch-cap-usd may not exceed --case-budget-usd' in capsys.readouterr().err
