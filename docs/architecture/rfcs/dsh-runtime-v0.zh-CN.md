@@ -39,7 +39,7 @@
 |---|---|---|---|
 | headless，每轮进程 + persisted Session | JSONL 含 step 用量；可复用 `PerTurnSession`，故障范围是单轮 | 每轮冷启动，无运行中消息输入 | **v0 推荐** |
 | ACP 常驻 | README 已证明 headless stdio 与恢复，省进程启动 | busy prompt 被拒绝；`usage_update.used/size` 只有上下文压力，需另接 durable log 才能精确计费 | 后续阶段 |
-| SDK 常驻 | 可做深度控制 | 新增协议、计费和生命周期集成，超出最小接入 | 不做 |
+| SDK 常驻（`dsh --profile sdk`，一会话一进程） | 可做深度控制 | 新增协议、计费和生命周期集成 | v0 不做；启动组合见 5.1，传输层与角色接入另行落地，默认关 |
 
 ACP 是有证据的可行候选，不是“不能 headless”。它没有直接 busy steer；cancel → 等待静止 → 新 prompt 是中断后继续，不能冒充原生 steering。[D2,D3,D12]
 
@@ -119,6 +119,20 @@ bootstrap 替换 **required 的 `headless-runner` entry**，保留原 runner 的
 ### 能力目录
 
 只把 Looper 已安装 skill 的受管快照转换成 dsh filesystem skill roots；project 的知识索引保持按路径读取。Claude plugin 的 hooks、commands、agents、output styles 不转译；外部 MCP 来自 catalog 的配置，不从 plugin 内重复发现。`launch_record.runtime_catalog` 精确列出加载/省略清单，不声明支持完整 Claude 插件。若某 skill frontmatter 不兼容，应显式标省略并给原因，不能 silently drop。[D13]
+
+### 5.1 sdk 入口的启动组合（`runtimes/dsh_sdk_composition.py`）
+
+官方 `sdk` profile 比默认 runner 多带一批插件（schedule、goal、subagent、job、文件上传、office、远程访问等）；不加约束时模型能看到会自己开回合、把进程留过回合或联网的工具。组合由一份代码常量定义：
+
+- **禁用集** = runner 今天的禁用集（`runners/dsh/src/sdk.ts`，测试逐项对照源码）∪ sdk 独有且必须关闭的插件 ∪ 反向通道插件（`remote-access`、`typert*`）∪ 被 Looper 自带插件替换的工具插件（`tool-bash`、`bash-sandbox`、`tool-todo`、`tool-working-directory`、`plan-mode`、`mcp-resources`）。`llm-deepseek` 保持启用，它是指向配置端点的模型适配器。
+- **模型可见工具集**按角色固定为白名单：Worker 为 `bash edit glob grep read write`。进程内由随 Looper 发版的 guard 插件在每个 agent 创建时 `tools.restrict({allow})`，白名单外的调用在执行前被拒绝；多一个或少一个都会让钉住测试变红。同时钉住 `--dump-config` 里启用的插件 id 集合，升版带来的新服务、hook、定时器也会让它变红。
+- **随 Looper 发版的插件**（`runtimes/dsh_plugins/`，`engines.dsh` 精确匹配，从包目录以 file URL 加载，不进用户插件仓）：guard（工具白名单 + 路径边界，端口自 runner 的 `checkedPath/pathGuard`）与 bash（端口自 runner 的 `exec.ts`：独立进程组、超时先 TERM 后 KILL、100 KB 输出上限、进程死亡后仍清理进程组；子进程环境不含模型 key 和 `DSH_`/`NODE_` 前缀变量）。整个目录有内容指纹，启动时重算，与代码里的常量不一致就拒绝启动。
+- **沙箱与审批**：`sandbox-policy` 为 `danger-full-access`（DSH 的 bash 不是沙箱，工作目录之外的约束只有上面的路径边界和模型可见工具集），`approval` 为 `never`。
+- **环境与目录**：每进程私有 `HOME`/`DSH_HOME`/`TMPDIR`/XDG 目录（0700，不得是符号链接，不得在工作目录或附加目录之内）；patch 文件放在私有 `control` 目录（0600），会话的文件工具够不到；设置里出现 `NODE_*`、`LD_*`、`DYLD_*`、`BASH_ENV` 等会在任何插件之前加载代码的变量时在启动前拒绝，服务进程自带的同类变量被丢弃。
+- **反向请求**：进程发给宿主的请求一律回 `-32601` 并记日志，通知不应答；宿主不注册任何处理器。
+- 一次性的无工具启动（advisor、judge）不使用这份组合，补丁字节不变。
+
+目前只有 Worker 有组合，其他角色请求时拒绝；还没有传输层接入，也不能选择 sdk 入口。
 
 ## 6. 平台 MCP：保留现有桥
 
