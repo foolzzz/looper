@@ -488,7 +488,7 @@ never shows the value.
 | `projects.root` | No | Absolute parent directory for new projects created without a directory: each gets its own directory under it. File only, unset by default |
 | `agent_host.keeper` | No | `"off"` (default) or `"on"`. On, each Worker and Reviewer run is held by a keeper process that outlives a planned restart, so `looper service upgrade` can upgrade the control plane without ending running agents (launchd, or a systemd unit installed with `KillMode=process`). Needs one `looper serve` per database. File only; restart to apply |
 | `runtimes.pi` | No | `"runner"` (default) or `"cli"`. Pi profiles run on the SDK runner (Node 22.19+, pi 1.3.x). `"cli"` opts out onto the Pi CLI. File only, read once at startup; restart to apply. A runner that cannot start names the cause and this opt-out |
-| `runtimes.dsh` | No | `"runner"` (default), `"cli"` or `"sdk"`. `"runner"` puts DSH profiles on the SDK runner (Node 22.19+, dsh 0.2.2-rc.5). `"cli"` opts out onto the DSH CLI. `"sdk"` starts one `dsh --profile sdk` process per session for a plain prompt and does not run those profiles on the runner or the CLI; it stays off unless the file says `"sdk"`. File only, read once at startup; restart to apply. A runner that cannot start names the cause and the `"cli"` opt-out. Resident and worker sessions each have a ceiling of `min(8, free memory / 250 MB)`. A real role is refused |
+| `runtimes.dsh` | No | `"runner"` (default), `"cli"` or `"sdk"`. `"runner"` puts DSH profiles on the SDK runner (Node 22.19+, dsh 0.2.2-rc.5). `"cli"` opts out onto the DSH CLI. `"sdk"` starts one `dsh --profile sdk` process per session for a plain prompt and does not run those profiles on the runner or the CLI; it stays off unless the file says `"sdk"`. File only, read once at startup; restart to apply. A runner that cannot start names the cause and the `"cli"` opt-out. Resident and worker sessions each have a ceiling of `min(8, available memory / measured process-tree RSS)`, using the 256 MiB `--max-old-space-size` cap until a tree has been measured. A real role is refused until the composition capability flag is set |
 
 Each setting comes from the first of these: an explicit flag (`--host`,
 `--port`, or `--verbose`, which sets `server.log_level` to `debug`), the
@@ -612,10 +612,16 @@ Settings → Agent Profiles and selected in Settings → Roles.
   is a third value: one `dsh --profile sdk` process per session answers a plain
   prompt and does not run profiles on the runner or the CLI. It is off unless
   the file says so. Manager, Planner, Worker, Reviewer and consult are refused
-  until tool composition is available. Resident sessions and worker sessions
-  each have a ceiling of `min(8, free memory / 250 MB)` (8 when free memory
-  cannot be read). A full class stops an idle resident in that class before it
-  raises `CAPACITY`; a resident waiting on other work is not idle. A stdout
+  until the composition capability flag is set. Resident sessions and worker sessions
+  each have a ceiling of `min(8, available memory / cost)` (8 when available memory
+  cannot be read). `cost` is the largest measured RSS of a running session's process
+  tree, or the 256 MiB heap cap passed as `--max-old-space-size` in `NODE_OPTIONS`
+  when no tree has been measured. On macOS, available memory is vm_stat Pages free +
+  Pages inactive + Pages speculative, times `hw.pagesize`, minus a 256 MiB reserve.
+  On Linux it is `MemAvailable` minus that reserve. A start that does not fit returns
+  `CAPACITY`. A full resident class, or a resident start that does not fit, stops an
+  idle resident in that class first. A resident waiting on other work is not idle, and
+  a worker start does not stop a resident. A stdout
   line that is not a JSON-RPC frame ends that process. No host handler is
   registered: a request from the server is answered with JSON-RPC `-32601`
   (Method not found) and a log line. Shutdown sends `shutdown`, closes stdin,

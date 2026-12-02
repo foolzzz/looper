@@ -2912,12 +2912,18 @@ Manager tools.
   either of them. While it is selected, one `dsh --profile sdk` process is
   started per session, with its own working directory and home, and answers a
   plain prompt over newline-delimited JSON-RPC. Manager, Planner, Worker,
-  Reviewer and consult are refused until tool composition is available.
+  Reviewer and consult are refused until the composition capability flag is set.
   Resident sessions and worker sessions each have a ceiling of
-  `min(8, free memory / 250 MB)` (8 when free memory cannot be read); a process
-  that has ended or failed does not hold a slot. A full class stops an idle
-  resident in that class before raising `CAPACITY`. A resident waiting on other
-  work is not idle. A stdout line that is not a JSON-RPC frame ends that
+  `min(8, available memory / cost)` (8 when available memory cannot be read).
+  `cost` is the largest measured RSS of a running session's process tree, or the
+  256 MiB heap cap passed as `--max-old-space-size` in `NODE_OPTIONS` when no tree
+  has been measured. On macOS, available memory is vm_stat Pages free + Pages
+  inactive + Pages speculative, times `hw.pagesize`, minus a 256 MiB reserve. On
+  Linux it is `MemAvailable` minus that reserve. A process that has ended or failed
+  does not hold a slot. A start that does not fit returns `CAPACITY`. A full resident
+  class, or a resident start that does not fit, stops an idle resident in that class
+  first. A resident waiting on other work is not idle, and a worker start does not
+  stop a resident. A stdout line that is not a JSON-RPC frame ends that
   process with `protocol_violation`. No host handler is registered: a server
   request is answered with JSON-RPC `-32601` and a log line. Shutdown sends
   `shutdown`, closes stdin, then SIGTERM, and SIGKILL after three seconds.
