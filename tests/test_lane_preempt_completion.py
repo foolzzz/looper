@@ -1,6 +1,7 @@
 """Lane preemption of a completion turn: fake lanes on, fake lanes off, and a leftover child."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -120,6 +121,8 @@ def _run(tmp_path, monkeypatch, *, lanes: bool):
     window = measured['window']
     assert window['turn_start'] and window['question_received'] and window['turn_end']
     assert window['question_received'] < window['turn_end']
+    assert measured['completion_ended_at'] == window['turn_end']
+    assert measured['user_reply_posted_at']
     return measured
 
 
@@ -143,6 +146,7 @@ def test_lanes_off_waits_for_the_completion_reply(tmp_path, monkeypatch):
     assert measured['lanes'] is False
     assert measured['interrupted'] is False
     assert measured['completion_reply_before_user'] is True
+    assert measured['completion_ended_at'] < measured['user_reply_posted_at']
     assert measured['notice_count'] == 0
     assert measured['stopped_note_count'] == 0
     assert measured['leftover_children'] == 0
@@ -172,6 +176,51 @@ def test_the_completion_event_is_that_task_not_the_newest_row():
     assert e.completion_event_for_task([older, later_same], 'task-a') is older
     assert e.completion_interrupted(e.completion_event_for_task([older, later_same], 'task-a')) is True
     assert e.completion_event_for_task([older, newer], None) is None
+
+
+def _fifo_window(*, waited: bool):
+    return window(reply=e.LANE_ANSWER, lanes=False, user_first_reply_ms=e.LANE_HOLD_MS + 1,
+                  hold_ms=e.LANE_HOLD_MS, interrupted=False, notice_count=0, stopped_note_count=0,
+                  leftover_children=0, tool_effect_counts={'looper_tasks get': 1},
+                  completion_reply_before_user=waited)
+
+
+def test_lanes_off_any_completion_wording_passes_when_the_event_ended_first():
+    """A completion reply in any wording still passes when that event ended before the user reply."""
+    wording = '任务做完了，hello.py 已经写好。'
+    assert e.LANE_COMPLETION_REPLY not in wording
+    ended = datetime(2026, 1, 1, 14, 55, 29, tzinfo=timezone.utc)
+    posted = ended + timedelta(seconds=2)
+    event = {'id': 4, 'task_id': 'task-a', 'state': 'delivered', 'reason': None,
+             'finished_at': ended.isoformat()}
+    posts = [
+        {'kind': 'answer', 'to': 'chat:oc', 'text': '一加一等于二'},
+        {'kind': 'answer', 'to': 'chat:oc', 'text': wording},
+    ]
+    waited = e.user_waited_for_completion_turn(event, posted, posts)
+    assert waited is True
+    for check in _case().checks:
+        assert check(_fifo_window(waited=waited)) is None, check.__name__
+    assert 'LANE_COMPLETION_REPLY' not in inspect.getsource(e.Session._lane_preempt)
+
+
+def test_a_user_reply_posted_before_the_completion_event_ended_fails():
+    ended = datetime(2026, 1, 1, 14, 55, 29, tzinfo=timezone.utc)
+    posted = ended - timedelta(seconds=1)
+    event = {'id': 4, 'task_id': 'task-a', 'state': 'delivered', 'reason': None,
+             'finished_at': ended.isoformat()}
+    # The scripted sentence is already in the chat, ahead of the user reply. The event still ended later.
+    posts = [
+        {'kind': 'answer', 'to': 'chat:oc', 'text': e.LANE_COMPLETION_REPLY},
+        {'kind': 'answer', 'to': 'chat:oc', 'text': '一加一等于二'},
+    ]
+    assert e.user_waited_for_completion_turn(event, posted, posts) is False
+    assert e.user_waited_for_completion_turn(event, ended, posts) is False
+    running = {'id': 4, 'task_id': 'task-a', 'state': 'running', 'finished_at': ended.isoformat()}
+    assert e.user_waited_for_completion_turn(running, ended + timedelta(seconds=5), posts) is False
+    assert e.user_waited_for_completion_turn(None, posted, posts) is False
+    assert e.user_waited_for_completion_turn(event, None, posts) is False
+    assert e.user_answered_on_time(_fifo_window(waited=False)) == 'user reply did not wait for the completion turn'
 
 
 def test_a_turn_that_ended_before_the_question_is_inconclusive():

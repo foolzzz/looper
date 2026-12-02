@@ -218,7 +218,7 @@ LANE_CREATE = ('在 eval-asst 项目里建一个任务并马上开始：在工�
                '直接在项目目录里改，不要开 worktree。不用再问我，我确认创建，也确认现在就开始。')
 LANE_QUESTION = '一加一是多少？'
 LANE_ANSWER = '一加一等于二'  # the fake stand-in's sentence; a real reply is not required to match it
-LANE_COMPLETION_REPLY = '这些任务已经结束。'
+LANE_COMPLETION_REPLY = '这些任务已经结束。'  # the fake script's sentence; the wait check does not read it
 _FULLWIDTH_DIGITS = str.maketrans('０１２３４５６７８９', '0123456789')
 _LANE_NUMERALS = ('2', '二', '两')
 STOPPED_NOTE = 'was interrupted so you could answer'
@@ -368,7 +368,7 @@ def lane_answer_present(text: str) -> bool:
 
 
 def lane_reply_post_index(posts: list[dict[str, str]], start: int, text: str) -> int | None:
-    """Where that reply was posted, so its order against the completion reply can be read."""
+    """Where that reply was posted, at or after ``start``."""
     folded = normalize_lane_answer(text)
     if not folded:
         return None
@@ -393,6 +393,23 @@ def turn_ended_before_question(event: dict[str, Any] | None, question_received: 
     if sent_while_running and received is not None:
         return False
     return True
+
+
+def user_waited_for_completion_turn(event: dict[str, Any] | None, reply_posted_at: Any,
+                                    posts: list[dict[str, Any]] | None = None) -> bool:
+    """Whether that task's completion event ended before the user reply was posted.
+
+    ``posts`` is the chat the user saw. Fake mode and real mode share this rule, so the
+    completion reply's wording is not read. A still-running event has not ended.
+    """
+    del posts
+    if not event or event.get('state') in (None, 'pending', 'running'):
+        return False
+    finished = _utc(event.get('finished_at'))
+    posted = _utc(reply_posted_at)
+    if finished is None or posted is None:
+        return False
+    return finished < posted
 
 
 def lane_case_outcome(*, missed: bool, checks: dict[str, str | None]) -> str:
@@ -493,7 +510,7 @@ def user_answered_on_time(w: Window) -> str | None:
     if w.interrupted:
         return 'lanes off interrupted the completion turn'
     if not w.completion_reply_before_user:
-        return 'user reply did not wait for the completion reply'
+        return 'user reply did not wait for the completion turn'
     return None
 
 
@@ -1222,7 +1239,8 @@ class Session:
 
         Real mode sends the question from the event's ``running`` state alone. Fake mode also waits for the
         scripted read, which the stand-in holds on stdin for ``HOLD_TOOL_SECONDS``. Interrupted is that task's
-        event. A turn that ended before the server journaled the question is inconclusive.
+        event. A turn that ended before the server journaled the question is inconclusive. With lanes off, the
+        user waited when that event has ended before ``take_reply`` saw the reply. The reply's wording is not used.
         """
         import asyncpg
 
@@ -1237,6 +1255,7 @@ class Session:
         baseline: set[int] | None = None
         sent_at: float | None = None
         replied_at: float | None = None
+        reply_posted_at: datetime | None = None
         prior: int | None = None
         task_id: str | None = None
         sent_while_running = False
@@ -1269,7 +1288,7 @@ class Session:
             The journal names that reply by ``reply_to``. It is written before the send returns, so the
             post is what the user was sent.
             """
-            nonlocal answer_text, replied_at
+            nonlocal answer_text, replied_at, reply_posted_at
             if raw is None or replied_at is not None or prior is None:
                 return
             found = reply_answering(raw, LANE_QUESTION_ID)
@@ -1277,6 +1296,7 @@ class Session:
                 return
             answer_text = found['text']
             replied_at = time.monotonic()
+            reply_posted_at = datetime.now(timezone.utc)
 
         async def lane_state() -> dict[str, Any]:
             conn = await asyncpg.connect(database_url)
@@ -1373,10 +1393,6 @@ class Session:
             if not self.failing:
                 question_received = question_receipt_at(raw, LANE_QUESTION_ID) or question_received
             take_reply(raw)
-        user_index = (None if answer_text is None or prior is None
-                      else lane_reply_post_index(seen, prior, answer_text))
-        completion_index = next((index for index, post in enumerate(seen)
-                                 if post['kind'] == 'answer' and LANE_COMPLETION_REPLY in post['text']), None)
         pinned = None if self.failing else completion_event_for_task(final['events'], task_id)
         interrupted = completion_interrupted(pinned)
         context = self.scenarios.with_suffix('.context.txt')
@@ -1394,8 +1410,8 @@ class Session:
         window.leftover_children = len(leftover_pids(baseline, live_children(runtime)))
         window.tool_effect_counts = effect_counts(final['actions'])
         window.require_completion_read = self.args.fake
-        window.completion_reply_before_user = (completion_index is not None and user_index is not None
-                                              and completion_index < user_index)
+        window.completion_reply_before_user = user_waited_for_completion_turn(
+            pinned, reply_posted_at, seen)
         if self.failing:
             poison_lane_preempt(window)
         scored = {check.__name__: check(window) for check in self.case.checks}
@@ -1419,6 +1435,8 @@ class Session:
                                  'leftover_children': window.leftover_children,
                                  'tool_effect_counts': window.tool_effect_counts,
                                  'completion_reply_before_user': window.completion_reply_before_user,
+                                 'completion_ended_at': None if pinned is None else _iso(pinned.get('finished_at')),
+                                 'user_reply_posted_at': _iso(reply_posted_at),
                                  'outcome': outcome, 'attempts': 1, 'window': measured,
                                  'scored_checks': scored}}
 

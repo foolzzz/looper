@@ -2019,9 +2019,12 @@ the server asks) only in each disposable server; the result records this choice.
 `lane_preempt_completion` is the preemption case. Its result JSON records, under
 `lane_preempt`, the user message's first-reply latency, whether the completion turn
 was interrupted, the code-notice count, the stopped-note count, leftover child
-processes, per-tool effect counts, an outcome (`pass`, `fail`, or `inconclusive`)
-and the window (`turn_start`, `question_received`, `turn_end`). A retried rep
-records both windows.
+processes, per-tool effect counts, whether that task's completion event ended before
+the user reply was posted (`completion_reply_before_user`), the event's end time
+(`completion_ended_at`), the time that reply was posted (`user_reply_posted_at`),
+an outcome (`pass`, `fail`, or `inconclusive`) and the window (`turn_start`,
+`question_received`, `turn_end`). The wait does not depend on the completion reply's
+wording. A retried rep records both windows.
 
 Fake, lanes on (the question is answered inside the 12 second hold; no charge):
 
@@ -2031,8 +2034,8 @@ uv run --extra test python -m evals.assistant_experience --fake --reps 1 \
   --pg-url "$LOOPER_EVAL_DATABASE_URL"
 ```
 
-Fake, lanes off (the same checks pass, and the recorded latency is the FIFO wait
-for the completion reply):
+Fake, lanes off (the same checks pass when that completion event ended before the
+user reply was posted; the recorded latency is that wait):
 
 ```bash
 uv run --extra test python -m evals.assistant_experience --fake --reps 1 \
