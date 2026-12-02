@@ -245,6 +245,38 @@ export function groupByProject(tasks: WorkTask[]): { id: string; name: string; t
   return groups;
 }
 
+/** Open-list bucket. Ended rows stay in the ended section and are not passed here. */
+export function workAttention(task: WorkTask): "needs_you" | "active" | "waiting" {
+  if (task.needs_you || task.waiting_gates > 0 || task.status === "awaiting_budget") return "needs_you";
+  if (task.status === "waiting" || task.status === "pending") return "waiting";
+  return "active";
+}
+
+/** waiting + pending from the section counts, or null when this response did not give those keys. */
+export function waitingTotal(counts: Record<string, number> | null | undefined): number | null {
+  if (!counts || (!("waiting" in counts) && !("pending" in counts))) return null;
+  return (counts.waiting ?? 0) + (counts.pending ?? 0);
+}
+
+export function needsYouHeading(loaded: number, paging: boolean): string {
+  return paging ? `等你回复 · 已加载 ${loaded}` : "等你回复";
+}
+
+export function waitingHeading(total: number | null, loaded: number, paging: boolean): string {
+  if (total !== null) return `等待中 · ${total}`;
+  return paging ? `等待中 · 已加载 ${loaded}` : `等待中 · ${loaded}`;
+}
+
+/** Failure sum of the schedules in this response. A later page is not a total. */
+export function scheduleSummary(schedules: WorkSchedule[], paging: boolean): string {
+  const failures = schedules.reduce((sum, item) => sum + item.consecutive_failures, 0);
+  const running = schedules.some((item) => item.running);
+  const loaded = paging ? "（已加载）" : "";
+  const fail = failures > 0 ? ` · 失败 ${failures}${loaded}` : paging ? " · 已加载" : "";
+  const run = running ? " · 有任务在跑" : "";
+  return `定时任务${fail}${run}`;
+}
+
 export function taskTitle(title: string | null | undefined, createdAt?: string, taskId?: string): string {
   if (title?.trim() && title !== taskId) return title;
   const when = formatWhen(createdAt ?? null);
@@ -259,6 +291,8 @@ export function unavailableCopy(section: "open" | "ended" | "schedules"): string
 export interface WorkSection<T> {
   items: T[];
   next: string | null;
+  /** Status totals for the whole section. Null when this response did not include them. */
+  counts: Record<string, number> | null;
   error: string | null;
   missing: boolean;
   loading: boolean;
@@ -275,6 +309,7 @@ export function useWorkSection<T>(
 ): WorkSection<T> {
   const [items, setItems] = useState<T[]>([]);
   const [next, setNext] = useState<string | null>(null);
+  const [counts, setCounts] = useState<Record<string, number> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [missing, setMissing] = useState(false);
   const [loading, setLoading] = useState(active);
@@ -309,6 +344,7 @@ export function useWorkSection<T>(
         }, ctrl.signal);
         if (token !== seq.current) return;
         rows.push(...((section === "schedules" ? page.schedules : page.items) ?? []) as T[]);
+        setCounts(page.counts ?? null);
         cursor = page.next_cursor;
         pageCount.current++;
       } while (cursor && pageCount.current < wanted);
@@ -352,6 +388,7 @@ export function useWorkSection<T>(
       if (token !== seq.current) return;
       const rows = (section === "schedules" ? page.schedules : page.items) ?? [];
       setItems((prev) => [...prev, ...(rows as T[])]);
+      if (page.counts) setCounts(page.counts);
       workStorage.setPages(storageKey, ++pageCount.current);
       nextRef.current = page.next_cursor;
       setNext(page.next_cursor);
@@ -366,5 +403,5 @@ export function useWorkSection<T>(
   }, [section, projectId, status, storageKey]);
 
   const retry = useCallback(() => setGeneration((n) => n + 1), []);
-  return { items, next, error, missing, loading, ready, retry, loadMore };
+  return { items, next, counts, error, missing, loading, ready, retry, loadMore };
 }

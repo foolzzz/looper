@@ -57,9 +57,10 @@ export function WorkTaskLink({
       className={`${ROW} ${current ? "bg-primary/10 text-primary" : "hover:bg-accent"}`}
     >
       <span data-task-title="" className="w-full min-w-0 truncate text-left font-medium">{taskTitle(task.title, task.created_at, task.task_id)}</span>
-      <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+      <span className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground">
         <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${status.color}`} />
-        {status.label}{task.waiting_gates > 0 && ` (${task.waiting_gates})`}
+        <span>{status.label}{task.waiting_gates > 0 && ` (${task.waiting_gates})`}</span>
+        {task.project_name && <span data-project-label="" className="max-w-full truncate">{task.project_name}</span>}
       </span>
       {task.unseen && (
         <span className="inline-flex items-center gap-1 text-xs">

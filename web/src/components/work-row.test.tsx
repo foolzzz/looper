@@ -36,6 +36,7 @@ describe("Work task row", () => {
     expect(link.textContent?.match(/等你回复/g)).toHaveLength(1);
     expect(link.textContent).not.toMatch(/Waits for you|Waiting for you/);
     expect(link.querySelector('span[aria-hidden="true"]')?.classList.contains("bg-warning")).toBe(true);
+    expect(link.querySelector("[data-project-label]")?.textContent).toBe("Example");
     expect(link.getAttribute("aria-current")).toBe("page");
     expect(link.className).toContain("focus-visible:ring-1");
     expect(link.className).toContain("bg-primary/10");

@@ -90,6 +90,12 @@ function WorkPageContent({
   const restorePanelFocus = useRef(false);
   const opener = useRef<HTMLElement | null>(null);
   const seen = useRef("");
+  const rememberSeen = useCallback((id: string, seq: number) => {
+    const previous = seen.current.startsWith(`${id}:`) ? Number(seen.current.slice(id.length + 1)) : -1;
+    if (!(seq > previous)) return;
+    seen.current = `${id}:${seq}`;
+    markSeen(id, seq).catch((err: unknown) => console.error(err));
+  }, []);
   const restored = useRef(false);
   const onFinder = useCallback((available: boolean) => setFinder(available), []);
   const shortColumn = useMedia(SHORT_COLUMN);
@@ -227,11 +233,7 @@ function WorkPageContent({
       if (task.task_id !== taskId) throw new Error("任务详情与当前任务不匹配，请刷新");
       if ("status" in activity) throw new Error("Task activity is unavailable");
       const seq = Math.max(0, ...activity.activity.map(event => event.seq));
-      const key = `${taskId}:${seq}`;
-      if (seen.current !== key) {
-        seen.current = key;
-        markSeen(taskId, seq).catch((err: unknown) => console.error(err));
-      }
+      rememberSeen(taskId, seq);
       if (detailEpochOf(detailEpoch.current, taskId) !== token) return;
       setDetail({ id: taskId, task });
       conversations.cache(cacheKey, { task });
@@ -241,7 +243,33 @@ function WorkPageContent({
         missing: (err instanceof TaskDetailError || err instanceof V1Error) && err.status === 404 && !isMissingOperation(err), error: errorText(err) }));
     });
     return () => ctrl.abort();
-  }, [taskId, retry]);
+  }, [taskId, retry, rememberSeen]);
+  const taskOpen = detail.id === taskId && Boolean(detail.task);
+  useEffect(() => {
+    if (!taskId || !taskOpen) return;
+    const ctrl = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    const tick = () => {
+      callV1<{ activity: { seq: number }[] }>("/api/v1/tasks/activity", { task_id: taskId, limit: 1 }, { signal: ctrl.signal })
+        .then((activity) => {
+          if (stopped || ctrl.signal.aborted || "status" in activity) return;
+          rememberSeen(taskId, Math.max(0, ...activity.activity.map(event => event.seq)));
+        })
+        .catch(() => {
+          // The next interval tries the latest seq again. Leaving the page aborts this read.
+        })
+        .finally(() => {
+          if (!stopped) timer = setTimeout(tick, 5000);
+        });
+    };
+    timer = setTimeout(tick, 5000);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [taskId, taskOpen, rememberSeen]);
 
   useEffect(() => {
     if (sub === "") return;
