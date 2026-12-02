@@ -111,7 +111,7 @@ def test_only_the_dsh_runtime_takes_plugins(runtime):
 def test_the_dsh_runtime_declares_the_support_and_no_other_does():
     from looper.agents import runtimes
 
-    assert {name for name, adapter in runtimes.ADAPTERS.items() if adapter.supports_dsh_plugins} == {"dsh"}
+    assert {name for name, adapter in runtimes.ADAPTERS.items() if adapter.supports_plugins} == {"dsh"}
     eo.check_runtime(options(), "dsh")
 
 

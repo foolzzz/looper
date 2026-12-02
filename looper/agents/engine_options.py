@@ -192,7 +192,7 @@ def check_runtime(options: EngineOptions, runtime_type: str, runtime_label: str 
     from . import runtimes
 
     adapter = runtimes.ADAPTERS.get(runtime_type)
-    if adapter is None or not getattr(adapter, "supports_dsh_plugins", False):
+    if adapter is None or not getattr(adapter, "supports_plugins", False):
         raise PluginRefusal("unsupported_runtime",
                             f"DSH plugins are supported only by the DSH runtime, not {runtime_label or runtime_type!r}: "
                             "remove the plugins or choose a DSH runtime")

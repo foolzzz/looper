@@ -48,7 +48,7 @@ def test_fresh_target_schema_and_second_initialization() -> None:
                                    "WHERE table_schema = current_schema()")
         profile = {r['column_name'] for r in columns if r['table_name'] == 'agent_profiles'}
         assert profile == {'id', 'name', 'runtime_id', 'model_id', 'effort', 'agent_teams', 'custom_prompt',
-                           'builtin', 'created_at', 'updated_at', 'fallback_profile_id', 'web_search'}
+                           'builtin', 'created_at', 'updated_at', 'fallback_profile_id', 'web_search', 'engine_options'}
         assert await conn.fetchval("SELECT web_search FROM agent_profiles "
                                    "WHERE id = 'agent-claude-code-opus'") is True
         provider = {r['column_name'] for r in columns if r['table_name'] == 'llm_providers'}

@@ -364,7 +364,7 @@ class DshRuntime(RuntimeAdapter):
     protocols = frozenset({ApiProtocol.ANTHROPIC_MESSAGES})
     auth_kinds = frozenset({AuthKind.API_KEY})
     effort_levels = EFFORT_LEVELS
-    supports_dsh_plugins = True
+    supports_plugins = True
     isolation_id = HOME_LAYOUT_ID
     provider_env_owned = frozenset({KEY_ENV, *_DIRECTORY_VARS})
     run_input = False
