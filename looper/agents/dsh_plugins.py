@@ -15,8 +15,10 @@ The module is synchronous and does blocking IO: callers run it in a thread.
 
 Dependencies are offline by construction. A direct dependency is a tarball whose real path is inside the plugin's own
 source directory (so it is copied, listed with its hash and read from the copy); every transitive dependency is read from
-the tarballs' own manifests and must be such a tarball too, and the lockfile and every ``package.json`` of the installed
-tree are checked again after the install. A registry spec cannot be satisfied offline: a direct one is refused, a
+the tarballs' own manifests and must be such a tarball too (a tarball with more than one top-level ``package.json`` is
+refused: which one the package manager would read is ambiguous), and the lockfile and every ``package.json`` of the
+installed tree are checked again after the install. The plugin's own ``package.json`` is read from the copy, and a file
+is copied without following links (a link that appears after the listing is refused). A registry spec cannot be satisfied offline: a direct one is refused, a
 transitive one makes the install fail. Packages in the engine's own scope are refused as dependencies (shadowing).
 
 Boundaries stated honestly: every agent on the machine is the same OS user and bash is no OS sandbox, so "the source is
@@ -69,7 +71,16 @@ NAME_PATTERN = re.compile(r"^(@[a-z0-9][a-z0-9._-]{0,63}/)?[a-z0-9][a-z0-9._-]{0
 FINGERPRINT_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _SCRIPTS = ("preinstall", "install", "postinstall", "prepare", "prepublish", "prepack", "postpack")
 _DEPENDENCY_FIELDS = ("dependencies", "optionalDependencies", "peerDependencies")
-_SENSITIVE_KEY = re.compile(r"(key|token|secret|pass|credential|auth|cookie|bearer|session)", re.IGNORECASE)
+_SENSITIVE_KEY = re.compile(r"(key|token|secret|pass|pwd|jwt|private|credential|auth|cookie|bearer|session)", re.IGNORECASE)
+_COUNT_KEY = re.compile(r"(max|min|limit|count|total|size|num|ttl|timeout|length|budget|ratio|threshold)", re.IGNORECASE)
+_URL_QUERY_SECRET = re.compile(r"([?&;#][^=&#;\s]*(?:key|token|secret|pass|pwd|jwt|credential|auth|sig|cookie|session)"
+                               r"[^=&#;\s]*=)[^&#;\s]*", re.IGNORECASE)
+# A bare credential under a key that says nothing: a JWT, a well-known token prefix, a long token-like blob, or a
+# whitespace-free value that names what it is.
+_BARE_SECRET = re.compile(
+    r"^(?:eyJ[\w-]+\.[\w-]+(?:\.[\w-]*)?|(?:sk|pk|rk|ghp|gho|ghs|xox[a-z])[-_][\w-]{8,}|AKIA[0-9A-Z]{12,}"
+    r"|(?=[^\s]*\d)(?=[^\s]*[A-Za-z])[A-Za-z0-9+/=_-]{32,}|[^\s/:]*(?:token|secret|passw|bearer)[^\s/:]*)$",
+    re.IGNORECASE)
 _URL_CREDENTIALS = re.compile(r"(?<=://)[^/\s@]+@")
 _AUTH_VALUE = re.compile(r"^\s*(bearer|basic|token)\s+\S", re.IGNORECASE)
 _REGISTRY_SPEC = re.compile(r"^[0-9A-Za-z.^~<>=*| +-]*$")  # a version range or a dist-tag: needs the registry
@@ -427,22 +438,33 @@ _MAX_TARBALLS = 200
 
 
 def _tarball_manifest(path: Path) -> dict[str, Any]:
-    """The ``package.json`` at the top of an npm tarball, read without extracting anything."""
+    """The ``package.json`` at the top of an npm tarball, read without extracting anything. A tarball with more than one
+    top-level ``package.json`` (another top-level directory, or the same member twice) is ambiguous: the package manager
+    may use a different one than Looper reads, so it is refused rather than guessed."""
+    found: dict[str, Any] | None = None
     try:
         with tarfile.open(path, "r:*") as archive:
+            seen = 0
             for member in archive:
                 parts = Path(member.name).parts
-                if len(parts) == 2 and parts[1] == "package.json" and member.isfile() and ".." not in parts:
-                    if member.size > _TARBALL_MANIFEST_BYTES:
+                if len(parts) == 2 and parts[1] == "package.json" and ".." not in parts:
+                    seen += 1
+                    if seen > 1:
+                        raise PluginError("dependency_not_offline",
+                                          f"{path.name} has more than one top-level package.json, so which one the "
+                                          "package manager uses is ambiguous")
+                    if not member.isfile() or member.size > _TARBALL_MANIFEST_BYTES:
                         break
                     handle = archive.extractfile(member)
                     data = json.loads(handle.read()) if handle is not None else None
-                    if isinstance(data, dict):
-                        return data
-                    break
+                    if not isinstance(data, dict):
+                        break
+                    found = data
     except (OSError, tarfile.TarError, ValueError):
-        pass
-    raise PluginError("dependency_not_offline", f"{path.name} is not a readable npm tarball")
+        found = None
+    if found is None:
+        raise PluginError("dependency_not_offline", f"{path.name} is not a readable npm tarball")
+    return found
 
 
 def vendored_closure(source: Path, plugin_copy: Path, direct: Mapping[str, str]) -> dict[str, str]:
@@ -581,10 +603,37 @@ def copy_source(source: Path, destination: Path) -> tuple[tuple[CopiedFile, ...]
     for path, relative in copied:
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, target)
-        target.chmod(0o755 if path.lstat().st_mode & 0o111 else 0o644)
+        executable = _copy_nofollow(source, relative, target)
+        target.chmod(0o755 if executable else 0o644)
         files_out.append(CopiedFile(relative, target.stat().st_size, _sha256_file(target)))
     return tuple(files_out), tuple(skipped)
+
+
+def _copy_nofollow(source: Path, relative: str, target: Path) -> bool:
+    """Copy one listed file without following a link at any component of its path: each directory is opened relative to
+    the one before it, and a link that took the place of an entry after the listing is refused. Returns whether the file
+    is executable (read from the open file, not from the path)."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    parts = Path(relative).parts
+    descriptors: list[int] = []
+    try:
+        descriptors.append(os.open(source, os.O_RDONLY | os.O_DIRECTORY))
+        for part in parts[:-1]:
+            descriptors.append(os.open(part, flags | os.O_DIRECTORY, dir_fd=descriptors[-1]))
+        descriptor = os.open(parts[-1], flags | getattr(os, "O_NONBLOCK", 0), dir_fd=descriptors[-1])
+        descriptors.append(descriptor)
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise PluginError("special_file", f"{relative} is no longer a regular file")
+        with os.fdopen(os.dup(descriptor), "rb") as handle, target.open("wb") as out:
+            shutil.copyfileobj(handle, out)
+        return bool(info.st_mode & 0o111)
+    except OSError as error:
+        raise PluginError("symlink", f"{relative} changed while it was copied (a link or a missing entry): "
+                          f"{error.strerror or error}") from None
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
 
 
 # --- staging and committing ----------------------------------------------------------------------------------------
@@ -619,12 +668,15 @@ def stage(source: Path, *, runtime_root: Path, work_dirs: Iterable[str | Path], 
     if source.is_symlink() or not resolved.is_dir():
         raise PluginError("source_missing", "the plugin directory does not exist or is a symbolic link")
     dsh_version = engine.version()
-    name, version, wanted, dependencies, scripts, direct = _check_package(_read_package(resolved), dsh_version, resolved)
+    _check_package(_read_package(resolved), dsh_version, resolved)  # a cheap refusal before anything is copied
     staging = store_root(runtime_root) / "staging" / uuid.uuid4().hex
     staging.mkdir(parents=True, mode=0o700)
     try:
         tree = staging / TREE_DIR
         files, skipped = copy_source(resolved, tree / PLUGIN_DIR)
+        # Everything below is decided from the COPY (what is hashed and installed), never from the source again.
+        name, version, wanted, dependencies, scripts, direct = _check_package(
+            _read_package(tree / PLUGIN_DIR), dsh_version, resolved)
         # The tarballs are read from the copy (what is hashed and installed), never from the source again.
         tarballs = vendored_closure(resolved, tree / PLUGIN_DIR, direct)
         overrides = {dependency: f"file:./{PLUGIN_DIR}/{relative}" for dependency, relative in sorted(tarballs.items())}
@@ -760,10 +812,13 @@ def commit(staged: Staged, *, runtime_root: Path, engine: Engine, expected: str 
         if destination.exists():
             raise PluginError("already_registered", "this exact plugin tree is already in the store")
         os.replace(staged.tree, destination)
-        _seal(destination)
-        if tree_fingerprint(destination) != recomputed:
-            discard(destination, runtime_root)
-            raise PluginError("fingerprint_mismatch", "the plugin tree changed while it was moved into the store")
+        try:
+            _seal(destination)
+            if tree_fingerprint(destination) != recomputed:
+                raise PluginError("fingerprint_mismatch", "the plugin tree changed while it was moved into the store")
+        except BaseException:
+            discard(destination, runtime_root)  # never leave a half-registered directory: the same tree can register again
+            raise
         discard(staged.directory, runtime_root)  # the scratch copy, the smoke launch's files, everything but the tree
         return Version(recomputed, staged.manifest.version, tools, tuple(sorted(result.config_keys)),
                        staged.manifest.engines_dsh, len(staged.manifest.files), time.time())
@@ -828,12 +883,18 @@ class Registry:
         return {"name": name, "selected": entry.get("selected"), "versions": entry.get("versions", [])}
 
     def add(self, name: str, version: Version) -> None:
-        with _registry_lock:
-            data = self._read()
-            entry = data["plugins"].setdefault(name, {"selected": None, "versions": []})
-            entry["versions"].append(version.to_dict())
-            entry["selected"] = version.fingerprint  # a new version is the one new bindings pick up
-            self._write(data)
+        """Register the version ``commit`` just stored. When that cannot be written, the stored directory is removed
+        again, so the same tree can be registered later instead of reporting ``already_registered``."""
+        try:
+            with _registry_lock:
+                data = self._read()
+                entry = data["plugins"].setdefault(name, {"selected": None, "versions": []})
+                entry["versions"].append(version.to_dict())
+                entry["selected"] = version.fingerprint  # a new version is the one new bindings pick up
+                self._write(data)
+        except BaseException:
+            discard(_version_dir(self.runtime_root, version.fingerprint), self.runtime_root)
+            raise
 
     def select(self, name: str, fingerprint: str) -> None:
         with _registry_lock:
@@ -971,7 +1032,7 @@ def check_builtin(package: str, config: Mapping[str, Any], *, runtime_root: Path
 
 
 def mask_config(config: Mapping[str, Any], path_keys: Iterable[str] = ()) -> dict[str, Any]:
-    """The config as an export may carry it: a value under a key that names a secret (key, token, secret, password,
+    """The config as an export may carry it: a value under a key that names a secret (key, token, secret, password, pwd, jwt,
     auth, credential, cookie, session) or that looks like an auth header value becomes ``***`` whole, a path-type value
     its sha256, and the user and password of a URL are replaced."""
     keys = frozenset(path_keys)
@@ -979,8 +1040,11 @@ def mask_config(config: Mapping[str, Any], path_keys: Iterable[str] = ()) -> dic
     def mask(key: str, value: Any, declared: bool = False) -> Any:
         declared = declared or key in keys
         if isinstance(value, (str, dict, list)) and (_SENSITIVE_KEY.search(key) or (
-                isinstance(value, str) and _AUTH_VALUE.match(value))):
+                isinstance(value, str) and (_AUTH_VALUE.match(value) or _BARE_SECRET.match(value)))):
             return "***"  # a secret under any key that names one, whatever its shape; a credential-looking value
+        if (isinstance(value, (int, float)) and not isinstance(value, bool) and _SENSITIVE_KEY.search(key)
+                and not _COUNT_KEY.search(key)):
+            return "***"  # digits under a secret key (a PIN, a numeric token); counts and limits stay readable
         if isinstance(value, dict):
             return {inner_key: mask(str(inner_key), inner, declared) for inner_key, inner in value.items()}
         if isinstance(value, list):
@@ -988,7 +1052,7 @@ def mask_config(config: Mapping[str, Any], path_keys: Iterable[str] = ()) -> dic
         if isinstance(value, str) and (declared or _PATH_KEY.search(key)):
             return "sha256:" + hashlib.sha256(value.encode()).hexdigest()
         if isinstance(value, str):
-            return _URL_CREDENTIALS.sub("***@", value)
+            return _URL_QUERY_SECRET.sub(r"\1***", _URL_CREDENTIALS.sub("***@", value))
         return value
 
     return {key: mask(str(key), value) for key, value in config.items()}
