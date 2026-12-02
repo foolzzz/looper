@@ -341,6 +341,21 @@ def _type_listed(view: Mapping[str, Any]) -> dict[str, Any]:
             "capabilities": [c for c in view["capabilities"] if c != Capability.NO_TOOLS.value]}
 
 
+UNREADABLE_MARKER = "the stored engine options cannot be read"
+
+
+def _engine_options_listed(view: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``engine_options`` key of a listed profile: present only when the profile loads plugins or its stored
+    value is unreadable (a fixed marker, never the stored text), so a profile without plugins lists exactly as
+    before."""
+    options = view.get("engine_options") or {}
+    if options.get("dsh_plugins"):
+        return {"engine_options": {"dsh_plugins": options["dsh_plugins"]}}
+    if options.get("unreadable"):
+        return {"engine_options": {"dsh_plugins": [], "unreadable": UNREADABLE_MARKER}}
+    return {}
+
+
 def _profile_listed(view: Mapping[str, Any], profiles: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     from ..runtimes import TOOL_ROLES
 
@@ -354,10 +369,9 @@ def _profile_listed(view: Mapping[str, Any], profiles: Iterable[Mapping[str, Any
             "agent_teams": view["agent_teams"], "web_search": view.get("web_search", True),
             "custom_prompt": view.get("custom_prompt", ""),
             "fallback_profile_id": fallback_id,
-            "engine_options": view.get("engine_options", {"dsh_plugins": []}),
             "fallback_profile_name": next((p["name"] for p in profiles if p["profile_id"] == fallback_id), None),
             "roles": _tool_roles(view["roles"]), "builtin": view["builtin"],
-            "used_by": used or None}
+            "used_by": used or None, **_engine_options_listed(view)}
 
 
 def _provider_listed(view: Mapping[str, Any]) -> dict[str, Any]:

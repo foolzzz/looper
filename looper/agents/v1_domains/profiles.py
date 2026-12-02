@@ -23,7 +23,9 @@ COMPACT_PROFILE = _object({
     "model_path": AGENT_PROFILE["properties"]["model_path"],
     "custom_prompt": _STR, "roles": _array(ROLE), "builtin": _BOOL, "used_by": _NULL_STR,
     "fallback_profile_id": _NULL_STR, "fallback_profile_name": _NULL_STR, "engine_options": ENGINE_OPTIONS_VIEW,
-}, closed=True)
+}, ["profile_id", "name", "runtime", "provider", "model_id", "model", "effort", "agent_teams", "web_search",
+    "model_path", "custom_prompt", "roles", "builtin", "used_by", "fallback_profile_id", "fallback_profile_name"],
+    closed=True)  # engine_options appears only for a profile that has plugins (or an unreadable stored value)
 PROMPT_BLOCK = _object({"name": _STR, "owner": {"type": "string", "enum": ["looper", "runtime"]},
                         "text": _NULL_STR, "note": _STR}, closed=True)
 PROMPT_PREVIEW = _object({
