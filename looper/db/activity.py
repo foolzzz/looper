@@ -27,6 +27,9 @@ class ActivityCategory(StrEnum):
 
 # The categories that make a task unseen in the work list; ``PROGRESS`` and no category do not.
 NOTIFYING_CATEGORIES = tuple(c.value for c in ActivityCategory if c is not ActivityCategory.PROGRESS)
+# The same set as SQL text. The work list's unread probe and the partial index of migration 2260 use this exact
+# predicate, which is what lets the planner use the index.
+NOTIFYING_PREDICATE = "category IN (" + ", ".join(f"'{c}'" for c in NOTIFYING_CATEGORIES) + ")"
 
 
 async def insert_activity(

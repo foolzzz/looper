@@ -39,18 +39,59 @@ def test_the_notifying_categories_are_every_category_but_progress() -> None:
     assert ActivityCategory.PROGRESS.value not in NOTIFYING_CATEGORIES
 
 
+# The module-level helpers of these two files write one fixed category themselves and take none.
+_FIXED_HELPERS = {"agents/ops/planner.py", "agents/ops/vault.py"}
+_WRITERS = {"insert_activity", "_activity"}
+
+
+def _unnamed_writes(source: str, *, helpers: bool = True) -> list[int]:
+    """The lines of every activity write (the insert, or a Planner/Worker ``_activity`` helper) with no category,
+    by attribute call or by bare name; plus every helper definition that does not require the category."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+            if name in _WRITERS and not (name == "_activity" and not helpers) \
+                    and not any(k.arg == "category" for k in node.keywords):
+                found.append(node.lineno)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_activity" and helpers:
+            args = node.args
+            names = [a.arg for a in args.kwonlyargs]
+            if "category" in names and args.kw_defaults[names.index("category")] is not None:
+                found.append(node.lineno)  # a default would let a writer leave it out
+    return found
+
+
 def test_every_activity_write_names_its_category() -> None:
     """A writer that leaves the category out would be read as progress by accident: none does."""
     missing = []
     for path in sorted(ROOT.rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "insert_activity" and not any(k.arg == "category" for k in node.keywords)):
-                missing.append(f"{path.relative_to(ROOT)}:{node.lineno}")
+        rel = str(path.relative_to(ROOT))
+        missing += [f"{rel}:{n}" for n in _unnamed_writes(path.read_text(encoding="utf-8"),
+                                                          helpers=rel not in _FIXED_HELPERS)]
     assert not missing
     raw = [p for p in sorted(ROOT.rglob("*.py")) if "INSERT INTO activity" in p.read_text(encoding="utf-8")
            and "category" not in p.read_text(encoding="utf-8")]
     assert not raw
+
+
+@pytest.mark.parametrize("source", [
+    "async def f(db):\n    await db.insert_activity(task_id='t', kind='k')\n",  # attribute call
+    "async def f():\n    await insert_activity(task_id='t', kind='k')\n",  # bare name
+    "async def f(self):\n    await self._activity('phase', 'x')\n",  # the helper, no category
+    "async def f():\n    await _activity('t', 'p', 'x')\n",  # the helper by bare name
+    "class A:\n    async def _activity(self, kind, summary, *, category=None): ...\n",  # a default
+])
+def test_the_gate_turns_red_when_a_write_leaves_the_category_out(source: str) -> None:
+    assert _unnamed_writes(source)
+
+
+def test_the_gate_accepts_named_writes_and_a_required_helper() -> None:
+    source = ("class A:\n    async def _activity(self, kind, summary, *, category): ...\n"
+              "    async def f(self):\n        await self._activity('p', 'x', category=C.PROGRESS)\n"
+              "        await insert_activity(task_id='t', kind='k', category=C.MESSAGE)\n")
+    assert _unnamed_writes(source) == []
 
 
 @pytest.mark.usefixtures("agent_db")
@@ -118,16 +159,37 @@ class TestThePlanner:
         assert _category(agent_db, "Planner answered in gate g1") is ActivityCategory.MESSAGE
         assert _category(agent_db, "Planner answered a change") is ActivityCategory.MESSAGE
 
-    def test_the_helper_writes_progress_unless_told_otherwise(self, agent_db: Any) -> None:
+    def test_the_helper_takes_the_category_it_is_told_and_refuses_none(self, agent_db: Any) -> None:
         agent = object.__new__(PlannerAgent)
         agent._task_id = "t1"
 
         async def run() -> None:
-            await PlannerAgent._activity(agent, "phase", "plain", worker="w")
             await PlannerAgent._activity(agent, "phase", "told", worker="w", category=ActivityCategory.MESSAGE)
+            with pytest.raises(TypeError):
+                await PlannerAgent._activity(agent, "phase", "plain", worker="w")  # type: ignore[call-arg]
 
         asyncio.run(run())
-        assert _rows(agent_db) == {"plain": ActivityCategory.PROGRESS, "told": ActivityCategory.MESSAGE}
+        assert _rows(agent_db) == {"told": ActivityCategory.MESSAGE}
+
+
+class TestTheWorker:
+    def test_streamed_worker_text_is_progress_not_a_message(self, tmp_path: Path, agent_db: Any) -> None:
+        from looper.agents.tiers.worker import WorkerConfig, WorkerPool
+        from tests.test_agent_planner_worker import _MODEL_REQUEST, _fake_claude, _work_item
+
+        async def run() -> None:
+            claude = _fake_claude(tmp_path, _MODEL_REQUEST.replace("'working'", "'working on the parser now'") + (
+                "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, "
+                "'result': json.dumps({'status': 'completed', 'summary': 'ok'}), 'total_cost_usd': 0.1}))\n"))
+            envelope = _work_item(tmp_path)
+            envelope.payload["parent_task_id"] = "t1"
+            await asyncio.wait_for(WorkerPool(config=WorkerConfig(claude_bin=claude), runtime_root=tmp_path)
+                                   ._execute(envelope), timeout=10)
+
+        asyncio.run(run())
+        rows = [c.kwargs for c in agent_db.insert_activity.await_args_list if c.kwargs.get("kind") == "text"]
+        assert [r["summary"] for r in rows] == ["working on the parser now"]
+        assert {r["category"] for r in rows} == {ActivityCategory.PROGRESS}
 
 
 def test_the_decision_table_holds_only_accept_and_fail() -> None:

@@ -364,3 +364,87 @@ def test_schedules_failing_total_spans_pages(tmp_path, monkeypatch):
             code, body = await call("tasks.work_list", {"section": "schedules", "project_id": "p"})
             assert body["result"]["failing_total"] == 2
     run_db(run, monkeypatch)
+
+
+def test_schedules_failing_total_is_the_schedules_page_count(tmp_path, monkeypatch):
+    """The total counts exactly what the Schedules page lists, for every way a schedule counts as failing."""
+    async def run(pool):
+        from looper.db import schedules
+        await pool.execute("INSERT INTO projects(id,name) VALUES ('p','p'),('q','q')")
+        kinds = {  # schedule id -> (project, extra columns)
+            "healthy": ("p", ""), "failures": ("p", ", consecutive_failures=2"),
+            "failures_alert": ("p", ", failures_alert_at=now()"), "stale": ("p", ", stale_alert_at=now()"),
+            "deadline": ("q", ", deadline_alert_at=now()"), "overlap": ("q", ", overlap_alert_at=now()"),
+            "unanswered": ("q", ", enabled=false, pause_reason='unanswered', paused_at=now()"),
+            "paused_other": ("q", ", enabled=false, pause_reason='operator', paused_at=now()"),
+        }
+        for sid, (project, extra) in kinds.items():
+            await pool.execute("INSERT INTO schedules(id,name,project_id,cron,timezone,requirement) "
+                               "VALUES ($1,$1,$2,'* * * * *','UTC','scheduled')", sid, project)
+            if extra:
+                await pool.execute(f"UPDATE schedules SET {extra[2:]} WHERE id=$1", sid)
+        listed = {r["id"] for r in await schedules.failing(db=pool)}
+        assert listed == set(kinds) - {"healthy", "paused_other"}
+        async with v1_api(tmp_path, pool) as call:
+            for project, expected in ((None, len(listed)), ("p", 3), ("q", 3)):
+                cursor, totals = None, []
+                while True:
+                    args = {"section": "schedules", "limit": 2, **({"project_id": project} if project else {}),
+                            **({"cursor": cursor} if cursor else {})}
+                    code, body = await call("tasks.work_list", args)
+                    assert code == 200, body
+                    totals.append(body["result"]["failing_total"])
+                    cursor = body["result"]["next_cursor"]
+                    if cursor is None:
+                        break
+                assert set(totals) == {expected}, (project, totals)
+            # Each kind alone moves the total: none of them is missing from it.
+            for sid in listed:
+                await pool.execute("UPDATE schedules SET consecutive_failures=0,failures_alert_at=NULL,"
+                                   "stale_alert_at=NULL,deadline_alert_at=NULL,overlap_alert_at=NULL,"
+                                   "enabled=true,pause_reason=NULL,paused_at=NULL")
+                await pool.execute(f"UPDATE schedules SET {kinds[sid][1][2:] or 'enabled=true'} WHERE id=$1", sid)
+                code, body = await call("tasks.work_list", {"section": "schedules"})
+                assert body["result"]["failing_total"] == 1 == len(await schedules.failing(db=pool)), sid
+    run_db(run, monkeypatch)
+
+
+def test_worker_output_does_not_make_a_task_unread_but_a_planner_message_does(tmp_path, monkeypatch):
+    async def run(pool):
+        from looper.db import activity
+        category = activity.ActivityCategory
+        await seed(pool, "streaming")
+        await seed(pool, "answered")
+        for i in range(5):  # a running task whose Worker keeps writing text
+            await activity.insert_activity(task_id="streaming", worker="w", kind="text", summary=f"output {i}",
+                                           category=category.PROGRESS, pool=pool)
+        await activity.insert_activity(task_id="answered", worker="w", kind="text", summary="output",
+                                       category=category.PROGRESS, pool=pool)
+        await activity.insert_activity(task_id="answered", worker="planner", kind="phase",
+                                       summary="Planner answered a change", category=category.MESSAGE, pool=pool)
+        async with v1_api(tmp_path, pool) as call:
+            code, body = await call("tasks.work_list", {"section": "open"})
+            assert code == 200, body
+            assert {r["task_id"]: r["unseen"] for r in body["result"]["items"]} == {"streaming": False,
+                                                                                    "answered": True}
+    run_db(run, monkeypatch)
+
+
+def test_the_unread_probe_is_served_by_the_partial_index(monkeypatch):
+    """The probe's predicate is the index's predicate, so its cost does not grow with a task's progress rows."""
+    async def run(pool):
+        from looper.db import activity, work_list
+        from looper.db.migrations import activity_category
+        index = activity_category.INDEXES[0][1]
+        assert index.endswith("WHERE " + activity.NOTIFYING_PREDICATE)
+        await seed(pool, "t")
+        await pool.execute("INSERT INTO activity(task_id,kind,category) SELECT 't','phase','progress' "
+                           "FROM generate_series(1,3000)")
+        await pool.execute("INSERT INTO activity(task_id,kind,category) VALUES ('t','phase','message')")
+        await pool.execute("ANALYZE activity")
+        plan = "\n".join(r[0] for r in await pool.fetch(
+            "EXPLAIN SELECT seq FROM activity WHERE task_id='t' AND " + activity.NOTIFYING_PREDICATE
+            + " ORDER BY seq DESC LIMIT 1"))
+        assert "idx_activity_task_notifying" in plan, plan
+        assert activity.NOTIFYING_PREDICATE in work_list._OPEN_SQL and activity.NOTIFYING_PREDICATE in work_list._ENDED_SQL
+    run_db(run, monkeypatch)

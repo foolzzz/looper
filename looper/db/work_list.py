@@ -5,8 +5,9 @@ import binascii
 import json
 from datetime import datetime
 
-from .activity import NOTIFYING_CATEGORIES
+from .activity import NOTIFYING_PREDICATE
 from .connection import get_pool
+from .schedules import failing_count
 from .tasks import STATUS_GROUPS, TaskGroup, task_group
 
 GATE_QUESTION_MAX = 200
@@ -52,8 +53,9 @@ def _task_sql(ended):
                + (end if ended else "NULL::timestamptz") + " AS ended_at")
     activity = ("LEFT JOIN LATERAL (SELECT seq,created_at FROM activity WHERE task_id=t.id "
                 "ORDER BY seq DESC LIMIT 1) a ON true "
-                # Only rows whose writer gave a notifying category (a NULL category counts as progress).
-                "LEFT JOIN LATERAL (SELECT seq FROM activity WHERE task_id=t.id AND category=ANY($6::text[]) "
+                # Only rows whose writer gave a notifying category (a NULL category counts as progress). The
+                # predicate is spelled out so the partial index (task_id, seq) of the same predicate serves it.
+                f"LEFT JOIN LATERAL (SELECT seq FROM activity WHERE task_id=t.id AND {NOTIFYING_PREDICATE} "
                 "ORDER BY seq DESC LIMIT 1) n ON true")
     # Ended pages use the ordered partial index before probing activity for their rows.
     page = (f"SELECT {columns} FROM tasks t JOIN projects p ON p.id=t.project_id {activity} "
@@ -64,7 +66,7 @@ def _task_sql(ended):
         "(s.last_activity_at,s.id)<($3,$4) ORDER BY s.last_activity_at DESC,s.id DESC LIMIT $5")
     # Tasks that need a reply, across every page: a needs-you status, or an unanswered gate (as a row's needs_you).
     needs = ("SELECT 0::bigint AS n" if ended else
-             f"SELECT count(*) AS n FROM tasks t WHERE {predicate} AND (t.status=ANY($7::text[]) OR EXISTS "
+             f"SELECT count(*) AS n FROM tasks t WHERE {predicate} AND (t.status=ANY($6::text[]) OR EXISTS "
              f"(SELECT 1 FROM task_user_gates g WHERE g.task_id=t.id AND {_OPEN_GATE}))")
     return ("WITH counts AS (SELECT COALESCE(jsonb_object_agg(status,n),'{}'::jsonb) AS counts FROM "
             f"(SELECT t.status,count(*) AS n FROM tasks t WHERE {predicate} GROUP BY t.status) c), "
@@ -109,7 +111,7 @@ async def _section(principal, *, project_id, statuses, cursor, limit, ended):
     section = "ended" if ended else "open"
     at, row_id = decode_cursor(cursor, section)
     pool = get_pool()
-    args = [project_id, statuses, at, row_id, limit + 1, list(NOTIFYING_CATEGORIES)]
+    args = [project_id, statuses, at, row_id, limit + 1]
     records = await pool.fetch(_ENDED_SQL, *args) if ended else await pool.fetch(
         _OPEN_SQL, *args, _NEEDS_YOU_STATUSES)
     counts = json.loads(records[0]["counts"])
@@ -162,9 +164,8 @@ async def schedule_section(*, project_id=None, cursor=None, limit=50):
     at, row_id = decode_cursor(cursor, "schedules")
     pool = get_pool()
     rows = [dict(r) for r in await pool.fetch(_SCHEDULE_SQL, project_id, at, row_id, limit + 1)]
-    # A schedule is failing when its failures in a row are above zero, as its row in the work list shows it.
-    failing_total = await pool.fetchval("SELECT count(*) FROM schedules WHERE consecutive_failures>0 "
-                                        "AND ($1::text IS NULL OR project_id=$1)", project_id)
+    # The same definition as the Schedules page's failing list.
+    failing_total = await failing_count(project_id=project_id)
     more = len(rows) > limit
     rows = rows[:limit]
     next_cursor = _cursor("schedules", rows[-1]["sort_at"], rows[-1]["schedule_id"]) if more else None
