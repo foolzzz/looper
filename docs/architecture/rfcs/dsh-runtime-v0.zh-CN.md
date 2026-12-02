@@ -204,3 +204,16 @@ CLI 的 serve/PATH 探测已泛化，无新专属参数。Telegram/Lark 与 Dash
 | UI 浏览器、真实渠道和费用完整性 | **untested，待验收** | Dashboard/Telegram/Lark 共用 adapter；渠道仅替身，未真发。浏览器截图/build 本切片未重跑；有效 append 的 Claude/OMP 对照、官方 reader 与 root observed cost 的真实对账、summary/search/child/consult 费用覆盖均未知。 |
 
 排障时实际复现了任务超时、consult 启动/费用拒绝及审计回读失败；修复后上述完整 smoke 通过。原始阻塞是依赖 Claude 的健康检查误重启并取消 Reviewer；后续发现并修复无 MCP consult、受限 consult 计费、Worker 等待未来 Reviewer 的循环和审计 command 的 owner 不符。官方 Session reader 仍为 unavailable（9 个 owner 不可读），未宣称完整费用对账通过；其他未执行范围仍保持 untested。CLI 无专属参数，Dashboard、Telegram、Lark 的共享入口无需新增渠道参数或发送逻辑。
+
+## 10. 本地插件登记（登记一步，使用在后续 PR）
+
+DSH 插件是引擎属性，不进能力目录。本节只描述登记：把操作者指定的本地插件目录**复制**进 Looper 管理的内容寻址不可变存储，登记之后源目录不再被读取。实现在 `looper/agents/dsh_plugins.py`，入口是仅操作者可用的 v1 操作 `dsh_plugins.list / register / select / unregister`（`loopercli dsh-plugins …`）；不是 Manager 工具，API 客户端一律被拒（与 `#1963` 同一规则）。
+
+- **顺序**：`register` 先暂存（复制、离线安装、算指纹，**不运行任何插件代码**），答 `needs_confirmation`，确认文本列出文件清单、整棵已安装目录的指纹和两条原文警示（「插件工具不受 DSH 沙箱约束，在进程内以操作者身份执行。」「在准入网关上线之前，插件还能读到这个 Profile 的模型 API key。」）以及诚实边界（路径检查只防误改和间接注入，防不住同一操作系统用户的攻击者）。确认由服务端强制：没有走过确认暂存的调用在 `run` 里被拒。确认后才启动一次副本、记录工具与配置键、移入存储。
+- **复制规则**：整包目录，不带 `node_modules` 和 `.git`；符号链接、`.npmrc`、`.pnpmfile.cjs`/`.pnpmfile.mjs`、`pnpm-workspace.yaml`、非常规文件一律拒绝并列出；源目录必须是绝对路径，且不在运行时根目录或任何已知工作目录内（项目、任务、计划任务、模板、步骤工作区）。
+- **安装**：`pnpm install --offline --ignore-scripts --ignore-pnpmfile`，干净的 HOME 和 `npm_config_*`（从空环境构造，不继承 `NODE_*`、令牌或操作者的 `~/.npmrc`），存储目录在临时 HOME 内、按副本导入。依赖只接受指向本地 tarball 的绝对 `file:` 路径（随插件自带），其他写法登记时拒绝；安装/构建脚本不执行，确认文本里列出它们。
+- **指纹**：sha256 覆盖整棵已安装目录（插件副本、它的 `node_modules`、锁文件、生成的 profile `package.json`）；文件内容、可执行位、符号链接目标都算；指向树外的符号链接拒绝。`verify_registered` 在启动前重算，缺失、新增或改动任一文件都拒绝，供后续 Agent Profile 启动调用。
+- **冒烟**：用本地假端点启动一次 `dsh --profile` 副本，stdout 出现非协议行则以 `stdout_polluted` 拒绝登记；工具集与不带插件的基线启动做差得到该插件注册的工具。
+- **版本**：同名重登是新的不可变版本并成为默认选择，旧版本保留给运行中的会话；回滚是 `select` 旧版本；被 Profile 引用的插件不能卸载，错误里点名这些 Profile（引用查询随 Profile 字段落地，当前没有 Profile 字段，返回空）。
+- **可选内置插件**：显式白名单（代码常量，逐个评审），排除 hooks 桥和 MCP 客户端；config 键必须已知，路径型取值必须是绝对路径并通过与源目录相同的检查，config 进指纹，导出时秘密值掩码、路径值只留哈希。
+- **未包含**：Profile 字段与 patch 生成、启动时调用 `verify_registered`、dashboard 页面、网关与平台工具。
