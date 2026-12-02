@@ -1,7 +1,7 @@
 """Project setting layers and the profiles their Planners may choose."""
 
 from ...db import projects as db_projects
-from .. import agent_settings, projects
+from .. import agent_settings, env_guard, projects
 from ..acp_guards import refuse_client_selection
 from ..api_v1 import _array, _object, _STR, _NULL_STR, _BOOL
 from ..ops import ErrorCode, OpError
@@ -52,6 +52,9 @@ async def impact(server, operation, arguments, principal, headers):
         raise OpError(ErrorCode.NOT_FOUND, f"project {arguments['project_id']!r} not found")
     role = agent_settings.AgentType(arguments["role"]) if "role" in arguments else None
     place = _Place(agent_settings.Layer.ROLE_PROJECT if role else agent_settings.Layer.PROJECT, role, project)
+    # Refused before a client is asked to confirm.
+    await answered(env_guard.layer_data(principal.kind != "operator", arguments["values"], place.layer, role,
+                                        place.project_id))
     return await layer_impact(place, arguments["values"])
 
 
@@ -61,8 +64,13 @@ async def run(server, operation, arguments, principal, headers):
         return await answered(agent_settings.project_settings_view(project_id))
     if name.startswith("project_agent_settings.update"):
         await refuse_client_selection(principal, name, profile_id=arguments["values"].get("profile_id"))
-        return await answered(agent_settings.update_project(project_id, arguments["values"],
-                                                            role=arguments.get("role")))
+        role = agent_settings.AgentType(arguments["role"]) if "role" in arguments else None
+        data = await answered(env_guard.layer_data(
+            principal.kind != "operator", arguments["values"],
+            agent_settings.Layer.ROLE_PROJECT if role else agent_settings.Layer.PROJECT, role, project_id))
+        if arguments["values"] and not data:  # a client sent only the stored env back
+            return await answered(agent_settings.project_settings_view(project_id))
+        return await answered(agent_settings.update_project(project_id, data, role=arguments.get("role")))
     if name == "allowed_profiles.replace":
         # The core replaces and prunes Planner choices in one transaction.
         return await answered(projects.set_allowed_profiles(project_id, {"profile_ids": arguments["profile_ids"]}))

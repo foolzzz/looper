@@ -1629,6 +1629,30 @@ async def _change_provider(provider_id: str, data: Any, *, preview: bool) -> dic
     return fields
 
 
+async def preview_provider_create(data: Any) -> dict[str, Any]:
+    """The columns ``create_provider`` would write, checked the same way (it inserts and rolls back); raises what it
+    would raise."""
+    import asyncpg
+
+    from ..db import profile_registry as db
+    from ..db.connection import transaction
+
+    fields, key = _provider_fields(_fields(data, _PROVIDER_FIELDS), None)
+    try:
+        async with transaction() as conn:
+            await db.insert_provider(conn, fields, None if key is ... else key)
+            raise _Preview(fields)
+    except _Preview as done:
+        return done.fields
+    except asyncpg.UniqueViolationError:
+        raise RegistryConflict(f"a provider named {fields['name']!r} already exists") from None
+
+
+async def read_provider(provider_id: str) -> dict[str, Any]:
+    """A provider as a change of it answers."""
+    return await _provider_answer(provider_id)
+
+
 async def preview_provider_update(provider_id: str, data: Any) -> dict[str, Any]:
     """The provider's columns ``update_provider`` would write, checked the same way (it runs and rolls back);
     raises what it would raise. For asking the user before a change of where its runs connect."""
