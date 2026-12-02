@@ -411,8 +411,9 @@ class SpendScope:
         self.ledger, self.run, self.launch_limit = ledger, run, launch_limit
 
     @classmethod
-    def open(cls, ledger: SpendLedger, case: str, rep: int, model: str) -> "SpendScope":
-        return cls(ledger, ledger.reserve(case, rep, model))
+    def open(cls, ledger: SpendLedger, case: str, rep: int, model: str, *,
+             launch_limit: float | None = None) -> "SpendScope":
+        return cls(ledger, ledger.reserve(case, rep, model), launch_limit=launch_limit)
 
     def refusal(self) -> str | None:
         return next(iter(self.ledger.refusals(self.run)), None)
