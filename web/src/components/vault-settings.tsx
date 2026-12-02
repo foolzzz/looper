@@ -142,22 +142,28 @@ export function VaultSettingsSection() {
 
 function ResidentProfileSwitch() {
   const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [isolation, setIsolation] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let alive = true;
     fetchResidentProfileSettings().then((value) => {
-      if (alive) { setEnabled(value.enabled); setError(""); }
+      if (alive) { setEnabled(value.enabled); setIsolation(value.group_isolation_reason); setError(""); }
     }).catch((err: unknown) => { if (alive) setError(errorText(err)); });
     return () => { alive = false; };
   }, [attempt]);
   const save = async (next: boolean) => {
-    if (!confirm(next ? "开启管家画像？这会在你自己的会话中加入画像内容。" : "关闭管家画像？后续回合将不再加入画像。")) return;
+    if (!confirm(next
+      ? "开启管家画像？这会在你自己的主会话中加入画像内容，并且群聊回合不再进入主会话：每个群有自己的会话，只看得到该群的对话，看不到你的私聊。私聊仍在主会话；已保存为开启的会话检索会随之生效。"
+      : "关闭管家画像？后续主会话回合不再加入画像。资料开启过之后，只有「资料关闭」且「主会话已开启新会话」，群聊回合才会回到主会话。"
+        + "\nOnce the profile has been on, group turns return to main only when the profile is off AND main has started a new session.")) return;
     setSaving(true);
     setError("");
     try {
-      setEnabled((await updateResidentProfileSettings(next)).enabled);
+      const view = await updateResidentProfileSettings(next);
+      setEnabled(view.enabled);
+      setIsolation(view.group_isolation_reason);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -168,7 +174,9 @@ function ResidentProfileSwitch() {
     <div className="flex items-center justify-between gap-3">
       <div className="space-y-1">
         <p className="text-sm font-medium">管家常驻画像</p>
-        <p className="text-xs text-muted-foreground">默认关闭。开启后，管家在你自己的会话中使用编译后的画像。</p>
+        <p className="text-xs text-muted-foreground">默认关闭。开启后，管家在你自己的会话中使用编译后的画像，同时群聊回合不再进入主会话（群里看不到你的私聊）。</p>
+        {isolation === "main_holds_profile" && <p className="text-xs text-muted-foreground">群聊回合仍与主会话隔离：主会话当前还保留着画像。在主会话发送 /new 开启新会话后才会恢复。</p>}
+        {isolation === "profile_on" && <p className="text-xs text-muted-foreground">群聊回合已与主会话隔离：画像已开启。</p>}
       </div>
       <Switch label="管家常驻画像" checked={enabled ?? false} disabled={enabled === null || saving}
               onChange={(next) => void save(next)} />
