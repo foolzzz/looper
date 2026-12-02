@@ -608,7 +608,9 @@ async def update_enabled(value: bool | None) -> dict[str, Any]:
     """Store the switch, then apply it in memory (a failed write leaves the setting and the memory as they were).
     Turning it on also records, in the same write, that main's current session holds the profile (the rule is: once
     the profile has been on, group turns stay out of main until main starts a new session). Turning it off does not
-    end the group isolation while that flag stands."""
+    end the group isolation while that flag stands. When memory says main holds the profile but the row is missing
+    (a failed startup backfill), turning it off stores the row in the same write, so a restart cannot lose the flag;
+    if that write cannot be made the switch stays as it was and the change is refused."""
     if value is not None and not isinstance(value, bool):
         raise ProfileError("enabled must be true, false or null")
     from . import session_routing
@@ -616,7 +618,18 @@ async def update_enabled(value: bool | None) -> dict[str, Any]:
     values: dict[str, str | None] = {ENABLED_KEY: None if value is None else str(value).lower()}
     if value is True:
         values[session_routing.PROFILE_HELD_KEY] = "true"
-    await db_settings.put_settings(values)
+    if value is not True and session_routing.main_holds_profile():
+        key = session_routing.PROFILE_HELD_KEY
+        try:
+            if (await db_settings.get_settings([key])).get(key) != "true":
+                values[key] = "true"
+            await db_settings.put_settings(values)
+        except Exception as exc:
+            logger.warning("could not turn the operator profile off together with its held flag", exc_info=True)
+            raise ProfileError("the operator profile could not be turned off: the flag that keeps group turns out "
+                               "of main could not be stored; try again") from exc
+    else:
+        await db_settings.put_settings(values)
     session_routing.set_profile_isolation(value is True)
     if value is True:
         session_routing.set_main_holds_profile(True)
@@ -644,7 +657,8 @@ _persist_failure_logged = False
 async def mark_main_holds() -> None:
     """Record, before profile content first enters main's input, that main's current session holds it. The write
     comes first and may raise: the caller then injects nothing. It survives a restart. When memory already says held
-    (a failed startup backfill), the missing row is stored now; that write may fail without stopping the turn."""
+    (a failed startup backfill), the missing row is stored now; that write may fail without stopping the turn (turning the profile off stores it
+    too). The write only happens while the profile is being injected: the next main turn that injects it."""
     global _persist_failure_logged
     from . import session_routing
 
