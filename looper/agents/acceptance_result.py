@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
-from looper.db import step_check_runs
+from looper.db import activity as db_activity, step_check_runs
 from looper.db.step_check_runs import CheckState, ErrorKind
 from .acceptance_gate import current_evidence
 from .project_execution import AcceptanceChecksMode
@@ -120,6 +120,6 @@ async def for_plan(agent, plan) -> ResultEvidence | None:
                 or not any(step.checks for step in _work_steps(plan.steps))):
             return None
         logger.warning("Acceptance evidence summary unavailable", exc_info=True)
-        await agent._activity("error", "Acceptance evidence summary unavailable")
+        await agent._activity("error", "Acceptance evidence summary unavailable", category=db_activity.ActivityCategory.PROGRESS)
         return ResultEvidence(SECTION_HEADING + "\nEvidence could not be read when the task ended; "
                               "see the step cards.", CheckCounts())

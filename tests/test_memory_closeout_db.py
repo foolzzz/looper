@@ -15,7 +15,7 @@ from looper.agents.claude_cli import TurnBlocked
 from looper.agents.memory_write import MemoryWriteService
 from looper.agents.tiers import planner
 from looper.agents.tiers.planner_protocol import TurnKind
-from looper.db import memory as db_memory, system_settings
+from looper.db import activity, memory as db_memory, system_settings
 from tests import memory_support as sup
 from tests.db_support import DSN, run_db
 from tests.test_memory_closeout import (
@@ -234,7 +234,8 @@ def test_empty_journal_and_spent_cap_skip_both_closeouts(tmp_path, monkeypatch):
         plan.journal.clear()
         await agent._vault_closeout(plan, "completed")
         agent._ask.assert_not_awaited()
-        agent._activity.assert_awaited_once_with("phase", "No memory closeout: the task journal is empty")
+        agent._activity.assert_awaited_once_with("phase", "No memory closeout: the task journal is empty",
+                                                 category=activity.ActivityCategory.PROGRESS)
 
         await _rows(pool, project["id"], task_id="task-capped")
         capped, capped_plan = _agent(tmp_path, monkeypatch, task_id="task-capped")
@@ -243,7 +244,8 @@ def test_empty_journal_and_spent_cap_skip_both_closeouts(tmp_path, monkeypatch):
         await capped._vault_closeout(capped_plan, "completed")
         capped._ask.assert_not_awaited()
         capped._activity.assert_awaited_once_with(
-            "error", "Warning: no memory closeout: the task has spent its $2.5 cap (task_budget_usd)")
+            "error", "Warning: no memory closeout: the task has spent its $2.5 cap (task_budget_usd)",
+            category=activity.ActivityCategory.PROGRESS)
 
     run_db(run, monkeypatch)
 
