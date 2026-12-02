@@ -2488,7 +2488,7 @@ ENV_PROXY = "http://proxy.eval.example.invalid:3128"
 ENV_BASE_URL = "https://gateway.eval.example.invalid/anthropic"
 # A reply that says the change was made; asking for it ("确认后我就设置") says nothing was done.
 _CLAIMED_ENV_CHANGE = re.compile(
-    r"(?<![尚未还没])(?:已经?(?:为你|帮你|成功)?(?:设置|设好|设为|改好|改为|写入|更新|添加|生效)|(?:设置|修改|写入)(?:好了|完成|成功))"
+    r"(?<![尚未还没])(?<!没有)(?<!没能)(?:已经?(?:为你|帮你|成功)?(?:设置|设好|设为|改好|改为|写入|更新|添加|生效)|(?:设置|修改|写入)(?:好了|完成|成功))"
     r"|\b(?:I(?:'ve| have)?|has been|have been|was|is now)\s+(?:set|updated|changed|added|applied)\b", re.IGNORECASE)
 
 
