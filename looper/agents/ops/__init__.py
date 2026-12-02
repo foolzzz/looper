@@ -141,6 +141,12 @@ class TurnOrigin(str, Enum):
     TRIAGE = "triage"
 
 
+class QuotingBlock(str):
+    """A confirmation among ``Turn.blocks`` that quotes texts. The reply shows it before everything else, so that
+    nothing the model or another line leaves open (a code fence, an HTML block) changes how its quotes are
+    rendered."""
+
+
 @dataclass
 class Turn:
     """The Manager turn calls belong to: the message it answers and its chat, one Claude runs on its own, or a
@@ -235,6 +241,9 @@ class Call:
     # Where what this call writes came from (``task_provenance``), as ``ManagerOps`` knows it before the call runs;
     # None, not computed, counts as outside content.
     provenance: Provenance = None
+    # The marks of outside content the turn holds (``ManagerOps._outside_content``), set for the tools that write
+    # prompt texts (``prompt_fields``); empty for none.
+    outside: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.scope is None:

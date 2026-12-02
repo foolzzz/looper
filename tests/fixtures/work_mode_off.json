@@ -1303,6 +1303,7 @@
     "attention.summary",
     "auth.clear_password",
     "auth.set_password",
+    "auth.sign_out_everywhere",
     "card_actions.get",
     "card_actions.update",
     "catalog.install",

@@ -476,7 +476,9 @@ class TaskManagerAgent:
         conventions = task_manager_project_instructions.section(loaded) if direct else ""
         prompt = SystemPrompt(instructions(self.mode) + "\n\n" + brief(task, recent_activity=list(reversed(recent)),
                                                                     reopened=reopened)
-                              + (f"\n\n{conventions}" if conventions else ""))
+                              + (f"\n\n{conventions}" if conventions else ""),
+                              project_instructions=tuple(task_manager_project_instructions.record(loaded))
+                              if direct else None)
         root = self.pool.runtime_root / "task-managers" / self.task_id
         prompt_file = prompt.write_file(root)
 

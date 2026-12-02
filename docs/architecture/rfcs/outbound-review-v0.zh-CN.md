@@ -479,7 +479,7 @@ CREATE INDEX IF NOT EXISTS idx_outbound_reviews_blocked ON outbound_reviews (cre
 **对设计的要求**（PR5 照做；第 6.2 节以此为准）：
 
 - **失败即拦截要自己保证：** 钩子命令是一个包装：检查程序缺失、崩溃或返回非零时，包装输出 deny 的 JSON。实测检查程序不存在、检查程序以退出码 1 退出时，都被拦住了。检查程序自己的截止时间（30 秒的分类器加余量）要短于 Claude Code 给钩子的超时，因为钩子被 Claude Code 超时杀掉时会放行。
-- **审查打开时不读项目设置：** 被审查的运行用 `--setting-sources ""` 启动，钩子和其他设置只从 Looper 每次启动时重写的 `--settings` 来。Manager 的工作目录不是项目仓库，不受影响。
+- **审查打开时不读项目设置：** 被审查的运行用 `--setting-sources ""` 启动，钩子和其他设置只从 Looper 每次启动时重写的 `--settings` 来。Claude Code 因此不再加载项目的 `CLAUDE.md`：Worker、Reviewer 的工作目录是项目仓库，Looper 把项目的指令文件写进这些运行的系统提示（运行记录的 `project_instructions` 只列实际给出的文件）；Manager 的工作目录不是项目仓库，没有可给的文件。
 - **保护 Looper 自己的文件：** `Write`、`Edit` 的目标在 Looper 的设置目录或钩子程序上时，代码直接拦截（按 `file_path` 的类型化判断，不调用分类器）。用 Shell 改这些文件要靠分类器判断；和线索 RFC 第 7 节第 7 条一样，这不是系统隔离：agent 和操作者是同一个系统用户。
 - **给分类器的上下文：** 审查 Shell 调用时，带上这次运行最近几次 `Write`、`Edit` 的路径和内容摘录，这样 `sh s.sh` 这类间接执行也能判断。
 - **其他内置工具也要有级别：** 实测的工具列表里，除了 `Bash`、`Monitor`，还有 `WebSearch`（查询词会离开本机）、`RemoteTrigger`、`PushNotification`、`CronCreate` 等。PR2 给运行时内置工具也定级别（`Bash`、`Monitor` 为 `unknown`），清单测试覆盖 Looper 启动 Claude Code 时会出现的全部工具。

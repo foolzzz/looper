@@ -472,6 +472,9 @@ class SystemPrompt:
 
     text: str
     layers: dict[str, Any] = field(default_factory=dict)
+    # The record entries of the project instruction files Looper put in ``text`` itself, when this prompt is the only
+    # way they reach the run (a task Manager's direct session); None: the runtime says what the run is given.
+    project_instructions: tuple[dict[str, Any], ...] | None = field(default=None, compare=False)
 
     @property
     def sha256(self) -> str:

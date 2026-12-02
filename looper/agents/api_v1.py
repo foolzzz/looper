@@ -237,6 +237,7 @@ CONFIG_IMPORT_DOCUMENT = {
 RESULTS: dict[str, dict[str, Any]] = {
     "auth.set_password": _object({"user": _STR, "password_set": _BOOL}),
     "auth.clear_password": _object({"removed": _BOOL}),
+    "auth.sign_out_everywhere": _object({"signed_out": _BOOL}),
     "system.check": _object({"checks": _array(_object({
         "id": _STR, "label": _STR, "status": {"type": "string", "enum": ["ok", "warn", "fail", "skip"]},
         "detail": _STR, "fix": _STR}))}),
@@ -358,12 +359,15 @@ WHOAMI = _hand("whoami", "GET", "/whoami", "Who the token calls as, and the Loop
 
 ONLINE_OPERATIONS: tuple[Operation, ...] = (
     _hand("auth.set_password", "POST", "/auth/set_password",
-          "Set the operator password and end existing password sessions. Operator identity only.",
+          "Set the operator password and end every browser session. Operator identity only.",
           _object({"user": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$"},
                    "password": {"type": "string", "minLength": 8, "writeOnly": True}}, ["password"], closed=True),
           hand=False, operator_only=True),
     _hand("auth.clear_password", "POST", "/auth/clear_password",
-          "Clear the operator password and end existing password sessions. Operator identity only.",
+          "Clear the operator password and end every browser session. Operator identity only.",
+          _object({}, closed=True), hand=False, operator_only=True),
+    _hand("auth.sign_out_everywhere", "POST", "/auth/sign_out_everywhere",
+          "End every browser session and unused sign-in link. Operator identity only.",
           _object({}, closed=True), hand=False, operator_only=True),
     _hand("system.check", "POST", "/system/check", "Run the doctor's self checks, including pg_dump.",
           _object({}, closed=True), hand=False),

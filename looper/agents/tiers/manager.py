@@ -113,7 +113,7 @@ from .manager_routing import RouteOutcome, SessionRouter
 from . import group_session
 from .. import session_routing, cost_guard, cost_hold_routing, cost_manager
 from ..mid_turn_input import MidTurnInputs
-from ..ops import Turn, TurnOrigin, intents_recognize as ops_recognize, leads as ops_leads, manager_vault as ops_vault
+from ..ops import QuotingBlock, Turn, TurnOrigin, intents_recognize as ops_recognize, leads as ops_leads, manager_vault as ops_vault
 from ..ops.service import _operator_turn, tools_down_reply
 from ..ops.tasks import _operators_own
 from ..ops import session_search as ops_sessions
@@ -1002,8 +1002,11 @@ def _reply_route(envelope: MessageEnvelope) -> dict[str, Any]:
 
 
 def _with_blocks(text: str, blocks: list[str]) -> str:
-    """A reply: Claude's words, then what Looper itself writes to the user (``Turn.blocks``)."""
-    return "\n\n".join(part for part in (text.strip(), *blocks) if part)
+    """A reply: Claude's words, then what Looper itself writes to the user (``Turn.blocks``); a confirmation that
+    quotes texts (``QuotingBlock``) comes before both."""
+    first = [block for block in blocks if isinstance(block, QuotingBlock)]
+    rest = [block for block in blocks if not isinstance(block, QuotingBlock)]
+    return "\n\n".join(part for part in (*first, text.strip(), *rest) if part)
 
 
 class ReplyOutcome(str, Enum):
