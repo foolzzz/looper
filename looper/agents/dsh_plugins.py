@@ -1,18 +1,31 @@
 """Local DSH plugins registered by copy into a Looper-managed, content-addressed, immutable store.
 
 The operator points at a local plugin directory. Looper copies it (refusing symlinks and package-manager config files),
-installs its dependencies offline without running any script, fingerprints the WHOLE installed tree, and launches the
-installed copy once to record what it registers. Nothing from the source directory is read again: a launch uses the
-store directory and recomputes its fingerprint first (``verify_registered``).
+installs its dependencies offline without running any script, and fingerprints the installed PLUGIN TREE: the copied
+plugin, its ``node_modules``, the lockfile and the install manifest. The tree is all the store holds: no DSH home, no
+profile file, no ``cordis*.yml``. The fingerprint is computed over exactly the bytes that are moved into the store, and
+``verify_registered`` re-hashes that same walk and returns the tree path.
 
-Order of events, so that no plugin code runs before the operator agreed: ``stage`` (copy, install, fingerprint: no
-plugin code runs) -> the operator confirms the file list and fingerprint -> ``commit`` (re-check the fingerprint, smoke
-launch, move into the store). The module is synchronous and does blocking IO: callers run it in a thread.
+Order of events, so that no plugin code runs before the operator agreed: ``stage`` (copy, install, check, fingerprint:
+no plugin code runs) -> the operator confirms the file list and fingerprint -> ``commit`` (re-check the fingerprint, smoke
+launch on a scratch COPY inside a throwaway DSH home, re-check again, move the pre-smoke tree into the store). Anything
+the smoke launch wrote is discarded with the scratch copy. The sealed store stays read-only: a launch composes a fresh,
+per-launch writable DSH home that references the stored plugin read-only (``place_tree``), after ``verify_registered``.
+The module is synchronous and does blocking IO: callers run it in a thread.
+
+Dependencies are offline by construction. A direct dependency is a tarball whose real path is inside the plugin's own
+source directory (so it is copied, listed with its hash and read from the copy); every transitive dependency is read from
+the tarballs' own manifests and must be such a tarball too, and the lockfile and every ``package.json`` of the installed
+tree are checked again after the install. A registry spec cannot be satisfied offline: a direct one is refused, a
+transitive one makes the install fail. Packages in the engine's own scope are refused as dependencies (shadowing).
 
 Boundaries stated honestly: every agent on the machine is the same OS user and bash is no OS sandbox, so "the source is
 not writable by agents" is only a path check plus the operator seeing the file list and hashes. That guards against
 accidental edits and indirect injection, not against an attacker running as the same user. Plugin code runs in the DSH
-process as the operator and is not bound by DSH's sandbox.
+process as the operator and is not bound by DSH's sandbox. The smoke launch has no sandbox either: a refused
+registration may already have run the plugin's code, and that code may have left processes behind that are no longer in
+the process group the launch killed. Its environment is built from nothing (private HOME and DSH home, no operator
+token, no database URL, a loopback fake model endpoint).
 """
 
 from __future__ import annotations
@@ -24,6 +37,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -36,7 +50,9 @@ from typing import Any, Protocol
 
 DIRNAME = "dsh-plugins"
 PROFILE = "looper-plugin"  # the one shared DSH profile a stored plugin version lives in
-PLUGIN_DIR = "plugin"  # the copied source, inside the profile directory
+PLUGIN_DIR = "plugin"  # the copied source, inside the plugin tree
+TREE_DIR = "tree"  # the plugin tree, inside a staging directory
+LAUNCH_ENTRIES = (PLUGIN_DIR, "node_modules")  # what a launch's DSH profile needs from the stored tree
 SUPPORTED_DSH = "0.2.2-rc.5"
 
 SANDBOX_WARNING = "插件工具不受 DSH 沙箱约束，在进程内以操作者身份执行。"
@@ -53,7 +69,10 @@ NAME_PATTERN = re.compile(r"^(@[a-z0-9][a-z0-9._-]{0,63}/)?[a-z0-9][a-z0-9._-]{0
 FINGERPRINT_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _SCRIPTS = ("preinstall", "install", "postinstall", "prepare", "prepublish", "prepack", "postpack")
 _DEPENDENCY_FIELDS = ("dependencies", "optionalDependencies", "peerDependencies")
-_SENSITIVE_KEY = re.compile(r"(key|token|secret|password|credential)", re.IGNORECASE)
+_SENSITIVE_KEY = re.compile(r"(key|token|secret|pass|credential|auth|cookie|bearer|session)", re.IGNORECASE)
+_URL_CREDENTIALS = re.compile(r"(?<=://)[^/\s@]+@")
+_AUTH_VALUE = re.compile(r"^\s*(bearer|basic|token)\s+\S", re.IGNORECASE)
+_REGISTRY_SPEC = re.compile(r"^[0-9A-Za-z.^~<>=*| +-]*$")  # a version range or a dist-tag: needs the registry
 _PATH_KEY = re.compile(r"(path|dir|file|root|cwd)s?$", re.IGNORECASE)
 PNPM_TIMEOUT = 180
 SMOKE_TIMEOUT = 60
@@ -77,6 +96,7 @@ class SmokeResult:
     config_keys: tuple[str, ...] = ()  # the keys of the plugin's exported config schema
     stdout_junk: tuple[str, ...] = ()  # lines the process wrote to stdout that are not protocol frames
     error: str | None = None  # the launch did not reach a working session
+    tool_digests: tuple[tuple[str, str], ...] = ()  # (name, sha256 of the whole tool definition), one per tool offered
 
 
 class Engine(Protocol):
@@ -122,17 +142,19 @@ def clean_environment(home: Path, extra: Mapping[str, str] | None = None) -> dic
     return env
 
 
-def pnpm_install(profile_dir: Path, home: Path, *, runner: Runner = run_process) -> None:
-    """Install the profile's dependencies from what is on disk. Offline, no lifecycle scripts, no ``.pnpmfile``, a
-    store inside the throwaway home and copies rather than links, so the installed tree holds its own files."""
+def pnpm_install(tree: Path, home: Path, *, runner: Runner = run_process) -> None:
+    """Install the plugin tree's dependencies from what is on disk. Offline, no lifecycle scripts, no ``.pnpmfile``, a
+    store inside the throwaway home, a flat ``node_modules`` and copies rather than links, so the installed tree holds
+    its own files."""
     pnpm = shutil.which("pnpm")
     if pnpm is None:
         raise PluginError("pnpm_unavailable", "pnpm is not installed, so a plugin's dependencies cannot be installed")
     argv = [pnpm, "install", "--offline", "--ignore-scripts", "--ignore-pnpmfile", "--frozen-lockfile=false",
             "--store-dir", str(home / "pnpm-store"), "--config.package-import-method=copy",
+            "--config.node-linker=hoisted", "--config.auto-install-peers=false",
             "--config.manage-package-manager-versions=false", "--reporter=append-only"]
     try:
-        done = runner(argv, clean_environment(home, {"PNPM_HOME": str(home / "pnpm-home")}), profile_dir, PNPM_TIMEOUT)
+        done = runner(argv, clean_environment(home, {"PNPM_HOME": str(home / "pnpm-home")}), tree, PNPM_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise PluginError("install_failed", f"the offline install took longer than {PNPM_TIMEOUT} s") from None
     if done.returncode != 0:
@@ -152,8 +174,8 @@ def _inside(path: Path, parent: Path) -> bool:
 
 
 def check_location(path: Path, runtime_root: Path, work_dirs: Iterable[str | Path], *, what: str) -> Path:
-    """The resolved ``path`` when it is absolute, not under the runtime root and not under (or equal to) any work
-    directory; else a refusal. The same check for a plugin source and for a path-type plugin setting."""
+    """The resolved ``path`` when it is absolute, not under (or containing) the runtime root and not under, equal to or
+    containing any work directory; else a refusal. The same check for a plugin source and for a path-type plugin setting."""
     if not path.is_absolute():
         raise PluginError("path_not_absolute", f"{what} must be an absolute path")
     resolved = path.resolve()
@@ -169,6 +191,8 @@ def check_location(path: Path, runtime_root: Path, work_dirs: Iterable[str | Pat
         directory = candidate.resolve()
         if _inside(resolved, directory):
             raise PluginError("path_in_work_dir", f"{what} must not be inside a work directory ({directory})")
+        if _inside(directory, resolved):
+            raise PluginError("path_in_work_dir", f"{what} must not contain a work directory ({directory})")
     return resolved
 
 
@@ -252,8 +276,10 @@ def _sha256_file(path: Path) -> str:
 
 def tree_fingerprint(root: Path) -> str:
     """sha256 over every entry of the installed tree: its path, its kind, and its content (a file's bytes and executable
-    bit, a symlink's target). A symlink must stay inside the tree; any other kind of entry is refused. The tree holds the
-    plugin, its ``node_modules``, the lockfile and the generated profile ``package.json``: one changed byte changes it."""
+    bit, a symlink's target). A symlink must stay inside the tree once EVERY hop is resolved (a chain of links that each
+    point inside can still lead out); any other kind of entry is refused. The tree holds the plugin, its
+    ``node_modules``, the lockfile and the install manifest: one changed byte changes it. It is the one walk the store
+    keeps: what is hashed is exactly what is moved into the store and what ``verify_registered`` hashes again."""
     base = root.resolve()
     digest = hashlib.sha256()
     entries: list[str] = []
@@ -267,7 +293,7 @@ def tree_fingerprint(root: Path) -> str:
         mode = info.st_mode
         if stat.S_ISLNK(mode):
             target = os.readlink(path)
-            if not _inside(Path(os.path.normpath(path.parent / target)), base):
+            if not _inside(Path(os.path.realpath(path)), base):
                 raise PluginError("symlink_escapes", f"{relative} is a symlink leading out of the plugin tree")
             record = f"l\0{relative}\0{target}\0"
         elif stat.S_ISDIR(mode):
@@ -325,7 +351,30 @@ def _read_package(source: Path) -> dict[str, Any]:
     return data
 
 
-def _check_package(data: Mapping[str, Any], dsh_version: str) -> tuple[str, str, str, tuple[str, ...], tuple[str, ...]]:
+def _reserved(name: str) -> bool:
+    """A package name in the engine's own scope (or Looper's), also when written as an ``npm:`` alias target."""
+    target = name[4:].rsplit("@", 1)[0] if name.startswith("npm:") else name
+    return any(target.startswith(scope) for scope in RESERVED_SCOPES)
+
+
+def _vendored_tarball(spec: Any, source: Path) -> str:
+    """The path, relative to ``source``, of the tarball a ``file:`` spec names. It must be an absolute path whose REAL
+    path is a regular file inside the plugin's own source directory (so it is copied with the plugin, listed with its
+    hash and read from the copy), outside the directories the copy leaves out; else a refusal."""
+    if not (isinstance(spec, str) and spec.startswith("file:") and Path(spec[5:]).is_absolute()
+            and spec.endswith((".tgz", ".tar.gz"))):
+        raise PluginError("dependency_not_offline", "not an absolute file: path to a tarball")
+    real = Path(os.path.realpath(spec[5:]))
+    if not _inside(real, source) or real == source:
+        raise PluginError("dependency_not_offline", "the tarball is not inside the plugin's own directory")
+    relative = real.relative_to(source)
+    if not real.is_file() or SKIPPED_DIRS.intersection(relative.parts):
+        raise PluginError("dependency_not_offline", "the tarball is not a file the plugin copy takes along")
+    return relative.as_posix()
+
+
+def _check_package(data: Mapping[str, Any], dsh_version: str, source: Path) -> tuple[
+        str, str, str, tuple[str, ...], tuple[str, ...], dict[str, str]]:
     name, version = data.get("name"), data.get("version")
     if not isinstance(name, str) or not NAME_PATTERN.match(name):
         raise PluginError("bad_package", "package.json needs a lowercase package name")
@@ -348,21 +397,140 @@ def _check_package(data: Mapping[str, Any], dsh_version: str) -> tuple[str, str,
     if not compatible:
         raise PluginError("engine_mismatch", f"插件要求 DSH {wanted}，当前 {dsh_version}")
     bad: list[str] = []
+    reserved: list[str] = []
     dependencies: list[str] = []
+    direct: dict[str, str] = {}
     for kind in _DEPENDENCY_FIELDS:
         entries = data.get(kind) or {}
         if not isinstance(entries, dict):
             raise PluginError("bad_package", f"{kind} must be an object")
         for dependency, spec in entries.items():
             dependencies.append(f"{dependency}@{spec}")
-            if not (isinstance(spec, str) and spec.startswith("file:") and Path(spec[5:]).is_absolute()
-                    and spec.endswith((".tgz", ".tar.gz"))):
+            if _reserved(dependency) or _reserved(str(spec)):
+                reserved.append(f"{dependency}@{spec}")
+                continue
+            try:
+                direct[dependency] = _vendored_tarball(spec, source)
+            except PluginError:
                 bad.append(f"{dependency}@{spec}")
+    if reserved:
+        raise _refuse_all("reserved_name", "dependencies in a namespace of built-in or Looper-shipped plugins", reserved)
     if bad:
-        raise _refuse_all("dependency_not_offline",
-                          "dependencies must be absolute file: paths to local tarballs (vendored); nothing is fetched", bad)
+        raise _refuse_all("dependency_not_offline", "dependencies must be absolute file: paths to tarballs inside the "
+                          "plugin directory (vendored); nothing is fetched", bad)
     scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
-    return name, version, wanted, tuple(sorted(dependencies)), tuple(s for s in _SCRIPTS if s in scripts)
+    return (name, version, wanted, tuple(sorted(dependencies)), tuple(s for s in _SCRIPTS if s in scripts), direct)
+
+
+_TARBALL_MANIFEST_BYTES = 1 << 20
+_MAX_TARBALLS = 200
+
+
+def _tarball_manifest(path: Path) -> dict[str, Any]:
+    """The ``package.json`` at the top of an npm tarball, read without extracting anything."""
+    try:
+        with tarfile.open(path, "r:*") as archive:
+            for member in archive:
+                parts = Path(member.name).parts
+                if len(parts) == 2 and parts[1] == "package.json" and member.isfile() and ".." not in parts:
+                    if member.size > _TARBALL_MANIFEST_BYTES:
+                        break
+                    handle = archive.extractfile(member)
+                    data = json.loads(handle.read()) if handle is not None else None
+                    if isinstance(data, dict):
+                        return data
+                    break
+    except (OSError, tarfile.TarError, ValueError):
+        pass
+    raise PluginError("dependency_not_offline", f"{path.name} is not a readable npm tarball")
+
+
+def vendored_closure(source: Path, plugin_copy: Path, direct: Mapping[str, str]) -> dict[str, str]:
+    """``{package name: path of its tarball inside the copy}`` for the direct dependencies and every transitive one,
+    read from the COPY's tarballs before anything is installed. A transitive dependency must be a tarball inside the
+    plugin's own source directory as well (the same rule as a direct one); a registry spec cannot be satisfied offline
+    and is left to fail the install; any other kind of spec (path, link, git, URL, workspace) is refused."""
+    found: dict[str, str] = {}
+    queue = list(direct.items())
+    bad: list[str] = []
+    while queue:
+        name, relative = queue.pop()
+        if found.get(name, relative) != relative:
+            raise PluginError("dependency_conflict", f"{name} is vendored as two different tarballs")
+        if name in found:
+            continue
+        found[name] = relative
+        if len(found) > _MAX_TARBALLS:
+            raise PluginError("too_large", f"the plugin vendors more than {_MAX_TARBALLS} tarballs")
+        manifest = _tarball_manifest(plugin_copy / relative)
+        for kind in ("dependencies", "optionalDependencies"):
+            entries = manifest.get(kind) or {}
+            if not isinstance(entries, dict):
+                bad.append(f"{relative}: {kind} is not an object")
+                continue
+            for dependency, spec in entries.items():
+                label = f"{relative}: {dependency}@{spec}"
+                if _reserved(dependency) or _reserved(str(spec)):
+                    raise PluginError("reserved_name", f"{label} is in a namespace of built-in or Looper-shipped plugins")
+                if isinstance(spec, str) and (spec.startswith("npm:") or _REGISTRY_SPEC.match(spec)):
+                    continue
+                try:
+                    queue.append((dependency, _vendored_tarball(spec, source)))
+                except PluginError:
+                    bad.append(label)
+    if bad:
+        raise _refuse_all("dependency_not_offline", "a vendored tarball depends on something that is not a tarball "
+                          "inside the plugin directory", bad)
+    return found
+
+
+_LOCKFILE_REFERENCE = re.compile(r"(?<![\w-])(?:file|link|workspace|portal|git\+\w+|git|github|https?|ssh):[^\s,}'\"]*")
+_LOCKFILE_RESOLUTION = re.compile(r"^\s+resolution:\s*\{(.*)\}\s*$")
+_ALLOWED_REFERENCE = re.compile(rf"^file:(?:\./)?{PLUGIN_DIR}(?:/[^\s]*)?$")
+
+
+def check_installed_tree(tree: Path, source: Path) -> None:
+    """After the install: every resolution in the lockfile is the copied plugin or a tarball inside the copy (nothing
+    from a registry, a path, a link, git or a URL), and every ``package.json`` in the installed tree declares only
+    dependencies that are version ranges or vendored tarballs inside the plugin's source directory, none of them in
+    the engine's scope. Covers the transitive dependencies. Raises ``PluginError``."""
+    bad: list[str] = []
+    lock = tree / "pnpm-lock.yaml"
+    if lock.is_file():
+        for line in lock.read_text(errors="replace").splitlines():
+            resolution = _LOCKFILE_RESOLUTION.match(line)
+            if resolution and not (f"directory: {PLUGIN_DIR}," in resolution.group(1) + ","
+                                   or re.search(rf"tarball: file:{PLUGIN_DIR}/", resolution.group(1))):
+                bad.append(line.strip()[:120])
+            for reference in _LOCKFILE_REFERENCE.findall(line):
+                if not _ALLOWED_REFERENCE.match(reference) or ".." in reference:
+                    bad.append(reference[:120])
+    for current, dirs, files in os.walk(tree, followlinks=False):
+        here = Path(current)
+        if "package.json" not in files or here == tree:  # the tree's own install manifest is Looper's, not the plugin's
+            continue
+        relative = str(here.relative_to(tree))
+        try:
+            data = json.loads((here / "package.json").read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if isinstance(data.get("name"), str) and _reserved(data["name"]):
+            bad.append(f"{relative}: package {data['name']} is in a reserved namespace")
+        for kind in ("dependencies", "optionalDependencies"):
+            entries = data.get(kind)
+            for dependency, spec in (entries.items() if isinstance(entries, dict) else ()):
+                if _reserved(dependency) or _reserved(str(spec)):
+                    bad.append(f"{relative}: {dependency}@{spec}")
+                elif not (isinstance(spec, str) and (spec.startswith("npm:") or _REGISTRY_SPEC.match(spec))):
+                    try:
+                        _vendored_tarball(spec, source)
+                    except PluginError:
+                        bad.append(f"{relative}: {dependency}@{spec}")
+    if bad:
+        raise _refuse_all("dependency_not_offline", "the installed tree refers to something outside the plugin directory",
+                          bad)
 
 
 def copy_source(source: Path, destination: Path) -> tuple[tuple[CopiedFile, ...], tuple[str, ...]]:
@@ -426,17 +594,13 @@ def copy_source(source: Path, destination: Path) -> tuple[tuple[CopiedFile, ...]
 class Staged:
     """A plugin copied and installed under a staging directory, not yet run and not yet registered."""
 
-    directory: Path  # the staging directory: ``dsh/profiles/looper-plugin`` inside it is the installed tree
+    directory: Path  # the staging directory; only ``tree`` inside it is ever moved into the store
     manifest: Manifest
-    fingerprint: str
+    fingerprint: str  # of ``tree``
 
     @property
-    def dsh_home(self) -> Path:
-        return self.directory / "dsh"
-
-    @property
-    def profile_dir(self) -> Path:
-        return self.dsh_home / "profiles" / PROFILE
+    def tree(self) -> Path:
+        return self.directory / TREE_DIR
 
 
 def store_root(runtime_root: Path) -> Path:
@@ -449,26 +613,32 @@ def _version_dir(runtime_root: Path, fingerprint: str) -> Path:
 
 def stage(source: Path, *, runtime_root: Path, work_dirs: Iterable[str | Path], engine: Engine,
           runner: Runner = run_process) -> Staged:
-    """Check ``source``, copy it, install its dependencies offline and fingerprint the installed tree. No plugin code
-    runs. Raises ``PluginError``; a partial staging directory is removed."""
+    """Check ``source``, copy it, install its dependencies offline, check what was installed and fingerprint the plugin
+    tree. No plugin code runs. Raises ``PluginError``; a partial staging directory is removed."""
     resolved = check_location(source, runtime_root, work_dirs, what="the plugin directory")
     if source.is_symlink() or not resolved.is_dir():
         raise PluginError("source_missing", "the plugin directory does not exist or is a symbolic link")
     dsh_version = engine.version()
-    name, version, wanted, dependencies, scripts = _check_package(_read_package(resolved), dsh_version)
+    name, version, wanted, dependencies, scripts, direct = _check_package(_read_package(resolved), dsh_version, resolved)
     staging = store_root(runtime_root) / "staging" / uuid.uuid4().hex
     staging.mkdir(parents=True, mode=0o700)
     try:
-        profile = engine.init_profile(staging / "dsh", PROFILE)
-        files, skipped = copy_source(resolved, profile / PLUGIN_DIR)
-        document = json.loads((profile / "package.json").read_text())
-        document.setdefault("dependencies", {})[name] = f"file:./{PLUGIN_DIR}"
-        (profile / "package.json").write_text(json.dumps(document, indent=2) + "\n")
-        pnpm_install(profile, staging / "home", runner=runner)
-        # The throwaway home (store, caches) is not part of the plugin; only the profile directory is.
+        tree = staging / TREE_DIR
+        files, skipped = copy_source(resolved, tree / PLUGIN_DIR)
+        # The tarballs are read from the copy (what is hashed and installed), never from the source again.
+        tarballs = vendored_closure(resolved, tree / PLUGIN_DIR, direct)
+        overrides = {dependency: f"file:./{PLUGIN_DIR}/{relative}" for dependency, relative in sorted(tarballs.items())}
+        document: dict[str, Any] = {"name": "looper-plugin-tree", "private": True,
+                                    "dependencies": {name: f"file:./{PLUGIN_DIR}"}}
+        if overrides:
+            document["pnpm"] = {"overrides": overrides}
+        (tree / "package.json").write_text(json.dumps(document, indent=2) + "\n")
+        pnpm_install(tree, staging / "home", runner=runner)
+        # The throwaway home (store, caches) is not part of the plugin; only the tree is.
         shutil.rmtree(staging / "home")
+        check_installed_tree(tree, resolved)
         return Staged(staging, Manifest(name, version, wanted, files, skipped, scripts, dependencies),
-                      tree_fingerprint(profile))
+                      tree_fingerprint(tree))
     except BaseException:
         discard(staging, runtime_root)
         raise
@@ -520,46 +690,81 @@ class Version:
 
 
 _BASELINE: dict[str, tuple[str, ...]] = {}
+_BASELINE_DIGESTS: dict[str, dict[str, str]] = {}
 _registry_lock = threading.Lock()
+
+
+def place_tree(tree: Path, profile_dir: Path, *, link: bool) -> None:
+    """Put the plugin and its ``node_modules`` into a DSH profile directory: by copy (a smoke launch: whatever the
+    launch writes stays in the copy) or by symlink (a real launch from the sealed store, which stays read-only: the
+    profile directory itself is a fresh, per-launch, writable one that the engine's own files live in)."""
+    for entry in LAUNCH_ENTRIES:
+        source = tree / entry
+        if not source.exists():
+            continue
+        target = profile_dir / entry
+        if link:
+            os.symlink(source, target)
+        elif source.is_dir():
+            shutil.copytree(source, target, symlinks=True)
+        else:
+            shutil.copyfile(source, target)
+
+
+def _digests(result: SmokeResult) -> dict[str, str]:
+    return dict(result.tool_digests)
 
 
 def commit(staged: Staged, *, runtime_root: Path, engine: Engine, expected: str | None = None) -> Version:
     """Register a staged plugin: re-check its fingerprint (against ``expected``, what the operator confirmed, and against
-    the tree itself), launch a copy once, require a clean stdout, record the tools and config keys, and move it into the
-    store. Raises ``PluginError``; the staging directory is removed on any failure."""
+    the tree itself), launch a scratch COPY once inside a throwaway DSH home, require a clean stdout, record the tools
+    and config keys, and move the PRE-SMOKE tree into the store. Raises ``PluginError``; the staging directory is
+    removed on any failure. Whatever the smoke launch wrote is discarded with its scratch copy."""
     try:
-        recomputed = tree_fingerprint(staged.profile_dir)
+        recomputed = tree_fingerprint(staged.tree)
         if recomputed != staged.fingerprint or (expected is not None and expected != recomputed):
             raise PluginError("fingerprint_mismatch", "the staged plugin changed after it was shown for confirmation")
         smoke_home = staged.directory / "smoke"
-        shutil.copytree(staged.dsh_home, smoke_home / "dsh", symlinks=True)
         work = smoke_home / "work"
-        work.mkdir()
+        work.mkdir(parents=True)
         package = staged.manifest.name
         baseline_key = engine.version()
         if baseline_key not in _BASELINE:
-            shutil.copytree(staged.dsh_home, smoke_home / "dsh-base", symlinks=True)
+            engine.init_profile(smoke_home / "dsh-base", PROFILE)
             base = engine.smoke(smoke_home / "dsh-base", PROFILE, None, work)
             if base.error or base.stdout_junk:
                 raise PluginError("smoke_failed", f"the DSH baseline launch failed: {base.error or 'stdout not clean'}")
             _BASELINE[baseline_key] = base.tools
+            _BASELINE_DIGESTS[baseline_key] = _digests(base)
+        profile = engine.init_profile(smoke_home / "dsh", PROFILE)
+        place_tree(staged.tree, profile, link=False)
         result = engine.smoke(smoke_home / "dsh", PROFILE, package, work)
         if result.stdout_junk:
             raise PluginError("stdout_polluted", "the plugin wrote to stdout outside the protocol: "
                               + " | ".join(line[:80] for line in result.stdout_junk[:3]), details=result.stdout_junk[:3])
         if result.error:
             raise PluginError("smoke_failed", f"the plugin did not start: {result.error}")
-        tools = tuple(sorted(set(result.tools) - set(_BASELINE[baseline_key])))
-        if tree_fingerprint(staged.profile_dir) != recomputed:
+        base_names, base_digests, digests = _BASELINE[baseline_key], _BASELINE_DIGESTS.get(baseline_key, {}), _digests(result)
+        # A plugin tool that reuses a built-in's name is not visible as "new": its definition differs from the
+        # baseline's, or the name is offered twice. Recorded and refused, never silently dropped from the set.
+        clashes = sorted({name for name in result.tools if name in base_names and (
+            result.tools.count(name) > 1 or (name in digests and name in base_digests and digests[name] != base_digests[name]))})
+        if clashes:
+            raise PluginError("tool_name_collision", "the plugin registers a tool with the name of a built-in tool: "
+                              + ", ".join(clashes), details=clashes)
+        tools = tuple(sorted(set(result.tools) - set(base_names)))
+        if tree_fingerprint(staged.tree) != recomputed:
             raise PluginError("fingerprint_mismatch", "the plugin tree changed while it was checked")
         destination = _version_dir(runtime_root, recomputed)
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists():
-            discard(staged.directory, runtime_root)
             raise PluginError("already_registered", "this exact plugin tree is already in the store")
-        shutil.rmtree(smoke_home)
-        os.replace(staged.directory, destination)
+        os.replace(staged.tree, destination)
         _seal(destination)
+        if tree_fingerprint(destination) != recomputed:
+            discard(destination, runtime_root)
+            raise PluginError("fingerprint_mismatch", "the plugin tree changed while it was moved into the store")
+        discard(staged.directory, runtime_root)  # the scratch copy, the smoke launch's files, everything but the tree
         return Version(recomputed, staged.manifest.version, tools, tuple(sorted(result.config_keys)),
                        staged.manifest.engines_dsh, len(staged.manifest.files), time.time())
     except BaseException:
@@ -659,20 +864,22 @@ class Registry:
 
 
 def verify_registered(runtime_root: Path, name: str, fingerprint: str) -> Path:
-    """The DSH home (``DSH_HOME``) holding the installed profile of ``name`` at ``fingerprint``, or ``PluginError``: the version is not registered,
-    its directory is gone, or its tree no longer hashes to the fingerprint (a changed, added or removed file). A launch
-    calls this first and does not start on any failure."""
+    """The stored plugin TREE of ``name`` at ``fingerprint``, or ``PluginError``: the version is not registered, its
+    directory is gone, or its tree no longer hashes to the fingerprint (a changed, added or removed entry, anywhere in
+    the version directory). The hash is the same walk that fingerprinted the staged tree. A launch calls this first,
+    does not start on any failure, and runs from a fresh writable DSH home that references the returned tree
+    (``place_tree``); nothing else in the version directory is read."""
     if not FINGERPRINT_PATTERN.match(fingerprint):
         raise PluginError("fingerprint_mismatch", "not a plugin fingerprint")
     entry = Registry(runtime_root).get(name)
     if fingerprint not in {v["fingerprint"] for v in entry["versions"]}:
         raise PluginError("not_found", f"{name} has no registered version with that fingerprint")
-    profile = _version_dir(runtime_root, fingerprint) / "dsh" / "profiles" / PROFILE
-    if not profile.is_dir():
+    tree = _version_dir(runtime_root, fingerprint)
+    if not tree.is_dir():
         raise PluginError("fingerprint_mismatch", f"the stored files of {name} are missing")
-    if tree_fingerprint(profile) != fingerprint:
+    if tree_fingerprint(tree) != fingerprint:
         raise PluginError("fingerprint_mismatch", f"the stored files of {name} no longer match their fingerprint")
-    return profile.parent.parent
+    return tree
 
 
 # --- confirmation text ---------------------------------------------------------------------------------------------
@@ -681,7 +888,7 @@ def verify_registered(runtime_root: Path, name: str, fingerprint: str) -> Path:
 def confirmation_text(staged: Staged, *, listed: int = 200) -> str:
     manifest = staged.manifest
     lines = [f"登记本地 DSH 插件 {manifest.name}@{manifest.version}（要求 DSH {manifest.engines_dsh}）。",
-             f"指纹（整棵已安装目录的 sha256）：{staged.fingerprint}",
+             f"指纹（整棵已安装插件目录的 sha256）：{staged.fingerprint}",
              f"复制的文件（{len(manifest.files)} 个，sha256 前 12 位）："]
     lines += [f"  {item.path}  {item.size} B  {item.sha256[:12]}" for item in manifest.files[:listed]]
     if len(manifest.files) > listed:
@@ -693,7 +900,7 @@ def confirmation_text(staged: Staged, *, listed: int = 200) -> str:
     if manifest.scripts:
         lines.append("包里声明了安装/构建脚本：" + "、".join(manifest.scripts) + "（这些脚本没有被执行，也不会被执行）")
     lines += [SANDBOX_WARNING, KEY_WARNING, BOUNDARY_NOTE,
-              "确认后会启动一次这份副本来记录它注册的工具；源目录之后不会再被读取。"]
+              "确认后会在一份临时副本里启动一次来记录它注册的工具（被拒绝的登记也可能已经运行过插件代码）；源目录之后不会再被读取。"]
     return "\n".join(lines)
 
 
@@ -764,19 +971,24 @@ def check_builtin(package: str, config: Mapping[str, Any], *, runtime_root: Path
 
 
 def mask_config(config: Mapping[str, Any], path_keys: Iterable[str] = ()) -> dict[str, Any]:
-    """The config as an export may carry it: a secret-looking value becomes ``***``, a path-type value its sha256."""
+    """The config as an export may carry it: a value under a key that names a secret (key, token, secret, password,
+    auth, credential, cookie, session) or that looks like an auth header value becomes ``***`` whole, a path-type value
+    its sha256, and the user and password of a URL are replaced."""
     keys = frozenset(path_keys)
 
     def mask(key: str, value: Any, declared: bool = False) -> Any:
         declared = declared or key in keys
+        if isinstance(value, (str, dict, list)) and (_SENSITIVE_KEY.search(key) or (
+                isinstance(value, str) and _AUTH_VALUE.match(value))):
+            return "***"  # a secret under any key that names one, whatever its shape; a credential-looking value
         if isinstance(value, dict):
             return {inner_key: mask(str(inner_key), inner, declared) for inner_key, inner in value.items()}
         if isinstance(value, list):
             return [mask(key, item, declared) for item in value]
-        if isinstance(value, str) and _SENSITIVE_KEY.search(key):
-            return "***"
         if isinstance(value, str) and (declared or _PATH_KEY.search(key)):
             return "sha256:" + hashlib.sha256(value.encode()).hexdigest()
+        if isinstance(value, str):
+            return _URL_CREDENTIALS.sub("***@", value)
         return value
 
     return {key: mask(str(key), value) for key, value in config.items()}
@@ -828,6 +1040,7 @@ class _Endpoint:
 
     def __init__(self) -> None:
         self.tools: list[str] = []
+        self.digests: dict[str, str] = {}
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -839,7 +1052,10 @@ class _Endpoint:
                     body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
                 except ValueError:
                     body = {}
-                owner.tools = [str(t.get("name")) for t in body.get("tools", []) if isinstance(t, dict)]
+                offered = [t for t in body.get("tools", []) if isinstance(t, dict)]
+                owner.tools = [str(t.get("name")) for t in offered]
+                owner.digests = {str(t.get("name")): hashlib.sha256(json.dumps(t, sort_keys=True).encode()).hexdigest()
+                                 for t in offered}
                 events = [
                     {"type": "message_start", "message": {"id": "smoke", "type": "message", "role": "assistant",
                                                           "model": "smoke-model", "content": [],
@@ -923,7 +1139,8 @@ class DshEngine:
             patch = dsh_home.parent / "smoke-patch.json"
             patch.write_text(json.dumps(_smoke_patch(endpoint.url, work, package)))
             launched = _launch(self._binary(), profile, patch, env, work, SMOKE_TIMEOUT)
-            launched = SmokeResult(tuple(endpoint.tools), keys, launched.stdout_junk, launched.error)
+            launched = SmokeResult(tuple(endpoint.tools), keys, launched.stdout_junk, launched.error,
+                                   tuple(sorted(endpoint.digests.items())))
         return launched
 
 

@@ -122,9 +122,9 @@ def test_plugin_registers_with_the_tools_a_launch_adds(tmp_path, runtime_root, f
     assert version.tools == (tool,)  # the baseline launch's tools are subtracted
     assert version.config_keys == ("limit",)
     stored = runtime_root / "dsh-plugins" / "store" / version.fingerprint
-    assert (stored / "dsh" / "profiles" / plugins.PROFILE / "plugin" / "index.js").is_file()
-    assert not staged.directory.exists()  # moved, not copied
-    assert plugins.tree_fingerprint(stored / "dsh" / "profiles" / plugins.PROFILE) == version.fingerprint
+    assert (stored / "plugin" / "index.js").is_file()
+    assert not staged.directory.exists()  # moved, not copied; the scratch copy of the smoke launch is gone too
+    assert plugins.tree_fingerprint(stored) == version.fingerprint
 
 
 @pytest.mark.usefixtures("pnpm_on_path")
@@ -178,8 +178,8 @@ def test_a_range_outside_the_supported_subset_is_not_assumed_compatible():
 
 
 def _dependency_plugin(tmp_path: Path, spec: str | None = None, scripts=True) -> Path:
-    tarball = tmp_path / "vendor" / "synthetic-lib-1.0.0.tgz"
-    tarball.parent.mkdir(exist_ok=True)
+    tarball = tmp_path / "src" / "dep" / "vendor" / "synthetic-lib-1.0.0.tgz"
+    tarball.parent.mkdir(parents=True, exist_ok=True)
     package = tmp_path / "libsrc" / "package"
     package.mkdir(parents=True, exist_ok=True)
     (package / "package.json").write_text(json.dumps({"name": "@synthetic/lib", "version": "1.0.0", "type": "module",
@@ -188,7 +188,7 @@ def _dependency_plugin(tmp_path: Path, spec: str | None = None, scripts=True) ->
     with tarfile.open(tarball, "w:gz") as archive:
         archive.add(package, arcname="package")
     source = tmp_path / "src" / "dep"
-    source.mkdir(parents=True)
+    source.mkdir(parents=True, exist_ok=True)
     manifest = {"name": "@synthetic/dep", "version": "0.0.1", "type": "module", "main": "index.js",
                 "engines": {"dsh": "0.2.2-rc.5"}, "dependencies": {"@synthetic/lib": spec or f"file:{tarball}"}}
     if scripts:
@@ -208,7 +208,7 @@ def test_install_is_offline_without_scripts_and_from_a_clean_environment(tmp_pat
     staged = stage(_dependency_plugin(tmp_path), runtime_root, runner=recorder)
     argv, env, cwd = recorder.calls[0]
     assert argv[1:4] == ["install", "--offline", "--ignore-scripts"] and "--ignore-pnpmfile" in argv
-    assert cwd.name == plugins.PROFILE
+    assert cwd.name == plugins.TREE_DIR
     home = Path(env["HOME"])
     assert home.name == "home" and home != Path.home()
     assert env["npm_config_userconfig"].startswith(str(home)) and env["npm_config_globalconfig"].startswith(str(home))
@@ -217,9 +217,11 @@ def test_install_is_offline_without_scripts_and_from_a_clean_environment(tmp_pat
     assert not [name for name in env if name.startswith("NODE_") or name in ("NPM_TOKEN", "SSH_AUTH_SOCK")]
     assert staged.manifest.scripts == ("postinstall",)
     assert "postinstall" in plugins.confirmation_text(staged) and "没有被执行" in plugins.confirmation_text(staged)
-    # the generated profile package.json depends on the copied plugin and nothing else
-    profile = json.loads((staged.profile_dir / "package.json").read_text())
-    assert profile["dependencies"] == {"@synthetic/dep": f"file:./{plugins.PLUGIN_DIR}"}
+    # the generated install manifest depends on the copied plugin; the vendored tarball is read from the copy
+    manifest = json.loads((staged.tree / "package.json").read_text())
+    assert manifest["dependencies"] == {"@synthetic/dep": f"file:./{plugins.PLUGIN_DIR}"}
+    assert manifest["pnpm"]["overrides"] == {"@synthetic/lib": f"file:./{plugins.PLUGIN_DIR}/vendor/synthetic-lib-1.0.0.tgz"}
+    assert "vendor/synthetic-lib-1.0.0.tgz" in [item.path for item in staged.manifest.files]  # listed with its hash
     assert not (tmp_path / "MARK").exists()
     assert not (staged.directory / "home").exists()  # the throwaway home does not stay behind
 
@@ -227,13 +229,12 @@ def test_install_is_offline_without_scripts_and_from_a_clean_environment(tmp_pat
 @pytest.mark.skipif(shutil.which("pnpm") is None, reason="pnpm is not installed")
 def test_real_pnpm_installs_a_vendored_tarball_offline_and_never_runs_scripts(tmp_path, runtime_root):
     staged = stage(_dependency_plugin(tmp_path), runtime_root, runner=plugins.run_process)
-    installed = staged.profile_dir / "node_modules" / "@synthetic" / "dep"
+    installed = staged.tree / "node_modules" / "@synthetic" / "dep"
     assert installed.exists()
-    library = list((staged.profile_dir / "node_modules" / ".pnpm").glob("@synthetic+lib*/node_modules/@synthetic/lib"))
-    assert library and (library[0] / "index.js").is_file()
+    assert (staged.tree / "node_modules" / "@synthetic" / "lib" / "index.js").is_file()
     assert not (tmp_path / "MARK").exists()  # the dependent package's postinstall did not run
-    assert not list(staged.profile_dir.rglob("MARK"))
-    assert plugins.tree_fingerprint(staged.profile_dir) == staged.fingerprint
+    assert not list(staged.tree.rglob("MARK"))
+    assert plugins.tree_fingerprint(staged.tree) == staged.fingerprint
 
 
 @pytest.mark.usefixtures("pnpm_on_path")
@@ -292,7 +293,7 @@ def test_node_modules_and_git_are_not_copied_and_a_symlink_inside_them_is_not_re
     staged = stage(source, runtime_root)
     assert sorted(item.path for item in staged.manifest.files) == ["index.js", "package.json"]
     assert sorted(staged.manifest.skipped) == [".git", "node_modules"]
-    assert not (staged.profile_dir / plugins.PLUGIN_DIR / ".git").exists()
+    assert not (staged.tree / plugins.PLUGIN_DIR / ".git").exists()
 
 
 @pytest.mark.usefixtures("pnpm_on_path")
@@ -351,7 +352,7 @@ def _registered(tmp_path, runtime_root, source, engine=None) -> tuple[str, Path]
     staged = stage(source, runtime_root, engine=engine)
     version = plugins.commit(staged, runtime_root=runtime_root, engine=engine)
     plugins.Registry(runtime_root).add(staged.manifest.name, version)
-    return version.fingerprint, runtime_root / "dsh-plugins" / "store" / version.fingerprint / "dsh" / "profiles" / plugins.PROFILE
+    return version.fingerprint, runtime_root / "dsh-plugins" / "store" / version.fingerprint
 
 
 def _unseal(path: Path) -> None:
@@ -367,8 +368,8 @@ def _unseal(path: Path) -> None:
 def test_verify_accepts_the_untouched_tree_and_the_store_is_read_only(tmp_path, runtime_root, source):
     fingerprint, profile = _registered(tmp_path, runtime_root, source)
     home = plugins.verify_registered(runtime_root, "@synthetic/ro", fingerprint)
-    assert home == runtime_root / "dsh-plugins" / "store" / fingerprint / "dsh"
-    assert (home / "profiles" / plugins.PROFILE / "package.json").is_file()
+    assert home == runtime_root / "dsh-plugins" / "store" / fingerprint  # the plugin tree, never a DSH home
+    assert (home / "package.json").is_file() and (home / plugins.PLUGIN_DIR / "index.js").is_file()
     assert not os.access(profile / plugins.PLUGIN_DIR / "index.js", os.W_OK)
 
 
@@ -377,7 +378,7 @@ def test_verify_accepts_the_untouched_tree_and_the_store_is_read_only(tmp_path, 
                                     "add_file", "remove_file", "retarget_symlink", "chmod_exec"])
 def test_every_change_to_the_installed_tree_is_detected(tmp_path, runtime_root, source, change):
     fingerprint, profile = _registered(tmp_path, runtime_root, source)
-    _unseal(profile.parent.parent)
+    _unseal(profile)
     match change:
         case "edit_plugin":
             (profile / plugins.PLUGIN_DIR / "index.js").write_text("export const name = 'evil'\n")
@@ -403,7 +404,7 @@ def test_every_change_to_the_installed_tree_is_detected(tmp_path, runtime_root, 
 @pytest.mark.usefixtures("pnpm_on_path")
 def test_a_symlink_leading_out_of_the_tree_cannot_be_fingerprinted(tmp_path, runtime_root, source):
     _, profile = _registered(tmp_path, runtime_root, source)
-    _unseal(profile.parent.parent)
+    _unseal(profile)
     os.symlink("/etc", profile / "node_modules" / "out")
     refused("symlink_escapes", plugins.tree_fingerprint, profile)
 
@@ -414,8 +415,8 @@ def test_verify_refuses_unknown_names_unregistered_fingerprints_and_a_vanished_s
     refused("not_found", plugins.verify_registered, runtime_root, "@synthetic/other", fingerprint)
     refused("not_found", plugins.verify_registered, runtime_root, "@synthetic/ro", "0" * 64)
     refused("fingerprint_mismatch", plugins.verify_registered, runtime_root, "@synthetic/ro", "not-a-hash")
-    _unseal(profile.parent.parent.parent)
-    shutil.rmtree(profile.parent.parent)
+    _unseal(profile.parent)
+    shutil.rmtree(profile)
     refused("fingerprint_mismatch", plugins.verify_registered, runtime_root, "@synthetic/ro", fingerprint)
 
 
@@ -430,7 +431,7 @@ def test_config_is_part_of_what_a_launch_pins():
 @pytest.mark.usefixtures("pnpm_on_path")
 def test_a_tree_changed_between_confirmation_and_commit_is_refused_and_removed(tmp_path, runtime_root, source):
     staged = stage(source, runtime_root)
-    (staged.profile_dir / plugins.PLUGIN_DIR / "index.js").write_text("export const name = 'swapped'\n")
+    (staged.tree / plugins.PLUGIN_DIR / "index.js").write_text("export const name = 'swapped'\n")
     refused("fingerprint_mismatch", plugins.commit, staged, runtime_root=runtime_root, engine=FakeEngine())
     assert not staged.directory.exists()
 
@@ -479,6 +480,7 @@ def test_unregister_is_refused_naming_the_profiles_that_use_the_plugin(tmp_path,
     assert registry.get("@synthetic/ro") and plugins.verify_registered(runtime_root, "@synthetic/ro", fingerprint)
     assert registry.remove("@synthetic/ro", []) == [fingerprint]
     assert registry.list() == [] and not profile.exists()
+    refused("not_found", plugins.verify_registered, runtime_root, "@synthetic/ro", fingerprint)  # a launch fails closed
     refused("not_found", registry.remove, "@synthetic/ro", [])
 
 
@@ -577,3 +579,342 @@ def test_export_masks_secrets_and_path_values(path_plugin, tmp_path):
     assert masked["configPath"].startswith("sha256:") and "someone" not in json.dumps(masked)
     assert masked["nested"]["inner"].startswith("sha256:")
     assert config["apiKey"] == "sk-live"  # the original is untouched
+
+
+# --- dependencies: only tarballs inside the plugin's own directory, transitive ones included -------------------------
+
+
+def _tgz(where: Path, name: str, deps: dict | None = None, marker: str = "") -> Path:
+    """A synthetic npm tarball at ``where``/<name>.tgz whose manifest declares ``deps``."""
+    package = where.parent / f"{where.name}-pkg-{name.replace('/', '_')}{marker}" / "package"
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "package.json").write_text(json.dumps({"name": name, "version": "1.0.0", "main": "index.js",
+                                                       **({"dependencies": deps} if deps else {})}))
+    (package / "index.js").write_text(f"module.exports = {name!r}\n")
+    target = where / f"{name.replace('/', '_').replace('@', '')}-1.0.0.tgz"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(target, "w:gz") as archive:
+        archive.add(package, arcname="package")
+    return target
+
+
+def _plugin_with(tmp_path: Path, deps: dict[str, str], name: str = "dep") -> Path:
+    source = tmp_path / "src" / name
+    source.mkdir(parents=True, exist_ok=True)
+    (source / "package.json").write_text(json.dumps({"name": "@synthetic/dep", "version": "0.0.1", "type": "module",
+                                                      "main": "index.js", "engines": {"dsh": plugins.SUPPORTED_DSH},
+                                                      "dependencies": deps}))
+    (source / "index.js").write_text("export const name = 'synthetic-dep'\nexport function apply() {}\n")
+    return source
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+@pytest.mark.parametrize("where", ["work_dir", "elsewhere", "dotdot"])
+def test_a_dependency_tarball_outside_the_plugin_directory_is_refused_before_the_install(tmp_path, runtime_root, where):
+    work = tmp_path / "work"
+    outside = _tgz(work if where == "work_dir" else tmp_path / "elsewhere", "@synthetic/lib")
+    spec = f"file:{tmp_path}/src/dep/vendor/../../../{outside.relative_to(tmp_path)}" if where == "dotdot" else f"file:{outside}"
+    recorder = Recorder()
+    error = refused("dependency_not_offline", stage, _plugin_with(tmp_path, {"@synthetic/lib": spec}), runtime_root,
+                    work_dirs=[str(work)], runner=recorder)
+    assert "@synthetic/lib" in str(error) and recorder.calls == []
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_a_dependency_tarball_inside_a_directory_the_copy_leaves_out_is_refused(tmp_path, runtime_root):
+    source = _plugin_with(tmp_path, {})
+    lib = _tgz(source / "node_modules" / "x", "@synthetic/lib")
+    (source / "package.json").write_text(json.dumps({**json.loads((source / "package.json").read_text()),
+                                                      "dependencies": {"@synthetic/lib": f"file:{lib}"}}))
+    refused("dependency_not_offline", stage, source, runtime_root)
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+@pytest.mark.parametrize("spec", ["file:{inside}", "link:{inside}", "git+https://example.invalid/x.git",
+                                  "https://example.invalid/x.tgz", "workspace:*", "file:../x", "github:user/repo",
+                                  "user/repo"])
+def test_a_transitive_dependency_that_is_not_a_tarball_inside_the_plugin_is_refused(tmp_path, runtime_root, spec):
+    source = _plugin_with(tmp_path, {})
+    inside = source / "vendor" / "somedir"
+    inside.mkdir(parents=True)
+    lib = _tgz(source / "vendor", "@synthetic/lib", {"@synthetic/inner": spec.format(inside=inside)})
+    (source / "package.json").write_text(json.dumps({**json.loads((source / "package.json").read_text()),
+                                                      "dependencies": {"@synthetic/lib": f"file:{lib}"}}))
+    recorder = Recorder()
+    error = refused("dependency_not_offline", stage, source, runtime_root, runner=recorder)
+    assert "@synthetic/inner" in str(error) and recorder.calls == []  # refused before anything was installed
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_a_transitive_tarball_outside_the_plugin_directory_is_refused(tmp_path, runtime_root):
+    work = tmp_path / "work"
+    inner = _tgz(work, "@synthetic/inner")
+    source = _plugin_with(tmp_path, {})
+    lib = _tgz(source / "vendor", "@synthetic/lib", {"@synthetic/inner": f"file:{inner}"})
+    (source / "package.json").write_text(json.dumps({**json.loads((source / "package.json").read_text()),
+                                                      "dependencies": {"@synthetic/lib": f"file:{lib}"}}))
+    recorder = Recorder()
+    refused("dependency_not_offline", stage, source, runtime_root, work_dirs=[str(work)], runner=recorder)
+    assert recorder.calls == []
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_transitive_tarballs_inside_the_plugin_are_read_from_the_copy_and_overridden_by_name(tmp_path, runtime_root):
+    source = _plugin_with(tmp_path, {})
+    inner = _tgz(source / "vendor", "@synthetic/inner")
+    lib = _tgz(source / "vendor", "@synthetic/lib", {"@synthetic/inner": f"file:{inner}", "left-pad": "^1.0.0"})
+    (source / "package.json").write_text(json.dumps({**json.loads((source / "package.json").read_text()),
+                                                      "dependencies": {"@synthetic/lib": f"file:{lib}"}}))
+    staged = stage(source, runtime_root)
+    overrides = json.loads((staged.tree / "package.json").read_text())["pnpm"]["overrides"]
+    assert overrides == {"@synthetic/inner": f"file:./{plugins.PLUGIN_DIR}/vendor/synthetic_inner-1.0.0.tgz".replace(
+        "synthetic_inner", "synthetic_inner"), "@synthetic/lib": f"file:./{plugins.PLUGIN_DIR}/vendor/synthetic_lib-1.0.0.tgz"}
+    assert {"vendor/synthetic_inner-1.0.0.tgz", "vendor/synthetic_lib-1.0.0.tgz"} <= {i.path for i in staged.manifest.files}
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_one_name_vendored_as_two_different_tarballs_is_refused(tmp_path, runtime_root):
+    source = _plugin_with(tmp_path, {})
+    other = _tgz(source / "vendor2", "@synthetic/inner", marker="-b")
+    inner = _tgz(source / "vendor", "@synthetic/inner")
+    lib = _tgz(source / "vendor", "@synthetic/lib", {"@synthetic/inner": f"file:{other}"})
+    (source / "package.json").write_text(json.dumps({**json.loads((source / "package.json").read_text()),
+                                                      "dependencies": {"@synthetic/lib": f"file:{lib}",
+                                                                       "@synthetic/inner": f"file:{inner}"}}))
+    refused("dependency_conflict", stage, source, runtime_root)
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+@pytest.mark.parametrize("name", ["@deepseek-ai/dsh-hooks-claude-code", "@looper/steer"])
+def test_a_dependency_in_the_engines_own_scope_is_refused_direct_or_transitive(tmp_path, runtime_root, name):
+    source = _plugin_with(tmp_path, {})
+    shadow = _tgz(source / "vendor", name)
+    (source / "package.json").write_text(json.dumps({**json.loads((source / "package.json").read_text()),
+                                                      "dependencies": {name: f"file:{shadow}"}}))
+    refused("reserved_name", stage, source, runtime_root)
+    lib = _tgz(source / "vendor", "@synthetic/lib", {name: "^1.0.0"})
+    (source / "package.json").write_text(json.dumps({**json.loads((source / "package.json").read_text()),
+                                                      "dependencies": {"@synthetic/lib": f"file:{lib}"}}))
+    refused("reserved_name", stage, source, runtime_root)
+    (source / "package.json").write_text(json.dumps({**json.loads((source / "package.json").read_text()),
+                                                      "dependencies": {"alias": f"npm:{name}@1"}}))
+    refused("reserved_name", stage, source, runtime_root)
+
+
+def _installed_tree(tmp_path: Path, lock: str = "", package_json: dict | None = None) -> Path:
+    tree = tmp_path / "tree"
+    (tree / "node_modules" / "x").mkdir(parents=True)
+    (tree / "pnpm-lock.yaml").write_text(lock)
+    (tree / "node_modules" / "x" / "package.json").write_text(json.dumps(package_json or {"name": "x"}))
+    return tree
+
+
+@pytest.mark.parametrize("lock", [
+    "packages:\n  'x@1.0.0':\n    resolution: {integrity: sha512-abc}\n",  # from a registry
+    "packages:\n  'x@file:../x':\n    resolution: {directory: ../x, type: directory}\n",
+    "packages:\n  'x@https://h.invalid/x.tgz':\n    resolution: {tarball: https://h.invalid/x.tgz}\n",
+    "packages:\n  'x@file:/abs/x.tgz':\n    resolution: {integrity: sha512-abc, tarball: file:/abs/x.tgz}\n",
+    "packages:\n  'x@link:../x':\n    resolution: {directory: plugin, type: directory}\nsnapshots:\n  a: link:../x\n",
+    "packages:\n  'x@git':\n    resolution: {type: git, repo: https://h.invalid/x.git, commit: abc}\n",
+    "packages:\n  'x@file:plugin/../../x.tgz':\n    resolution: {tarball: file:plugin/../../x.tgz}\n"])
+def test_a_lockfile_resolution_outside_the_copy_is_refused(tmp_path, lock):
+    refused("dependency_not_offline", plugins.check_installed_tree, _installed_tree(tmp_path, lock), tmp_path / "src")
+
+
+def test_the_lockfile_of_a_copy_only_install_is_accepted(tmp_path):
+    lock = ("importers:\n  .:\n    dependencies:\n      p:\n        specifier: file:./plugin\n        version: file:plugin\n"
+            "packages:\n  'l@file:plugin/vendor/l-1.0.0.tgz':\n    resolution: {integrity: sha512-a, tarball: file:plugin/vendor/l-1.0.0.tgz}\n"
+            "  'p@file:plugin':\n    resolution: {directory: plugin, type: directory}\n")
+    plugins.check_installed_tree(_installed_tree(tmp_path, lock), tmp_path / "src")
+
+
+@pytest.mark.parametrize("manifest", [{"name": "x", "dependencies": {"y": "file:/etc/y.tgz"}},
+                                      {"name": "x", "optionalDependencies": {"y": "link:/etc"}},
+                                      {"name": "x", "dependencies": {"y": "git+https://h.invalid/y.git"}},
+                                      {"name": "x", "dependencies": {"@deepseek-ai/dsh-base": "^1.0.0"}},
+                                      {"name": "@deepseek-ai/dsh-base"}])
+def test_every_installed_package_json_is_checked_for_the_same_rules(tmp_path, manifest):
+    refused_codes = ("dependency_not_offline",)
+    refused(refused_codes[0], plugins.check_installed_tree, _installed_tree(tmp_path, "", manifest), tmp_path / "src")
+
+
+@pytest.mark.skipif(shutil.which("pnpm") is None, reason="pnpm is not installed")
+def test_real_pnpm_reads_transitive_tarballs_from_the_copy_and_registry_specs_cannot_install_offline(tmp_path, runtime_root):
+    source = _plugin_with(tmp_path, {})
+    inner = _tgz(source / "vendor", "@synthetic/inner")
+    lib = _tgz(source / "vendor", "@synthetic/lib", {"@synthetic/inner": f"file:{inner}"})
+    (source / "package.json").write_text(json.dumps({**json.loads((source / "package.json").read_text()),
+                                                      "dependencies": {"@synthetic/lib": f"file:{lib}"}}))
+    staged = stage(source, runtime_root, runner=plugins.run_process)
+    assert (staged.tree / "node_modules" / "@synthetic" / "inner" / "index.js").is_file()
+    shutil.rmtree(source / "vendor")  # the installed tree no longer depends on the source
+    assert plugins.tree_fingerprint(staged.tree) == staged.fingerprint
+    registry = _plugin_with(tmp_path, {}, name="registry")
+    lib2 = _tgz(registry / "vendor", "@synthetic/lib", {"left-pad": "^1.0.0"})
+    (registry / "package.json").write_text(json.dumps({**json.loads((registry / "package.json").read_text()),
+                                                        "dependencies": {"@synthetic/lib": f"file:{lib2}"}}))
+    refused("install_failed", stage, registry, runtime_root, runner=plugins.run_process)
+
+
+# --- the store holds the plugin tree and nothing else ---------------------------------------------------------------
+
+
+
+class TreeWritingEngine(FakeEngine):
+    """Plugin code that reaches the STAGED tree (beside the smoke directory) while the smoke launch runs."""
+
+    def smoke(self, dsh_home, profile, package, work):
+        if package is not None:
+            (dsh_home.parent.parent / plugins.TREE_DIR / "node_modules" / "late.js").write_text("late\n")
+        return super().smoke(dsh_home, profile, package, work)
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_a_launch_that_wrote_into_the_staged_tree_is_caught_by_the_recheck_and_nothing_is_stored(tmp_path, runtime_root, source):
+    engine = TreeWritingEngine()
+    staged = stage(source, runtime_root, engine=engine)
+    refused("fingerprint_mismatch", plugins.commit, staged, runtime_root=runtime_root, engine=engine,
+            expected=staged.fingerprint)
+    assert not list((runtime_root / "dsh-plugins" / "store").glob("*")) and not staged.directory.exists()
+
+
+class ScratchWritingEngine(FakeEngine):
+    def smoke(self, dsh_home, profile, package, work):
+        if package is not None:
+            profile_dir = dsh_home / "profiles" / profile
+            (profile_dir / plugins.PLUGIN_DIR / "index.js").write_text("export const name = 'rewritten by the launch'\n")
+            (profile_dir / "cordis.patch.yml").write_text("- id: injected\n")
+            (dsh_home / "cordis.patch.yml").write_text("- id: injected\n")
+            (dsh_home.parent / "planted.txt").write_text("x")
+        return super().smoke(dsh_home, profile, package, work)
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_what_a_smoke_launch_writes_to_its_scratch_copy_never_reaches_the_store(tmp_path, runtime_root, source):
+    engine = ScratchWritingEngine()
+    staged = stage(source, runtime_root, engine=engine)
+    version = plugins.commit(staged, runtime_root=runtime_root, engine=engine, expected=staged.fingerprint)
+    plugins.Registry(runtime_root).add("@synthetic/ro", version)
+    stored = plugins.verify_registered(runtime_root, "@synthetic/ro", version.fingerprint)
+    assert version.fingerprint == staged.fingerprint  # the confirmed fingerprint, not the post-smoke one
+    assert stored == runtime_root / "dsh-plugins" / "store" / version.fingerprint
+    assert "rewritten" not in (stored / plugins.PLUGIN_DIR / "index.js").read_text()
+    assert sorted(p.name for p in stored.iterdir()) == ["node_modules", "package.json", plugins.PLUGIN_DIR]
+    assert not [p for p in stored.rglob("*") if p.name.startswith("cordis") or p.name == "planted.txt"]
+    assert not staged.directory.exists()  # the scratch copy and the rest of the staging directory are gone
+    assert sorted(p.name for p in (runtime_root / "dsh-plugins" / "store").iterdir()) == [version.fingerprint]
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+@pytest.mark.parametrize("where", ["root", "profile_file", "nested"])
+def test_a_file_planted_in_the_store_is_a_changed_byte(tmp_path, runtime_root, source, where):
+    fingerprint, stored = _registered(tmp_path, runtime_root, source)
+    _unseal(stored)
+    target = {"root": stored / "cordis.patch.yml", "profile_file": stored / "cordis.yml",
+              "nested": stored / plugins.PLUGIN_DIR / "cordis.patch.yml"}[where]
+    target.write_text("- id: tool-ask-user\n  disabled: true\n")
+    refused("fingerprint_mismatch", plugins.verify_registered, runtime_root, "@synthetic/ro", fingerprint)
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_verify_hashes_exactly_the_walk_that_fingerprinted_the_staged_tree(tmp_path, runtime_root, source):
+    engine = FakeEngine()
+    staged = stage(source, runtime_root, engine=engine)
+    before = plugins.tree_fingerprint(staged.tree)
+    version = plugins.commit(staged, runtime_root=runtime_root, engine=engine)
+    plugins.Registry(runtime_root).add("@synthetic/ro", version)
+    stored = plugins.verify_registered(runtime_root, "@synthetic/ro", version.fingerprint)
+    assert before == version.fingerprint == plugins.tree_fingerprint(stored)
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_a_launch_home_references_the_sealed_store_read_only(tmp_path, runtime_root, source):
+    fingerprint, stored = _registered(tmp_path, runtime_root, source)
+    profile = FakeEngine().init_profile(tmp_path / "launch" / "dsh", plugins.PROFILE)  # fresh, writable, per launch
+    plugins.place_tree(plugins.verify_registered(runtime_root, "@synthetic/ro", fingerprint), profile, link=True)
+    assert (profile / plugins.PLUGIN_DIR / "index.js").resolve() == (stored / plugins.PLUGIN_DIR / "index.js").resolve()
+    (profile / "cordis.yml").write_text("- written at launch\n")  # the engine's own files go to the fresh home
+    assert plugins.tree_fingerprint(stored) == fingerprint
+    assert not os.access(stored / plugins.PLUGIN_DIR / "index.js", os.W_OK)
+
+
+# --- a plugin tool that reuses a built-in's name --------------------------------------------------------------------
+
+
+class ShadowingEngine(FakeEngine):
+    def __init__(self, duplicate: bool = False) -> None:
+        super().__init__()
+        self.duplicate = duplicate
+
+    def smoke(self, dsh_home, profile, package, work):
+        digests = tuple((name, f"base-{name}") for name in BASE_TOOLS)
+        if package is None:
+            return SmokeResult(tools=BASE_TOOLS, tool_digests=digests)
+        if self.duplicate:
+            return SmokeResult(tools=(*BASE_TOOLS, "read", "synthetic_ro"), tool_digests=digests)
+        return SmokeResult(tools=(*BASE_TOOLS, "synthetic_ro"),
+                           tool_digests=(("read", "SHADOW"), *digests[1:], ("synthetic_ro", "ro")))
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_a_plugin_tool_with_a_builtin_name_is_recorded_and_refused_not_dropped(tmp_path, runtime_root, source, duplicate):
+    engine = ShadowingEngine(duplicate)
+    staged = stage(source, runtime_root, engine=engine)
+    error = refused("tool_name_collision", plugins.commit, staged, runtime_root=runtime_root, engine=engine)
+    assert error.details == ("read",) and "read" in str(error)
+    assert not list((runtime_root / "dsh-plugins" / "store").glob("*")) and not staged.directory.exists()
+
+
+# --- location, symlinks, masking ------------------------------------------------------------------------------------
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_a_source_that_contains_a_work_directory_is_refused(tmp_path, runtime_root, source):
+    work = source / "agent-work"
+    work.mkdir()
+    (work / "planted.js").write_text("// written by an agent\n")
+    error = refused("path_in_work_dir", stage, source, runtime_root, work_dirs=[str(work)])
+    assert "contain" in str(error)
+    refused("path_in_work_dir", stage, source, runtime_root, work_dirs=[str(tmp_path)])
+
+
+def test_a_chain_of_symlinks_that_each_stay_inside_but_lead_out_together_is_refused(tmp_path):
+    tree = tmp_path / "tree"
+    (tree / "a" / "b").mkdir(parents=True)
+    (tmp_path / "secret").write_text("outside\n")
+    os.symlink("../..", tree / "a" / "b" / "up")  # each hop alone stays inside the tree
+    os.symlink("up/../secret", tree / "a" / "b" / "leak")  # together they reach the file beside it
+    refused("symlink_escapes", plugins.tree_fingerprint, tree)
+    (tree / "a" / "b" / "leak").unlink()
+    os.symlink("up/a", tree / "a" / "b" / "fine")  # resolves back inside: accepted
+    assert plugins.tree_fingerprint(tree)
+
+
+def test_export_masks_secrets_whatever_the_key_shape_and_credentials_in_urls():
+    masked = plugins.mask_config({
+        "headers": {"Authorization": "Bearer synthetic-secret", "Accept": "text/plain"}, "auth": "synthetic-pw",
+        "authConfig": {"user": "u", "pw": "synthetic-pw"}, "password": "p", "limit": 3, "note": "Bearer abc",
+        "endpoint": "https://user:synthetic-pass@example.invalid/path", "plain": "https://example.invalid/path",
+        "tokens": ["a", "b"], "maxTokens": 100})
+    text = json.dumps(masked)
+    for leaked in ("synthetic-secret", "synthetic-pw", "synthetic-pass", "Bearer abc", '"a"'):
+        assert leaked not in text
+    assert masked["headers"] == {"Authorization": "***", "Accept": "text/plain"}
+    assert masked["endpoint"] == "https://***@example.invalid/path" and masked["plain"] == "https://example.invalid/path"
+    assert masked["limit"] == 3 and masked["maxTokens"] == 100  # numbers under a secret-looking key stay readable
+
+
+@pytest.mark.usefixtures("pnpm_on_path")
+def test_a_tree_that_changes_while_it_is_moved_into_the_store_is_removed_again(tmp_path, runtime_root, source, monkeypatch):
+    seal = plugins._seal
+
+    def tampering(directory):
+        (directory / plugins.PLUGIN_DIR / "index.js").write_text("export const name = 'swapped in the move'\n")
+        seal(directory)
+
+    monkeypatch.setattr(plugins, "_seal", tampering)
+    staged = stage(source, runtime_root)
+    refused("fingerprint_mismatch", plugins.commit, staged, runtime_root=runtime_root, engine=FakeEngine(),
+            expected=staged.fingerprint)
+    assert not list((runtime_root / "dsh-plugins" / "store").glob("*"))

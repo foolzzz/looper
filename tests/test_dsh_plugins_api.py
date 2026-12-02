@@ -131,7 +131,7 @@ def test_register_answers_with_the_files_the_fingerprint_and_the_warnings_and_re
             assert "插件工具不受 DSH 沙箱约束，在进程内以操作者身份执行。" in text
             assert "在准入网关上线之前，插件还能读到这个 Profile 的模型 API key。" in text
             assert "index.js" in text and "package.json" in text and "sha256" in text
-            fingerprint = text.split("指纹（整棵已安装目录的 sha256）：")[1].splitlines()[0]
+            fingerprint = text.split("指纹（整棵已安装插件目录的 sha256）：")[1].splitlines()[0]
             assert len(fingerprint) == 64
             assert world.engine.smokes == []  # no plugin code ran before the operator agreed
             assert (await call(server, "list", {}))[1]["result"]["plugins"] == []
@@ -184,7 +184,7 @@ def test_a_tree_changed_after_it_was_shown_is_refused_at_confirmation(tmp_path, 
             server._client_ops = ClientOps(SimpleNamespace())
             pending = await register(server, world)
             (staging,) = list((tmp_path / "dsh-plugins" / "staging").iterdir())
-            (staging / "dsh" / "profiles" / plugins.PROFILE / plugins.PLUGIN_DIR / "index.js").write_text("// swapped\n")
+            (staging / plugins.TREE_DIR / plugins.PLUGIN_DIR / "index.js").write_text("// swapped\n")
             status, done = await confirm(server, pending)
             assert status == 409 and done["error"]["details"] == {"reason": "fingerprint_mismatch"}
             assert (await call(server, "list", {}))[1]["result"]["plugins"] == []
@@ -271,5 +271,28 @@ def test_select_rolls_back_to_the_previous_version(tmp_path, world):
 
 
 def test_the_profile_reference_default_names_no_one_until_the_profile_field_exists():
+    # Fails on purpose when the Profile field lands and replaces the query: rewrite it with the real query then.
+    assert domain.profile_references is domain.no_profile_references
     assert asyncio.run(domain.no_profile_references("@synthetic/ro")) == []
     assert Path(domain.__file__).name == "dsh_plugins.py"
+
+
+def test_unregister_while_the_reference_query_is_empty_leaves_a_launch_failing_closed(tmp_path, world, monkeypatch):
+    """No Profile field can reference a plugin yet, so the default query is empty and an unregister goes through. A
+    launch still verifies the version first and refuses a deleted one. The field's change replaces the default query
+    (this test then names the real one) and keeps the second half."""
+    monkeypatch.setattr(domain, "profile_references", domain.no_profile_references)  # the default, not the world's
+
+    async def check():
+        async with operator_server(tmp_path) as server:
+            server._client_ops = ClientOps(SimpleNamespace())
+            fingerprint = (await confirm(server, await register(server, world)))[1]["result"]["version"]["fingerprint"]
+            root = Path(server._runtime_root)
+            assert plugins.verify_registered(root, "@synthetic/ro", fingerprint)
+            status, done = await confirm(server, (await call(server, "unregister", {"name": "@synthetic/ro"}))[1])
+            assert status == 200 and done["result"]["removed_versions"] == 1
+            with pytest.raises(plugins.PluginError) as caught:
+                plugins.verify_registered(root, "@synthetic/ro", fingerprint)
+            assert caught.value.code == "not_found"
+
+    asyncio.run(check())
