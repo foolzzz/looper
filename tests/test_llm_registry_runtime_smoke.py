@@ -314,6 +314,12 @@ def test_migrated_dashboard_screenshot(migrated, tmp_path, monkeypatch, staged_d
             browser = driver.chromium.launch(executable_path=str(executable), headless=True)
             try:
                 page = browser.new_page(viewport={"width": 1440, "height": 1000})
+                from tests.dashboard_sign_in import sign_in_playwright
+                sign_in_playwright(page, running.api.base_url, running.api.token)
+                # The link lands on `/`. A goto that only adds a hash then stays on
+                # this document, so it has no response. Step to another document on
+                # this server first; the goto below loads `/` and sends the cookie.
+                page.goto(running.api.base_url + "/index.html", wait_until="domcontentloaded", timeout=15000)
                 response = page.goto(running.api.base_url + "/#settings/profiles", wait_until="domcontentloaded", timeout=15000)
                 assert response is not None and response.status == 200
                 assert response.text() == (staged_dashboard_dir / "index.html").read_text()
