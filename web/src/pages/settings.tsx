@@ -55,8 +55,8 @@ const DESCRIPTIONS: Record<Exclude<SettingsPageId, "roles">, React.ReactNode> = 
   scheduler:
     "System-wide limits of schedules: how close two fires may be, and the run timeout of schedules that follow the default.",
   vault:
-    "A local folder of Markdown notes, such as an Obsidian vault. The agents of projects that turn it on read every " +
-    "note and write only in its writable folders; each write is a git commit in the vault.",
+    "A local folder of Markdown notes, such as an Obsidian vault, or an obs-srv server holding one. The agents of projects that turn it on read every " +
+    "note and write only in its writable folders; each write is a git commit in the vault (obs-srv makes its own).",
   recording: "Capture model requests and responses for analysis. Recording is on by default.",
   gateway: "Let Anthropic clients on this machine use your OpenAI Chat Completions models through local aliases.",
   transfer:

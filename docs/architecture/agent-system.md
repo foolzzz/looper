@@ -627,6 +627,69 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   its retry even if the switch has since been turned off. Off, prompt/system text, tools, command and process
   signature retain their main-baseline bytes, and later messages remain separate turns. Dashboard controls and
   config-transfer support are not part of this change; operator API/CLI configuration is available now.
+- **The default Manager's shell sandbox** (`manager_shell_sandbox.py`, `manager.shell_sandbox.enabled`, default
+  off): an optional sandbox for the default Manager's shell, set by the operator-only operations
+  `manager_shell_sandbox.get/update` (`enabled`; `allowed_domains`, default `["*"]`; null restores a default). It
+  covers the default Manager's own session on Claude Code. Its other chats' sessions have no shell; other Managers,
+  Workers and Planners are unchanged. A Profile on another runtime is refused while it is on (`runtime_unsupported`).
+  The boundary and its readback are the task Manager direct session's (`task_manager_sandbox.ShellSandbox`,
+  `task_manager_readback.compare_shell`), with these values:
+  - sandbox on, `failIfUnavailable`, no unsandboxed commands, no local binding, no excluded commands, no extra
+    writable path;
+  - `denyRead`: `read_deny_paths()` and where `loopercli` looks for its client file (`loopercli.client_file`);
+  - `deniedDomains`: the published server port under every spelling of this machine and the bound host; a denied
+    domain wins over an allowed one, `*` included. Direct loopback connections are blocked by the sandbox, so other
+    local services are reachable only through its proxy;
+  - `--setting-sources ""` (project hooks and settings do not load; the outbound review's hook in `--settings` still
+    runs, which `disableAllHooks` would have turned off). Looper reads `CLAUDE.md`, `CLAUDE.local.md` and
+    `AGENTS.md` at the root of the working directory into the system prompt, fenced as untrusted;
+  - `--permission-mode acceptEdits --permission-prompts none` with sandboxed Bash allowed; allow rules for `Read`,
+    `Skill`, `WebFetch`, `WebSearch` and the launch's MCP servers; deny rules for reading and editing the protected
+    paths, and for editing `.claude/**` in the working directory, shell start-up files and Claude Code's settings;
+  - **The boundary is a precondition, enforced in code** (`manager_shell_sandbox.isolation_problem`): a turn runs
+    sandboxed only when the Manager's working directory is isolated. It must not be, nor hold, anything the running
+    service loads or serves from disk (`service_roots()`: the checkout above the Looper package, the package, the
+    interpreter's environment prefix and the static directory the server serves, each as a real path), nor be or hold
+    the runtime root, and it must have no `.git` and no `.venv` of its own. Otherwise the turn is refused with
+    `work_dir_not_isolated` and the failed condition (`inside_service`, `inside_runtime_root`, `has_git`,
+    `has_venv`); there is no fallback to a deny list. `manager_shell_sandbox.get` also returns
+    `work_dir_isolated` and, when it is false, `work_dir_problem`. With the precondition holding, the writable
+    scope is the working directory, and the only things denied inside it are what each runtime loads by itself as
+    instructions or configuration, the closed table `task_manager_sandbox.AUTO_LOAD_TABLE` (one row per runtime
+    adapter; names at the root and, for every row, in subdirectories):
+    Claude Code `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, `.claude/`; Codex `AGENTS.override.md`,
+    `AGENTS.md`, `CLAUDE.md`, `.codex/`; omp `AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `.omp/`; Grok `Agents.md`,
+    `Claude.md`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENT.md`, `AGENTS.md`, `.mcp.json`, `.grok/`; Cursor Agent
+    `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, `.mcp.json`, `.cursor/`; pi `AGENTS.md`, `CLAUDE.md`, `.pi/`; dsh
+    `AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `.dsh/`; coco `AGENTS.md`, `CLAUDE.md`, `.coco/`; acp `AGENTS.md`,
+    `CLAUDE.md` (the rows for pi, dsh, coco and acp follow the common convention and are not verified against a CLI).
+    A later start of any of these runtimes without this sandbox in that directory therefore loads only what the
+    operator wrote;
+  - second layer, defence in depth and not a complete list: writes also refused to the Write/Edit tools and to
+    sandboxed commands for the running service's environment (`sys.prefix`) and Looper package directory, resolved
+    from the running interpreter, and for the `.git` parts and shared write roots the direct session also pins
+    (`git_deny_write`, `shared_write_roots`) of the working directory's repository and of the checkout the service
+    runs from. These only matter if the precondition were not enforced; they do not make a non-isolated directory
+    safe, and nothing may be added to them: a new kind of writable thing the service loads is covered by the
+    precondition, not by a longer list. Because the precondition holds, a sandboxed `git commit` in the service
+    checkout and the upgrade's use of a working-tree `uv.lock` there cannot happen from the sandbox. Moving the
+    Manager's working directory out of the checkout ships first; the switch is turned on only after that;
+  - other local CLIs' login material in the home directory is readable by a sandboxed command unless it is on the
+    read deny list; whether to list more of it is a pending operator choice and this switch does not decide it.
+
+  Before every user turn Looper reads the effective settings, sandbox, permission rules and hooks back (and the
+  permission mode at a launch or resume). A mismatch, an unanswered request, a launch that cannot be built or a
+  machine that cannot run the sandbox refuses the turn: the process is killed, the message is not written, the reply
+  names the failed check and a typed reason (`manager_shell_sandbox.RefusalReason`: `sandbox_unavailable`,
+  `launch_not_built`, `settings_mismatch`, `readback_unanswered`, `runtime_unsupported`, `work_dir_not_isolated`), the turn's record and the chat's status line start
+  with `shell_sandbox/<reason>`, and the log has the detail. There is no unsandboxed fallback. A change takes effect from the next message; turns the CLI starts on its
+  own between messages run in the process as it was started. Verified on macOS only, by the opt-in
+  `tests/test_manager_shell_sandbox_probe.py`. The sandbox covers Bash and its children: file tools are held by the
+  permission rules, and MCP servers, hooks and web tools run outside it. Off, command lines, settings, prompts and
+  behaviour are unchanged. With it on, commands that write a temporary file (`mktemp`, `/tmp`), write a cache in the
+  home directory, connect to the service port directly, or are compound (`git -c … commit`, `$(…)`) fail or are
+  refused as needing approval; read-only git, version checks, Python, pipes, HTTPS to an allowed host, writes inside
+  the working directory and Looper's MCP tools work.
 - **Delivery guard** (`delivery_guard.py`, `delivery_guard_manager.py`, `manager.delivery_guard.enabled`, default off):
   the pure policy defines a user's delivery debt (`owed`, then `paid` on non-empty top-level text),
   exempts completion and autonomous turns, and permits at most two hidden follow-ups after a successful
@@ -673,7 +736,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   `knowledge_vault.profile_source`, relative to the configured vault root (default `关于我.md`). Settings →
   Knowledge vault exposes the path; `knowledge_vault.get/update` are operator-only, as are the source aliases
   `profile_source.get/update`. The aliases now take a relative file rather than an absolute directory; null
-  restores the default. The old `manager.profile.source` directory setting is no longer read. A replacement
+  restores the default. The old `manager.profile.source` directory setting is no longer read. With the obs-srv vault backend the note is read through obs-srv (see The knowledge vault). A replacement
   knowledge-vault update without `profile_source` restores `关于我.md`. Existing vault settings without the key
   remain valid even when that default note is absent. An explicitly saved source must be an existing regular
   `.md` file whose resolved path, including symlinks, stays inside the vault. Every compilation checks again;
@@ -4052,6 +4115,51 @@ The tools are Looper's MCP tools, the same on every runtime.
   directory removed, a folder turned into a link out of it) is `problem`, and
   every tool refuses with it. It is a local path, so the configuration export
   leaves it out; the project's `vault` goes with the project.
+- **The obs-srv backend** (optional; `backend` defaults to `files`, which is
+  everything above and unchanged, and is not stored). `backend: "obs-srv"` points
+  the same three tools at an [obs-srv](https://github.com/foolzzz/obs-srv)
+  service instead of a local directory. Its settings:
+  - `obs_srv_url` (http or https, no credentials);
+  - the bearer token, in exactly one of `obs_srv_token` (stored with Looper's
+    settings; write-only: accepted on update, never returned by the API or the
+    dashboard and never logged, the view shows only `token_configured`) or
+    `obs_srv_token_file` (an absolute path to a file holding it, read at each
+    call; its path is shown). Naming both is refused. An update that names
+    neither keeps the stored one; naming either replaces whichever was stored.
+    The Manager's settings action refuses `obs_srv_token` (a conversation is a
+    transcript): use the token file, or the dashboard or the API;
+  - `obs_srv_vault` (optional; 1 to 32 of lowercase letters, digits and `-`):
+    every request then carries the `Obs-Vault` header. Unset, no header is sent,
+    which works for a key bound to one vault. When obs-srv answers
+    `vault_required` (a key bound to several vaults and none named), the tool
+    error lists the candidate vaults and names `obs_srv_vault` as the setting
+    to fill.
+
+  To get a key: `obs-cli admin key add --user looper --name looper --vault
+  default` prints the token once; paste it into the dashboard's token field.
+
+  `path` and `worktree_root` are not accepted; `writable`, `rules_file`,
+  `manager_read` and `profile_source` keep their meaning, and `writable` is
+  Looper's own policy on top of obs-srv's spaces. Search maps to `/v1/search` (same `limit` 1 to 30; `words` is obs-srv's
+  matched terms, `matches` its total, `truncated` when there are more), read to
+  `/v1/read` (first 64 KiB, `sha256` of the whole file as obs-srv reports it) and
+  write to one `/v1/apply` `write` op (`expected_sha256` null is obs-srv's
+  `sha256: ""`, `reason` is the commit reason). obs-srv makes the commit, so
+  Looper runs no git, worktree or fast-forward for it. A 409 is `conflict`, 403
+  `forbidden`, 400 `invalid`, 404 `not_found`, 429 `rate_limited`; 401, other
+  statuses, network errors and the 15 s timeout are `unavailable` with a clear
+  message. Writes are never retried. Notes obs-srv marks untrusted, and
+  `inbox/`, are fenced like imported material. The operator profile works
+  through the backend: it is compiled from the `profile_source` note read over
+  `/v1/read` (at most 64 KiB, as for the tools), with the same compiler and
+  output as the `files` backend. Changing `profile_source` checks the note can
+  be read. Memory (the write path that stages candidates and commits them
+  through a local git worktree) and project `knowledge_dir` need a local
+  directory and still report that the vault does not use the `files` backend.
+  The dashboard form (Settings, Knowledge vault) has a Backend choice: Local
+  folder, or obs-srv server with URL, a password-type token field (shows only
+  whether one is configured; typing a new one replaces it), token file and
+  vault.
 - **Who gets the tools.** A task's Planner, Workers and Reviewers, when the
   task's project has `vault` on and the setting holds. The default Manager gets
   `looper_vault_search` and `looper_vault_read`, never a write, when the

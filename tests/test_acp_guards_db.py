@@ -276,7 +276,7 @@ def test_launch_refusals_record_reason_and_never_spawn(monkeypatch, tmp_path, re
     current = replace(snapshot, enabled=False) if reason == "disabled" else replace(
         snapshot, model="different-model") if reason == "pairing" else snapshot
     monkeypatch.setattr(settings, "read", AsyncMock(return_value=current))
-    monkeypatch.setattr(worker.vault, "load", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(worker.vault, "load_any", AsyncMock(return_value=(None, None)))
     if reason == "unavailable":
         monkeypatch.setattr(acp_policy, "_preflight", lambda _: False)
     spawn = AsyncMock(side_effect=AssertionError("a refused agent must not spawn"))

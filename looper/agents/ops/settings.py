@@ -386,16 +386,16 @@ async def _confirming(call: Call) -> str | None:
         return await _wait_confirming(call)
     if call.arguments["action"] == "knowledge_vault":
         await _vault_operator(call)
-        values = _vault_values(call.arguments)
+        values = _vault_values(call)
         try:
-            config = None if values == {"path": None} else vault.check_config(values)
+            config = None if values == {"path": None} else vault.check_config(await vault.with_stored_token(values))
         except ValueError as exc:
             raise OpError(ErrorCode.INVALID, str(exc)) from None
         before = await vault.settings_view()
         writable = before["writable"]
         before_folders = (", ".join(str(item) for item in writable) if isinstance(writable, (list, tuple))
                           else str(writable or "")) or "无"
-        after = {"path": str(config.path) if config else None,
+        after = {"path": (str(config.path) if config.path else f"obs-srv {config.obs_url}") if config else None,
                  "writable": list(config.writable) if config else [],
                  "rules_file": config.rules_file if config else None}
         manager_read = bool(config and config.manager_read)
@@ -622,10 +622,14 @@ def _values(arguments: Mapping[str, Any]) -> dict[str, Any]:
     return dict(values)
 
 
-def _vault_values(arguments: Mapping[str, Any]) -> dict[str, Any]:
-    values = arguments.get("knowledge_vault")
+def _vault_values(call: Call) -> dict[str, Any]:
+    values = call.arguments.get("knowledge_vault")
     if not isinstance(values, Mapping) or not values:
         raise OpError(ErrorCode.INVALID, "knowledge_vault: give a nonempty settings object ({\"path\": null} clears it)")
+    if values.get("obs_srv_token") and call.turn.channel != API_CHANNEL:
+        # A conversation's arguments reach the transcript: the token is set in the dashboard, or by a token file.
+        raise OpError(ErrorCode.INVALID, "obs_srv_token cannot be set from a conversation: use obs_srv_token_file, "
+                                         "or set the token in the dashboard's knowledge vault settings")
     return dict(values)
 
 
@@ -843,7 +847,7 @@ async def _settings(call: Call) -> dict[str, Any]:
         return await _wait_set(call)
     if action == "knowledge_vault":
         await _vault_operator(call)
-        return {"knowledge_vault": await answered(vault.update_settings(_vault_values(call.arguments)))}
+        return {"knowledge_vault": await answered(vault.update_settings(_vault_values(call)))}
     return await _set(call)
 
 
