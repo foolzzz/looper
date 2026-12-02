@@ -243,8 +243,9 @@ def test_migrated_service_manager_creates_dashboard_reads(migrated, tmp_path):
         # A second HTTP turn exercises resident session accounting.
         dialogs._ask(api, "smoke-continuation", "read back registry", timeout=30)
         rows = query(migrated, "SELECT * FROM llm_records WHERE agent_id = 'manager' AND task_id IS NULL ORDER BY id")
-        assert len(rows) == 2 and all(r["status"] == "completed" for r in rows)
-        assert rows[0]["session_id"] == rows[1]["session_id"]
+        # The dialog's two messages (the registration, then its confirmation) and this one.
+        assert len(rows) == 3 and all(r["status"] == "completed" for r in rows)
+        assert len({r["session_id"] for r in rows}) == 1
         for row in rows:
             metadata = json.loads(row["metadata"])
             assert metadata["llm_model"]["name"] == "opus"
@@ -265,7 +266,7 @@ def test_migrated_service_manager_creates_dashboard_reads(migrated, tmp_path):
             assert "opus" in metadata["command"]
         saved = query(migrated, "SELECT * FROM agent_sessions WHERE agent_id = 'manager'")[0]
         assert saved["session_id"] == rows[-1]["session_id"]
-        assert json.loads(saved["session_totals"])["input_tokens"] == 20
+        assert json.loads(saved["session_totals"])["input_tokens"] == 30
         (tmp_path / "launch-records.json").write_text(json.dumps(rows, default=str, indent=2))
     with server(tmp_path, migrated) as restarted:
         dialogs._ask(restarted.api, "smoke-continuation", "read back after restart", timeout=30)
@@ -273,7 +274,7 @@ def test_migrated_service_manager_creates_dashboard_reads(migrated, tmp_path):
         assert row["session_id"] == saved["session_id"]
         assert row["input_tokens"] == 10 and row["output_tokens"] == 5
         totals = json.loads(query(migrated, "SELECT session_totals FROM agent_sessions WHERE agent_id='manager'")[0]["session_totals"])
-        assert totals["input_tokens"] == 30 and totals["output_tokens"] == 15
+        assert totals["input_tokens"] == 40 and totals["output_tokens"] == 20
 
 
 def test_bridge_current_profile_is_preserved_before_launch(tmp_path, bridge_source):

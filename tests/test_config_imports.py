@@ -432,7 +432,7 @@ def test_v3_upload_previews_models_and_retention_reasons_without_a_database(
     from looper.agents import config_transfer
     from tests.test_config_v3_import_db import v3
 
-    async def preview(data: dict[str, Any], *, apply: bool) -> config_transfer.Plan:
+    async def preview(data: dict[str, Any], *, apply: bool, client: bool) -> config_transfer.Plan:
         assert not apply
         return await config_transfer.import_config(None, data, apply=False)
 
