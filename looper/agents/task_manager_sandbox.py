@@ -474,7 +474,7 @@ class AutoLoad:
 # names are those the adapters and their CLIs document (``runtimes/instructions.py``, ``grok.INSTRUCTION_NAMES``,
 # ``cursor_agent.INSTRUCTION_NAMES``, Codex's ``AGENTS.override.md``-then-``AGENTS.md`` order). Rows for ``acp``,
 # ``pi``, ``dsh`` and ``coco`` follow the common ``AGENTS.md`` / ``CLAUDE.md`` convention and are not verified
-# against a CLI.
+# against a CLI, except that Coco's project configuration (which can carry hooks) is ``.trae/traecli.toml``.
 AUTO_LOAD_TABLE: tuple[AutoLoad, ...] = (
     AutoLoad("claude-code", ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json"), (".claude",), True),
     AutoLoad("codex", ("AGENTS.override.md", "AGENTS.md", "CLAUDE.md"), (".codex",), True),
@@ -484,7 +484,7 @@ AUTO_LOAD_TABLE: tuple[AutoLoad, ...] = (
     AutoLoad("cursor-agent", ("AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", ".mcp.json"), (".cursor",), True),
     AutoLoad("pi", ("AGENTS.md", "CLAUDE.md"), (".pi",), True),
     AutoLoad("dsh", ("AGENTS.md", "CLAUDE.md", ".mcp.json"), (".dsh",), True),
-    AutoLoad("coco", ("AGENTS.md", "CLAUDE.md"), (".coco",), True),
+    AutoLoad("coco", ("AGENTS.md", "CLAUDE.md"), (".coco", ".trae"), True),
     AutoLoad("acp", ("AGENTS.md", "CLAUDE.md"), (), True),
 )
 # Names derived from the table, in table order without repeats.
@@ -494,6 +494,10 @@ NESTED_FILES: tuple[str, ...] = tuple(dict.fromkeys(
     name for row in AUTO_LOAD_TABLE if row.nested for name in row.files))
 NESTED_DIRECTORIES: tuple[str, ...] = tuple(dict.fromkeys(
     name for row in AUTO_LOAD_TABLE if row.nested for name in row.directories))
+
+
+# Names a sandboxed command must not create at the work directory's root (see ``shell_sandbox``).
+WORK_DIR_ROOT_NAMES: tuple[str, ...] = (".git", ".venv")
 
 
 def installation_paths() -> tuple[str, ...]:
@@ -540,10 +544,13 @@ def shell_sandbox(work_dir: Path, *, environments: Sequence[Mapping[str, str]], 
     # The ``.git`` parts of the working directory's repository and of the checkout the service runs from.
     repositories = dict.fromkeys((*work, *((os.path.realpath(checkout),) if checkout else ())))
     git = [part for repository in repositories for part in git_deny_write(Path(repository))]
+    # The isolation precondition refuses a work directory holding its own ``.git`` or ``.venv``: a command must not
+    # create one either, or the Manager's next turn is refused until someone deletes it by hand.
+    roots = [f"{directory}/{name}" for directory in work for name in WORK_DIR_ROOT_NAMES]
     shared = [path for environment in environments for path in shared_write_roots(environment)]
     settings_dirs = [*(f"{home}/.claude" for home in homes), *configs]
     write_deny = tuple(dict.fromkeys((
-        *(f"{directory}/.claude" for directory in work), *startup, *instructions, *nested, *code, *git, *shared,
+        *(f"{directory}/.claude" for directory in work), *startup, *instructions, *nested, *code, *git, *roots, *shared,
         *(f"{directory}/{name}" for directory in settings_dirs for name in ("settings.json", "settings.local.json")),
         *read_deny)))
     edit_patterns = (
@@ -555,8 +562,8 @@ def shell_sandbox(work_dir: Path, *, environments: Sequence[Mapping[str, str]], 
     deny_rules = tuple(dict.fromkeys((
         *(rule for path in read_deny for rule in _path_rules("Read", path)),
         *(rule for path in read_deny for rule in _path_rules("Edit", path)),
-        *(rule for path in (*instructions, *code, *git) for rule in _path_rules("Edit", path)),
-        *(rule for path in (*instructions, *code, *git) for rule in _path_rules("Write", path)),
+        *(rule for path in (*instructions, *code, *git, *roots) for rule in _path_rules("Edit", path)),
+        *(rule for path in (*instructions, *code, *git, *roots) for rule in _path_rules("Write", path)),
         *(f"{tool}({pattern})" for pattern in edit_patterns for tool in ("Edit", "Write")))))
     return ShellSandbox(
         work_dir=real, read_deny=read_deny, write_deny=write_deny,
