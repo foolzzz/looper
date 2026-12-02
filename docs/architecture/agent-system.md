@@ -473,9 +473,13 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   callback and the worker claim a typed queue state atomically. The completion's
   running token is registered before loading task facts, so arrivals can interrupt
   preparation too. Control interrupts clean children first observed after the turn's
-  `system/init` checkpoint, preserving tools initialized by a cold resident;
-  uncertain process ownership or a missing checkpoint falls
-  back to killing the resident and resuming the session on the next turn.
+  process checkpoint. A resident that has already emitted `system/init` snapshots
+  before the prompt is written, and that snapshot is used when the turn ends
+  without one from init. A cold start still snapshots at `system/init`, including
+  when the turn is already stopping, so tools started during startup stay with the
+  resident; that init snapshot is the boundary when it exists. Uncertain process
+  ownership or a missing checkpoint falls back to killing the resident and
+  resuming the session on the next turn.
   The operator-only `manager_lanes.get/update` operations and generated
   `loopercli manager-lanes get/update` commands manage the switch. Update is high
   risk and requires confirmation; null restores off. Configuration export/import
