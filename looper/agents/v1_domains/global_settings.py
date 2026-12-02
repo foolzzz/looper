@@ -4,7 +4,7 @@ These DTOs are shared by settings domains; the compact Manager tools stay unchan
 """
 
 from ...db import role_configs
-from .. import agent_settings, api_v1
+from .. import agent_settings, api_v1, env_guard
 from ..acp_guards import refuse_client_selection
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL, _OBJ, _NULL_OBJ
 from ..ops import ErrorCode, OpError
@@ -149,6 +149,8 @@ async def impact(server, operation, arguments, principal, headers):
     await refuse_client_selection(principal, operation.operation_id, profile_id=arguments["values"].get("profile_id"))
     role = agent_settings.AgentType(arguments["role"]) if "role" in arguments else None
     place = _Place(agent_settings.Layer.ROLE if role else agent_settings.Layer.SYSTEM, role, None)
+    # Refused before a client is asked to confirm.
+    await answered(env_guard.layer_data(principal.kind != "operator", arguments["values"], place.layer, role, None))
     return await layer_impact(place, arguments["values"])
 
 
@@ -176,9 +178,15 @@ async def run(server, operation, arguments, principal, headers):
         return await answered(agent_settings.settings_view())
     values = arguments["values"]
     await refuse_client_selection(principal, name, profile_id=values.get("profile_id"))
+    role = agent_settings.AgentType(arguments["role"]) if "role" in arguments else None
+    data = await answered(env_guard.layer_data(
+        principal.kind != "operator", values,
+        agent_settings.Layer.ROLE if role else agent_settings.Layer.SYSTEM, role, None))
+    if values and not data:  # a client sent only the stored env back
+        return await answered(agent_settings.settings_view())
     if name == "agent_settings.update_system":
-        return await answered(agent_settings.update_system(values))
-    result = await answered(agent_settings.update_role(arguments["role"], values))
+        return await answered(agent_settings.update_system(data))
+    result = await answered(agent_settings.update_role(arguments["role"], data))
     if "max_concurrency" in values:
         await server._recheck_concurrency()
     return result

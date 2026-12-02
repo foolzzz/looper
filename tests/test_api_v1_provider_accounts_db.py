@@ -160,8 +160,8 @@ def test_compact_client_results_are_exact_and_still_refuse_keys(tmp_path, monkey
         async with _api(tmp_path, pool, monkeypatch) as call:
             status, answer = await call("ops.providers.register", _body(api_key=None), client=True)
             assert status == 403 and answer["error"]["code"] == "forbidden", answer
-            body = _body()
-            del body["api_key"]
+            body = _body(vendor_type="deepseek")
+            del body["api_key"], body["endpoints"]  # a client registers on the vendor's own endpoints
             status, answer = await call("ops.providers.register", body, client=True)
             assert status == 200 and answer["result"]["note"] and "warnings" in answer["result"], answer
             provider = answer["result"]["provider"]
