@@ -65,7 +65,7 @@ class PluginRef:
 
     @property
     def config_sha256(self) -> str:
-        return dsh_plugins.config_fingerprint(self.config)
+        return dsh_plugins.config_digest(self.config)
 
     def to_dict(self) -> dict[str, Any]:
         return {"id": self.id, "name": self.name, "version": self.version, "fingerprint": self.fingerprint,

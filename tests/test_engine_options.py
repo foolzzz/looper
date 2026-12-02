@@ -97,6 +97,24 @@ def test_the_config_is_part_of_the_launch_identity():
         entry(config={"limit": 4})).dsh_plugins[0].config_sha256
 
 
+def test_the_config_hash_does_not_depend_on_a_secret():
+    """The shown, exported and recorded hash is over the masked config: a guessed secret cannot be checked against it.
+    Mutation: hash the unmasked config (``PluginRef.config_sha256``) and the first assertion turns red."""
+    import hashlib
+
+    real = {"apiToken": "hunter2", "limit": 3}
+    ref = options(entry(config=real)).dsh_plugins[0]
+    guess = hashlib.sha256(json.dumps(real, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert ref.config_sha256 != guess
+    assert ref.config_sha256 == options(entry(config={"apiToken": "another", "limit": 3})).dsh_plugins[0].config_sha256
+    assert ref.config_sha256 != options(entry(config={"apiToken": "hunter2", "limit": 4})).dsh_plugins[0].config_sha256
+    from looper.agents import dsh_plugins
+
+    tree = "a" * 64
+    assert dsh_plugins.launch_fingerprint(tree, real) == dsh_plugins.launch_fingerprint(
+        tree, {"apiToken": "another", "limit": 3})
+
+
 # --- where plugins may be saved and run ---------------------------------------------------------------------------
 
 

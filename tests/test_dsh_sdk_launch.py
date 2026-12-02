@@ -353,6 +353,15 @@ def test_an_explorer_and_a_consult_get_the_profile_without_plugins_and_an_audit_
     assert settings.profile.engine_options.dsh_plugins, "the stored profile is not changed"
 
 
+def test_the_dropped_plugins_audit_line_is_in_the_run_record_not_only_the_log():
+    """The record is what the run recorder stores durably; a launch that dropped nothing adds no key.
+    Mutation: leave ``plugins_dropped`` out of ``Launch.record`` and this turns red."""
+    dropped = Launch(_settings(ENTRY), role=AgentType.EXPLORER, access=Access.EXPLORE).record()
+    assert "@synthetic/ro@0.0.1" in dropped["plugins_dropped"] and "plugin-profile" in dropped["plugins_dropped"]
+    assert "plugins_dropped" not in Launch(_settings(ENTRY), role=AgentType.WORKER).record()
+    assert "plugins_dropped" not in Launch(_settings(), role=AgentType.EXPLORER, access=Access.EXPLORE).record()
+
+
 @pytest.mark.parametrize("kwargs", [dict(role=AgentType.WORKER), dict(role=AgentType.REVIEWER), dict()])
 def test_any_other_launch_keeps_the_profile_as_it_is(kwargs):
     settings = _settings(ENTRY)
