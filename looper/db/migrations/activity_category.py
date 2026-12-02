@@ -10,7 +10,7 @@ no scan of existing rows. Rows that exist stay NULL, and NULL counts as ``progre
 name = "activity_category"
 order = 2260
 pending_order = 2260
-fresh_ddl = "ALTER TABLE activity ADD COLUMN IF NOT EXISTS category TEXT"
+fresh_ddl = "ALTER TABLE activity ADD COLUMN IF NOT EXISTS category TEXT;\n"
 rollback_ddl = "ALTER TABLE activity DROP COLUMN IF EXISTS category"
 
 
