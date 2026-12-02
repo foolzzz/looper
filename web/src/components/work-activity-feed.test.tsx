@@ -414,38 +414,46 @@ describe("Work activity feed", () => {
     });
     await show(feed());
     expect(keys()).toEqual(["activity:3"]);
+    const folded = container.querySelector('[data-feed-key="activity:3"] details') as HTMLDetailsElement;
+    folded.open = true;
     api.fetchTaskActivityWindow.mockResolvedValueOnce({ events: [
       activity(2, { kind: "phase", summary: "进度更新: 1/3 完成", created_at: "2026-11-01T10:01:00Z" }),
       activity(3, { kind: "phase", summary: "进度更新: 2/3 完成", created_at: "2026-11-01T10:02:00Z" }),
     ], hasMore: false });
     await click(button("加载更早活动"));
-    expect(keys()).toEqual(["activity:2"]);
-    expect(container.querySelector('[data-feed-key="activity:2"]')?.getAttribute("data-phase-count")).toBe("2");
+    const kept = container.querySelector('[data-feed-key="activity:3"] details') as HTMLDetailsElement;
+    expect(kept).toBe(folded);
+    expect(kept.open).toBe(true);
+    expect(kept.parentElement?.getAttribute("data-phase-count")).toBe("2");
     await act(async () => {
       emit(activity(4, { kind: "phase", summary: "进度更新: 3/3 完成", created_at: "2026-11-01T10:03:00Z" }));
     });
-    expect(keys()).toEqual(["activity:2"]);
-    const row = container.querySelector('[data-feed-key="activity:2"]')!;
+    expect(keys()).toEqual(["activity:3"]);
+    const row = container.querySelector('[data-feed-key="activity:3"]')!;
+    expect(row.querySelector("details")).toBe(kept);
+    expect((row.querySelector("details") as HTMLDetailsElement).open).toBe(true);
     expect(row.getAttribute("data-phase-count")).toBe("3");
     expect(row.querySelector("summary")?.textContent).toContain("进度更新: 3/3 完成");
     expect(container.querySelector('[data-feed-key="activity:4"]')).toBeNull();
   });
 
-  it("keeps two phase rows when a hidden tool sits between them, and shows that tool only after the toggle", async () => {
+  it("folds phases across a hidden tool, and shows that tool only after the toggle", async () => {
     api.fetchTaskActivityWindow.mockResolvedValue({ events: [
       activity(1, { kind: "phase", summary: "进度更新: 1/2 完成", created_at: "2026-11-01T10:00:00Z" }),
       activity(2, { kind: "phase", summary: "进度更新: 2/2 完成", created_at: "2026-11-01T10:02:00Z" }),
     ], hasMore: false });
     const tool: WorkFeedRecord = { source: "tool", id: "shell", created_at: "2026-11-01T10:01:00Z", name: "shell" };
     await show(feed(task(), [], [tool]));
-    expect(keys()).toEqual(["activity:1", "activity:2"]);
+    expect(keys()).toEqual(["activity:1"]);
+    expect(container.querySelector('[data-feed-key="activity:1"]')?.getAttribute("data-phase-count")).toBe("2");
     expect(button("显示全部活动").getAttribute("aria-pressed")).toBe("false");
     await reveal();
     expect(button("显示全部活动").getAttribute("aria-pressed")).toBe("true");
     expect(keys()).toEqual(["activity:1", "tool:shell", "activity:2"]);
     await click(button("显示全部活动"));
     expect(button("显示全部活动").getAttribute("aria-pressed")).toBe("false");
-    expect(keys()).toEqual(["activity:1", "activity:2"]);
+    expect(keys()).toEqual(["activity:1"]);
+    expect(container.querySelector('[data-feed-key="activity:1"]')?.getAttribute("data-phase-count")).toBe("2");
   });
 
   it("shows messages, failures, step lines and folded progress, and hides narration, tools and task events", async () => {
@@ -475,6 +483,10 @@ describe("Work activity feed", () => {
     expect(state).toContain("正在等待「ci」：等检查结束");
     expect(state).toContain("GitHub PR acme/demo#12 检查结束");
     expect(state).toContain(`上次检查 ${formatWhen(time)}，结果出错（timed out）`);
+    expect(state).not.toContain("详情");
+    expect(container.querySelector("[data-now-error] summary")?.textContent).toBe("详情");
+    expect((container.querySelector("[data-now-error]") as HTMLDetailsElement).open).toBe(false);
+    expect(container.querySelector("[data-now-error] p")?.textContent).toBe("timed out");
     expect(state).toContain(`下次检查 ${formatWhen("2026-11-01T10:05:00Z")}`);
     expect(container.querySelector("[data-now-conclusion]")?.textContent).toBe("还没有结论。");
     expect(container.querySelector("[data-now-idle]")?.textContent).toBe("不需要你操作");
@@ -515,6 +527,54 @@ describe("Work activity feed", () => {
     expect(container.querySelector("[data-now-conclusion]")?.textContent).toBe("全部验收通过");
     expect(container.querySelector("[data-now-idle]")?.textContent).toBe("不需要你操作");
     expect(container.querySelector("textarea")).toBeNull();
+  });
+
+  it("puts a bounded plain wait error in the sentence and the full text behind 详情", async () => {
+    const trace = "Traceback (most recent call last):\n  File \"worker.py\", line 3, in run\nError: disk full";
+    await show(feed(task("A", { status: "waiting", phase: "waiting", waits: [checkWait({ last_error: trace })] })));
+    const state = container.querySelector("[data-now-state]")?.textContent ?? "";
+    expect(state).toContain("结果出错（Error: disk full）");
+    expect(state).not.toContain("Traceback");
+    expect(state).not.toContain("worker.py");
+    const detail = container.querySelector("[data-now-error] p")?.textContent ?? "";
+    expect(detail).toContain("Traceback (most recent call last):");
+    expect(detail).toContain("worker.py");
+    const onlyStack = "Traceback (most recent call last):\n  File \"worker.py\", line 9, in run";
+    await show(feed(task("A", { status: "waiting", phase: "waiting", waits: [checkWait({ last_error: onlyStack })] })));
+    const stacked = container.querySelector("[data-now-state]")?.textContent ?? "";
+    expect(stacked).toContain("结果出错，");
+    expect(stacked).not.toContain("结果出错（");
+    expect(stacked).not.toContain("Traceback");
+    expect(stacked).not.toContain("worker.py");
+    expect(container.querySelector("[data-now-error] p")?.textContent).toContain("File \"worker.py\", line 9");
+    const long = `connection reset ${"by peer ".repeat(12)}`.trim();
+    await show(feed(task("A", { status: "waiting", phase: "waiting", waits: [checkWait({ last_error: long })] })));
+    const clipped = container.querySelector("[data-now-state]")?.textContent ?? "";
+    expect(clipped).toContain(`（${long.slice(0, 80)}…）`);
+    expect(clipped).not.toContain(long);
+    expect(container.querySelector("[data-now-error] p")?.textContent).toBe(long);
+  });
+
+  it("collapses the now narrative below 800px and leaves an open gate outside that cap", async () => {
+    const open = gate({ agenda: [{ id: "q1", question: "选哪个方向？", options: [], status: "open", answer: "" }] });
+    await show(feed(task("A", { status: "waiting_user", group: "needs_you", gates: [open] })));
+    const now = container.querySelector("[data-now]")!;
+    expect(now.className).toContain("min-[801px]:max-h-[50dvh]");
+    expect(now.className).toContain("max-[800px]:max-h-none");
+    expect(now.className).not.toContain(" max-h-[50dvh]");
+    expect(now.parentElement?.className).toContain("max-[800px]:static");
+    const toggle = button("展开");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.className).toContain("min-[801px]:hidden");
+    const extra = container.querySelector("[data-now-extra]")!;
+    expect(extra.className).toContain("max-[800px]:hidden");
+    const input = container.querySelector("#gate-decision-text")!;
+    expect(extra.contains(input)).toBe(false);
+    expect(now.contains(input)).toBe(true);
+    await click(toggle);
+    expect(button("收起").getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector("[data-now-extra]")?.className).not.toContain("hidden");
+    expect(container.querySelector("[data-now-state]")?.className).not.toContain("line-clamp-1");
   });
 
   it("states that a new task with no activity has not started", async () => {
