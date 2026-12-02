@@ -2904,16 +2904,22 @@ Manager tools.
   It does not replace the runner or the CLI, and it does not run profiles on
   either of them. While it is selected, one `dsh --profile sdk` process is
   started per session, with its own working directory and home, and answers a
-  plain prompt over newline-delimited JSON-RPC. The concurrency ceiling is
-  `min(8, free memory / 250 MB)`; a process that has ended or failed does not
-  hold a slot. A stdout line that is not a JSON-RPC frame ends that process
-  with `protocol_violation`. A request the server sends is answered with a
-  typed "not supported yet" error. Shutdown sends `shutdown`, closes stdin,
-  then SIGTERM, and SIGKILL only after that wait. A message sent while a turn
-  is running is a follow-up for the next turn, not an in-trace steer. Platform
-  tools, admission, the read-only guard, plugins and cancel have no behaviour
-  on this path yet. Selecting `"sdk"` does not start the Node runner, and a
-  runner failure still does not fall back to the CLI.
+  plain prompt over newline-delimited JSON-RPC. Manager, Planner, Worker,
+  Reviewer and consult are refused until tool composition is available.
+  Resident sessions and worker sessions each have a ceiling of
+  `min(8, free memory / 250 MB)` (8 when free memory cannot be read); a process
+  that has ended or failed does not hold a slot. A full class stops an idle
+  resident in that class before raising `CAPACITY`. A resident waiting on other
+  work is not idle. A stdout line that is not a JSON-RPC frame ends that
+  process with `protocol_violation`. No host handler is registered: a server
+  request is answered with JSON-RPC `-32601` and a log line. Shutdown sends
+  `shutdown`, closes stdin, then SIGTERM, and SIGKILL after three seconds.
+  Startup sweeps processes recorded by pid and start time and does not touch a
+  reused pid. A message sent while a turn is running is a follow-up for the
+  next turn, not an in-trace steer. Platform tools, admission, the read-only
+  guard, plugins and cancel have no behaviour on this path yet. Selecting
+  `"sdk"` does not start the Node runner, and a runner failure still does not
+  fall back to the CLI.
 
   Manager, Workers and Reviewers have `read`, `glob`, `grep`, `write`, `edit`
   and `bash`; Planner and consults have only `read`, `glob` and `grep` with

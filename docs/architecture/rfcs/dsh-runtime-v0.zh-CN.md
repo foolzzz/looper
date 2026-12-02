@@ -39,7 +39,7 @@
 |---|---|---|---|
 | headless，每轮进程 + persisted Session | JSONL 含 step 用量；可复用 `PerTurnSession`，故障范围是单轮 | 每轮冷启动，无运行中消息输入 | **v0 推荐** |
 | ACP 常驻 | README 已证明 headless stdio 与恢复，省进程启动 | busy prompt 被拒绝；`usage_update.used/size` 只有上下文压力，需另接 durable log 才能精确计费 | 后续阶段 |
-| SDK 常驻 | 官方 `dsh --profile sdk` 的 stdio JSON-RPC，每个会话一个进程 | 只覆盖传输和生命周期；角色、工具、准入、只读、插件和取消仍在 runner 或 CLI | 传输已实现，默认关闭。`[runtimes] dsh = "sdk"` 不把 Profile 挪到这条路径 |
+| SDK 常驻 | 官方 `dsh --profile sdk` 的 stdio JSON-RPC，每个会话一个进程 | 只覆盖传输和生命周期；真实角色在工具组合落地前拒绝启动；工具、准入、只读、插件和取消仍无行为 | 传输已实现，默认关闭。`[runtimes] dsh = "sdk"` 不把 Profile 挪到这条路径 |
 
 ACP 是有证据的可行候选，不是“不能 headless”。它没有直接 busy steer；cancel → 等待静止 → 新 prompt 是中断后继续，不能冒充原生 steering。[D2,D3,D12]
 
