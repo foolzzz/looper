@@ -25,6 +25,7 @@ class Fake:
 
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
+        self.vault_headers: list[str | None] = []  # the Obs-Vault header of each request
         self.respond: Callable[[str, dict], tuple[int, Any]] = lambda route, body: (200, {})
         self.delay = 0.0
         fake = self
@@ -33,6 +34,7 @@ class Fake:
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 fake.requests.append({"route": self.path, "body": body, "auth": self.headers.get("Authorization")})
+                fake.vault_headers.append(self.headers.get("Obs-Vault"))
                 if fake.delay:
                     threading.Event().wait(fake.delay)
                 status, payload = fake.respond(self.path, body)
@@ -105,9 +107,9 @@ def test_empty_token_file_is_refused(tmp_path: Path, fake: Fake) -> None:
 
 def test_search_maps_hits_to_the_tool_shape(config: vault.VaultConfig, fake: Fake) -> None:
     fake.respond = lambda route, body: (200, {"total": 3, "hits": [
-        {"path": "codex-mem/a.md", "zone": "codex-mem", "title": "a", "score": 2.5, "matched_terms": 2,
+        {"path": "codex-mem/a.md", "vault": "default", "space": "codex-mem", "title": "a", "score": 2.5, "matched_terms": 2,
          "snippet": "line one\n\n  line   two " + "x" * 300, "sha256": "ab"},
-        {"path": "inbox/b.md", "zone": "inbox", "matched_terms": 1, "snippet": "b", "untrusted": True}]})
+        {"path": "inbox/b.md", "vault": "default", "space": "inbox", "matched_terms": 1, "snippet": "b", "untrusted": True}]})
     found = asyncio.run(vault.search(config, "Alpha beta", 2))
     assert fake.requests == [{"route": "/v1/search", "body": {"query": "Alpha beta", "limit": 2},
                               "auth": f"Bearer {TOKEN}"}]
@@ -306,8 +308,9 @@ def test_the_token_is_never_stored_or_shown(stored: dict[str, str], fake: Fake, 
                                               "obs_srv_token_file": str(token_file), "writable": ["codex-mem"]}))
     assert view["backend"] == "obs-srv" and view["token_configured"] is True and view["configured"] is True
     assert view["obs_srv_url"] == fake.url and view["path"] is None and view["git"] is False
+    assert view["obs_srv_token_file"] == str(token_file) and view["obs_srv_vault"] is None
     for text in (json.dumps(view), json.dumps(asyncio.run(vault.settings_view()))):
-        assert TOKEN not in text and str(token_file) not in text and "token_file" not in text
+        assert TOKEN not in text
     assert TOKEN not in stored["knowledge_vault"]
     assert json.loads(stored["knowledge_vault"])["obs_srv_token_file"] == str(token_file)
     assert asyncio.run(vault.active()).backend == "obs-srv"
@@ -324,4 +327,178 @@ def test_a_stale_obs_srv_setting_is_a_problem_in_the_view(stored: dict[str, str]
     token_file.unlink()
     view = asyncio.run(vault.settings_view())
     assert view["configured"] is False and view["problem"] and view["backend"] == "obs-srv"
-    assert TOKEN not in json.dumps(view) and str(token_file) not in json.dumps(view)
+    assert TOKEN not in json.dumps(view)
+
+
+OBS = {"backend": "obs-srv", "writable": ["codex-mem"]}
+
+
+def test_the_token_can_live_in_the_setting_and_is_write_only(stored: dict[str, str], fake: Fake) -> None:
+    view = asyncio.run(vault.update_settings({**OBS, "obs_srv_url": fake.url, "obs_srv_token": f"  {TOKEN}  "}))
+    assert view["token_configured"] is True and view["obs_srv_token_file"] is None
+    assert TOKEN not in json.dumps(view) and "obs_srv_token" not in view
+    assert json.loads(stored["knowledge_vault"])["obs_srv_token"] == TOKEN
+    config = asyncio.run(vault.active())
+    assert TOKEN not in repr(config)
+    assert TOKEN not in json.dumps(asyncio.run(vault.settings_view()))
+    asyncio.run(vault.search(config, "x"))
+    assert fake.requests[0]["auth"] == f"Bearer {TOKEN}"
+
+
+def test_an_update_without_a_token_keeps_the_stored_one_and_naming_one_replaces_it(
+        stored: dict[str, str], fake: Fake, token_file: Path) -> None:
+    asyncio.run(vault.update_settings({**OBS, "obs_srv_url": fake.url, "obs_srv_token": TOKEN}))
+    asyncio.run(vault.update_settings({**OBS, "obs_srv_url": fake.url + "/", "obs_srv_vault": "work",
+                                       "obs_srv_token": None, "obs_srv_token_file": ""}))
+    saved = json.loads(stored["knowledge_vault"])
+    assert saved["obs_srv_token"] == TOKEN and "obs_srv_token_file" not in saved and saved["obs_srv_vault"] == "work"
+    asyncio.run(vault.update_settings({**OBS, "obs_srv_url": fake.url, "obs_srv_token_file": str(token_file)}))
+    saved = json.loads(stored["knowledge_vault"])
+    assert "obs_srv_token" not in saved and saved["obs_srv_token_file"] == str(token_file)
+    asyncio.run(vault.update_settings({**OBS, "obs_srv_url": fake.url, "obs_srv_token": "other-token"}))
+    saved = json.loads(stored["knowledge_vault"])
+    assert saved["obs_srv_token"] == "other-token" and "obs_srv_token_file" not in saved
+
+
+def test_exactly_one_of_token_and_token_file(fake: Fake, token_file: Path) -> None:
+    base = {**OBS, "obs_srv_url": fake.url}
+    with pytest.raises(ValueError, match="not both") as caught:
+        vault.check_config({**base, "obs_srv_token": TOKEN, "obs_srv_token_file": str(token_file)})
+    assert TOKEN not in str(caught.value)
+    with pytest.raises(ValueError, match="obs_srv_token or obs_srv_token_file"):
+        vault.check_config(base)
+    for bad in ("", "  ", "has space", "x" * 5000, "tab\tx", 7):
+        with pytest.raises(ValueError) as caught:
+            vault.check_config({**base, "obs_srv_token": bad})
+        assert "has space" not in str(caught.value)
+
+
+def test_a_stored_token_update_is_refused_in_the_api_when_both_are_given(stored: dict[str, str], fake: Fake,
+                                                                          token_file: Path) -> None:
+    from looper.agents import projects
+
+    with pytest.raises(projects.RequestError, match="not both"):
+        asyncio.run(vault.update_settings({**OBS, "obs_srv_url": fake.url, "obs_srv_token": TOKEN,
+                                           "obs_srv_token_file": str(token_file)}))
+    assert "knowledge_vault" not in stored
+
+
+def test_no_vault_header_unless_a_vault_is_set(config: vault.VaultConfig, fake: Fake, token_file: Path) -> None:
+    asyncio.run(vault.search(config, "x"))
+    assert fake.vault_headers == [None]
+    named = vault.check_config({"backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_token_file": str(token_file),
+                                "obs_srv_vault": "work", "writable": ["codex-mem"]})
+    assert named.vault_name == "work"
+    asyncio.run(vault.search(named, "x"))
+    fake.respond = lambda route, body: (200, {"results": [{"path": "a.md", "content": "hi", "sha256": "1" * 64}]})
+    asyncio.run(vault.read(named, "a.md"))
+    write_ok = {"commit": None, "results": [{"op": "write", "path": "codex-mem/n.md", "sha256": "8" * 64}]}
+    fake.respond = lambda route, body: (200, write_ok)
+    asyncio.run(vault.write(named, "codex-mem/n.md", "t", None, "why", task_id="t1", who="planner"))
+    assert fake.vault_headers[1:] == ["work", "work", "work"]
+
+
+@pytest.mark.parametrize("name", ["Work", "-x", "a b", "x" * 33, 3])
+def test_a_bad_vault_name_is_refused(fake: Fake, token_file: Path, name: object) -> None:
+    with pytest.raises(ValueError, match="obs_srv_vault"):
+        vault.check_config({**OBS, "obs_srv_url": fake.url, "obs_srv_token_file": str(token_file),
+                            "obs_srv_vault": name})
+
+
+def test_vault_required_names_the_setting_to_fill(config: vault.VaultConfig, fake: Fake) -> None:
+    fake.respond = lambda route, body: (400, {"error": {
+        "code": "vault_required", "message": "this key is bound to several vaults; name one",
+        "details": [{"name": "default", "description": "General"}, {"name": "recipes"}]}})
+    for call in (lambda: asyncio.run(vault.search(config, "x")), lambda: asyncio.run(vault.read(config, "a.md")),
+                 lambda: write(config)):
+        with pytest.raises(OpError, match="obs_srv_vault") as caught:
+            call()
+        assert caught.value.code is ErrorCode.INVALID
+        assert "default, recipes" in str(caught.value) and "several vaults" in str(caught.value)
+
+
+def test_dashboard_view_never_returns_the_token_and_reads_back_the_vault(stored: dict[str, str], fake: Fake) -> None:
+    asyncio.run(vault.update_settings({**OBS, "obs_srv_url": fake.url, "obs_srv_token": TOKEN,
+                                       "obs_srv_vault": "work"}))
+    view = asyncio.run(vault.settings_view())
+    assert view["obs_srv_vault"] == "work" and view["token_configured"] is True
+    assert TOKEN not in json.dumps(view)
+
+
+PROFILE = """# 关于我
+
+## Name
+Ada
+
+## Reply language
+Chinese
+
+- Reply briefly [kind:: preference] [source:: chat 2026-11-20] [share:: hook]
+"""
+
+
+def test_the_operator_profile_compiles_through_obs_srv_like_the_files_backend(
+        stored: dict[str, str], fake: Fake, token_file: Path, tmp_path: Path) -> None:
+    from looper.agents import operator_profile
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "关于我.md").write_text(PROFILE)
+    expected = operator_profile.compile_profile(root, source="关于我.md")
+    fake.respond = lambda route, body: (200, {"results": [{"path": "关于我.md", "content": PROFILE,
+                                                             "sha256": "1" * 64, "size": len(PROFILE.encode())}]})
+    asyncio.run(vault.update_settings({**OBS, "obs_srv_url": fake.url, "obs_srv_token_file": str(token_file)}))
+    got = asyncio.run(operator_profile.compiled_profile())
+    assert got is not None and got.text == expected.text and got.fields == expected.fields
+    assert fake.requests[-1]["route"] == "/v1/read" and fake.requests[-1]["body"] == {"paths": ["关于我.md"]}
+    assert asyncio.run(operator_profile.resident_text()) == expected.text
+    shared = asyncio.run(operator_profile.session_text())
+    assert shared == operator_profile.compile_profile(root, source="关于我.md", shared_only=True).text
+    assert asyncio.run(operator_profile.source_view()) == {"source": "关于我.md"}
+
+
+def test_the_operator_profile_is_omitted_when_obs_srv_cannot_serve_it(stored: dict[str, str], fake: Fake,
+                                                                       token_file: Path) -> None:
+    from looper.agents import operator_profile
+
+    asyncio.run(vault.update_settings({**OBS, "obs_srv_url": fake.url, "obs_srv_token_file": str(token_file)}))
+    fake.respond = lambda route, body: error(404, "not_found", "no such note")
+    assert asyncio.run(operator_profile.compiled_profile()) is None
+    big = "x" * (vault.READ_MAX_BYTES + 10)
+    fake.respond = lambda route, body: (200, {"results": [{"path": "关于我.md", "content": big, "sha256": "1" * 64,
+                                                             "size": len(big)}]})
+    assert asyncio.run(operator_profile.compiled_profile()) is None
+
+
+def test_changing_the_profile_source_keeps_the_obs_srv_setting_and_token(
+        stored: dict[str, str], fake: Fake) -> None:
+    from looper.agents import operator_profile
+
+    asyncio.run(vault.update_settings({**OBS, "obs_srv_url": fake.url, "obs_srv_token": TOKEN,
+                                       "obs_srv_vault": "work"}))
+    fake.respond = lambda route, body: (200, {"results": [{"path": "notes/me.md", "content": PROFILE,
+                                                             "sha256": "1" * 64, "size": 10}]})
+    assert asyncio.run(operator_profile.update_source("notes/me.md")) == {"source": "notes/me.md"}
+    saved = json.loads(stored["knowledge_vault"])
+    assert saved["profile_source"] == "notes/me.md" and saved["obs_srv_token"] == TOKEN
+    assert saved["obs_srv_vault"] == "work" and saved["writable"] == ["codex-mem"]
+    for bad in ("notes/me.txt", "../x.md"):
+        with pytest.raises(operator_profile.ProfileError):
+            asyncio.run(operator_profile.update_source(bad))
+    fake.respond = lambda route, body: error(404, "not_found", "no such note")
+    with pytest.raises(operator_profile.ProfileError, match="cannot be read"):
+        asyncio.run(operator_profile.update_source("notes/gone.md"))
+    assert json.loads(stored["knowledge_vault"])["profile_source"] == "notes/me.md"
+
+
+def test_a_conversation_cannot_carry_the_token_but_the_api_can(stored: dict[str, str], fake: Fake) -> None:
+    from looper.agents.ops import API_CHANNEL, Call, Turn
+    from looper.agents.ops import settings as ops_settings
+
+    body = {**OBS, "obs_srv_url": fake.url, "obs_srv_token": TOKEN}
+    chat = Call({"action": "knowledge_vault", "knowledge_vault": body}, Turn(channel="lark", chat="c"), None)
+    with pytest.raises(OpError, match="cannot be set from a conversation") as caught:
+        ops_settings._vault_values(chat)
+    assert TOKEN not in str(caught.value)
+    api = Call({"action": "knowledge_vault", "knowledge_vault": body}, Turn(channel=API_CHANNEL, chat=None), None)
+    assert ops_settings._vault_values(api)["obs_srv_token"] == TOKEN

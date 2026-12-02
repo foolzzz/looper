@@ -16,6 +16,7 @@ from typing import Any
 
 from ..db import profile_blocks as blocks
 from ..db import system_settings as db_settings
+from .ops import OpError
 
 ENABLED_KEY = "manager.profile.enabled"
 logger = logging.getLogger(__name__)
@@ -405,7 +406,11 @@ def _kind_pieces(lines: list[tuple[int, str]], rel: str, skipped: list[dict[str,
 
 def _about_pieces(root: Path, path: Path, skipped: list[dict[str, str]]) -> list[Piece]:
     rel = _rel(root, path)
-    _, lines = _note_lines(_read(root, path), rel)
+    return _about_text_pieces(_read(root, path), rel, skipped)
+
+
+def _about_text_pieces(text: str, rel: str, skipped: list[dict[str, str]]) -> list[Piece]:
+    _, lines = _note_lines(text, rel)
     pieces: list[Piece] = []
     seen: set[str] = set()
     for heading, line_no, chunk in _sections(lines, 2):
@@ -487,6 +492,18 @@ def compile_profile(root: Path, *, source: str | None = None, cap: int = CAP,
     pieces = _about_pieces(root, about, skipped) if about is not None else []
     for note in notes:
         pieces.extend(_rule_pieces(root, note, skipped))
+    return _finish(pieces, skipped, cap, shared_only)
+
+
+def compile_note(text: str, rel: str, *, cap: int = CAP, shared_only: bool = False) -> Compiled:
+    """The profile of one note whose text the caller already read (the obs-srv backend has no local folder)."""
+    if cap < 1:
+        raise ProfileError("cap must be positive")
+    skipped: list[dict[str, str]] = []
+    return _finish(_about_text_pieces(text, rel, skipped), skipped, cap, shared_only)
+
+
+def _finish(pieces: list[Piece], skipped: list[dict[str, str]], cap: int, shared_only: bool) -> Compiled:
     _reject_duplicates(pieces)
     if shared_only:
         pieces = [piece for piece in pieces if piece.shared]
@@ -510,11 +527,14 @@ async def compiled_profile(*, shared_only: bool = False) -> Compiled | None:
     from . import vault
 
     try:
-        config, problem = await vault.load()
+        config, problem = await vault.load_any()
         if problem:
             raise ProfileError(problem)
         if config is None:
             return None
+        if config.backend == vault.OBS_SRV:
+            return compile_note(await vault.read_text(config, config.profile_source), config.profile_source,
+                                shared_only=shared_only)
         return compile_profile(config.path, source=config.profile_source, shared_only=shared_only)
     except Exception:
         logger.warning("operator profile is unavailable; omitting it", exc_info=True)
@@ -545,7 +565,7 @@ async def profile_view() -> dict[str, Any]:
 async def source_view() -> dict[str, Any]:
     from . import vault
 
-    config, problem = await vault.load()
+    config, problem = await vault.load_any()
     if problem:
         raise ProfileError(problem)
     return {"source": config.profile_source if config else None}
@@ -554,13 +574,21 @@ async def source_view() -> dict[str, Any]:
 async def bound_source(value: str | None) -> str:
     from . import vault
 
-    config, problem = await vault.load()
+    config, problem = await vault.load_any()
     if config is None:
         raise ProfileError(problem or "knowledge vault is not configured", reason="vault_unconfigured")
     source = vault.DEFAULT_PROFILE_SOURCE if value is None else value
     try:
-        if value is not None:
+        if value is not None and config.backend == vault.OBS_SRV:
+            if problem := vault._path_problem(source):
+                raise ValueError(f"profile_source {problem}")
+            if Path(source).suffix.lower() != ".md":
+                raise ValueError("profile_source must name one Markdown (.md) file")
+            await vault.read_text(config, source)
+        elif value is not None:
             vault.profile_path(config.path, source)
+    except OpError as exc:
+        raise ProfileError(f"profile_source cannot be read: {exc}") from exc
     except (ValueError, OSError, RuntimeError) as exc:
         raise ProfileError(str(exc)) from exc
     return source
@@ -572,10 +600,18 @@ async def update_source(value: str | None) -> dict[str, Any]:
     from .projects import RequestError
 
     source = await bound_source(value)
-    config, problem = await vault.load()
+    config, problem = await vault.load_any()
     if config is None:
         raise ProfileError(problem or "knowledge vault is not configured", reason="vault_unconfigured")
     try:
+        if config.backend == vault.OBS_SRV:
+            await vault.update_settings({
+                "backend": vault.OBS_SRV, "obs_srv_url": config.obs_url, "writable": list(config.writable),
+                "rules_file": config.rules_file, "manager_read": config.manager_read,
+                "obs_srv_vault": config.vault_name,
+                # No token named: the stored one stays.
+                **({"profile_source": source} if value is not None else {})})
+            return {"source": source}
         await vault.update_settings({
             "path": str(config.path), "writable": list(config.writable), "rules_file": config.rules_file,
             "manager_read": config.manager_read, **({"profile_source": source} if value is not None else {})})

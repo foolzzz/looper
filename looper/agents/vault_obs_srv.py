@@ -33,7 +33,16 @@ def check_url(raw: Any) -> str:
     return raw.strip().rstrip("/")
 
 
-def read_token(token_file: Path | None) -> str:
+def _token_problem(token: str) -> str | None:
+    if not token or len(token) > TOKEN_MAX_BYTES or not token.isprintable() or any(c.isspace() for c in token):
+        return "is empty or not a token"
+    return None
+
+
+def read_token(stored: str | None, token_file: Path | None) -> str:
+    """The bearer token: the one stored in the setting, else the contents of the token file. Never logged."""
+    if stored is not None:
+        return stored
     try:
         if token_file is None:
             raise OSError("no token file")
@@ -42,9 +51,29 @@ def read_token(token_file: Path | None) -> str:
     except (OSError, UnicodeDecodeError):
         raise OpError(ErrorCode.UNAVAILABLE, "the obs-srv token file cannot be read: check the knowledge vault "
                                              "setting") from None
-    if not token or len(token) > TOKEN_MAX_BYTES or not token.isprintable():
+    if _token_problem(token):
         raise OpError(ErrorCode.UNAVAILABLE, "the obs-srv token file is empty or not a token")
     return token
+
+
+def check_token(raw: Any) -> str:
+    """The stored token; ``ValueError`` (never quoting it) unless it is a non-empty printable string."""
+    if not isinstance(raw, str) or _token_problem(raw.strip()):
+        raise ValueError("obs_srv_token must be a non-empty token without whitespace")
+    return raw.strip()
+
+
+_VAULT_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+
+
+def check_vault_name(raw: Any) -> str | None:
+    """The vault to send in ``Obs-Vault``; None for unset (a key bound to one vault needs none)."""
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str) or not _VAULT_NAME.fullmatch(raw.strip()):
+        raise ValueError("obs_srv_vault must be 1 to 32 characters: lowercase letters, digits and -, "
+                         "not starting with -")
+    return raw.strip()
 
 
 def check_token_file(raw: Any) -> Path:
@@ -53,13 +82,28 @@ def check_token_file(raw: Any) -> Path:
         raise ValueError("obs_srv_token_file must be an absolute path")
     path = Path(raw)
     try:
-        read_token(path)
+        read_token(None, path)
     except OpError as exc:
         raise ValueError(f"obs_srv_token_file: {exc}") from None
     return path
 
 
+def _vault_required(response: httpx.Response) -> OpError | None:
+    try:
+        error = response.json()["error"]
+        if error["code"] != "vault_required":
+            return None
+        names = [str(item["name"])[:32] for item in (error.get("details") or [])[:20] if isinstance(item, dict)]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return OpError(ErrorCode.INVALID, "obs-srv: this key is bound to several vaults"
+                   + (f" ({', '.join(names)})" if names else "")
+                   + "; set obs_srv_vault in the knowledge vault setting to one of them")
+
+
 def _refusal(response: httpx.Response, what: str) -> OpError:
+    if (needed := _vault_required(response)) is not None:
+        return needed
     try:
         message = str(response.json()["error"]["message"])[:300]
     except (ValueError, KeyError, TypeError):
@@ -74,11 +118,12 @@ def _refusal(response: httpx.Response, what: str) -> OpError:
 
 
 async def call(config: Any, route: str, body: dict[str, Any], what: str) -> dict[str, Any]:
-    token = read_token(config.token_file)
+    headers = {"Authorization": f"Bearer {read_token(config.token, config.token_file)}"}
+    if config.vault_name:
+        headers["Obs-Vault"] = config.vault_name
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, follow_redirects=False) as client:
-            response = await client.post(f"{config.obs_url}{route}", json=body,
-                                         headers={"Authorization": f"Bearer {token}"})
+            response = await client.post(f"{config.obs_url}{route}", json=body, headers=headers)
     except httpx.TimeoutException:
         raise OpError(ErrorCode.UNAVAILABLE, f"obs-srv did not answer {what} within {int(TIMEOUT_SECONDS)} s"
                       + ("; the write may or may not have happened: read the note before trying again"
