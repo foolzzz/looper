@@ -39,7 +39,7 @@
 |---|---|---|---|
 | headless，每轮进程 + persisted Session | JSONL 含 step 用量；可复用 `PerTurnSession`，故障范围是单轮 | 每轮冷启动，无运行中消息输入 | **v0 推荐** |
 | ACP 常驻 | README 已证明 headless stdio 与恢复，省进程启动 | busy prompt 被拒绝；`usage_update.used/size` 只有上下文压力，需另接 durable log 才能精确计费 | 后续阶段 |
-| SDK 常驻 | 官方 `dsh --profile sdk` 的 stdio JSON-RPC，每个会话一个进程 | 只覆盖传输和生命周期；真实角色在组合能力标志打开前拒绝启动；工具、准入、只读、插件和取消仍无行为 | 传输已实现，默认关闭。`[runtimes] dsh = "sdk"` 不把 Profile 挪到这条路径 |
+| SDK 常驻（`dsh --profile sdk`，一会话一进程） | 官方 stdio JSON-RPC，每个会话一个进程 | 只覆盖传输和生命周期；真实角色在组合能力标志打开前拒绝启动；工具、准入、只读、插件和取消仍无行为。启动组合见 5.1 | 传输已实现，默认关闭。`[runtimes] dsh = "sdk"` 不把 Profile 挪到这条路径 |
 
 ACP 是有证据的可行候选，不是“不能 headless”。它没有直接 busy steer；cancel → 等待静止 → 新 prompt 是中断后继续，不能冒充原生 steering。[D2,D3,D12]
 
@@ -119,6 +119,22 @@ bootstrap 替换 **required 的 `headless-runner` entry**，保留原 runner 的
 ### 能力目录
 
 只把 Looper 已安装 skill 的受管快照转换成 dsh filesystem skill roots；project 的知识索引保持按路径读取。Claude plugin 的 hooks、commands、agents、output styles 不转译；外部 MCP 来自 catalog 的配置，不从 plugin 内重复发现。`launch_record.runtime_catalog` 精确列出加载/省略清单，不声明支持完整 Claude 插件。若某 skill frontmatter 不兼容，应显式标省略并给原因，不能 silently drop。[D13]
+
+### 5.1 sdk 入口的启动组合（`runtimes/dsh_sdk_composition.py`）
+
+官方 `sdk` profile 比默认 runner 多带一批插件（schedule、goal、subagent、job、文件上传、office、远程访问等）；不加约束时模型能看到会自己开回合、把进程留过回合或联网的工具。组合由一份代码常量定义：
+
+- **禁用集** = runner 今天的禁用集（`runners/dsh/src/sdk.ts`，测试逐项对照源码）∪ sdk 独有且必须关闭的插件 ∪ 反向通道插件（`remote-access`、`typert*`）∪ 被 Looper 自带插件替换的工具插件（`tool-bash`、`bash-sandbox`、`tool-todo`、`tool-working-directory`、`plan-mode`、`mcp-resources`）。`llm-deepseek` 保持启用，它是指向配置端点的模型适配器。
+- **模型可见工具集**按角色固定为白名单：Worker 为 `bash edit glob grep read write`。进程内由随 Looper 发版的 guard 插件在每个 agent 创建时 `tools.restrict({allow})`，白名单外的调用在执行前被拒绝；多一个或少一个都会让钉住测试变红。同时钉住 `--dump-config` 里启用的插件 id 集合，升版带来的新服务、hook、定时器也会让它变红。
+- **随 Looper 发版的插件**（`runtimes/dsh_plugins/`，`engines.dsh` 精确匹配，从包目录以 file URL 加载，不进用户插件仓）：guard（工具白名单 + 路径边界，端口自 runner 的 `checkedPath/pathGuard`）与 bash（端口自 runner 的 `exec.ts`：独立进程组、超时先 TERM 后 KILL、100 KB 输出上限、进程死亡后仍清理进程组，调用结束后继续跟踪进程组直到它消失；超时必须是正整数且有上限；shell 的环境是白名单，只含 Looper 在配置里列出的名字，不含模型 key 和 `DSH_` 变量）。整个目录有内容指纹，启动时重算，与代码里的常量不一致就拒绝启动；工作目录或附加目录不存在、插件文件缺失也在启动前拒绝。guard 在读配置之前就登记「全部拒绝」，配置不可用时保持这个状态并在 stderr 报告，不抛错（DSH 对可选条目的激活失败只告警，抛错会丢掉它已登记的限制）。启动后由宿主检查：stderr 出现未激活条目或 guard 的全部拒绝告警、或首个请求的工具集不等于角色白名单，就停掉进程、不发提示。`permission` 条目永远无法激活，所以显式禁用，健康启动不应有任何未激活条目。
+- **沙箱与审批**：`sandbox-policy` 为 `danger-full-access`（DSH 的 bash 不是沙箱，工作目录之外的约束只有上面的路径边界和模型可见工具集），`approval` 为 `never`。
+- **环境与目录**：进程环境由固定名单构造：服务进程的 `PATH`（设置里的 `PATH` 一律拒绝，不能选 node）、代理和证书名、语言/时区/终端名，加上 Looper 的私有目录和 provider 绑定；设置里只能写语言/时区/终端名，其他名字（`NODE_*`、`LD_*`、`OPENSSL_*`、`BASH_ENV`、未列出的任何名字）在启动前拒绝，服务进程自带的名单外变量被丢弃。每次启动用一个新的（或空的）私有根，不复用上一次的文件，所以残留的 patch 层不会影响下一次；私有 `HOME`/`DSH_HOME`/`TMPDIR`/XDG 目录 0700，不得是符号链接，不得在工作目录或附加目录之内；patch 文件放在私有 `control` 目录（0600），会话的文件工具够不到。`read_only` 与 Worker 工具集（含 bash、edit、write）的组合直接拒绝。
+- **反向请求**：进程发给宿主的请求一律回 `-32601` 并记日志；格式不合法的请求（method 不是文本、id 类型不对、帧不是对象）回 `-32600` 并记日志；通知和响应不应答；宿主不注册任何处理器。
+- 一次性的无工具启动（advisor、judge）不使用这份组合，补丁字节不变。
+
+- **已知限制**：shell 的环境里没有模型 key，但 shell 仍可通过进程表（`ps -E`）读到 dsh 进程的环境，包括 key；把 key 移出进程环境属于后续的准入网关切片（P2a）。shell 不是沙箱，命令以操作者身份运行。
+
+目前只有 Worker 有组合，其他角色请求时拒绝。传输层已落地且默认关闭（`[runtimes] dsh = "sdk"`），真实角色在组合能力标志打开前拒绝启动；选择该值不会加载这份组合。
 
 ## 6. 平台 MCP：保留现有桥
 
