@@ -138,12 +138,12 @@ async def authorize(data: dict[str, Any], policy: Literal["client", "operator"] 
     return data
 
 
-async def _run(data: dict[str, Any], *, apply: bool) -> config_transfer.Plan:
+async def _run(data: dict[str, Any], *, apply: bool, client: bool = False) -> config_transfer.Plan:
     from ..db.connection import get_pool
 
     async with get_pool().acquire() as conn:
         try:
-            plan = await config_transfer.run_import(conn, data, apply=apply)
+            plan = await config_transfer.run_import(conn, data, apply=apply, client=client)
         except config_transfer.ConfigFileConflict as exc:
             raise ImportConflict(str(exc)) from None
     if apply:
@@ -211,7 +211,7 @@ class ConfigImports:
             authorized = await authorize(data, policy)
             if validate is not None:
                 validate(data)
-            plan = await _run(authorized, apply=False)
+            plan = await _run(authorized, apply=False, client=policy == "client")
         except BaseException:
             path.unlink(missing_ok=True)
             raise
@@ -238,7 +238,7 @@ class ConfigImports:
         try:
             data = await asyncio.to_thread(config_transfer.read_file, pending.path, label=_LABEL)
             data = await authorize(data, pending.policy)
-            plan = await _run(data, apply=True)
+            plan = await _run(data, apply=True, client=pending.policy == "client")
         except ConfigFileError:
             self._drop(import_id)
             raise

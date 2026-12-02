@@ -102,7 +102,7 @@ def test_generated_configuration_commands_use_raw_json(action, flags, body):
 
 @pytest.mark.usefixtures("clients")
 def test_cli_cancels_its_uploaded_import_over_http(tmp_path, monkeypatch, capsys):
-    async def plan(data, *, apply):
+    async def plan(data, *, apply, client):
         return config_transfer.Plan(applied=apply)
     monkeypatch.setattr(config_imports, "_run", plan)
 
@@ -133,7 +133,7 @@ def test_cli_cancels_its_uploaded_import_over_http(tmp_path, monkeypatch, capsys
 
 @pytest.mark.parametrize("action", ["upload", "apply", "cancel"])
 def test_removed_import_routes_have_successful_v1_controls(tmp_path, monkeypatch, action):
-    async def plan(data, *, apply):
+    async def plan(data, *, apply, client):
         return config_transfer.Plan(applied=apply)
     monkeypatch.setattr(config_imports, "_run", plan)
     async def run():
