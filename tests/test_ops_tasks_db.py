@@ -48,6 +48,7 @@ class _Chat:
         self.notes: list[str] = []
         self.speaker = SpeakerKind.OPERATOR  # who the next turns are classified as
         self.client_id: str | None = None
+        self.principal: Any = None  # the chat scope's principal of the next turns (the operator profile's sessions)
 
     async def say(self, text: str, *calls: tuple[str, dict[str, Any]]) -> list[dict[str, Any]]:
         envelope = MessageEnvelope.create(
@@ -57,7 +58,8 @@ class _Chat:
             correlation_id=f"corr-{len(self.turns)}", metadata={"origin_channel_id": self.channel_id},
         )
         turn = Turn(channel="lark", chat="oc_1", message_id=envelope.message_id, envelope=envelope, sender=self.sender,
-                    group=self.group, channel_id=self.channel_id, speaker=self.speaker, client_id=self.client_id)
+                    group=self.group, channel_id=self.channel_id, speaker=self.speaker, client_id=self.client_id,
+                    principal=self.principal)
         self.turns.append(turn)
         self.notes.append(self.ops.begin_turn(turn))
         try:
@@ -799,6 +801,83 @@ def test_the_operators_own_api_call_starts_and_a_new_project_never_starts_for_an
         assert asked["status"] == "needs_confirmation" and "立即启动" not in chat.turns[-1].blocks[0]
         (done,) = await chat.say("确认", ("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
         assert (done["result"]["status"], done["result"]["started"]) == ("ready", False)
+
+    run_db(test, monkeypatch)
+
+
+def test_the_operators_own_group_session_never_starts_a_task_as_it_is_created(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from looper.agents.chat_scopes import Principal, PrincipalKind, ScopeAudience
+    from looper.db import tasks
+
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        chat = _Chat(tmp_path, group=True)
+        chat.principal = Principal(ScopeAudience.OPERATOR, PrincipalKind.PERSON, "scope-1", 1)
+        (answer,) = await chat.say("创建并启动", ("looper_task_create", {**_CREATE, "start": True}))
+        assert answer["status"] == "ok", answer
+        result = answer["result"]
+        assert (result["status"], result["started"]) == ("ready", False)
+        assert "operator's own direct turn" in result["not_started"]
+        assert _starts(chat) == []
+        assert chat.turns[0].blocks == [GROUP_START_QUESTION]
+        assert (await tasks.get_task(result["task_id"], pool=pool))["status"] == "init"
+
+    run_db(test, monkeypatch)
+
+
+def _leads_session(chat: _Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(chat.ops, "_session_found_leads", AsyncMock(return_value=True))
+
+
+def test_the_leads_mark_is_written_before_the_task_starts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from looper.db import tasks
+
+    async def test(pool: Any) -> None:
+        _operator(monkeypatch)
+        await _project(pool)
+        chat = _Chat(tmp_path)
+        _leads_session(chat, monkeypatch)
+        real, started_when_marked = tasks.mark_untrusted, []
+
+        async def mark(task_id: str, source: str, **kwargs: Any) -> None:
+            started_when_marked.append(chat.bus.get_queue("task-router").qsize())
+            await real(task_id, source, **kwargs)
+
+        monkeypatch.setattr(tasks, "mark_untrusted", mark)
+        (answer,) = await chat.say("创建并启动", ("looper_task_create", {**_CREATE, "start": True}))
+        assert answer["status"] == "ok", answer
+        task_id = answer["result"]["task_id"]
+        assert answer["result"]["started"] is True and _starts(chat) == [task_id]
+        assert started_when_marked[0] == 0  # the first mark came before any start was sent
+        assert await tasks.untrusted_inputs(task_id, pool=pool) == ("leads",)
+
+    run_db(test, monkeypatch)
+
+
+def test_a_leads_mark_that_cannot_be_written_leaves_the_created_task_ready(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from looper.db import tasks
+
+    async def test(pool: Any) -> None:
+        _operator(monkeypatch)
+        await _project(pool)
+        chat = _Chat(tmp_path)
+        _leads_session(chat, monkeypatch)
+
+        async def broken(task_id: str, source: str, **kwargs: Any) -> None:
+            raise RuntimeError("database is down")
+
+        monkeypatch.setattr(tasks, "mark_untrusted", broken)
+        (answer,) = await chat.say("创建并启动", ("looper_task_create", {**_CREATE, "start": True}))
+        assert _error(answer) == "unavailable"  # as on main, where the same mark fails the call
+        assert _starts(chat) == []
+        (row,) = await pool.fetch("SELECT status FROM tasks")
+        assert row["status"] == "init"
 
     run_db(test, monkeypatch)
 

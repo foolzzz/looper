@@ -653,7 +653,7 @@ class ManagerOps:
                 return blocked
             outside = (await self._outside_content(turn)
                        if risk is not Risk.READ and tool.name in PROMPT_TEXT_TOOLS else ())
-            call = Call(arguments, turn, self._platform, scope=scope, outside=outside)
+            call = Call(arguments, turn, self._platform, scope=scope, outside=outside, mark_task=self._mark_task)
             impact = await receipts.escalate(tool, call, watch)
             _check_answering(turn)  # stopped while escalate read: nothing runs and the user is asked nothing
             if impact is not None:
@@ -741,7 +741,7 @@ class ManagerOps:
                 if await self._outbound_check(tool, arguments, turn, risk):
                     raise OpError(ErrorCode.BLOCKED, session_tools.SESSION_ERRORS[ErrorCode.BLOCKED])
             call = Call(arguments, turn, self._platform, scope=self._scope,
-                        confirmation={"session_key": session_key})
+                        confirmation={"session_key": session_key}, mark_task=self._mark_task)
             if tool.escalate is not None and await tool.escalate(call) is not None:
                 risk = Risk.HIGH
                 raise OpError(ErrorCode.FORBIDDEN, session_tools.HIGH_REFUSAL)
@@ -817,7 +817,8 @@ class ManagerOps:
                 raise OpError(ErrorCode.FORBIDDEN, "the operation was not run: this Manager may no longer do "
                                                    "it") from None
             result = _plain(await self._run_tool(tool, Call(pending.arguments, turn, self._platform, scope=scope,
-                                                          confirmation=pending.confirmation), watch))
+                                                          confirmation=pending.confirmation,
+                                                          mark_task=self._mark_task), watch))
         except Exception as exc:
             if isinstance(exc, OpError):
                 error = exc

@@ -56,7 +56,6 @@ GROUP_START_QUESTION = "现在开始吗？@我回复「开始」就会启动。"
 # What replaces the configuration's first line, and in a group chat the start question, for a task started as it
 # was created (``looper_task_create`` with ``start``).
 STARTED_HEAD = "任务已创建并启动："
-GROUP_STARTED = "任务已创建并启动。"
 # The keys of ``Call.confirmation`` for a new project whose confirmation also names the task's start: that it did, and
 # the digest of the exact arguments it asked about (a call whose arguments differ at confirmation is refused).
 START_WITH_PROJECT = "start_with_project"
@@ -347,7 +346,7 @@ async def _start_allowed(turn: Turn) -> bool:
     there does ``start`` start a task as it is created; a group chat, a member and an API client's turn never do."""
     from .service import operator_call
 
-    return not turn.autonomous and await operator_call(turn)
+    return not turn.autonomous and not turn.group and await operator_call(turn)
 
 
 async def _new_project(call: Call) -> str | None:
@@ -475,14 +474,9 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
         held = await _start_created(call, task_id, created, origin_session)
     started = asked and held is None
     if turn.group or origin_session is not None:
-        if started:
-            block = GROUP_STARTED
-            told = ("In this group chat Looper adds only that the task was started after your reply, not the task's "
-                    "configuration; do not list the configuration.")
-        else:
-            block = GROUP_START_QUESTION
-            told = ("In this group chat Looper adds only the question whether to start it now after your reply, not the "
-                    "task's configuration; do not repeat the question or list the configuration.")
+        block = GROUP_START_QUESTION  # a group chat and a task conversation never start a task as it is created
+        told = ("In this group chat Looper adds only the question whether to start it now after your reply, not the "
+                "task's configuration; do not repeat the question or list the configuration.")
     else:
         block = result["configuration"]
         if fallbacks:
@@ -518,6 +512,8 @@ async def _start_created(call: Call, task_id: str, created_project: bool, origin
         return "the project was not the one the user confirmed to create"
     from ..projects import start_ready_task
     try:
+        if call.mark_task is not None:  # before the start: a mark that cannot be written leaves the task ready
+            await call.mark_task(task_id)
         await start_ready_task(task_id, call.platform.bus, call.manager_address)
     except RequestError as exc:
         return f"it could not start now ({exc})"
