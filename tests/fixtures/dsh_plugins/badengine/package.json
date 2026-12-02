@@ -1,0 +1,1 @@
+{"name":"@synthetic/badengine","version":"0.0.1","type":"module","main":"index.js","exports":{".":"./index.js"},"engines":{"dsh":">=9.0.0"}}
