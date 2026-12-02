@@ -62,8 +62,10 @@ it.each([
 
 it.each([["", "workspace", "请先填写需求"], ["need", "", "请先选择有效目录"]])("draft validates requirement and directory", async (requirement, work_dir, reason) => {
   await show(task("draft", { requirement, work_dir }));
-  expect(button("开始").disabled).toBe(true); expect(host.textContent).toContain(reason);
-  await click("开始"); expect(writes).toEqual([]);
+  expect(button("开始")).toBeUndefined();
+  expect(host.textContent).toContain(reason);
+  expect(host.textContent).not.toContain("此控制将在后续步骤提供");
+  expect(writes).toEqual([]);
 });
 
 it("locks both baseline reads and writes while a double click waits for its first refresh", async () => {
@@ -233,11 +235,44 @@ it("a missing done operation is explicitly unavailable", async () => {
   await show(); await click("完成"); expect(host.textContent).toContain("完成暂不可用"); expect(button("完成").disabled).toBe(true);
 });
 
-it("pause, background and takeover are disabled with a concrete reason", async () => {
-  await show();
-  for (const label of ["暂停", "交给后台", "接手"]) {
-    expect(button(label).disabled).toBe(true); expect(button(label).getAttribute("aria-describedby")).toBeTruthy();
-    await click(label);
-  }
-  expect(host.textContent).toContain("此控制将在后续步骤提供"); expect(writes).toEqual([]);
+const ACTIVE = ["assigned", "running", "planning", "executing", "verifying", "stopping", "waiting_user", "awaiting_budget", "waiting", "pending"];
+
+it.each([
+  ["init", ["开始", "完成"]],
+  ["draft", ["开始", "完成"]],
+  ["failed", ["继续后台任务", "完成"]],
+  ["stopped", ["继续后台任务", "完成"]],
+  ["cancelled", ["继续后台任务", "完成"]],
+  ["completed", ["完成"]],
+])("%s shows only the ordinary actions that can run", async (status, labels) => {
+  await show(task(status));
+  expect([...host.querySelectorAll("[data-work-actions] button")].map((el) => el.textContent)).toEqual(labels);
+  expect(host.querySelector("[data-work-stop]")).toBeNull();
+  for (const gone of ["暂停", "交给后台", "接手"]) expect(button(gone)).toBeUndefined();
+  expect(host.textContent).not.toContain("此控制将在后续步骤提供");
+});
+
+it.each(ACTIVE)("%s shows only stop, on its own row", async (status) => {
+  await show(task(status));
+  expect([...host.querySelectorAll("[data-work-actions] button")]).toEqual([]);
+  const row = host.querySelector("[data-work-stop]");
+  const stop = row?.querySelector("button");
+  expect(stop?.textContent).toBe("停止后台任务");
+  expect(stop?.className).toContain("bg-destructive");
+  expect(row?.className).toContain("border-t");
+  expect(host.querySelector("[data-work-actions]")?.contains(stop!)).toBe(false);
+  for (const gone of ["暂停", "交给后台", "接手", "开始", "完成", "继续后台任务"]) expect(button(gone)).toBeUndefined();
+  expect(host.textContent).not.toContain("此控制将在后续步骤提供");
+});
+
+it("an unknown status has no control buttons and no placeholder", async () => {
+  await show(task("mystery"));
+  expect(host.querySelectorAll("button")).toHaveLength(0);
+  expect(host.textContent).toContain("未知任务状态，控制暂不可用");
+  expect(host.textContent).not.toContain("此控制将在后续步骤提供");
+});
+
+it("a completed task keeps done visible and disabled", async () => {
+  await show(task("completed"));
+  expect(button("完成").disabled).toBe(true);
 });

@@ -55,6 +55,7 @@ export function WorkRequirement({ task, onRefresh }: { task: TaskDetail; onRefre
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [unavailable, setUnavailable] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const ticket = useRef(0);
   const savingRef = useRef(false);
   const editVersion = useRef(1);
@@ -64,6 +65,7 @@ export function WorkRequirement({ task, onRefresh }: { task: TaskDetail; onRefre
   if (task.task_id !== taskKey) {
     setTaskKey(task.task_id);
     setEditing(false);
+    setExpanded(false);
     setText(body);
     setError("");
     setSaving(false);
@@ -132,6 +134,7 @@ export function WorkRequirement({ task, onRefresh }: { task: TaskDetail; onRefre
     })();
   };
 
+  const open = expanded || editing;
   return (
     <section aria-labelledby="work-requirement-title" data-work-requirement="" className="min-w-0 p-4">
       <h2 id="work-requirement-title" className="text-sm font-semibold">需求</h2>
@@ -146,9 +149,14 @@ export function WorkRequirement({ task, onRefresh }: { task: TaskDetail; onRefre
       ) : body === "" ? (
         <p className="mt-2 text-sm text-muted-foreground">尚未填写需求</p>
       ) : (
-        <p data-requirement-body className={`mt-2 text-sm ${BODY}`}>{body}</p>
+        <p data-requirement-body className={`mt-2 text-sm ${BODY}${open ? "" : " line-clamp-3"}`}>{body}</p>
       )}
-      {editable && !unavailable && !editing && (
+      {!editing && (
+        <Button type="button" variant="outline" className="mt-2" aria-expanded={open} onClick={() => setExpanded((value) => !value)}>
+          {open ? "收起" : "展开"}
+        </Button>
+      )}
+      {open && editable && !unavailable && !editing && (
         <Button type="button" variant="outline" className="mt-2" onClick={begin}>编辑</Button>
       )}
       {editing && (
@@ -161,7 +169,7 @@ export function WorkRequirement({ task, onRefresh }: { task: TaskDetail; onRefre
       )}
       {unavailable && <p role="status" className="mt-2 text-sm text-muted-foreground">需求编辑暂不可用</p>}
       {error && <p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
-      {history.length > 0 && (
+      {open && history.length > 0 && (
         <ol data-requirement-history className="mt-3 space-y-2">
           {history.map((version) => (
             <li key={version.version} data-version={version.version} className="rounded-md border border-border bg-card px-3 py-2">
