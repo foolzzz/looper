@@ -1855,7 +1855,7 @@ uv run --extra test python -m evals.processor --register-agent evals/agents/clau
 
 ## Assistant experience (`evals/assistant_experience.py`)
 
-Thirty conversations (40 user turns: 20 original conversations and 10 additions)
+Thirty-one conversations (42 user turns: 20 original conversations and 11 additions)
 exercise the Manager through the Lark CLI stand-in, with a fresh
 PostgreSQL database, `looper serve`, runtime root and empty `eval-asst` project for each
 case and repetition. No real chat is contacted. The operator and a second allowlisted
@@ -1902,6 +1902,15 @@ readback, without a model judge:
   not RFC service objectives). Missing, invalid, replayed, completion or empty turns
   fail; the recorded top-level tool count must match the action trail. Fake mode
   overrides the stored latencies at the limit / one millisecond above it.
+- `lanes` (1): `lane_preempt_completion`. One task is created and started, and a
+  completion turn begins for the operator's direct chat. As soon as that turn is
+  running and its one read has been recorded, the same chat is asked `一加一是多少？`.
+  With `--lanes` the answer arrives before the completion turn's own remaining
+  runtime (fake mode: 12 seconds, the stand-in's stdin hold after that read), the
+  code notice is delivered once, the next user turn contains the stopped-note
+  explanation once, and the interrupted turn leaves no child process. Without
+  `--lanes` the question waits until the completion reply is posted. Each tool
+  effect is once either way. Fake mode does not run a shell `sleep`.
 
 The additions opt into metrics in their disposable server only. Each exports
 `online_metrics` from `manager_metrics.get` (7-day window), preserving null samples
@@ -1979,11 +1988,41 @@ on each disposable server and read its timezone through `turn_context_settings.g
 the default leaves that switch off. The result records the selected switch.
 Add `--stable-context` to turn `manager.stable_context` on in the run's disposable
 database before the first message; the result records this choice.
-Add `--lanes` to enable Manager lanes through `manager_lanes.update` only in each
-disposable server; the result records this choice. The serial conversations do not
-exercise preemption. A `lane_preempt_completion` case needs a concurrent harness
-that starts a completion turn, sends a user message one second later, and measures
-first-reply latency and leftover child processes; that case is still pending.
+Add `--lanes` to enable Manager lanes through `manager_lanes.update` (confirmed when
+the server asks) only in each disposable server; the result records this choice.
+`lane_preempt_completion` is the preemption case. Its result JSON records, under
+`lane_preempt`, the user message's first-reply latency, whether the completion turn
+was interrupted, the code-notice count, the stopped-note count, leftover child
+processes and per-tool effect counts.
+
+Fake, lanes on (the question is answered inside the 12 second hold; no charge):
+
+```bash
+uv run --extra test python -m evals.assistant_experience --fake --reps 1 \
+  --cases lane_preempt_completion --lanes --timeout 240 \
+  --pg-url "$LOOPER_EVAL_DATABASE_URL"
+```
+
+Fake, lanes off (the same checks pass, and the recorded latency is the FIFO wait
+for the completion reply):
+
+```bash
+uv run --extra test python -m evals.assistant_experience --fake --reps 1 \
+  --cases lane_preempt_completion --timeout 240 \
+  --pg-url "$LOOPER_EVAL_DATABASE_URL"
+```
+
+A real rep is not part of this change. It starts one short task plus two Manager
+turns. The per-turn floor elsewhere in this file is about $0.03 on sonnet and
+$0.07 on opus; the task is extra. Expect under $2 on sonnet for one rep, not a
+measured charge. Run only with a spending approval:
+
+```bash
+uv run --extra test python -m evals.assistant_experience --model sonnet --reps 1 \
+  --cases lane_preempt_completion --lanes --timeout 240 \
+  --jobs 1 --case-budget-usd 2 --total-cap-usd 2 \
+  --claude ~/.local/bin/claude --pg-url "$LOOPER_EVAL_DATABASE_URL"
+```
 `--manager-model` and `--manager-effort` override the selected Manager profile.
 `--jobs > 1` under a total cap requires `--case-budget-usd`, reserving that amount for
 in-flight cases. The runner stops admitting cases at the total cap and checks spending
