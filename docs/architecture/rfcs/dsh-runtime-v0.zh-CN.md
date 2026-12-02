@@ -220,3 +220,16 @@ CLI 的 serve/PATH 探测已泛化，无新专属参数。Telegram/Lark 与 Dash
 | UI 浏览器、真实渠道和费用完整性 | **untested，待验收** | Dashboard/Telegram/Lark 共用 adapter；渠道仅替身，未真发。浏览器截图/build 本切片未重跑；有效 append 的 Claude/OMP 对照、官方 reader 与 root observed cost 的真实对账、summary/search/child/consult 费用覆盖均未知。 |
 
 排障时实际复现了任务超时、consult 启动/费用拒绝及审计回读失败；修复后上述完整 smoke 通过。原始阻塞是依赖 Claude 的健康检查误重启并取消 Reviewer；后续发现并修复无 MCP consult、受限 consult 计费、Worker 等待未来 Reviewer 的循环和审计 command 的 owner 不符。官方 Session reader 仍为 unavailable（9 个 owner 不可读），未宣称完整费用对账通过；其他未执行范围仍保持 untested。CLI 无专属参数，Dashboard、Telegram、Lark 的共享入口无需新增渠道参数或发送逻辑。
+
+## 10. 本地插件登记（登记一步，使用在后续 PR）
+
+DSH 插件是引擎属性，不进能力目录。本节只描述登记：把操作者指定的本地插件目录**复制**进 Looper 管理的内容寻址不可变存储，登记之后源目录不再被读取。实现在 `looper/agents/dsh_plugins.py`，入口是仅操作者可用的 v1 操作 `dsh_plugins.list / register / select / unregister`（`loopercli dsh-plugins …`）；不是 Manager 工具，API 客户端一律被拒（与 `#1963` 同一规则）。
+
+- **顺序**：`register` 先暂存（复制、离线安装、算指纹，**不运行任何插件代码**），答 `needs_confirmation`，确认文本列出文件清单、整棵已安装插件目录的指纹和两条原文警示（「插件工具不受 DSH 沙箱约束，在进程内以操作者身份执行。」「在准入网关上线之前，插件还能读到这个 Profile 的模型 API key。」）以及诚实边界（路径检查只防误改和间接注入，防不住同一操作系统用户的攻击者）。确认由服务端强制：没有走过确认暂存的调用在 `run` 里被拒。确认后才在一份临时副本（临时 DSH home 里）启动一次、记录工具与配置键；存入的是冒烟前的那棵树，复核等于确认过的指纹，冒烟写下的任何东西随临时副本丢弃。被拒绝的登记也可能已经运行过插件代码，并可能留下脱离进程组的子进程。
+- **复制规则**：整包目录，不带 `node_modules` 和 `.git`；符号链接、`.npmrc`、`.pnpmfile.cjs`/`.pnpmfile.mjs`、`pnpm-workspace.yaml`、非常规文件一律拒绝并列出；源目录必须是绝对路径，且不在、也不包含运行时根目录或任何已知工作目录（项目、任务、计划任务、模板、步骤工作区）。
+- **安装**：`pnpm install --offline --ignore-scripts --ignore-pnpmfile`，干净的 HOME 和 `npm_config_*`（从空环境构造，不继承 `NODE_*`、令牌或操作者的 `~/.npmrc`），存储目录在临时 HOME 内、按副本导入。依赖只接受绝对 `file:` 路径指向的 tarball，且其真实路径必须在插件自己的源目录之内（随副本复制、列入文件清单和哈希，包管理器从副本读取），其他写法登记时拒绝；tarball 清单里的传递依赖按同一规则逐个检查，路径、link、git、URL、workspace 写法一律拒绝，版本范围写法离线装不上（直接依赖拒绝，传递依赖使安装失败）；安装后再按锁文件和已安装树里的每个 `package.json` 复核；位于引擎自带范围（`@deepseek-ai/`、`@looper/`）的依赖拒绝（防同名遮蔽）；同名依赖指向两个不同 tarball 拒绝。安装/构建脚本不执行，确认文本里列出它们。
+- **指纹与存储**：存储里只有插件树（插件副本、它的 `node_modules`、锁文件、安装清单 `package.json`），没有 DSH home、`cordis*.yml` 或任何 profile 文件。sha256 覆盖的正是移入存储的那一遍遍历；文件内容、可执行位、符号链接目标都算；符号链接逐跳解析后指向树外的拒绝。`verify_registered` 对同一遍历重算并返回插件树路径，缺失、新增或改动任一字节都拒绝。封存后的存储保持只读：启动时每次新建一个可写的 DSH home，其 profile 用符号链接引用存储里的插件树（`place_tree`），引擎自己写的文件落在新 home 里；启动前必须先过 `verify_registered`，供后续 Agent Profile 启动调用。
+- **冒烟**：用本地假端点启动一次 `dsh --profile` 副本，stdout 出现非协议行则以 `stdout_polluted` 拒绝登记；工具集与不带插件的基线启动做差得到该插件注册的工具；插件工具与内置工具同名（定义不同，或同名出现两次）时记录并以 `tool_name_collision` 拒绝，不会被集合差悄悄吃掉（定义逐字节相同的同名工具无法区分，属已知限制）。冒烟没有沙箱，环境从空构造（私有 HOME 与 DSH home，无操作者令牌与数据库地址，本地假模型端点）。
+- **版本**：同名重登是新的不可变版本并成为默认选择，旧版本保留给运行中的会话；回滚是 `select` 旧版本；被 Profile 引用的插件不能卸载，错误里点名这些 Profile（引用查询随 Profile 字段落地，当前没有 Profile 字段，返回空）。
+- **可选内置插件**：显式白名单（代码常量，逐个评审），排除 hooks 桥和 MCP 客户端；config 键必须已知，路径型取值必须是绝对路径并通过与源目录相同的检查，config 进指纹，导出时凡键名含 key/token/secret/pass/auth/credential/cookie/session 的字符串、对象和数组整体掩码，形如 `Bearer …` 的取值掩码，URL 里的用户名密码替换，路径值只留哈希。
+- **未包含**：Profile 字段与 patch 生成、启动时调用 `verify_registered`、dashboard 页面、网关与平台工具。
