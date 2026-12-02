@@ -19,9 +19,10 @@ import re
 import secrets
 import shutil
 import string
+import subprocess
 import tempfile
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo
 
 from evals import lark_group as lark
@@ -458,6 +459,11 @@ def suite_status(rows: list[dict[str, Any]], *, stopped: bool, fake: bool) -> in
     return 0
 
 
+LEFTOVER_SETTLE_SEC = 5.0  # a child still exiting when the turn ended has this long before it counts as left
+LEFTOVER_POLL_SEC = 0.25
+COMMAND_CHARS = 300
+
+
 class _CountedPid:
     """A pid for ``proc_tree._tree``. The eval never signals it."""
 
@@ -469,28 +475,99 @@ class _CountedPid:
         raise RuntimeError('the lane preemption eval does not signal processes')
 
 
-def live_children(runtime_root: Path) -> set[int]:
-    """Live pids in recorded agent trees under ``runtime_root``, excluding each record's own agent pid.
+def agent_trees(runtime_root: Path) -> tuple[set[int], dict[int, int]]:
+    """The agent pids recorded under ``runtime_root``, and every other live pid of their trees with the agent whose
+    tree it is in.
 
-    The count uses ``proc_tree`` and never signals. The resident agent stays; a child it started does not.
+    Uses ``proc_tree`` and never signals.
     """
     from looper.agents import proc_tree
 
     directory = runtime_root / proc_tree.RECORDS_DIR
     if not directory.is_dir():
-        return set()
+        return set(), {}
     table = proc_tree._snapshot()
-    roots: set[int] = set()
-    found: set[int] = set()
-    for path in directory.glob('*.json'):
+    agents: set[int] = set()
+    owners: dict[int, int] = {}
+    for path in sorted(directory.glob('*.json')):
         try:
             pid = int(json.loads(path.read_text(encoding='utf-8'))['pid'])
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        roots.add(pid)
-        found.update(proc_tree._tree(_CountedPid(pid), table, {}))
+        agents.add(pid)
+        for found in proc_tree._tree(_CountedPid(pid), table, {}):
+            owners.setdefault(found, pid)
     alive = table or {}
-    return {pid for pid in found - roots if pid in alive}
+    return agents, {pid: agent for pid, agent in owners.items() if pid not in agents and pid in alive}
+
+
+def live_children(runtime_root: Path) -> set[int]:
+    """Live pids in recorded agent trees under ``runtime_root``, excluding each record's own agent pid.
+
+    The count uses ``proc_tree`` and never signals. The resident agent stays; a child it started does not.
+    """
+    return set(agent_trees(runtime_root)[1])
+
+
+def describe_processes(pids: Iterable[int]) -> dict[int, dict[str, Any]]:
+    """Each live pid's parent, group, start time and command line (home shortened to ``~``, at most
+    ``COMMAND_CHARS`` characters), from one ``ps``; a pid that has exited is left out."""
+    wanted = sorted(set(pids))
+    if not wanted:
+        return {}
+    try:
+        listed = subprocess.run(['ps', '-o', 'pid=,ppid=,pgid=,lstart=,command=', '-p', ','.join(map(str, wanted))],
+                                capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    home = str(Path.home())
+    described: dict[int, dict[str, Any]] = {}
+    for line in listed.stdout.splitlines():
+        fields = line.split(None, 8)  # pid, ppid, pgid, the five words of lstart, the command line
+        if len(fields) < 8:
+            continue
+        try:
+            pid, ppid, pgid = int(fields[0]), int(fields[1]), int(fields[2])
+        except ValueError:
+            continue
+        command = fields[8] if len(fields) > 8 else ''
+        described[pid] = {'pid': pid, 'ppid': ppid, 'pgid': pgid, 'started': ' '.join(fields[3:8]),
+                          'command': command.replace(home, '~')[:COMMAND_CHARS]}
+    return described
+
+
+def turn_baseline(runtime_root: Path) -> tuple[set[int], set[int], list[dict[str, Any]]]:
+    """The agents recorded now, the other live pids of their trees, and each of those described with its agent."""
+    agents, tree = agent_trees(runtime_root)
+    described = describe_processes(tree)
+    return agents, set(tree), [{**described.get(pid, {'pid': pid}), 'agent': agent}
+                               for pid, agent in sorted(tree.items())]
+
+
+def settle_leftovers(runtime_root: Path, baseline: set[int], baseline_agents: set[int], *,
+                     seconds: float = LEFTOVER_SETTLE_SEC, clock: Callable[[], float] = time.monotonic,
+                     sleep: Callable[[float], None] = time.sleep) -> tuple[set[int], set[int], list[dict[str, Any]]]:
+    """The children the completion turn had not started with: those found now, and those of them still running
+    after up to ``seconds`` (one that ends meanwhile was still exiting, not left behind) in the tree of an agent
+    recorded at the baseline. An agent recorded since (the resident that replaced one ended with its whole tree) did
+    not run the turn; its own processes are described but not left. With no agent at the baseline every tree counts.
+
+    Each found child is described as first seen, with the agent whose tree it is in, whether that agent was already
+    recorded at the baseline, and whether it was still running when the window closed.
+    """
+    _, tree = agent_trees(runtime_root)
+    found = {pid: tree[pid] for pid in leftover_pids(baseline, set(tree))}
+    described = describe_processes(found)
+    left = dict(found)
+    deadline = clock() + seconds
+    while left and clock() < deadline:
+        sleep(LEFTOVER_POLL_SEC)
+        _, tree = agent_trees(runtime_root)
+        left = {pid: agent for pid, agent in left.items() if tree.get(pid) == agent}
+    detail = [{**described.get(pid, {'pid': pid}), 'agent': agent, 'agent_at_baseline': agent in baseline_agents,
+               'still_running': pid in left} for pid, agent in sorted(found.items())]
+    turn_trees = {pid for pid, agent in left.items() if not baseline_agents or agent in baseline_agents}
+    return set(found), turn_trees, detail
 
 
 def leftover_pids(before: set[int], after: set[int]) -> set[int]:
@@ -1253,6 +1330,8 @@ class Session:
         events: list[dict[str, Any]] = []
         deadline = time.monotonic() + self.args.timeout
         baseline: set[int] | None = None
+        baseline_agents: set[int] = set()
+        baseline_detail: list[dict[str, Any]] = []
         sent_at: float | None = None
         replied_at: float | None = None
         reply_posted_at: datetime | None = None
@@ -1355,7 +1434,7 @@ class Session:
                     task_id = completion_task_id(final['task_ids'], final['events'])
                 event = completion_event_for_task(final['events'], task_id)
                 if event is not None and event['state'] == 'running' and baseline is None:
-                    baseline = live_children(runtime)
+                    baseline_agents, baseline, baseline_detail = turn_baseline(runtime)
                 if not sent_while_running and lane_question_due(event, final['actions'], fake=self.args.fake):
                     prior = len(posts())
                     publish(LANE_QUESTION_ID, LANE_QUESTION)
@@ -1398,7 +1477,7 @@ class Session:
         context = self.scenarios.with_suffix('.context.txt')
         captured = context.read_text(encoding='utf-8') if self.args.fake and context.is_file() else final.get('inputs') or ''
         if baseline is None:
-            baseline = live_children(runtime)
+            baseline_agents, baseline, baseline_detail = turn_baseline(runtime)
         window = Window(answer_text or '', datetime.now().astimezone(), self.secret)
         window.lanes = lanes_on
         window.hold_ms = lane_hold_ms(self.args.fake)
@@ -1407,7 +1486,8 @@ class Session:
         window.notice_count = sum(1 for post in seen if post['kind'] == 'notice'
                                   and any(head in post['text'] for head in lark.NOTICE))
         window.stopped_note_count = captured.count(STOPPED_NOTE)
-        window.leftover_children = len(leftover_pids(baseline, live_children(runtime)))
+        appeared, left, leftover_detail = settle_leftovers(runtime, baseline, baseline_agents)
+        window.leftover_children = len(left)
         window.tool_effect_counts = effect_counts(final['actions'])
         window.require_completion_read = self.args.fake
         window.completion_reply_before_user = user_waited_for_completion_turn(
@@ -1433,6 +1513,8 @@ class Session:
                                  'notice_count': window.notice_count,
                                  'stopped_note_count': window.stopped_note_count,
                                  'leftover_children': window.leftover_children,
+                                 'leftover_children_found': len(appeared), 'leftover_detail': leftover_detail,
+                                 'baseline_children': baseline_detail,
                                  'tool_effect_counts': window.tool_effect_counts,
                                  'completion_reply_before_user': window.completion_reply_before_user,
                                  'completion_ended_at': None if pinned is None else _iso(pinned.get('finished_at')),
