@@ -2926,8 +2926,16 @@ Manager tools.
   process each, built from the launch composition, while every other role stays on the runner
   pool with unchanged arguments. Before the first prompt the host checks that every entry
   activated; if not, the process group is ended, no prompt is sent and the step fails with a
-  typed reason. A lost control-plane lease refuses new sdk sessions. The step's output, usage
-  and session id are recorded as on the runner path. Platform tools, per-request admission,
+  typed reason. The run's identity marker (`LOOPER_AGENT_RUN`, taken from `Launch.environment()`)
+  is set on the process and passed to the model's shell through the composition's one identity
+  entry, so the in-run refusals of `looper` commands apply as on the runner path. A lost
+  control-plane lease refuses new sdk sessions, also when it is lost after the first check and
+  before the process is recorded (the process is then ended before any prompt). A run or task
+  budget cap cannot be checked before each model request here, so such a launch is refused before
+  any process starts (`budget_cap_unsupported`); the request-count limit stops the run at the
+  first response beyond it. Until the admission gateway ships, a plugin can still read this
+  Profile's model API key, and so can the model's shell through the process table. The step's
+  output, usage and session id are recorded as on the runner path. Platform tools, per-request admission,
   steering, agent rooms, read-only runs and Agent Profile plugins are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
