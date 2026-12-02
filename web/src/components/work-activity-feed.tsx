@@ -36,7 +36,25 @@ const phaseSummary = (event: ActivityEvent) => event.summary ?? "";
 
 type FeedDisplay =
   | { kind: "item"; row: WorkFeedRow }
-  | { kind: "phases"; firstSeq: number; shown: ActivityEvent[]; latest: ActivityEvent };
+  | { kind: "phases"; seqs: number[]; shown: ActivityEvent[]; latest: ActivityEvent };
+
+/** The key a phase run first showed. Later pages and live phases keep it, so an open row stays open. */
+function phaseRunAnchor(seqs: number[], memory: Map<number, number>): number {
+  const present = new Set(seqs);
+  let anchor: number | undefined;
+  for (const seq of seqs) {
+    const known = memory.get(seq);
+    if (known !== undefined && present.has(known)) {
+      anchor = known;
+      break;
+    }
+  }
+  if (anchor === undefined) anchor = seqs[0];
+  for (const seq of seqs) {
+    if (!memory.has(seq)) memory.set(seq, anchor);
+  }
+  return anchor;
+}
 
 const activityRow = (event: ActivityEvent): WorkFeedRow => ({
   source: "activity", id: event.seq, key: `activity:${event.seq}`, time: timestamp(event.created_at), activity: event,
@@ -59,7 +77,7 @@ function foldPhaseRun(run: ActivityEvent[], out: FeedDisplay[]) {
       if (i > 0 && phaseSummary(segment[i]) === phaseSummary(segment[i - 1])) continue;
       shown.push(segment[i]);
     }
-    out.push({ kind: "phases", firstSeq: segment[0].seq, shown, latest: segment[segment.length - 1] });
+    out.push({ kind: "phases", seqs: segment.map((event) => event.seq), shown, latest: segment[segment.length - 1] });
     segment = [];
   };
   for (let i = 0; i < run.length; i += 1) {
@@ -85,7 +103,12 @@ function foldPhaseRun(run: ActivityEvent[], out: FeedDisplay[]) {
   flush();
 }
 
-/** Phases fold across the whole timeline, including rows the default view hides and gates shown above. */
+/**
+ * Phase runs fold across rows this view does not draw.
+ * While "显示全部活动" is off, a tool call, task event or other detail row stays hidden and does not split the run.
+ * A row that is drawn — a message, an error, a step line, or any of those details once the toggle is on — ends the run.
+ * Gate rows are drawn in the "现在" block, not here, so they never split a run.
+ */
 export function displayFeed(rows: WorkFeedRow[], showAll: boolean): FeedDisplay[] {
   const out: FeedDisplay[] = [];
   let run: ActivityEvent[] = [];
@@ -99,9 +122,8 @@ export function displayFeed(rows: WorkFeedRow[], showAll: boolean): FeedDisplay[
       run.push(row.activity);
       continue;
     }
+    if (row.source === "gates" || (!showAll && isDetailRow(row))) continue;
     flush();
-    if (row.source === "gates") continue;
-    if (!showAll && isDetailRow(row)) continue;
     out.push({ kind: "item", row });
   }
   flush();
@@ -238,6 +260,12 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
     || (typeof a.id === "number" && typeof b.id === "number" ? a.id - b.id : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
   const [showAll, setShowAll] = useState(false);
+  const phaseKeys = useRef(new Map<number, number>());
+  const phaseOwner = useRef(owner);
+  if (phaseOwner.current !== owner) {
+    phaseOwner.current = owner;
+    phaseKeys.current.clear();
+  }
   const shown = displayFeed(rows, showAll);
   const activityBody = (activity: ActivityEvent, phase: boolean) => (
     <p className="px-3 pb-2 whitespace-pre-wrap [overflow-wrap:anywhere]">
@@ -249,7 +277,7 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
 
   return (
     <>
-      {(shared || taskId) && <div className="sticky top-0 z-10 border-b border-border bg-background">
+      {(shared || taskId) && <div className="sticky top-0 z-10 border-b border-border bg-background max-[800px]:static">
         {shared && <WorkNow task={shared} messages={messages} onGateChanged={onGateChanged} />}
         {taskId && <Button type="button" variant="outline" className="my-2" aria-pressed={showAll} onClick={() => setShowAll(value => !value)}>显示全部活动</Button>}
       </div>}
@@ -263,7 +291,7 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
       </Button>}
       {shown.map(entry => {
         if (entry.kind === "phases") {
-          const key = `activity:${entry.firstSeq}`;
+          const key = `activity:${phaseRunAnchor(entry.seqs, phaseKeys.current)}`;
           return <div key={key} data-feed-key={key} data-phase-count={entry.shown.length} data-row-time={timestamp(entry.latest.created_at)} className="relative min-w-0 shrink-0">
             {dividerBefore === key && <WorkSinceAway />}
             <details className="rounded border border-border text-xs text-muted-foreground">
