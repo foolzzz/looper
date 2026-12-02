@@ -196,3 +196,23 @@ def test_observe_only_never_refuses_what_main_ran(monkeypatch: pytest.MonkeyPatc
         ("not_this_turn", "t_write"): 1, ("no_binding", "t_write"): 1,
         ("unknown_binding", "t_write"): 1, ("unknown_binding", "t_read"): 1}
     assert report["mismatches"] == 4 and report["enforced"] is False
+
+
+def test_profile_isolation_alone_does_not_enforce_the_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enforcement follows the routing switch and stop, not the operator profile's group isolation: with only the
+    profile on and no group turn running, an unbound call still runs in the turn that is running."""
+    from looper.agents import session_routing
+
+    _mode(monkeypatch, False)
+    monkeypatch.setattr(session_routing, "_routing_enabled", False)
+    monkeypatch.setattr(session_routing, "_profile_isolation", True)
+
+    async def run() -> tuple[str, list[dict[str, Any]], bool]:
+        ops, ran = _ops()
+        ops.begin_turn(_turn("m1"), binding="b1")
+        answer = await ops.call("t_write", {"n": 1})  # no binding
+        await _settled(ops)
+        return _status(answer), ran, ops.binding_report()["enforced"]
+
+    status, ran, enforced = asyncio.run(run())
+    assert status == "ok" and ran == [{"n": 1}] and enforced is False
