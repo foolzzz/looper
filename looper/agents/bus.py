@@ -28,6 +28,11 @@ _PER_TASK_AGENT_TYPES = frozenset({"planner", "worker"})
 _TRANSIENT = frozenset({MessageType.STATUS_UPDATE.value})
 
 
+# Metadata key on a stored message: the id of the turn whose running Claude process already took the message
+# as input. A restart does not replay such a message; it would be answered and its tools run a second time.
+CONSUMED_INTO = "consumed_into_turn"
+
+
 def _journaled(envelope: MessageEnvelope) -> bool:
     kind = envelope.message_type
     return (kind.value if isinstance(kind, MessageType) else kind) not in _TRANSIENT
@@ -173,6 +178,19 @@ class MessageJournal:
         envelope.metadata["notice_claims"] = claims
         return True
 
+    def mark_consumed(self, message_id: str, turn_id: str) -> bool:
+        """Record that ``message_id`` was consumed natively into turn ``turn_id``; False when it is not stored."""
+        entries = self._entries()
+        found = False
+        for _, raw in entries:
+            if raw["message_id"] == message_id:
+                raw["metadata"][CONSUMED_INTO] = turn_id
+                found = True
+        if found:
+            self._replace(self._journal_path, "".join(json.dumps(raw, ensure_ascii=False) + "\n"
+                                                     for _, raw in entries))
+        return found
+
     def compact(self) -> None:
         """Remove delivered entries only after validating the complete journal."""
         if not self._journal_path.exists():
@@ -241,6 +259,10 @@ class MessageBus:
             if envelope.target.agent_type in _PER_TASK_AGENT_TYPES:
                 self._journal.mark_delivered(envelope.message_id)
                 dropped += 1
+            elif envelope.metadata.get(CONSUMED_INTO):
+                self._journal.mark_delivered(envelope.message_id)
+                logger.info("not replaying message %s: already consumed into turn %s", envelope.message_id,
+                            envelope.metadata[CONSUMED_INTO])
             else:
                 replay.append(envelope)
         if dropped:
@@ -257,6 +279,12 @@ class MessageBus:
         """Durably claim a notice before sending it, serialized with journal append and compaction."""
         async with self._journal_lock:
             return await self._journal_io(self._journal.claim_notice, envelope, notice)
+
+    async def mark_consumed(self, envelope: MessageEnvelope, turn_id: str) -> None:
+        """Durably record that a running turn took this message as input, serialized with append and compaction."""
+        envelope.metadata[CONSUMED_INTO] = turn_id
+        async with self._journal_lock:
+            await self._journal_io(self._journal.mark_consumed, envelope.message_id, turn_id)
 
     async def publish(self, envelope: MessageEnvelope) -> None:
         """Publish a message. Journaled before delivery for crash recovery (a status is not: ``_TRANSIENT``)."""

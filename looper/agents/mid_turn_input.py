@@ -259,6 +259,17 @@ class MidTurnInputs:
         task.add_done_callback(finished)
         return True  # this task now owns dispatch or merged delivery
 
+    async def _mark_consumed(self, envelope: MessageEnvelope, token: TurnToken) -> None:
+        """Make the consumption durable; a failure leaves today's at-least-once replay in charge."""
+        bus = getattr(self.agent, "_bus", None)
+        if bus is None:
+            return
+        try:
+            await bus.mark_consumed(envelope, token.message_id)
+        except Exception:
+            logger.warning("could not record that %s was consumed into %s", envelope.message_id, token.message_id,
+                           exc_info=True)
+
     async def _try_merge(self, session: ManagerSession, envelope: MessageEnvelope) -> bool:
         try:
             return await self._merge(session, envelope)
@@ -363,6 +374,8 @@ class MidTurnInputs:
                             self.agent.ops.stop_turn(turn)
                         self.agent.ops.begin_turn(turn, merged_token.binding, session_key=session.key)
                         self.agent.ops.publish_binding(merged_token.binding, session_key=session.key)
+                    # Once B's tool binding exists: a restart from here on must not replay what B already ran.
+                    await self._mark_consumed(envelope, token)
                 if event.get("type") == "result" and event.get("parent_tool_use_id") is None:
                     native.completed = True
                     await self._release_admission(envelope.message_id)
@@ -385,6 +398,7 @@ class MidTurnInputs:
                 return False
             pending.state = InputState.CONFIRMED
             running.inputs.append(item)
+            await self._mark_consumed(envelope, token)
             # After confirmed consumption, never queue a duplicate because a chat/metrics write failed.
             try:
                 async with asyncio.timeout(10):
