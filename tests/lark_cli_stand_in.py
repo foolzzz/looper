@@ -209,15 +209,30 @@ if args[:6] == ["im", "+messages-mget", "--as", "bot", "--no-reactions", "--mess
     answer({{"ok": True, "identity": "bot", "data": {{"messages": messages, "total": len(messages)}}}})
 if args == ["event", "consume", "im.message.receive_v1", "--as", "bot"]:
     # Like lark-cli 1.0.97: stdin EOF is the signal to stop, so a consumer whose stdin is /dev/null or closed
-    # stops before it delivers anything.
+    # stops before it delivers anything. Without LARK_EVAL_FOLLOW the world loaded at start is delivered once.
     import os, select
     ready, _, _ = select.select([0], [], [], 0.2)
     if ready and os.read(0, 1) == b"":
         print("[event] stdin closed — shutting down.", file=sys.stderr, flush=True)
         sys.exit(0)
-    for event in world["events"]:
-        print(json.dumps(event), flush=True)
-    sys.exit(0)
+    if os.environ.get("LARK_EVAL_FOLLOW") != "1":
+        for event in world["events"]:
+            print(json.dumps(event), flush=True)
+        sys.exit(0)
+    seen = set()
+    while True:
+        ready, _, _ = select.select([0], [], [], 0.2)
+        if ready and os.read(0, 1) == b"":
+            print("[event] stdin closed — shutting down.", file=sys.stderr, flush=True)
+            sys.exit(0)
+        current = json.load(open({world!r}))
+        for event in current.get("events") or []:
+            message_id = event.get("message_id")
+            if message_id in seen:
+                continue
+            seen.add(message_id)
+            print(json.dumps(event), flush=True)
+        time.sleep(0.3)
 refuse('unknown command "%s" for "lark-cli"' % args[0])
 """
 
