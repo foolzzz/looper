@@ -9,7 +9,7 @@ export interface SystemStatus {
   channels: { web: WebHealth };
   /** The startup self-check, as `looper doctor` prints it. */
   checks: SelfCheck[];
-  /** True for a password session, which can sign out; false for the local browser's auto-login. */
+  /** True for a browser session (password or sign-in link), which can sign out. */
   can_sign_out: boolean;
   drain?: { phase: "serving" | "draining" | "drained" };
   turn_binding?: TurnBindingStatus;

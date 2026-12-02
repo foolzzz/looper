@@ -133,6 +133,8 @@ it("keeps the viewport steady when a late tool result grows above it, then follo
   const task = { task_id: "a", status: "completed", gates: [] } as unknown as TaskDetail;
   const record = { source: "tool" as const, id: "tool", name: "lookup", created_at: "2025-01-01T00:00:00Z" };
   await act(async () => root.render(pane(a, ["1", "2", "3", "4", "5"], { task, records: [record] }))); await flush();
+  const toggle = [...host.querySelectorAll("button")].find((item) => item.textContent === "显示全部活动");
+  if (toggle && toggle.getAttribute("aria-pressed") !== "true") await act(async () => { toggle.click(); });
   const viewport = () => host.querySelector('[aria-label="对话历史"]') as HTMLElement;
   viewport().scrollTop = 132; act(() => viewport().dispatchEvent(new Event("scroll")));
   layout.expand("tool:tool", 180);

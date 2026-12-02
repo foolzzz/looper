@@ -26,6 +26,7 @@ const KIND_ICON: Record<TaskStep["kind"], LucideIcon> = {
 };
 
 const PREVIEW = 80;
+const CURRENT_STEP = new Set(["dispatched", "running", "deciding", "consulting", "waiting_user"]);
 
 function workStatusText(status: string): string {
   return Object.hasOwn(WORK_STATUS, status) ? WORK_STATUS[status] : `未知状态 ${status}`;
@@ -98,25 +99,26 @@ export function WorkSteps({ task, onOpenGate }: {
   const active = isActiveTask(task);
 
   return (
-    <section id="work-steps" aria-labelledby="work-steps-title" data-work-steps="" className="min-w-0 max-w-full overflow-x-auto p-4">
+    <section id="work-steps" aria-labelledby="work-steps-title" data-work-steps="" className="min-w-0 max-w-full p-4">
       <h2 id="work-steps-title" className="text-sm font-semibold">计划与步骤</h2>
       {steps.length === 0 ? (
         <p className="mt-2 text-sm text-muted-foreground">尚无步骤</p>
       ) : (
         <>
           <p data-step-progress className="mt-1 text-xs text-muted-foreground">{progressText(steps, gates)}</p>
-          <ol className="mt-3 min-w-0 divide-y divide-border overflow-x-auto rounded-lg border border-border bg-card">
+          <ol className="mt-3 min-w-0 divide-y divide-border rounded-lg border border-border bg-card">
             {steps.map((step) => {
               const gate = step.kind === "gate" ? gates.get(step.id) : undefined;
               const name = step.step_key || step.id;
+              const current = CURRENT_STEP.has(step.status);
               return (
-                <li key={step.id} data-step-key={step.step_key} data-kind={step.kind} className="min-w-0 px-3 py-2">
+                <li key={step.id} data-step-key={step.step_key} data-kind={step.kind} data-current-step={current ? "true" : "false"} className={current ? "min-w-0 bg-accent px-3 py-2" : "min-w-0 px-3 py-2"}>
                   <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                     <KindMark kind={step.kind} />
                     {step.kind === "gate" ? (
-                      <button type="button" className={CONTROL} onClick={() => onOpenGate(step)}>{name}</button>
+                      <button type="button" className={`${CONTROL} min-w-0 max-w-full truncate`} title={name} onClick={() => onOpenGate(step)}>{name}</button>
                     ) : (
-                      <a className={CONTROL} href={workStepHref(task.task_id, step.id)}>{name}</a>
+                      <a className={`${CONTROL} min-w-0 max-w-full truncate`} title={name} href={workStepHref(task.task_id, step.id)}>{name}</a>
                     )}
                     {step.kind === "wait" ? <WaitBadge state={waits.get(step.id)?.state ?? "pending"} language="zh-CN" /> :
                       gate ? <GateBadge gate={gate} active={active} language="zh-CN" /> :

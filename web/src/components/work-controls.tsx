@@ -25,7 +25,7 @@ export function WorkControls(props: Props) {
   return <Controls key={props.task.task_id} {...props} />;
 }
 
-function Controls({ task, onRefresh, onResult, disabled, compact }: Props) {
+function Controls({ task, onRefresh, onResult, disabled }: Props) {
   const [result, setResult] = useState<WorkControlResult>({ phase: "idle" });
   const [unavailable, setUnavailable] = useState<Action | null>(null);
   const request = useRef<Request | null>(null);
@@ -146,25 +146,25 @@ function Controls({ task, onRefresh, onResult, disabled, compact }: Props) {
     void read(pending);
   };
   const startable = task.status === "init" || task.status === "draft" || RESTARTABLE.has(task.status);
-  const direct = startable || task.status === "completed";
   const blocked = disabled || result.phase === "requesting" || result.phase === "accepted" || result.phase === "error";
   const draftReason = task.status === "draft" ? !task.requirement?.trim() ? "请先填写需求" : !task.work_dir?.trim() ? "请先选择有效目录" : "" : "";
   const startUnavailable = unavailable === "start" ? task.status === "draft" ? "此服务器尚未提供草稿开始入口" : "开始暂不可用" : "";
+  const showStart = startable && !draftReason;
   return <section aria-labelledby="work-controls-title" className="min-w-0 p-4">
     <h2 id="work-controls-title" className="text-sm font-semibold">任务控制</h2>
-    <div className="mt-2 flex flex-wrap gap-2">
-      {startable && <Button variant="outline" disabled={blocked || !!draftReason || !!startUnavailable} aria-describedby="work-start-reason" onClick={() => void run("start")}>
+    <div data-work-actions className="mt-2 flex flex-wrap gap-2">
+      {showStart && <Button variant="outline" disabled={blocked || !!startUnavailable} aria-describedby="work-start-reason" onClick={() => void run("start")}>
         {RESTARTABLE.has(task.status) ? "继续后台任务" : "开始"}
       </Button>}
-      {ACTIVE.has(task.status) && <Button variant="outline" disabled={blocked || unavailable === "stop"} onClick={() => void run("stop")}>停止后台任务</Button>}
-      {direct && <Button variant="outline" disabled={blocked || unavailable === "done" || task.status === "completed"} onClick={() => void run("done")}>完成</Button>}
-      {!compact && ["暂停", "交给后台", "接手"].map(label => <Button key={label} variant="outline" disabled aria-describedby="work-future-control-reason">{label}</Button>)}
+      {startable && <Button variant="outline" disabled={blocked || unavailable === "done"} onClick={() => void run("done")}>完成</Button>}
     </div>
+    {ACTIVE.has(task.status) && <div data-work-stop className="mt-3 border-t border-border pt-3">
+      <Button variant="destructive" disabled={blocked || unavailable === "stop"} onClick={() => void run("stop")}>停止后台任务</Button>
+    </div>}
     <p id="work-start-reason" className="mt-2 text-xs text-muted-foreground">{draftReason || startUnavailable}</p>
     {unavailable === "done" && <p className="mt-2 text-xs text-muted-foreground">完成暂不可用</p>}
     {unavailable === "stop" && <p className="mt-2 text-xs text-muted-foreground">停止后台任务暂不可用</p>}
-    {!direct && !ACTIVE.has(task.status) && <p className="mt-2 text-xs text-muted-foreground">未知任务状态，控制暂不可用</p>}
-    {!compact && <p id="work-future-control-reason" className="mt-2 text-xs text-muted-foreground">此控制将在后续步骤提供</p>}
+    {!startable && !ACTIVE.has(task.status) && task.status !== "completed" && <p className="mt-2 text-xs text-muted-foreground">未知任务状态，控制暂不可用</p>}
     {result.phase !== "idle" && <p role="status" className="mt-2 text-sm">
       {result.phase === "requesting" ? "正在请求 · 操作尚未确认" : result.phase === "accepted" ? "服务器已接受 · 操作尚未确认" : result.phase === "settled" ? "操作已确认" : "操作尚未确认"}
     </p>}

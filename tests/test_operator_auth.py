@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import os
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -19,7 +21,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from looper.agents import operator_auth
+from looper import cli
+from looper.agents import auth_commands, operator_auth
 from looper.agents.http_server import AgentHTTPServer
 
 TOKEN = "operator_" + "a" * 32
@@ -98,10 +101,11 @@ def _request(port: int, line: str, headers: dict[str, str] | None = None, body: 
         ("GET /api/nothing-here", None, 401),
         ("GET /api/nothing-here", "wrong", 401),
         ("GET /api/nothing-here", "operator", 404),
-        ("GET /api/nothing-here", "cookie", 404),
+        ("GET /api/nothing-here", "cookie", 401),
+        ("GET /api/nothing-here", "session", 404),
         ("GET /api/nothing-here", "other_port", 401),
         ("GET /api/nothing-here", "agent", 401),
-        ("GET /api/nothing-here", "agent_and_cookie", 404),
+        ("GET /api/nothing-here", "agent_and_session", 404),
         ("GET /api/nothing-here", "mixed_case_bearer", 404),
         ("POST /api/v1/operator_chat/stop", "agent", 401),
         ("POST /api/v1/operator_chat/turn", "agent", 401),
@@ -122,6 +126,7 @@ def test_route_credentials(tmp_path: Path, transport: str, line: str, credential
     async def run() -> None:
         async with _login_server(tmp_path, transport) as server:
             port = server._port
+            session = await _sign_in(server)
             credentials = {
                 None: {},
                 "wrong": {"Authorization": "Bearer wrong"},
@@ -129,9 +134,8 @@ def test_route_credentials(tmp_path: Path, transport: str, line: str, credential
                 "agent": {"Authorization": f"Bearer {AGENT}"},
                 "cookie": {"Cookie": f"other=value; looper_operator_{port}={TOKEN}"},
                 "other_port": {"Cookie": f"looper_operator_{port + 1}={TOKEN}"},
-                "agent_and_cookie": {
-                    "Authorization": f"Bearer {AGENT}", "Cookie": f"looper_operator_{port}={TOKEN}",
-                },
+                "session": session,
+                "agent_and_session": {"Authorization": f"Bearer {AGENT}", **session},
                 "mixed_case_bearer": {"Authorization": f"bEaReR {TOKEN}"},
             }
             body = '{"prompt": "changed"}' if line.startswith("PUT ") else ""
@@ -185,25 +189,247 @@ except urllib.error.HTTPError as error:
     asyncio.run(run())
 
 
-def _assert_cookie(headers: dict[str, str], port: int, *, referrer: str = "same-origin") -> None:
-    cookie, *attributes = headers["set-cookie"].split("; ")
-    assert cookie == f"looper_operator_{port}={TOKEN}"
-    assert set(attributes) == {"Path=/", "HttpOnly", "SameSite=Strict"}
-    assert headers["cache-control"] == "no-store"
-    assert headers["referrer-policy"] == referrer
+def _assert_signed_out(headers: dict[str, str], body: str, port: int) -> None:
+    assert "<html>dashboard</html>" not in body and "looper dashboard" in body
+    assert f"looper_session_{port}=" not in headers.get("set-cookie", "")
+    assert TOKEN not in body and TOKEN not in json.dumps(headers)
 
 
-@pytest.mark.parametrize("path", ["/", "/index.html", "/tasks/task-1"])
-def test_page_navigation_signs_in(tmp_path: Path, transport: str, path: str) -> None:
+async def _link(server: AgentHTTPServer, headers: dict[str, str] | None = None, *, method: str = "POST"
+                ) -> tuple[int, dict[str, str], str]:
+    return await _send(server, f"{method} /api/sign_in_link",
+                       {"Authorization": f"Bearer {TOKEN}"} if headers is None else headers)
+
+
+def link_session(server: AgentHTTPServer) -> dict[str, str]:
+    """The cookie header of a session like the one a sign-in link makes, without the exchange."""
+    session_id = server._sessions.create(operator_auth.LINK_SESSION)
+    return {"Cookie": f"{server._session_cookie_name()}={session_id}"}
+
+
+async def _path(server: AgentHTTPServer) -> str:
+    status, _, body = await _link(server)
+    assert status == 200, body
+    return json.loads(body)["path"]
+
+
+async def _sign_in(server: AgentHTTPServer) -> dict[str, str]:
+    """The cookie header of a browser that followed a sign-in link."""
+    status, headers, _ = await _send(server, f"GET {await _path(server)}")
+    assert status == 200
+    return {"Cookie": next(line for line in headers["set-cookie"].splitlines()
+                           if line.startswith("looper_session_")).split(";", 1)[0]}
+
+
+@pytest.mark.parametrize("path", ["/", "/index.html", "/tasks/task-1", "/login"])
+@pytest.mark.parametrize("headers", [{}, NAVIGATE])
+def test_a_page_load_without_a_session_gets_the_login_page(tmp_path: Path, transport: str, path: str,
+                                                          headers: dict[str, str]) -> None:
     async def run() -> None:
         async with _login_server(tmp_path, transport) as server:
-            port = server._port
-            status, headers, body = await _send(server, f"GET {path}", NAVIGATE)
+            status, response, body = await _send(server, f"GET {path}", headers)
             assert status == 200
-            assert "dashboard" in body
-            _assert_cookie(headers, port)
+            _assert_signed_out(response, body, server._port)
+            assert "set-cookie" not in response
+            _policies(response)
 
     asyncio.run(run())
+
+
+def test_a_sign_in_link_signs_a_local_browser_in_once(tmp_path: Path, transport: str,
+                                                      caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("DEBUG")
+
+    async def run() -> str:
+        async with _login_server(tmp_path, transport) as server:
+            status, headers, body = await _link(server)
+            assert status == 200 and headers["cache-control"] == "no-store"
+            answer = json.loads(body)
+            assert set(answer) == {"path", "expires_in"} and answer["expires_in"] == 60
+            path = answer["path"]
+            assert path.startswith("/login?code=") and TOKEN not in path
+            status, headers, body = await _send(server, f"GET {path}", NAVIGATE)
+            assert status == 200
+            _policies(headers)
+            # A page of this server moves on, so the browser sends the SameSite=Strict cookie whoever opened the link.
+            assert '<meta http-equiv="refresh" content="0;url=/">' in body
+            cookie, *attributes = headers["set-cookie"].split("; ")
+            name, value = cookie.split("=", 1)
+            assert name == f"looper_session_{server._port}"
+            assert set(attributes) == {"Path=/", "HttpOnly", "SameSite=Strict", "Max-Age=604800"}
+            assert value != TOKEN and TOKEN not in json.dumps(headers) + body
+            assert path.split("=", 1)[1] != value
+            session = {"Cookie": cookie}
+            assert (await _send(server, "GET /api/nothing-here", session))[0] == 404
+            status, headers, body = await _send(server, "GET /", session)
+            assert status == 200 and "<html>dashboard</html>" in body and "set-cookie" not in headers
+            assert headers["cache-control"] == "no-store"
+            status, headers, _ = await _send(server, "GET /login", session)
+            assert status == 303 and headers["location"] == "/"
+            # Used up.
+            status, headers, body = await _send(server, f"GET {path}", NAVIGATE)
+            assert status == 401 and "set-cookie" not in headers
+            assert "expired or was already used" in body
+            # A browser already signed in just goes on.
+            status, headers, _ = await _send(server, f"GET {path}", session)
+            assert status == 303 and headers["location"] == "/" and "set-cookie" not in headers
+            return path.split("=", 1)[1]
+
+    code = asyncio.run(run())
+    assert code not in caplog.text and TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["expired", "unknown", "token", "password_set", "restart"])
+def test_a_sign_in_link_stops_working(tmp_path: Path, transport: str, kind: str) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            now = [1.0]
+            server._sign_in_codes = operator_auth.SignInCodes(clock=lambda: now[0])
+            path = await _path(server)
+            if kind == "expired":
+                now[0] += 60
+            elif kind in ("unknown", "token"):
+                path = "/login?code=" + {"unknown": "x" * 43, "token": TOKEN}[kind]
+            elif kind == "password_set":
+                status, _, answer = await _send(server, "POST /api/v1/auth/set_password",
+                                                {"Authorization": f"Bearer {TOKEN}"}, json.dumps({"password": PASSWORD}))
+                assert status == 200, answer
+            else:
+                server._sign_in_codes = operator_auth.SignInCodes()
+            status, headers, body = await _send(server, f"GET {path}", NAVIGATE)
+            assert status == 401 and "set-cookie" not in headers
+            _assert_signed_out(headers, body, server._port)
+
+    asyncio.run(run())
+
+
+def test_a_sign_in_link_works_until_it_expires(tmp_path: Path, transport: str) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            now = [1.0]
+            server._sign_in_codes = operator_auth.SignInCodes(clock=lambda: now[0])
+            path = await _path(server)
+            now[0] += 59.9
+            assert "set-cookie" in (await _send(server, f"GET {path}"))[1]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["forwarded", "x_forwarded_for", "host", "peer"])
+def test_only_a_direct_local_request_uses_a_sign_in_link(tmp_path: Path, kind: str) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, "memory") as server:
+            server._host = "0.0.0.0"
+            path = await _path(server)
+            headers = {"forwarded": {"Forwarded": "for=10.0.0.8"},
+                       "x_forwarded_for": {"X-Forwarded-For": "10.0.0.8"},
+                       "host": {"Host": "10.0.0.5:1234"}, "peer": {}}[kind]
+            peer = "10.0.0.5" if kind == "peer" else "127.0.0.1"
+            status, response, body = await _send(server, f"GET {path}", headers, peer=peer)
+            assert status == 401 and "set-cookie" not in response
+            _assert_signed_out(response, body, server._port)
+            # Neither can such a request ask for one.
+            status, _, body = await _send(server, "POST /api/sign_in_link",
+                                          {"Authorization": f"Bearer {TOKEN}", **headers}, peer=peer)
+            assert status == 403 and "code=" not in body
+            # The refusal did not use the link up.
+            assert "set-cookie" in (await _send(server, f"GET {path}"))[1]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("credential", "method", "expected"), [
+    ("none", "POST", 401), ("wrong", "POST", 401), ("agent", "POST", 401), ("cookie", "POST", 401),
+    ("memory", "POST", 401), ("session", "POST", 403), ("operator", "GET", 405), ("operator", "POST", 200),
+])
+def test_only_the_operator_token_asks_for_a_sign_in_link(tmp_path: Path, transport: str, credential: str,
+                                                        method: str, expected: int) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            headers = {"none": {}, "wrong": {"Authorization": "Bearer wrong"},
+                       "agent": {"Authorization": f"Bearer {AGENT}"},
+                       "cookie": {"Cookie": f"looper_operator_{server._port}={TOKEN}"},
+                       "memory": {"Authorization": f"Bearer {operator_auth.retrieval_token(TOKEN)}"},
+                       "operator": {"Authorization": f"Bearer {TOKEN}"},
+                       "session": await _sign_in(server) if credential == "session" else {}}[credential]
+            status, _, body = await _link(server, headers, method=method)
+            assert status == expected
+            assert ("code=" in body) is (expected == 200)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("path", ["/", "/login"])
+def test_a_token_cookie_opens_no_page_and_is_removed(tmp_path: Path, transport: str, path: str) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            name = f"looper_operator_{server._port}"
+            status, headers, body = await _send(server, f"GET {path}", {**NAVIGATE, "Cookie": f"{name}={TOKEN}"})
+            assert status == 200
+            _assert_signed_out(headers, body, server._port)
+            assert headers["set-cookie"] == f"{name}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+            status, headers, _ = await _send(server, f"GET {await _path(server)}", {"Cookie": f"{name}={TOKEN}"})
+            assert f"{name}=; Path=/; Max-Age=0" in headers["set-cookie"]
+
+    asyncio.run(run())
+
+
+def test_a_sign_in_link_session_ends_by_expiry_and_sign_out(tmp_path: Path, transport: str) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            now = [1.0]
+            server._sessions = operator_auth.Sessions(clock=lambda: now[0])
+            session = await _sign_in(server)
+            now[0] += 604800
+            assert (await _send(server, "GET /api/nothing-here", session))[0] == 401
+            session = await _sign_in(server)
+            # A dashboard behind an https address still signs this machine's http page out.
+            server._dashboard_url = "https://dashboard.example"
+            status, _, _ = await _send(server, "POST /logout", {
+                **session, "Origin": f"http://127.0.0.1:{server._port}"})
+            assert status == 303
+            assert (await _send(server, "GET /api/nothing-here", session))[0] == 401
+
+    asyncio.run(run())
+
+
+def test_a_forwarded_sign_out_needs_the_dashboards_scheme(tmp_path: Path, transport: str) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            session = await _sign_in(server)
+            server._dashboard_url = "https://dashboard.example"
+            status, _, _ = await _send(server, "POST /logout", {
+                **session, "Origin": f"http://127.0.0.1:{server._port}", "X-Forwarded-For": "10.0.0.8"})
+            assert status == 403
+            assert (await _send(server, "GET /api/nothing-here", session))[0] == 404
+
+    asyncio.run(run())
+
+
+def test_setting_a_password_through_the_api_ends_sign_ins(tmp_path: Path, transport: str) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            session = await _sign_in(server)
+            path = await _path(server)
+            status, _, body = await _send(server, "POST /api/v1/auth/set_password",
+                                          {"Authorization": f"Bearer {TOKEN}"}, '{"password": "synthetic-password"}')
+            assert status == 200, body
+            assert (await _send(server, "GET /api/nothing-here", session))[0] == 401
+            assert (await _send(server, f"GET {path}"))[0] == 401
+
+    asyncio.run(run())
+
+
+def test_sign_in_codes_are_single_use_expire_and_are_capped() -> None:
+    now = [0.0]
+    codes = operator_auth.SignInCodes(clock=lambda: now[0])
+    first = codes.create()
+    assert codes.redeem(first) and not codes.redeem(first)
+    made = [codes.create() for _ in range(21)]
+    assert len(set(made)) == 21 and not codes.redeem(made[0])
+    assert codes.redeem(made[1])
+    now[0] = 60.0
+    assert not codes.redeem(made[2])
 
 
 def test_a_socket_carries_the_same_exchange(tmp_path: Path) -> None:
@@ -214,8 +440,11 @@ def test_a_socket_carries_the_same_exchange(tmp_path: Path) -> None:
             status, _, _ = await _send(server, "GET /api/nothing-here", {"Authorization": f"Bearer {TOKEN}"})
             assert status == 404
             status, headers, body = await _send(server, "GET /", NAVIGATE)
-            assert status == 200 and "dashboard" in body
-            _assert_cookie(headers, server._port)
+            assert status == 200
+            _assert_signed_out(headers, body, server._port)
+            session = await _sign_in(server)
+            status, _, body = await _send(server, "GET /", session)
+            assert status == 200 and "dashboard</html>" in body
 
     asyncio.run(run())
 
@@ -251,9 +480,9 @@ def test_other_requests_do_not_sign_in(tmp_path: Path, transport: str, path: str
         ("127.0.0.1:18834", None, False),
     ],
 )
-def test_sign_in_requires_loopback_host_and_peer(host: str, peer: str | None, expected: bool) -> None:
+def test_a_direct_local_request_has_a_loopback_host_and_peer(host: str, peer: str | None, expected: bool) -> None:
     headers = {"host": host, **{k.lower(): v for k, v in NAVIGATE.items()}}
-    assert operator_auth.signs_in(headers, peer_host=peer) is expected
+    assert operator_auth.direct_loopback(headers, peer_host=peer) is expected
 
 
 class MemoryWriter:
@@ -263,8 +492,10 @@ class MemoryWriter:
     def write(self, data: bytes) -> None:
         self.data.extend(data)
 
+    peer = "127.0.0.1"
+
     def get_extra_info(self, name: str) -> tuple[str, int]:
-        return ("127.0.0.1", 12345)
+        return (self.peer, 12345)
 
     def close(self) -> None:
         pass
@@ -284,10 +515,10 @@ def transport() -> str:
 
 
 @asynccontextmanager
-async def _login_server(tmp_path: Path, transport: str) -> AsyncIterator[AgentHTTPServer]:
+async def _login_server(tmp_path: Path, transport: str, token: str = TOKEN) -> AsyncIterator[AgentHTTPServer]:
     (tmp_path / "index.html").write_text("<html>dashboard</html>")
     server = AgentHTTPServer(
-        port=0, operator_token=TOKEN, static_dir=tmp_path, runtime_root=tmp_path,
+        port=0, operator_token=token, static_dir=tmp_path, runtime_root=tmp_path,
         web_adapter=SimpleNamespace(), task_router=SimpleNamespace(), supervisor=SimpleNamespace(),
         manager_ops=ManagerOps(), dashboard_url="http://dashboard.example",
     )
@@ -302,8 +533,8 @@ async def _login_server(tmp_path: Path, transport: str) -> AsyncIterator[AgentHT
             await server.stop()
 
 
-async def _send(server: AgentHTTPServer, line: str, headers: dict[str, str] | None = None, body: str = ""
-                ) -> tuple[int, dict[str, str], str]:
+async def _send(server: AgentHTTPServer, line: str, headers: dict[str, str] | None = None, body: str = "", *,
+                peer: str = "127.0.0.1") -> tuple[int, dict[str, str], str]:
     request = _request(server._port, line, headers, body)
     if server._server is not None:
         return await _exchange(server._port, request)
@@ -311,6 +542,7 @@ async def _send(server: AgentHTTPServer, line: str, headers: dict[str, str] | No
     reader.feed_data(request.encode())
     reader.feed_eof()
     writer = MemoryWriter()
+    writer.peer = peer
     await server._handle_connection(reader, writer)
     head, _, body = writer.data.decode().partition("\r\n\r\n")
     lines = head.split("\r\n")
@@ -692,18 +924,19 @@ def test_private_write_cleans_up_after_failure(tmp_path: Path, monkeypatch: pyte
 def test_sessions_expire_invalidate_end_and_keep_only_100() -> None:
     now = [10.0]
     sessions = operator_auth.Sessions(clock=lambda: now[0])
-    issued = [sessions.create(USER, b"hash") for _ in range(101)]
-    assert len(sessions._sessions) == 100
+    issued = [sessions.create(b"hash") for _ in range(101)]
+    assert len(sessions._memory) == 100
     assert not sessions.valid(issued[0], b"hash")
     assert all(sessions.valid(value, b"hash") for value in issued[1:])
     assert re.fullmatch(r"[A-Za-z0-9_-]{43}", issued[-1])
     assert not sessions.valid(issued[-1], b"changed")
-    sessions.end(issued[-1])
+    sessions.end(issued[-1], b"hash")
     assert not sessions.valid(issued[-1], b"hash")
+    assert sessions.valid(issued[-2], b"hash")
     now[0] += 604800
     assert not sessions.valid(issued[1], b"hash")
-    sessions.create(USER, b"hash")
-    assert len(sessions._sessions) == 1
+    sessions.create(b"hash")
+    assert len(sessions._memory) == 1
 
 
 def test_limiter_doubles_caps_resets_and_slides() -> None:
@@ -905,7 +1138,7 @@ def test_logout_ends_session_and_clears_both_cookies(tmp_path: Path, transport: 
     asyncio.run(run())
 
 
-def test_status_says_only_a_password_session_can_sign_out(tmp_path: Path, transport: str) -> None:
+def test_status_says_only_a_signed_in_browser_can_sign_out(tmp_path: Path, transport: str) -> None:
     operator_auth.set_password(tmp_path, USER, PASSWORD)
 
     async def run() -> None:
@@ -915,11 +1148,12 @@ def test_status_says_only_a_password_session_can_sign_out(tmp_path: Path, transp
                 "channel": "web", "healthy": True, "active_sse_streams": 0})
             _, headers, _ = await _password_login(server)
             session = headers["set-cookie"].split(";", 1)[0]
-            token = f"{operator_auth.cookie_name(server._port)}={TOKEN}"
+            token = f"{operator_auth.token_cookie_name(server._port)}={TOKEN}"
             cases = {"password session": ({"Cookie": session}, True),
-                     "token cookie": ({"Cookie": token}, False),
+                     "link session": (await _sign_in(server), True),
+                     "token cookie": ({"Cookie": token, "Authorization": f"Bearer {TOKEN}"}, False),
                      "bearer token": ({"Authorization": f"Bearer {TOKEN}"}, False),
-                     "both cookies": ({"Cookie": f"{session}; {token}"}, False)}
+                     "both cookies": ({"Cookie": f"{session}; {token}"}, True)}
             for name, (credential, expected) in cases.items():
                 status, _, body = await _send(server, "POST /api/v1/system/status", credential, "{}")
                 assert status == 200 and json.loads(body)["result"]["can_sign_out"] is expected, name
@@ -1022,23 +1256,6 @@ def test_password_cache_reloads_on_change_and_refuses_symlink(tmp_path: Path, mo
     path.symlink_to(target)
     with pytest.raises(operator_auth.OperatorTokenError):
         server._password_record()
-
-
-def test_local_navigation_and_token_cookie_still_open_pages(tmp_path: Path, transport: str) -> None:
-    async def run() -> None:
-        async with _login_server(tmp_path, transport) as server:
-            for path in ("/", "/index.html", "/tasks/task-1"):
-                status, headers, body = await _send(server, f"GET {path}", NAVIGATE)
-                assert status == 200 and "dashboard" in body
-                _assert_cookie(headers, server._port)
-                status, _, body = await _send(server, f"GET {path}", {
-                    "Cookie": f"looper_operator_{server._port}={TOKEN}"})
-                assert status == 200 and "dashboard" in body
-            status, headers, _ = await _send(server, "GET /login", NAVIGATE)
-            assert status == 303 and headers["location"] == "/"
-            _assert_cookie(headers, server._port)
-            _policies(headers)
-    asyncio.run(run())
 
 
 def test_login_page_escapes_error(tmp_path: Path) -> None:
@@ -1207,17 +1424,327 @@ def test_logout_foreign_origin_leaves_session_valid(tmp_path: Path, transport: s
     asyncio.run(run())
 
 
-def test_sessions_do_not_survive_restart(tmp_path: Path, transport: str) -> None:
+async def _both_sessions(server: AgentHTTPServer) -> list[dict[str, str]]:
+    """The cookie headers of a sign-in link session and a password session, under this server's cookie name."""
+    _, headers, _ = await _password_login(server)
+    return [await _sign_in(server), {"Cookie": headers["set-cookie"].split(";", 1)[0]}]
+
+
+def _on_port(server: AgentHTTPServer, credential: dict[str, str]) -> dict[str, str]:
+    """A restarted test server listens on another port, and the cookie's name carries the port."""
+    return {"Cookie": f"{server._session_cookie_name()}={credential['Cookie'].split('=', 1)[1]}"}
+
+
+async def _statuses(server: AgentHTTPServer, sessions: list[dict[str, str]]) -> list[int]:
+    """404 for a session the operator gate accepts, 401 for one it refuses."""
+    return [(await _send(server, "GET /api/nothing-here", _on_port(server, s)))[0] for s in sessions]
+
+
+def test_sessions_survive_a_restart(tmp_path: Path, transport: str) -> None:
     operator_auth.set_password(tmp_path, USER, PASSWORD)
 
     async def run() -> None:
         async with _login_server(tmp_path, transport) as server:
-            _, headers, _ = await _password_login(server)
-            credential = {"Cookie": headers["set-cookie"].split(";", 1)[0]}
-            assert (await _send(server, "GET /api/nothing-here", credential))[0] == 404
-            server._sessions = operator_auth.Sessions()
-            assert (await _send(server, "GET /api/nothing-here", credential))[0] == 401
+            sessions = await _both_sessions(server)
+            assert await _statuses(server, sessions) == [404, 404]
+        async with _login_server(tmp_path, transport) as server:
+            assert await _statuses(server, sessions) == [404, 404]
+
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["sign-out", "expiry", "api-set", "api-clear", "api-everywhere", "cli-set",
+                                    "cli-clear", "cli-everywhere", "token"])
+def test_an_ended_session_stays_ended_after_a_restart(tmp_path: Path, transport: str, change: str) -> None:
+    operator_auth.set_password(tmp_path, USER, PASSWORD)
+
+    async def run() -> None:
+        token = TOKEN
+        now = [time.time()]
+        async with _login_server(tmp_path, transport) as server:
+            server._sessions = operator_auth.Sessions(tmp_path, token=TOKEN, clock=lambda: now[0])
+            sessions = await _both_sessions(server)
+            assert await _statuses(server, sessions) == [404, 404]
+            if change == "sign-out":
+                for session in sessions:
+                    status, _, _ = await _send(server, "POST /logout", {
+                        **session, "Origin": f"http://127.0.0.1:{server._port}"})
+                    assert status == 303
+            elif change == "expiry":
+                now[0] += operator_auth.SESSION_TTL_SECONDS
+            elif change.startswith("api-"):
+                action = {"api-set": "set_password", "api-clear": "clear_password",
+                          "api-everywhere": "sign_out_everywhere"}[change]
+                unused = await _path(server)
+                body = {"password": "replacement-password"} if action == "set_password" else {}
+                status, _, answer = await _send(server, f"POST /api/v1/auth/{action}",
+                                                {"Authorization": f"Bearer {TOKEN}"}, json.dumps(body))
+                assert status == 200, answer
+                assert (await _send(server, f"GET {unused}"))[0] == 401
+            elif change == "cli-set":
+                assert auth_commands.set_password(tmp_path, read_password=lambda _: "replacement-password") == 0
+            elif change == "cli-clear":
+                assert auth_commands.clear_password(tmp_path) == 0
+            elif change == "cli-everywhere":
+                assert cli.main(["auth", "sign-out-everywhere", "--runtime-root", str(tmp_path)]) == 0
+            else:
+                token = "rotated_" + "c" * 32
+            if change != "token":
+                # The running server sees it at once.
+                assert await _statuses(server, sessions) == [401, 401]
+        async with _login_server(tmp_path, transport, token) as server:
+            if change == "expiry":
+                server._sessions = operator_auth.Sessions(tmp_path, token=TOKEN, clock=lambda: now[0])
+            assert await _statuses(server, sessions) == [401, 401]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["set", "clear"])
+def test_a_password_change_does_not_bring_an_ended_link_session_back(tmp_path: Path, change: str) -> None:
+    sessions = operator_auth.Sessions(tmp_path, token=TOKEN)
+    session = sessions.create(operator_auth.LINK_SESSION)
+    if change == "set":
+        operator_auth.set_password(tmp_path, USER, PASSWORD)
+        operator_auth.clear_password(tmp_path)
+    else:
+        assert not operator_auth.clear_password(tmp_path)  # none was set: the sessions end all the same
+    assert not sessions.valid(session, operator_auth.LINK_SESSION)
+
+
+def test_the_session_store_holds_digests_only(tmp_path: Path) -> None:
+    sessions = operator_auth.Sessions(tmp_path, token=TOKEN, clock=lambda: 1000.5)
+    link = sessions.create(operator_auth.LINK_SESSION)
+    password = sessions.create(b"h" * 32)
+    path = tmp_path / operator_auth.SESSIONS_FILE
+    text = path.read_text()
+    for secret in (link, password, TOKEN, "h" * 32, (b"h" * 32).hex(),
+                   hashlib.sha256(TOKEN.encode()).hexdigest()):
+        assert secret not in text
+    stored = json.loads(text)
+    assert stored["version"] == 1
+    assert [set(item) for item in stored["sessions"]] == [{"digest", "source", "created", "expires"}] * 2
+    assert [item["source"] for item in stored["sessions"]] == ["link", "password"]
+    assert all(item["created"] == 1000 and item["expires"] == 1000 + operator_auth.SESSION_TTL_SECONDS
+               and re.fullmatch(r"[0-9a-f]{64}", item["digest"]) for item in stored["sessions"])
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert sorted(p.name for p in tmp_path.iterdir()) == [operator_auth.SESSIONS_FILE]
+
+
+def _break_store(path: Path, damage: str) -> None:
+    good = path.read_text()
+    if damage in ("mode", "symlink"):
+        if damage == "mode":
+            path.chmod(0o644)
+        else:
+            path.rename(path.with_name("elsewhere"))
+            path.symlink_to(path.with_name("elsewhere"))
+        return
+    value = json.loads(good)
+    if damage == "version":
+        value["version"] = 2
+    elif damage == "one-bad-entry":
+        value["sessions"].append({**value["sessions"][0], "source": "other"})
+    elif damage == "too-long-lived":
+        value["sessions"][0]["expires"] += 1
+    path.write_text({"empty": "", "truncated": good[:-10], "not-utf8": good, "nested": "[" * 50000,
+                     "oversized": good + " " * 70000, "list": "[]"}.get(damage, json.dumps(value)))
+    if damage == "not-utf8":
+        path.write_bytes(b"\xff\xfe\xff")
+
+
+@pytest.mark.parametrize("damage", ["empty", "truncated", "not-utf8", "nested", "oversized", "list", "version",
+                                    "one-bad-entry", "too-long-lived", "mode", "symlink"])
+def test_an_unusable_session_store_accepts_no_session_and_the_server_starts(
+        tmp_path: Path, transport: str, damage: str, caplog: pytest.LogCaptureFixture) -> None:
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            session = await _sign_in(server)
+        _break_store(tmp_path / operator_auth.SESSIONS_FILE, damage)
+        caplog.clear()
+        async with _login_server(tmp_path, "socket") as server:
+            assert "no browser session is accepted" in caplog.text  # said at start
+            assert await _statuses(server, [session, session]) == [401, 401]
+            assert caplog.text.count("no browser session is accepted") == 1
+            assert session["Cookie"].split("=", 1)[1] not in caplog.text and TOKEN not in caplog.text
+            assert (await _send(server, "GET /api/nothing-here", {"Authorization": f"Bearer {TOKEN}"}))[0] == 404
+            # A new sign-in replaces the store; the old session does not come back with it.
+            fresh = await _sign_in(server)
+            assert await _statuses(server, [session, fresh]) == [401, 404]
+
+    asyncio.run(run())
+
+
+def test_signing_out_of_an_unusable_store_removes_it(tmp_path: Path) -> None:
+    sessions = operator_auth.Sessions(tmp_path, token=TOKEN)
+    session = sessions.create(operator_auth.LINK_SESSION)
+    path = tmp_path / operator_auth.SESSIONS_FILE
+    path.chmod(0o644)
+    sessions.end(session)
+    assert not path.exists()
+
+
+def test_a_sign_out_that_cannot_rewrite_the_store_ends_every_session(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions = operator_auth.Sessions(tmp_path, token=TOKEN)
+    first, second = (sessions.create(operator_auth.LINK_SESSION) for _ in range(2))
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("cannot replace")
+
+    monkeypatch.setattr(operator_auth.os, "replace", fail)
+    sessions.end(first)
+    assert not sessions.valid(first, operator_auth.LINK_SESSION)
+    assert not sessions.valid(second, operator_auth.LINK_SESSION)
+
+
+def test_a_sign_out_without_the_password_record_ends_the_password_sessions(tmp_path: Path) -> None:
+    sessions = operator_auth.Sessions(tmp_path, token=TOKEN)
+    link = sessions.create(operator_auth.LINK_SESSION)
+    password = sessions.create(b"h" * 32)
+    sessions.end(password, None)
+    assert not sessions.valid(password, b"h" * 32)
+    assert sessions.valid(link, operator_auth.LINK_SESSION)
+
+
+def test_a_session_that_cannot_be_saved_is_not_signed_in(
+        tmp_path: Path, transport: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    operator_auth.set_password(tmp_path, USER, PASSWORD)
+
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            link = await _path(server)
+
+            def fail(*args: object, **kwargs: object) -> None:
+                raise OSError("cannot replace")
+
+            monkeypatch.setattr(operator_auth.os, "replace", fail)
+            for status, headers, _ in (await _send(server, f"GET {link}"), await _password_login(server)):
+                assert status == 503 and "set-cookie" not in headers
+
+    asyncio.run(run())
+
+
+def test_concurrent_writers_lose_no_session_and_a_clear_ends_the_earlier_ones(tmp_path: Path) -> None:
+    path = tmp_path / operator_auth.SESSIONS_FILE
+    count = 40
+
+    def run_all(jobs: list) -> list:
+        gate = threading.Barrier(len(jobs))
+        results: list = [None] * len(jobs)
+        errors: list[BaseException] = []
+
+        def worker(index: int) -> None:
+            try:
+                gate.wait()
+                results[index] = jobs[index]()
+            except BaseException as exc:  # reported in the test body
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(len(jobs))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert not errors, errors
+        return results
+
+    def create() -> str:
+        return operator_auth.Sessions(tmp_path, token=TOKEN).create(operator_auth.LINK_SESSION)
+
+    def valid(session_id: str) -> bool:
+        return operator_auth.Sessions(tmp_path, token=TOKEN).valid(session_id, operator_auth.LINK_SESSION)
+
+    def stored_count() -> int:
+        # A clear that runs last unlinks the store. No file means no sessions.
+        try:
+            text = path.read_text()
+        except FileNotFoundError:
+            return 0
+        return len(json.loads(text)["sessions"])
+
+    for _ in range(3):
+        before = run_all([create] * count)
+        assert stored_count() == count
+        assert all(valid(session_id) for session_id in before)
+        # A clear racing with more sign-ins: each racer is either wiped or kept, and the store stays whole.
+        racers = run_all([operator_auth.Sessions(tmp_path, token=TOKEN).clear, *[create] * count])[1:]
+        assert not any(valid(session_id) for session_id in before)
+        survivors = [session_id for session_id in racers if valid(session_id)]
+        if not survivors:
+            assert not path.exists() or stored_count() == 0
+        assert stored_count() == len(survivors)
+        operator_auth.Sessions(tmp_path, token=TOKEN).clear()
+        after = run_all([create] * count)
+        assert not any(valid(session_id) for session_id in before + racers)
+        assert all(valid(session_id) for session_id in after)
+        assert stored_count() == count
+        operator_auth.Sessions(tmp_path, token=TOKEN).clear()
+
+
+@pytest.mark.parametrize("step", ["link", "password", "sign-out"])
+def test_signing_in_and_out_does_not_hold_the_event_loop(tmp_path: Path, transport: str, step: str,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    operator_auth.set_password(tmp_path, USER, PASSWORD)
+    started = threading.Event()
+    release = threading.Event()
+    threads: list[int] = []
+
+    def blocked(original):
+        def wrapper(*args: object, **kwargs: object) -> object:
+            started.set()
+            threads.append(threading.get_ident())
+            release.wait(10)
+            return original(*args, **kwargs)
+        return wrapper
+
+    async def run() -> None:
+        async with _login_server(tmp_path, transport) as server:
+            cookie: dict[str, str] = {}
+            origin = {"Origin": f"http://127.0.0.1:{server._port}"}
+            if step == "sign-out":
+                cookie = await _sign_in(server)
+            link = await _path(server) if step == "link" else ""
+            name = "end" if step == "sign-out" else "create"
+            monkeypatch.setattr(server._sessions, name, blocked(getattr(server._sessions, name)))
+            if step == "link":
+                request = _send(server, f"GET {link}")
+            elif step == "password":
+                request = _password_login(server)
+            else:
+                request = _send(server, "POST /logout", {**cookie, **origin})
+            task = asyncio.ensure_future(request)
+            try:
+                while not started.is_set():
+                    await asyncio.sleep(0.01)
+                # The write is parked in a worker thread; the loop answers another request meanwhile.
+                status, _, _ = await asyncio.wait_for(_send(server, "GET /login"), timeout=5)
+                assert status == 200 and not task.done()
+            finally:
+                release.set()
+            status, _, _ = await asyncio.wait_for(task, timeout=10)
+            assert status in (200, 303)
+            assert threads and threads[0] != threading.get_ident()
+    asyncio.run(run())
+
+
+def test_expired_sessions_are_pruned_at_start_and_on_sign_in(tmp_path: Path) -> None:
+    path = tmp_path / operator_auth.SESSIONS_FILE
+    old = operator_auth.Sessions(tmp_path, token=TOKEN, clock=lambda: 1000.0)
+    old.create(operator_auth.LINK_SESSION)
+
+    def entries() -> list:
+        return json.loads(path.read_text())["sessions"]
+
+    async def run() -> None:
+        assert len(entries()) == 1
+        async with _login_server(tmp_path, "socket"):
+            assert entries() == []
+
+    asyncio.run(run())
+    old.create(operator_auth.LINK_SESSION)
+    operator_auth.Sessions(tmp_path, token=TOKEN).create(operator_auth.LINK_SESSION)
+    assert len(entries()) == 1
 
 
 DASHBOARD_POLICY = (
@@ -1230,7 +1757,7 @@ DASHBOARD_POLICY = (
 def test_dashboard_responses_restrict_remote_content(tmp_path: Path, transport: str, path: str) -> None:
     async def run() -> None:
         async with _login_server(tmp_path, transport) as server:
-            status, headers, _ = await _send(server, f"GET {path}", {"Authorization": f"Bearer {TOKEN}", **NAVIGATE})
+            status, headers, _ = await _send(server, f"GET {path}", await _sign_in(server))
             assert status == 200
             assert headers["content-security-policy"] == DASHBOARD_POLICY
             assert headers["referrer-policy"] == "same-origin"
