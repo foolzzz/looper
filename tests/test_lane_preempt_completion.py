@@ -113,8 +113,14 @@ def _run(tmp_path, monkeypatch, *, lanes: bool):
     result = e.lark.run_once(args, stand_in, tmp_path / 'pass', 'direct',
                             session=e.Session(args, case, stand_in, False, None))
     assert result['checks']['reply_received'] is None, result
+    assert result['outcome'] == 'pass', result
     assert result['passed'], result['checks']
-    return result['lane_preempt']
+    measured = result['lane_preempt']
+    assert measured['attempts'] == 1
+    window = measured['window']
+    assert window['turn_start'] and window['question_received'] and window['turn_end']
+    assert window['question_received'] < window['turn_end']
+    return measured
 
 
 @pytest.mark.skipif(not DSN, reason='LOOPER_TEST_DATABASE_URL is not set')
@@ -143,3 +149,108 @@ def test_lanes_off_waits_for_the_completion_reply(tmp_path, monkeypatch):
     assert measured['user_first_reply_ms'] is not None
     assert measured['tool_effect_counts'].get('looper_tasks get') == 1
     print(json.dumps(measured))
+
+
+def test_real_mode_sends_once_the_completion_event_is_running():
+    running = {'id': 1, 'task_id': 'task-a', 'state': 'running'}
+    assert e.lane_question_due(running, [], fake=False) is True
+    assert e.lane_question_due({'state': 'pending'}, [], fake=False) is False
+    assert e.lane_question_due(None, [], fake=False) is False
+    assert e.lane_question_due(running, [], fake=True) is False
+    recorded = [('looper_tasks', {'action': 'get', 'task_id': 'task-a'})]
+    assert e.lane_question_due(running, recorded, fake=True) is True
+
+
+def test_the_completion_event_is_that_task_not_the_newest_row():
+    older = {'id': 1, 'task_id': 'task-a', 'state': 'fallback', 'reason': 'turn_stopped'}
+    newer = {'id': 2, 'task_id': 'task-b', 'state': 'delivered', 'reason': None}
+    pinned = e.completion_event_for_task([older, newer], 'task-a')
+    assert pinned is older
+    assert e.completion_interrupted(pinned) is True
+    assert e.completion_interrupted(e.completion_event_for_task([older, newer], 'task-b')) is False
+    later_same = {'id': 3, 'task_id': 'task-a', 'state': 'delivered', 'reason': None}
+    assert e.completion_event_for_task([older, later_same], 'task-a') is older
+    assert e.completion_interrupted(e.completion_event_for_task([older, later_same], 'task-a')) is True
+    assert e.completion_event_for_task([older, newer], None) is None
+
+
+def test_a_turn_that_ended_before_the_question_is_inconclusive():
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    ended = {'state': 'fallback', 'reason': 'turn_stopped', 'started_at': start.isoformat(),
+             'finished_at': start.replace(second=5).isoformat()}
+    late = start.replace(second=8)
+    assert e.turn_ended_before_question(ended, late, sent_while_running=True) is True
+    failed = {'user_got_the_answer': 'the user question was not answered',
+              'reply_received': 'timeout or spending cap'}
+    assert e.lane_case_outcome(missed=True, checks=failed) == 'inconclusive'
+    assert e.lane_result_passed('inconclusive') is False
+    assert e.turn_ended_before_question(ended, start.replace(second=2), sent_while_running=True) is False
+    assert e.turn_ended_before_question({'state': 'running'}, late, sent_while_running=True) is False
+    assert e.turn_ended_before_question(ended, None, sent_while_running=False) is True
+
+
+def test_real_mode_user_reply_bound_is_sixty_seconds():
+    assert e.lane_hold_ms(False) == 60_000
+    assert e.lane_hold_ms(True) == e.LANE_HOLD_MS
+    late = window(reply=e.LANE_ANSWER, lanes=True, user_first_reply_ms=60_000, hold_ms=60_000,
+                  interrupted=True, notice_count=1, stopped_note_count=1, leftover_children=0,
+                  tool_effect_counts={'looper_task_create': 1}, require_completion_read=False,
+                  completion_reply_before_user=False)
+    assert e.user_answered_on_time(late)
+
+
+def test_question_receipt_ignores_a_later_message():
+    first = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    later = first.replace(second=9)
+    journal = '\n'.join([
+        json.dumps({'timestamp': first.isoformat(),
+                    'payload': {'channel_context': {'message_id': e.LANE_QUESTION_ID}}}),
+        json.dumps({'timestamp': later.isoformat(),
+                    'payload': {'channel_context': {'message_id': 'om_other'}}}),
+        'not json',
+    ])
+    assert e.question_receipt_at(journal, e.LANE_QUESTION_ID) == first
+    assert e.question_receipt_at(journal, 'missing') is None
+
+
+def test_only_a_real_inconclusive_rep_is_retried_once():
+    first = {'outcome': 'inconclusive', 'passed': False, 'cost_usd': 0.1,
+             'lane_preempt': {'window': {'turn_start': 'a'}}}
+    second = {'outcome': 'pass', 'passed': True, 'cost_usd': 0.2,
+              'lane_preempt': {'window': {'turn_start': 'b'}}}
+    assert e.lane_should_retry(first, fake=False, attempted=1) is True
+    assert e.lane_should_retry(first, fake=False, attempted=2) is False
+    assert e.lane_should_retry(first, fake=True, attempted=1) is False
+    assert e.lane_should_retry(second, fake=False, attempted=1) is False
+    combined = e.combine_lane_attempts([first, second])
+    assert combined['outcome'] == 'pass'
+    assert combined['passed'] is True
+    assert combined['cost_usd'] == pytest.approx(0.3)
+    assert combined['lane_preempt']['attempts'] == 2
+    assert combined['lane_preempt']['windows'] == [{'turn_start': 'a'}, {'turn_start': 'b'}]
+    again = e.combine_lane_attempts([
+        first, {'outcome': 'inconclusive', 'passed': False, 'cost_usd': 0.4,
+                'lane_preempt': {'window': {'turn_start': 'c'}}}])
+    assert again['outcome'] == 'inconclusive'
+    assert again['passed'] is False
+    assert again['lane_preempt']['attempts'] == 2
+    failed = {'outcome': 'fail', 'passed': False, 'cost_usd': 0, 'lane_preempt': {'window': {}}}
+    assert e.lane_should_retry(failed, fake=False, attempted=1) is False
+
+
+def test_real_mode_accepts_a_preemption_without_the_scripted_read():
+    counts = {'looper_task_create': 1, 'looper_task_control start': 1}
+    assert e.tool_effect_once(window(tool_effect_counts=counts, require_completion_read=False)) is None
+    assert e.tool_effect_once(window(tool_effect_counts=counts))
+    assert e.tool_effect_once(window(tool_effect_counts={'looper_task_create': 2}, require_completion_read=False))
+
+
+def test_an_inconclusive_suite_exits_two_and_a_failure_exits_one():
+    passed = {'passed': True, 'fake_validation': True, 'outcome': 'pass'}
+    failed = {'passed': False, 'fake_validation': False, 'outcome': 'fail'}
+    gap = {'passed': False, 'outcome': 'inconclusive'}
+    assert e.suite_status([passed], stopped=False, fake=False) == 0
+    assert e.suite_status([gap], stopped=False, fake=False) == 2
+    assert e.suite_status([failed, gap], stopped=False, fake=False) == 1
+    assert e.suite_status([passed], stopped=True, fake=False) == 1
+    assert e.suite_status([{'skipped': 'the spending cap was reached'}], stopped=False, fake=False) == 0

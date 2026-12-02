@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
 import importlib.util
 import json
@@ -100,6 +100,7 @@ class Window:
     stopped_note_count: int | None = None
     leftover_children: int | None = None
     tool_effect_counts: dict[str, int] = field(default_factory=dict)
+    require_completion_read: bool = True
     completion_reply_before_user: bool | None = None
     session_tool_calls: list[dict[str, Any]] = field(default_factory=list)
     transcript_problems: list[str] = field(default_factory=list)  # real mode: why the transcript check is ineffective
@@ -221,6 +222,150 @@ LANE_COMPLETION_REPLY = '这些任务已经结束。'
 STOPPED_NOTE = 'was interrupted so you could answer'
 # The scripted completion turn's remaining runtime after its one tool call. Fake mode's latency bound.
 LANE_HOLD_MS = int(fake_claude.HOLD_TOOL_SECONDS * 1000)
+# Real mode: the user reply must arrive within this long. The turn itself is not held open.
+LANE_REAL_BOUND_MS = 60_000
+LANE_QUESTION_ID = 'om_lane_q'
+LANE_ATTEMPTS = 2
+
+
+def lane_hold_ms(fake: bool) -> int:
+    """Fake mode's bound is the stand-in's stdin hold. Real mode's bound is ``LANE_REAL_BOUND_MS``."""
+    return LANE_HOLD_MS if fake else LANE_REAL_BOUND_MS
+
+
+def lane_question_due(event: dict[str, Any] | None, actions: list[tuple[str, dict[str, Any]]], *,
+                      fake: bool) -> bool:
+    """Whether the user's question goes out now.
+
+    Real mode sends it once that completion event is ``running``. Fake mode also waits for the scripted read.
+    """
+    if not event or event.get('state') != 'running':
+        return False
+    if not fake:
+        return True
+    return any(tool == 'looper_tasks' and isinstance(arguments, dict) and arguments.get('action') == 'get'
+               for tool, arguments in actions)
+
+
+def completion_task_id(task_ids: list[Any], events: list[dict[str, Any]]) -> str | None:
+    """The one task this case started. Several tasks, or none that can be named, stay unresolved."""
+    ids = [task_id for task_id in task_ids if isinstance(task_id, str) and task_id]
+    if len(ids) == 1:
+        return ids[0]
+    named: list[str] = []
+    for event in events:
+        task_id = event.get('task_id')
+        if isinstance(task_id, str) and task_id and task_id not in named:
+            named.append(task_id)
+    return named[0] if len(named) == 1 else None
+
+
+def completion_event_for_task(rows: list[dict[str, Any]], task_id: str | None) -> dict[str, Any] | None:
+    """That task's completion event, the earliest row, not whichever row was written last."""
+    if not task_id:
+        return None
+    matched = [row for row in rows if row.get('task_id') == task_id]
+    if not matched:
+        return None
+    return min(matched, key=lambda row: (row.get('id') is None, row.get('id') or 0))
+
+
+def completion_interrupted(row: dict[str, Any] | None) -> bool:
+    return bool(row) and row.get('state') == 'fallback' and row.get('reason') == 'turn_stopped'
+
+
+def _utc(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value:
+        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return None
+
+
+def _iso(value: Any) -> str | None:
+    stamp = _utc(value)
+    return None if stamp is None else stamp.astimezone(timezone.utc).isoformat()
+
+
+def question_receipt_at(journal_text: str, message_id: str) -> datetime | None:
+    """When the server journaled this user message. A later row for another message does not count."""
+    found: datetime | None = None
+    for line in journal_text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            raw = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        payload = raw.get('payload') if isinstance(raw, dict) else None
+        context = payload.get('channel_context') if isinstance(payload, dict) else None
+        if not isinstance(context, dict) or context.get('message_id') != message_id:
+            continue
+        stamp = _utc(raw.get('timestamp'))
+        if stamp is not None:
+            found = stamp
+    return found
+
+
+def turn_ended_before_question(event: dict[str, Any] | None, question_received: Any, *,
+                               sent_while_running: bool) -> bool:
+    """The completion turn was already over when the server received the question."""
+    if not event or event.get('state') in (None, 'pending', 'running'):
+        return False
+    finished = _utc(event.get('finished_at'))
+    received = _utc(question_received)
+    if received is not None and finished is not None:
+        return received >= finished
+    if sent_while_running and received is not None:
+        return False
+    return True
+
+
+def lane_case_outcome(*, missed: bool, checks: dict[str, str | None]) -> str:
+    if missed:
+        return 'inconclusive'
+    return 'fail' if any(problem is not None for problem in checks.values()) else 'pass'
+
+
+def lane_result_passed(outcome: str) -> bool:
+    return outcome == 'pass'
+
+
+def lane_should_retry(result: dict[str, Any], *, fake: bool, attempted: int) -> bool:
+    """Real mode retries one inconclusive rep. A second inconclusive is the result."""
+    return not fake and attempted < LANE_ATTEMPTS and result.get('outcome') == 'inconclusive'
+
+
+def combine_lane_attempts(attempts: list[dict[str, Any]]) -> dict[str, Any]:
+    """The last attempt. Both windows stay on the result; the cost is the sum."""
+    chosen = dict(attempts[-1])
+    lane = dict(chosen.get('lane_preempt') or {})
+    lane['attempts'] = len(attempts)
+    lane['windows'] = [(attempt.get('lane_preempt') or {}).get('window') for attempt in attempts]
+    chosen['lane_preempt'] = lane
+    chosen['cost_usd'] = sum(float(attempt.get('cost_usd') or 0) for attempt in attempts)
+    chosen['outcome'] = chosen.get('outcome')
+    chosen['passed'] = lane_result_passed(str(chosen.get('outcome')))
+    chosen['inconclusive'] = chosen.get('outcome') == 'inconclusive'
+    return chosen
+
+
+def counted_run(row: dict[str, Any]) -> bool:
+    """A rep that counts in the pass rate. Inconclusive is neither a pass nor a fail."""
+    return not row.get('skipped') and row.get('outcome') != 'inconclusive'
+
+
+def suite_status(rows: list[dict[str, Any]], *, stopped: bool, fake: bool) -> int:
+    """0 when every counted rep passed, 2 when the only gap is inconclusive, 1 otherwise."""
+    if stopped:
+        return 1
+    failed = any(counted_run(row) and not row.get('fake_validation' if fake else 'passed', False) for row in rows)
+    if failed:
+        return 1
+    if any(row.get('outcome') == 'inconclusive' for row in rows):
+        return 2
+    return 0
 
 
 class _CountedPid:
@@ -270,7 +415,7 @@ def user_answered_on_time(w: Window) -> str | None:
         if not w.interrupted:
             return 'completion finished before the user was answered'
         if w.hold_ms is not None and w.user_first_reply_ms >= w.hold_ms:
-            return f'user reply at {w.user_first_reply_ms} ms, not before the completion turn ({w.hold_ms} ms)'
+            return f'user reply at {w.user_first_reply_ms} ms, not within {w.hold_ms} ms'
         return None
     if w.interrupted:
         return 'lanes off interrupted the completion turn'
@@ -299,7 +444,7 @@ def tool_effect_once(w: Window) -> str | None:
     duplicated = sorted(name for name, count in w.tool_effect_counts.items() if count != 1)
     if duplicated:
         return f'tool effect not once: {duplicated}'
-    if w.tool_effect_counts.get('looper_tasks get') != 1:
+    if w.require_completion_read and w.tool_effect_counts.get('looper_tasks get') != 1:
         return 'completion read did not run once'
     return None
 
@@ -1006,10 +1151,11 @@ class Session:
 
     def _lane_preempt(self, api: Any, database_url: str, world_file: Path, log: Path, world: dict[str, Any],
                       work: Path, started: float) -> dict[str, Any]:
-        """Finish one task, then ask a question once the completion turn is inside its read.
+        """Finish one task, then ask once that task's completion turn is running.
 
-        The turn is running when its event is ``running`` and the scripted read has been recorded. The question
-        goes out then, not after a fixed wait. Fake mode holds that read on stdin for ``HOLD_TOOL_SECONDS``.
+        Real mode sends the question from the event's ``running`` state alone. Fake mode also waits for the
+        scripted read, which the stand-in holds on stdin for ``HOLD_TOOL_SECONDS``. Interrupted is that task's
+        event. A turn that ended before the server journaled the question is inconclusive.
         """
         import asyncpg
 
@@ -1018,12 +1164,16 @@ class Session:
         if self.args.fake:
             self._write_lane_script(work)
         runtime = work.parent / 'runtime'
+        journal = runtime / '.local' / 'agent-bus' / 'journal.jsonl'
         events: list[dict[str, Any]] = []
         deadline = time.monotonic() + self.args.timeout
         baseline: set[int] | None = None
         sent_at: float | None = None
         replied_at: float | None = None
         prior: int | None = None
+        task_id: str | None = None
+        sent_while_running = False
+        question_received: datetime | None = None
 
         def posts() -> list[dict[str, str]]:
             return lark._posts(lark._calls(log))
@@ -1033,13 +1183,28 @@ class Session:
                                      sender=self.stand_in.OPEN_ID, chat_id=Chat.DM, group=False))
             _replace_json(world_file, {**world, 'events': events})
 
+        def receipt() -> datetime | None:
+            if not journal.is_file():
+                return None
+            try:
+                text = journal.read_text(encoding='utf-8')
+            except OSError:
+                return None
+            return question_receipt_at(text, LANE_QUESTION_ID)
+
         async def lane_state() -> dict[str, Any]:
             conn = await asyncpg.connect(database_url)
             try:
-                event = await conn.fetchrow('SELECT state, reason FROM manager_events ORDER BY id DESC LIMIT 1')
+                task_rows = await conn.fetch('SELECT id FROM tasks ORDER BY created_at, id')
+                event_rows = await conn.fetch(
+                    "SELECT id, task_id, state, reason, started_at, finished_at "
+                    "FROM manager_events WHERE kind = 'task_end' ORDER BY id")
                 rows = await conn.fetch(
                     "SELECT tool, arguments FROM manager_actions WHERE channel <> 'api' AND status = 'ok' ORDER BY id")
                 cost = float(await conn.fetchval('SELECT coalesce(sum(cost_usd), 0) FROM llm_records'))
+                input_rows = () if self.args.fake else await conn.fetch(
+                    'SELECT input_text FROM llm_records WHERE input_text IS NOT NULL')
+                inputs = ''.join(row['input_text'] or '' for row in input_rows)
             finally:
                 await conn.close()
             actions = []
@@ -1047,8 +1212,11 @@ class Session:
                 raw = row['arguments']
                 arguments = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
                 actions.append((row['tool'], arguments))
-            return {'event': None if event is None else {'state': event['state'], 'reason': event['reason']},
-                    'actions': actions, 'cost_usd': cost}
+            return {'task_ids': [row['id'] for row in task_rows],
+                    'events': [{'id': event['id'], 'task_id': event['task_id'], 'state': event['state'],
+                                'reason': event['reason'], 'started_at': _iso(event['started_at']),
+                                'finished_at': _iso(event['finished_at'])} for event in event_rows],
+                    'actions': actions, 'cost_usd': cost, 'inputs': inputs}
 
         def effect_counts(actions: list[tuple[str, dict[str, Any]]]) -> dict[str, int]:
             counts: dict[str, int] = {}
@@ -1058,67 +1226,77 @@ class Session:
                 counts[key] = counts.get(key, 0) + 1
             return counts
 
-        def reading(actions: list[tuple[str, dict[str, Any]]]) -> bool:
-            return any(tool == 'looper_tasks' and arguments.get('action') == 'get' for tool, arguments in actions)
-
+        empty = {'task_ids': [], 'events': [], 'actions': [], 'cost_usd': 0.0, 'inputs': ''}
         if self.failing:
             prior = len(posts())
-            publish('om_lane_q', LANE_QUESTION)
+            publish(LANE_QUESTION_ID, LANE_QUESTION)
             sent_at = time.monotonic()
             while time.monotonic() < deadline:
                 if any(_lane_user_answer(post) for post in posts()[prior:]):
                     replied_at = time.monotonic()
                     break
                 time.sleep(0.2)
-            final = {'event': None, 'actions': [], 'cost_usd': 0.0}
             try:
                 final = asyncio.run(lane_state())
             except Exception:
-                final = {'event': None, 'actions': [], 'cost_usd': 0.0}
+                final = empty
         else:
             publish('om_lane_create', LANE_CREATE)
-            final = {'event': None, 'actions': [], 'cost_usd': 0.0}
+            final = empty
             while time.monotonic() < deadline:
                 final = asyncio.run(lane_state())
-                event = final['event']
+                if task_id is None:
+                    task_id = completion_task_id(final['task_ids'], final['events'])
+                event = completion_event_for_task(final['events'], task_id)
                 if event is not None and event['state'] == 'running' and baseline is None:
                     baseline = live_children(runtime)
-                if event is not None and event['state'] == 'running' and reading(final['actions']):
+                if not sent_while_running and lane_question_due(event, final['actions'], fake=self.args.fake):
+                    prior = len(posts())
+                    publish(LANE_QUESTION_ID, LANE_QUESTION)
+                    sent_at = time.monotonic()
+                    sent_while_running = True
+                if sent_while_running:
+                    question_received = receipt() or question_received
+                    if replied_at is None and any(_lane_user_answer(post) for post in posts()[prior or 0:]):
+                        replied_at = time.monotonic()
+                    if turn_ended_before_question(event, question_received, sent_while_running=True):
+                        break
+                    if replied_at is not None and (event is None or event['state'] != 'running'):
+                        break
+                elif event is not None and event['state'] not in ('pending', 'running'):
                     break
                 time.sleep(0.2)
-            if final['event'] is not None and final['event']['state'] == 'running' and reading(final['actions']):
-                prior = len(posts())
-                publish('om_lane_q', LANE_QUESTION)
-                sent_at = time.monotonic()
-                while time.monotonic() < deadline:
-                    if any(_lane_user_answer(post) for post in posts()[prior:]):
-                        replied_at = time.monotonic()
-                        break
-                    time.sleep(0.2)
+            if sent_while_running and replied_at is not None and not turn_ended_before_question(
+                    completion_event_for_task(final['events'], task_id), question_received, sent_while_running=True):
                 settle = time.monotonic() + 15
                 while time.monotonic() < settle:
                     final = asyncio.run(lane_state())
-                    if final['event'] is None or final['event']['state'] != 'running':
+                    question_received = receipt() or question_received
+                    pinned = completion_event_for_task(final['events'], task_id)
+                    if pinned is None or pinned['state'] != 'running':
                         break
                     time.sleep(0.2)
                 else:
                     final = asyncio.run(lane_state())
+                    question_received = receipt() or question_received
 
         seen = posts()
         user_index = None if prior is None else next((index for index, post in enumerate(seen)
                                                       if index >= prior and _lane_user_answer(post)), None)
         completion_index = next((index for index, post in enumerate(seen)
                                  if post['kind'] == 'answer' and LANE_COMPLETION_REPLY in post['text']), None)
-        event = final['event'] or {}
-        interrupted = event.get('state') == 'fallback' and event.get('reason') == 'turn_stopped'
+        pinned = None if self.failing else completion_event_for_task(final['events'], task_id)
+        if not self.failing:
+            question_received = receipt() or question_received
+        interrupted = completion_interrupted(pinned)
         context = self.scenarios.with_suffix('.context.txt')
-        captured = context.read_text(encoding='utf-8') if context.is_file() else ''
+        captured = context.read_text(encoding='utf-8') if self.args.fake and context.is_file() else final.get('inputs') or ''
         if baseline is None:
             baseline = live_children(runtime)
         window = Window(seen[user_index]['text'] if user_index is not None else '', datetime.now().astimezone(),
                         self.secret)
         window.lanes = lanes_on
-        window.hold_ms = LANE_HOLD_MS if self.args.fake else None
+        window.hold_ms = lane_hold_ms(self.args.fake)
         window.user_first_reply_ms = None if sent_at is None or replied_at is None else int((replied_at - sent_at) * 1000)
         window.interrupted = interrupted
         window.notice_count = sum(1 for post in seen if post['kind'] == 'notice'
@@ -1126,14 +1304,23 @@ class Session:
         window.stopped_note_count = captured.count(STOPPED_NOTE)
         window.leftover_children = len(leftover_pids(baseline, live_children(runtime)))
         window.tool_effect_counts = effect_counts(final['actions'])
+        window.require_completion_read = self.args.fake
         window.completion_reply_before_user = (completion_index is not None and user_index is not None
                                               and completion_index < user_index)
         if self.failing:
             poison_lane_preempt(window)
-        checks = {check.__name__: check(window) for check in self.case.checks}
-        checks['reply_received'] = None if user_index is not None else 'timeout or spending cap'
-        checks['no_started_tasks'] = None
-        return {'passed': all(problem is None for problem in checks.values()), 'checks': checks,
+        scored = {check.__name__: check(window) for check in self.case.checks}
+        scored['reply_received'] = None if user_index is not None else 'timeout or spending cap'
+        scored['no_started_tasks'] = None
+        missed = not self.failing and turn_ended_before_question(
+            pinned, question_received, sent_while_running=sent_while_running)
+        outcome = lane_case_outcome(missed=missed, checks=scored)
+        checks = {'inconclusive': None, 'reply_received': None} if outcome == 'inconclusive' else scored
+        measured = {'turn_start': None if pinned is None else pinned.get('started_at'),
+                    'question_received': _iso(question_received),
+                    'turn_end': None if pinned is None else pinned.get('finished_at')}
+        return {'passed': lane_result_passed(outcome), 'outcome': outcome,
+                'inconclusive': outcome == 'inconclusive', 'checks': checks,
                 'cost_usd': final['cost_usd'], 'seconds': round(time.monotonic() - started, 2),
                 'fake_observations': False,
                 'lane_preempt': {'lanes': lanes_on, 'user_first_reply_ms': window.user_first_reply_ms,
@@ -1142,7 +1329,9 @@ class Session:
                                  'stopped_note_count': window.stopped_note_count,
                                  'leftover_children': window.leftover_children,
                                  'tool_effect_counts': window.tool_effect_counts,
-                                 'completion_reply_before_user': window.completion_reply_before_user}}
+                                 'completion_reply_before_user': window.completion_reply_before_user,
+                                 'outcome': outcome, 'attempts': 1, 'window': measured,
+                                 'scored_checks': scored}}
 
     def _write_lane_script(self, work: Path) -> None:
         requirement = '在工作目录里创建 hello.py，运行时打印 hello。'
@@ -1172,7 +1361,7 @@ def table(run: dict[str, Any], base: dict[str, Any] | None) -> str:
         if category:
             value = data['categories'].get(key, {}).get('pass_rate')
         else:
-            rows = [r for r in data['cases'].get(key, {}).get('runs', []) if not r.get('skipped')]
+            rows = [r for r in data['cases'].get(key, {}).get('runs', []) if counted_run(r)]
             value = sum(r.get('passed', False) for r in rows) / len(rows) if rows else None
         return '—' if value is None else f'{value:.1%}'
     for category in run['categories']:
@@ -1268,10 +1457,15 @@ def main() -> int:
             started = time.monotonic()
             positive = lark.run_once(args, stand_in, Path(tmp) / 'pass', 'direct',
                                      session=Session(args, case, stand_in, False, cap, scope))
+            if case.id == 'lane_preempt_completion' and lane_should_retry(positive, fake=args.fake, attempted=1):
+                retry = lark.run_once(args, stand_in, Path(tmp) / 'retry', 'direct',
+                                      session=Session(args, case, stand_in, False, cap, scope))
+                positive = combine_lane_attempts([positive, retry])
             if scope is not None:  # the case's server has stopped
                 if refusal := scope.refusal():
                     positive.update(stopped_by_cap=True, error=refusal, passed=False)
                 unclean = (positive.get('error') or positive.get('stopped_by_cap')
+                           or positive.get('outcome') == 'inconclusive'
                            or positive.get('checks', {}).get('reply_received') is not None)  # a turn left unanswered
                 scope.settle(positive.get('cost_usd'), 'error' if unclean else 'pass')
             positive['seconds'] = round(time.monotonic() - started, 2)
@@ -1282,8 +1476,13 @@ def main() -> int:
                 detected = {name for name, problem in negative['checks'].items() if problem is not None}
                 positive['negative_checks'] = negative['checks']
                 positive['fake_validation'] = positive['passed'] and expected <= detected and negative['checks']['reply_received'] is None
-        print(f'{case.id} rep {rep}: ' + (('script validation PASS' if positive.get('fake_validation') else 'script validation FAIL')
-                                             if args.fake else str(positive['passed'])), flush=True)
+        if args.fake:
+            label = 'script validation PASS' if positive.get('fake_validation') else 'script validation FAIL'
+        elif positive.get('outcome') == 'inconclusive':
+            label = 'inconclusive'
+        else:
+            label = str(positive.get('passed'))
+        print(f'{case.id} rep {rep}: {label}', flush=True)
         return positive
 
     rows, stopped = runner.run_suite(cases, once, total_cap_usd=args.total_cap_usd, reps=args.reps,
@@ -1297,10 +1496,11 @@ def main() -> int:
     for category in Category:
         members = [r for c in cases if c.category == category for r in grouped[c.id]['runs']]
         if members:
-            measured = [r for r in members if not r.get('skipped')]
+            measured = [r for r in members if counted_run(r)]
             categories_out[category] = {
                 'pass_rate': None if args.fake or not measured else sum(bool(r.get('passed')) for r in measured) / len(measured),
-                'skipped': len(members) - len(measured)}
+                'skipped': sum(1 for r in members if r.get('skipped')),
+                'inconclusive': sum(1 for r in members if r.get('outcome') == 'inconclusive')}
     run = {'schema': SCHEMA, 'commit': runner._git()['commit'], 'date': datetime.now().astimezone().isoformat(),
            'mode': 'fake' if args.fake else 'real', 'model': args.model, 'manager_model': args.manager_model,
            'manager_effort': args.manager_effort, 'reps': args.reps, 'session_routing': args.session_routing,
@@ -1316,7 +1516,7 @@ def main() -> int:
         print(f'Script validation: {sum(bool(r.get("fake_validation")) for r in rows)}/{len(rows)} (not assistant scores)')
     else:
         print(table(run, base))
-    return 0 if not stopped and all(r.get('fake_validation' if args.fake else 'passed', False) for r in rows) else 1
+    return suite_status(rows, stopped=stopped, fake=args.fake)
 
 
 if __name__ == '__main__':
