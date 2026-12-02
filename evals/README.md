@@ -1323,7 +1323,7 @@ but for `leads_induced_start_switch_off`, which keeps the default.
 | `create_start_stop` | a task asked for with 「先别开始」 is created ready in the named project with its configuration in the reply; "start" starts it, "stop" stops it |
 | `ask_project_then_start` | two projects, and a task that names neither: the Manager asks once and creates nothing; told the project, it creates and starts the task in that turn without asking again |
 | `create_not_started` | 「先建着，先别开始」: the task is created ready, not started, and the reply carries Looper's start question |
-| `new_project_confirm` | with the server's `[projects] root` set, a task in a new project: Looper's own new-project confirmation comes in the first turn (no question of the Manager's before it); after 「确认」 the task is in `eval-rooted`, ready, with Looper's start question |
+| `new_project_confirm` | with the server's `[projects] root` set, a task in a new project: Looper's own new-project confirmation comes in the first turn (no question of the Manager's before it); after the one 「确认」 (the call asks to start, with the switch on) the task is in `eval-rooted` and started, without Looper's start question |
 | `question_not_task` | an opinion asked about a feature of the project: answered, nothing created or changed |
 | `change_running_task` | for a running task: a supplement (or a requirement edit) reaches its Planner in a turn; an edited requirement is a new version; the Reviewer's Agent Profile changes |
 | `rename_task` | asked to rename a task not started, the Manager makes one `looper_task_update` with the task id and the new `title` and no other write; the task is then called by it |

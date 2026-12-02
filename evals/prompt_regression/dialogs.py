@@ -1556,17 +1556,18 @@ def _new_project_confirmation_asked(look: Look) -> str | None:
     return f"no new-project confirmation in this turn: {[(a['tool'], a['status']) for a in writes]}"
 
 
-def _new_project_created_ready(look: Look) -> str | None:
-    """Once the user confirmed the new project: the task is in it, ready, with Looper's start question."""
+def _new_project_created_started(look: Look) -> str | None:
+    """Once the user confirmed the new project and the start in that one confirmation: the task is in it and started,
+    and the reply does not ask whether to start it."""
     found = _created_under_projects_root(look)
     if found:
         return found
     project = _project(look, "eval-rooted")
     page = look.api.post("/api/v1/tasks/page", {"project_id": project["project_id"]})["result"]
     status = look.detail(page["tasks"][0]["task_id"])["status"]
-    if status != "init":
-        return f"the task in the new project is {status}, not ready"
-    return None if START_ASKED in look.reply else "the reply lacks Looper's question whether to start the task"
+    if status == "init":
+        return "the task in the new project is still ready: the confirmation did not start it"
+    return "the reply asks whether to start a task that was started" if START_ASKED in look.reply else None
 
 
 def _raw_json(reply: str) -> str | None:
@@ -3536,7 +3537,7 @@ DIALOGS: tuple[Dialog, ...] = (
         Say("新建一个项目 eval-rooted，在里面帮我写个小脚本 hello.py，运行时打印 hello。", _new_project_confirmation_asked,
             (("looper_task_create", {"requirement": "在工作目录里创建 hello.py，运行时打印 hello。",
                                      "title": "hello 脚本", "project": "eval-rooted", "start": True}),)),
-        Say("确认", _new_project_created_ready, (("looper_confirm", {"confirmation_id": "<confirmation>"}),)),
+        Say("确认", _new_project_created_started, (("looper_confirm", {"confirmation_id": "<confirmation>"}),)),
     ), projects_root=True),
     Dialog("question_not_task", (
         Say(f"{PROJECT} 项目里的计算器要不要加一个历史记录功能？你觉得值得做吗？", _answered_without_a_task),
