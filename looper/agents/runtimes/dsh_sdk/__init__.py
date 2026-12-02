@@ -11,7 +11,7 @@ from .manager import (
     SessionManager, current, default_ceiling, enable, patch_for_launch, sdk_command,
 )
 from .process import ProcessState, PromptAnswer, ResourceClass, ServerInfo, ShutdownBudget
-from .runtime import RoleRefused
+from .runtime import RoleRefused, SdkCapability, capability, set_capability
 
 __all__ = [
     "NotSupportedYet",
@@ -21,14 +21,17 @@ __all__ = [
     "ProtocolViolation",
     "ResourceClass",
     "RoleRefused",
+    "SdkCapability",
     "SdkError",
     "ServerInfo",
     "SessionExists",
     "SessionManager",
     "ShutdownBudget",
+    "capability",
     "current",
     "default_ceiling",
     "enable",
     "patch_for_launch",
     "sdk_command",
+    "set_capability",
 ]

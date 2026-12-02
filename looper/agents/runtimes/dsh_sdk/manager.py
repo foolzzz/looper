@@ -3,8 +3,11 @@
 A process started by an earlier run is found from the pid and start time
 recorded under the runtime root. The executable name is not consulted.
 Stopping a session ends that process tree: SIGTERM, then SIGKILL after three
-seconds. Resident and worker sessions have separate ceilings. A full class
-stops an idle resident in that class before it reports CAPACITY.
+seconds. Resident and worker sessions have separate ceilings. The cost of one
+more process is the largest measured RSS of a running tree, or the heap cap
+passed to the process, never a fixed resident size. A full resident class, or
+a resident start that does not fit, stops an idle resident in that class
+before it reports CAPACITY. A worker start does not stop a resident.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .... import child_env
+from ... import proc_tree
 from ..runner.protocol import ErrorCode, ProtocolError
 from .errors import ProcessFailed, SessionExists
 from .hooks import SdkHooks
@@ -28,7 +32,13 @@ from .process import ProcessState, PromptAnswer, ResourceClass, SdkProcess, Shut
 
 logger = logging.getLogger(__name__)
 
-_RESIDENT_BYTES = 250 * 1024 * 1024
+# V8 old-space cap passed to the sdk process through NODE_OPTIONS. It is also the
+# cost of one new process until a running tree has a measured RSS. It is a cap,
+# not a stand-in for the old 250 MB resident-size constant.
+MAX_OLD_SPACE_MIB = 256
+HEAP_CAP_BYTES = MAX_OLD_SPACE_MIB * 1024 * 1024
+# Bytes kept back from the available-memory reading before another process starts.
+MEMORY_RESERVE_BYTES = 256 * 1024 * 1024
 _MAX_SLOTS = 8
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 _LIVE = frozenset({
@@ -48,12 +58,16 @@ _DROPPED = frozenset({
 _current: SessionManager | None = None
 
 
-def default_ceiling(free_bytes: int | None = None) -> int:
-    """``min(8, free_bytes / 250MB)``. A negative reading counts as no free memory.
+def default_ceiling(free_bytes: int | None = None, *, cost_bytes: int | None = None) -> int:
+    """``min(8, free_bytes / cost)``. ``cost`` is measured tree RSS, or the heap cap.
 
-    When free memory cannot be read, the ceiling falls open to 8 so a missing
-    reading does not refuse every session.
+    ``free_bytes`` is memory available to a new process, after the reserve.
+    A negative reading counts as none. When free memory cannot be read, the
+    ceiling falls open to 8 so a missing reading does not refuse every session.
     """
+    cost = HEAP_CAP_BYTES if cost_bytes is None else cost_bytes
+    if cost <= 0:
+        return 0
     if free_bytes is None:
         try:
             free_bytes = free_memory_bytes()
@@ -61,20 +75,69 @@ def default_ceiling(free_bytes: int | None = None) -> int:
             return _MAX_SLOTS
     if free_bytes < 0:
         free_bytes = 0
-    return min(_MAX_SLOTS, free_bytes // _RESIDENT_BYTES)
+    return min(_MAX_SLOTS, free_bytes // cost)
+
+
+def node_heap_option() -> str:
+    """The V8 flag the sdk process receives in ``NODE_OPTIONS``."""
+    return f"--max-old-space-size={MAX_OLD_SPACE_MIB}"
+
+
+def process_cost(samples: list[int]) -> int:
+    """Bytes to budget for one more process.
+
+    The largest measured tree RSS when one exists. Otherwise the heap cap.
+    A zero sample is a missing reading, not a free process.
+    """
+    measured = [item for item in samples if item > 0]
+    if not measured:
+        return HEAP_CAP_BYTES
+    return max(measured)
 
 
 def free_memory_bytes() -> int:
-    """Bytes the kernel reports as available. Raises ``OSError`` when that cannot be read."""
+    """Bytes available for a new sdk process, after ``MEMORY_RESERVE_BYTES``.
+
+    Linux: ``MemAvailable`` from ``/proc/meminfo``. macOS: vm_stat ``Pages free``
+    + ``Pages inactive`` + ``Pages speculative``, times ``sysctl hw.pagesize``.
+    Not ``vm.page_free_count``. Raises ``OSError`` when that cannot be read.
+    """
+    return max(0, _gross_available_bytes() - MEMORY_RESERVE_BYTES)
+
+
+def _gross_available_bytes() -> int:
     meminfo = Path("/proc/meminfo")
     if meminfo.is_file():
-        for line in meminfo.read_text(encoding="utf-8").splitlines():
-            if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) * 1024
-        raise OSError("MemAvailable is missing")
-    pages = int(subprocess.check_output(["sysctl", "-n", "hw.pagesize"], text=True, timeout=2))
-    free_pages = int(subprocess.check_output(["sysctl", "-n", "vm.page_free_count"], text=True, timeout=2))
-    return pages * free_pages
+        return _linux_available_bytes(meminfo.read_text(encoding="utf-8"))
+    page_size = int(subprocess.check_output(["sysctl", "-n", "hw.pagesize"], text=True, timeout=2).strip())
+    text = subprocess.check_output(["vm_stat"], text=True, timeout=2)
+    return _macos_available_bytes(text, page_size)
+
+
+def _linux_available_bytes(text: str) -> int:
+    for line in text.splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) * 1024
+    raise OSError("MemAvailable is missing")
+
+
+def _macos_available_bytes(text: str, page_size: int) -> int:
+    """``Pages free`` + ``Pages inactive`` + ``Pages speculative``, times ``page_size``."""
+    wanted = ("Pages free", "Pages inactive", "Pages speculative")
+    counts: dict[str, int] = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, raw = line.split(":", 1)
+        key = key.strip()
+        if key in wanted:
+            counts[key] = int(raw.strip().rstrip("."))
+    missing = [name for name in wanted if name not in counts]
+    if missing:
+        raise OSError("vm_stat missing " + ", ".join(missing))
+    if page_size <= 0:
+        raise OSError("hw.pagesize is not positive")
+    return page_size * sum(counts[name] for name in wanted)
 
 
 def current() -> SessionManager | None:
@@ -104,6 +167,8 @@ def session_environment(home: Path, extra: Mapping[str, str] | None = None) -> d
     """A child's environment: inherited names, minus other runtimes' credentials, plus this session's home."""
     base = {key: value for key, value in child_env.inherited().items() if key not in _DROPPED}
     private = _private_paths(home)
+    # Replaces any caller NODE_OPTIONS. The cap is the only Node flag this process gets.
+    private["NODE_OPTIONS"] = node_heap_option()
     return {**base, **dict(extra or {}), **private}
 
 
@@ -114,7 +179,11 @@ def patch_for_launch(launch: Any, cwd: str | Path) -> list[dict[str, Any]]:
 
 
 def sdk_command(executable: str, patch_file: Path) -> list[str]:
-    """``dsh --profile sdk --patch <file>``."""
+    """``dsh --profile sdk --patch <file>``.
+
+    The heap cap is not an argv flag. ``session_environment`` puts
+    ``--max-old-space-size`` in ``NODE_OPTIONS``, which Node reads for this process.
+    """
     return [executable, "--profile", "sdk", "--patch", str(patch_file)]
 
 
@@ -203,13 +272,14 @@ class SessionManager:
     ) -> SdkProcess:
         """Spawn one process, handshake, and leave it ``ready``.
 
-        Any ``role`` is refused. Tool composition is not available on this path,
-        so a real role cannot start. ``resource_class`` selects which ceiling
-        the process counts against. Live processes only.
+        A ``role`` is refused until the composition capability flag is set.
+        ``resource_class`` selects which ceiling the process counts against.
+        Live processes only. A session with no role is the opt-in smoke path.
         """
         if role is not None:
-            from .runtime import RoleRefused
-            raise RoleRefused(role)
+            from .runtime import RoleRefused, real_role_allowed
+            if not real_role_allowed():
+                raise RoleRefused(role)
         if not isinstance(resource_class, ResourceClass):
             resource_class = ResourceClass(resource_class)
         session_id = _check_session_id(session_id)
@@ -315,30 +385,63 @@ class SessionManager:
             _current = None
 
     def _reserve(self, session_id: str, resource_class: ResourceClass) -> None:
-        """Hold a slot before spawn. An idle resident in a full class is stopped first."""
+        """Hold a slot before spawn.
+
+        An idle resident is stopped when the resident class is full, or when a
+        new resident does not fit in available memory. A worker does not stop a
+        resident. What is still full raises CAPACITY.
+        """
         victims: list[SdkProcess] = []
         retiring: SdkProcess | None = None
         try:
             while True:
+                fits = self._memory_fits()
                 with self._lock:
                     existing = self._sessions.get(session_id)
                     if existing is not None and existing.state in _LIVE:
                         raise SessionExists(f"session {session_id} already has a process")
-                    if self._live_count(resource_class) < self._ceilings[resource_class]:
+                    slot_free = self._live_count(resource_class) < self._ceilings[resource_class]
+                    if slot_free and fits:
                         if isinstance(existing, SdkProcess):
                             retiring = existing
                         self._sessions[session_id] = _Slot(resource_class)
                         return
                     victim = self._oldest_idle(resource_class)
                     if victim is None:
+                        if slot_free:
+                            raise self._memory_capacity()
                         raise self._capacity(resource_class)
                     self._sessions.pop(victim.session_id, None)
                 victims.append(victim)
+                _stop_quiet(victim)
         finally:
             for victim in victims:
                 _stop_quiet(victim)
             if retiring is not None:
                 retiring.close()
+
+    def _memory_fits(self) -> bool:
+        """True when one more process of the measured cost fits.
+
+        An unreadable memory reading does not refuse the start.
+        """
+        try:
+            usable = free_memory_bytes()
+        except OSError:
+            return True
+        samples = self._rss_samples()
+        cost = process_cost(samples)
+        if cost <= 0:
+            return True
+        return sum(samples) + cost <= usable
+
+    def _rss_samples(self) -> list[int]:
+        with self._lock:
+            processes = [
+                item for item in self._sessions.values()
+                if isinstance(item, SdkProcess) and item.state in _LIVE and item.proc.poll() is None
+            ]
+        return [proc_tree.tree_rss_bytes(process.pid) for process in processes]
 
     def _live_count(self, resource_class: ResourceClass) -> int:
         return sum(
@@ -360,6 +463,12 @@ class SessionManager:
         if not idle:
             return None
         return min(idle, key=lambda item: item.born)
+
+    def _memory_capacity(self) -> ProtocolError:
+        return ProtocolError(
+            ErrorCode.CAPACITY,
+            "CAPACITY: sdk process does not fit in available memory",
+        )
 
     def _capacity(self, resource_class: ResourceClass) -> ProtocolError:
         limit = self._ceilings[resource_class]

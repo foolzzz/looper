@@ -2,13 +2,48 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from .. import RuntimeUnsupported
 
 
+@dataclass(frozen=True)
+class SdkCapability:
+    """What this transport may start. The composition change sets ``composition_ready``."""
+
+    composition_ready: bool = False
+
+
+_capability = SdkCapability()
+
+
+def capability() -> SdkCapability:
+    """The flag installed in this process. The default refuses real roles."""
+    return _capability
+
+
+def set_capability(flag: SdkCapability) -> SdkCapability:
+    """Install ``flag`` and return the previous one.
+
+    The composition change calls this with ``composition_ready=True`` once it
+    can build a real role on this path. Until then ``start`` refuses every role.
+    """
+    global _capability
+    if not isinstance(flag, SdkCapability):
+        raise TypeError("sdk capability must be SdkCapability")
+    previous = _capability
+    _capability = flag
+    return previous
+
+
+def real_role_allowed() -> bool:
+    """True only after the composition change sets ``composition_ready``."""
+    return bool(_capability.composition_ready)
+
+
 class RoleRefused(RuntimeUnsupported):
-    """A real role cannot start on the sdk path until tool composition exists."""
+    """A real role cannot start on the sdk path until the composition flag is set."""
 
     code = "role_refused"
 

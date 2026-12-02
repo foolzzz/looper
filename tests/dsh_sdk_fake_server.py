@@ -56,6 +56,7 @@ def main() -> None:
             "home": os.environ.get("HOME"),
             "cwd": os.getcwd(),
             "has_api_key": "DEEPSEEK_API_KEY" in os.environ,
+            "node_options": os.environ.get("NODE_OPTIONS"),
         }), encoding="utf-8")
     sys.stderr.write("stderr-marker\n")
     sys.stderr.flush()

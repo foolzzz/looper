@@ -17,13 +17,14 @@ from looper.agents.runtimes import ADAPTERS, RuntimeUnsupported
 from looper.agents.runtimes import dsh, dsh_runner
 from looper.agents.runtimes.dsh_sdk import (
     NotSupportedYet, ProcessFailed, ProcessState, ProtocolViolation, ResourceClass, RoleRefused,
-    SessionManager, ShutdownBudget, current, default_ceiling, enable, patch_for_launch,
+    SdkCapability, SessionManager, ShutdownBudget, capability, current, default_ceiling, enable,
+    patch_for_launch, set_capability,
 )
 from looper.agents.runtimes.dsh_sdk import manager as sdk_manager
 from looper.agents.runtimes.runner.protocol import ErrorCode, ProtocolError
 
 FAKE = Path(__file__).with_name("dsh_sdk_fake_server.py")
-_RESIDENT = 250 * 1024 * 1024
+_HEAP = sdk_manager.HEAP_CAP_BYTES
 
 
 def command(mode: str, report: Path | None = None, log: Path | None = None) -> list[str]:
@@ -50,10 +51,52 @@ def start(owned: SessionManager, session_id: str, cwd: Path, mode: str, **extra)
 
 def test_default_ceiling_follows_free_memory():
     assert default_ceiling(0) == 0
-    assert default_ceiling(_RESIDENT - 1) == 0
-    assert default_ceiling(_RESIDENT) == 1
-    assert default_ceiling(8 * _RESIDENT) == 8
-    assert default_ceiling(9 * _RESIDENT) == 8
+    assert default_ceiling(_HEAP - 1) == 0
+    assert default_ceiling(_HEAP) == 1
+    assert default_ceiling(8 * _HEAP) == 8
+    assert default_ceiling(9 * _HEAP) == 8
+
+
+def test_default_ceiling_uses_measured_rss_not_a_fixed_resident_size():
+    measured = 400 * 1024 * 1024
+    assert default_ceiling(measured - 1, cost_bytes=measured) == 0
+    assert default_ceiling(measured, cost_bytes=measured) == 1
+    assert default_ceiling(2 * measured, cost_bytes=measured) == 2
+    # 250 MB of free memory does not buy a process whose tree measured 400 MB.
+    assert default_ceiling(250 * 1024 * 1024, cost_bytes=measured) == 0
+
+
+def test_macos_available_memory_is_free_plus_inactive_plus_speculative():
+    text = "\n".join([
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+        "Pages free:                                10.",
+        "Pages active:                               99.",
+        "Pages inactive:                             30.",
+        "Pages speculative:                          40.",
+        "Pages wired down:                           50.",
+    ])
+    assert sdk_manager._macos_available_bytes(text, 4096) == 80 * 4096
+
+
+def test_linux_available_memory_is_memavailable():
+    assert sdk_manager._linux_available_bytes("MemTotal: 1000 kB\nMemAvailable: 2048 kB\n") == 2048 * 1024
+
+
+def test_free_memory_subtracts_the_reserve(monkeypatch):
+    monkeypatch.setattr(sdk_manager, "_gross_available_bytes", lambda: sdk_manager.MEMORY_RESERVE_BYTES + 10)
+    assert sdk_manager.free_memory_bytes() == 10
+    monkeypatch.setattr(sdk_manager, "_gross_available_bytes", lambda: 100)
+    assert sdk_manager.free_memory_bytes() == 0
+
+
+def test_tree_rss_bytes_reads_a_live_process():
+    child = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
+    try:
+        assert proc_tree.tree_rss_bytes(child.pid) > 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=2)
 
 
 def test_default_ceiling_falls_open_when_memory_cannot_be_read(monkeypatch):
@@ -97,6 +140,7 @@ def test_patch_generator_is_the_cli_one(monkeypatch):
 
 def test_handshake_prompt_and_private_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "synthetic-secret")
+    monkeypatch.setenv("NODE_OPTIONS", "--require=/tmp/not-this.js")
     report = tmp_path / "report.json"
     work = tmp_path / "work"
     work.mkdir()
@@ -115,6 +159,8 @@ def test_handshake_prompt_and_private_environment(tmp_path, monkeypatch):
         assert body["home"] == str(home)
         assert Path(body["cwd"]) == work.resolve()
         assert body["has_api_key"] is False
+        assert body["node_options"] == sdk_manager.node_heap_option()
+        assert "--max-old-space-size=" in body["node_options"]
         assert json.loads((tmp_path / "dsh-sdk" / "sessions" / "s1" / "patch.json").read_text()) == [
             {"id": "kept"}]
         assert "stderr-marker" in (tmp_path / "dsh-sdk" / "sessions" / "s1" / "stderr.log").read_text()
@@ -274,6 +320,44 @@ def test_idle_resident_is_reclaimed_before_capacity(tmp_path):
         owned.close()
 
 
+def test_memory_shortfall_refuses_a_worker_without_stopping_a_resident(tmp_path, monkeypatch):
+    monkeypatch.setattr(sdk_manager, "free_memory_bytes", lambda: _HEAP)
+    monkeypatch.setattr(proc_tree, "tree_rss_bytes", lambda pid: _HEAP)
+    owned = manager(tmp_path, ceiling=4)
+    work = tmp_path / "work"
+    work.mkdir()
+    try:
+        resident = start(owned, "r", work, "prompt", resource_class=ResourceClass.RESIDENT)
+        with pytest.raises(ProtocolError) as caught:
+            start(owned, "w", work, "prompt")
+        assert caught.value.code == ErrorCode.CAPACITY
+        assert str(caught.value).startswith("CAPACITY:")
+        assert "available memory" in str(caught.value)
+        assert resident.state is ProcessState.READY
+        assert resident.proc.poll() is None
+    finally:
+        owned.close()
+
+
+def test_memory_shortfall_reclaims_an_idle_resident(tmp_path, monkeypatch):
+    monkeypatch.setattr(sdk_manager, "free_memory_bytes", lambda: _HEAP)
+    monkeypatch.setattr(proc_tree, "tree_rss_bytes", lambda pid: _HEAP)
+    owned = manager(tmp_path, ceiling=4)
+    work = tmp_path / "work"
+    work.mkdir()
+    try:
+        first = start(owned, "old", work, "prompt", resource_class=ResourceClass.RESIDENT)
+        # The first process is the only measured tree, so the next resident does not fit
+        # until that tree is gone. After it stops, the cost falls back to the heap cap,
+        # which equals the patched available memory, so the new resident fits.
+        second = start(owned, "new", work, "prompt", resource_class=ResourceClass.RESIDENT)
+        assert first.state is ProcessState.ENDED
+        assert first.proc.poll() is not None
+        assert second.state is ProcessState.READY
+    finally:
+        owned.close()
+
+
 def test_waiting_resident_is_not_reclaimed(tmp_path):
     owned = manager(tmp_path, ceiling=1)
     work = tmp_path / "work"
@@ -292,10 +376,12 @@ def test_waiting_resident_is_not_reclaimed(tmp_path):
 
 @pytest.mark.parametrize("role", ["manager", "planner", "worker", "reviewer", "explorer", "consult"])
 def test_a_real_role_is_refused(tmp_path, role):
+    previous = set_capability(SdkCapability(composition_ready=False))
     owned = manager(tmp_path)
     work = tmp_path / "work"
     work.mkdir()
     try:
+        assert capability().composition_ready is False
         with pytest.raises(RoleRefused, match="sdk transport") as caught:
             start(owned, "s", work, "prompt", role=role)
         assert caught.value.code == "role_refused"
@@ -303,6 +389,21 @@ def test_a_real_role_is_refused(tmp_path, role):
         assert not (tmp_path / "dsh-sdk" / "sessions" / "s").exists()
     finally:
         owned.close()
+        set_capability(previous)
+
+
+def test_composition_flag_allows_a_real_role(tmp_path):
+    previous = set_capability(SdkCapability(composition_ready=True))
+    owned = manager(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    try:
+        assert capability().composition_ready is True
+        process = start(owned, "s", work, "prompt", role="worker")
+        assert process.state is ProcessState.READY
+    finally:
+        owned.close()
+        set_capability(previous)
 
 
 def test_enable_refuses_real_roles_until_stop(tmp_path):
