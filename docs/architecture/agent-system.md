@@ -627,6 +627,69 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   its retry even if the switch has since been turned off. Off, prompt/system text, tools, command and process
   signature retain their main-baseline bytes, and later messages remain separate turns. Dashboard controls and
   config-transfer support are not part of this change; operator API/CLI configuration is available now.
+- **The default Manager's shell sandbox** (`manager_shell_sandbox.py`, `manager.shell_sandbox.enabled`, default
+  off): an optional sandbox for the default Manager's shell, set by the operator-only operations
+  `manager_shell_sandbox.get/update` (`enabled`; `allowed_domains`, default `["*"]`; null restores a default). It
+  covers the default Manager's own session on Claude Code. Its other chats' sessions have no shell; other Managers,
+  Workers and Planners are unchanged. A Profile on another runtime is refused while it is on (`runtime_unsupported`).
+  The boundary and its readback are the task Manager direct session's (`task_manager_sandbox.ShellSandbox`,
+  `task_manager_readback.compare_shell`), with these values:
+  - sandbox on, `failIfUnavailable`, no unsandboxed commands, no local binding, no excluded commands, no extra
+    writable path;
+  - `denyRead`: `read_deny_paths()` and where `loopercli` looks for its client file (`loopercli.client_file`);
+  - `deniedDomains`: the published server port under every spelling of this machine and the bound host; a denied
+    domain wins over an allowed one, `*` included. Direct loopback connections are blocked by the sandbox, so other
+    local services are reachable only through its proxy;
+  - `--setting-sources ""` (project hooks and settings do not load; the outbound review's hook in `--settings` still
+    runs, which `disableAllHooks` would have turned off). Looper reads `CLAUDE.md`, `CLAUDE.local.md` and
+    `AGENTS.md` at the root of the working directory into the system prompt, fenced as untrusted;
+  - `--permission-mode acceptEdits --permission-prompts none` with sandboxed Bash allowed; allow rules for `Read`,
+    `Skill`, `WebFetch`, `WebSearch` and the launch's MCP servers; deny rules for reading and editing the protected
+    paths, and for editing `.claude/**` in the working directory, shell start-up files and Claude Code's settings;
+  - **The boundary is a precondition, enforced in code** (`manager_shell_sandbox.isolation_problem`): a turn runs
+    sandboxed only when the Manager's working directory is isolated. It must not be, nor hold, anything the running
+    service loads or serves from disk (`service_roots()`: the checkout above the Looper package, the package, the
+    interpreter's environment prefix and the static directory the server serves, each as a real path), nor be or hold
+    the runtime root, and it must have no `.git` and no `.venv` of its own. Otherwise the turn is refused with
+    `work_dir_not_isolated` and the failed condition (`inside_service`, `inside_runtime_root`, `has_git`,
+    `has_venv`); there is no fallback to a deny list. `manager_shell_sandbox.get` also returns
+    `work_dir_isolated` and, when it is false, `work_dir_problem`. With the precondition holding, the writable
+    scope is the working directory, and the only things denied inside it are what each runtime loads by itself as
+    instructions or configuration, the closed table `task_manager_sandbox.AUTO_LOAD_TABLE` (one row per runtime
+    adapter; names at the root and, for every row, in subdirectories):
+    Claude Code `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, `.claude/`; Codex `AGENTS.override.md`,
+    `AGENTS.md`, `CLAUDE.md`, `.codex/`; omp `AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `.omp/`; Grok `Agents.md`,
+    `Claude.md`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENT.md`, `AGENTS.md`, `.mcp.json`, `.grok/`; Cursor Agent
+    `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, `.mcp.json`, `.cursor/`; pi `AGENTS.md`, `CLAUDE.md`, `.pi/`; dsh
+    `AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `.dsh/`; coco `AGENTS.md`, `CLAUDE.md`, `.coco/`; acp `AGENTS.md`,
+    `CLAUDE.md` (the rows for pi, dsh, coco and acp follow the common convention and are not verified against a CLI).
+    A later start of any of these runtimes without this sandbox in that directory therefore loads only what the
+    operator wrote;
+  - second layer, defence in depth and not a complete list: writes also refused to the Write/Edit tools and to
+    sandboxed commands for the running service's environment (`sys.prefix`) and Looper package directory, resolved
+    from the running interpreter, and for the `.git` parts and shared write roots the direct session also pins
+    (`git_deny_write`, `shared_write_roots`) of the working directory's repository and of the checkout the service
+    runs from. These only matter if the precondition were not enforced; they do not make a non-isolated directory
+    safe, and nothing may be added to them: a new kind of writable thing the service loads is covered by the
+    precondition, not by a longer list. Because the precondition holds, a sandboxed `git commit` in the service
+    checkout and the upgrade's use of a working-tree `uv.lock` there cannot happen from the sandbox. Moving the
+    Manager's working directory out of the checkout ships first; the switch is turned on only after that;
+  - other local CLIs' login material in the home directory is readable by a sandboxed command unless it is on the
+    read deny list; whether to list more of it is a pending operator choice and this switch does not decide it.
+
+  Before every user turn Looper reads the effective settings, sandbox, permission rules and hooks back (and the
+  permission mode at a launch or resume). A mismatch, an unanswered request, a launch that cannot be built or a
+  machine that cannot run the sandbox refuses the turn: the process is killed, the message is not written, the reply
+  names the failed check and a typed reason (`manager_shell_sandbox.RefusalReason`: `sandbox_unavailable`,
+  `launch_not_built`, `settings_mismatch`, `readback_unanswered`, `runtime_unsupported`, `work_dir_not_isolated`), the turn's record and the chat's status line start
+  with `shell_sandbox/<reason>`, and the log has the detail. There is no unsandboxed fallback. A change takes effect from the next message; turns the CLI starts on its
+  own between messages run in the process as it was started. Verified on macOS only, by the opt-in
+  `tests/test_manager_shell_sandbox_probe.py`. The sandbox covers Bash and its children: file tools are held by the
+  permission rules, and MCP servers, hooks and web tools run outside it. Off, command lines, settings, prompts and
+  behaviour are unchanged. With it on, commands that write a temporary file (`mktemp`, `/tmp`), write a cache in the
+  home directory, connect to the service port directly, or are compound (`git -c … commit`, `$(…)`) fail or are
+  refused as needing approval; read-only git, version checks, Python, pipes, HTTPS to an allowed host, writes inside
+  the working directory and Looper's MCP tools work.
 - **Delivery guard** (`delivery_guard.py`, `delivery_guard_manager.py`, `manager.delivery_guard.enabled`, default off):
   the pure policy defines a user's delivery debt (`owed`, then `paid` on non-empty top-level text),
   exempts completion and autonomous turns, and permits at most two hidden follow-ups after a successful

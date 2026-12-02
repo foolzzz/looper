@@ -164,7 +164,8 @@ def operator_settings_args(settings_dir: Path, content: Mapping[str, Any]) -> li
 
 def isolation_args(cwd: str | os.PathLike[str], *, env: dict[str, str] | None = None,
                    settings_dir: Path | None = None, sealed: bool = False,
-                   hooks: dict[str, Any] | None = None) -> list[str]:
+                   hooks: dict[str, Any] | None = None,
+                   sandbox: Mapping[str, Any] | None = None) -> list[str]:
     """The flags that keep the operator's personal Claude Code configuration out of an agent run in ``cwd``.
 
     Every agent's command carries them, so the agents cannot diverge. A run
@@ -185,6 +186,9 @@ def isolation_args(cwd: str | os.PathLike[str], *, env: dict[str, str] | None = 
     ``hooks`` (the outbound review's, ``outbound_hook``) go in the settings, and then no settings file loads:
     verified against 2.1.329, under ``--setting-sources project`` a ``.claude/settings.json`` the run writes with
     ``disableAllHooks`` turns them off at once, and under ``--setting-sources ""`` it does not.
+    ``sandbox`` (the Manager's optional shell sandbox, ``task_manager_sandbox.ShellSandbox.settings``) goes in the
+    settings too, which then are a private file, and no settings file loads: a project's hooks run outside the
+    sandbox. ``disableAllHooks`` would also turn off the outbound review's hook, so it is not used for this.
     """
     settings: dict[str, Any] = {"autoMemoryEnabled": False,
                                 "claudeMdExcludes": _outside_memory(Path(cwd), repository=not sealed),
@@ -193,13 +197,15 @@ def isolation_args(cwd: str | os.PathLike[str], *, env: dict[str, str] | None = 
         settings["env"] = env
     if hooks is not None:
         settings["hooks"] = hooks
+    if sandbox is not None:
+        settings.update(sandbox)
     content = json.dumps(settings, ensure_ascii=False, separators=(",", ":"))
-    if env is not None:
+    if env is not None or sandbox is not None:
         if settings_dir is None:
             raise ValueError("runtime settings with environment values require a private settings directory")
         content = str(_private_settings_file(settings_dir, content))
     return [
-        "--setting-sources", "" if sealed or hooks is not None else "project",
+        "--setting-sources", "" if sealed or hooks is not None or sandbox is not None else "project",
         "--strict-mcp-config",
         "--settings", content,
     ]
@@ -1030,6 +1036,10 @@ class _Output:
         self._between.clear()
 
 
+# A check of a resident process before a user turn: the process and ``launch``, ``resume`` or ``turn``.
+TurnGuard = Callable[["ResidentClaude", str], Awaitable[None]]
+
+
 class ControlUnavailable(Exception):
     """A control request got no usable answer (no process, closing stdin, a timeout or an error response)."""
 
@@ -1082,6 +1092,8 @@ class ResidentClaude:
         self._withdrawals: dict[str, asyncio.Task[bool]] = {}
         self._stderr_tail = b""
         self._stderr_reader: asyncio.Task[None] | None = None
+        self._guard: TurnGuard | None = None  # checks the process before each user turn
+        self._guard_passed = False
 
     @property
     def label(self) -> str:
@@ -1135,7 +1147,7 @@ class ResidentClaude:
     async def start(
         self, command: list[str], *, cwd: str, signature: Any, env: dict[str, str] | None = None,
         totals: Usage | None = None, autonomous: AutonomousHandler | None = None, price: Price | None = None,
-        capture_stderr: bool = False,
+        capture_stderr: bool = False, guard: TurnGuard | None = None,
     ) -> None:
         """Start the process (with ``env``, else the server's environment); raises ``OSError`` when it cannot run.
 
@@ -1144,7 +1156,9 @@ class ResidentClaude:
         turn Claude runs on its own; without it, such a turn only counts
         toward the totals. ``price`` prices the totals' tokens at the
         provider's prices (``Launch.price``); without it, their cost is
-        Claude Code's ``total_cost_usd``.
+        Claude Code's ``total_cost_usd``. ``guard`` is awaited before each user turn's message is written, with
+        ``launch`` or ``resume`` the first time and ``turn`` after; when it raises, the process is killed, the
+        message is not written and the error propagates.
         """
         process = await proc_tree.spawn(
             *command,
@@ -1158,6 +1172,7 @@ class ResidentClaude:
         self._stderr_reader = asyncio.create_task(self._read_stderr(process.stderr)) if process.stderr else None
         assert process.stdout is not None
         self._process, self._command, self._signature = process, command, signature
+        self._guard, self._guard_passed = guard, False
         self._cwd = cwd
         self._totals, self._price = totals or Usage(), price
         self._output = _Output(self, process.stdout, autonomous)
@@ -1228,6 +1243,17 @@ class ResidentClaude:
         if cancel.requested:
             await self.discard_reserved_input(message_id)
             return ResidentTurn(user_stop_result(), stopped=StopMethod.KILL, prompt_sent=False, usage=Usage())
+        # An input already written into the process (``queued``) belongs to a turn that was checked.
+        if self._guard is not None and output.queued.get(message_id) is None:
+            phase = "turn" if self._guard_passed else "resume" if "--resume" in self._command else "launch"
+            try:
+                await self._guard(self, phase)
+            except BaseException:
+                await self.stop(kill=True)
+                raise
+            self._guard_passed = True
+            if cancel.requested:
+                return ResidentTurn(user_stop_result(), stopped=StopMethod.KILL, prompt_sent=False, usage=Usage())
         checkpoint: frozenset[int] | None = None
         checkpoint_taken = False
 
@@ -1493,6 +1519,17 @@ class ResidentClaude:
             pending = asyncio.create_task(self._request_cancel_input(uuid))
             self._withdrawals[uuid] = pending
         return await asyncio.shield(pending)
+
+    async def exited(self, timeout: float) -> bool:
+        """Whether the process has exited, waiting up to ``timeout`` seconds for it."""
+        if self._process is None:
+            return True
+        try:
+            async with asyncio.timeout(timeout):
+                await self._process.wait()
+        except TimeoutError:
+            return False
+        return True
 
     async def control(self, request: dict[str, Any], *, timeout: float = CONTROL_TIMEOUT_SEC) -> dict[str, Any]:
         """Send one control request and return the body of its success response.
