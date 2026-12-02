@@ -887,6 +887,10 @@ def main() -> int:
     parser.add_argument('--categories', default=','.join(Category))
     parser.add_argument('--cases')
     parser.add_argument('--case-budget-usd', type=float)
+    parser.add_argument('--launch-cap-usd', type=float,
+                        help='real mode: the most one Claude process of a case may spend (default: no limit of its own, '
+                             'so a process may take what the case has left). Set it for a case whose sessions run at '
+                             'the same time, e.g. a DM main session and group sessions.')
     parser.add_argument('--total-cap-usd', type=float, help='real mode: the approved amount')
     parser.add_argument('--ledger', type=Path, help='real mode: required; the one spend ledger of the approval')
     parser.add_argument('--baseline', type=Path)
@@ -912,9 +916,11 @@ def main() -> int:
     url = urlsplit(args.pg_url)
     if url.hostname not in ('localhost', '127.0.0.1') or url.port != 54331:
         parser.error('--pg-url must use the dedicated disposable server on localhost:54331')
-    for value in (args.case_budget_usd, args.total_cap_usd):
+    for value in (args.case_budget_usd, args.total_cap_usd, args.launch_cap_usd):
         if value is not None and (not math.isfinite(value) or value <= 0):
             parser.error('budgets must be finite positive numbers')
+    if args.launch_cap_usd is not None and args.case_budget_usd is not None and args.launch_cap_usd > args.case_budget_usd:
+        parser.error('--launch-cap-usd may not exceed --case-budget-usd')
     if args.jobs > 1 and args.total_cap_usd is not None and args.case_budget_usd is None:
         parser.error('--jobs > 1 under a total cap requires --case-budget-usd')
     categories = set(args.categories.split(','))
@@ -947,7 +953,8 @@ def main() -> int:
     def once(case: Case, rep: int, cap_left: float | None) -> dict[str, Any]:
         caps = [v for v in (cap_left, args.case_budget_usd) if v is not None]
         cap = min(caps) if caps else None
-        scope = None if ledger is None else SpendScope.open(ledger, case.id, rep, args.manager_model or args.model)
+        scope = None if ledger is None else SpendScope.open(ledger, case.id, rep, args.manager_model or args.model,
+                                                            launch_limit=args.launch_cap_usd)
         with tempfile.TemporaryDirectory(prefix='looper-assistant-') as tmp:
             started = time.monotonic()
             positive = lark.run_once(args, stand_in, Path(tmp) / 'pass', 'direct',
