@@ -28,7 +28,7 @@ _PROVIDER_JSON = (
 PROFILE_JSON = (
     "json_build_object('id', a.id, 'name', a.name, 'model_id', a.model_id, 'effort', a.effort, "
     "'builtin', a.builtin, 'agent_teams', a.agent_teams, 'web_search', a.web_search, 'custom_prompt', a.custom_prompt, "
-    "'fallback_profile_id', a.fallback_profile_id, "
+    "'engine_options', a.engine_options, 'fallback_profile_id', a.fallback_profile_id, "
     "'runtime_id', r.id, 'runtime_name', r.name, 'runtime_type', r.type, 'runtime_executable', r.executable, "
     "'runtime_launcher', r.launcher, 'runtime_version', r.version, "
     "'runtime_capabilities', r.capabilities, 'provider_id', p.id, 'provider_name', p.name, "
@@ -317,6 +317,15 @@ async def list_profiles(*, pool: asyncpg.Pool | asyncpg.Connection | None = None
     return [_json(r["profile"]) for r in rows]
 
 
+async def profiles_loading_plugin(name: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> list[str]:
+    """The names of the Agent Profiles whose engine options load the registered DSH plugin ``name``."""
+    pool = pool or get_pool()
+    rows = await pool.fetch(
+        "SELECT a.name FROM agent_profiles a WHERE a.engine_options->'dsh_plugins' @> "
+        "jsonb_build_array(jsonb_build_object('name', $1::text)) ORDER BY a.name", name)
+    return [row["name"] for row in rows]
+
+
 async def login_profile_count(runtime_type: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> int:
     """How many Agent Profiles use the own login (an OAuth provider) of ``runtime_type`` runtimes."""
     pool = pool or get_pool()
@@ -400,11 +409,11 @@ async def insert_profile(fields: Mapping[str, Any], *, pool: asyncpg.Pool | asyn
         await lock_model(conn, fields["model_id"])
         await conn.execute(
             "INSERT INTO agent_profiles (id, name, runtime_id, model_id, effort, agent_teams, custom_prompt, "
-            "fallback_profile_id, web_search) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "fallback_profile_id, web_search, engine_options) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)",
             profile_id, fields["name"], fields["runtime_id"], fields["model_id"], fields["effort"],
             fields["agent_teams"], fields.get("custom_prompt", ""), fields.get("fallback_profile_id"),
-            fields.get("web_search", True))
+            fields.get("web_search", True), json.dumps(fields.get("engine_options") or {}, ensure_ascii=False))
     return profile_id
 
 
@@ -412,11 +421,12 @@ async def update_profile(profile_id: str, fields: Mapping[str, Any], *,
                          pool: asyncpg.Pool | asyncpg.Connection | None = None) -> None:
     pool = pool or get_pool()
     columns = [c for c in ("name", "runtime_id", "model_id", "effort", "agent_teams", "custom_prompt",
-                          "fallback_profile_id", "web_search")
+                          "fallback_profile_id", "web_search", "engine_options")
                if c in fields]
-    sets = [f"{c} = ${i}" for i, c in enumerate(columns, start=2)]
+    sets = [f"{c} = ${i}" + ("::jsonb" if c == "engine_options" else "") for i, c in enumerate(columns, start=2)]
+    values = [json.dumps(fields[c] or {}, ensure_ascii=False) if c == "engine_options" else fields[c] for c in columns]
     await pool.execute(f"UPDATE agent_profiles SET {', '.join([*sets, 'updated_at = now()'])} WHERE id = $1",
-                       profile_id, *[fields[c] for c in columns])
+                       profile_id, *values)
 
 
 async def profile_usage(profile_id: str | None = None, *, pool: asyncpg.Pool | asyncpg.Connection | None = None,

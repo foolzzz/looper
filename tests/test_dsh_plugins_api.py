@@ -270,18 +270,19 @@ def test_select_rolls_back_to_the_previous_version(tmp_path, world):
     asyncio.run(check())
 
 
-def test_the_profile_reference_default_names_no_one_until_the_profile_field_exists():
-    # Fails on purpose when the Profile field lands and replaces the query: rewrite it with the real query then.
-    assert domain.profile_references is domain.no_profile_references
-    assert asyncio.run(domain.no_profile_references("@synthetic/ro")) == []
+def test_the_profile_reference_default_is_the_stored_profile_query():
+    assert domain.profile_references is domain.stored_profile_references
     assert Path(domain.__file__).name == "dsh_plugins.py"
 
 
-def test_unregister_while_the_reference_query_is_empty_leaves_a_launch_failing_closed(tmp_path, world, monkeypatch):
-    """No Profile field can reference a plugin yet, so the default query is empty and an unregister goes through. A
-    launch still verifies the version first and refuses a deleted one. The field's change replaces the default query
-    (this test then names the real one) and keeps the second half."""
-    monkeypatch.setattr(domain, "profile_references", domain.no_profile_references)  # the default, not the world's
+async def _no_references(name):
+    return []
+
+
+def test_unregister_while_no_profile_references_the_plugin_leaves_a_launch_failing_closed(tmp_path, world, monkeypatch):
+    """With no Profile referencing the plugin an unregister goes through. A launch still verifies the version first
+    and refuses a deleted one. (The stored query is tested with a database in test_profile_engine_options_db.py.)"""
+    monkeypatch.setattr(domain, "profile_references", _no_references)
 
     async def check():
         async with operator_server(tmp_path) as server:
@@ -296,3 +297,13 @@ def test_unregister_while_the_reference_query_is_empty_leaves_a_launch_failing_c
             assert caught.value.code == "not_found"
 
     asyncio.run(check())
+
+
+def test_the_switch_operations_carry_the_key_warning_and_are_operator_only():
+    from looper.agents.v1_domains import dsh_plugins as domain
+
+    ops = {op.operation_id: op for op in domain.OPERATIONS if op.operation_id.startswith("dsh_plugins.switch")}
+    assert set(ops) == {"dsh_plugins.switch_get", "dsh_plugins.switch_update"}
+    for op in ops.values():
+        assert "在准入网关上线之前，插件还能读到这个 Profile 的模型 API key。" in op.description
+        assert len(op.summary) <= 120 and op.description.startswith(op.summary) and op.operator_only

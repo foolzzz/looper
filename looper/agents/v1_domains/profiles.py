@@ -1,14 +1,19 @@
 """Full dashboard profiles and previews, alongside compact Manager results."""
 
-from .. import profile_registry, prompt_preview
+from .. import env_guard, profile_registry, prompt_preview
 from ..acp_guards import refuse_client_selection
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _BOOL, _OBJ
 from ..ops.config import answered, profile_deletion_impact
 from .global_settings import ROLE
-from .registry import AGENT_PROFILE, PROFILE_MODEL, PROFILE_PROVIDER, RUNTIME_TYPE
+from .registry import AGENT_PROFILE, ENGINE_OPTIONS_VIEW, PROFILE_MODEL, PROFILE_PROVIDER, RUNTIME_TYPE
 
+# The plugins a profile loads: written by the operator only (``env_guard.profile_data``).
+PLUGIN_ENTRY = _object({"id": _STR, "name": _STR, "version": _STR, "fingerprint": _STR, "config": _OBJ},
+                       ["id", "name", "version", "fingerprint"], closed=True)
+ENGINE_OPTIONS = _object({"dsh_plugins": _array(PLUGIN_ENTRY)}, [], closed=True)
 _FIELDS = {"name": _STR, "runtime_id": _STR, "model_id": _STR, "effort": _NULL_STR,
-           "agent_teams": _BOOL, "web_search": _BOOL, "custom_prompt": _STR, "fallback_profile_id": _NULL_STR}
+           "agent_teams": _BOOL, "web_search": _BOOL, "custom_prompt": _STR, "fallback_profile_id": _NULL_STR,
+           "engine_options": ENGINE_OPTIONS}
 PROFILE_PATCH = {**_object(_FIELDS, [], closed=True), "minProperties": 1,
                  "anyOf": [{"required": [name]} for name in _FIELDS]}
 PROFILE_RESULT = _object({"profile": AGENT_PROFILE, "warnings": _array(_STR)}, closed=True)
@@ -17,7 +22,7 @@ COMPACT_PROFILE = _object({
     "model_id": _STR, "model": PROFILE_MODEL, "effort": _NULL_STR, "agent_teams": _BOOL, "web_search": _BOOL,
     "model_path": AGENT_PROFILE["properties"]["model_path"],
     "custom_prompt": _STR, "roles": _array(ROLE), "builtin": _BOOL, "used_by": _NULL_STR,
-    "fallback_profile_id": _NULL_STR, "fallback_profile_name": _NULL_STR,
+    "fallback_profile_id": _NULL_STR, "fallback_profile_name": _NULL_STR, "engine_options": ENGINE_OPTIONS_VIEW,
 }, closed=True)
 PROMPT_BLOCK = _object({"name": _STR, "owner": {"type": "string", "enum": ["looper", "runtime"]},
                         "text": _NULL_STR, "note": _STR}, closed=True)
@@ -26,9 +31,9 @@ PROMPT_PREVIEW = _object({
     "runtime": _STR, "system_prompt_mode": _STR, "role_system_prompt_mode": _STR,
     "system_prompt_mode_source": _STR, "role_system_prompt_mode_source": _STR,
     "custom_prompt_set": _BOOL, "looper_prompt_sha256": _STR, "prompt_layers": _OBJ,
-    "blocks": _array(PROMPT_BLOCK), "notes": _array(_STR),
+    "blocks": _array(PROMPT_BLOCK), "notes": _array(_STR), "engine_options": ENGINE_OPTIONS_VIEW,
 }, closed=True)
-SCHEMAS = {"ProfilePatch": PROFILE_PATCH, "CompactProfile": COMPACT_PROFILE,
+SCHEMAS = {"EngineOptions": ENGINE_OPTIONS, "ProfilePatch": PROFILE_PATCH, "CompactProfile": COMPACT_PROFILE,
            "PromptPreview": PROMPT_PREVIEW, "PromptBlock": PROMPT_BLOCK}
 _COMPACT_RESULT = _object({"profile": COMPACT_PROFILE, "warnings": _array(_STR)}, closed=True)
 RESULTS = {
@@ -71,6 +76,8 @@ async def _selection(operation, arguments, principal):
     await refuse_client_selection(principal, name, profile_id=arguments.get("profile_id"),
                                   runtime_id=fields.get("runtime_id"))
     await refuse_client_selection(principal, name, profile_id=fields.get("fallback_profile_id"))
+    await answered(env_guard.profile_data(principal.kind != "operator", fields,
+                                          arguments.get("profile_id") if name == "profiles.update" else None))
 
 
 async def impact(server, operation, arguments, principal, headers):
@@ -88,8 +95,14 @@ async def run(server, operation, arguments, principal, headers):
         return await answered(prompt_preview.preview(arguments["profile_id"], arguments["role"],
                                                      arguments.get("project_id")))
     if name == "profiles.create":
-        return await answered(profile_registry.create_profile(arguments))
+        data = await answered(env_guard.profile_data(principal.kind != "operator", arguments, None))
+        return await answered(profile_registry.create_profile(data))
     if name == "profiles.update":
-        return await answered(profile_registry.update_profile(arguments["profile_id"], arguments["fields"]))
+        data = await answered(env_guard.profile_data(principal.kind != "operator", arguments["fields"],
+                                                     arguments["profile_id"]))
+        if not data:
+            # Nothing but an unchanged engine option was sent: there is nothing to write.
+            return await answered(profile_registry.profile_result(arguments["profile_id"]))
+        return await answered(profile_registry.update_profile(arguments["profile_id"], data))
     # The service repeats every usage check at execution, including after client confirmation.
     return await answered(profile_registry.delete_profile(arguments["profile_id"]))

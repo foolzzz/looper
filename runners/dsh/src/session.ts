@@ -63,7 +63,7 @@ async function validate(params: Record<string, any>): Promise<{ roots: string[];
       || !Object.entries(params.env).every(([key, value]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && typeof value === 'string')
       || !provider || provider.protocol !== 'anthropic-messages'
       || !['base_url', 'model', 'api_key', 'account_id'].every(key => nonempty(provider[key]))
-      || ![null, 'low', 'high', 'max'].includes(provider.effort)
+      || ![null, 'off', 'low', 'high', 'max'].includes(provider.effort)
       || !(provider.context_window === null || (Number.isInteger(provider.context_window) && provider.context_window > 0))
       || !prompt || typeof prompt.text !== 'string'
       || !tools || typeof tools.read_only !== 'boolean' || !Array.isArray(tools.platform)

@@ -608,6 +608,7 @@ async def create_task_core(
     if config is not None and not isinstance(config, dict):
         raise RequestError(HTTP_400, "config must be a JSON object")
     profiles = await _profile_overrides(data.get("profile_overrides"), pool=conn) if profiles is None else profiles
+    await _refuse_plugin_room(profiles, project=project, pool=conn)
     if new_project is not None and not projects_root():
         _task_work_dir(data.get("work_dir"), new_fields.get("work_dir", ""))
     named = bool(str(data.get("work_dir") or "").strip()) if named is None else named
@@ -763,6 +764,25 @@ async def check_workspace(query: dict[str, str]) -> dict[str, Any]:
     default = task_workspaces.resolve_mode(requested=None, named=work_dir if named else "", project_dir=default_dir,
                                            project_mode=execution.task_mode)
     return {**workspace["check"], "default_mode": default.value, "notes_on": execution.notes_on}
+
+
+async def _refuse_plugin_room(profiles: Mapping[str, str], *, project: Mapping[str, Any] | None, pool: Any) -> None:
+    """A task whose Worker profile loads DSH plugins cannot have the agent room on: the sdk entry they run on has no
+    room. A new project has the room on, as a project does unless it turned it off. 400 otherwise (the launch
+    checks again)."""
+    worker = profiles.get("worker")
+    if not worker or (project is not None and not ProjectExecution.from_row(project).room_on):
+        return
+    from ..db import profile_registry as db_profiles
+    from .engine_options import EngineOptions, PluginRefusal, check_room
+
+    row = await db_profiles.get_profile(worker, pool=pool)
+    if row is None:
+        return
+    try:
+        check_room(EngineOptions.stored(row.get("engine_options")), str(row["name"]), True)
+    except PluginRefusal as exc:
+        raise RequestError(HTTP_400, f"profile_overrides.worker: {exc}") from None
 
 
 async def _profile_overrides(raw: Any, *, roles: Sequence[str] = TASK_PROFILE_ROLES, pool: Any = None) -> dict[str, str]:

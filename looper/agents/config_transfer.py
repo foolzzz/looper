@@ -74,6 +74,8 @@ from pathlib import Path
 from typing import Any
 
 from ..db.channel_configs import BUILTIN_CHANNEL_IDS
+from . import dsh_plugins
+from .engine_options import EngineOptions, PluginRefusal
 from .message import builtin_channel_id
 
 FORMAT = "looper-config/v4"
@@ -262,7 +264,11 @@ def profile_entry(row: Mapping[str, Any]) -> dict[str, Any]:
     return {**{name: row[name] for name in ("name", "runtime", "effort", "agent_teams")},
             "model": {"provider": row["provider"], "name": row["model"], "protocol": row["protocol"]},
             "custom_prompt": row.get("custom_prompt", ""), "fallback": row.get("fallback"),
-            "web_search": row.get("web_search", True)}
+            "web_search": row.get("web_search", True),
+            # Only a profile that loads plugins carries the field, so every other profile exports as before. The
+            # plugin configuration is masked; its hash lets an import of the same file recognise it.
+            **({"engine_options": options.export()}
+               if (options := EngineOptions.stored(row.get("engine_options"))).dsh_plugins else {})}
 
 
 def _portable_layer_environment(raw: Any) -> Any:
@@ -1207,7 +1213,8 @@ class _Importer:
             key = (row["provider"], row["model"], row["protocol"])
             self.profiles[name] = (row["id"], self._profile_spec(
                 row["id"], name, row["runtime"], key, row["effort"], row["agent_teams"], row.get("custom_prompt", ""),
-                web_search=row.get("web_search", True)))
+                web_search=row.get("web_search", True),
+                engine_options=EngineOptions.stored(row.get("engine_options"))))
         self.profile_fallbacks = {name: row.get("fallback") for name, row in target.profiles.items()}
         self.imported_profiles: set[str] = set()
         self.blocked_runtimes: set[str] = set()
@@ -1247,12 +1254,14 @@ class _Importer:
             raise _Skip(f"ACP Reviewer pilot Profile {name!r} and its fallback selections cannot be imported")
 
     def _profile_spec(self, profile_id: str, name: str, runtime: str, model_key: tuple[str, str, str],
-                      effort: str | None, agent_teams: bool, custom_prompt: str = "", *, web_search: bool = True) -> Any:
+                      effort: str | None, agent_teams: bool, custom_prompt: str = "", *, web_search: bool = True,
+                      engine_options: EngineOptions = EngineOptions()) -> Any:
         from .profile_registry import ResolvedAgentProfile
 
         resolved = self.models[model_key]
         return ResolvedAgentProfile(profile_id, name, self.runtimes[runtime][1], resolved.model.id, effort,
-                                    agent_teams, custom_prompt, web_search=web_search, resolved_model=resolved)
+                                    agent_teams, custom_prompt, web_search=web_search,
+                                    engine_options=engine_options, resolved_model=resolved)
 
     def _unique(self, section: str, key: Any) -> None:
         if key in self.seen_registry[section]:
@@ -1504,13 +1513,15 @@ class _Importer:
             self.record("gateway.aliases", label, Action.SKIPPED, reason=str(exc))
 
     async def profile(self, entry: Any) -> None:
-        from .profile_registry import RegistryError, check_profile_model, entry_name, default_agent_teams
+        from . import env_guard
+        from .profile_registry import (RegistryError, check_engine_options, check_profile_model, entry_name,
+                                       default_agent_teams)
 
         label = str(entry.get("name")) if isinstance(entry, Mapping) else "None"
         try:
             entry = _mapping(entry, "an Agent Profile")
             unknown = set(entry) - {"name", "runtime", "model", "effort", "agent_teams", "custom_prompt",
-                                    "fallback", "web_search"}
+                                    "fallback", "web_search", "engine_options"}
             if unknown:
                 raise _Skip(f"unknown field {sorted(unknown)[0]!r}")
             name = label = entry_name(entry.get("name"), "Agent Profile")
@@ -1529,15 +1540,29 @@ class _Importer:
             row = self.target.profiles.get(name)
             if row and row["builtin"] or name in self.profiles and row is None:
                 raise _Skip("a built-in Agent Profile has this name here")
+            options = await self._engine_options(entry.get("engine_options"), row)
+            if options.dsh_plugins and options.dsh_plugins != EngineOptions.stored(
+                    (row or {}).get("engine_options")).dsh_plugins:
+                from . import dsh_plugin_switch
+
+                if not await dsh_plugin_switch.enabled():
+                    raise _Skip("DSH plugins on an Agent Profile are experimental and off: an operator turns them on "
+                                "with the dsh_plugins switch first")
             spec = self._profile_spec(row["id"] if row else f"new:{name}", name, runtime, key,
                                       entry.get("effort"), entry.get("agent_teams", default_agent_teams(self.runtimes[runtime][1])),
-                                      entry.get("custom_prompt", ""), web_search=entry.get("web_search", True))
+                                      entry.get("custom_prompt", ""), web_search=entry.get("web_search", True),
+                                      engine_options=options)
             check_profile_model(spec.resolved_model, self.profiles[name][1].model_id if row else None)
             spec.resolved_model.check_runtime(spec.runtime, spec.effort)
+            check_engine_options(spec)
             values = {"runtime": spec.runtime.name, "provider": key[0], "model": key[1], "protocol": key[2],
                       "effort": spec.effort, "agent_teams": spec.agent_teams, "custom_prompt": spec.custom_prompt,
-                      "web_search": spec.web_search, "fallback": fallback}
+                      "web_search": spec.web_search, "fallback": fallback,
+                      "engine_options": options.to_dict()}
             current = {k: row.get(k, True if k == "web_search" else None) for k in values} if row else None
+            if current is not None:
+                current["engine_options"] = EngineOptions.stored(row.get("engine_options")).to_dict()
+            env_guard.imported_profile(self.client, current, values)
             action = self.outcome("profiles", name, current, _differs(values, current, values))
             profile_id = spec.id
             if self.apply and action in (Action.ADDED, Action.CHANGED):
@@ -1548,6 +1573,34 @@ class _Importer:
         except (RegistryError, _Skip) as exc:
             self.blocked_profiles.add(label)
             self.record("profiles", label, Action.SKIPPED, reason=str(exc))
+
+    async def _engine_options(self, raw: Any, row: Mapping[str, Any] | None) -> EngineOptions:
+        """The engine options of a profile entry. An export carries each plugin's config masked, with its hash: the
+        stored config is kept when the hash matches it, and a masked config that matches nothing is refused (the
+        file cannot restore a config it does not carry)."""
+        if raw is None:
+            return EngineOptions()
+        if not isinstance(raw, Mapping) or not isinstance(raw.get("dsh_plugins", []), list):
+            raise _Skip("engine_options must be an object with a dsh_plugins list")
+        stored = {ref.name: ref for ref in EngineOptions.stored((row or {}).get("engine_options")).dsh_plugins}
+        entries = []
+        for item in raw.get("dsh_plugins", []):
+            if not isinstance(item, Mapping):
+                raise _Skip("each DSH plugin must be an object")
+            item = dict(item)
+            digest = item.pop("config_sha256", None)
+            if digest is not None:
+                known = stored.get(item.get("name"))
+                if known is not None and known.config_sha256 == digest:
+                    item["config"] = dict(known.config)
+                elif not isinstance(item.get("config"), Mapping) or dsh_plugins.config_fingerprint(item["config"]) != digest:
+                    raise _Skip(f"the export carries the config of DSH plugin {str(item.get('name'))[:60]!r} masked: "
+                                "enter the plugin's config again")
+            entries.append(item)
+        try:
+            return EngineOptions.parse({**raw, "dsh_plugins": entries})
+        except PluginRefusal as exc:
+            raise _Skip(str(exc)) from None
 
     async def settle_profile_fallbacks(self) -> None:
         """Resolve names only after all profiles exist, validating the complete resulting graph."""
@@ -1592,7 +1645,7 @@ class _Importer:
         return await db.write_profile(self.conn, profile_id, {
             "name": name, "runtime_id": spec.runtime.id, "model_id": spec.model_id,
             "effort": spec.effort, "agent_teams": spec.agent_teams, "custom_prompt": spec.custom_prompt,
-            "web_search": spec.web_search})
+            "web_search": spec.web_search, "engine_options": spec.engine_options.to_dict()})
 
     async def _layer_profile(self, name: str | None, scope: str, role: str | None) -> str | None:
         """Resolve only a valid named profile; an omitted or invalid model never selects a default."""

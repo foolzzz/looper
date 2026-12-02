@@ -1030,8 +1030,22 @@ class Launch:
     shell_sandbox: Any = None
     # Frozen only for ACP; existing launch signatures and records do not include it.
     acp_reviewer: AcpReviewerSettings | None = None
+    # The audit line of a launch that ran without its profile's DSH plugins (an explorer or a consult, which use the
+    # writable role's profile); None when it dropped nothing.
+    plugins_dropped: str | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
+        profile = self.settings.profile
+        options = getattr(profile, "engine_options", None)
+        if options is not None and options.dsh_plugins and (
+                self.role is AgentType.EXPLORER or self.access in (Access.EXPLORE, Access.CONSULT)):
+            from . import engine_options
+
+            line = engine_options.audit_line(profile.name, self.role.value if self.role else "run", options)
+            logger.info(line)
+            object.__setattr__(self, "plugins_dropped", line)
+            object.__setattr__(self, "settings", replace(self.settings, profile=replace(
+                profile, engine_options=engine_options.strip(options))))
         if self.explore:
             from .runtimes import RuntimeUnsupported
 

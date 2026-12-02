@@ -2802,7 +2802,10 @@ Manager tools.
   before this one); the two must move together.
   An operator can register a local DSH plugin directory by copy into a content-addressed, immutable store
   (`loopercli dsh-plugins register`, operator-only, confirmed with the file list and fingerprint; see
-  [the RFC](rfcs/dsh-runtime-v0.zh-CN.md), section 10). Nothing loads a registered plugin yet.
+  [the RFC](rfcs/dsh-runtime-v0.zh-CN.md), section 10). An Agent Profile may pin registered plugins in
+  `engine_options.dsh_plugins` (experimental, off until an operator turns on the `dsh.plugins.enabled` switch; see
+  section 11 of the RFC). Only a Worker may run such a profile, and the DSH `sdk` entry that loads them is not yet
+  launchable, so a launch with plugins fails closed. The DSH effort accepts `off`, `low`, `high` and `max`; empty stays `high`.
   Any saved model of the provider is accepted and its id is sent unchanged,
   so a gateway's own model ids work; only the catalog aliases
   `deepseek-flash[1m]` and `deepseek-v4-pro[1m]` lose their `[1m]` suffix on
