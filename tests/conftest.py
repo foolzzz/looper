@@ -856,6 +856,24 @@ def _own_resident_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     own_resident_pool(monkeypatch)
 
 
+def own_task_manager_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop a task Manager pool an earlier test left in this process (the autouse fixture below, and the test that
+    checks it)."""
+    task_manager = sys.modules.get("looper.agents.tiers.task_manager")
+    if task_manager is None:
+        return
+
+    monkeypatch.setattr(task_manager, "_pool", None)
+
+
+@pytest.fixture(autouse=True)
+def _own_task_manager_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The task Manager pool is one per process. A test that builds one and does not shut it down leaves it for the
+    next test on that worker; deleting a task then forgets a manager session through a database pool that test never
+    opened. Each test starts without that leftover."""
+    own_task_manager_pool(monkeypatch)
+
+
 @pytest.fixture(autouse=True)
 def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every test starts with the chat's settings at their defaults (``chat_settings``: stopping a reply, completion

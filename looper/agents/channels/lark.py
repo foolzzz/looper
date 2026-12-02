@@ -685,12 +685,24 @@ class LarkChannelAdapter(ChannelAdapter):
     async def _react(self, chat_id: str, message_id: str) -> None:
         await self._transport.react(message_id)
 
+    def _outbound_on(self) -> bool:
+        enabled = getattr(self._transport, "_enabled", None)
+        return bool(enabled and enabled())
+
     async def notify(self, chat: str, text: str, *, idempotency_key: str | None = None) -> DeliveryReceipt:
         with self._transport.message_scope(idempotency_key or str(_uuid.uuid4()), source="notify", chat=chat):
-            return await self._notify(chat, text)
+            return await self._notify(chat, text, idempotency_key=idempotency_key)
 
-    async def _notify(self, chat: str, text: str) -> DeliveryReceipt:
-        """Send ``text`` as the bot to a Lark user (open_id) or native chat (chat_id)."""
+    async def _notify(self, chat: str, text: str, *, idempotency_key: str | None = None) -> DeliveryReceipt:
+        """Send ``text`` as the bot to a Lark user (open_id) or native chat (chat_id).
+
+        A caller that supplies ``idempotency_key`` keeps it for every try. With the outbound gateway off, one
+        part uses that key and a split message uses one derived key per part, so lark-cli receives
+        ``--idempotency-key``. With the gateway on, the key stays in the message scope and the gateway derives
+        its own, as a notify that did not name a key already did. A notify without a key is still one send.
+        """
+        from .outbound import derived_key
+
         text = files.redact(text, self._runtime_root)
         try:
             # Lark prefixes chat IDs with oc_ and user open IDs with ou_.
@@ -700,9 +712,18 @@ class LarkChannelAdapter(ChannelAdapter):
                 destination = {"user_id": chat}
             else:
                 raise LarkCliError("notification target must be a Lark chat ID (oc_) or user open ID (ou_)")
-            send = self._transport.send(
-                **destination, text=text, **({"return_id": True} if chat_settings.metrics_enabled() else {}))
-            message_id = await self._metrics_id(send) if chat_settings.metrics_enabled() else await send
+            parts = split_message(text) if idempotency_key else [text]
+            gated = self._outbound_on()
+            message_id = None
+            for number, part in enumerate(parts):
+                extra: dict[str, Any] = {}
+                if idempotency_key and not gated:
+                    extra["idempotency_key"] = (idempotency_key if len(parts) == 1
+                                                else derived_key(self._channel_id, idempotency_key, number))
+                if chat_settings.metrics_enabled():
+                    extra["return_id"] = True
+                send = self._transport.send(**destination, text=part, **extra)
+                message_id = await self._metrics_id(send) if chat_settings.metrics_enabled() else await send
         except LarkCliError as exc:
             logger.warning("%s notification to %s failed: %s", self.channel_id, chat, exc)
             return DeliveryReceipt(channel=self.channel_type, success=False, error=str(exc),

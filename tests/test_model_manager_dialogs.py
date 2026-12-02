@@ -246,7 +246,8 @@ def action(tool, verb, *, status="ok", **arguments):
 def test_projects_root_dialogs_are_opt_in_and_do_not_supply_a_directory():
     assert dialogs.Dialog("default", ()).projects_root is False
     assert {d.id for d in dialogs.DIALOGS if d.projects_root} == {
-        "root_new_project", "root_ask_project", "project_move_dir"}
+        "root_new_project", "root_ask_project", "project_move_dir",
+        "new_project_create_start"}
     for case in dialogs.select(["root_new_project", "root_ask_project"]):
         for say in case.says:
             for _, arguments in say.fake:
