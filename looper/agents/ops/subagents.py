@@ -263,7 +263,7 @@ class WorkerSubagents:
                 row = await self.service.cancel(rows[0]["id"], reason=CancelReason.REQUESTED)
                 if args.get("reason"):
                     from ...db import activity
-                    await activity.insert_activity(task_id=task_id, worker=who, kind="subagent_cancelled",
+                    await activity.insert_activity(task_id=task_id, worker=who, kind="subagent_cancelled", category=activity.ActivityCategory.PROGRESS,
                         summary=args["reason"], metadata={"spawn_id": row["id"]}, pool=self.service.pool)
                 return {"status": "ok", "result": {"spawn": _view(row)}}
             seconds = args.get("wait_seconds") or 0

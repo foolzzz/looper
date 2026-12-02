@@ -384,7 +384,7 @@ class TaskManagerAgent:
         self.links = links
 
         async def note(kind: str, text: str) -> None:
-            await activity.insert_activity(task_id=self.task_id, kind=kind, summary=text)
+            await activity.insert_activity(task_id=self.task_id, kind=kind, category=activity.ActivityCategory.PROGRESS, summary=text)
 
         try:
             reopened = await task_workspaces.reopen(task, runtime_root=self.pool.runtime_root, links=links, note=note)
@@ -632,13 +632,13 @@ class TaskManagerAgent:
             gate = await task_budget.gate(self.task_id)
         except Exception:
             logger.warning("task Manager %s: budget_unverifiable; allowing this turn", self.task_id, exc_info=True)
-            await activity.insert_activity(task_id=self.task_id, kind="error",
+            await activity.insert_activity(task_id=self.task_id, kind="error", category=activity.ActivityCategory.PROGRESS,
                 summary="budget_unverifiable: cannot read task costs; allowing this task Manager turn")
             gate = None
         if gate is not None and not gate.allowed:
             raise Refused(RefuseReason.BUDGET, "这个任务已到花费上限，提高上限后再说")
         if gate is not None and gate.unknown_models:
-            await activity.insert_activity(task_id=self.task_id, kind="error",
+            await activity.insert_activity(task_id=self.task_id, kind="error", category=activity.ActivityCategory.PROGRESS,
                 summary="Warning: task Manager cost is unknown for " + ", ".join(gate.unknown_models))
         task, reopened, launch, prompt = await self._prepare_turn()
         await self._verify(launch, reopened)
@@ -812,7 +812,7 @@ class TaskManagerAgent:
                                                      message_id=request.message_id)
                 except Exception as exc:  # the turn's own outcome stands; the missing report is recorded
                     logger.warning("task Manager %s: ref report failed", self.task_id, exc_info=True)
-                    await activity.insert_activity(task_id=self.task_id, kind="error",
+                    await activity.insert_activity(task_id=self.task_id, kind="error", category=activity.ActivityCategory.PROGRESS,
                         summary=f"Ref report failed: {type(exc).__name__}: {exc}"[:300])
         if linked:  # the reply stands; the turn ends as refused, with why
             raise Refused(linked.reason, "\n\n".join(part for part in (text, str(linked)) if part))

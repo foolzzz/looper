@@ -6,7 +6,7 @@ import logging
 
 from ..message import MessageType, MessageEnvelope
 
-from ...db import tasks as db_tasks
+from ...db import activity as db_activity, tasks as db_tasks
 from .. import cost_guard, cost_guard_settings, cost_holds
 from ..agent_settings import AgentType, Launch, load_agent_settings
 from ..project_execution import TaskBudgetAction
@@ -51,7 +51,7 @@ async def hold(planner, plan, admission):
     except Exception:
         logger.exception('cannot save the plan of held task %s', planner._task_id)
     if created:
-        await planner._activity('phase', 'Task waiting for an operator decision at its spend cap')
+        await planner._activity('phase', 'Task waiting for an operator decision at its spend cap', category=db_activity.ActivityCategory.PROGRESS)
 
 
 async def within(planner, plan, run_kind='planner', step=None, same_attempt=False):
@@ -160,7 +160,7 @@ async def usage_hold(planner, plan, admission):
     await planner._save(plan, *plan.steps, plan_row=True)
     if previous is None or (previous.until, previous.reason) != (admission.until, admission.reason):
         when = admission.until.astimezone().strftime('%H:%M')
-        await planner._activity('phase', f'等待用量窗口重置（约 {when}），到期后重新检查用量窗口和花费上限。')
+        await planner._activity('phase', f'等待用量窗口重置（约 {when}），到期后重新检查用量窗口和花费上限。', category=db_activity.ActivityCategory.PROGRESS)
 
 
 def usage_tick(method):

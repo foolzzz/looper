@@ -2324,7 +2324,7 @@ class ClaudeRunRecorder:
             logger.warning("%s: %s", self._agent_id, warning)
             if self._task_id:
                 try:
-                    await activity.insert_activity(task_id=self._task_id, worker=self._agent_id, kind="error",
+                    await activity.insert_activity(task_id=self._task_id, worker=self._agent_id, kind="error", category=activity.ActivityCategory.PROGRESS,
                                                    summary=f"Warning: {warning}"[:500])
                 except Exception:
                     logger.warning("could not record the warning for %s", self._agent_id, exc_info=True)

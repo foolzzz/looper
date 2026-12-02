@@ -1944,7 +1944,7 @@ class WorkerPool:
                                          ("Room messages delivered: " + ", ".join(f"#{i}" for i in delivery.ids))[:300],
                                          metadata={"room_delivery": {"ids": list(delivery.ids),
                                                                       "through": delivery.through,
-                                                                      "chars": len(delivery.text)}})
+                                                                      "chars": len(delivery.text)}}, category=db_activity.ActivityCategory.PROGRESS)
                 # A post may arrive during the read, write or activity await. Read it before releasing the lock.
                 if state.notified != notified:
                     continue
@@ -2061,7 +2061,7 @@ class WorkerPool:
                             _task_step_log(task_id, wp.task_id), running, agent.value, limit)
                 if task_id:
                     await self._activity(task_id, worker_id, "phase",
-                                         f"{label} waits for room in this task ({running} running, limit {limit})")
+                                         f"{label} waits for room in this task ({running} running, limit {limit})", category=db_activity.ActivityCategory.PROGRESS)
             try:
                 await waiter
             finally:
@@ -2117,7 +2117,7 @@ class WorkerPool:
                 await db_activity.insert_activity(
                     task_id=parent_task_id,
                     worker=worker_id,
-                    kind="phase",
+                    kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                     summary=f"{label} started execution",
                 )
             except Exception:
@@ -2315,7 +2315,7 @@ class WorkerPool:
                             backup, (*execution.link_paths, *(execution.verification_paths or ())))
                         copied = json.loads((backup / "runtime-paths.json").read_text())
                         await self._activity(parent_task_id, worker_id, "phase",
-                            "Verification runtime inputs copied read-only: " + (", ".join(copied) or "none"))
+                            "Verification runtime inputs copied read-only: " + (", ".join(copied) or "none"), category=db_activity.ActivityCategory.PROGRESS)
                     verification = await asyncio.to_thread(_verification_baseline, work_dir,
                         self._verification_backup(parent_task_id, payload.get("task_id"), work_dir))
             except (OSError, ValueError, subprocess.SubprocessError):
@@ -2375,7 +2375,7 @@ class WorkerPool:
         if agent_settings.profile_error and agent_settings.profile.runtime.type != "acp":
             logger.error("worker %s: %s", worker_id, agent_settings.profile_error)
             if parent_task_id:
-                await self._activity(parent_task_id, worker_id, "error", agent_settings.profile_error[:500])
+                await self._activity(parent_task_id, worker_id, "error", agent_settings.profile_error[:500], category=db_activity.ActivityCategory.PROGRESS)
             result = (_verify_failed(agent_settings.profile_error) if is_verify
                       else {"status": "failed", "error": agent_settings.profile_error})
             return await self._control_failure(result, failures.Failure(failures.FailureCause.PROFILE),
@@ -2442,7 +2442,7 @@ class WorkerPool:
                 seat, token = None, None
                 await self._activity(parent_task_id, worker_id, "error",
                                      f"Warning: {unavailable} is unavailable ({type(exc).__name__}: {exc}); this "
-                                     "run goes without it"[:500])
+                                     "run goes without it"[:500], category=db_activity.ActivityCategory.PROGRESS)
         launch = Launch(agent_settings, library, knowledge, role=AgentType.REVIEWER if is_verify else AgentType.WORKER)
         if runtime.type == "acp":
             from ..runtimes.acp_policy import report_inspect_roots
@@ -2460,7 +2460,7 @@ class WorkerPool:
                 problem = (f"This task took in outside content (leads or an intent): while the outbound review is "
                            f"on, its {agent.value} runs on a runtime with a tool hook, and {launch.runtime.label} "
                            "has none. Choose a Claude Code profile for it, change the plan, or fail the step.")
-                await self._activity(parent_task_id, worker_id, "error", problem[:500])
+                await self._activity(parent_task_id, worker_id, "error", problem[:500], category=db_activity.ActivityCategory.PROGRESS)
                 await self._end_room_run(worker_id)
                 await outbound_hook.notify_unsupported(parent_task_id, worker_id, launch.runtime.label)
                 return _verify_failed(problem) if is_verify else _work_failed(
@@ -2524,30 +2524,30 @@ class WorkerPool:
             if parent_task_id:
                 await self._activity(parent_task_id, worker_id, "phase",
                                      f"Runs as role {task_role.label} ({task_role.kind.value}; profile "
-                                     f"{agent_settings.profile.name}, from {agent_settings.profile_source.value})")
+                                     f"{agent_settings.profile.name}, from {agent_settings.profile_source.value})", category=db_activity.ActivityCategory.PROGRESS)
         if background.strip() and parent_task_id:
             await self._activity(parent_task_id, worker_id, "phase",
-                                 f"Project background applied ({len(background)} chars)")
+                                 f"Project background applied ({len(background)} chars)", category=db_activity.ActivityCategory.PROGRESS)
         if knowledge.documents and parent_task_id:
             await self._activity(parent_task_id, worker_id, "phase",
-                                 f"Project knowledge applied ({documents_label(knowledge.documents)})")
+                                 f"Project knowledge applied ({documents_label(knowledge.documents)})", category=db_activity.ActivityCategory.PROGRESS)
         if knowledge.error and parent_task_id:
             await self._activity(parent_task_id, worker_id, "error",
-                                 f"Warning: {knowledge.error}; this run goes without it"[:500])
+                                 f"Warning: {knowledge.error}; this run goes without it"[:500], category=db_activity.ActivityCategory.PROGRESS)
         if knowledge.notes is not None and parent_task_id and (note := notes_note(knowledge.notes)):
-            await self._activity(parent_task_id, worker_id, "error" if knowledge.notes.error else "phase", note)
+            await self._activity(parent_task_id, worker_id, "error" if knowledge.notes.error else "phase", note, category=db_activity.ActivityCategory.PROGRESS)
         if (in_project := [item for item in library.items if item.scope == "project"]) and parent_task_id:
             await self._activity(parent_task_id, worker_id, "phase",
-                                 f"Project installs applied ({items_label(in_project)})")
+                                 f"Project installs applied ({items_label(in_project)})", category=db_activity.ActivityCategory.PROGRESS)
         if library.skipped_deprecated and parent_task_id:
             await self._activity(parent_task_id, worker_id, "phase",
-                                 f"Deprecated skills skipped ({', '.join(library.skipped_deprecated)})")
+                                 f"Deprecated skills skipped ({', '.join(library.skipped_deprecated)})", category=db_activity.ActivityCategory.PROGRESS)
         if library.error and parent_task_id:
             await self._activity(parent_task_id, worker_id, "error",
-                                 f"Warning: {library.error}; this run goes without them"[:500])
+                                 f"Warning: {library.error}; this run goes without them"[:500], category=db_activity.ActivityCategory.PROGRESS)
         if agent_settings.error and parent_task_id:
             await self._activity(parent_task_id, worker_id, "error",
-                                 f"Warning: {agent_settings.error}; this run uses the built-in defaults"[:500])
+                                 f"Warning: {agent_settings.error}; this run uses the built-in defaults"[:500], category=db_activity.ActivityCategory.PROGRESS)
         try:
             prompt_file = system_prompt.write_file(self._runtime_root)
         except OSError as exc:
@@ -2615,7 +2615,7 @@ class WorkerPool:
             problem = f"Cannot prepare {runtime.label}: {exc}"
             logger.error("worker %s: %s", worker_id, problem)
             if parent_task_id:
-                await self._activity(parent_task_id, worker_id, "error", problem[:500])
+                await self._activity(parent_task_id, worker_id, "error", problem[:500], category=db_activity.ActivityCategory.PROGRESS)
             next_settings = await self._fallback_profile(agent_settings, agent, fallbacks, "start_error",
                                                          parent_task_id, worker_id)
             if next_settings is not None:
@@ -2632,7 +2632,7 @@ class WorkerPool:
                 await db_activity.insert_activity(
                     task_id=parent_task_id,
                     worker=worker_id,
-                    kind="tool_use",
+                    kind="tool_use", category=db_activity.ActivityCategory.PROGRESS,
                     summary=f"$ {cmd_display}",
                     metadata={"cwd": work_dir},
                 )
@@ -2780,7 +2780,7 @@ class WorkerPool:
 
         async def enter():
             slot = admission.slot(ctx.launch.profile.provider.id, lane, owner=ctx.worker_id,
-                on_wait=lambda text: self._activity(ctx.parent_task_id, ctx.worker_id, "phase", text),
+                on_wait=lambda text: self._activity(ctx.parent_task_id, ctx.worker_id, "phase", text, category=db_activity.ActivityCategory.PROGRESS),
                 draining=lambda: self._drain is not None and self._drain.draining,
                 **({"on_frozen": frozen} if act and schedule else {}))
             await stack.enter_async_context(slot)
@@ -2826,7 +2826,7 @@ class WorkerPool:
             fallbacks.append({"from": settings.profile.id, "to": next_settings.profile.id, "reason": reason})
             if task_id:
                 await self._activity(task_id, worker_id, "phase",
-                                     f"Agent Profile fallback: {settings.profile.name} → {next_settings.profile.name} ({reason})")
+                                     f"Agent Profile fallback: {settings.profile.name} → {next_settings.profile.name} ({reason})", category=db_activity.ActivityCategory.PROGRESS)
         return next_settings
 
     async def _execute_once(self, ctx: RunContext, fallbacks: list[dict[str, str]]) -> dict[str, Any]:
@@ -2961,7 +2961,7 @@ class WorkerPool:
         else:
             ctx.fallback_reason = None
             if ctx.parent_task_id:
-                await self._activity(ctx.parent_task_id, ctx.worker_id, "error", refused[:500])
+                await self._activity(ctx.parent_task_id, ctx.worker_id, "error", refused[:500], category=db_activity.ActivityCategory.PROGRESS)
             failed = _verify_failed(refused) if ctx.is_verify else _work_failed(refused)
             return {**result, **failed}
         return result
@@ -2974,7 +2974,7 @@ class WorkerPool:
             text = _git_dir_warning(new)
             logger.warning("worker %s: %s", worker_id, text)
             if task_id:
-                await self._activity(task_id, worker_id, "error", text[:500])
+                await self._activity(task_id, worker_id, "error", text[:500], category=db_activity.ActivityCategory.PROGRESS)
         return (*said, *new)
 
     async def _consume_once(self, ctx: RunContext, handle: RunHandle, recorder: ClaudeRunRecorder, *,
@@ -3019,7 +3019,7 @@ class WorkerPool:
         async def _waiting_activity(summary: str, metadata: dict[str, Any]) -> None:
             if parent_task_id:
                 try:
-                    await db_activity.insert_activity(task_id=parent_task_id, worker=worker_id, kind="phase",
+                    await db_activity.insert_activity(task_id=parent_task_id, worker=worker_id, kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                                                       summary=summary, metadata=metadata)
                 except Exception:
                     logger.debug("failed to insert waiting activity", exc_info=True)
@@ -3122,21 +3122,21 @@ class WorkerPool:
                                 await self._confirm_room_prefix(worker_id, reminders)
                                 await self._activity(parent_task_id, worker_id, "phase",
                                                      "Room messages " + ", ".join(f"#{i}" for i in entry.delivery.ids)
-                                                     + f" reached the model (after request {runner.get('after_request_id')})")
+                                                     + f" reached the model (after request {runner.get('after_request_id')})", category=db_activity.ActivityCategory.PROGRESS)
                         elif event.get("subtype") == "steer_dropped":
                             # Confirming any later delivery would also mark this dropped prefix read.
                             reminders.receipts_closed = True
                             reminders.steered.clear()
                             await self._activity(parent_task_id, worker_id, "phase",
-                                                 f"Room delivery dropped ({runner.get('reason')}); its messages stay unread")
+                                                 f"Room delivery dropped ({runner.get('reason')}); its messages stay unread", category=db_activity.ActivityCategory.PROGRESS)
                     elif event.get("subtype") == "steer_applied":
                         await self._activity(parent_task_id, worker_id, "phase",
                                              "Planner message reached the model in the run's turn "
-                                             f"(after request {runner.get('after_request_id')})")
+                                             f"(after request {runner.get('after_request_id')})", category=db_activity.ActivityCategory.PROGRESS)
                     elif event.get("subtype") == "steer_dropped":
                         await self._activity(parent_task_id, worker_id, "phase",
                                              f"Planner message dropped ({runner.get('reason')}); "
-                                             "kept for the Planner's decision")
+                                             "kept for the Planner's decision", category=db_activity.ActivityCategory.PROGRESS)
 
                 if event_type == "assistant":
                     msg = event.get("message", {})
@@ -3164,7 +3164,7 @@ class WorkerPool:
                                     await db_activity.insert_activity(
                                         task_id=parent_task_id,
                                         worker=worker_id,
-                                        kind="tool_use",
+                                        kind="tool_use", category=db_activity.ActivityCategory.PROGRESS,
                                         summary=summary,
                                     )
                                 except Exception:
@@ -3177,7 +3177,8 @@ class WorkerPool:
                                         await db_activity.insert_activity(
                                             task_id=parent_task_id,
                                             worker=worker_id,
-                                            kind="text",
+                                            # Worker output is progress: only a message addressed to the operator makes a task unread.
+                                            kind="text", category=db_activity.ActivityCategory.PROGRESS,
                                             summary=text[:300],
                                         )
                                     except Exception:
@@ -3305,7 +3306,7 @@ class WorkerPool:
                     await db_activity.insert_activity(
                         task_id=parent_task_id,
                         worker=worker_id,
-                        kind="phase",
+                        kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                         summary=parts[0],
                         metadata=meta or None,
                     )
@@ -3391,7 +3392,7 @@ class WorkerPool:
                 restarted = restarted or not resume_session_id
                 await recorder.record(event)
                 if parent_task_id:
-                    await self._activity(parent_task_id, worker_id, "phase", event["summary"])
+                    await self._activity(parent_task_id, worker_id, "phase", event["summary"], category=db_activity.ActivityCategory.PROGRESS)
                 if deadline is not None and time.monotonic() >= deadline:
                     raise asyncio.TimeoutError
                 # Reuse the prepared inputs and this run's private directory. Only
@@ -3419,7 +3420,7 @@ class WorkerPool:
                 await recorder.finish(output_text=None, result_event=result_event, error=error,
                                       outcome=RunOutcome.RUN_FAILED.value)
                 if parent_task_id:
-                    await self._activity(parent_task_id, worker_id, "error", error)
+                    await self._activity(parent_task_id, worker_id, "error", error, category=db_activity.ActivityCategory.PROGRESS)
                 failed = _verify_failed(error) if is_verify else _work_failed(error)
                 return {**failed, "error": error,
                         "prompt_blocked": {"reason": exc.reason, "work_dir": exc.work_dir}}
@@ -3543,7 +3544,7 @@ class WorkerPool:
                 places.append(f"{item['path']} {'deleted ' if item['deleted'] else ''}{where}")
             await self._activity(parent_task_id, worker_id, "phase",
                                  ("Reported files found outside the working directory: "
-                                  + "; ".join(places))[:500])
+                                  + "; ".join(places))[:500], category=db_activity.ActivityCategory.PROGRESS)
         # A review that says "not passed" is still a successful run; a runtime
         # failure is a run error for either role.
         error = outcome.get("error") if not is_verify and outcome.get("status") == "failed" else None
@@ -3597,7 +3598,7 @@ class WorkerPool:
             result = {**result, "status": "failed", "failure": "verification_changed_code",
                       "error": error, "summary": error}
             if ctx.parent_task_id:
-                await self._activity(ctx.parent_task_id, ctx.worker_id, "error", error)
+                await self._activity(ctx.parent_task_id, ctx.worker_id, "error", error, category=db_activity.ActivityCategory.PROGRESS)
         if before.get("limitation") == "report_only":
             note = "Verification guard: report only (working directory is not a Git repository)."
             result = {**result, "summary": f"{result.get('summary') or ''}\n{note}".strip()}
@@ -3609,7 +3610,7 @@ class WorkerPool:
             result = {**result, "status": "failed", "failure": failure,
                       "error": error, "summary": error}
             if ctx.parent_task_id:
-                await self._activity(ctx.parent_task_id, ctx.worker_id, "error", error)
+                await self._activity(ctx.parent_task_id, ctx.worker_id, "error", error, category=db_activity.ActivityCategory.PROGRESS)
         return {**result, "verification": details}
 
     def _verification_backup(self, task_id: str, step_id: str | None, work_dir: str) -> Path:
@@ -3771,14 +3772,16 @@ class WorkerPool:
         await self._activity(
             task_id, worker_id, "error",
             f"Warning: the project background was unavailable ({problem}); this run goes on without it"[:500],
-        )
+        category=db_activity.ActivityCategory.PROGRESS)
         return None
 
     @staticmethod
     async def _activity(task_id: str, worker_id: str, kind: str, summary: str, *,
-                        metadata: dict[str, Any] | None = None) -> None:
+                        metadata: dict[str, Any] | None = None,
+                        category: db_activity.ActivityCategory) -> None:
         try:
-            await db_activity.insert_activity(task_id=task_id, worker=worker_id, kind=kind, summary=summary,
+            await db_activity.insert_activity(task_id=task_id, worker=worker_id, kind=kind, category=category,
+                                              summary=summary,
                                               **({"metadata": metadata} if metadata is not None else {}))
         except Exception:
             logger.debug("failed to insert %s activity", kind, exc_info=True)

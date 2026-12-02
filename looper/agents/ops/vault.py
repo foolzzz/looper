@@ -134,7 +134,7 @@ async def _activity(task_id: str, worker: str, summary: str) -> None:
     from ...db import activity
 
     try:
-        await activity.insert_activity(task_id=task_id, worker=worker, kind="phase", summary=summary[:500])
+        await activity.insert_activity(task_id=task_id, worker=worker, kind="phase", category=activity.ActivityCategory.PROGRESS, summary=summary[:500])
     except Exception:
         logger.warning("task %s: could not note a vault call", task_id, exc_info=True)
 
