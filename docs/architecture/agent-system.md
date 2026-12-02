@@ -165,6 +165,11 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     shell or file tools, no installed library), its own working, home and Claude configuration directories, and
     Settings' Agent Profile (not the operator's `/profile` choice). A runtime without the platform-tools-only mode
     refuses the turn with the usual message, like a routed group.
+  - Creating a task: the client relays a person, so `CLIENT_CONTRACT` has the Manager create a task only when the
+    client's message says that person agreed to submit it, as the looper skill tells the client to write. A message
+    that only asks for the task gets the task restated and one short question asking the client to confirm it with
+    the user; the task is created after the answer. A message that already says the user agreed is created at once,
+    without a second question.
   - The resume brief of a new client session lists the recent text of that client's own conversations only;
     main's brief leaves every client's conversation out (`db.chat.recent_conversations` with and without
     `client_id`). A task's completion notice for a client's thread is not told in any Manager session
