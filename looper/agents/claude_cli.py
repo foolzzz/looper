@@ -2070,10 +2070,15 @@ class ClaudeRunRecorder:
     def task_id(self) -> str | None:
         return self._task_id
 
+    def _given_instructions(self) -> list[dict[str, Any]]:
+        given = self._system_prompt.project_instructions if self._system_prompt is not None else None
+        if given is not None:
+            return list(given)
+        return self._launch.runtime.given_instructions(self._cwd, self._command)
+
     async def start(self) -> None:
         from ..db import llm_records
         from . import admission, cost_guard
-        from .runtimes.instructions import record as instructions_record
 
         role = getattr(self._launch, "role", None)
         kind = self._run_kind or ("consult" if getattr(self._launch, "consult", False) else
@@ -2108,14 +2113,13 @@ class ClaudeRunRecorder:
                 metadata={
                     "command": self._command,
                     **admission.record_metadata(),
-                    # What Looper appended (its file holds the same text); Claude Code's own prompt is not included.
+                    # What Looper composed to append (project instructions it adds for a runtime are named below);
+                    # Claude Code's own prompt is not included.
                     **(self._system_prompt.record() if self._system_prompt is not None else {}),
                     # The model asked for and where it came from; the variables' names, not their values.
                     **(await asyncio.to_thread(self._launch.record) if self._launch is not None else {}),
-                    # The repository's own CLAUDE.md and AGENTS.md the runtime was given, and how.
-                    **({"project_instructions": instructions_record(
-                        self._launch.runtime.instruction_files(self._cwd), self._cwd)}
-                       if self._launch is not None else {}),
+                    # The project's own instruction files this run is given, and how.
+                    **({"project_instructions": self._given_instructions()} if self._launch is not None else {}),
                     "cwd": self._cwd,
                     # The task step a Worker or Reviewer ran, so its run stays tied to that step.
                     **({"step_id": self._step_id} if self._step_id else {}),

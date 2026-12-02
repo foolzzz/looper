@@ -177,6 +177,9 @@ in Settings → Roles, every role runs the built-in Claude Code one.
 ```bash
 looper serve
 # Dashboard at http://127.0.0.1:8767
+
+# In another terminal: open it in this machine's browser, signed in
+looper dashboard
 ```
 
 The schema is applied automatically on first startup. Open the dashboard,
@@ -429,8 +432,10 @@ the browser app, not the Looper server or its stored tasks.
 
 ### HTTP API
 
-The dashboard uses operator authentication: a local browser signs in automatically; a remote browser uses the
-user name and password set by `looper auth set-password`. Programs use an operator Bearer token or an API client
+The dashboard uses operator authentication: on the server's machine `looper dashboard` opens a signed-in browser
+with a one-time link; any browser can also sign in with the user name and password set by
+`looper auth set-password`. Sign-in sessions persist across restarts for 7 days;
+`looper auth sign-out-everywhere` ends them all. Programs use an operator Bearer token or an API client
 token; client management is operator-only. Migrated v1 operations below use POST with a JSON body and return
 200 `{status: "ok", result: ...}` (`OpOk`), or a typed error; see the reference for client confirmations.
 The main route groups:

@@ -144,7 +144,7 @@ def test_whoami_for_a_client_on_loopback(tmp_path: Path, clients: SimpleNamespac
     ({"Authorization": f"Bearer {CLIENT_TOKEN}", "X-Forwarded-For": "10.0.0.1"}, "127.0.0.1", "127.0.0.1"),
     ({"Authorization": f"Bearer {CLIENT_TOKEN}", "Forwarded": "for=10.0.0.1"}, "127.0.0.1", "127.0.0.1"),
     ({"Authorization": f"Bearer {CLIENT_TOKEN}"}, "192.168.1.20", "127.0.0.1"),
-    ({"Cookie": f"{operator_auth.cookie_name(0)}={CLIENT_TOKEN}"}, "127.0.0.1", "127.0.0.1"),
+    ({"Cookie": f"{operator_auth.session_cookie_name(0)}={CLIENT_TOKEN}"}, "127.0.0.1", "127.0.0.1"),
 ])
 def test_refusals_are_unauthorized_and_never_log_the_token(
         tmp_path: Path, clients: SimpleNamespace, caplog: pytest.LogCaptureFixture,
@@ -240,7 +240,7 @@ def test_a_client_token_does_not_sign_in(tmp_path: Path, clients: SimpleNamespac
                 status, fields, _ = await _send_raw(server, line, headers, body)
                 assert "set-cookie" not in fields, line
                 assert status != 303, line
-            cookie = {"Cookie": f"{operator_auth.cookie_name(server._port)}={CLIENT_TOKEN}"}
+            cookie = {"Cookie": f"{operator_auth.session_cookie_name(server._port)}={CLIENT_TOKEN}"}
             status, _, _ = await _send_raw(server, "GET /api/clients", cookie)
             assert status == 401
             assert clients.found == []

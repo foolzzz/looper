@@ -354,11 +354,12 @@ def install_claude(bin_dir: Path, real: str, modes: Path, cap_usd: float) -> Non
     script.chmod(0o755)
 
 
-def screenshots(base_url: str, out: Path, task_ids: list[str]) -> dict[str, Any]:
+def screenshots(base_url: str, out: Path, task_ids: list[str], runtime_root: Path) -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=True)
     try:
         done = subprocess.run(["node", str(SHOTS), base_url, str(out), *task_ids], capture_output=True, text=True,
-                              timeout=600, check=False)
+                              timeout=600, check=False,
+                              env={**os.environ, "LOOPER_OPERATOR_TOKEN_FILE": str(runtime_root / "operator-token")})
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"error": f"{type(exc).__name__}: {exc}"}
     if done.returncode != 0:
@@ -435,7 +436,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             report["turned_off"] = turned_off(api, task_ids["rate_limited"])
         if args.shots is not None:
             shown = [task_ids[name] for name in ("diagnose", "blocked", "timeout") if name in task_ids]
-            report["screenshots"] = screenshots(api.base_url + "/", args.shots, shown) if shown else {}
+            report["screenshots"] = screenshots(api.base_url + "/", args.shots, shown, root / "runtime") if shown else {}
         report["total_cost_usd"] = round(asyncio.run(_spent(database_url)), 6)
     report["passed"] = all(case.get("passed") for case in report["cases"] if "skipped" not in case) and \
         report.get("turned_off", {}).get("passed", True) and \

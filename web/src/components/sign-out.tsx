@@ -2,8 +2,8 @@ import { useEffect, useState } from "react";
 import { LogOut } from "lucide-react";
 import { fetchStatus } from "@/lib/api";
 
-/** Ends a password session. A plain form POST, so the browser sends the page's Origin and follows the redirect to
- * /login. Shown only when the server says the session is one (the local browser's auto-login has nothing to end). */
+/** Ends this browser's session. A plain form POST, so the browser sends the page's Origin and follows the redirect to
+ * /login. Shown only when the server says the browser holds a session. */
 export function SignOut() {
   const [can, setCan] = useState(false);
 

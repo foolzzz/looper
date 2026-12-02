@@ -21,6 +21,7 @@
  "attention.summary": "inside",
  "auth.clear_password": "inside",
  "auth.set_password": "inside",
+ "auth.sign_out_everywhere": "inside",
  "capability_sets.get": "inside",
  "capability_sets.list": "inside",
  "card_actions.get": "inside",
