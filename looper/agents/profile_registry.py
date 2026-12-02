@@ -910,9 +910,26 @@ async def check_selection(profile_id: str, roles: Iterable[str], *, pool: Any = 
     return profile
 
 
+async def check_plugin_room(profile_id: str | None, room_on: bool, *, pool: Any = None) -> None:
+    """Refuse ``profile_id`` as the Worker of a scope whose agent room is on when it loads DSH plugins: the sdk entry
+    they run on has no room (``RegistryError``, code ``room``). Nothing is refused when the room is off or the
+    profile has no plugins."""
+    if profile_id is None or not room_on:
+        return
+    from ..db import profile_registry as db
+
+    row = await db.get_profile(profile_id, pool=pool)
+    if row is None:
+        return
+    try:
+        engine_options.check_room(EngineOptions.stored(row.get("engine_options")), str(row["name"]), True)
+    except PluginRefusal as exc:
+        raise _plugin_refusal(exc) from None
+
+
 async def _selected_roles(profile_id: str, conn: Any = None) -> list[str]:
     """Every role ``profile_id`` is selected for, by a layer or a task."""
-    from ..db import agent_sessions, agent_setting_layers, managers as db_managers
+    from ..db import agent_sessions, agent_setting_layers, managers as db_managers, profile_registry as db
 
     roles: set[str] = set()
     for scope, role in await agent_setting_layers.selected_roles(profile_id, pool=conn):
@@ -920,6 +937,8 @@ async def _selected_roles(profile_id: str, conn: Any = None) -> list[str]:
     if await agent_sessions.manager_sessions_selecting(profile_id, pool=conn):
         roles.add("manager")
     roles |= await db_managers.template_profile_roles(profile_id, pool=conn)
+    # A role a task's Planner defined, or a project's role template, runs as the Worker or the Reviewer.
+    roles |= await db.role_definition_agents(profile_id, pool=conn)
     return [role for role in (*runtimes.ROLE_CAPABILITIES, "task_manager") if role in roles]
 
 

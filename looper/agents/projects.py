@@ -357,6 +357,8 @@ async def update_project(project_id: str, data: dict[str, Any], *, manager_id: s
             HTTP_400, "give at least one of " + ", ".join(("name", "description", "work_dir", "background",
                                                           *EXECUTION_FIELDS)),
         )
+    if "agent_room" in fields and ProjectExecution.from_row({"agent_room": fields["agent_room"]}).room_on:
+        await _refuse_room_for_plugin_worker(project_id)
     try:
         if expected_directory_version is None:
             updated = await db_projects.update_project(project_id, **fields)
@@ -764,6 +766,20 @@ async def check_workspace(query: dict[str, str]) -> dict[str, Any]:
     default = task_workspaces.resolve_mode(requested=None, named=work_dir if named else "", project_dir=default_dir,
                                            project_mode=execution.task_mode)
     return {**workspace["check"], "default_mode": default.value, "notes_on": execution.notes_on}
+
+
+async def _refuse_room_for_plugin_worker(project_id: str) -> None:
+    """Turning the agent room on is refused (400) while the project's Worker profile, as its layers resolve now,
+    loads DSH plugins: the sdk entry they run on has no room (the launch checks again). A per-task choice made later
+    is checked when it is made."""
+    from .agent_settings import load_agent_settings
+    from .engine_options import NONE, PluginRefusal, check_room
+
+    settings = await load_agent_settings(AgentType.WORKER, project_id, static=True)
+    try:
+        check_room(getattr(settings.profile, "engine_options", NONE), settings.profile.name, True)
+    except PluginRefusal as exc:
+        raise RequestError(HTTP_400, f"agent_room: {exc}") from None
 
 
 async def _refuse_plugin_room(profiles: Mapping[str, str], *, project: Mapping[str, Any] | None, pool: Any) -> None:

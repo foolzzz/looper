@@ -251,7 +251,8 @@ def test_binding_a_profile_with_plugins_to_any_role_but_the_worker_is_refused(mo
 def test_the_worker_may_be_bound(monkeypatch, path, role):
     async def check(pool):
         await dsh_plugin_switch.update(True)
-        await pool.execute("INSERT INTO projects (id, name) VALUES ('project-one', 'One')")
+        # A project's agent room is on unless it turned it off, and a plugin Worker runs only where it is off.
+        await pool.execute("INSERT INTO projects (id, name, agent_room) VALUES ('project-one', 'One', 'off')")
         pid = (await _profile(plugins=[entry()]))["profile_id"]
         await _bind(path, role, pid, "project-one")
         assert await agent_setting_layers.selected_roles(pid)

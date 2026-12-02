@@ -1151,6 +1151,17 @@ class _FileLayer:
 
 
 
+def _carries_mask(value: Any) -> bool:
+    """Whether a config holds a masked value (``***``): an export's config, not one a person entered."""
+    if isinstance(value, str):
+        return "***" in value
+    if isinstance(value, Mapping):
+        return any(_carries_mask(inner) for inner in value.values())
+    if isinstance(value, list):
+        return any(_carries_mask(inner) for inner in value)
+    return False
+
+
 class _Importer:
     def __init__(self, conn: Any, target: _Target, apply: bool,
                  created_directories: list[Path] | None = None, client: bool = False) -> None:
@@ -1514,8 +1525,8 @@ class _Importer:
 
     async def profile(self, entry: Any) -> None:
         from . import env_guard
-        from .profile_registry import (RegistryError, check_engine_options, check_profile_model, entry_name,
-                                       default_agent_teams)
+        from .profile_registry import (RegistryError, _selected_roles, check_engine_options, check_profile_model,
+                                       check_roles, entry_name, default_agent_teams)
 
         label = str(entry.get("name")) if isinstance(entry, Mapping) else "None"
         try:
@@ -1555,6 +1566,10 @@ class _Importer:
             check_profile_model(spec.resolved_model, self.profiles[name][1].model_id if row else None)
             spec.resolved_model.check_runtime(spec.runtime, spec.effort)
             check_engine_options(spec)
+            if row and options.dsh_plugins:
+                # Plugins on a profile that is already selected for a role other than the Worker are refused here,
+                # as a save refuses them, not left to fail at launch.
+                check_roles(spec, await _selected_roles(row["id"], self.conn))
             values = {"runtime": spec.runtime.name, "provider": key[0], "model": key[1], "protocol": key[2],
                       "effort": spec.effort, "agent_teams": spec.agent_teams, "custom_prompt": spec.custom_prompt,
                       "web_search": spec.web_search, "fallback": fallback,
@@ -1593,7 +1608,8 @@ class _Importer:
                 known = stored.get(item.get("name"))
                 if known is not None and known.config_sha256 == digest:
                     item["config"] = dict(known.config)
-                elif not isinstance(item.get("config"), Mapping) or dsh_plugins.config_fingerprint(item["config"]) != digest:
+                elif (not isinstance(item.get("config"), Mapping) or dsh_plugins.config_digest(item["config"]) != digest
+                      or _carries_mask(item["config"])):
                     raise _Skip(f"the export carries the config of DSH plugin {str(item.get('name'))[:60]!r} masked: "
                                 "enter the plugin's config again")
             entries.append(item)
