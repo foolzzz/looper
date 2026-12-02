@@ -21,12 +21,6 @@ class NotSupportedYet(SdkError):
     code = "not_supported_yet"
 
 
-class CeilingExceeded(SdkError):
-    """Starting another session would pass the concurrency ceiling."""
-
-    code = "ceiling_exceeded"
-
-
 class ProcessFailed(SdkError):
     """The session process exited or closed stdout before the turn finished."""
 

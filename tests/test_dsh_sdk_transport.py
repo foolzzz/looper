@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -11,15 +12,15 @@ from pathlib import Path
 import pytest
 
 from looper import ops_config as ops
-from looper.agents import serve
+from looper.agents import proc_tree, serve
 from looper.agents.runtimes import ADAPTERS, RuntimeUnsupported
 from looper.agents.runtimes import dsh, dsh_runner
 from looper.agents.runtimes.dsh_sdk import (
-    CeilingExceeded, NotSupportedYet, ProcessFailed, ProcessState, ProtocolViolation, SessionManager,
-    ShutdownBudget, current, default_ceiling, enable, patch_for_launch,
+    NotSupportedYet, ProcessFailed, ProcessState, ProtocolViolation, ResourceClass, RoleRefused,
+    SessionManager, ShutdownBudget, current, default_ceiling, enable, patch_for_launch,
 )
 from looper.agents.runtimes.dsh_sdk import manager as sdk_manager
-from looper.agents.runtimes.dsh_sdk.process import process_started
+from looper.agents.runtimes.runner.protocol import ErrorCode, ProtocolError
 
 FAKE = Path(__file__).with_name("dsh_sdk_fake_server.py")
 _RESIDENT = 250 * 1024 * 1024
@@ -119,7 +120,7 @@ def test_handshake_prompt_and_private_environment(tmp_path, monkeypatch):
         assert "stderr-marker" in (tmp_path / "dsh-sdk" / "sessions" / "s1" / "stderr.log").read_text()
         with pytest.raises(NotSupportedYet):
             owned.cancel("s1")
-        owned.shutdown("s1", ShutdownBudget(response_s=2, eof_s=1, term_s=0.5))
+        owned.shutdown("s1", ShutdownBudget(response_s=2, eof_s=1))
         assert process.state is ProcessState.ENDED
     finally:
         owned.close()
@@ -136,7 +137,8 @@ def test_stdout_junk_is_protocol_violation(tmp_path):
         process = owned.get("junk")
         assert process.state is ProcessState.FAILED
         assert process.proc.poll() is not None
-        assert not (tmp_path / "dsh-sdk" / "markers" / "junk.json").exists()
+        assert not (tmp_path / proc_tree.RECORDS_DIR / f"{process.pid}.json").exists()
+        assert not (tmp_path / "dsh-sdk" / "markers").exists()
     finally:
         owned.close()
 
@@ -152,7 +154,7 @@ def test_crash_mid_turn_fails_and_frees_the_slot(tmp_path):
         failed = owned.get("boom")
         assert failed.state is ProcessState.FAILED
         assert failed.proc.poll() is not None
-        assert not (tmp_path / "dsh-sdk" / "markers" / "boom.json").exists()
+        assert not (tmp_path / proc_tree.RECORDS_DIR / f"{failed.pid}.json").exists()
         again = start(owned, "next", work, "prompt")
         assert again.state is ProcessState.READY
     finally:
@@ -166,11 +168,11 @@ def test_shutdown_order_is_request_then_eof_then_term(tmp_path):
     log = tmp_path / "order.log"
     try:
         start(owned, "bye", work, "shutdown", log=log)
-        owned.shutdown("bye", ShutdownBudget(response_s=2, eof_s=1, term_s=0.5))
+        owned.shutdown("bye", ShutdownBudget(response_s=2, eof_s=1))
         assert log.read_text(encoding="utf-8").split() == ["shutdown", "eof"]
         hang_log = tmp_path / "hang.log"
         process = start(owned, "hang", work, "hang", log=hang_log)
-        owned.shutdown("hang", ShutdownBudget(response_s=2, eof_s=0.3, term_s=0.3))
+        owned.shutdown("hang", ShutdownBudget(response_s=2, eof_s=0.3))
         words = hang_log.read_text(encoding="utf-8").split()
         assert words[:3] == ["shutdown", "eof", "term"]
         assert process.proc.returncode == -9
@@ -178,7 +180,8 @@ def test_shutdown_order_is_request_then_eof_then_term(tmp_path):
         owned.close()
 
 
-def test_server_request_is_not_supported_yet(tmp_path):
+def test_server_request_has_no_host_handler(tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
     owned = manager(tmp_path)
     work = tmp_path / "work"
     work.mkdir()
@@ -186,33 +189,33 @@ def test_server_request_is_not_supported_yet(tmp_path):
     try:
         start(owned, "rev", work, "reverse", log=log)
         reply = json.loads(log.read_text(encoding="utf-8").strip())
-        assert reply["error"]["data"]["type"] == "not_supported_yet"
-        assert reply["error"]["message"] == "not supported yet"
+        assert reply["error"] == {"code": -32601, "message": "Method not found"}
         assert reply["id"] == "host-1"
+        assert any(
+            "no host handler" in record.message and "approval/request" in record.message
+            for record in caplog.records
+        )
     finally:
         owned.close()
 
 
-def test_orphan_marker_reaps_only_the_same_process(tmp_path):
-    owned = manager(tmp_path)
-    markers = tmp_path / "dsh-sdk" / "markers"
-    markers.mkdir(parents=True)
+def test_startup_sweep_reaps_only_the_same_process(tmp_path):
+    records = tmp_path / proc_tree.RECORDS_DIR
+    records.mkdir(parents=True)
     sleeper = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
     decoy = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+    gone = subprocess.Popen(["/bin/sleep", "0"])
+    gone.wait(timeout=2)
     try:
-        stamp = process_started(sleeper.pid)
+        stamp = proc_tree._start_time(sleeper.pid)
         assert stamp
-        (markers / "stale.json").write_text(json.dumps({
-            "pid": decoy.pid, "pgid": decoy.pid, "started": "not-the-start-stamp", "session_id": "stale",
-        }), encoding="utf-8")
-        (markers / "live.json").write_text(json.dumps({
-            "pid": sleeper.pid, "pgid": sleeper.pid, "started": stamp, "session_id": "live",
-        }), encoding="utf-8")
-        reaped = owned.reap_orphans()
-        sleeper.wait(timeout=2)
+        _write_record(records, sleeper.pid, stamp, gone.pid)
+        _write_record(records, decoy.pid, "not-the-start-stamp", gone.pid)
+        owned = manager(tmp_path)
+        owned.reap_orphans()
+        sleeper.wait(timeout=8)
         assert decoy.poll() is None
-        assert reaped == ("live.json",)
-        assert list(markers.glob("*.json")) == []
+        assert list(records.glob("*.json")) == []
     finally:
         for proc in (sleeper, decoy):
             if proc.poll() is None:
@@ -223,34 +226,109 @@ def test_orphan_marker_reaps_only_the_same_process(tmp_path):
                 proc.wait(timeout=2)
 
 
-def test_ceiling_is_enforced(tmp_path):
+def test_ceiling_is_capacity(tmp_path):
     owned = manager(tmp_path, ceiling=1)
     work = tmp_path / "work"
     work.mkdir()
     try:
         first = start(owned, "one", work, "prompt")
-        with pytest.raises(CeilingExceeded) as caught:
+        with pytest.raises(ProtocolError) as caught:
             start(owned, "two", work, "prompt")
-        assert caught.value.code == "ceiling_exceeded"
+        assert caught.value.code == ErrorCode.CAPACITY
+        assert str(caught.value).startswith("CAPACITY:")
         assert first.state is ProcessState.READY
         assert first.proc.poll() is None
     finally:
         owned.close()
 
 
-def test_enable_refuses_cli_launches_until_stop(tmp_path):
+def test_classes_do_not_share_a_ceiling(tmp_path):
+    owned = manager(tmp_path, ceiling=1)
+    work = tmp_path / "work"
+    work.mkdir()
+    try:
+        worker = start(owned, "w", work, "prompt")
+        resident = start(owned, "r", work, "prompt", resource_class=ResourceClass.RESIDENT)
+        assert worker.state is ProcessState.READY
+        assert resident.state is ProcessState.READY
+        with pytest.raises(ProtocolError) as caught:
+            start(owned, "w2", work, "prompt")
+        assert caught.value.code == ErrorCode.CAPACITY
+        assert worker.proc.poll() is None
+        assert resident.proc.poll() is None
+    finally:
+        owned.close()
+
+
+def test_idle_resident_is_reclaimed_before_capacity(tmp_path):
+    owned = manager(tmp_path, ceiling=1)
+    work = tmp_path / "work"
+    work.mkdir()
+    try:
+        first = start(owned, "old", work, "prompt", resource_class=ResourceClass.RESIDENT)
+        second = start(owned, "new", work, "prompt", resource_class=ResourceClass.RESIDENT)
+        assert first.state is ProcessState.ENDED
+        assert first.proc.poll() is not None
+        assert second.state is ProcessState.READY
+    finally:
+        owned.close()
+
+
+def test_waiting_resident_is_not_reclaimed(tmp_path):
+    owned = manager(tmp_path, ceiling=1)
+    work = tmp_path / "work"
+    work.mkdir()
+    try:
+        first = start(owned, "busy", work, "prompt", resource_class=ResourceClass.RESIDENT)
+        owned.set_waiting("busy", True)
+        with pytest.raises(ProtocolError) as caught:
+            start(owned, "next", work, "prompt", resource_class=ResourceClass.RESIDENT)
+        assert caught.value.code == ErrorCode.CAPACITY
+        assert first.state is ProcessState.READY
+        assert first.proc.poll() is None
+    finally:
+        owned.close()
+
+
+@pytest.mark.parametrize("role", ["manager", "planner", "worker", "reviewer", "explorer", "consult"])
+def test_a_real_role_is_refused(tmp_path, role):
+    owned = manager(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    try:
+        with pytest.raises(RoleRefused, match="sdk transport") as caught:
+            start(owned, "s", work, "prompt", role=role)
+        assert caught.value.code == "role_refused"
+        assert isinstance(caught.value, RuntimeUnsupported)
+        assert not (tmp_path / "dsh-sdk" / "sessions" / "s").exists()
+    finally:
+        owned.close()
+
+
+def test_enable_refuses_real_roles_until_stop(tmp_path):
     previous = type(ADAPTERS["dsh"])
     owned = enable(tmp_path, ceiling=1)
     try:
         assert current() is owned
         assert type(ADAPTERS["dsh"]).__name__ == "SdkBoundRuntime"
-        with pytest.raises(RuntimeUnsupported, match="sdk transport"):
+        with pytest.raises(RoleRefused, match="sdk transport") as caught:
             ADAPTERS["dsh"].resident_command("dsh", cwd=tmp_path, prompt_file=tmp_path / "missing",
                                              launch=object())
+        assert caught.value.code == "role_refused"
+        with pytest.raises(RoleRefused):
+            ADAPTERS["dsh"].hosted_run("dsh")
+        with pytest.raises(RoleRefused):
+            ADAPTERS["dsh"].consult_command("dsh")
     finally:
         owned.close()
     assert current() is None
     assert type(ADAPTERS["dsh"]) is previous
+
+
+def _write_record(records: Path, pid: int, started: str, server_pid: int) -> None:
+    (records / f"{pid}.json").write_text(json.dumps({
+        "pid": pid, "started": started, "server_pid": server_pid, "server_started": "not-this-server",
+    }) + "\n", encoding="utf-8")
 
 
 def test_serve_sdk_does_not_start_the_runner(tmp_path, monkeypatch):

@@ -1,10 +1,23 @@
-"""While the sdk transport is selected, the ``dsh`` adapter does not launch the CLI or the Node runner."""
+"""While the sdk transport is selected, the ``dsh`` adapter starts no real role."""
 
 from __future__ import annotations
 
 from typing import Any
 
-_REFUSAL = "DSH sdk transport does not launch the CLI or the node runner"
+from .. import RuntimeUnsupported
+
+
+class RoleRefused(RuntimeUnsupported):
+    """A real role cannot start on the sdk path until tool composition exists."""
+
+    code = "role_refused"
+
+    def __init__(self, role: str) -> None:
+        super().__init__(
+            "DSH sdk transport does not start role "
+            f"{role} until tool composition is available"
+        )
+        self.role = role
 
 
 def install() -> Any:
@@ -12,30 +25,30 @@ def install() -> Any:
 
     Returns the adapter that was installed, so ``restore`` can put it back.
     """
-    from .. import ADAPTERS, RuntimeUnsupported
+    from .. import ADAPTERS
     from ..dsh import DshRuntime
 
     class SdkBoundRuntime(DshRuntime):
         def resident_command(self, executable: str, **kwargs: Any) -> list[str]:
-            raise RuntimeUnsupported(_REFUSAL)
+            raise RoleRefused("resident")
 
         def run_command(self, executable: str, **kwargs: Any) -> list[str]:
-            raise RuntimeUnsupported(_REFUSAL)
+            raise RoleRefused("run")
 
         def resume_args(self, session_id: str) -> list[str]:
-            raise RuntimeUnsupported(_REFUSAL)
+            raise RoleRefused("resume")
 
         def hosted_run(self, executable: str, **kwargs: Any) -> Any:
-            raise RuntimeUnsupported(_REFUSAL)
+            raise RoleRefused("hosted")
 
         def resident_session(self, label: str) -> Any:
-            raise RuntimeUnsupported(_REFUSAL)
+            raise RoleRefused("resident")
 
         def consult_command(self, executable: str, **kwargs: Any) -> list[str]:
-            raise RuntimeUnsupported(_REFUSAL)
+            raise RoleRefused("consult")
 
         def steer_command(self, executable: str, **kwargs: Any) -> list[str]:
-            raise RuntimeUnsupported(_REFUSAL)
+            raise RoleRefused("steer")
 
     previous = ADAPTERS.get("dsh")
     ADAPTERS["dsh"] = SdkBoundRuntime()

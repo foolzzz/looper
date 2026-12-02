@@ -3,8 +3,8 @@
 States are ``starting``, ``ready``, ``running``, ``stopping``, ``ended`` and
 ``failed``. Stderr is appended to the session log and is not framed. Any
 stdout line that is not a JSON-RPC frame ends the process with
-``protocol_violation``. A request the server sends is answered with a typed
-"not supported yet" error and nothing else.
+``protocol_violation``. No host handler is registered: a request the server
+sends is answered with JSON-RPC ``-32601`` and a log line.
 """
 
 from __future__ import annotations
@@ -21,12 +21,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, IO
 
-from . import protocol
+from . import lifecycle, protocol
 from .errors import ProcessFailed, ProtocolViolation, SdkError
 
 logger = logging.getLogger(__name__)
-
-_LIVE_POLL_S = 0.02
 
 
 class ProcessState(str, Enum):
@@ -36,6 +34,18 @@ class ProcessState(str, Enum):
     STOPPING = "stopping"
     ENDED = "ended"
     FAILED = "failed"
+
+
+class ResourceClass(str, Enum):
+    """Which ceiling a session counts against.
+
+    ``resident`` is a process that stays up between turns. ``worker`` is every
+    other session, including a transport session that has no role. The two
+    counts are separate.
+    """
+
+    RESIDENT = "resident"
+    WORKER = "worker"
 
 
 @dataclass(frozen=True)
@@ -56,104 +66,18 @@ class PromptAnswer:
 
 @dataclass(frozen=True)
 class ShutdownBudget:
-    """How long each step of shutdown may take before the next one."""
+    """How long the shutdown request and the following stdin EOF may take.
+
+    What is still running is then ended as a process tree: SIGTERM, then
+    SIGKILL after three seconds.
+    """
 
     response_s: float = 5.0
     eof_s: float = 2.0
-    term_s: float = 2.0
-
-
-def process_started(pid: int) -> str | None:
-    """The process start stamp ``ps`` prints for ``pid``, or None when it is not running.
-
-    Callers compare this with the stamp stored in a marker file. The command
-    name is not read.
-    """
-    if pid <= 0:
-        return None
-    try:
-        result = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)],
-            check=False, capture_output=True, text=True, timeout=2,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
-    stamp = result.stdout.strip()
-    return stamp or None
-
-
-def terminate_group(
-    pgid: int, *, term_s: float, kill_s: float = 1.0, pid: int | None = None,
-    proc: subprocess.Popen[bytes] | None = None,
-) -> None:
-    """SIGTERM the process group, then SIGKILL only if it is still there after ``term_s``.
-
-    On macOS ``killpg`` of a zombie group raises ``PermissionError`` instead of
-    reporting that it has exited. The leader is also signalled directly, and a
-    ``Popen`` we own is reaped with ``poll`` so a zombie counts as gone.
-    """
-    leader = pid if pid is not None and pid > 0 else pgid
-    if pgid <= 0 and leader <= 0:
-        return
-    with _TERMINATE_LOCK:
-        if _reaped(proc):
-            return
-        _signal_targets(pgid, leader, _signal_term())
-        if _leader_gone(leader, proc, term_s):
-            return
-        _signal_targets(pgid, leader, _signal_kill())
-        _leader_gone(leader, proc, kill_s)
-
-
-def _signal_term() -> int:
-    import signal
-    return signal.SIGTERM
-
-
-def _signal_kill() -> int:
-    import signal
-    return signal.SIGKILL
-
-
-_TERMINATE_LOCK = threading.Lock()
-
-
-def _signal_targets(pgid: int, leader: int, sig: int) -> None:
-    """Signal the group and its leader. A missing or zombie target is not an error."""
-    for send, target in ((os.killpg, pgid), (os.kill, leader)):
-        if target <= 0:
-            continue
-        try:
-            send(target, sig)
-        except (ProcessLookupError, PermissionError):
-            continue
-
-
-def _reaped(proc: subprocess.Popen[bytes] | None) -> bool:
-    return proc is not None and proc.poll() is not None
-
-
-def _leader_gone(leader: int, proc: subprocess.Popen[bytes] | None, wait_s: float) -> bool:
-    """Whether ``leader`` has exited. A zombie child of ``proc`` is reaped and counts as gone."""
-    deadline = time.monotonic() + wait_s
-    while True:
-        if _reaped(proc):
-            return True
-        try:
-            os.kill(leader, 0)
-        except ProcessLookupError:
-            return True
-        except PermissionError:
-            return False
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(_LIVE_POLL_S)
 
 
 class SdkProcess:
-    """The child, the framed stdio, and the marker that identifies it after a restart."""
+    """The child and its framed stdio. Its pid and start time are recorded for the next startup sweep."""
 
     def __init__(
         self,
@@ -163,15 +87,19 @@ class SdkProcess:
         cwd: Path,
         env: Mapping[str, str],
         stderr_path: Path,
-        marker_path: Path,
+        runtime_root: Path,
+        resource_class: ResourceClass,
     ) -> None:
         self.session_id = session_id
         self.argv = list(argv)
         self.cwd = cwd
         self.stderr_path = stderr_path
-        self.marker_path = marker_path
+        self.runtime_root = runtime_root
+        self.resource_class = resource_class
+        self.born = time.monotonic()
         self.server_info: ServerInfo | None = None
         self.error: BaseException | None = None
+        self._waiting = False
         self._state = ProcessState.STARTING
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
@@ -199,13 +127,13 @@ class SdkProcess:
             self._stderr = None
             raise
         self.pid = self.proc.pid
-        self.pgid = self.pid
         try:
-            self._write_marker()
+            lifecycle.remember(runtime_root, self.pid)
         except Exception:
-            if self.proc.poll() is None:
-                terminate_group(self.pgid, term_s=0.2, kill_s=0.5, pid=self.pid, proc=self.proc)
-            self._close_stderr()
+            try:
+                lifecycle.end_tree(self.proc, label=f"dsh sdk {session_id} record failed")
+            finally:
+                self._close_stderr()
             raise
         assert self.proc.stdout is not None
         self._reader = threading.Thread(target=self._read, name=f"dsh-sdk-{session_id}", daemon=True)
@@ -216,6 +144,16 @@ class SdkProcess:
     def state(self) -> ProcessState:
         with self._lock:
             return self._state
+
+    @property
+    def waiting(self) -> bool:
+        """True while a resident is blocked on other work and must not be reclaimed."""
+        with self._lock:
+            return self._waiting
+
+    def set_waiting(self, waiting: bool) -> None:
+        with self._lock:
+            self._waiting = waiting
 
     def _set_state(self, state: ProcessState) -> None:
         with self._lock:
@@ -291,10 +229,10 @@ class SdkProcess:
         return item.get("result")
 
     def shutdown(self, budget: ShutdownBudget | None = None) -> None:
-        """``shutdown``, then stdin EOF, then SIGTERM, then SIGKILL after the budget."""
+        """``shutdown``, then stdin EOF, then the process tree (SIGTERM, then SIGKILL after three seconds)."""
         budget = budget or ShutdownBudget()
         if self.state in (ProcessState.ENDED, ProcessState.FAILED) and self.proc.poll() is not None:
-            self._remove_marker()
+            lifecycle.end_tree(self.proc, label=f"dsh sdk {self.session_id}")
             return
         self._shutting_down = True
         self._set_state(ProcessState.STOPPING)
@@ -306,17 +244,13 @@ class SdkProcess:
         try:
             self.proc.wait(timeout=budget.eof_s)
         except subprocess.TimeoutExpired:
-            terminate_group(self.pgid, term_s=budget.term_s, pid=self.pid, proc=self.proc)
-            try:
-                self.proc.wait(timeout=max(budget.term_s, 1.0))
-            except subprocess.TimeoutExpired:
-                logger.info("dsh sdk session %s did not exit after SIGKILL", self.session_id)
+            lifecycle.end_tree(self.proc, label=f"dsh sdk {self.session_id}")
         self._set_state(ProcessState.ENDED if self.error is None else ProcessState.FAILED)
-        self._remove_marker()
+        lifecycle.end_tree(self.proc, label=f"dsh sdk {self.session_id}")
         self._join_reader()
 
     def fail(self, exc: BaseException) -> None:
-        """Record ``exc``, end the process group, and drop the marker. Idempotent."""
+        """Record ``exc`` and end the process tree. Idempotent."""
         with self._lock:
             already = self.error is not None or self._state in (ProcessState.FAILED, ProcessState.ENDED)
             if self.error is None:
@@ -328,21 +262,17 @@ class SdkProcess:
             logger.info("dsh sdk session %s failed: %s", self.session_id, type(exc).__name__)
         for waiter in waiters:
             waiter.put(exc)
-        if self.proc.poll() is None:
-            terminate_group(self.pgid, term_s=0.2, kill_s=0.5, pid=self.pid, proc=self.proc)
         self._close_stdin()
-        self._remove_marker()
+        lifecycle.end_tree(self.proc, label=f"dsh sdk {self.session_id}")
 
     def close(self) -> None:
         if self.state not in (ProcessState.ENDED, ProcessState.FAILED):
             try:
-                self.shutdown(ShutdownBudget(response_s=1.0, eof_s=0.5, term_s=0.5))
+                self.shutdown(ShutdownBudget(response_s=1.0, eof_s=0.5))
             except Exception:
                 self.fail(ProcessFailed("close failed"))
         else:
-            if self.proc.poll() is None:
-                terminate_group(self.pgid, term_s=0.2, pid=self.pid, proc=self.proc)
-            self._remove_marker()
+            lifecycle.end_tree(self.proc, label=f"dsh sdk {self.session_id}")
         self._close_stderr()
         self._join_reader()
 
@@ -392,11 +322,14 @@ class SdkProcess:
     def _dispatch(self, frame: dict[str, Any]) -> None:
         kind = protocol.kind(frame)
         if kind == "request":
+            # No host handler is registered. Every server request is the same error.
+            method = frame.get("method")
+            logger.warning("dsh sdk session %s has no host handler for %s", self.session_id, method)
             try:
                 self._send({
                     "jsonrpc": protocol.JSONRPC,
                     "id": frame.get("id"),
-                    "error": protocol.NOT_SUPPORTED_ERROR,
+                    "error": protocol.METHOD_NOT_FOUND,
                 })
             except Exception as exc:
                 self.fail(exc if isinstance(exc, SdkError) else ProcessFailed("could not answer a server request"))
@@ -444,30 +377,3 @@ class SdkProcess:
         reader = self._reader
         if reader is not None and reader.is_alive() and reader is not threading.current_thread():
             reader.join(timeout=1.0)
-
-    def _write_marker(self) -> None:
-        import json
-        started = None
-        for _ in range(5):
-            started = process_started(self.pid)
-            if started is not None or self.proc.poll() is not None:
-                break
-            time.sleep(_LIVE_POLL_S)
-        if started is None:
-            self.fail(ProcessFailed("session process exited before it could be marked"))
-            self._close_stderr()
-            raise self.error  # type: ignore[misc]
-        text = json.dumps({
-            "pid": self.pid, "pgid": self.pgid, "started": started, "session_id": self.session_id,
-        })
-        self.marker_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.marker_path.with_name(self.marker_path.name + ".tmp")
-        temporary.write_text(text, encoding="utf-8")
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, self.marker_path)
-
-    def _remove_marker(self) -> None:
-        try:
-            self.marker_path.unlink(missing_ok=True)
-        except OSError:
-            logger.info("dsh sdk session %s marker remained", self.session_id)

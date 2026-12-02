@@ -14,12 +14,9 @@ from .errors import ProtocolViolation
 
 JSONRPC = "2.0"
 
-# Application error, inside the JSON-RPC server-error range. ``data.type`` is the stable name.
-NOT_SUPPORTED_ERROR = {
-    "code": -32001,
-    "message": "not supported yet",
-    "data": {"type": "not_supported_yet"},
-}
+# Standard method-not-found. This client registers no host handler, so every
+# server request gets this object and a log line.
+METHOD_NOT_FOUND = {"code": -32601, "message": "Method not found"}
 
 
 def dumps(frame: dict[str, Any]) -> bytes:

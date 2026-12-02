@@ -1,8 +1,10 @@
-"""One DSH process per session, a concurrency ceiling, and orphan reaping.
+"""One DSH process per session, a ceiling per resource class, and a startup sweep.
 
-A process started by an earlier run is found from its marker file under the
-runtime root (pid and start stamp). The executable name is not consulted.
-Stopping a session signals its process group, so children it spawned go with it.
+A process started by an earlier run is found from the pid and start time
+recorded under the runtime root. The executable name is not consulted.
+Stopping a session ends that process tree: SIGTERM, then SIGKILL after three
+seconds. Resident and worker sessions have separate ceilings. A full class
+stops an idle resident in that class before it reports CAPACITY.
 """
 
 from __future__ import annotations
@@ -19,11 +21,10 @@ from pathlib import Path
 from typing import Any
 
 from .... import child_env
-from .errors import CeilingExceeded, ProcessFailed, SessionExists
+from ..runner.protocol import ErrorCode, ProtocolError
+from .errors import ProcessFailed, SessionExists
 from .hooks import SdkHooks
-from .process import (
-    ProcessState, PromptAnswer, SdkProcess, ShutdownBudget, process_started, terminate_group,
-)
+from .process import ProcessState, PromptAnswer, ResourceClass, SdkProcess, ShutdownBudget
 
 logger = logging.getLogger(__name__)
 
@@ -81,15 +82,18 @@ def current() -> SessionManager | None:
     return _current
 
 
-def enable(runtime_root: Path, *, ceiling: int | None = None, executable: str = "dsh") -> SessionManager:
-    """Reap orphans, then keep the manager as this process's DSH sdk transport.
+def enable(
+    runtime_root: Path, *, ceiling: int | None = None,
+    ceilings: Mapping[str, int] | None = None, executable: str = "dsh",
+) -> SessionManager:
+    """Sweep recorded processes, then keep the manager as this process's DSH sdk transport.
 
     Does not start the Node runner. While it is installed, the ``dsh`` adapter
-    refuses CLI and runner launches so a selected sdk transport cannot fall
-    through to them.
+    refuses every real role, and refuses CLI and runner launches, so a selected
+    sdk transport cannot fall through to them.
     """
     global _current
-    manager = SessionManager(runtime_root, ceiling=ceiling, executable=executable)
+    manager = SessionManager(runtime_root, ceiling=ceiling, ceilings=ceilings, executable=executable)
     manager.reap_orphans()
     manager.bind_adapter()
     _current = manager
@@ -138,50 +142,49 @@ def _check_session_id(session_id: str) -> str:
 
 
 class SessionManager:
-    """The sessions this process owns, and the markers left by a previous one."""
+    """The sessions this process owns. Startup sweeps records left by a previous one."""
 
-    def __init__(self, runtime_root: Path, *, ceiling: int | None = None, executable: str = "dsh") -> None:
+    def __init__(
+        self, runtime_root: Path, *, ceiling: int | None = None,
+        ceilings: Mapping[str, int] | None = None, executable: str = "dsh",
+    ) -> None:
         self.runtime_root = Path(runtime_root)
         self.executable = executable
         self.hooks = SdkHooks()
-        self._ceiling = default_ceiling() if ceiling is None else ceiling
-        if self._ceiling < 0:
-            raise CeilingExceeded("concurrency ceiling must be zero or more")
+        base = default_ceiling() if ceiling is None else ceiling
+        if base < 0:
+            raise ValueError("concurrency ceiling must be zero or more")
+        self._ceilings = {ResourceClass.RESIDENT: base, ResourceClass.WORKER: base}
+        for key, value in dict(ceilings or {}).items():
+            kind = ResourceClass(key)
+            if value < 0:
+                raise ValueError("concurrency ceiling must be zero or more")
+            self._ceilings[kind] = value
         self._sessions: dict[str, SdkProcess | _Slot] = {}
         self._lock = threading.Lock()
         self._closed = False
         self._previous_adapter: Any = None
         self._bound = False
         self.root = self.runtime_root / "dsh-sdk"
-        self.marker_dir = self.root / "markers"
         self.session_dir = self.root / "sessions"
 
     @property
     def ceiling(self) -> int:
-        return self._ceiling
+        """The worker-class ceiling. Resident sessions have their own."""
+        return self._ceilings[ResourceClass.WORKER]
 
-    def reap_orphans(self) -> tuple[str, ...]:
-        """End processes whose marker still names a live pid with the same start stamp.
+    def ceiling_for(self, resource_class: ResourceClass) -> int:
+        return self._ceilings[resource_class]
 
-        A marker whose pid is dead, or whose pid was reused (a different start
-        stamp), is deleted and the process is left alone. Nothing is selected
-        by executable name.
+    def reap_orphans(self) -> None:
+        """End recorded processes whose pid still has the same start time.
+
+        A record whose pid is dead, or whose pid was reused, is removed and
+        that process is left alone. A record whose server is still running is
+        left for that server. Nothing is selected by executable name.
         """
-        if not self.marker_dir.is_dir():
-            return ()
-        reaped: list[str] = []
-        for path in sorted(self.marker_dir.glob("*.json")):
-            record = _read_marker(path)
-            if record is None:
-                path.unlink(missing_ok=True)
-                continue
-            pid, pgid, started = record
-            if process_started(pid) == started:
-                logger.info("dsh sdk reaping orphan pid=%s", pid)
-                terminate_group(pgid, term_s=0.5, kill_s=0.5, pid=pid)
-                reaped.append(path.name)
-            path.unlink(missing_ok=True)
-        return tuple(reaped)
+        from . import lifecycle
+        lifecycle.sweep(self.runtime_root)
 
     def start(
         self,
@@ -195,14 +198,26 @@ class SessionManager:
         command: Sequence[str] | None = None,
         env: Mapping[str, str] | None = None,
         initialize_timeout: float = 30.0,
+        role: str | None = None,
+        resource_class: ResourceClass = ResourceClass.WORKER,
     ) -> SdkProcess:
-        """Spawn one process, handshake, and leave it ``ready``. The ceiling counts live processes only."""
+        """Spawn one process, handshake, and leave it ``ready``.
+
+        Any ``role`` is refused. Tool composition is not available on this path,
+        so a real role cannot start. ``resource_class`` selects which ceiling
+        the process counts against. Live processes only.
+        """
+        if role is not None:
+            from .runtime import RoleRefused
+            raise RoleRefused(role)
+        if not isinstance(resource_class, ResourceClass):
+            resource_class = ResourceClass(resource_class)
         session_id = _check_session_id(session_id)
         if self._closed:
             raise ProcessFailed("the session manager is stopped")
         cwd = Path(cwd)
         home = self.session_dir / session_id / "home"
-        self._reserve(session_id)
+        self._reserve(session_id, resource_class)
         directory = self.session_dir / session_id
         try:
             _private_tree(directory)
@@ -220,7 +235,8 @@ class SessionManager:
                 cwd=cwd,
                 env=session_environment(home, env),
                 stderr_path=directory / "stderr.log",
-                marker_path=self.marker_dir / f"{session_id}.json",
+                runtime_root=self.runtime_root,
+                resource_class=resource_class,
             )
         except Exception:
             self._drop(session_id)
@@ -245,6 +261,10 @@ class SessionManager:
         process = self.get(session_id)
         self.hooks.admission.before_prompt(session_id, text)
         return process.prompt(text, timeout=timeout)
+
+    def set_waiting(self, session_id: str, waiting: bool) -> None:
+        """A resident waiting on other work is not idle and is not reclaimed."""
+        self.get(session_id).set_waiting(waiting)
 
     def cancel(self, session_id: str) -> None:
         """No cancel behaviour in this layer."""
@@ -294,22 +314,59 @@ class SessionManager:
         if _current is self:
             _current = None
 
-    def _reserve(self, session_id: str) -> None:
-        """Hold a slot before spawn so two starts cannot both pass the ceiling."""
+    def _reserve(self, session_id: str, resource_class: ResourceClass) -> None:
+        """Hold a slot before spawn. An idle resident in a full class is stopped first."""
+        victims: list[SdkProcess] = []
         retiring: SdkProcess | None = None
-        with self._lock:
-            existing = self._sessions.get(session_id)
-            if existing is not None and existing.state in _LIVE:
-                raise SessionExists(f"session {session_id} already has a process")
-            live = sum(1 for item in self._sessions.values() if item.state in _LIVE)
-            if live >= self._ceiling:
-                raise CeilingExceeded(f"dsh sdk concurrency ceiling is {self._ceiling}")
-            if isinstance(existing, SdkProcess):
-                retiring = existing
-            # A placeholder is replaced by ``_remember`` once the process exists.
-            self._sessions[session_id] = _Slot()
-        if retiring is not None:
-            retiring.close()
+        try:
+            while True:
+                with self._lock:
+                    existing = self._sessions.get(session_id)
+                    if existing is not None and existing.state in _LIVE:
+                        raise SessionExists(f"session {session_id} already has a process")
+                    if self._live_count(resource_class) < self._ceilings[resource_class]:
+                        if isinstance(existing, SdkProcess):
+                            retiring = existing
+                        self._sessions[session_id] = _Slot(resource_class)
+                        return
+                    victim = self._oldest_idle(resource_class)
+                    if victim is None:
+                        raise self._capacity(resource_class)
+                    self._sessions.pop(victim.session_id, None)
+                victims.append(victim)
+        finally:
+            for victim in victims:
+                _stop_quiet(victim)
+            if retiring is not None:
+                retiring.close()
+
+    def _live_count(self, resource_class: ResourceClass) -> int:
+        return sum(
+            1 for item in self._sessions.values()
+            if item.state in _LIVE and item.resource_class is resource_class
+        )
+
+    def _oldest_idle(self, resource_class: ResourceClass) -> SdkProcess | None:
+        """The oldest resident in this class with no turn and not waiting. Other classes have none."""
+        if resource_class is not ResourceClass.RESIDENT:
+            return None
+        idle = [
+            item for item in self._sessions.values()
+            if isinstance(item, SdkProcess)
+            and item.resource_class is ResourceClass.RESIDENT
+            and item.state is ProcessState.READY
+            and not item.waiting
+        ]
+        if not idle:
+            return None
+        return min(idle, key=lambda item: item.born)
+
+    def _capacity(self, resource_class: ResourceClass) -> ProtocolError:
+        limit = self._ceilings[resource_class]
+        return ProtocolError(
+            ErrorCode.CAPACITY,
+            f"CAPACITY: sdk {resource_class.value} pool has {limit} session slots; all are in use",
+        )
 
     def _remember(self, session_id: str, process: SdkProcess) -> None:
         with self._lock:
@@ -328,26 +385,25 @@ class _Slot:
 
     state = ProcessState.STARTING
     session_id = ""
+    waiting = False
+    born = 0.0
+
+    def __init__(self, resource_class: ResourceClass) -> None:
+        self.resource_class = resource_class
 
     def close(self) -> None:
         return None
 
 
-def _read_marker(path: Path) -> tuple[int, int, str] | None:
+def _stop_quiet(process: SdkProcess) -> None:
     try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(record, dict):
-        return None
-    pid, pgid, started = record.get("pid"), record.get("pgid"), record.get("started")
-    if isinstance(pid, bool) or isinstance(pgid, bool):
-        return None
-    if not isinstance(pid, int) or not isinstance(pgid, int) or not isinstance(started, str):
-        return None
-    if pid <= 0 or pgid <= 0 or not started:
-        return None
-    return pid, pgid, started
+        process.shutdown(ShutdownBudget(response_s=2.0, eof_s=1.0))
+    except Exception:
+        logger.info("dsh sdk session %s did not stop while freeing a slot", process.session_id)
+        try:
+            process.close()
+        except Exception:
+            logger.info("dsh sdk session %s did not close while freeing a slot", process.session_id)
 
 
 def _private_tree(path: Path) -> None:
