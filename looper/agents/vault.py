@@ -19,16 +19,19 @@ import subprocess
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .. import child_env
 from ..db import projects as db_projects, system_settings, tasks as db_tasks
+from . import vault_obs_srv
 from .ops import ErrorCode, OpError
 from .project_execution import ProjectExecution
 
 SETTING_KEY = "knowledge_vault"
+FILES = "files"
+OBS_SRV = "obs-srv"
 DEFAULT_PROFILE_SOURCE = "关于我.md"
 READ_MAX_BYTES = WRITE_MAX_BYTES = 64 * 1024
 RUN_WRITE_MAX_BYTES = 256 * 1024
@@ -48,13 +51,19 @@ _LOCKS_LOCK = threading.Lock()
 
 @dataclass(frozen=True)
 class VaultConfig:
-    path: Path
+    path: Path | None  # None for the obs-srv backend: there is no local directory
     writable: tuple[str, ...]
     rules_file: str | None
     # The default Manager may search and read it in the user's own turns (``ops.manager_vault``); off by default.
     manager_read: bool = False
     profile_source: str = DEFAULT_PROFILE_SOURCE
     worktree_root: Path | None = None
+    backend: str = FILES
+    obs_url: str | None = None
+    token_file: Path | None = None
+    # The obs-srv token stored in the setting (write-only: no view returns it); at most one of it and token_file.
+    token: str | None = field(default=None, repr=False)
+    vault_name: str | None = None  # the obs-srv vault the requests name; None: the key's only vault
 
     def folders(self) -> str:
         return ", ".join(f"{w}/" for w in self.writable)
@@ -121,12 +130,18 @@ def check_config(raw: Mapping, *, validate_profile: bool = True) -> VaultConfig:
     """The stored setting checked against the directory as it is now; raises ``ValueError`` on a problem."""
     if not isinstance(raw, Mapping):
         raise ValueError("the knowledge vault setting must be an object")
+    backend = raw.get("backend", FILES)
+    if backend not in (FILES, OBS_SRV):
+        raise ValueError(f"backend must be {FILES!r} or {OBS_SRV!r}")
+    keys = ("path", "worktree_root") if backend == FILES else ("obs_srv_url", "obs_srv_token_file", "obs_srv_token", "obs_srv_vault")
     for key in raw:
-        if key not in ("path", "writable", "rules_file", "manager_read", "profile_source", "worktree_root"):
+        if key not in ("backend", "writable", "rules_file", "manager_read", "profile_source", *keys):
             raise ValueError(f"unknown knowledge vault key {key!r}")
     manager_read = raw.get("manager_read", False)
     if not isinstance(manager_read, bool):
         raise ValueError("manager_read must be true or false")
+    if backend == OBS_SRV:
+        return _check_obs_srv(raw, manager_read)
     path = raw.get("path")
     if not isinstance(path, str):
         raise ValueError("path must be a string")
@@ -202,6 +217,74 @@ def check_config(raw: Mapping, *, validate_profile: bool = True) -> VaultConfig:
     return VaultConfig(root, tuple(folders), rules, manager_read, source, worktree_root)
 
 
+def _check_obs_srv(raw: Mapping, manager_read: bool) -> VaultConfig:
+    """The obs-srv setting: its URL, its token (stored, or in a file), the vault to name, and the folders Looper
+    may write in. Nothing about the vault is checked locally; obs-srv enforces its own spaces."""
+    url = vault_obs_srv.check_url(raw.get("obs_srv_url"))
+    has_token = raw.get("obs_srv_token") not in (None, "")
+    has_file = raw.get("obs_srv_token_file") not in (None, "")
+    if has_token and has_file:
+        raise ValueError("set either obs_srv_token or obs_srv_token_file, not both")
+    if not has_token and not has_file:
+        raise ValueError("set obs_srv_token or obs_srv_token_file: obs-srv needs a token")
+    token = vault_obs_srv.check_token(raw["obs_srv_token"]) if has_token else None
+    token_file = vault_obs_srv.check_token_file(raw["obs_srv_token_file"]) if has_file else None
+    vault_name = vault_obs_srv.check_vault_name(raw.get("obs_srv_vault"))
+    writable = raw.get("writable") or []
+    if not isinstance(writable, list) or any(not isinstance(w, str) for w in writable):
+        raise ValueError("writable must be a list of strings")
+    folders: list[str] = []
+    for item in writable:
+        name = item.strip().rstrip("/")
+        if problem := _path_problem(name):
+            raise ValueError(f"writable folder {item!r} {problem}")
+        if name in folders:
+            raise ValueError(f"duplicate writable folder {name}")
+        folders.append(PurePosixPath(name).as_posix())
+    rules = raw.get("rules_file")
+    if rules is None or rules == "":
+        rules = None
+    else:
+        if isinstance(rules, str):
+            rules = rules.strip().rstrip("/")
+        if problem := _path_problem(rules):
+            raise ValueError(f"rules_file {rules!r} {problem}")
+    source = raw.get("profile_source", DEFAULT_PROFILE_SOURCE)
+    if not isinstance(source, str):
+        raise ValueError("profile_source must be a path relative to the knowledge vault")
+    return VaultConfig(None, tuple(folders), rules, manager_read, source, None, OBS_SRV, url, token_file, token,
+                       vault_name)
+
+
+async def _stored_raw() -> Mapping:
+    stored = await system_settings.get_settings([SETTING_KEY])
+    try:
+        value = json.loads(stored.get(SETTING_KEY) or "null")
+    except ValueError:
+        return {}
+    return value if isinstance(value, Mapping) else {}
+
+
+async def with_stored_token(body: Mapping) -> Mapping:
+    """An obs-srv update that names no token and no token file keeps the stored one (the token is write-only, so
+    a client never has it to send back); naming either replaces whichever was stored."""
+    if body.get("backend") != OBS_SRV or any(body.get(key) not in (None, "")
+                                             for key in ("obs_srv_token", "obs_srv_token_file")):
+        return body
+    stored = await _stored_raw()
+    if stored.get("backend") != OBS_SRV:
+        return body
+    return {**body, **{key: stored[key] for key in ("obs_srv_token", "obs_srv_token_file") if stored.get(key)}}
+
+
+async def read_text(config: VaultConfig, path: str) -> str:
+    """One note's text through the backend's read, for the callers that compile from text; ``OpError`` on failure."""
+    found = await read(config, path)
+    if found["truncated"]:
+        raise OpError(ErrorCode.INVALID, f"{path} is larger than {READ_MAX_BYTES} bytes")
+    return found["content"]
+
+
 async def configured_paths() -> tuple[Path, ...]:
     """The directories the stored setting names (the vault and its worktrees), unchecked."""
     stored = await system_settings.get_settings([SETTING_KEY])
@@ -214,6 +297,15 @@ async def configured_paths() -> tuple[Path, ...]:
 
 
 async def load() -> tuple[VaultConfig | None, str | None]:
+    """The setting for the callers that need a local directory (memory, the operator profile, project export):
+    an obs-srv vault is a problem for them, never an active vault."""
+    config, problem = await load_any()
+    if config is not None and config.backend != FILES:
+        return None, f"this feature needs the {FILES} knowledge vault backend; the vault uses {config.backend}"
+    return config, problem
+
+
+async def load_any() -> tuple[VaultConfig | None, str | None]:
     """The setting, rechecked now; a stale setting is a problem, never an active vault."""
     stored = await system_settings.get_settings([SETTING_KEY])
     if SETTING_KEY not in stored:
@@ -221,7 +313,7 @@ async def load() -> tuple[VaultConfig | None, str | None]:
     try:
         raw = json.loads(stored[SETTING_KEY])
         config = check_config(raw, validate_profile=False)
-        if str(config.path) != raw.get("path"):
+        if config.backend == FILES and str(config.path) != raw.get("path"):
             # It was saved resolved: a link somewhere on the path now leads elsewhere.
             raise ValueError(f"the vault path {raw.get('path')} now leads to {config.path} (a symbolic link?)")
         return config, None
@@ -230,7 +322,7 @@ async def load() -> tuple[VaultConfig | None, str | None]:
 
 
 async def active() -> VaultConfig | None:
-    return (await load())[0]
+    return (await load_any())[0]
 
 
 async def for_project(project: Mapping | None) -> VaultConfig | None:
@@ -244,13 +336,20 @@ async def for_task(task_id: str) -> tuple[VaultConfig | None, str]:
     project = await db_projects.get_project(task["project_id"]) if task and task.get("project_id") else None
     if not ProjectExecution.from_row(project).vault_on:
         return None, "this task's project has the knowledge vault off"
-    config, problem = await load()
+    config, problem = await load_any()
     return config, "" if config else problem or "the knowledge vault is not configured"
 
 
 async def settings_view() -> dict:
-    config, problem = await load()
+    config, problem = await load_any()
     raw: Mapping = {}
+    if config and config.backend == OBS_SRV:
+        # The token itself is never shown: only that one is configured (and the token file's path, if that is how).
+        return {"configured": True, "backend": OBS_SRV, "obs_srv_url": config.obs_url, "token_configured": True,
+                "obs_srv_token_file": str(config.token_file) if config.token_file else None,
+                "obs_srv_vault": config.vault_name, "path": None, "writable": list(config.writable), "rules_file": config.rules_file,
+                "manager_read": config.manager_read, "profile_source": config.profile_source, "git": False,
+                "problem": None}
     if config:
         raw = {"path": str(config.path), "writable": list(config.writable), "rules_file": config.rules_file,
                "manager_read": config.manager_read, "profile_source": config.profile_source,
@@ -263,6 +362,15 @@ async def settings_view() -> dict:
                 raw = value
         except ValueError:
             pass
+    if raw.get("backend") == OBS_SRV:
+        return {"configured": False, "backend": OBS_SRV, "obs_srv_url": raw.get("obs_srv_url"),
+                "token_configured": bool(raw.get("obs_srv_token") or raw.get("obs_srv_token_file")),
+                "obs_srv_token_file": raw.get("obs_srv_token_file") or None,
+                "obs_srv_vault": raw.get("obs_srv_vault") or None, "path": None,
+                "writable": raw.get("writable") or [], "rules_file": raw.get("rules_file"),
+                "manager_read": raw.get("manager_read") is True,
+                "profile_source": raw.get("profile_source", DEFAULT_PROFILE_SOURCE), "git": False,
+                "problem": problem}
     path = raw.get("path")
     is_git = await _git_root(Path(path)) is not None if isinstance(path, str) and os.path.isabs(path) else False
     return {"configured": config is not None, "path": path, "writable": raw.get("writable") or [],
@@ -292,7 +400,18 @@ async def update_settings(body: Mapping) -> dict:
                 and not body.get("manager_read") and body.get("worktree_root") is None):
             await system_settings.put_settings({SETTING_KEY: None})
         else:
-            config = check_config(body)
+            config = check_config(await with_stored_token(body))
+            if config.backend == OBS_SRV:
+                await system_settings.put_settings({SETTING_KEY: json.dumps({
+                    "backend": OBS_SRV, "obs_srv_url": config.obs_url,
+                    **({"obs_srv_token": config.token} if config.token else
+                       {"obs_srv_token_file": str(config.token_file)}),
+                    **({"obs_srv_vault": config.vault_name} if config.vault_name else {}),
+                    "writable": list(config.writable), "rules_file": config.rules_file,
+                    **({"profile_source": config.profile_source}
+                       if config.profile_source != DEFAULT_PROFILE_SOURCE else {}),
+                    **({"manager_read": True} if config.manager_read else {})})})
+                return await settings_view()
             await _refuse_recorded(config)
             await system_settings.put_settings({SETTING_KEY: json.dumps({
                 "path": str(config.path), "writable": list(config.writable), "rules_file": config.rules_file,
@@ -334,6 +453,10 @@ async def search(config: VaultConfig, query: str, limit: int | None = None, *,
         limit = SEARCH_DEFAULT_LIMIT
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= SEARCH_MAX_LIMIT:
         raise OpError(ErrorCode.INVALID, f"limit must be from 1 to {SEARCH_MAX_LIMIT}")
+    if config.backend == OBS_SRV:
+        if under is not None:
+            raise OpError(ErrorCode.INVALID, "under is not supported by the obs-srv backend")
+        return await vault_obs_srv.search(config, words, query, limit, snippet_chars=SNIPPET_MAX_CHARS)
     folders: tuple[PurePosixPath, ...] | None = None
     if under is not None:
         if not isinstance(under, Sequence) or isinstance(under, (str, bytes)):
@@ -403,6 +526,10 @@ async def search(config: VaultConfig, query: str, limit: int | None = None, *,
 
 
 async def read(config: VaultConfig, path: str) -> dict:
+    if config.backend == OBS_SRV:
+        return await vault_obs_srv.read(config, _relative(config, path, what="path", resolve=False),
+                                        max_bytes=READ_MAX_BYTES)
+
     def read_file() -> dict:
         rel = _relative(config, path, what="path")
         target = config.path / rel
@@ -430,16 +557,28 @@ async def model_result(config: VaultConfig, result: dict[str, Any]) -> dict[str,
     from . import untrusted
 
     if not await untrusted.enabled():
-        return result
+        # obs-srv's own untrusted marks matter only to the fence.
+        if "results" in result:
+            return {**result, "results": [{k: v for k, v in item.items() if k != "untrusted"}
+                                          for item in result["results"]]}
+        return {k: v for k, v in result.items() if k != "untrusted"}
     fenced = False
 
     def note(item: dict[str, Any], field: str) -> dict[str, Any]:
         nonlocal fenced
-        relative = _relative(config, item["path"], what="path")
-        resolved = (config.path / relative).resolve().relative_to(config.path)
-        # A trusted-looking alias can point into inbox; inbox aliases pointing out remain untrusted too.
-        if not any(path.parts[0].casefold() == "inbox" for path in (relative, resolved)):
-            return item
+        if config.backend == OBS_SRV:
+            # obs-srv resolves links and marks its untrusted zones itself.
+            item = dict(item)
+            untrusted_zone = item.pop("untrusted", False)
+            relative = PurePosixPath(item["path"])
+            if not (untrusted_zone or relative.parts[0].casefold() == "inbox"):
+                return item
+        else:
+            relative = _relative(config, item["path"], what="path")
+            resolved = (config.path / relative).resolve().relative_to(config.path)
+            # A trusted-looking alias can point into inbox; inbox aliases pointing out remain untrusted too.
+            if not any(path.parts[0].casefold() == "inbox" for path in (relative, resolved)):
+                return item
         fenced = True
         return {**item, "path": untrusted.fence(item["path"], source=untrusted.Source.INBOX),
                 field: untrusted.fence(item[field], source=untrusted.Source.INBOX,
@@ -538,6 +677,13 @@ async def write(config: VaultConfig, path: str, content: str, expected_sha256: s
     if not isinstance(reason, str) or "\n" in reason or "\r" in reason or not 1 <= len(reason.strip()) <= REASON_MAX_CHARS:
         raise OpError(ErrorCode.INVALID, f"reason must be one line, from 1 to {REASON_MAX_CHARS} characters")
     reason = reason.strip()
+    if config.backend == OBS_SRV:
+        # obs-srv checks the sha256 under its own lock and makes the commit; Looper keeps its policies above.
+        written = await vault_obs_srv.write(config, rel, content, expected_sha256, reason)
+        result = {"path": rel.as_posix(), "sha256": written["sha256"], "bytes": len(data), "commit": written["commit"]}
+        if expected_sha256 == written["sha256"] and not written["commit"]:
+            return {**result, "unchanged": True, "note": "the note already has this text: nothing written"}
+        return result
 
     from . import vault_commit
 

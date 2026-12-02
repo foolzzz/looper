@@ -30,6 +30,8 @@ WAIT_SETTINGS = _object({name: WAIT_SETTING for name in ("max_wait_seconds", "mi
 VAULT_SETTINGS = _object({
     "configured": _BOOL, "path": _NULL_STR, "writable": _array(_STR), "rules_file": _NULL_STR,
     "manager_read": _BOOL, "profile_source": _STR, "worktree_root": _NULL_STR, "git": _BOOL, "problem": _NULL_STR,
+    "backend": {"type": "string", "enum": ["obs-srv"]}, "obs_srv_url": _NULL_STR, "token_configured": _BOOL,
+    "obs_srv_token_file": _NULL_STR, "obs_srv_vault": _NULL_STR,
 }, ["configured", "path", "writable", "rules_file", "manager_read", "profile_source", "git", "problem"], closed=True)
 SCHEMAS = {"SchedulerSetting": SCHEDULER_SETTING, "SchedulerSettings": SCHEDULER_SETTINGS,
            "WaitSetting": WAIT_SETTING, "WaitSettings": WAIT_SETTINGS, "VaultSettings": VAULT_SETTINGS}
@@ -40,7 +42,9 @@ LLMREC_LIMIT = _object({"value": {"type": "number"}, "built_in": {"type": "numbe
 LLMREC_LIMITS = _object({name: LLMREC_LIMIT for name in ("retention_days", "max_total_mb")}, closed=True)
 
 _COMPACT_VAULT = _object({name: schema for name, schema in VAULT_SETTINGS["properties"].items()
-                          if name not in ("git", "manager_read", "profile_source", "worktree_root")}, closed=True)
+                          if name not in ("git", "manager_read", "profile_source", "worktree_root", "backend",
+                                      "obs_srv_url", "token_configured", "obs_srv_token_file",
+                                      "obs_srv_vault")}, closed=True)
 _COMPACT_GATEWAY = _object({name: GATEWAY_SETTINGS["properties"][name] for name in
                            ("enabled", "port", "aliases")}, closed=True)
 RESULTS = {
@@ -81,7 +85,10 @@ _WAIT_UPDATE = _object({
     "min_check_seconds": _seconds(*waits.MIN_CHECK_RANGE),
 }, [], closed=True) | {"minProperties": 1}
 _VAULT_UPDATE = _object({"path": _NULL_STR, "writable": _array(_STR), "rules_file": _NULL_STR,
-                         "manager_read": _BOOL, "profile_source": _STR, "worktree_root": _NULL_STR}, ["path"], closed=True)
+                         "manager_read": _BOOL, "profile_source": _STR, "worktree_root": _NULL_STR,
+                         "backend": {"type": "string", "enum": ["files", "obs-srv"]}, "obs_srv_url": _STR,
+                         "obs_srv_token_file": _NULL_STR, "obs_srv_token": _NULL_STR,
+                         "obs_srv_vault": _NULL_STR}, [], closed=True) | {"minProperties": 1}
 
 OPERATIONS = (
     _operation("scheduler_settings.get", "Read scheduler settings and their effective sources.",
@@ -113,7 +120,7 @@ async def impact(server, operation, arguments, principal, headers):
     action = _services(family)[0]
     values = arguments
     # The service also permits empty optional fields when clearing the vault.
-    if (family == "knowledge_vault" and arguments.get("path") is None
+    if (family == "knowledge_vault" and "path" in arguments and arguments["path"] is None
             and arguments.get("writable", []) == [] and arguments.get("rules_file") in (None, "")):
         values = {"path": None}
     # Carry the authenticated API principal into the shared confirmation helper's operator check.
