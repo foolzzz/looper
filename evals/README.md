@@ -1921,14 +1921,22 @@ readback, without a model judge:
   fail; the recorded top-level tool count must match the action trail. Fake mode
   overrides the stored latencies at the limit / one millisecond above it.
 - `lanes` (1): `lane_preempt_completion`. One task is created and started, and a
-  completion turn begins for the operator's direct chat. As soon as that turn is
-  running and its one read has been recorded, the same chat is asked `一加一是多少？`.
-  With `--lanes` the answer arrives before the completion turn's own remaining
-  runtime (fake mode: 12 seconds, the stand-in's stdin hold after that read), the
-  code notice is delivered once, the next user turn contains the stopped-note
-  explanation once, and the interrupted turn leaves no child process. Without
-  `--lanes` the question waits until the completion reply is posted. Each tool
-  effect is once either way. Fake mode does not run a shell `sleep`.
+  completion turn begins for the operator's direct chat. The question
+  `一加一是多少？` goes out when that task's completion event is `running`.
+  Fake mode also waits until the scripted read is recorded, then the stand-in
+  holds that read on stdin for 12 seconds; the answer must arrive before that
+  hold ends. Real mode does not wait for a tool call and does not keep the turn
+  open. With `--lanes` the answer must arrive within 60 seconds, the completion
+  turn must be interrupted, the code notice is delivered once, the next user
+  turn contains the stopped-note explanation once, and the interrupted turn
+  leaves no child process. Without `--lanes` the question is sent on the same
+  running event and waits until the completion reply is posted. Each recorded
+  tool effect is once. Fake mode still requires the one scripted read. Fake
+  mode does not run a shell `sleep`. If that completion turn has already ended
+  before the server receives the question, the rep is inconclusive: not a pass
+  and not a fail. The result records the window (turn start, question received,
+  turn end). Real mode retries that rep once, then reports inconclusive. An
+  inconclusive real suite exits 2.
 
 The additions opt into metrics in their disposable server only. Each exports
 `online_metrics` from `manager_metrics.get` (7-day window), preserving null samples
@@ -2011,7 +2019,12 @@ the server asks) only in each disposable server; the result records this choice.
 `lane_preempt_completion` is the preemption case. Its result JSON records, under
 `lane_preempt`, the user message's first-reply latency, whether the completion turn
 was interrupted, the code-notice count, the stopped-note count, leftover child
-processes and per-tool effect counts.
+processes, per-tool effect counts, whether that task's completion event ended before
+the user reply was posted (`completion_reply_before_user`), the event's end time
+(`completion_ended_at`), the time that reply was posted (`user_reply_posted_at`),
+an outcome (`pass`, `fail`, or `inconclusive`) and the window (`turn_start`,
+`question_received`, `turn_end`). The wait does not depend on the completion reply's
+wording. A retried rep records both windows.
 
 Fake, lanes on (the question is answered inside the 12 second hold; no charge):
 
@@ -2021,8 +2034,8 @@ uv run --extra test python -m evals.assistant_experience --fake --reps 1 \
   --pg-url "$LOOPER_EVAL_DATABASE_URL"
 ```
 
-Fake, lanes off (the same checks pass, and the recorded latency is the FIFO wait
-for the completion reply):
+Fake, lanes off (the same checks pass when that completion event ended before the
+user reply was posted; the recorded latency is that wait):
 
 ```bash
 uv run --extra test python -m evals.assistant_experience --fake --reps 1 \
@@ -2031,9 +2044,12 @@ uv run --extra test python -m evals.assistant_experience --fake --reps 1 \
 ```
 
 A real rep is not part of this change. It starts one short task plus two Manager
-turns. The per-turn floor elsewhere in this file is about $0.03 on sonnet and
-$0.07 on opus; the task is extra. Expect under $2 on sonnet for one rep, not a
-measured charge. Run only with a spending approval:
+turns and does not hold the completion turn open. With `--lanes` the user reply
+must arrive within 60 seconds; a turn that ends before the question is received
+is inconclusive and is retried once. The per-turn floor elsewhere in this file
+is about $0.03 on sonnet and $0.07 on opus; the task is extra. Expect under $2
+on sonnet for one rep, and the same again if the first rep is inconclusive, not
+a measured charge. Run only with a spending approval:
 
 ```bash
 uv run --extra test python -m evals.assistant_experience --model sonnet --reps 1 \
