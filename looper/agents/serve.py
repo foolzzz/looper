@@ -739,7 +739,12 @@ async def _run_agent_system(
                     supervisors.append(supervisor)
             elif ops.dsh_runtime == "sdk":
                 from .runtimes.dsh_sdk import enable as enable_dsh_sdk
-                sdk_manager = enable_dsh_sdk(runtime_root)
+                worker = ops.dsh_sdk_worker == "on"
+                if worker:
+                    # Every other role stays on the runner pool; only the Worker's runs take the sdk entry.
+                    if supervisor := dsh_runner.enable(runtime_root):
+                        supervisors.append(supervisor)
+                sdk_manager = enable_dsh_sdk(runtime_root, worker=worker)
         if not supervisors:
             await _run_agent_system_owned(**kwargs)
             return

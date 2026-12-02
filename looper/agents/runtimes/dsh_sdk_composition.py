@@ -151,11 +151,12 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
               add_dirs: Sequence[str | Path] = (), effort: str = "high", context_window: int | None = None,
               key_env: str = KEY_ENV, plugin_dir: Path = PLUGIN_DIR,
               tool_timeout_s: int = DEFAULT_TOOL_TIMEOUT_S, read_only: bool = False,
-              shell_env: Sequence[str] = ()) -> list[dict[str, Any]]:
+              shell_env: Sequence[str] = (), system_prompt: str | None = None) -> list[dict[str, Any]]:
     """The ``--patch`` rows of one sdk launch for a role.
 
     Complete configs: a patch replaces each plugin's config. ``add_dirs`` are the extra directories the session
-    may touch besides ``workspace``; every file tool and the shell are held to those roots."""
+    may touch besides ``workspace``; every file tool and the shell are held to those roots. ``system_prompt`` is
+    appended to the end of DSH's own system prompt; without it the rows are unchanged."""
     tools = MODEL_VISIBLE_TOOLS.get(role)
     if tools is None:
         raise CompositionRefused(f"the sdk entry has no composition for the {role} role yet")
@@ -190,6 +191,8 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
             continue
         rows.append({"insert": [{"id": LOOPER_PLUGIN_IDS[plugin],
                                  "name": (plugin_dir / plugin / "index.js").as_uri(), "config": extra}]})
+    if system_prompt:
+        rows.append({"id": "system-prompt", "config": {"personaSuffix": system_prompt}})
     return rows
 
 
@@ -317,7 +320,8 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
             inherited: Mapping[str, str], settings: Mapping[str, str] = {}, binding: Mapping[str, str] = {},
             add_dirs: Sequence[str | Path] = (), effort: str = "high", context_window: int | None = None,
             tool_timeout_s: int = DEFAULT_TOOL_TIMEOUT_S, read_only: bool = False,
-            plugin_dir: Path = PLUGIN_DIR, expected_fingerprint: str | None = None) -> SdkComposition:
+            plugin_dir: Path = PLUGIN_DIR, expected_fingerprint: str | None = None,
+            system_prompt: str | None = None) -> SdkComposition:
     """Everything a transport needs to start one sdk process for ``role``, or a refusal before anything is written."""
     fingerprint = require_plugin_integrity(plugin_dir, expected_fingerprint)
     _require_plugin_files(plugin_dir)
@@ -329,7 +333,7 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
     patch = sdk_patch(role=role, route=route, model=model, base_url=base_url, workspace=workspace,
                       add_dirs=add_dirs, effort=effort, context_window=context_window,
                       tool_timeout_s=tool_timeout_s, read_only=read_only, plugin_dir=plugin_dir,
-                      shell_env=shell_environment_names(env))
+                      shell_env=shell_environment_names(env), system_prompt=system_prompt)
     # Every refusal above comes before anything is created on disk.
     layout = prepare_layout(root, workspace=workspace, add_dirs=add_dirs)
     text = json.dumps(patch, sort_keys=True, ensure_ascii=False)

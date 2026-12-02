@@ -71,9 +71,51 @@ def assistant_event() -> dict:
     raise RuntimeError("recorded fixture has no assistant/message")
 
 
+WORKER_TOOLS = "bash,edit,glob,grep,read,write"
+
+
+def note(session_id: str, kind: str, data: dict, seq: list) -> None:
+    seq[0] += 1
+    send({"jsonrpc": "2.0", "method": "session.event", "params": {
+        "sessionId": session_id, "event": {"type": kind, "seq": seq[0], "time": 0, "data": data}}})
+
+
+def worker_turn(session_id: str, mode: str, tools: str) -> None:
+    """One recorded-shape turn of the Worker composition: a shell call, then the answer. ``worker_hold`` stops after
+    the first step and keeps the turn open."""
+    seq = [0]
+    usage = {"inputTokens": 100, "outputTokens": 20, "cacheReadTokens": 5, "cacheWriteTokens": 0, "totalTokens": 125}
+    header = {"header": {"tools": [{"name": name} for name in tools.split(",") if name]}}
+    send({"jsonrpc": "2.0", "method": "session.status", "params": {"sessionId": session_id, "status": "running"}})
+    note(session_id, "turn/start", {"turn": 1}, seq)
+    note(session_id, "step/start", {"turn": 1, "step": 1}, seq)
+    note(session_id, "request/header", header, seq)
+    note(session_id, "assistant/message", {"turn": 1, "step": 1, "usage": usage, "message": {
+        "role": "assistant", "content": [{"type": "tool-call", "id": "c1", "name": "bash",
+                                          "arguments": json.dumps({"command": "echo hi"})}]}}, seq)
+    note(session_id, "tool/call", {"turn": 1, "step": 1, "callId": "c1", "name": "bash",
+                                   "arguments": json.dumps({"command": "echo hi"})}, seq)
+    note(session_id, "tool/result", {"turn": 1, "step": 1, "message": {
+        "role": "tool", "toolCallId": "c1", "isError": False,
+        "content": [{"type": "text", "text": "hi\n\nexit code 0"}]}}, seq)
+    note(session_id, "step/end", {"turn": 1, "step": 1}, seq)
+    if mode == "worker_hold":
+        hold()
+    note(session_id, "step/start", {"turn": 1, "step": 2}, seq)
+    note(session_id, "request/header", header, seq)
+    note(session_id, "assistant/message", {"turn": 1, "step": 2, "usage": usage, "message": {
+        "role": "assistant", "content": [{"type": "text", "text": "WORKER-OUTPUT-OK"}]}}, seq)
+    note(session_id, "step/end", {"turn": 1, "step": 2}, seq)
+    note(session_id, "turn/end", {"turn": 1, "reason": {"kind": "completed"}}, seq)
+    send({"jsonrpc": "2.0", "method": "session.status", "params": {"sessionId": session_id, "status": "idle"}})
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", required=True)
+    parser.add_argument("--tools", default=WORKER_TOOLS)
+    parser.add_argument("--stderr-line", default="")
+    parser.add_argument("--prompt-log")
     parser.add_argument("--report")
     parser.add_argument("--log")
     parser.add_argument("--marker")
@@ -95,6 +137,8 @@ def main() -> None:
             encoding="utf-8",
         )
     sys.stderr.write("stderr-marker\n")
+    if args.stderr_line:
+        sys.stderr.write(args.stderr_line + "\n")
     sys.stderr.flush()
     if args.mode == "hang":
         signal.signal(signal.SIGTERM, lambda *_: log(args.log, "term"))
@@ -137,7 +181,12 @@ def main() -> None:
             if args.mode == "crash":
                 os._exit(1)
             session_id = frame.get("params", {}).get("sessionId")
+            if args.prompt_log:
+                log(args.prompt_log, json.dumps(frame["params"]["contentBlocks"]))
             result(frame, {"messageId": "m1"})
+            if args.mode.startswith("worker"):
+                worker_turn(session_id, args.mode, args.tools)
+                continue
             if args.mode == "busy":
                 hold()
                 return

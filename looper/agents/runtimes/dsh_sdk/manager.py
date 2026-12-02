@@ -20,14 +20,14 @@ import re
 import shutil
 import subprocess
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .... import child_env
 from ... import proc_tree
 from ..runner.protocol import ErrorCode, ProtocolError
-from .errors import NodeLaunchRefused, ProcessFailed, SessionExists
+from .errors import LeaseLost, NodeLaunchRefused, ProcessFailed, SessionExists
 from .hooks import SdkHooks
 from .process import (
     ProcessState,
@@ -36,6 +36,9 @@ from .process import (
     SdkProcess,
     ShutdownBudget,
 )
+
+if TYPE_CHECKING:
+    from ..dsh_sdk_composition import SdkComposition
 
 logger = logging.getLogger(__name__)
 
@@ -188,19 +191,26 @@ def enable(
     ceiling: int | None = None,
     ceilings: Mapping[str, int] | None = None,
     executable: str = "dsh",
+    worker: bool = False,
 ) -> SessionManager:
     """Sweep recorded processes, then keep the manager as this process's DSH sdk transport.
 
     Does not start the Node runner. While it is installed, the ``dsh`` adapter
     refuses every real role, and refuses CLI and runner launches, so a selected
     sdk transport cannot fall through to them.
+
+    With ``worker`` (the experimental switch) the runner's adapter, which the caller enabled first, stays in
+    place for every role and only the Worker's runs go through this transport.
     """
     global _current
     manager = SessionManager(
         runtime_root, ceiling=ceiling, ceilings=ceilings, executable=executable
     )
     manager.reap_orphans()
-    manager.bind_adapter()
+    if worker:
+        manager.bind_worker_adapter()
+    else:
+        manager.bind_adapter()
     _current = manager
     return manager
 
@@ -349,9 +359,14 @@ class SessionManager:
         self._lock = threading.Lock()
         self._closed = False
         self._previous_adapter: Any = None
+        self._previous_capability: Any = None
         self._bound = False
         self.root = self.runtime_root / "dsh-sdk"
         self.session_dir = self.root / "sessions"
+
+    def session_path(self, session_id: str) -> Path:
+        """The private directory of one session: the root a composition for it is built under."""
+        return (self.session_dir / _check_session_id(session_id)).absolute()
 
     @property
     def ceiling(self) -> int:
@@ -386,18 +401,33 @@ class SessionManager:
         initialize_timeout: float = 30.0,
         role: str | None = None,
         resource_class: ResourceClass = ResourceClass.WORKER,
+        composition: SdkComposition | None = None,
+        executable: str | None = None,
+        on_note: Callable[[dict[str, Any]], None] | None = None,
     ) -> SdkProcess:
         """Spawn one process, handshake, and leave it ``ready``.
 
-        A ``role`` is refused until the composition capability flag is set.
-        ``resource_class`` selects which ceiling the process counts against.
-        Live processes only. A session with no role is the opt-in smoke path.
+        A ``role`` is refused until the composition capability flag is set for it. ``resource_class`` selects
+        which ceiling the process counts against. A session with no role is the opt-in smoke path.
+
+        With a ``composition`` (built under ``session_path(session_id)``) the process runs exactly that launch:
+        its patch file, its allowlisted environment and nothing from ``patch`` or ``env``. After the handshake and
+        before the caller can send a prompt, the composition checks the process's stderr for an entry that did not
+        activate; on a failure the whole process group is ended and the error is raised. A lost or uncertain
+        control-plane lease refuses the start.
         """
         if role is not None:
             from .runtime import RoleRefused, real_role_allowed
 
-            if not real_role_allowed():
+            if not real_role_allowed(role):
                 raise RoleRefused(role)
+        if proc_tree.spawns_fenced():
+            raise LeaseLost("the control plane lease is not held; no new sdk session starts")
+        if composition is not None:
+            if patch is not None or env is not None:
+                raise ValueError("a composed launch takes no patch or env of its own")
+            if composition.layout.root != (self.session_dir / _check_session_id(session_id)).absolute():
+                raise ProcessFailed("the composition was not built for this session's directory")
         if not isinstance(resource_class, ResourceClass):
             resource_class = ResourceClass(resource_class)
         session_id = _check_session_id(session_id)
@@ -411,21 +441,27 @@ class SessionManager:
             _private_tree(directory)
             for name in ("home", "dsh", "agents", "tmp"):
                 _private_tree(directory / name)
-            rows = self.hooks.plugins.apply(list(patch or []))
-            rows = self.hooks.platform_tools.apply(rows)
-            rows = self.hooks.read_only.apply(rows)
-            patch_path = directory / "patch.json"
-            _write_private(patch_path, json.dumps(rows, separators=(",", ":")))
+            if composition is not None:
+                # The composition wrote its patch before anything started and fixed its environment.
+                patch_path = composition.patch_file
+                child_env_map = dict(composition.env)
+            else:
+                rows = self.hooks.plugins.apply(list(patch or []))
+                rows = self.hooks.platform_tools.apply(rows)
+                rows = self.hooks.read_only.apply(rows)
+                patch_path = directory / "patch.json"
+                _write_private(patch_path, json.dumps(rows, separators=(",", ":")))
+                child_env_map = session_environment(home, env)
             argv = (
                 list(command)
                 if command is not None
-                else sdk_command(self.executable, patch_path)
+                else sdk_command(executable or self.executable, patch_path)
             )
             process = SdkProcess(
                 session_id=session_id,
                 argv=argv,
                 cwd=cwd,
-                env=session_environment(home, env),
+                env=child_env_map,
                 stderr_path=directory / "stderr.log",
                 runtime_root=self.runtime_root,
                 resource_class=resource_class,
@@ -434,12 +470,19 @@ class SessionManager:
             self._drop(session_id)
             raise
         self._remember(session_id, process)
+        process.on_note = on_note
         params: dict[str, Any] = {"cwd": str(cwd), "provider": provider, "model": model}
         if effort:
             params["reasoningEffort"] = effort
         try:
             process.initialize(params, timeout=initialize_timeout)
-        except Exception:
+            if composition is not None:
+                # DSH keeps serving when an optional entry (the guard, the shell) fails to activate, so this is
+                # the host's own check, before any prompt. An error here ends the process group too.
+                composition.require_active(stderr=process.stderr_text())
+        except Exception as exc:
+            if composition is not None:
+                process.fail(exc)  # the whole process group, at once: nothing is waiting for a goodbye
             try:
                 process.close()
             except Exception:
@@ -496,6 +539,15 @@ class SessionManager:
         self._previous_adapter = install()
         self._bound = True
 
+    def bind_worker_adapter(self) -> None:
+        """Route the Worker's runs through this transport; every other role keeps the runner adapter."""
+        if self._bound:
+            return
+        from .worker import install_worker
+
+        self._previous_adapter, self._previous_capability = install_worker(self)
+        self._bound = True
+
     async def stop(self) -> None:
         """Shut every live session down and restore the previous ``dsh`` adapter."""
         await asyncio.to_thread(self.close)
@@ -514,9 +566,11 @@ class SessionManager:
             except Exception:
                 logger.info("dsh sdk session %s did not close", process.session_id)
         if self._bound:
-            from .runtime import restore
+            from .runtime import restore, set_capability
 
             restore(self._previous_adapter)
+            if self._previous_capability is not None:
+                set_capability(self._previous_capability)
             self._bound = False
         if _current is self:
             _current = None

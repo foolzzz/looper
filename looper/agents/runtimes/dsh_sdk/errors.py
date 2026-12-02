@@ -41,3 +41,13 @@ class NodeLaunchRefused(SdkError):
     """
 
     code = "node_launch_refused"
+
+
+class LeaseLost(SdkError):
+    """The control plane no longer holds (or cannot confirm) its lease: no new sdk session starts.
+
+    A session that is already running is not touched here; the fence that follows a lost lease ends every
+    recorded process, and a session that is merely uncertain keeps running until the lease is confirmed or lost.
+    """
+
+    code = "lease_lost"

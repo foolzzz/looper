@@ -15,7 +15,7 @@ import queue
 import subprocess
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -100,6 +100,9 @@ class SdkProcess:
         self.server_info: ServerInfo | None = None
         self.error: BaseException | None = None
         self._waiting = False
+        # Called on the reader thread with every notification, before it is queued. A host that streams the
+        # session (the Worker run) sets it; it must not block and its failures never reach the protocol.
+        self.on_note: Callable[[dict[str, Any]], None] | None = None
         self._state = ProcessState.STARTING
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
@@ -437,7 +440,20 @@ class SdkProcess:
             if waiter is not None:
                 waiter.put(frame)
             return
+        observer = self.on_note
+        if observer is not None:
+            try:
+                observer(frame)
+            except Exception:
+                logger.info("dsh sdk session %s note observer failed", self.session_id, exc_info=True)
         self._notes.put(frame)
+
+    def stderr_text(self) -> str:
+        """Everything the process has written to its stderr so far."""
+        try:
+            return self.stderr_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
 
     def _send(self, frame: dict[str, Any]) -> None:
         data = protocol.dumps(frame)

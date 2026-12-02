@@ -37,9 +37,20 @@ def set_capability(flag: SdkCapability) -> SdkCapability:
     return previous
 
 
-def real_role_allowed() -> bool:
-    """True only after the composition change sets ``composition_ready``."""
-    return bool(_capability.composition_ready)
+def composed_roles() -> frozenset[str]:
+    """The roles the launch composition has a tool set for (today the Worker only)."""
+    from ..dsh_sdk_composition import MODEL_VISIBLE_TOOLS
+
+    return frozenset(MODEL_VISIBLE_TOOLS)
+
+
+def real_role_allowed(role: str | None = None) -> bool:
+    """True when ``composition_ready`` is set and, for a named ``role``, the composition covers that role.
+
+    The flag alone never opens a role the composition has no tool set for."""
+    if not _capability.composition_ready:
+        return False
+    return role is None or role in composed_roles()
 
 
 class RoleRefused(RuntimeUnsupported):
