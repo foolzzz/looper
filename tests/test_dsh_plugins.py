@@ -998,11 +998,11 @@ def test_a_registry_write_that_fails_after_the_commit_removes_the_stored_tree(tm
     stored = runtime_root / "dsh-plugins" / "store" / version.fingerprint
     assert stored.is_dir()
     registry = plugins.Registry(runtime_root)
-    monkeypatch.setattr(registry, "_write", lambda data: (_ for _ in ()).throw(OSError("disk full")))
-    with pytest.raises(OSError):
-        registry.add("@synthetic/ro", version)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(registry, "_write", lambda data: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError):
+            registry.add("@synthetic/ro", version)
     assert not stored.exists()
-    monkeypatch.undo()
     again = stage(source, runtime_root)
     assert plugins.commit(again, runtime_root=runtime_root, engine=FakeEngine(), expected=again.fingerprint)
 
