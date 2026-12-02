@@ -222,7 +222,7 @@ class SessionRouter:
         try:
             while True:
                 try:
-                    key = await self._user_key(envelope)
+                    key = self._collapse(await self._user_key(envelope))
                     found = self.session(key, self._scope(envelope))
                     if retried and episode is not None:
                         self._observe_recovered(episode)
@@ -505,10 +505,11 @@ class SessionRouter:
                 if not self._fronts():
                     key, scope = session_routing.MAIN_KEY, None
                 elif isinstance(item, _Completion):
-                    key = await self.completion_key(_completion_origin(item.rows[0], self._agent.agent_address, item.batch))
+                    key = self._collapse(await self.completion_key(
+                        _completion_origin(item.rows[0], self._agent.agent_address, item.batch)))
                     scope = self._completion_scopes.get(key.text)
                 else:
-                    key = await self._user_key(item)
+                    key = self._collapse(await self._user_key(item))
                     scope = self._scope(item)
                 if key.text == retiring_key:
                     return False
@@ -545,7 +546,7 @@ class SessionRouter:
         if self._agent.agent_id != DEFAULT_MANAGER_ID and not origin["group"]:
             return session_routing.MAIN_KEY
         operator = await self._operator_id(origin["channel_id"]) if not origin["group"] else None
-        return self._collapse(session_routing.session_key_for(origin, client_id=None, operator_id=operator))
+        return session_routing.session_key_for(origin, client_id=None, operator_id=operator)
 
     async def _user_key(self, envelope: MessageEnvelope) -> SessionKey:
         from .manager import _message_client, _message_origin
@@ -563,7 +564,7 @@ class SessionRouter:
                 and not (client_id and origin["channel"] == "web"):
             return await self._operator_group_key(envelope, origin)
         operator = await self._operator_id(origin["channel_id"]) if not origin["group"] else None
-        return self._collapse(session_routing.session_key_for(origin, client_id=client_id, operator_id=operator))
+        return session_routing.session_key_for(origin, client_id=client_id, operator_id=operator)
 
     async def _operator_group_key(self, envelope: MessageEnvelope, origin: dict[str, Any]) -> SessionKey:
         """The default Manager's group turn while the operator profile is on (never ``main``): the operator's own
@@ -576,7 +577,7 @@ class SessionRouter:
         who = operator_identity.group_sender(channel=origin["channel"], sender=origin["sender"], operator_id=operator,
                                              person=_sender_kind(envelope) is chat_scopes.PrincipalKind.PERSON)
         if who is not operator_identity.GroupSender.OPERATOR:
-            return self._collapse(session_routing.session_key_for(origin, client_id=None, operator_id=operator))
+            return session_routing.session_key_for(origin, client_id=None, operator_id=operator)
         resolved = chat_scopes.Resolved(chat_scopes.FULL, chat_scopes.ScopeAudience.OPERATOR,
                                         chat_scopes.PrincipalKind.PERSON, False)
         scope = await self._session_scope(resolved)
