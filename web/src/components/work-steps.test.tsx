@@ -122,7 +122,8 @@ describe("WorkSteps", () => {
     expect(items).toEqual(criteria);
     expect(host.querySelector("[data-target-file]")?.textContent).toBe(`repo/services/refund/${"p".repeat(80)}.go`);
     expect(host.querySelector("[data-work-steps]")?.className).toContain("min-w-0");
-    expect(host.querySelector("[data-work-steps]")?.className).toContain("overflow-x-auto");
+    expect(host.querySelector("[data-work-steps]")?.className).not.toContain("overflow-x-auto");
+    expect(host.querySelector("[data-work-steps] ol")?.className).not.toContain("overflow-x-auto");
     expect(host.querySelector("[data-target-file]")?.className).toContain("[overflow-wrap:anywhere]");
     expect(host.querySelector("[data-instruction-full]")?.className).toContain("[overflow-wrap:anywhere]");
     expect(host.querySelector("script")).toBeNull();
@@ -282,5 +283,29 @@ describe("WorkSteps", () => {
     }
     style.remove();
     dom.settings.navigator.maxTouchPoints = 0;
+  });
+
+  it("highlights every current step and truncates its name", () => {
+    const long = `step-${"n".repeat(80)}`;
+    show(task({ steps: [
+      step({ id: "a", step_key: long, step_index: 0, status: "running" }),
+      step({ id: "b", step_key: "decide", step_index: 1, status: "deciding" }),
+      step({ id: "c", step_key: "wait-user", step_index: 2, status: "waiting_user" }),
+      step({ id: "d", step_key: "ask", step_index: 3, status: "consulting" }),
+      step({ id: "e", step_key: "sent", step_index: 4, status: "dispatched" }),
+      step({ id: "f", step_key: "later", step_index: 5, status: "pending" }),
+      step({ id: "g", step_key: "done", step_index: 6, status: "verified" }),
+    ] }));
+    expect([...host.querySelectorAll('[data-current-step="true"]')].map((row) => row.getAttribute("data-step-key"))).toEqual([
+      long, "decide", "wait-user", "ask", "sent",
+    ]);
+    const link = host.querySelector(`[data-step-key="${long}"] a`) as HTMLAnchorElement;
+    expect(link.title).toBe(long);
+    expect(link.className).toContain("truncate");
+    expect(host.querySelector('[data-step-key="later"]')?.getAttribute("data-current-step")).toBe("false");
+    expect(host.querySelector('[data-step-key="done"]')?.className).not.toContain("bg-accent");
+    for (const row of host.querySelectorAll('[data-current-step="true"]')) expect(row.className).toContain("bg-accent");
+    expect(host.querySelector("[data-work-steps]")?.className).not.toContain("overflow-x-auto");
+    expect(fetches).toEqual([]);
   });
 });

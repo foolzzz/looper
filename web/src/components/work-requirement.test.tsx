@@ -76,6 +76,11 @@ function button(label: string) {
 }
 
 async function click(label: string) {
+  if (label === "编辑" && !button(label)) {
+    const open = button("展开");
+    expect(open).toBeTruthy();
+    await act(async () => { open!.click(); });
+  }
   const el = button(label);
   expect(el).toBeTruthy();
   await act(async () => { el!.click(); });
@@ -133,10 +138,14 @@ describe("Work requirement text and versions", () => {
     expect(host.querySelector("[data-requirement-history]")).toBeNull();
     expect(host.textContent).not.toContain("尚未填写需求");
     expect(host.textContent).not.toContain("规划者尚未读取");
+    expect(host.querySelector("[data-requirement-body]")?.className).toContain("line-clamp-3");
+    expect(button("展开")).toBeUndefined();
+    expect(button("编辑")).toBeTruthy();
     expect(fetches).toEqual([]);
 
     show(task({ requirement: "" }));
     expect(host.textContent).toContain("尚未填写需求");
+    expect(button("展开")).toBeUndefined();
     expect(host.querySelector("[data-requirement-body]")).toBeNull();
     expect(host.querySelector("[data-requirement-version]")).toBeNull();
 
@@ -146,6 +155,33 @@ describe("Work requirement text and versions", () => {
     show(task({ requirement: "   " }));
     expect(host.querySelector("[data-requirement-body]")?.textContent).toBe("   ");
     expect(host.textContent).not.toContain("尚未填写需求");
+    expect(button("展开")).toBeUndefined();
+  });
+
+  it("offers 展开 only when the requirement is longer than the three-line preview", () => {
+    show(task({ status: "completed", requirement: "" }));
+    expect(host.textContent).toContain("尚未填写需求");
+    expect(button("展开")).toBeUndefined();
+    expect(button("收起")).toBeUndefined();
+
+    show(task({ status: "completed", requirement: "short" }));
+    expect(button("展开")).toBeUndefined();
+    expect(host.querySelector("[data-requirement-body]")?.textContent).toBe("short");
+
+    show(task({ status: "completed", requirement: "one\ntwo\nthree" }));
+    expect(button("展开")).toBeUndefined();
+
+    show(task({
+      status: "completed",
+      requirement: "short",
+      requirement_versions: [version({ version: 1, text: "old" }), version({ version: 2, text: "short" })],
+    }));
+    expect(button("展开")).toBeUndefined();
+    expect([...host.querySelectorAll("[data-version]")].map((row) => row.getAttribute("data-version"))).toEqual(["2", "1"]);
+
+    show(task({ status: "completed", requirement: "one\ntwo\nthree\nfour" }));
+    expect(button("展开")?.getAttribute("aria-expanded")).toBe("false");
+    expect(host.querySelector("[data-requirement-body]")?.className).toContain("line-clamp-3");
   });
 
   it("shows one real version without a history list", () => {
@@ -160,19 +196,46 @@ describe("Work requirement text and versions", () => {
     expect(host.textContent).not.toContain("已读取");
   });
 
-  it("lists many versions newest first with the original text, source, time and delivery", () => {
+  it("keeps the requirement to three lines until it is expanded", async () => {
+    show(task({
+      requirement: "one\ntwo\nthree\nfour",
+      requirement_versions: [
+        version({ version: 1, text: "one" }),
+        version({ version: 2, text: "two" }),
+      ],
+    }));
+    const body = host.querySelector("[data-requirement-body]") as HTMLElement;
+    expect(body.className).toContain("line-clamp-3");
+    expect(body.textContent).toBe("one\ntwo\nthree\nfour");
+    expect(button("编辑")).toBeUndefined();
+    expect(host.querySelector("[data-requirement-history]")).toBeNull();
+    expect(host.querySelector("[data-requirement-version]")?.textContent).toContain("版本 2");
+    await click("展开");
+    expect(host.querySelector("[data-requirement-body]")?.className).not.toContain("line-clamp-3");
+    expect(button("收起")).toBeTruthy();
+    expect(button("编辑")).toBeTruthy();
+    expect([...host.querySelectorAll("[data-version]")].map((row) => row.getAttribute("data-version"))).toEqual(["2", "1"]);
+    await click("收起");
+    expect(host.querySelector("[data-requirement-body]")?.className).toContain("line-clamp-3");
+    expect(button("编辑")).toBeUndefined();
+    expect(host.querySelector("[data-requirement-history]")).toBeNull();
+  });
+
+  it("lists many versions newest first with the original text, source, time and delivery", async () => {
     const tail = `TAIL-${"q".repeat(300)}`;
     show(task({
-      requirement: "Current body stays on the task.",
+      requirement: "Current body stays on the task.\nline two\nline three\nline four",
       requirement_versions: [
         version({ version: 1, text: "First original.", via: "created", created_at: "2026-01-01T00:00:00Z", delivered_at: null }),
         version({ version: 3, text: `Third original.\n${tail}`, via: "task_page", created_at: "2026-03-01T00:00:00Z", delivered_at: null }),
         version({ version: 2, text: "Second original.", via: "manager:web", created_at: "2026-02-01T00:00:00Z", delivered_at: "2026-02-02T03:04:05Z" }),
       ],
     }));
-    expect(host.querySelector("[data-requirement-body]")?.textContent).toBe("Current body stays on the task.");
+    expect(host.querySelector("[data-requirement-body]")?.textContent).toBe("Current body stays on the task.\nline two\nline three\nline four");
     expect(host.querySelector("[data-requirement-version]")?.textContent).toContain("版本 3");
     expect(host.querySelector("[data-requirement-version]")?.textContent).toContain("规划者尚未读取");
+    expect(host.querySelector("[data-requirement-history]")).toBeNull();
+    await click("展开");
     const rows = [...host.querySelectorAll("[data-version]")];
     expect(rows.map((row) => row.getAttribute("data-version"))).toEqual(["3", "2", "1"]);
     expect(rows[0].textContent).toContain(`Third original.\n${tail}`);
@@ -195,16 +258,19 @@ describe("Work requirement text and versions", () => {
 });
 
 describe("Work requirement editing", () => {
-  it.each(EDITABLE)("can edit a %s task", (status) => {
+  it.each(EDITABLE)("can edit a %s task", async (status) => {
     show(task({ status }));
+    expect(button("展开")).toBeUndefined();
+    expect(host.querySelector("[data-requirement-body]")?.className).toContain("line-clamp-3");
     const edit = button("编辑");
     expect(edit).toBeTruthy();
     expect(edit!.className).toContain("border-border");
     expect(host.querySelector("textarea")).toBeNull();
   });
 
-  it.each(READ_ONLY)("is read-only for %j", (status) => {
+  it.each(READ_ONLY)("is read-only for %j", async (status) => {
     show(task({ status }));
+    expect(button("展开")).toBeUndefined();
     expect(button("编辑")).toBeUndefined();
     expect(button("保存")).toBeUndefined();
     expect(host.querySelector("textarea")).toBeNull();
@@ -528,11 +594,16 @@ describe("Work requirement on the page", () => {
     await showPage(<WorkPage sub="task/task-a" onNavigate={vi.fn()} />);
     const panel = host.querySelector('aside[aria-label="任务详情"]') as HTMLElement;
     expect(host.querySelector('[role="dialog"]')).toBeNull();
-    const requirement = panel.querySelector("#work-requirement-title") as HTMLElement;
     const steps = panel.querySelector("#work-steps-title") as HTMLElement;
+    const controls = panel.querySelector("#work-controls-title") as HTMLElement;
+    const requirement = panel.querySelector("#work-requirement-title") as HTMLElement;
+    const gates = panel.querySelector('[aria-label="关卡"]') as HTMLElement;
+    expect(steps.textContent).toBe("计划与步骤");
+    expect(controls.textContent).toBe("任务控制");
     expect(requirement.textContent).toBe("需求");
-    expect(requirement.compareDocumentPosition(steps) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(panel.querySelector('[aria-label="关卡"]')).not.toBeNull();
+    expect(steps.compareDocumentPosition(controls) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(controls.compareDocumentPosition(requirement) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(requirement.compareDocumentPosition(gates) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(api.editTaskRequirement).not.toHaveBeenCalled();
     expect(fetches.some((url) => url.includes("requirement_update"))).toBe(false);
   });
