@@ -615,13 +615,14 @@ Settings → Agent Profiles and selected in Settings → Roles.
   until the composition capability flag is set. Resident sessions and worker sessions
   each have a ceiling of `min(8, available memory / cost)` (8 when available memory
   cannot be read). `cost` is the largest measured RSS of a running session's process
-  tree, or the 256 MiB heap cap passed as `--max-old-space-size` in `NODE_OPTIONS`
-  when no tree has been measured. On macOS, available memory is vm_stat Pages free +
-  Pages inactive + Pages speculative, times `hw.pagesize`, minus a 256 MiB reserve.
-  On Linux it is `MemAvailable` minus that reserve. A start that does not fit returns
-  `CAPACITY`. A full resident class, or a resident start that does not fit, stops an
-  idle resident in that class first. A resident waiting on other work is not idle, and
-  a worker start does not stop a resident. A stdout
+  tree, or the 256 MiB `--max-old-space-size` cap on that process's node command line
+  when no tree has been measured. The cap is not in the process environment. On macOS,
+  available memory is vm_stat Pages free + Pages inactive + Pages speculative, times
+  `hw.pagesize`, minus a 256 MiB reserve. On Linux it is `MemAvailable` minus that
+  reserve. A start that does not fit returns `CAPACITY`. A full resident class, or a
+  resident start that does not fit, stops an idle resident in that class first. A
+  resident in a turn, or one waiting on other work, is not idle, and a worker start
+  does not stop a resident. A stdout
   line that is not a JSON-RPC frame ends that process. No host handler is
   registered: a request from the server is answered with JSON-RPC `-32601`
   (Method not found) and a log line. Shutdown sends `shutdown`, closes stdin,
