@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { editTaskRequirement, type RequirementVersion, type TaskDetail } from "@/lib/api";
 import { errorText } from "@/lib/use-action";
@@ -30,6 +30,13 @@ function requirementText(task: TaskDetail): string {
   return typeof task.requirement === "string" ? task.requirement : "";
 }
 
+/** The collapsed preview is three lines. More newlines cannot fit, even before layout. */
+function longerThanThreeLines(text: string): boolean {
+  let lines = 1;
+  for (let i = 0; i < text.length; i += 1) if (text.charCodeAt(i) === 10 && ++lines > 3) return true;
+  return false;
+}
+
 function versionsOf(task: TaskDetail): RequirementVersion[] {
   return Array.isArray(task.requirement_versions)
     ? [...task.requirement_versions].sort((a, b) => a.version - b.version)
@@ -56,6 +63,8 @@ export function WorkRequirement({ task, onRefresh }: { task: TaskDetail; onRefre
   const [error, setError] = useState("");
   const [unavailable, setUnavailable] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [measuredOverflow, setMeasuredOverflow] = useState(false);
+  const bodyRef = useRef<HTMLParagraphElement>(null);
   const ticket = useRef(0);
   const savingRef = useRef(false);
   const editVersion = useRef(1);
@@ -66,6 +75,7 @@ export function WorkRequirement({ task, onRefresh }: { task: TaskDetail; onRefre
     setTaskKey(task.task_id);
     setEditing(false);
     setExpanded(false);
+    setMeasuredOverflow(false);
     setText(body);
     setError("");
     setSaving(false);
@@ -76,6 +86,26 @@ export function WorkRequirement({ task, onRefresh }: { task: TaskDetail; onRefre
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+
+  const lineOverflow = longerThanThreeLines(body);
+  useLayoutEffect(() => {
+    const el = bodyRef.current;
+    if (!el) {
+      setMeasuredOverflow(false);
+      return;
+    }
+    // Newlines already prove the preview is too short. Measuring again would fight an expanded clamp.
+    if (expanded || lineOverflow) return;
+    const measure = () => {
+      const next = el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 1;
+      setMeasuredOverflow((prev) => (prev === next ? prev : next));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [body, expanded, lineOverflow, task.task_id]);
 
   const begin = () => {
     if (unavailable || !editable) return;
@@ -135,6 +165,9 @@ export function WorkRequirement({ task, onRefresh }: { task: TaskDetail; onRefre
   };
 
   const open = expanded || editing;
+  const overflows = lineOverflow || measuredOverflow;
+  // A short requirement has nothing clamped to reveal, so edit and history stay reachable without 展开.
+  const revealed = open || !overflows;
   return (
     <section aria-labelledby="work-requirement-title" data-work-requirement="" className="min-w-0 p-4">
       <h2 id="work-requirement-title" className="text-sm font-semibold">需求</h2>
@@ -149,14 +182,14 @@ export function WorkRequirement({ task, onRefresh }: { task: TaskDetail; onRefre
       ) : body === "" ? (
         <p className="mt-2 text-sm text-muted-foreground">尚未填写需求</p>
       ) : (
-        <p data-requirement-body className={`mt-2 text-sm ${BODY}${open ? "" : " line-clamp-3"}`}>{body}</p>
+        <p ref={bodyRef} data-requirement-body className={`mt-2 text-sm ${BODY}${open ? "" : " line-clamp-3"}`}>{body}</p>
       )}
-      {!editing && (
+      {!editing && overflows && (
         <Button type="button" variant="outline" className="mt-2" aria-expanded={open} onClick={() => setExpanded((value) => !value)}>
           {open ? "收起" : "展开"}
         </Button>
       )}
-      {open && editable && !unavailable && !editing && (
+      {revealed && editable && !unavailable && !editing && (
         <Button type="button" variant="outline" className="mt-2" onClick={begin}>编辑</Button>
       )}
       {editing && (
@@ -169,7 +202,7 @@ export function WorkRequirement({ task, onRefresh }: { task: TaskDetail; onRefre
       )}
       {unavailable && <p role="status" className="mt-2 text-sm text-muted-foreground">需求编辑暂不可用</p>}
       {error && <p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
-      {open && history.length > 0 && (
+      {revealed && history.length > 0 && (
         <ol data-requirement-history className="mt-3 space-y-2">
           {history.map((version) => (
             <li key={version.version} data-version={version.version} className="rounded-md border border-border bg-card px-3 py-2">

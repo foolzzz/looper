@@ -139,12 +139,13 @@ describe("Work requirement text and versions", () => {
     expect(host.textContent).not.toContain("尚未填写需求");
     expect(host.textContent).not.toContain("规划者尚未读取");
     expect(host.querySelector("[data-requirement-body]")?.className).toContain("line-clamp-3");
-    expect(button("展开")).toBeTruthy();
-    expect(button("编辑")).toBeUndefined();
+    expect(button("展开")).toBeUndefined();
+    expect(button("编辑")).toBeTruthy();
     expect(fetches).toEqual([]);
 
     show(task({ requirement: "" }));
     expect(host.textContent).toContain("尚未填写需求");
+    expect(button("展开")).toBeUndefined();
     expect(host.querySelector("[data-requirement-body]")).toBeNull();
     expect(host.querySelector("[data-requirement-version]")).toBeNull();
 
@@ -154,6 +155,33 @@ describe("Work requirement text and versions", () => {
     show(task({ requirement: "   " }));
     expect(host.querySelector("[data-requirement-body]")?.textContent).toBe("   ");
     expect(host.textContent).not.toContain("尚未填写需求");
+    expect(button("展开")).toBeUndefined();
+  });
+
+  it("offers 展开 only when the requirement is longer than the three-line preview", () => {
+    show(task({ status: "completed", requirement: "" }));
+    expect(host.textContent).toContain("尚未填写需求");
+    expect(button("展开")).toBeUndefined();
+    expect(button("收起")).toBeUndefined();
+
+    show(task({ status: "completed", requirement: "short" }));
+    expect(button("展开")).toBeUndefined();
+    expect(host.querySelector("[data-requirement-body]")?.textContent).toBe("short");
+
+    show(task({ status: "completed", requirement: "one\ntwo\nthree" }));
+    expect(button("展开")).toBeUndefined();
+
+    show(task({
+      status: "completed",
+      requirement: "short",
+      requirement_versions: [version({ version: 1, text: "old" }), version({ version: 2, text: "short" })],
+    }));
+    expect(button("展开")).toBeUndefined();
+    expect([...host.querySelectorAll("[data-version]")].map((row) => row.getAttribute("data-version"))).toEqual(["2", "1"]);
+
+    show(task({ status: "completed", requirement: "one\ntwo\nthree\nfour" }));
+    expect(button("展开")?.getAttribute("aria-expanded")).toBe("false");
+    expect(host.querySelector("[data-requirement-body]")?.className).toContain("line-clamp-3");
   });
 
   it("shows one real version without a history list", () => {
@@ -196,14 +224,14 @@ describe("Work requirement text and versions", () => {
   it("lists many versions newest first with the original text, source, time and delivery", async () => {
     const tail = `TAIL-${"q".repeat(300)}`;
     show(task({
-      requirement: "Current body stays on the task.",
+      requirement: "Current body stays on the task.\nline two\nline three\nline four",
       requirement_versions: [
         version({ version: 1, text: "First original.", via: "created", created_at: "2026-01-01T00:00:00Z", delivered_at: null }),
         version({ version: 3, text: `Third original.\n${tail}`, via: "task_page", created_at: "2026-03-01T00:00:00Z", delivered_at: null }),
         version({ version: 2, text: "Second original.", via: "manager:web", created_at: "2026-02-01T00:00:00Z", delivered_at: "2026-02-02T03:04:05Z" }),
       ],
     }));
-    expect(host.querySelector("[data-requirement-body]")?.textContent).toBe("Current body stays on the task.");
+    expect(host.querySelector("[data-requirement-body]")?.textContent).toBe("Current body stays on the task.\nline two\nline three\nline four");
     expect(host.querySelector("[data-requirement-version]")?.textContent).toContain("版本 3");
     expect(host.querySelector("[data-requirement-version]")?.textContent).toContain("规划者尚未读取");
     expect(host.querySelector("[data-requirement-history]")).toBeNull();
@@ -232,9 +260,8 @@ describe("Work requirement text and versions", () => {
 describe("Work requirement editing", () => {
   it.each(EDITABLE)("can edit a %s task", async (status) => {
     show(task({ status }));
-    expect(button("编辑")).toBeUndefined();
+    expect(button("展开")).toBeUndefined();
     expect(host.querySelector("[data-requirement-body]")?.className).toContain("line-clamp-3");
-    await click("展开");
     const edit = button("编辑");
     expect(edit).toBeTruthy();
     expect(edit!.className).toContain("border-border");
@@ -243,7 +270,7 @@ describe("Work requirement editing", () => {
 
   it.each(READ_ONLY)("is read-only for %j", async (status) => {
     show(task({ status }));
-    await click("展开");
+    expect(button("展开")).toBeUndefined();
     expect(button("编辑")).toBeUndefined();
     expect(button("保存")).toBeUndefined();
     expect(host.querySelector("textarea")).toBeNull();

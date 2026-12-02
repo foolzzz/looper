@@ -243,7 +243,7 @@ it.each([
   ["failed", ["继续后台任务", "完成"]],
   ["stopped", ["继续后台任务", "完成"]],
   ["cancelled", ["继续后台任务", "完成"]],
-  ["completed", ["完成"]],
+  ["completed", []],
 ])("%s shows only the ordinary actions that can run", async (status, labels) => {
   await show(task(status));
   expect([...host.querySelectorAll("[data-work-actions] button")].map((el) => el.textContent)).toEqual(labels);
@@ -272,7 +272,14 @@ it("an unknown status has no control buttons and no placeholder", async () => {
   expect(host.textContent).not.toContain("此控制将在后续步骤提供");
 });
 
-it("a completed task keeps done visible and disabled", async () => {
-  await show(task("completed"));
-  expect(button("完成").disabled).toBe(true);
+it.each(["completed", "cancelled", "failed"])("terminal %s has no permanently disabled control", async (status) => {
+  await show(task(status));
+  const buttons = [...host.querySelectorAll("button")];
+  expect(buttons.some((el) => el.disabled)).toBe(false);
+  if (status === "completed") {
+    expect(buttons.map((el) => el.textContent)).toEqual([]);
+    expect(host.textContent).not.toContain("未知任务状态，控制暂不可用");
+  } else {
+    expect(buttons.map((el) => el.textContent)).toEqual(["继续后台任务", "完成"]);
+  }
 });
