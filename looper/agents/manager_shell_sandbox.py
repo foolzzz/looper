@@ -3,6 +3,12 @@
 Off by default (``chat_settings.manager_shell_sandbox_enabled``). The boundary itself is the task Manager's
 (``task_manager_sandbox.ShellSandbox``) and so is the readback (``task_manager_readback``). With it on, a launch that
 cannot be sandboxed or checked does not run: there is no fallback to an unsandboxed shell.
+
+The boundary is a precondition enforced in code (``isolation_problem``): the sandbox runs a turn only when the work
+directory is isolated, that is not inside or holding the service's own tree or the runtime root and with no ``.git``
+or ``.venv`` of its own. Inside it, what is denied is only what each runtime loads by itself as instructions or
+configuration (``task_manager_sandbox.AUTO_LOAD_TABLE``). The denies of the service checkout's parts (instruction
+files, package directories, ``.venv``, ``.git`` parts) remain as a second layer: defence in depth, not a complete list.
 """
 from __future__ import annotations
 
@@ -42,6 +48,8 @@ class RefusalReason(StrEnum):
     LAUNCH_NOT_BUILT = "launch_not_built"  # the launch's settings could not be generated
     SETTINGS_MISMATCH = "settings_mismatch"  # the running Claude Code's settings differ from what Looper asked for
     READBACK_UNANSWERED = "readback_unanswered"  # the check before the turn got no usable answer
+    RUNTIME_UNSUPPORTED = "runtime_unsupported"  # the Manager's Agent Profile runs on a runtime other than Claude Code
+    WORK_DIR_NOT_ISOLATED = "work_dir_not_isolated"  # the work directory is not an isolated one (``isolation_problem``)
 
 
 class SandboxRefused(RuntimeError):
@@ -62,6 +70,70 @@ def applies(manager_id: str, *, main_session: bool) -> bool:
     from .managers_api import DEFAULT_MANAGER_ID
 
     return chat_settings.manager_shell_sandbox_enabled() and manager_id == DEFAULT_MANAGER_ID and main_session
+
+
+class Condition(StrEnum):
+    """Which part of the isolation precondition a work directory fails."""
+
+    INSIDE_SERVICE = "inside_service"  # it is, or holds, what the running service loads or serves from disk
+    INSIDE_RUNTIME_ROOT = "inside_runtime_root"  # it is, or holds, the runtime root
+    HAS_GIT = "has_git"  # it has a ``.git`` of its own
+    HAS_VENV = "has_venv"  # it has a ``.venv`` of its own
+
+
+# Set by ``configure`` once at start: where the default Manager works and the runtime root, for the settings view.
+_configured: tuple[Path, Path] | None = None
+
+
+def configure(work_dir: Path, runtime_root: Path) -> None:
+    global _configured
+    _configured = (work_dir, runtime_root)
+
+
+def service_roots() -> tuple[str, ...]:
+    """The directory trees the running service's code, environment and served dashboard come from, as real paths:
+    the checkout above the package, the package, the interpreter's environment prefix and the static directory."""
+    from .http_server import default_static_dir
+
+    package = os.path.dirname(os.path.abspath(__import__("looper").__file__))
+    paths = (os.path.dirname(package), package, sys.prefix, str(default_static_dir()))
+    return tuple(dict.fromkeys(os.path.realpath(path) for path in paths))
+
+
+def _related(first: str, second: str) -> bool:
+    """Whether two real paths are the same or one is inside the other."""
+    return os.path.commonpath((first, second)) in (first, second)
+
+
+def isolation_problem(work_dir: Path, runtime_root: Path) -> tuple[Condition, str] | None:
+    """The first condition ``work_dir`` fails, with a sentence about it, or None when the directory is isolated: not
+    inside and not holding the service's own tree (``service_roots``) or the runtime root, and with no ``.git`` and
+    no ``.venv`` of its own. This is the sandbox's boundary: what a sandboxed command may write is then only this
+    directory, which holds nothing the service loads. Blocking."""
+    real = os.path.realpath(work_dir)
+    for root in service_roots():
+        if _related(real, root):
+            return Condition.INSIDE_SERVICE, f"工作目录与服务自己的代码、运行环境或静态文件目录重叠（{root}）"
+    if _related(real, os.path.realpath(runtime_root)):
+        return Condition.INSIDE_RUNTIME_ROOT, "工作目录与 Looper 的 runtime root 重叠"
+    for name, condition in ((".git", Condition.HAS_GIT), (".venv", Condition.HAS_VENV)):
+        if os.path.lexists(os.path.join(real, name)):
+            return condition, f"工作目录里有自己的 {name}"
+    return None
+
+
+def isolation_view() -> dict[str, Any]:
+    """The settings view's part about the precondition: ``work_dir_isolated`` (None until the server configured the
+    work directory) and, when it fails, ``work_dir_problem`` (its condition and sentence). Blocking."""
+    if _configured is None:
+        return {"work_dir_isolated": None, "work_dir_problem": None}
+    problem = isolation_problem(*_configured)
+    return {"work_dir_isolated": problem is None,
+            "work_dir_problem": None if problem is None else f"{problem[0].value}: {problem[1]}"}
+
+
+def view() -> dict[str, Any]:
+    return {**chat_settings.manager_shell_sandbox_view(), **isolation_view()}
 
 
 def unsupported(launch: Launch) -> str | None:
@@ -85,6 +157,10 @@ async def attach(launch: Launch, *, runtime_root: Path, work_dir: Path, config_f
     """``launch`` with its sandbox; ``SandboxRefused`` when one cannot be built."""
     if sys.platform != task_manager_sandbox.SUPPORTED_PLATFORM:
         raise SandboxRefused(RefusalReason.SANDBOX_UNAVAILABLE, "它目前只在 macOS 上验证过，本机不是")
+    if problem := await asyncio.to_thread(isolation_problem, work_dir, runtime_root):
+        logger.error("the Manager's shell sandbox needs an isolated work directory (%s); this turn is not run",
+                     problem[0].value)
+        raise SandboxRefused(RefusalReason.WORK_DIR_NOT_ISOLATED, f"{problem[1]}（{problem[0].value}）")
     try:
         box = await asyncio.to_thread(_build, launch, runtime_root, work_dir, config_file)
     except (OSError, ValueError) as exc:

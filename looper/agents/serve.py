@@ -41,6 +41,7 @@ from .. import ops_config
 from ..ops_config import KeeperMode, OpsConfig
 from ..db import connection
 from .control_plane import ControlPlaneLease, EXIT_LOCK_LOST, LockHeld
+from . import manager_shell_sandbox
 from .broadcast import Broadcaster
 from .bus import MessageBus
 from .channels.allowlist import SenderAllowlist, allowlist_from_config, start_problem
@@ -1034,6 +1035,7 @@ async def _run_agent_system_watched(
         # --- Agent Tiers ---
 
         with startup.measure("agent_tiers"):
+            manager_shell_sandbox.configure(work_dir, runtime_root)
             manager_config = ManagerConfig(
                 claude_bin=claude_bin,
                 work_dir=work_dir,

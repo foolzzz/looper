@@ -456,8 +456,44 @@ class ShellSandbox:
         return _content(self.pins())
 
 
-# Files at the root of the working directory that a later Claude Code start loads as project instructions.
-INSTRUCTION_FILES: tuple[str, ...] = ("CLAUDE.md", "AGENTS.md", "CLAUDE.local.md")
+@dataclass(frozen=True)
+class AutoLoad:
+    """What one runtime loads by itself from a project directory when it starts there: instruction files (``files``)
+    and configuration directories (``directories``, everything below them). ``nested``: it also loads them from
+    subdirectories of the project, not only from its root."""
+
+    runtime: str
+    files: tuple[str, ...]
+    directories: tuple[str, ...]
+    nested: bool
+
+
+# The one closed table of what a sandboxed Manager's work directory must not let a command write: names a runtime
+# loads automatically (as instructions, hooks or MCP servers) the next time it starts in the directory. Everything
+# else in the isolated work directory stays writable. One row per runtime adapter in ``looper/agents/runtimes``; the
+# names are those the adapters and their CLIs document (``runtimes/instructions.py``, ``grok.INSTRUCTION_NAMES``,
+# ``cursor_agent.INSTRUCTION_NAMES``, Codex's ``AGENTS.override.md``-then-``AGENTS.md`` order). Rows for ``acp``,
+# ``pi``, ``dsh`` and ``coco`` follow the common ``AGENTS.md`` / ``CLAUDE.md`` convention and are not verified
+# against a CLI.
+AUTO_LOAD_TABLE: tuple[AutoLoad, ...] = (
+    AutoLoad("claude-code", ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json"), (".claude",), True),
+    AutoLoad("codex", ("AGENTS.override.md", "AGENTS.md", "CLAUDE.md"), (".codex",), True),
+    AutoLoad("omp", ("AGENTS.md", "CLAUDE.md", ".mcp.json"), (".omp",), True),
+    AutoLoad("grok", ("Agents.md", "Claude.md", "CLAUDE.md", "CLAUDE.local.md", "AGENT.md", "AGENTS.md", ".mcp.json"),
+             (".grok",), True),
+    AutoLoad("cursor-agent", ("AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", ".mcp.json"), (".cursor",), True),
+    AutoLoad("pi", ("AGENTS.md", "CLAUDE.md"), (".pi",), True),
+    AutoLoad("dsh", ("AGENTS.md", "CLAUDE.md", ".mcp.json"), (".dsh",), True),
+    AutoLoad("coco", ("AGENTS.md", "CLAUDE.md"), (".coco",), True),
+    AutoLoad("acp", ("AGENTS.md", "CLAUDE.md"), (), True),
+)
+# Names derived from the table, in table order without repeats.
+INSTRUCTION_FILES: tuple[str, ...] = tuple(dict.fromkeys(name for row in AUTO_LOAD_TABLE for name in row.files))
+AUTO_LOAD_DIRECTORIES: tuple[str, ...] = tuple(dict.fromkeys(name for row in AUTO_LOAD_TABLE for name in row.directories))
+NESTED_FILES: tuple[str, ...] = tuple(dict.fromkeys(
+    name for row in AUTO_LOAD_TABLE if row.nested for name in row.files))
+NESTED_DIRECTORIES: tuple[str, ...] = tuple(dict.fromkeys(
+    name for row in AUTO_LOAD_TABLE if row.nested for name in row.directories))
 
 
 def installation_paths() -> tuple[str, ...]:
@@ -494,7 +530,10 @@ def shell_sandbox(work_dir: Path, *, environments: Sequence[Mapping[str, str]], 
                             for spelling in (os.path.abspath(os.path.expanduser(custom)),
                                              os.path.realpath(os.path.expanduser(custom))))
     startup = [f"{home}/{name}" for home in homes for name in SHELL_STARTUP_FILES]
-    instructions = [f"{directory}/{name}" for directory in work for name in INSTRUCTION_FILES]
+    instructions = [f"{directory}/{name}" for directory in work for name in (*INSTRUCTION_FILES, *AUTO_LOAD_DIRECTORIES)]
+    # The same names in subdirectories (a glob: ``**`` also matches none), for the commands' ``denyWrite`` and the
+    # Edit/Write rules alike.
+    nested = [f"{directory}/**/{name}" for directory in work for name in (*NESTED_FILES, *NESTED_DIRECTORIES)]
     code = tuple(dict.fromkeys(installation_paths() if installation is None else installation))
     if installation is None:
         checkout = os.path.dirname(os.path.dirname(os.path.abspath(__import__("looper").__file__)))
@@ -504,11 +543,13 @@ def shell_sandbox(work_dir: Path, *, environments: Sequence[Mapping[str, str]], 
     shared = [path for environment in environments for path in shared_write_roots(environment)]
     settings_dirs = [*(f"{home}/.claude" for home in homes), *configs]
     write_deny = tuple(dict.fromkeys((
-        *(f"{directory}/.claude" for directory in work), *startup, *instructions, *code, *git, *shared,
+        *(f"{directory}/.claude" for directory in work), *startup, *instructions, *nested, *code, *git, *shared,
         *(f"{directory}/{name}" for directory in settings_dirs for name in ("settings.json", "settings.local.json")),
         *read_deny)))
     edit_patterns = (
         *(f"/{directory}/{pattern}" for directory in work for pattern in (".claude/**", "**/.claude/**")),
+        *(f"/{pattern}" for pattern in nested),
+        *(f"/{pattern}/**" for pattern in nested),
         *(f"/{path}" for path in startup),
         *(f"/{directory}/settings*.json" for directory in settings_dirs))
     deny_rules = tuple(dict.fromkeys((

@@ -2073,7 +2073,9 @@ class ManagerAgent:
             launch, agent_id=self.agent_id, task_id=None, reuse=True, cwd=self._session_work_dir()))
         if manager_shell_sandbox.applies(self.agent_id, main_session=self._session_now().key == MAIN_SESSION):
             if problem := manager_shell_sandbox.unsupported(launch):
-                raise ProfileUnavailable(problem, agent_settings.profile_source)
+                refusal = manager_shell_sandbox.SandboxRefused(
+                    manager_shell_sandbox.RefusalReason.RUNTIME_UNSUPPORTED, problem)
+                raise TurnFailed(refusal.reply, refusal.error)
             try:
                 launch = await token.step("shell_sandbox", manager_shell_sandbox.attach(
                     launch, runtime_root=self._runtime_root, work_dir=self._session_work_dir(),

@@ -1,11 +1,15 @@
 """Operator-only switch of the default Manager's optional shell sandbox, and the domains its shell may reach."""
 
-from .. import chat_settings
+import asyncio
+
+from .. import chat_settings, manager_shell_sandbox
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _BOOL, _STR, _array, _object
 from ..ops import ErrorCode, OpError
 
-VIEW = _object({"enabled": _BOOL, "allowed_domains": _array(_STR)}, closed=True)
+VIEW = _object({"enabled": _BOOL, "allowed_domains": _array(_STR),
+                "work_dir_isolated": {"type": ["boolean", "null"]}, "work_dir_problem": {"type": ["string", "null"]}},
+               closed=True)
 RESULTS = {}
 OPERATIONS = (
     Operation("manager_shell_sandbox.get", "POST", "/api/v1/manager_shell_sandbox/get",
@@ -47,5 +51,6 @@ async def impact(server, operation, arguments, principal, headers):
 
 async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "manager_shell_sandbox.get":
-        return chat_settings.manager_shell_sandbox_view()
-    return await chat_settings.update_manager_shell_sandbox(_changes(arguments))
+        return await asyncio.to_thread(manager_shell_sandbox.view)
+    await chat_settings.update_manager_shell_sandbox(_changes(arguments))
+    return await asyncio.to_thread(manager_shell_sandbox.view)
