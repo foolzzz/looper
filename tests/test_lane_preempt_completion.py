@@ -102,6 +102,94 @@ def test_a_live_child_of_a_recorded_agent_is_a_leftover(tmp_path):
             record.unlink()
 
 
+def _recorded_parent(tmp_path, child_seconds: float):
+    """A recorded agent whose child sleeps ``child_seconds`` and is reaped: (agent, child pid, runtime root)."""
+    parent = subprocess.Popen(
+        [sys.executable, '-c',
+         'import subprocess, sys, time\n'
+         f'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep({child_seconds})"])\n'
+         'print(child.pid, flush=True)\n'
+         'child.wait()\n'
+         'time.sleep(60)\n'],
+        stdout=subprocess.PIPE, text=True)
+    assert parent.stdout is not None
+    child_pid = int(parent.stdout.readline())
+    runtime = tmp_path / 'runtime'
+    record = runtime / '.local' / 'agent-processes' / f'{parent.pid}.json'
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({'pid': parent.pid, 'started': 'x', 'server_pid': 1,
+                                  'server_started': 'x'}), encoding='utf-8')
+    return parent, child_pid, runtime
+
+
+def _end(parent, child_pid):
+    try:
+        os.kill(child_pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    parent.kill()
+    parent.wait(timeout=5)
+
+
+def test_a_child_that_ends_within_the_settle_window_is_not_left(tmp_path, monkeypatch):
+    monkeypatch.setenv('COLUMNS', '80')  # procps would cut each line there; the command line must stay whole
+    parent, child_pid, runtime = _recorded_parent(tmp_path, 1.0)
+    try:
+        appeared, left, detail = e.settle_leftovers(runtime, set(), {parent.pid}, seconds=20)
+        assert appeared == {child_pid}
+        assert left == set()
+        [child] = detail
+        assert child['pid'] == child_pid and child['ppid'] == parent.pid and child['agent'] == parent.pid
+        assert child['agent_at_baseline'] is True and child['still_running'] is False
+        assert 'time.sleep(1.0)' in child['command'] and child['started']
+    finally:
+        _end(parent, child_pid)
+
+
+def test_a_child_still_running_after_the_settle_window_is_left_and_described(tmp_path):
+    parent, child_pid, runtime = _recorded_parent(tmp_path, 60)
+    try:
+        baseline = {parent.pid}
+        appeared, left, detail = e.settle_leftovers(runtime, set(), baseline, seconds=0.5)
+        assert appeared == left == {child_pid}
+        [child] = detail
+        assert child['ppid'] == parent.pid and child['pgid'] and child['still_running'] is True
+        assert child['agent'] == parent.pid and child['agent_at_baseline'] is True
+        assert e.settle_leftovers(runtime, {child_pid}, baseline, seconds=0.5)[:2] == (set(), set())
+        assert e.no_leftover_turn_children(window(leftover_children=len(left)))
+    finally:
+        _end(parent, child_pid)
+
+
+def test_an_agent_recorded_after_the_baseline_did_not_run_the_turn(tmp_path):
+    """The resident that replaced one ended with its whole tree: its CLI and MCP server are described, not left."""
+    parent, child_pid, runtime = _recorded_parent(tmp_path, 60)
+    try:
+        ended_resident = {os.getpid()}  # recorded at the baseline, gone since
+        appeared, left, detail = e.settle_leftovers(runtime, set(), ended_resident, seconds=0.5)
+        assert appeared == {child_pid} and left == set()
+        [child] = detail
+        assert child['agent'] == parent.pid and child['agent_at_baseline'] is False
+        assert child['still_running'] is True
+        # With no agent recorded at the baseline there is nothing to tell them apart by: every tree counts.
+        assert e.settle_leftovers(runtime, set(), set(), seconds=0.5)[1] == {child_pid}
+    finally:
+        _end(parent, child_pid)
+
+
+def test_the_baseline_names_the_resident_tree(tmp_path, monkeypatch):
+    monkeypatch.setenv('COLUMNS', '80')
+    parent, child_pid, runtime = _recorded_parent(tmp_path, 60)
+    try:
+        agents, children, detail = e.turn_baseline(runtime)
+        assert agents == {parent.pid} and children == {child_pid}
+        [child] = detail
+        assert child['pid'] == child_pid and child['agent'] == parent.pid and 'time.sleep(60)' in child['command']
+        assert e.settle_leftovers(runtime, children, agents, seconds=0.5)[:2] == (set(), set())
+    finally:
+        _end(parent, child_pid)
+
+
 def _run(tmp_path, monkeypatch, *, lanes: bool):
     monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(tmp_path / 'claude'))
     spec = importlib.util.spec_from_file_location('lark_cli_stand_in', e.lark.HERE / 'tests/lark_cli_stand_in.py')
@@ -135,6 +223,8 @@ def test_lanes_on_answers_before_the_completion_turn(tmp_path, monkeypatch):
     assert measured['notice_count'] == 1
     assert measured['stopped_note_count'] == 1
     assert measured['leftover_children'] == 0
+    assert measured['leftover_children_found'] == 0 and measured['leftover_detail'] == []
+    assert all(child.get('agent') for child in measured['baseline_children'])
     assert measured['tool_effect_counts'].get('looper_tasks get') == 1
     assert all(count == 1 for count in measured['tool_effect_counts'].values())
     print(json.dumps(measured))

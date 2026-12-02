@@ -2026,6 +2026,16 @@ an outcome (`pass`, `fail`, or `inconclusive`) and the window (`turn_start`,
 `question_received`, `turn_end`). The wait does not depend on the completion reply's
 wording. A retried rep records both windows.
 
+Leftover child processes are the pids of recorded agent trees that were not there
+when the completion turn was running, still running 5 seconds later (a child that
+ends meanwhile was still exiting), in the tree of an agent recorded at that time.
+When the runtime cannot isolate the preempted turn's children it ends the whole
+resident, and the next turn starts a new one: that agent did not run the turn, so
+its CLI and MCP server are described but not counted. `baseline_children` and
+`leftover_detail` give each pid's parent, group, start time, command (home as `~`),
+its agent, and for a found child whether its agent was recorded at the baseline and
+whether it was still running; `leftover_children_found` counts every found child.
+
 Fake, lanes on (the question is answered inside the 12 second hold; no charge):
 
 ```bash
