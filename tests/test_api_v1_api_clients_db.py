@@ -17,7 +17,7 @@ from looper.agents.ops.service import Platform
 from looper.db import api_clients
 from tests.db_support import DSN, run_db
 from tests.test_api_v1_auth import _bearer, _send, _serving
-from tests.test_operator_auth import TOKEN
+from tests.test_operator_auth import TOKEN, link_session
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -70,11 +70,11 @@ async def _api(tmp_path, *, identity="token"):
         server._client_ops = ClientOps(Platform(bus=MessageBus(runtime_root=tmp_path),
                                                task_router=server._task_router, runtime_root=tmp_path))
         headers = _bearer(TOKEN)
-        if identity == "cookie":
-            headers = {"Cookie": f"{operator_auth.cookie_name(server._port)}={TOKEN}"}
+        if identity == "link":
+            headers = link_session(server)
         elif identity == "session":
             record = operator_auth.load_password(tmp_path)
-            session = server._sessions.create(record.user, record.hash)
+            session = server._sessions.create(record.hash)
             headers = {"Cookie": f"{server._session_cookie_name()}={session}"}
 
         async def call(action, body=None):
@@ -88,7 +88,7 @@ async def _api(tmp_path, *, identity="token"):
         yield server, call
 
 
-@pytest.mark.parametrize("identity", ["token", "cookie", "session"])
+@pytest.mark.parametrize("identity", ["token", "link", "session"])
 def test_operator_create_list_and_revoke_with_one_time_secret(tmp_path, monkeypatch, identity):
     async def run(pool):
         async with _api(tmp_path, identity=identity) as (server, call):

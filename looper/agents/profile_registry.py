@@ -527,6 +527,10 @@ def _fields(data: Any, allowed: Iterable[str]) -> dict[str, Any]:
     return data
 
 
+# The label a new or renamed Agent Profile's name is checked under; the early check in a confirmation turn uses it too.
+PROFILE_NAME_LABEL = "profile"
+
+
 def entry_name(raw: Any, what: str) -> str:
     """A name: trimmed, 1 to ``NAME_MAX_CHARS`` characters, no control characters, not starting with ``-``."""
     name = raw.strip() if isinstance(raw, str) else ""
@@ -1972,7 +1976,7 @@ async def create_profile(data: Any, *, manager_id: str | None = None) -> dict[st
     from ..db.connection import transaction
 
     data = _fields(data, _PROFILE_FIELDS)
-    fields = {"name": entry_name(data.get("name"), "profile"), "runtime_id": data.get("runtime_id"),
+    fields = {"name": entry_name(data.get("name"), PROFILE_NAME_LABEL), "runtime_id": data.get("runtime_id"),
               "model_id": data.get("model_id"),
               "effort": _effort(data.get("effort")),
               "web_search": data.get("web_search", True),
@@ -2030,7 +2034,7 @@ async def update_profile(profile_id: str, data: Any, *, manager_id: str | None =
     _not_builtin(row, "profile")
     fields: dict[str, Any] = {}
     if "name" in data:
-        fields["name"] = entry_name(data["name"], "profile")
+        fields["name"] = entry_name(data["name"], PROFILE_NAME_LABEL)
     if "effort" in data:
         fields["effort"] = _effort(data["effort"])
     if "agent_teams" in data:

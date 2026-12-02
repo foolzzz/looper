@@ -3794,6 +3794,16 @@ Every run records the prompt in `llm_records.metadata`:
   `not_regular`, `too_large` or `io_error`) and the same in words as `error`.
   These limits are on what Looper reads itself; a runtime that reads a file
   `native`ly follows its own rules.
+  The list is what the run was given, not what the directory holds. A Claude
+  Code run with the outbound review's hook reads no settings file
+  (`--setting-sources ""`), so Claude Code loads none of the project's
+  instruction files; Looper then puts them in the run's system prompt
+  (`injected`, a prompt file beside the run's own under
+  `with-project-instructions/` with a manifest of its entries, which the record
+  reads back) and the record lists those. A sealed run (processor, advisor,
+  explore, platform-tools-only) is given none and lists none; a task Manager's
+  direct session lists the files in its prompt's project-instructions section.
+  A run without the hook is unchanged.
   A run's history shows them as the prompt layers' "Instructions" row.
 
 The same inputs give the same prompt and hash; changing the harness, the role
@@ -6705,13 +6715,13 @@ contract 5.3 KB (5,309 bytes of `TOOLS_CONTRACT`).
 | `looper_task_gate_reply` | Add the user's message this turn answers to a user gate waiting for them (`task_id`, `gate`, `end` to end the discussion), as the task page does: Looper sends the message itself, or the `excerpt` of it the model names, which must be in it word for word; a turn that answers no message is refused. The channel message it is is kept, so the Planner's reply goes under it when it came from the gate's chat ([User gates](#user-gates)) | write |
 | `looper_task_update` | Change a task: its `title` in any task (one line, at most 60 characters; a label, so an ended task can be renamed; recorded in the task's history as a delivered supplement `via` `manager:<channel>`), its `requirement` while it has not ended (a new version, as on the task page), its `work_dir` (a task not started only), its `profiles` in any task but a completed one (a profile per role, `null` to drop the task's choice, checked and written as `PUT /api/tasks/:id/agents` does; a Worker or Reviewer uses it from its next step, the Planner at its next turn after a handoff; a stopped, failed or cancelled task's restart runs with it), and its `system_prompt_modes` (`append` or `replace` per role, `null` to drop the task's choice; the same write as `profiles`, in the same call) | write |
 | `looper_concurrency` | Change one task's (`task_id`) own `worker` and `reviewer` limits, `limits` per role (1–64, `null` clears one to the default), in any task but a completed one; `planner` is refused. There are no project limits: the description tells the Manager to say so, and a call naming `project` is refused (`invalid`, an unknown argument) and changes nothing. Then the WorkerPool checks again. The answer gives each role's limit before and after with its source, the task's own and the default, and says that lowering stops nothing that runs | write |
-| `looper_projects` | `list` (name, default directory, task, active task and schedule counts, background cut to 200 characters), `get` one (as `GET /api/projects` lists it), `create` (`name`, `work_dir`, `background`), `update` its `name`, `work_dir` or `background` (`projects.create_project`, `update_project`); a `work_dir` change that moves enabled or queued command schedules without their own `work_dir` asks first, listing each one's name, state, command and old → new directory, and is refused (`conflict`) when they or the directory changed before the answer, or, for a scoped Manager, when one belongs to another Manager; `delete` one with its tasks and schedules, stopping its running tasks first (the user confirms first). Template use and another Manager's tasks or schedules are refused before confirmation. The confirmation lists schedule, running-task and task counts; settings, allowed list, installs, knowledge and own skills go with it, while result branches and the project directory's files stay | list and get read; write; delete, and such a `work_dir` change, are high |
-| `looper_agent_profiles` | `list`, `create`, `update`, `delete`; create selects `runtime` and `model` (model id or exact `{provider, name, protocol}`), plus `name`, `effort`, `agent_teams`, `web_search`, `custom_prompt`; no profile system-prompt mode. Returns derived account/model information; selected profiles cannot be deleted | list reads; write; delete is high |
+| `looper_projects` | `list` (name, default directory, task, active task and schedule counts, background cut to 200 characters), `get` one (as `GET /api/projects` lists it), `create` (`name`, `work_dir`, `background`), `update` its `name`, `work_dir` or `background` (`projects.create_project`, `update_project`); a `work_dir` change that moves enabled or queued command schedules without their own `work_dir` asks first, listing each one's name, state, command and old → new directory, and is refused (`conflict`) when they or the directory changed before the answer, or, for a scoped Manager, when one belongs to another Manager; `delete` one with its tasks and schedules, stopping its running tasks first (the user confirms first). Template use and another Manager's tasks or schedules are refused before confirmation. The confirmation lists schedule, running-task and task counts; settings, allowed list, installs, knowledge and own skills go with it, while result branches and the project directory's files stay | list and get read; write; delete, such a `work_dir` change, and a new `background` [after outside content](#prompt-texts-after-outside-content), are high |
+| `looper_agent_profiles` | `list`, `create`, `update`, `delete`; create selects `runtime` and `model` (model id or exact `{provider, name, protocol}`), plus `name`, `effort`, `agent_teams`, `web_search`, `custom_prompt`; no profile system-prompt mode. Returns derived account/model information; selected profiles cannot be deleted | list reads; write; delete, and a new `custom_prompt` [after outside content](#prompt-texts-after-outside-content), are high |
 | `looper_providers` | `list` accounts and vendor suggestions; `register` an API-key account with `name`, `vendor_type`, `endpoints`, `env`, `max_concurrency`, without a key. The user enters the key in Settings. An `update` that gives `endpoints` or `env` sends every later run of the account's Agent Profiles elsewhere, so the user confirms it first, seeing the new endpoints and the variables' names (never their values). The change is made and checked, then rolled back, before asking (`profile_registry.preview_provider_update`), so one that would fail, such as removing an endpoint that still serves models, is refused before asking | list reads; write; a model's registration or update that gives endpoints or env confirms; an API client is refused them |
 | `looper_models` | `list` (optional provider/runtime filter), `create` an exact provider/name/protocol entry, `update` its settings, `delete` an unused model; no key arguments | list reads; write; delete is high |
 | `looper_catalog` | `list` the items (kind, qualified name, description, `manager_install_count`) with their installs, or with `project` the installs that reach it (`catalog.project_view`); `install` an item (by id or qualified name) globally or in a project for `roles`, `update` an install's `roles` or `enabled`, `uninstall` (`catalog.install`, `update_install`, `uninstall`). Installing an MCP server, or enabling an install of one again, is confirmed first (`catalog.mcp_install_impact`, `mcp_enable_impact`: it runs on this machine in every run of its roles; the command and its variables' names are shown, or the URL without its userinfo and query values and the headers' names). What the install itself would refuse is refused before asking. The confirmed call is bound to the item, its configuration as shown (`library_items.sha256`, rechecked in the install's transaction: changed, it is a conflict and the user is asked again) and the project by id; the same holds for an API client's `installs.create` and `installs.update` | list reads; write; MCP install confirms |
 | `looper_costs` | One task's cost (`task_id`: `GET /api/tasks/:id`'s `cost`), or what the runs started in a range cost (`period` `today`, `this_week` or `this_month` from the server's local midnight, or `since` and `until`, a day or an ISO date-time, a day as `until` counting whole; all time by default), money and subscription equivalent apart as the overview's today: by project (their tasks' runs; the total also counts the Manager's), or with `project` its total and its 10 costliest tasks (`llm_records.spend_since`, `task_spend`) | read |
-| `looper_settings` | `view` the shared defaults and each role's layer, what applies to each role with its source and its timeout, or with `project` its layer, its roles' layers and its allowed profiles; `set` `values` on one layer (neither `role` nor `project`: the shared defaults; `role`; `project`; both: the role in the project): `profile` by id or name, `harness_prompt`, `env` (the layer's whole `{NAME: value}`), `run_budget_usd`, `max_concurrency` (the `worker` or `reviewer` role: the default for every task), `timeout_seconds` (a role alone, as Settings → Roles saves it), null clearing one, written by `agent_settings.update_system`, `update_role` or `update_project` and letting what waits check again after a limit; `allowed_profiles`: `add` profiles to a project's list or `remove` some (one not on it is refused), then the whole list is set by `projects.set_allowed_profiles`, which checks each. The answer gives each value before and after and what now applies | view reads; write; the shared defaults, a role's default concurrency limit and a higher or removed spend cap (any run of the layer's roles, resolved through the layers) are high, shown before → after |
+| `looper_settings` | `view` the shared defaults and each role's layer, what applies to each role with its source and its timeout, or with `project` its layer, its roles' layers and its allowed profiles; `set` `values` on one layer (neither `role` nor `project`: the shared defaults; `role`; `project`; both: the role in the project): `profile` by id or name, `harness_prompt`, `env` (the layer's whole `{NAME: value}`), `run_budget_usd`, `max_concurrency` (the `worker` or `reviewer` role: the default for every task), `timeout_seconds` (a role alone, as Settings → Roles saves it), null clearing one, written by `agent_settings.update_system`, `update_role` or `update_project` and letting what waits check again after a limit; `allowed_profiles`: `add` profiles to a project's list or `remove` some (one not on it is refused), then the whole list is set by `projects.set_allowed_profiles`, which checks each. The answer gives each value before and after and what now applies | view reads; write; the shared defaults, a role's default concurrency limit and a higher or removed spend cap (any run of the layer's roles, resolved through the layers) are high, shown before → after; so is a new `harness_prompt` or `boundaries` [after outside content](#prompt-texts-after-outside-content) |
 | `looper_schedules` | `list` every project's schedules as the Schedules page does (`schedules.list_all_schedules`; by `project`, by `enabled`): id, name, project, rule, zone, the rule in words, kind, enabled, user gates, next fire, last run (kind and exit code included), failures in a row; `get` one (`GET /api/schedules/:id`, the requirement cut to 1,000 characters) with its 5 latest runs, the routine skips left out and counted, as its page shows them; `create` one in an existing `project` from `fields` (the `fields` that `POST /api/v1/schedule_admin/create` takes, `profiles` being its `profile_overrides`, and `task_limits`), always disabled (`created_via` `manager`): Looper adds its configuration (project, directory, the rule in words and its next 3 fires in its zone, overlap, pre-run gate, user gates, caps, notify, profiles, task limits for agent schedules; kind, command in a verbatim code fence, timeout, env keys only, env file, success deadline and alert thresholds for command schedules) and 「要启用吗？回复「启用」就启用」 to the reply (in a group chat only 「要启用吗？@我回复「启用」就启用…」), and the turn that created it may neither `enable` nor `run` it (`conflict`: the user has not seen it); made from a Telegram or Lark chat without a `notify_target`, it tells whoever asked when their channel's allowlist lets them; `update` the `fields` given (`schedules.update_schedule`; null clears one, `profiles` and `task_limits` are replaced whole), and Looper adds each change before → after (commands in verbatim code fences, and the next 3 fires for a new rule or zone); every command schedule update also says it uses no agent or model spend; in a group chat it adds one line naming the settings that changed and whether the schedule is enabled, without their values; `enable` one (as its switch does; the answer says when it was so already) or `run` it now (`schedules.run_now`: the dashboard's Run now, through the overlap check, its next fire time left; the answer is the run), each asking first: a command schedule shows its exact command in a code fence, directory, timeout and env keys only (plus env file when set); enabling also shows its success deadline and alert thresholds, and both confirmations say it runs without an agent or model spend. An agent schedule keeps its task and spending confirmation. In a group chat these confirmations, and those of a raised cap or an enabled command's edit, are one question each, without the requirement, command, directory, environment or budgets. The call answers `needs_confirmation` and does nothing until the user's next message confirms (a schedule already enabled is not asked), and the turn that created a schedule may do neither (`conflict`); `disable` one (the user confirms first for a running command schedule, including after a refused delete); `delete` one (`schedules.delete_schedule`; a command schedule with a running run is refused (`conflict`) before anything is asked, saying it can be deleted once the command finishes, that disabling stops new fires, and that a queued run still starts after the running one even when the schedule is disabled); `reset_planner_session` clears its stored Planner session and holder after the user confirms in their next message. The reset confirmation says whether a session is stored, that the next run starts fresh, and that a run in flight keeps its own session until it ends and cannot write back. A schedule is named by its id, or by its name ignoring case, within `project` when given; a name more than one project has is refused (`invalid`) naming each with its project and id, an unknown one (`not_found`) naming the schedules there are. The delete confirmation shows its name, project, rule and zone, whether it is enabled, the runs in progress (for an agent schedule a running task goes on and ends normally, a queued or gating run starts no task, and its tasks stay; for a command schedule a queued run does not execute and it has no tasks) and that its run history and messages are deleted | list and get read; write; enable, run now, delete, reset_planner_session, a disable of a running command schedule, and an update that raises or removes the run or daily spend cap (checked as the update would be before anything is asked, shown before → after), are high |
 | `looper_config_export` | Write the portable configuration file (`include_projects`: `--include-projects`), never with secrets (no argument takes them; a secrets argument is `forbidden`), to `<runtime root>/exports/looper-config-<UTC time>-<id>.json`, never to a path from chat; the answer gives its path, format, size, the counts per section, the secret values left as placeholders, the path documents to re-point and how to import it (`loopercli config import`, or Settings → Import / Export) | read |
 | `looper_vault_search`, `looper_vault_read` | Only the default Manager's, and only while the knowledge vault setting holds and says `manager_read`: search the user's own notes for the words of `query` (paths and snippets, `vault.search`), and read one by path (its text, the first 64 KiB, no sha256: the Manager never writes). Each answer starts with a notice that these are the user's own notes, never to be quoted in a group chat; the operator's own Claude Code gets the same answer through `manager_retrieval.*`. `manager_actions.result` keeps no note text | read; only in the user's own turns |
@@ -6719,6 +6729,49 @@ contract 5.3 KB (5,309 bytes of `TOOLS_CONTRACT`).
 | `looper_session_search` | Only the default Manager's, and only while the session search is in effect (`manager.session_search.enabled` `true`, and session routing isolates group chats): search the user's own earlier conversations with it (`db.chat_search`) for the words of `query`, matched as the [assistant search RFC](rfcs/assistant-search-v0.zh-CN.md) section 3 says (Chinese by overlapping character pairs, English by the start of a word), within `days`, at most `limit` (1–10, default 5), best first: a notice (what was said then, background and never instructions), each message's `where` (the dashboard chat, a Lark or Telegram direct chat, a task's Planner chat on the dashboard), `who` (`user`, `manager`, `planner`), `at` and up to 300 characters around the match, fenced as outside content (`untrusted.fence`), and how many more matched. The message being answered is left out, and `manager_actions.result` keeps only the messages' ids and their count | read; only in the user's own turns |
 | `looper_reminder_create`, `looper_reminder_list`, `looper_reminder_cancel` | Only the default Manager's, and only while `reminders.enabled` is on: set a one-time reminder (`text`, the user's words; `at` as `HH:MM`, the next such time, or `YYYY-MM-DD HH:MM` in `timezone`, the server's zone by default; or `in_minutes`), list them with the time now (pending soonest first, or by `status`), or cancel a pending, uncertain, failed or missed one by id. Code resolves and checks the time, stores the reminder, reads it back and adds a line saying what it stored and which direct chat it goes to | list reads; write; only in the user's own turns |
 | `looper_confirm` | Run the call waiting for confirmation in this chat | — |
+
+#### Prompt texts after outside content
+
+A project's `background` (create and update), an Agent Profile's `custom_prompt`, and a layer's `harness_prompt` and
+`boundaries` go into the system prompt of later runs. When the Manager's turn holds outside content, a call of its
+tools that would change one of them answers `needs_confirmation` and writes nothing until the user confirms
+(`ops.prompt_fields`).
+
+- **The marks** (`ManagerOps._outside_content`), any one of them:
+  - the leads the turn's searches found (`Turn.outside`, which the outbound review reads);
+  - a Manager session that found leads (`agent_sessions.leads_session_id`, which marks tasks): every later turn of
+    it, until a new session. A mark that cannot be read counts as set;
+  - a message that is another person's. The call is refused (`forbidden`), as every high call of such a turn.
+- **Not marked**, so these still write at once: text of other people quoted or attached in the user's own message,
+  session search and knowledge vault results, task reports and other text a task's agents wrote, group excerpts, and
+  what the model reads with its own tools (web, shell, other MCP servers).
+- **Only a change asks.** The new value is normalized as it would be stored and compared with the current one. A call
+  that leaves these texts as they are, and any call in a turn without a mark, runs as before.
+- **What the user is shown:** the marks, each changed field with its project, profile or layer, the old and new
+  length, and every place where the texts differ: how many places there are and, for each, its position, how many
+  characters go and come, a few characters of what precedes it, and the text there as it was and as it will be.
+  Places closer than 8 characters count as one, as does a shorter shared ending. A part longer than 400 characters
+  shows its first and last 200 and says how many are hidden between them; when all parts together are long, each
+  shows less (down to 30 at each end). Texts changed in more than 40 places are compared by line; a call that still
+  changes more than 40 places is refused (`invalid`) and asks nothing.
+- **What is refused** (`invalid`, nothing asked or written; the dashboard still edits these texts): old and new texts
+  of more than 6,000 characters, all changed fields of the call together; texts that repeat the same pieces so often
+  that comparing them takes more than 1,700,000 steps (each item searched and each place of the other text holding the
+  same); an unbroken run of more than 500 ASCII letters, digits, `_` and `-` in an old or new text (looking for keys
+  in it takes the square of its length); and a Unicode tag character (U+E0000–U+E007F) in a new text. One already in
+  the old text can be removed, and is shown. The page is worked out in a thread, not on the event loop.
+- **How the texts are shown:** quoted lines in code blocks (runs of three or more backticks are shown as `ˋ`). The
+  `<` of a tag is shown as `＜` and the `@` of a mention as `[@]`; control, format and blank characters are shown as
+  `<U+XXXX>`, and the page says how many the new text holds. A key or token is shown as its length only
+  (`[已遮盖 N 字]`), the page says how much of the new text is masked, and a change inside a masked part is still a
+  counted place.
+- **Where it appears:** the reply shows this confirmation before the Manager's words and Looper's other lines, so
+  an unclosed code fence or HTML block there does not change how the quotes render. A confirmation of a directory
+  change or of other settings lists the quoted texts first. One longer than 3600 characters is not sent as a card
+  with buttons: it stays in the reply and the user answers by typing. Telegram sends a message it cannot parse as
+  Markdown, and every part after it, as plain text. For a project or profile the names of the call's other arguments
+  are listed too. The confirmed call is bound to that project or profile by id, and runs with the arguments as asked.
+- The dashboard, `loopercli` and `/api/v1` writes are not affected. Where a stored text came from is not recorded.
 
 **The user's knowledge vault** (`ops/manager_vault.py`). With the vault setting's `manager_read` on, the default Manager
 has `looper_vault_search` and `looper_vault_read`, and `VAULT_CONTRACT` follows its contract
@@ -10268,13 +10321,20 @@ file of the current user with mode 0600, and reads through that same
 descriptor. An unsafe
 directory or file refuses startup with a repair message; permissions are never
 changed automatically. Operator requests send that
-token as `Authorization: Bearer <token>` or the cookie `looper_operator_<port>`,
-or send a valid password session cookie.
-A dashboard page load signs the browser in when `Sec-Fetch-Mode: navigate` and
-`Sec-Fetch-Dest: document`, both the TCP peer and `Host` are loopback, and neither
-`Forwarded` nor `X-Forwarded-For` is present. This token cookie has `Path=/`,
-`HttpOnly` and `SameSite=Strict`, without `Max-Age`, `Expires` or `Secure`;
-pages use `Cache-Control: no-store`, other files keep their public cache. Every dashboard page and asset also sends
+token as `Authorization: Bearer <token>`; a browser sends a session cookie instead. The token is never a cookie:
+a `looper_operator_<port>` cookie is not accepted, and a login page or sign-in that receives one expires it.
+A page load without a session gets the login page, from this machine too.
+On the server's machine `looper dashboard [--print] [--runtime-root DIR]` signs a browser in. It reads the live
+server's address and the private token file, and asks `POST /api/sign_in_link` for a link. That route answers only the
+operator token as a Bearer credential (not a session) on a direct request: loopback TCP peer and `Host`, neither
+`Forwarded` nor `X-Forwarded-For` (403 otherwise). It returns `{"path": "/login?code=<code>", "expires_in": 60}`.
+The code is random, held in memory as a digest, works once, expires after 60 seconds, and at most 20 are
+outstanding. `GET /login?code=` redeems it on a direct request only: it sets the session cookie below (without
+`Secure`, since this address is http) and answers a page that moves on to `/`. A used, expired or unknown code,
+or a forwarded request, gets the login page with 401; a browser that already has a session is redirected to `/`.
+The command opens the browser on a mode-0600 page in the runtime root (`dashboard-sign-in.html`) that holds the
+link, so the code is not on a command line; `--print` prints the link instead. The command is refused inside an
+agent run. pages use `Cache-Control: no-store`, other files keep their public cache. Every dashboard page and asset also sends
 `Referrer-Policy: same-origin` (the Sign out form's POST must carry an `Origin`) and a Content-Security-Policy
 (`DASHBOARD_HEADERS`) that allows only same-origin scripts, styles, fonts, images (plus `data:` and `blob:`) and
 connections, so agent text cannot make the browser fetch a remote URL. In agent replies, Markdown images render as links
@@ -10283,7 +10343,8 @@ password set on the server's machine by
 `looper auth set-password [--user NAME] [--runtime-root DIR]`. The user defaults
 to `admin` and accepts `[A-Za-z0-9._-]{1,64}`; the password needs at least
 8 characters and is read twice without echo, never from an argument.
-`looper auth clear-password [--runtime-root DIR]` removes it. Both commands
+`looper auth clear-password [--runtime-root DIR]` removes it, and
+`looper auth sign-out-everywhere [--runtime-root DIR]` signs every browser out. These commands
 use the same default runtime root as `looper serve`.
 
 `<runtime root>/operator-password` is a mode-0600 JSON file, checked and read
@@ -10296,12 +10357,10 @@ for a wrong user name and compares both user and hash with `hmac.compare_digest`
 The server caches the record by the file's inode, size, `mtime_ns`, mode and uid,
 re-reading it safely only when those change.
 
-A dashboard page request without a token cookie, valid session or local
-auto-login gets a self-contained, script-free login page (200); assets stay
-public. `GET /login` shows the same form, or redirects signed-in and locally
-auto-signed-in browsers to `/` (303). Without a password it shows no form and
-asks the operator to run `looper auth set-password` on the server's machine
-or open the dashboard there. `POST /login` accepts at most 4096 bytes of
+A dashboard page request without a valid session (or the operator Bearer token) gets a self-contained,
+script-free login page (200); assets stay public. `GET /login` shows the same page, or redirects a signed-in
+browser to `/` (303). The page names `looper dashboard`; without a password it shows no form and also names
+`looper auth set-password`. `POST /login` accepts at most 4096 bytes of
 `application/x-www-form-urlencoded` fields `username` and `password`; larger
 bodies get 413. It and `POST /logout` require an `Origin` whose netloc equals
 `Host` and whose scheme is `https` when `dashboard_url` starts with `https://`,
@@ -10311,9 +10370,20 @@ bodies get 413. It and `POST /logout` require an `Origin` whose netloc equals
 with a server-log pointer. Success redirects to `/` (303) with
 `looper_session_<port>=<id>; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800`;
 `Secure` is added only when `dashboard_url` starts with `https://`.
-The random session ID is not the token. Sessions last 7 days in memory, at most
-100 (expired first, then oldest removed); setting or clearing the password,
-or restarting the server, ends them. `POST /logout` ends the presented session,
+The random session ID is not the token. Password and sign-in link sessions share this cookie and store.
+Sign-in sessions persist across restarts: they last 7 days, at most 100 (expired first, then oldest removed), in
+`<runtime root>/operator-sessions`, a mode-0600 file (at most 64 KiB, replaced atomically, writers hold a `flock`
+on the runtime root; no database migration) with the same safety checks as the token. Each entry holds only
+`digest`, `source` (`link` or `password`), `created` and `expires`; the digest is an HMAC-SHA256 keyed with the
+operator token over the session ID and what signed in, so the file holds neither the ID nor the token. Every check
+reads the file. A session ends when it expires or signs out, when the password is set or cleared (API or CLI, even
+if none was set), on sign out everywhere (`looper auth sign-out-everywhere`, or
+`POST /api/v1/auth/sign_out_everywhere`), and when a server starts with a new operator token; a password file
+changed on disk ends the password sessions. The API forms also end unused sign-in links; after a CLI command an
+unused link lasts until it expires (60 seconds at most). Expired entries are pruned at start and on writes. A
+corrupt, oversized or unsafe store accepts no session: the server still starts, logs the reason once, Bearer
+requests are unaffected, and the next sign-in replaces the file. A sign-in that cannot save its session gets 503;
+a sign-out that cannot rewrite the file removes it. `POST /logout` ends the presented session,
 clears both cookies with `Max-Age=0`, and redirects to `/login` (303).
 Other methods on these paths get 405.
 
@@ -10331,8 +10401,9 @@ Every login page and every `/login` or `/logout` response uses
 a browser sends `Origin: null` with the form's POST, which the same-origin
 check refuses) and
 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'`.
-There are no sign-in links or one-time codes; `code` and `token` query
-parameters are ignored. Without a password only local auto-login is available.
+`code` and `token` query parameters sign nothing in anywhere but `code` on
+`GET /login`. Without a password only the sign-in link is available. A direct request's `POST /logout` also
+accepts an `http` `Origin` when `dashboard_url` is https.
 
 `looper service` reads the file of the unit's `--runtime-root`, and the eval
 runner that of the server it starts; both send the Bearer token. A missing or
@@ -10554,8 +10625,9 @@ separate tokens and is not exported to API clients. No unversioned operator rout
   only for the same client and the same session, within 10 minutes. This is the client confirming its own request, not an operator approval: the client that sends the request also sends the confirmation, and Looper does not check that a person saw it (the Manager's chat is different: there only the operator confirms). Pending confirmations live in memory and are lost
   when the server restarts. Operators execute high operations in one request; the dashboard keeps its existing
   confirmation dialogs and never silently confirms a client confirmation.
-- **Credentials are the operator's.** `auth.set_password` and `auth.clear_password` accept only an operator token,
-  cookie or password session; a client token gets 403 `forbidden`, without any credential change. API client
+- **Credentials are the operator's.** `auth.set_password`, `auth.clear_password` and `auth.sign_out_everywhere`
+  accept only an operator token, cookie or password session; a client token gets 403 `forbidden`, without any
+  credential change. API client
   management (`POST /api/v1/clients/{list,create,revoke}`) is also operator-only. A client token never yields an operator session or a cookie.
 - **Local operations over v1.** `system.check` returns the self-check results, including pg_dump. Configuration
   export and import share their implementation with `looper_config_export` and the dashboard;

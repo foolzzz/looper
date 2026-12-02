@@ -118,7 +118,7 @@ async def _seed(pool):
 def test_acp_is_refused_at_each_non_operator_choice(monkeypatch, entry):
     from looper.agents import agent_settings, profile_registry, task_roles, task_template_execution, workflows
     from looper.agents.ops import config, settings, planner
-    from looper.agents.ops import OpError
+    from looper.agents.ops import Call, OpError, Turn
 
     async def test(pool):
         await _seed(pool)
@@ -131,7 +131,7 @@ def test_acp_is_refused_at_each_non_operator_choice(monkeypatch, entry):
             else:
                 args = ({"action": "create", "name": "new", "runtime": "acp", "model": {"id": "model-acp"}}
                         if entry == "manager_create" else {"action": "update", "profile": "profile-acp", "name": "renamed"})
-                call = SimpleNamespace(arguments=args, scoped=False, manager_id=None)
+                call = Call(args, Turn(None, None), None)
                 with pytest.raises(OpError, match="ACP|acp"):
                     await config._profiles(call)
         elif entry == "planner_profile":

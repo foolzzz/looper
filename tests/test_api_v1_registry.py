@@ -12,10 +12,10 @@ from looper import loopercli
 from looper.agents import api_v1, operator_auth, profile_registry
 from looper.agents.ops import OpError
 from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clients as clients
-from tests.test_operator_auth import PASSWORD, TOKEN, USER, _password_login
+from tests.test_operator_auth import PASSWORD, TOKEN, USER, _password_login, link_session
 
 
-@pytest.mark.parametrize("identity", ["token", "cookie", "session"])
+@pytest.mark.parametrize("identity", ["token", "link", "session"])
 def test_operator_credentials_read_snapshot_with_configured_binary(tmp_path, monkeypatch, identity):
     calls = []
 
@@ -31,8 +31,8 @@ def test_operator_credentials_read_snapshot_with_configured_binary(tmp_path, mon
         async with _serving(tmp_path) as server:
             server._claude_bin = "configured-claude"
             headers = _bearer(TOKEN)
-            if identity == "cookie":
-                headers = {"Cookie": f"{operator_auth.cookie_name(server._port)}={TOKEN}"}
+            if identity == "link":
+                headers = link_session(server)
             elif identity == "session":
                 status, fields, _ = await _password_login(server)
                 assert status == 303
