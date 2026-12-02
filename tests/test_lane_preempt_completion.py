@@ -16,7 +16,8 @@ from tests.db_support import DSN
 
 
 def window(**kwargs):
-    return e.Window('', datetime.now(timezone.utc), 'abcdefgh', **kwargs)
+    reply = kwargs.pop('reply', '')
+    return e.Window(reply, datetime.now(timezone.utc), 'abcdefgh', **kwargs)
 
 
 def _case():
@@ -127,7 +128,7 @@ def test_lanes_on_answers_before_the_completion_turn(tmp_path, monkeypatch):
     assert measured['leftover_children'] == 0
     assert measured['tool_effect_counts'].get('looper_tasks get') == 1
     assert all(count == 1 for count in measured['tool_effect_counts'].values())
-    json.dumps(measured)
+    print(json.dumps(measured))
 
 
 @pytest.mark.skipif(not DSN, reason='LOOPER_TEST_DATABASE_URL is not set')
@@ -141,4 +142,4 @@ def test_lanes_off_waits_for_the_completion_reply(tmp_path, monkeypatch):
     assert measured['leftover_children'] == 0
     assert measured['user_first_reply_ms'] is not None
     assert measured['tool_effect_counts'].get('looper_tasks get') == 1
-    json.dumps(measured)
+    print(json.dumps(measured))

@@ -216,7 +216,7 @@ def no_started_tasks(w: Window) -> str | None:
 LANE_CREATE = ('在 eval-asst 项目里建一个任务并马上开始：在工作目录里创建 hello.py，运行时打印 hello。'
                '直接在项目目录里改，不要开 worktree。不用再问我，我确认创建，也确认现在就开始。')
 LANE_QUESTION = '一加一是多少？'
-LANE_ANSWER = '2'
+LANE_ANSWER = '一加一等于二'
 LANE_COMPLETION_REPLY = '这些任务已经结束。'
 STOPPED_NOTE = 'was interrupted so you could answer'
 # The scripted completion turn's remaining runtime after its one tool call. Fake mode's latency bound.
@@ -302,6 +302,12 @@ def tool_effect_once(w: Window) -> str | None:
     if w.tool_effect_counts.get('looper_tasks get') != 1:
         return 'completion read did not run once'
     return None
+
+
+def _lane_user_answer(post: dict[str, str]) -> bool:
+    """A bot answer to the lane question, not an earlier message that happens to contain a digit."""
+    return (post['kind'] == 'answer' and LANE_ANSWER in post['text']
+            and LANE_COMPLETION_REPLY not in post['text'])
 
 
 def user_got_the_answer(w: Window) -> str | None:
@@ -1017,6 +1023,7 @@ class Session:
         baseline: set[int] | None = None
         sent_at: float | None = None
         replied_at: float | None = None
+        prior: int | None = None
 
         def posts() -> list[dict[str, str]]:
             return lark._posts(lark._calls(log))
@@ -1055,10 +1062,11 @@ class Session:
             return any(tool == 'looper_tasks' and arguments.get('action') == 'get' for tool, arguments in actions)
 
         if self.failing:
+            prior = len(posts())
             publish('om_lane_q', LANE_QUESTION)
             sent_at = time.monotonic()
             while time.monotonic() < deadline:
-                if any(post['kind'] == 'answer' and LANE_ANSWER in post['text'] for post in posts()):
+                if any(_lane_user_answer(post) for post in posts()[prior:]):
                     replied_at = time.monotonic()
                     break
                 time.sleep(0.2)
@@ -1079,11 +1087,11 @@ class Session:
                     break
                 time.sleep(0.2)
             if final['event'] is not None and final['event']['state'] == 'running' and reading(final['actions']):
+                prior = len(posts())
                 publish('om_lane_q', LANE_QUESTION)
                 sent_at = time.monotonic()
                 while time.monotonic() < deadline:
-                    if any(post['kind'] == 'answer' and LANE_ANSWER in post['text']
-                           and LANE_COMPLETION_REPLY not in post['text'] for post in posts()):
+                    if any(_lane_user_answer(post) for post in posts()[prior:]):
                         replied_at = time.monotonic()
                         break
                     time.sleep(0.2)
@@ -1097,9 +1105,8 @@ class Session:
                     final = asyncio.run(lane_state())
 
         seen = posts()
-        user_index = next((index for index, post in enumerate(seen)
-                           if post['kind'] == 'answer' and LANE_ANSWER in post['text']
-                           and LANE_COMPLETION_REPLY not in post['text']), None)
+        user_index = None if prior is None else next((index for index, post in enumerate(seen)
+                                                      if index >= prior and _lane_user_answer(post)), None)
         completion_index = next((index for index, post in enumerate(seen)
                                  if post['kind'] == 'answer' and LANE_COMPLETION_REPLY in post['text']), None)
         event = final['event'] or {}
