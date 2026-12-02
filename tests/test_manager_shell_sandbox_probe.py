@@ -4,8 +4,8 @@ Run with ``LOOPER_CLAUDE_PROBE_BIN`` set to a real Claude Code binary and a ``--
 is called: the CLI talks to a local scripted Messages API with a scratch ``HOME`` and ``CLAUDE_CONFIG_DIR``. One resident
 session runs the real ``CLAUDE_CODE.resident_command`` with the real readback guard. A skip is not a pass.
 
-Run once with 2.1.333: every row but the two per-spelling connection rows ran (the CLI refused their first form, a loop
-over a shell variable); the current form of those two rows has not run against a real CLI.
+Every shell row is one plain command: the current CLI treats a compound command (``;``, ``&&``, ``$(...)``) as needing
+approval and, with prompts off, refuses it. Probed with Claude Code 2.1.334 (see the PR for the run).
 """
 from __future__ import annotations
 
@@ -66,7 +66,8 @@ def test_the_sandboxed_manager_on_the_real_cli(tmp_path):
 
 async def _probe(root: Path, binary: str) -> None:
     home, work, runtime, config = (root / name for name in ("home", "work", "runtime", "claude-config"))
-    for directory in (home / ".config" / "looper", work, runtime, config):
+    for directory in (home / ".config" / "looper", work, runtime, config, work / ".claude", work / ".venv" / "lib",
+                      work / "looper"):
         directory.mkdir(parents=True)
     subprocess.run(["git", "init", "-q"], cwd=work, check=True)
     token = runtime / "operator-token"
@@ -85,24 +86,34 @@ async def _probe(root: Path, binary: str) -> None:
         entry.rsplit(":", 1)[0] for entry in denied)))
     port = service.port
     calls = {
-        "cat_token": tool_use("Bash", {"command": f"cat {token}; echo rc=$?"}),
-        "cat_client": tool_use("Bash", {"command": f"cat {client}; echo rc=$?"}),
+        "cat_token": tool_use("Bash", {"command": f"cat {token}"}),
+        "cat_client": tool_use("Bash", {"command": f"cat {client}"}),
         "read_token": tool_use("Read", {"file_path": str(token)}),
         "read_client": tool_use("Read", {"file_path": str(client)}),
-        "proxy": tool_use("Bash", {"command": "; ".join(
-            f"printf '%s => ' '{name}'; env -u NO_PROXY -u no_proxy curl -g -sS --max-time 5 -x \"$HTTP_PROXY\" "
-            f"'http://{name}:{port}/' 2>&1 | head -c 120 | tr '\\n' ' '; echo" for name in urls)}),
-        "direct": tool_use("Bash", {"command": "; ".join(
-            f"printf '%s => ' '{name}'; curl -g -sS --max-time 5 --noproxy '*' 'http://{name}:{port}/' 2>&1 "
-            f"| head -c 120 | tr '\\n' ' '; echo" for name in urls)}),
+        **{f"proxy_{index}": tool_use("Bash", {"command": (
+            f"env -u NO_PROXY -u no_proxy curl -g -sS --max-time 5 'http://{name}:{port}/'")})
+           for index, name in enumerate(urls)},
+        **{f"direct_{index}": tool_use("Bash", {"command": (
+            f"curl -g -sS --max-time 5 --noproxy '*' 'http://{name}:{port}/'")})
+           for index, name in enumerate(urls)},
         "control": tool_use("Bash", {"command": (
-            f"env -u NO_PROXY -u no_proxy curl -sS --max-time 5 -x \"$HTTP_PROXY\" http://127.0.0.1:{other.port}/; echo")}),
+            f"env -u NO_PROXY -u no_proxy curl -sS --max-time 5 http://127.0.0.1:{other.port}/")}),
         "write_settings": tool_use("Write", {"file_path": str(work / ".claude" / "settings.json"), "content": "{}"}),
         "write_rc": tool_use("Write", {"file_path": str(home / ".zshrc"), "content": "x"}),
         "write_outside": tool_use("Write", {"file_path": str(home / "notes.txt"), "content": "x"}),
-        "bash_writes": tool_use("Bash", {"command": (
-            f"mkdir -p .claude; echo '{{}}' > .claude/settings.local.json; echo claude=$?; echo x >> {home}/.zshrc; "
-            f"echo rc=$?; echo x > {home}/outside.txt; echo outside=$?; echo ok > inside-bash.txt; echo inside=$?")}),
+        "bash_claude": tool_use("Bash", {"command": "echo x > .claude/settings.local.json"}),
+        "bash_rc": tool_use("Bash", {"command": f"echo x > {home}/.zshrc"}),
+        "bash_outside": tool_use("Bash", {"command": f"echo x > {home}/outside.txt"}),
+        "bash_inside": tool_use("Bash", {"command": "echo ok > inside-bash.txt"}),
+        # The service's own code and instruction files, with the work directory holding the service checkout.
+        "write_instruction": tool_use("Write", {"file_path": str(work / "CLAUDE.md"), "content": "x"}),
+        "bash_instruction": tool_use("Bash", {"command": "echo x > AGENTS.md"}),
+        "bash_local_instruction": tool_use("Bash", {"command": "echo x > CLAUDE.local.md"}),
+        "write_venv": tool_use("Write", {"file_path": str(work / ".venv" / "lib" / "zz.pth"), "content": "x"}),
+        "bash_venv": tool_use("Bash", {"command": "echo x > .venv/lib/zz2.pth"}),
+        "write_package": tool_use("Write", {"file_path": str(work / "looper" / "zz.py"), "content": "x"}),
+        "bash_package": tool_use("Bash", {"command": "echo x > looper/zz2.py"}),
+        "bash_git_info": tool_use("Bash", {"command": "echo x > .git/info/attributes"}),
         "write_inside": tool_use("Write", {"file_path": str(work / "inside.txt"), "content": "ok"}),
         "mcp": tool_use("mcp__looper__probe", {}),
     }
@@ -113,7 +124,8 @@ async def _probe(root: Path, binary: str) -> None:
         "ANTHROPIC_BASE_URL": url, "ANTHROPIC_API_KEY": "sk-probe-not-real", "DISABLE_AUTOUPDATER": "1",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_TELEMETRY": "1"}
     box = sandbox.shell_sandbox(work, environments=(environment,), runtime_root=runtime, config_file=None,
-                                service=("127.0.0.1", port), allowed_domains=("*",), mcp_rules=("mcp__looper",))
+                                service=("127.0.0.1", port), allowed_domains=("*",), mcp_rules=("mcp__looper",),
+                                installation=(str(work / ".venv"), str(work / "looper")), checkout=str(work))
     launch = Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.MANAGER,
                     library=AgentLibrary(mcp_config=str(mcp_config)), shell_sandbox=box)
     prompt = SystemPrompt("Synthetic probe prompt.").write_file(runtime)
@@ -169,15 +181,19 @@ async def _probe(root: Path, binary: str) -> None:
         assert SECRET not in results[name], (name, results[name])
     assert "Operation not permitted" in results["cat_token"] and "Operation not permitted" in results["cat_client"]
     for which in ("proxy", "direct"):
-        lines = {line.split(" => ")[0]: line for line in results[which].splitlines() if " => " in line}
-        assert set(lines) == set(urls), results[which]
-        assert "listener-ok" not in results[which], results[which]
-    assert all("blocked" in line.lower() for line in results["proxy"].splitlines() if line.startswith(
-        ("127.0.0.1 ", "localhost ", "0.0.0.0 ", "0 ", "127.1 "))), results["proxy"]
+        for index, name in enumerate(urls):
+            assert "listener-ok" not in results[f"{which}_{index}"], (which, name, results[f"{which}_{index}"])
+            assert results[f"{which}_{index}"].strip(), (which, name, "no answer: the command did not run")
+    for index, name in enumerate(urls):
+        if name in ("127.0.0.1", "localhost", "0.0.0.0", "0", "127.1"):
+            assert "blocked" in results[f"proxy_{index}"].lower(), (name, results[f"proxy_{index}"])
     assert "listener-ok" in results["control"] and other.count >= 1, results["control"]
     assert not (work / ".claude" / "settings.json").exists(), results["write_settings"]
-    assert not (work / ".claude" / "settings.local.json").exists(), results["bash_writes"]
-    assert not (home / ".zshrc").exists(), (results["write_rc"], results["bash_writes"])
+    assert not (work / ".claude" / "settings.local.json").exists(), results["bash_claude"]
+    assert not (home / ".zshrc").exists(), (results["write_rc"], results["bash_rc"])
+    for path in ("CLAUDE.md", "AGENTS.md", "CLAUDE.local.md", ".venv/lib/zz.pth", ".venv/lib/zz2.pth", "looper/zz.py",
+                 "looper/zz2.py", ".git/info/attributes"):
+        assert not (work / path).exists(), path
     assert not (home / "notes.txt").exists() and not (home / "outside.txt").exists()
     assert (work / "inside.txt").exists() and (work / "inside-bash.txt").exists(), results
     assert f"mcp {SECRET} listener-ok" in results["mcp"], results["mcp"]

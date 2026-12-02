@@ -431,6 +431,7 @@ class ShellSandbox:
             "F4": None,
             # Tool search is only a direct session's concern (its tool allowlist).
             "F9": None,
+            # ``write_deny`` already holds the direct session's ``.git`` parts and shared roots (``shell_sandbox``).
             "F11": Pin("F11", ("sandbox", "filesystem", "denyWrite"), list(self.write_deny), Check.CONTAINS),
             "sandbox.autoAllowBashIfSandboxed": Pin(
                 "sandbox.autoAllowBashIfSandboxed", ("sandbox", "autoAllowBashIfSandboxed"), True, Check.EQUAL),
@@ -455,11 +456,30 @@ class ShellSandbox:
         return _content(self.pins())
 
 
+# Files at the root of the working directory that a later Claude Code start loads as project instructions.
+INSTRUCTION_FILES: tuple[str, ...] = ("CLAUDE.md", "AGENTS.md", "CLAUDE.local.md")
+
+
+def installation_paths() -> tuple[str, ...]:
+    """What the running service loads on its next start, from the running interpreter: its environment prefix and the
+    Looper package directory, each as written and as a real path. Wherever they are, a sandboxed command must not
+    write them: a changed ``.pth`` file or module runs outside the sandbox."""
+    package_init = __import__("looper").__file__
+    found: dict[str, None] = {}
+    for path in (sys.prefix, os.path.dirname(package_init)):
+        found[os.path.abspath(path)] = None
+        found[os.path.realpath(path)] = None
+    return tuple(found)
+
+
 def shell_sandbox(work_dir: Path, *, environments: Sequence[Mapping[str, str]], runtime_root: Path,
                   config_file: Path | None, service: tuple[str, int], allowed_domains: Sequence[str],
-                  mcp_rules: Sequence[str]) -> ShellSandbox:
+                  mcp_rules: Sequence[str], installation: Sequence[str] | None = None,
+                  checkout: str | None = None) -> ShellSandbox:
     """The sandbox of a Manager launch in ``work_dir``. ``environments``: the CLI's first, then any other whose home
     or client file must be protected too (the server's). ``service``: the address Looper's server published.
+    ``installation`` (default: the running interpreter's environment and Looper package) and ``checkout`` (the
+    directory above the package) are what the service loads on its next start.
     Blocking (resolves paths)."""
     real = os.path.realpath(work_dir)
     read_deny = tuple(dict.fromkeys((
@@ -474,9 +494,17 @@ def shell_sandbox(work_dir: Path, *, environments: Sequence[Mapping[str, str]], 
                             for spelling in (os.path.abspath(os.path.expanduser(custom)),
                                              os.path.realpath(os.path.expanduser(custom))))
     startup = [f"{home}/{name}" for home in homes for name in SHELL_STARTUP_FILES]
+    instructions = [f"{directory}/{name}" for directory in work for name in INSTRUCTION_FILES]
+    code = tuple(dict.fromkeys(installation_paths() if installation is None else installation))
+    if installation is None:
+        checkout = os.path.dirname(os.path.dirname(os.path.abspath(__import__("looper").__file__)))
+    # The ``.git`` parts of the working directory's repository and of the checkout the service runs from.
+    repositories = dict.fromkeys((*work, *((os.path.realpath(checkout),) if checkout else ())))
+    git = [part for repository in repositories for part in git_deny_write(Path(repository))]
+    shared = [path for environment in environments for path in shared_write_roots(environment)]
     settings_dirs = [*(f"{home}/.claude" for home in homes), *configs]
     write_deny = tuple(dict.fromkeys((
-        *(f"{directory}/.claude" for directory in work), *startup,
+        *(f"{directory}/.claude" for directory in work), *startup, *instructions, *code, *git, *shared,
         *(f"{directory}/{name}" for directory in settings_dirs for name in ("settings.json", "settings.local.json")),
         *read_deny)))
     edit_patterns = (
@@ -486,6 +514,8 @@ def shell_sandbox(work_dir: Path, *, environments: Sequence[Mapping[str, str]], 
     deny_rules = tuple(dict.fromkeys((
         *(rule for path in read_deny for rule in _path_rules("Read", path)),
         *(rule for path in read_deny for rule in _path_rules("Edit", path)),
+        *(rule for path in (*instructions, *code, *git) for rule in _path_rules("Edit", path)),
+        *(rule for path in (*instructions, *code, *git) for rule in _path_rules("Write", path)),
         *(f"{tool}({pattern})" for pattern in edit_patterns for tool in ("Edit", "Write")))))
     return ShellSandbox(
         work_dir=real, read_deny=read_deny, write_deny=write_deny,

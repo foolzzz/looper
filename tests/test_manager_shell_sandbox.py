@@ -138,6 +138,65 @@ def test_sandboxed_launch_carries_every_item(tmp_path):
     assert not any(rule.startswith("WebFetch") for rule in deny)  # it would deny every port of the host
 
 
+def test_instruction_files_at_the_work_root_are_not_writable(tmp_path):
+    """A file a later, unsandboxed Claude Code start loads as project instructions: refused to the Write and Edit
+    tools and to a sandboxed command, under both spellings of the work directory."""
+    box = _box(tmp_path)
+    settings = box.settings()
+    deny, denied = set(settings["permissions"]["deny"]), settings["sandbox"]["filesystem"]["denyWrite"]
+    spellings = {os.path.abspath(tmp_path / "work"), os.path.realpath(tmp_path / "work")}
+    for directory in spellings:
+        for name in ("CLAUDE.md", "AGENTS.md", "CLAUDE.local.md"):
+            assert f"{directory}/{name}" in denied, name
+            for tool in ("Edit", "Write"):
+                assert f"{tool}(/{directory}/{name})" in deny, (tool, name)
+    assert not any(path.endswith("/README.md") for path in denied)
+
+
+def _checkout(tmp_path: Path) -> tuple[Path, list[str]]:
+    """A synthetic service checkout that is also the work directory: its package, its environment and its ``.git``."""
+    checkout = tmp_path / "checkout"
+    for name in ("looper", ".venv/lib/python3.11/site-packages", ".git/info"):
+        (checkout / name).mkdir(parents=True)
+    (checkout / "README.md").write_text("project file\n")
+    return checkout, [str(checkout / ".venv"), str(checkout / "looper")]
+
+
+def test_the_services_own_code_is_not_writable_from_a_work_dir_that_holds_it(tmp_path):
+    checkout, installation = _checkout(tmp_path)
+    home, runtime = tmp_path / "home", tmp_path / "runtime"
+    for directory in (home, runtime):
+        directory.mkdir()
+    box = sandbox.shell_sandbox(
+        checkout, environments=({"HOME": str(home)},), runtime_root=runtime, config_file=None,
+        service=("127.0.0.1", PORT), allowed_domains=("*",), mcp_rules=(), installation=installation,
+        checkout=str(checkout))
+    settings = box.settings()
+    denied, deny = settings["sandbox"]["filesystem"]["denyWrite"], set(settings["permissions"]["deny"])
+    real = os.path.realpath(checkout)
+    for path in (f"{real}/.venv", f"{real}/looper", f"{real}/.git/info", f"{real}/.git/hooks", f"{real}/.git/config",
+                 f"{real}/.git/modules", f"{real}/.git/objects/info", *sandbox.shared_write_roots({"HOME": str(home)})):
+        assert path in denied, path
+    for path in (f"{real}/.venv", f"{real}/looper", f"{real}/.git/info"):
+        for tool in ("Edit", "Write"):
+            assert f"{tool}(/{path}/**)" in deny, (tool, path)
+    # Ordinary project files stay writable: nothing denied is the work directory itself or a parent of README.md.
+    assert f"{real}/README.md" not in denied and real not in denied
+    assert not any(entry in (f"{real}/src", f"{real}/tests") for entry in denied)
+
+
+def test_the_running_installation_is_found_from_the_interpreter(tmp_path):
+    import sys
+
+    import looper
+
+    found = set(sandbox.installation_paths())
+    assert os.path.realpath(sys.prefix) in found
+    assert os.path.realpath(os.path.dirname(looper.__file__)) in found
+    denied = set(_box(tmp_path).settings()["sandbox"]["filesystem"]["denyWrite"])
+    assert found <= denied
+
+
 def test_the_outbound_review_hook_stays_in_a_sandboxed_launch(tmp_path):
     from looper.agents.outbound_hook import ToolHook
 
@@ -294,6 +353,48 @@ def test_the_guard_reads_back_at_launch_and_before_later_turns_and_refuses(tmp_p
     with pytest.raises(manager_shell_sandbox.SandboxRefused, match="dialog.enabled"):
         asyncio.run(check(resident, "turn"))
     assert "dialog.enabled: expected true, found false" in caplog.text
+
+
+def test_every_refusal_carries_its_own_typed_reason(tmp_path, monkeypatch):
+    reasons = manager_shell_sandbox.RefusalReason
+    assert {reason.value for reason in reasons} == {
+        "sandbox_unavailable", "launch_not_built", "settings_mismatch", "readback_unanswered"}
+    for reason in reasons:
+        refused = manager_shell_sandbox.SandboxRefused(reason, "synthetic")
+        assert refused.reason is reason
+        assert refused.error.startswith(f"shell_sandbox/{reason.value}: ")
+        assert f"原因：{reason.value}" in refused.reply
+    launch = _launch()
+
+    def attach():
+        return asyncio.run(manager_shell_sandbox.attach(
+            launch, runtime_root=tmp_path, work_dir=tmp_path, config_file=None))
+
+    monkeypatch.setattr(sandbox, "SUPPORTED_PLATFORM", "no-such-platform")
+    with pytest.raises(manager_shell_sandbox.SandboxRefused) as unavailable:
+        attach()
+    assert unavailable.value.reason is reasons.SANDBOX_UNAVAILABLE
+    monkeypatch.setattr(sandbox, "SUPPORTED_PLATFORM", __import__("sys").platform)
+
+    def unreadable(*_args):
+        raise OSError("synthetic")
+
+    monkeypatch.setattr(manager_shell_sandbox, "_build", unreadable)
+    with pytest.raises(manager_shell_sandbox.SandboxRefused) as not_built:
+        attach()
+    assert not_built.value.reason is reasons.LAUNCH_NOT_BUILT
+
+
+def test_a_mismatch_and_an_unanswered_readback_have_different_reasons(tmp_path):
+    check = manager_shell_sandbox.guard(_box(tmp_path), {"HOME": "/h"})
+    with pytest.raises(manager_shell_sandbox.SandboxRefused) as unanswered:
+        asyncio.run(check(_Resident({}), "launch"))
+    assert unanswered.value.reason is manager_shell_sandbox.RefusalReason.READBACK_UNANSWERED
+    resident = _Resident(bodies(_box(tmp_path).settings()))
+    resident.answers["get_sandbox_dialog"]["enabled"] = False
+    with pytest.raises(manager_shell_sandbox.SandboxRefused) as mismatch:
+        asyncio.run(check(resident, "launch"))
+    assert mismatch.value.reason is manager_shell_sandbox.RefusalReason.SETTINGS_MISMATCH
 
 
 @pytest.mark.parametrize("phase, exited, refused", [("launch", True, True), ("turn", True, True),
@@ -456,7 +557,8 @@ def test_the_sandboxed_manager_checks_every_turn_and_stops_at_a_mismatch(agent_d
         assert (root / "inputs.log").read_text().splitlines() == ["input", "input"]  # the third was never written
         assert (root / "asked.log").read_text().splitlines().count("get_sandbox_dialog") == 3
         assert agent_db.finish_record.await_args.kwargs["error"].startswith(
-            "the Manager's shell sandbox refused the turn")
+            "shell_sandbox/settings_mismatch: the Manager's shell sandbox refused the turn")
+        assert "settings_mismatch" in replies[2]
 
 
 def test_a_manager_that_fails_the_first_check_writes_nothing(agent_db, on_macos):
