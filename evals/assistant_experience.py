@@ -516,7 +516,9 @@ def describe_processes(pids: Iterable[int]) -> dict[int, dict[str, Any]]:
     if not wanted:
         return {}
     try:
-        listed = subprocess.run(['ps', '-o', 'pid=,ppid=,pgid=,lstart=,command=', '-p', ','.join(map(str, wanted))],
+        # -ww: procps cuts every line to COLUMNS (often 80) and would leave only the start of the command line.
+        listed = subprocess.run(['ps', '-ww', '-o', 'pid=,ppid=,pgid=,lstart=,command=',
+                                 '-p', ','.join(map(str, wanted))],
                                 capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.SubprocessError):
         return {}

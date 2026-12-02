@@ -131,7 +131,8 @@ def _end(parent, child_pid):
     parent.wait(timeout=5)
 
 
-def test_a_child_that_ends_within_the_settle_window_is_not_left(tmp_path):
+def test_a_child_that_ends_within_the_settle_window_is_not_left(tmp_path, monkeypatch):
+    monkeypatch.setenv('COLUMNS', '80')  # procps would cut each line there; the command line must stay whole
     parent, child_pid, runtime = _recorded_parent(tmp_path, 1.0)
     try:
         appeared, left, detail = e.settle_leftovers(runtime, set(), {parent.pid}, seconds=20)
@@ -176,7 +177,8 @@ def test_an_agent_recorded_after_the_baseline_did_not_run_the_turn(tmp_path):
         _end(parent, child_pid)
 
 
-def test_the_baseline_names_the_resident_tree(tmp_path):
+def test_the_baseline_names_the_resident_tree(tmp_path, monkeypatch):
+    monkeypatch.setenv('COLUMNS', '80')
     parent, child_pid, runtime = _recorded_parent(tmp_path, 60)
     try:
         agents, children, detail = e.turn_baseline(runtime)
