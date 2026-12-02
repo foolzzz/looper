@@ -218,7 +218,10 @@ def test_start_failures():
         except BaseException as outer:
             return failures.start_failure(outer)
 
-    assert raised(RunStartTimeout("keeper did not open its control socket within 10 s")).cause \
+    from looper.agents.kept_run import KEEPER_START_TIMEOUT_S
+
+    assert raised(RunStartTimeout(
+        f"keeper did not open its control socket within {KEEPER_START_TIMEOUT_S} s")).cause \
         is FailureCause.START_TIMEOUT
     assert raised(RunStartError("x"), FileNotFoundError(2, "No such file")).cause is FailureCause.RUNTIME_MISSING
     assert failures.start_failure(FileNotFoundError(2, "No such file")).cause is FailureCause.RUNTIME_MISSING
