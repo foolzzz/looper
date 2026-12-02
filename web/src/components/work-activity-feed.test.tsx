@@ -4,7 +4,8 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkActivityFeed, openWorkGate, type WorkFeedRecord } from "./work-activity-feed";
-import { type ActivityEvent, type EventWindow, type TaskDetail, type UserGate } from "@/lib/api";
+import { type ActivityEvent, type EventWindow, type TaskDetail, type TaskStep, type TaskWait, type UserGate } from "@/lib/api";
+import { formatWhen } from "@/lib/work";
 import type { WorkPaneMessage } from "./work-conversation";
 import { WorkPage } from "@/pages/work";
 
@@ -52,6 +53,10 @@ describe("Work activity feed", () => {
   const keys = () => [...container.querySelectorAll("[data-feed-key]")].map(el => el.getAttribute("data-feed-key"));
   const button = (text: string) => [...container.querySelectorAll("button")].find(el => el.textContent === text)!;
   const click = async (el: Element) => { expect(el).toBeTruthy(); await act(async () => { (el as HTMLElement).click(); }); };
+  const reveal = async () => {
+    const toggle = button("显示全部活动");
+    if (toggle?.getAttribute("aria-pressed") !== "true") await click(toggle);
+  };
   const type = (el: HTMLTextAreaElement, value: string) => act(() => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(el, value);
     el.dispatchEvent(new Event("input", { bubbles: true }));
@@ -78,6 +83,7 @@ describe("Work activity feed", () => {
     ];
     await show(feed(task(), messages));
     expect(api.streamTaskActivity).toHaveBeenCalledWith("A", 10, expect.any(Function), expect.any(Function));
+    await reveal();
     const before = keys();
     expect(before).toEqual(["message:a", "message:b", "activity:2", "activity:10"]);
     await act(async () => { emit(activity(10)); emit(activity(2)); });
@@ -97,6 +103,7 @@ describe("Work activity feed", () => {
     api.fetchTaskActivityWindow.mockResolvedValueOnce({ events: [activity(1), activity(1001)], hasMore: false });
     await click(button("重试"));
     expect(api.fetchTaskActivityWindow).toHaveBeenLastCalledWith("A", 1001, expect.any(AbortSignal));
+    await reveal();
     expect(keys()).toHaveLength(1002);
     expect(keys()[0]).toBe("activity:1");
     expect(button("加载更早活动")).toBeUndefined();
@@ -124,6 +131,7 @@ describe("Work activity feed", () => {
     await show(feed());
     api.fetchTaskActivityWindow.mockResolvedValueOnce({ events: [activity(4, { task_id: "B" })], hasMore: false });
     await show(feed(task("B")));
+    await reveal();
     expect(keys()).toEqual(["activity:4"]);
     await act(async () => read.resolve({ events: [activity(99)], hasMore: true }));
     expect(keys()).toEqual(["activity:4"]);
@@ -153,6 +161,8 @@ describe("Work activity feed", () => {
     await show(<WorkActivityFeed identity={{ kind: "manager" }} messages={[]} />);
     expect(api.streamTaskActivity).toHaveBeenCalledTimes(1);
     expect(api.fetchTaskActivityWindow).toHaveBeenCalledTimes(3);
+    expect(container.querySelector("[data-now]")).toBeNull();
+    expect(button("显示全部活动")).toBeUndefined();
   });
 
   it("shows a stopped activity stream as a retryable read failure while its task is active", async () => {
@@ -170,6 +180,7 @@ describe("Work activity feed", () => {
     api.fetchTaskActivityWindow.mockResolvedValueOnce({ events: [activity(1), activity(5)], hasMore: false });
     await click(button("加载更早活动"));
     await show(feed(task("A", { group: "completed" })));
+    await reveal();
     expect(keys()).toEqual(["activity:1", "activity:5", "activity:6"]);
     expect(button("加载更早活动")).toBeUndefined();
     expect(cleanup).toHaveBeenCalledTimes(1);
@@ -179,6 +190,7 @@ describe("Work activity feed", () => {
     const record: WorkFeedRecord = { source: "tool", id: "shell-1", created_at: time, name: "shell", args: { command: "echo ok" } };
     const unknown: WorkFeedRecord = { source: "task-event", id: "event-1", created_at: time, kind: "future.event", text: "<img src=x onerror=alert(1)>" };
     await show(feed(task(), [], [record, { ...record, result: "<b>done</b>" }, unknown]));
+    await reveal();
     expect(keys()).toEqual(["task-event:event-1", "tool:shell-1"]);
     const tool = container.querySelector('details[data-feed-key="tool:shell-1"]')!;
     expect(tool.hasAttribute("open")).toBe(false);
@@ -199,6 +211,7 @@ describe("Work activity feed", () => {
   it("keeps unknown activity neutral even when its text describes a planner decision", async () => {
     api.fetchTaskActivityWindow.mockResolvedValue({ events: [activity(1, { kind: "future.kind", summary: "planner decided to stop" })], hasMore: false });
     await show(feed());
+    await reveal();
     expect(container.textContent).toContain("planner decided to stop");
     expect(container.querySelector('[data-feed-key="activity:1"] button')).toBeNull();
   });
@@ -210,8 +223,11 @@ describe("Work activity feed", () => {
     await show(feed(task(), [{ id: "answer", role: "assistant", content: reply, created_at: time }]));
     const event = container.querySelector('[data-feed-key="activity:1"] details')!;
     expect(event.hasAttribute("open")).toBe(false);
-    expect(event.querySelector("summary")?.textContent).toBe("进度更新");
-    expect(event.querySelector("summary")?.textContent).not.toContain(reply);
+    const title = event.querySelector("summary")?.textContent ?? "";
+    expect(title).toContain(summary);
+    expect(title).toContain(formatWhen(time));
+    expect(title).toContain("共 1 条");
+    expect(title).not.toBe("进度更新");
     expect(container.querySelector('[data-message-id="answer"]')?.textContent).toContain(reply);
     await click(event.querySelector("summary")!);
     expect(event.hasAttribute("open")).toBe(true);
@@ -222,6 +238,7 @@ describe("Work activity feed", () => {
   it("keeps task event protocol text behind a short expandable status", async () => {
     const raw = "Planner answered: Here is the same answer";
     await show(feed(task(), [], [{ source: "task-event", id: "change", kind: "phase", text: raw }]));
+    await reveal();
     const event = container.querySelector('[data-feed-key="task-event:change"] details')!;
     expect(event).not.toBeNull();
     expect(event.hasAttribute("open")).toBe(false);
@@ -254,16 +271,20 @@ describe("Work activity feed", () => {
     expect(input.value).toBe("");
   });
 
-  it("orders the single gate slot by latest opening and puts missing timestamps last", async () => {
+  it("keeps the one gate editor in the now block and preserves its draft across detail updates", async () => {
     const messages = [{ id: "m", role: "user", content: "later", created_at: "2026-11-01T11:00:00Z" }];
     const gates = [gate(), gate({ step: "second", step_id: "second", opened_at: "2026-11-01T12:00:00Z" })];
     await show(feed(task("A", { gates }), messages));
-    expect(keys()).toEqual(["message:m", "gates:A"]);
+    expect(keys()).toEqual(["message:m"]);
+    expect(container.querySelector("[data-now] #gate-decision")).not.toBeNull();
+    expect(container.querySelector("[data-now] #gate-second")).not.toBeNull();
+    expect(container.querySelectorAll("#gate-decision")).toHaveLength(1);
     await show(feed(task("A", { gates: [gate()] }), messages));
-    expect(keys()).toEqual(["gates:A", "message:m"]);
+    expect(keys()).toEqual(["message:m"]);
     type(container.querySelector("textarea")!, "Preserve while moving");
     await show(feed(task("A", { gates: [gate({ opened_at: null })] }), messages));
-    expect(keys()).toEqual(["message:m", "gates:A"]);
+    expect(keys()).toEqual(["message:m"]);
+    expect(container.querySelectorAll("#gate-decision")).toHaveLength(1);
     expect(container.querySelector("textarea")!.value).toBe("Preserve while moving");
   });
 
@@ -357,4 +378,165 @@ describe("Work activity feed", () => {
     await act(async () => vi.advanceTimersByTimeAsync(6000));
     expect(api.fetchTaskDetail).toHaveBeenCalledTimes(reads);
   });
+
+  it("folds consecutive progress, skips a repeated summary, and keeps a step line on its own", async () => {
+    api.fetchTaskActivityWindow.mockResolvedValue({ events: [
+      activity(1, { kind: "phase", summary: "进度更新: 1/3 完成", created_at: "2026-11-01T10:00:00Z" }),
+      activity(2, { kind: "phase", summary: "进度更新: 1/3 完成", created_at: "2026-11-01T10:01:00Z" }),
+      activity(3, { kind: "phase", summary: "进度更新: 1/3 完成, 1 失败", created_at: "2026-11-01T10:02:00Z" }),
+      activity(4, { kind: "phase", summary: "Worker started execution", created_at: "2026-11-01T10:03:00Z" }),
+      activity(5, { kind: "phase", summary: "Worker started execution", created_at: "2026-11-01T10:05:00Z" }),
+      activity(6, { kind: "phase", summary: "进度更新: 2/3 完成", created_at: "2026-11-01T10:06:00Z" }),
+    ], hasMore: false });
+    await show(feed());
+    expect(keys()).toEqual(["activity:1", "activity:4", "activity:6"]);
+    const folded = container.querySelector('[data-feed-key="activity:1"]')!;
+    expect(folded.getAttribute("data-phase-count")).toBe("2");
+    const title = folded.querySelector("summary")?.textContent ?? "";
+    expect(title).toContain("进度更新: 1/3 完成, 1 失败");
+    expect(title).toContain("共 2 条");
+    expect(title).toContain(formatWhen("2026-11-01T10:02:00Z"));
+    expect(title).not.toContain("进度更新: 1/3 完成 ·");
+    await click(folded.querySelector("summary")!);
+    expect(folded.querySelectorAll("li")).toHaveLength(2);
+    expect(folded.textContent).toContain("进度更新: 1/3 完成");
+    expect(folded.textContent).toContain("进度更新: 1/3 完成, 1 失败");
+    const started = container.querySelector('[data-feed-key="activity:4"] summary')?.textContent ?? "";
+    expect(started).toContain("Worker started execution");
+    expect(started).toContain(formatWhen("2026-11-01T10:05:00Z"));
+    expect(container.querySelector('[data-feed-key="activity:5"]')).toBeNull();
+  });
+
+  it("folds a phase run that arrives split across an earlier page, then updates that row live", async () => {
+    api.fetchTaskActivityWindow.mockResolvedValueOnce({
+      events: [activity(3, { kind: "phase", summary: "进度更新: 2/3 完成", created_at: "2026-11-01T10:02:00Z" })],
+      hasMore: true,
+    });
+    await show(feed());
+    expect(keys()).toEqual(["activity:3"]);
+    api.fetchTaskActivityWindow.mockResolvedValueOnce({ events: [
+      activity(2, { kind: "phase", summary: "进度更新: 1/3 完成", created_at: "2026-11-01T10:01:00Z" }),
+      activity(3, { kind: "phase", summary: "进度更新: 2/3 完成", created_at: "2026-11-01T10:02:00Z" }),
+    ], hasMore: false });
+    await click(button("加载更早活动"));
+    expect(keys()).toEqual(["activity:2"]);
+    expect(container.querySelector('[data-feed-key="activity:2"]')?.getAttribute("data-phase-count")).toBe("2");
+    await act(async () => {
+      emit(activity(4, { kind: "phase", summary: "进度更新: 3/3 完成", created_at: "2026-11-01T10:03:00Z" }));
+    });
+    expect(keys()).toEqual(["activity:2"]);
+    const row = container.querySelector('[data-feed-key="activity:2"]')!;
+    expect(row.getAttribute("data-phase-count")).toBe("3");
+    expect(row.querySelector("summary")?.textContent).toContain("进度更新: 3/3 完成");
+    expect(container.querySelector('[data-feed-key="activity:4"]')).toBeNull();
+  });
+
+  it("keeps two phase rows when a hidden tool sits between them, and shows that tool only after the toggle", async () => {
+    api.fetchTaskActivityWindow.mockResolvedValue({ events: [
+      activity(1, { kind: "phase", summary: "进度更新: 1/2 完成", created_at: "2026-11-01T10:00:00Z" }),
+      activity(2, { kind: "phase", summary: "进度更新: 2/2 完成", created_at: "2026-11-01T10:02:00Z" }),
+    ], hasMore: false });
+    const tool: WorkFeedRecord = { source: "tool", id: "shell", created_at: "2026-11-01T10:01:00Z", name: "shell" };
+    await show(feed(task(), [], [tool]));
+    expect(keys()).toEqual(["activity:1", "activity:2"]);
+    expect(button("显示全部活动").getAttribute("aria-pressed")).toBe("false");
+    await reveal();
+    expect(button("显示全部活动").getAttribute("aria-pressed")).toBe("true");
+    expect(keys()).toEqual(["activity:1", "tool:shell", "activity:2"]);
+    await click(button("显示全部活动"));
+    expect(button("显示全部活动").getAttribute("aria-pressed")).toBe("false");
+    expect(keys()).toEqual(["activity:1", "activity:2"]);
+  });
+
+  it("shows messages, failures, step lines and folded progress, and hides narration, tools and task events", async () => {
+    api.fetchTaskActivityWindow.mockResolvedValue({ events: [
+      activity(1, { kind: "text", summary: "narration that stays hidden" }),
+      activity(2, { kind: "phase", summary: "进度更新: 1/2 完成" }),
+      activity(3, { kind: "error", summary: "boom" }),
+      activity(4, { kind: "phase", summary: "Worker finished" }),
+    ], hasMore: false });
+    const records: WorkFeedRecord[] = [
+      { source: "task-event", id: "event-1", created_at: time, kind: "command", text: "hidden event" },
+      { source: "tool", id: "shell-1", created_at: time, name: "shell" },
+    ];
+    await show(feed(task(), [{ id: "m", role: "user", content: "Question", created_at: time }], records));
+    expect(keys()).toEqual(["message:m", "activity:2", "activity:3", "activity:4"]);
+    expect(container.textContent).not.toContain("narration that stays hidden");
+    expect(container.textContent).not.toContain("hidden event");
+    await reveal();
+    expect(keys()).toEqual(["message:m", "activity:1", "activity:2", "activity:3", "activity:4", "task-event:event-1", "tool:shell-1"]);
+    expect(container.textContent).toContain("narration that stays hidden");
+  });
+
+  it("says what a waiting task is waiting for, including the last check and the next one", async () => {
+    const waiting = task("A", { status: "waiting", phase: "waiting", waits: [checkWait()] });
+    await show(feed(waiting));
+    const state = container.querySelector("[data-now-state]")?.textContent ?? "";
+    expect(state).toContain("正在等待「ci」：等检查结束");
+    expect(state).toContain("GitHub PR acme/demo#12 检查结束");
+    expect(state).toContain(`上次检查 ${formatWhen(time)}，结果出错（timed out）`);
+    expect(state).toContain(`下次检查 ${formatWhen("2026-11-01T10:05:00Z")}`);
+    expect(container.querySelector("[data-now-conclusion]")?.textContent).toBe("还没有结论。");
+    expect(container.querySelector("[data-now-idle]")?.textContent).toBe("不需要你操作");
+    expect(container.querySelector("textarea")).toBeNull();
+  });
+
+  it("puts an unanswered gate's question and the one reply box in the now block", async () => {
+    const open = gate({ agenda: [{ id: "q1", question: "选哪个方向？", options: [], status: "open", answer: "" }] });
+    await show(feed(task("A", { status: "waiting_user", group: "needs_you", gates: [open] })));
+    const state = container.querySelector("[data-now-state]")?.textContent ?? "";
+    expect(state).toContain("正在等你回复关卡「decision」：选哪个方向？");
+    expect(container.querySelector("[data-now] #gate-decision-text")).not.toBeNull();
+    expect(container.querySelectorAll("textarea")).toHaveLength(1);
+    expect(container.querySelector("[data-now-idle]")).toBeNull();
+    expect(container.textContent).toContain("选哪个方向？");
+  });
+
+  it("names the running step and the last work result, or the Planner's last message", async () => {
+    const running = task("A", {
+      status: "running", phase: "execute",
+      steps: [step({ step_key: "build", status: "dispatched", result: { summary: "已编译通过" } })],
+      progress: [{ done: "", now: "正在编译", next: "", risks: "", estimate: "", at: time }],
+    });
+    await show(feed(running, [{ id: "plan", role: "assistant", content: "规划助手的上一句", created_at: time }]));
+    const state = container.querySelector("[data-now-state]")?.textContent ?? "";
+    expect(state).toContain("正在执行步骤「build」：正在编译");
+    expect(container.querySelector("[data-now-conclusion]")?.textContent).toBe("已编译通过");
+    expect(container.querySelector("[data-now-idle]")?.textContent).toBe("不需要你操作");
+    await show(feed(task("A", { status: "running", phase: "execute" }), [
+      { id: "plan", role: "assistant", content: "规划助手的上一句", created_at: time },
+    ]));
+    expect(container.querySelector("[data-now-conclusion]")?.textContent).toBe("规划助手的上一句");
+  });
+
+  it("states a completed task's result and that nothing is asked of you", async () => {
+    await show(feed(task("A", { status: "completed", group: "completed", result_summary: "全部验收通过" })));
+    expect(container.querySelector("[data-now-state]")?.textContent).toBe("任务已完成：全部验收通过");
+    expect(container.querySelector("[data-now-conclusion]")?.textContent).toBe("全部验收通过");
+    expect(container.querySelector("[data-now-idle]")?.textContent).toBe("不需要你操作");
+    expect(container.querySelector("textarea")).toBeNull();
+  });
+
+  it("states that a new task with no activity has not started", async () => {
+    await show(feed(task("A", { status: "pending", group: "ready", steps: [] })));
+    expect(container.querySelector("[data-now-state]")?.textContent).toBe("任务尚未开始");
+    expect(container.querySelector("[data-now-conclusion]")?.textContent).toBe("还没有结论。");
+    expect(container.querySelector("[data-now-idle]")?.textContent).toBe("不需要你操作");
+    expect(container.textContent).toContain("暂无活动");
+  });
 });
+
+function step(extra: Partial<TaskStep>): TaskStep {
+  return { kind: "work", step_index: 1, step_key: "build", status: "dispatched", result: null, ...extra } as TaskStep;
+}
+
+function checkWait(extra: Partial<TaskWait> = {}): TaskWait {
+  return {
+    step: "ci", step_id: "wait-ci", state: "waiting", outcome: null, topic: "等检查结束",
+    check: { type: "github_pr", repo: "acme/demo", number: 12, ready_when: "checks_finished" },
+    every_seconds: null, opened_at: time, due_at: null, deadline_at: null,
+    next_check_at: "2026-11-01T10:05:00Z", last_checked_at: time, checks: 1,
+    last_result: "error", last_output: "", last_error: "timed out", resolution: "",
+    notice: null, closed_at: null, depends_on: [], ...extra,
+  };
+}
