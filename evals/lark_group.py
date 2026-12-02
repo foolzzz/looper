@@ -320,10 +320,12 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
 
         on_ledger = (getattr(session, "scope", None) if session is not None
                      else getattr(args, "spend_ledger", None)) is not None
+        extra_env = getattr(session, "server_env", None) if session is not None else None
         server = functools.partial(
             runner.running_server, database_url=database_url, runtime_root=runtime, bin_dir=bin_dir,
             log_path=root / "serve.log",
             **({"home": root / "home"} if session is not None and args.fake else {}),
+            **({"env": extra_env} if extra_env else {}),
             **({"turn_wait": runner.TURN_SETTLE_SEC} if on_ledger else {}))
         if session is not None:
             with server() as api:
