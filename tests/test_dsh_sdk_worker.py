@@ -289,7 +289,7 @@ def test_a_run_or_task_budget_cap_is_refused_before_any_process_starts(setup):
 def test_the_record_states_what_the_request_limit_does_on_this_path(setup):
     s = setup()
     limits = s.runtime.launch_record(s.launch())["runtime_limits"]
-    assert "before every model request" not in json.dumps(limits)
+    assert "never sent" in limits["max_requests"] and "inside the process" in limits["max_requests"]
     assert "budget_cap_unsupported" in json.dumps(limits) and "max_requests" in limits
 
 
@@ -505,3 +505,11 @@ def test_the_switch_rejects_other_values_and_round_trips(tmp_path):
     assert "dsh_sdk_worker" not in ops_config.render(replace(config, dsh_sdk_worker="off"))
     with pytest.raises(ops_config.OpsConfigError, match="off or on"):
         ops_config._off_or_on("yes", "runtimes.dsh_sdk_worker")
+
+
+@pytest.mark.parametrize("limit", [1, 2, 50])
+def test_the_runs_request_limit_is_handed_to_the_in_process_guard(setup, limit):
+    handle = setup().run(max_turns=limit)
+    guard = next(item for row in handle._composition.patch for item in row.get("insert", [])
+                 if item["id"] == "looper-dsh-guard")
+    assert guard["config"]["maxRequests"] == limit

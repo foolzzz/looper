@@ -33,6 +33,7 @@ from ..channel import DeliveryResult, Fork, RunStartError
 from ..dsh_sdk_composition import (
     IDENTITY_ENV_ALLOWED,
     KEY_ENV,
+    REQUEST_LIMIT_MARKER,
     SETTINGS_ENV_ALLOWED,
     CompositionRefused,
     PluginInactive,
@@ -362,6 +363,14 @@ class SdkRun:
         for event in events:
             self._emit(event)
 
+    def _note_request_limit(self) -> None:
+        """The guard plugin refused request N+1 inside the process (it never left): say so as the run's reason."""
+        process = self._process
+        if (self._stop_reason is None and process is not None
+                and REQUEST_LIMIT_MARKER in process.stderr_text()):
+            self._stop(f"the run reached its limit of {self._max_turns} model requests", process,
+                       SdkError("request limit reached"))
+
     def _stop(self, reason: str, process: SdkProcess | None, error: BaseException) -> None:
         self._stop_reason = reason
         self._stopped.set()
@@ -374,7 +383,10 @@ class SdkRun:
             for event in self._projection.open():
                 self._emit(event)
             self._ready.set()
-            await asyncio.to_thread(self._manager.prompt, self._session_id, prompt, timeout=float(self._timeout_s))
+            try:
+                await asyncio.to_thread(self._manager.prompt, self._session_id, prompt, timeout=float(self._timeout_s))
+            finally:
+                self._note_request_limit()
             for event in self._projection.close_turn():
                 self._emit(event)
             process = self._process
@@ -454,6 +466,7 @@ class SdkWorkerRuntime(dsh_runner.DshRunnerRuntime):
                 root=self.manager.session_path(session_id), role="worker", route=policy.route, model=policy.model,
                 base_url=policy.base_url, workspace=cwd, inherited=child_env.inherited(), settings=settings,
                 binding={KEY_ENV: provider.api_key}, identity=identity,
+                max_requests=max_turns if max_turns > 0 else dsh_runner.RUN_MAX_REQUESTS,
                 add_dirs=(*launch.knowledge.add_dirs, *launch.read_dirs), effort=policy.effort, context_window=launch.settings.resolved_model.model.context_window,
                 read_only=launch.read_only, system_prompt=text)
         except CompositionRefused as exc:
@@ -466,10 +479,10 @@ class SdkWorkerRuntime(dsh_runner.DshRunnerRuntime):
     def launch_record(self, launch: Launch) -> dict[str, Any]:
         record = super().launch_record(launch)
         if _worker_launch(launch):
-            # Only the request count is limited here, and only after a response arrives: a run or task budget cap
-            # is refused at launch, and no limit is checked before a model request.
-            limits = {"max_requests": "checked as each model response arrives; the run stops at the first response "
-                                      "beyond the limit",
+            # Only the request count is limited here: a run or task budget cap is refused at launch. The count is
+            # kept inside the process, so request N + 1 is refused before it leaves.
+            limits = {"max_requests": "checked before every model request, inside the process; the request that "
+                                      "would exceed the limit is refused and never sent",
                       "run_cap": "refused before the process starts (budget_cap_unsupported)",
                       "task_cap": "refused before the process starts (budget_cap_unsupported)"}
             record = {**record, "isolation": ISOLATION_ID, "experimental": "dsh_sdk_worker", "runtime_limits": limits}

@@ -432,3 +432,33 @@ def test_the_method_text_in_the_log_is_bounded_and_escaped():
     seen: list[str] = []
     sdk.refuse_reverse_request({"id": 1, "method": "x\nINJECTED " + "y" * 500}, seen.append)
     assert len(seen) == 1 and "\n" not in seen[0] and len(seen[0]) < 140
+
+
+def _guard_config(patch):
+    return next(item for row in patch for item in row.get("insert", []) if item["id"] == "looper-dsh-guard")["config"]
+
+
+def test_the_request_limit_goes_to_the_guard_and_only_when_given(tmp_path):
+    assert "maxRequests" not in _guard_config(_patch(tmp_path))
+    assert _guard_config(_patch(tmp_path, root=tmp_path / "limited", max_requests=7))["maxRequests"] == 7
+    for index, bad in enumerate((0, -1, True, 1.5, "3")):
+        with pytest.raises(sdk.CompositionRefused, match="request limit"):
+            _compose(tmp_path, root=tmp_path / f"bad{index}", max_requests=bad)
+
+
+def test_the_guard_counts_model_requests_and_refuses_the_one_over_the_limit():
+    guard = (sdk.PLUGIN_DIR / "guard" / "index.js").read_text()
+    # Counted before next(), so the request is refused before it reaches the provider, and a bad value fails closed.
+    assert "ctx.on('llm/stream'" in guard and "++requests > limit" in guard
+    assert guard.index("++requests > limit") < guard.index("return next()")
+    assert "maxRequests must be a positive integer" in guard
+
+
+def test_a_plugin_cannot_take_an_id_the_patch_writes_itself(tmp_path):
+    patch = _patch(tmp_path, system_prompt="x", plugins=[], plugin_tools=[])
+    written = {row["id"] for row in patch if "id" in row} | {
+        item["id"] for row in patch for item in row.get("insert", [])}
+    assert written - {"looper-registered-plugin"} <= sdk.RESERVED_IDS | set(sdk.DISABLED)
+    assert "system-prompt" in sdk.RESERVED_IDS
+    with pytest.raises(sdk.CompositionRefused):
+        _compose(tmp_path, plugins=[{"id": "system-prompt", "name": "file:///x/index.js", "config": {}}])

@@ -2939,8 +2939,9 @@ Manager tools.
   control-plane lease refuses new sdk sessions, also when it is lost after the first check and
   before the process is recorded (the process is then ended before any prompt). A run or task
   budget cap cannot be checked before each model request here, so such a launch is refused before
-  any process starts (`budget_cap_unsupported`); the request-count limit stops the run at the
-  first response beyond it. Until the admission gateway ships, a plugin can still read this
+  any process starts (`budget_cap_unsupported`); the request-count limit is counted by the guard
+  plugin inside the process and refuses request N + 1 before it leaves, so the endpoint never
+  receives it (every model call counts, including the session's own helper calls). Until the admission gateway ships, a plugin can still read this
   Profile's model API key, and so can the model's shell through the process table. The step's
   output, usage and session id are recorded as on the runner path. Platform tools, per-request admission,
   steering, agent rooms, read-only runs and Agent Profile plugins are not on this path yet.

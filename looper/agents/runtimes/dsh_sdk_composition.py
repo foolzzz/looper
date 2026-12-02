@@ -75,8 +75,10 @@ LOOPER_PLUGINS = ("guard", "bash")
 LOOPER_PLUGIN_IDS = {"guard": "looper-dsh-guard", "bash": "looper-dsh-bash"}
 # Entry ids the patch uses itself; an Agent Profile's plugin may not take one (``engine_options.RESERVED_IDS``).
 RESERVED_IDS = frozenset({"agent-default-model", "llm-deepseek", "sandbox-policy", "approval", "compaction-basic",
-                          *LOOPER_PLUGIN_IDS.values()})
+                          "system-prompt", *LOOPER_PLUGIN_IDS.values()})
 
+# The line the guard plugin writes to stderr when it refuses a model request over the limit.
+REQUEST_LIMIT_MARKER = "LOOPER_REQUEST_LIMIT:"
 KEY_ENV = "DEEPSEEK_API_KEY"
 DEFAULT_TOOL_TIMEOUT_S = 120
 MAX_TOOL_TIMEOUT_S = 600
@@ -130,7 +132,7 @@ def plugin_fingerprint(directory: Path = PLUGIN_DIR) -> str:
 
 # The digest of the tree that ships. A change to any plugin file must change this line in the same commit; the
 # launch recomputes the digest and refuses to start on a difference (a tampered or half-upgraded installation).
-LOOPER_PLUGINS_FINGERPRINT = "a7b9256f1dd45dc3a7921092b2eeeb61075427082575fd4aefd90956a274663b"
+LOOPER_PLUGINS_FINGERPRINT = "6816cd7c76027947b0370a2283d37d24cfac9f8a131b1b9e20c52fe4854ee8b4"
 
 
 def require_plugin_integrity(directory: Path = PLUGIN_DIR, expected: str | None = None) -> str:
@@ -160,7 +162,8 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
               key_env: str = KEY_ENV, plugin_dir: Path = PLUGIN_DIR,
               tool_timeout_s: int = DEFAULT_TOOL_TIMEOUT_S, read_only: bool = False,
               shell_env: Sequence[str] = (), plugins: Sequence[Mapping[str, Any]] = (),
-              plugin_tools: Sequence[str] = (), system_prompt: str | None = None) -> list[dict[str, Any]]:
+              plugin_tools: Sequence[str] = (), system_prompt: str | None = None,
+              max_requests: int | None = None) -> list[dict[str, Any]]:
     """The ``--patch`` rows of one sdk launch for a role.
 
     Complete configs: a patch replaces each plugin's config. ``add_dirs`` are the extra directories the session
@@ -190,6 +193,9 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
     if (isinstance(tool_timeout_s, bool) or not isinstance(tool_timeout_s, int)
             or not 0 < tool_timeout_s <= MAX_TOOL_TIMEOUT_S):
         raise CompositionRefused(f"the tool timeout must be a whole number of seconds from 1 to {MAX_TOOL_TIMEOUT_S}")
+    if max_requests is not None and (isinstance(max_requests, bool) or not isinstance(max_requests, int)
+                                     or max_requests < 1):
+        raise CompositionRefused("the request limit must be a positive whole number")
     if not route or not model or not base_url:
         raise CompositionRefused("the sdk entry needs a route, a model and an endpoint")
     cwd = Path(workspace).absolute()
@@ -207,7 +213,8 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
     rows: list[dict[str, Any]] = [{"id": name, "disabled": True} for name in DISABLED]
     rows += [{"id": name, "config": value} for name, value in config.items()]
     for plugin, extra in (
-        ("guard", {"allow": [*tools, *sorted(plugin_tools)], "roots": roots, "cwd": str(cwd)}),
+        ("guard", {"allow": [*tools, *sorted(plugin_tools)], "roots": roots, "cwd": str(cwd),
+                   **({"maxRequests": max_requests} if max_requests is not None else {})}),
         ("bash", {"roots": roots, "cwd": str(cwd), "envNames": sorted(shell_env),
                   "defaultTimeoutS": tool_timeout_s, "maxTimeoutS": MAX_TOOL_TIMEOUT_S}),
     ):
@@ -351,7 +358,8 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
             tool_timeout_s: int = DEFAULT_TOOL_TIMEOUT_S, read_only: bool = False,
             plugin_dir: Path = PLUGIN_DIR, expected_fingerprint: str | None = None,
             plugins: Sequence[Mapping[str, Any]] = (), plugin_tools: Sequence[str] = (),
-            system_prompt: str | None = None, identity: Mapping[str, str] = {}) -> SdkComposition:
+            system_prompt: str | None = None, identity: Mapping[str, str] = {},
+            max_requests: int | None = None) -> SdkComposition:
     """Everything a transport needs to start one sdk process for ``role``, or a refusal before anything is written."""
     fingerprint = require_plugin_integrity(plugin_dir, expected_fingerprint)
     _require_plugin_files(plugin_dir)
@@ -365,7 +373,7 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
                       add_dirs=add_dirs, effort=effort, context_window=context_window,
                       tool_timeout_s=tool_timeout_s, read_only=read_only, plugin_dir=plugin_dir,
                       shell_env=shell_environment_names(env), plugins=plugins, plugin_tools=plugin_tools,
-                      system_prompt=system_prompt)
+                      system_prompt=system_prompt, max_requests=max_requests)
     # Every refusal above comes before anything is created on disk.
     layout = prepare_layout(root, workspace=workspace, add_dirs=add_dirs)
     text = json.dumps(patch, sort_keys=True, ensure_ascii=False)
