@@ -456,6 +456,10 @@ def test_a_project_created_with_a_background_after_a_read_marks_its_tasks(
         await ops.keep_untrusted()
         _, (made,) = await _in_turn(ops, ("looper_projects", {
             "action": "create", "name": "fresh", "work_dir": str(tmp_path), "background": f"\n{TEXT}\n"}))
+        # After outside content a prompt text is written only once the user confirms it.
+        assert made["status"] == "needs_confirmation", made
+        _, (made,) = await _in_turn(ops, ("looper_confirm", {"confirmation_id": made["confirmation_id"]}),
+                                    message_id="m-2")
         assert made["status"] == "ok", made
         project = await pool.fetchrow("SELECT id FROM projects WHERE name = 'fresh'")
         # The dashboard's create: the operator's own, in a project whose background is marked.
