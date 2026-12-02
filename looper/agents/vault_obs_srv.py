@@ -141,9 +141,17 @@ async def call(config: Any, route: str, body: dict[str, Any], what: str) -> dict
     return data
 
 
-async def search(config: Any, words: list[str], query: str, limit: int, *, snippet_chars: int) -> dict[str, Any]:
-    data = await call(config, "/v1/search", {"query": query, "limit": limit}, "search")
+SEARCH_UNDER_LIMIT = 200  # obs-srv's own maximum: a folder filter is applied here, so ask for more hits first
+
+
+async def search(config: Any, words: list[str], query: str, limit: int, *, snippet_chars: int,
+                 under: tuple[str, ...] | None = None) -> dict[str, Any]:
+    data = await call(config, "/v1/search", {"query": query, "limit": SEARCH_UNDER_LIMIT if under else limit},
+                      "search")
     hits = data.get("hits") or []
+    if under:
+        hits = [hit for hit in hits if any(str(hit.get("path", "")).startswith(folder.rstrip("/") + "/")
+                                           for folder in under)]
     results = []
     for hit in hits[:limit]:
         item = {"path": hit["path"], "words": int(hit.get("matched_terms") or 0), "hits": int(hit.get("matched_terms") or 0),
@@ -178,3 +186,63 @@ async def write(config: Any, rel: PurePosixPath, content: str, expected_sha256: 
         raise OpError(ErrorCode.UNAVAILABLE, "obs-srv answered the write with no result: read the note before "
                                              "trying again")
     return {"sha256": done["sha256"], "commit": data.get("commit") or None}
+
+
+class Note:
+    """One note as obs-srv holds it: its bytes and sha256, or ``data`` None when it does not exist."""
+
+    __slots__ = ("data", "sha256")
+
+    def __init__(self, data: bytes | None, sha256: str | None) -> None:
+        self.data, self.sha256 = data, sha256
+
+
+async def read_note(config: Any, path: str) -> Note:
+    """The whole note (not cut at the tool's 64 KiB); a missing note is ``Note(None, None)``. ``ValueError`` when
+    obs-srv cut the content short."""
+    try:
+        data = await call(config, "/v1/read", {"paths": [path]}, "read")
+    except OpError as exc:
+        if exc.code is ErrorCode.NOT_FOUND:
+            return Note(None, None)
+        raise
+    found = (data.get("results") or [None])[0]
+    if not isinstance(found, dict) or not isinstance(found.get("content"), str) or not found.get("sha256"):
+        raise OpError(ErrorCode.UNAVAILABLE, "obs-srv answered the read with no note")
+    if found.get("truncated"):
+        raise ValueError("obs-srv cut the note short")
+    return Note(found["content"].encode("utf-8"), found["sha256"])
+
+
+async def apply_writes(config: Any, files: list[tuple[str, str, str | None]], reason: str) -> str | None:
+    """Write several notes in one ``/v1/apply`` (one commit, all or nothing): ``(path, content, expected sha256 or
+    None to create)``. The commit id; not retried."""
+    ops = [{"op": "write", "path": path, "content": content, "sha256": expected or ""}
+           for path, content, expected in files]
+    data = await call(config, "/v1/apply", {"ops": ops, "reason": reason}, "write")
+    results = data.get("results")
+    if not isinstance(results, list) or len(results) != len(ops):
+        raise OpError(ErrorCode.UNAVAILABLE, "obs-srv answered the write with no result: read the notes before "
+                                             "trying again")
+    return data.get("commit") or None
+
+
+async def history(config: Any, path: str, limit: int = 50) -> list[dict[str, Any]]:
+    """The commits that touched ``path``, newest first: ``hash``, ``subject`` and ``change`` (A, M, D, R)."""
+    data = await call(config, "/v1/history", {"path": path, "limit": limit}, "history")
+    entries = data.get("entries")
+    return [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+
+
+async def history_read(config: Any, path: str, commit: str) -> Note:
+    """The note as it was at ``commit``."""
+    data = await call(config, "/v1/history/read", {"path": path, "commit": commit}, "history read")
+    if not isinstance(data.get("content"), str):
+        raise OpError(ErrorCode.UNAVAILABLE, "obs-srv answered the history read with no note")
+    content = data["content"].encode("utf-8")
+    return Note(content, data.get("sha256"))
+
+
+async def status(config: Any) -> dict[str, Any]:
+    """obs-srv's answer about the configured vault (it needs the token and, when set, the vault name)."""
+    return await call(config, "/v1/status", {}, "status")

@@ -125,7 +125,7 @@ def test_search_keeps_limit_and_query_validation(config: vault.VaultConfig, fake
             asyncio.run(vault.search(config, query, limit))
         assert caught.value.code is ErrorCode.INVALID
     with pytest.raises(OpError, match="under"):
-        asyncio.run(vault.search(config, "x", 5, under=["codex-mem"]))
+        asyncio.run(vault.search(config, "x", 5, under="codex-mem"))
     assert fake.requests == []
     asyncio.run(vault.search(config, "x"))
     assert fake.requests[0]["body"]["limit"] == vault.SEARCH_DEFAULT_LIMIT
@@ -502,3 +502,13 @@ def test_a_conversation_cannot_carry_the_token_but_the_api_can(stored: dict[str,
     assert TOKEN not in str(caught.value)
     api = Call({"action": "knowledge_vault", "knowledge_vault": body}, Turn(channel=API_CHANNEL, chat=None), None)
     assert ops_settings._vault_values(api)["obs_srv_token"] == TOKEN
+
+
+def test_search_under_keeps_only_notes_in_those_folders(config: vault.VaultConfig, fake: Fake) -> None:
+    fake.respond = lambda route, body: (200, {"total": 3, "hits": [
+        {"path": "codex-mem/a.md", "matched_terms": 1, "snippet": "a"},
+        {"path": "codex-mem-other/b.md", "matched_terms": 1, "snippet": "b"},
+        {"path": "mine/c.md", "matched_terms": 1, "snippet": "c"}]})
+    found = asyncio.run(vault.search(config, "x", 5, under=["codex-mem/"]))
+    assert [r["path"] for r in found["results"]] == ["codex-mem/a.md"]
+    assert fake.requests[0]["body"]["limit"] == 200

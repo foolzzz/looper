@@ -15,8 +15,9 @@ from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import Any
 
-from . import memory_model as model, memory_write, untrusted, vault
+from . import memory_model as model, memory_write, untrusted, vault, vault_obs_srv
 from .advice_lint import _SECRETS
+from .ops import OpError
 
 INPUT_MAX_CHARS = 60_000
 RULES_MAX_CHARS = 16_000
@@ -97,8 +98,14 @@ async def assemble(config: vault.VaultConfig, settings: model.MemorySettings, ca
         if model.path_problem(path) or model._passes_link(config.path, path):
             raise DraftError("a draft input path is invalid or passes through a symbolic link")
         try:
-            data = await asyncio.to_thread(memory_write._read, config.path, path)
-        except (ValueError, OSError):
+            if config.backend == vault.OBS_SRV:
+                note = await vault_obs_srv.read_note(config, path)
+                data = note.data
+                if data is not None and len(data) > vault.READ_MAX_BYTES:
+                    raise ValueError("a draft input file is not bounded text")
+            else:
+                data = await asyncio.to_thread(memory_write._read, config.path, path)
+        except (ValueError, OSError, OpError):
             raise DraftError("a draft input file is unavailable or is not bounded UTF-8 text") from None
         if data is None:
             raise DraftError("a configured draft input file is missing")
@@ -275,11 +282,14 @@ def parse_reply(text: str, draft: DraftInput, config: vault.VaultConfig, setting
         raise DraftError("the draft contains credentials", reason=model.Reason.SECRET)
     try:
         parsed = memory_write.validate_changes(config, settings, kind or draft.kind, resolved)
+        # With obs-srv the notes the draft was shown are the preview's base; a note that changed since is caught
+        # by the sha256 check of the write, and becomes a conflict there.
+        root = memory_write.snapshot_of(draft.refs) if config.backend == vault.OBS_SRV else config.path
         for path, ref in touched_refs.items():
-            before = memory_write._read(config.path, path)
+            before = memory_write._read(root, path)
             if before is None or hashlib.sha256(before).hexdigest() != ref.sha256:
                 raise DraftError("a draft input file changed during drafting")
-        after, before = memory_write.replay(config.path, parsed)
+        after, before = memory_write.replay(root, parsed)
     except (ValueError, OSError, memory_write.WriteFailure):
         raise DraftError("the draft changes violate the target, format, length or anchor rules") from None
     stats = {}

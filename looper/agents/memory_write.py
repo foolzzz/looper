@@ -20,7 +20,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..db import connection, memory as store
-from . import memory_model as model, memory_settings, vault, vault_commit
+from . import memory_model as model, memory_settings, vault, vault_commit, vault_obs_srv
+from .ops import ErrorCode, OpError
 from .advice_lint import _SECRETS
 
 logger = logging.getLogger(__name__)
@@ -99,8 +100,24 @@ def validate_changes(config: vault.VaultConfig, settings: model.MemorySettings, 
     return parsed
 
 
-def _read(root: Path, path: str) -> bytes | None:
-    data = vault_commit._read(root, path)
+class Snapshot:
+    """Notes already read through obs-srv, standing in for the vault directory that ``replay`` and ``_read`` take:
+    a path not in it is a note that does not exist (as far as the preview knows)."""
+
+    def __init__(self, notes: Mapping[str, bytes | None] | None = None, shas: Mapping[str, str | None] | None = None):
+        self.notes: dict[str, bytes | None] = dict(notes or {})
+        self.shas: dict[str, str | None] = dict(shas or {})
+
+    def get(self, path: str) -> bytes | None:
+        return self.notes.get(path)
+
+
+class Unknown(Exception):
+    """obs-srv did not say whether a write happened: look at its history before trying again."""
+
+
+def _read(root: Path | Snapshot, path: str) -> bytes | None:
+    data = root.get(path) if isinstance(root, Snapshot) else vault_commit._read(root, path)
     if data is not None and len(data) > vault.READ_MAX_BYTES:
         raise ValueError("a memory target must be bounded UTF-8 text")
     return data
@@ -146,7 +163,7 @@ def _apply(change: Mapping[str, Any], before: bytes | None) -> bytes:
     return "".join(lines).encode("utf-8")
 
 
-def replay(root: Path, changes: Sequence[Mapping[str, Any]]) -> tuple[dict[str, bytes], dict[str, bytes | None]]:
+def replay(root: Path | Snapshot, changes: Sequence[Mapping[str, Any]]) -> tuple[dict[str, bytes], dict[str, bytes | None]]:
     """Preview sequential operations against current files without writing. Paths are knowledge-vault-relative."""
     before: dict[str, bytes | None] = {}
     after: dict[str, bytes] = {}
@@ -156,6 +173,37 @@ def replay(root: Path, changes: Sequence[Mapping[str, Any]]) -> tuple[dict[str, 
             before[path] = _read(root, path)
         after[path] = _apply(change, after.get(path, before[path]))
     return after, before
+
+
+def _obs(config: vault.VaultConfig) -> bool:
+    return config.backend == vault.OBS_SRV
+
+
+async def source(config: vault.VaultConfig, paths: Sequence[str]) -> Path | Snapshot:
+    """What ``replay`` reads from: the vault directory, or (obs-srv) the named notes read now. ``OpError`` when
+    obs-srv cannot be asked; ``ValueError`` for a note that is not bounded UTF-8 text."""
+    if not _obs(config):
+        return config.path
+    snapshot = Snapshot()
+    for path in dict.fromkeys(paths):
+        note = await vault_obs_srv.read_note(config, path)
+        if note.data is not None and len(note.data) > vault.READ_MAX_BYTES:
+            raise ValueError("a memory target must be bounded UTF-8 text")
+        snapshot.notes[path], snapshot.shas[path] = note.data, note.sha256
+    return snapshot
+
+
+async def replay_for(config: vault.VaultConfig, changes: Sequence[Mapping[str, Any]]):
+    """``replay`` of ``changes`` against the vault as it is now, off the event loop. Raises what replay raises, and
+    ``OpError`` when obs-srv cannot be asked."""
+    parsed = model.parse_changes(changes)
+    root = await source(config, [change["path"] for change in parsed])
+    return await asyncio.to_thread(replay, root, parsed)
+
+
+def snapshot_of(refs: Mapping[str, Any]) -> Snapshot:
+    """The notes a draft was shown (its references), as the root for checking the draft's changes."""
+    return Snapshot({ref.path: ref.content.encode("utf-8") for ref in refs.values()})
 
 
 _replace = vault_commit._replace
@@ -281,6 +329,93 @@ def _write(config: vault.VaultConfig, settings: model.MemorySettings, found: Map
     return result.commit
 
 
+def reason_prefix(row: Mapping[str, Any]) -> str:
+    return f"Looper memory {model.format_id(row['id'])} a{row['attempts']} rev{row['revision']} {row['content_hash'][:12]}"
+
+
+def reason_line(row: Mapping[str, Any]) -> str:
+    """The one-line commit reason obs-srv takes: the candidate, attempt, revision and content hash that recovery
+    looks for in its history, then the title."""
+    return f"{reason_prefix(row)}: {' '.join(str(row['title']).split())[:120]}"
+
+
+def _refused(error: OpError) -> WriteFailure:
+    code = {ErrorCode.CONFLICT: ("conflict", "base_changed")}.get(error.code, ("blocked", "vault_problem"))
+    return WriteFailure(*code)
+
+
+async def _write_obs_srv(config: vault.VaultConfig, settings: model.MemorySettings, found: Mapping[str, Any]) -> str | None:
+    """Read the notes, replay the confirmed changes over them, and write the result in one all-or-nothing
+    ``/v1/apply`` whose sha256 checks make a note changed since the read a conflict. The commit id; None when the
+    changes were already there."""
+    row, revision = found["candidate"], found["revision"]
+    changes = validate_changes(config, settings, row["kind"], revision["changes"])
+    if model.content_hash(row["id"], subject(settings, row), changes) != row["confirmed_hash"]:
+        raise WriteFailure("blocked", "commit_mismatch")
+    try:
+        snapshot = await source(config, [change["path"] for change in changes])
+        after, before = replay(snapshot, changes)
+    except OpError as error:
+        raise WriteFailure("blocked", "vault_problem") from error
+    changed = [path for path in after if after[path] != before[path]]
+    if not changed:
+        return None
+    try:
+        commit = await vault_obs_srv.apply_writes(
+            config, [(path, after[path].decode("utf-8"), snapshot.shas.get(path)) for path in changed],
+            reason_line(row))
+    except OpError as error:
+        if error.code is ErrorCode.UNAVAILABLE and "rejected the token" not in str(error):
+            raise Unknown from error
+        raise _refused(error) from error
+    if commit is None:
+        # Written, but the space keeps no commit: a written memory has to name one.
+        raise WriteFailure("blocked", "vault_problem")
+    return commit
+
+
+async def _recover_obs_srv(config: vault.VaultConfig, settings: model.MemorySettings, found: Mapping[str, Any]) -> str | None:
+    """The commit a write left in obs-srv's history (its reason names the candidate, attempt, revision and hash),
+    verified against the confirmed changes; None when no write happened. ``Unknown`` when obs-srv cannot be asked."""
+    row = found["candidate"]
+    changes = validate_changes(config, settings, row["kind"], found["revision"]["changes"])
+    if model.content_hash(row["id"], subject(settings, row), changes) != row["confirmed_hash"]:
+        raise WriteFailure("blocked", "commit_mismatch")
+    prefix = reason_prefix(row)
+    paths = list(dict.fromkeys(change["path"] for change in changes))
+    try:
+        histories = {path: await vault_obs_srv.history(config, path) for path in paths}
+        marked = {path: next((i for i, entry in enumerate(entries) if prefix in str(entry.get("subject", ""))), None)
+                  for path, entries in histories.items()}
+        commits = {histories[path][i]["hash"] for path, i in marked.items() if i is not None}
+        if not commits:
+            return None
+        if len(commits) != 1:
+            raise WriteFailure("blocked", "commit_mismatch")
+        commit = commits.pop()
+        notes: dict[str, bytes | None] = {}
+        actual: dict[str, bytes | None] = {}
+        for path in paths:
+            if marked[path] is None:
+                note = await vault_obs_srv.read_note(config, path)
+                notes[path] = actual[path] = note.data
+                continue
+            entries, at = histories[path], marked[path]
+            older = entries[at + 1]["hash"] if at + 1 < len(entries) and entries[at]["change"] != "A" else None
+            notes[path] = (await vault_obs_srv.history_read(config, path, older)).data if older else None
+            actual[path] = (await vault_obs_srv.history_read(config, path, commit)).data
+    except (OpError, KeyError, TypeError, ValueError) as error:
+        raise Unknown from error
+    try:
+        after, before = replay(Snapshot(notes), changes)
+    except WriteFailure:
+        raise WriteFailure("blocked", "commit_mismatch") from None
+    for path in paths:
+        if after[path] != actual[path]:
+            raise WriteFailure("blocked", "commit_mismatch")
+    return commit
+
+
 _thread_lock = vault_commit.thread_lock
 
 
@@ -342,11 +477,15 @@ class MemoryWriteService:
         if raw is None or raw.get("enabled") is not True:
             yield None
             return
-        config, _ = await vault.load()
+        config, _ = await vault.load_any()
         git_timeout = False
         if config is None:
             # A broken vault cannot supply a repository lock. Use the configured path only as a lock identity.
             key_text = "invalid-vault"
+            repo = None
+        elif _obs(config):
+            # One writer per obs-srv vault: obs-srv has no repository here to lock.
+            key_text = f"obs-srv:{config.obs_url}#{config.vault_name or ''}"
             repo = None
         else:
             try:
@@ -363,7 +502,7 @@ class MemoryWriteService:
             try:
                 # Reload after acquiring the cross-process lock: settings may have changed while waiting.
                 latest = await memory_settings.stored(conn)
-                latest_config, _ = await vault.load()
+                latest_config, _ = await vault.load_any()
                 if latest != raw or latest_config != config:
                     yield None
                     return
@@ -399,7 +538,7 @@ class MemoryWriteService:
     async def _failure(self, conn, row, failure):
         if getattr(failure, "result", None) is not None and failure.result.branch:
             from . import vault_commit_attention
-            config, _ = await vault.load()
+            config, _ = await vault.load_any()
             repo = await asyncio.to_thread(vault._git_root_sync, config.path)
             await vault_commit_attention.record(failure.result, repo=repo, db=conn)
         action = {model.State.BLOCKED: "block", model.State.CONFLICT: "conflict"}[failure.state]
@@ -443,21 +582,26 @@ class MemoryWriteService:
             if context is None:
                 return False
             conn, config, settings, problem, repo = context
-            if config is None or settings is None or repo is None:
+            obs = config is not None and _obs(config)
+            if config is None or settings is None or (repo is None and not obs):
                 reason = ("git_timeout" if problem == "git_timeout" else
                           "vault_problem" if config is None or settings is None else "not_git")
                 for record in await conn.fetch("SELECT id FROM memory_candidates WHERE destination='vault' AND state='writing'"):
                     async with self._candidate(conn, record["id"]) as found:
                         if found is not None:
                             await self._failure(conn, found["candidate"], WriteFailure("blocked", reason))
-            if repo is not None and settings is not None:
-                identity = str(repo)
+            if (repo is not None or obs) and settings is not None:
+                identity = str(repo) if repo is not None else f"obs-srv:{config.obs_url}#{config.vault_name or ''}"
                 if identity not in self._reconciled:
                     await self._reconcile(conn, config, settings, repo)
                     self._reconciled.add(identity)
-                await self._cleanup(conn, config, settings, repo)
+                if repo is not None:
+                    await self._cleanup(conn, config, settings, repo)
             if self._stopping or (self.drain is not None and self.drain.draining):
                 return False
+            if obs and settings is not None and await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM memory_candidates WHERE destination = 'vault' AND state = 'writing')"):
+                return False  # a write whose outcome obs-srv has not told yet: ask again on the next tick
             async with conn.transaction():
                 candidate = await conn.fetchrow("SELECT id, attempts FROM memory_candidates WHERE destination = 'vault' "
                                           "AND state = 'confirmed' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1")
@@ -485,6 +629,7 @@ class MemoryWriteService:
             yield await store.get(cid, db=conn) if row is not None and row["state"] == "writing" else None
 
     async def _attempt(self, conn, config, settings, problem, repo, cid):
+        unknown = False
         async with self._candidate(conn, cid) as found:
             if found is None:
                 return
@@ -494,9 +639,9 @@ class MemoryWriteService:
                     raise WriteFailure("blocked", "git_timeout")
                 if config is None or settings is None or problem:
                     raise WriteFailure("blocked", "vault_problem")
-                if repo is None:
+                if repo is None and not _obs(config):
                     raise WriteFailure("blocked", "not_git")
-                current_config, _ = await vault.load()
+                current_config, _ = await vault.load_any()
                 raw = await memory_settings.stored(conn)
                 if current_config != config or raw is None or model.check_settings(raw, config) != settings:
                     raise WriteFailure("blocked", "vault_problem")
@@ -510,51 +655,68 @@ class MemoryWriteService:
                             "ON (c.source_id, c.chat_id) = (e.source_id, e.chat_id) WHERE s.lead_id = $1",
                             source["lead_id"])
 
-                commit = await asyncio.to_thread(_write, config, settings, found, repo, self.runtime_root)
+                if _obs(config):
+                    commit = await _write_obs_srv(config, settings, found)
+                else:
+                    commit = await asyncio.to_thread(_write, config, settings, found, repo, self.runtime_root)
                 if commit is None:
                     await self._move(conn, cid, "dropped", "drop", reason="duplicate")
                 else:
                     await self._finish(conn, row, commit)
             except WriteFailure as error:
                 await self._failure(conn, row, error)
+            except Unknown:
+                unknown = True
             except subprocess.TimeoutExpired:
                 await self._failure(conn, row, WriteFailure("blocked", "git_timeout"))
             except subprocess.CalledProcessError:
                 await self._failure(conn, row, WriteFailure("blocked", "git_failed"))
             except (ValueError, OSError):
                 await self._failure(conn, row, WriteFailure("blocked", "vault_problem"))
+        if unknown:
+            # obs-srv did not say whether the write happened: settle it from its history, never write twice.
+            await self._reconcile_one(conn, config, settings, repo, cid)
 
     async def reconcile(self) -> None:
         async with self._locked() as context:
             if context is not None:
                 conn, config, settings, _, repo = context
-                if repo is not None and settings is not None:
+                if (repo is not None or (config is not None and _obs(config))) and settings is not None:
                     await self._reconcile(conn, config, settings, repo)
 
     async def _reconcile(self, conn, config, settings, repo):
         # Implemented below, sharing the exact verifier used before and after a normal merge.
         rows = await conn.fetch("SELECT * FROM memory_candidates WHERE destination = 'vault' AND state = 'writing'")
         for record in rows:
-            async with self._candidate(conn, record["id"]) as found:
-                if found is None:
-                    continue
-                row = found["candidate"]
-                try:
+            await self._reconcile_one(conn, config, settings, repo, record["id"])
+
+    async def _reconcile_one(self, conn, config, settings, repo, cid):
+        async with self._candidate(conn, cid) as found:
+            if found is None:
+                return
+            row = found["candidate"]
+            try:
+                if _obs(config):
+                    commit = await _recover_obs_srv(config, settings, found)
+                else:
                     commit = await asyncio.to_thread(_recover_commit, config, settings, found, repo)
-                    if commit:
-                        await self._finish(conn, row, commit)
-                    elif row["attempts"] < 3:
-                        await self._move(conn, row["id"], "confirmed", "recover")
-                    else:
-                        await self._failure(conn, row, WriteFailure("blocked", "interrupted"))
-                except WriteFailure as error:
-                    await self._failure(conn, row, error)
-                except subprocess.TimeoutExpired:
-                    await self._failure(conn, row, WriteFailure("blocked", "git_timeout"))
-                except subprocess.CalledProcessError:
-                    await self._failure(conn, row, WriteFailure("blocked", "git_failed"))
-                except (ValueError, OSError):
-                    await self._failure(conn, row, WriteFailure("blocked", "vault_problem"))
+                if commit:
+                    await self._finish(conn, row, commit)
+                elif row["attempts"] < 3:
+                    await self._move(conn, row["id"], "confirmed", "recover")
+                else:
+                    await self._failure(conn, row, WriteFailure("blocked", "interrupted"))
+            except WriteFailure as error:
+                await self._failure(conn, row, error)
+            except Unknown:
+                # obs-srv cannot be asked now: the candidate stays writing and the next pass asks again.
+                self._reconciled.discard(f"obs-srv:{config.obs_url}#{config.vault_name or ''}")
+            except subprocess.TimeoutExpired:
+                await self._failure(conn, row, WriteFailure("blocked", "git_timeout"))
+            except subprocess.CalledProcessError:
+                await self._failure(conn, row, WriteFailure("blocked", "git_failed"))
+            except (ValueError, OSError):
+                await self._failure(conn, row, WriteFailure("blocked", "vault_problem"))
 
     async def cleanup(self) -> None:
         async with self._locked() as context:
