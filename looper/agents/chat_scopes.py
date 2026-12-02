@@ -10,6 +10,8 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, ClassVar
 
+from .operator_identity import is_operator_sender
+
 FULL, LEGACY, CHAT_ONLY = "full", "legacy", "chat_only"
 SHELL_SETS = frozenset({FULL, LEGACY})
 
@@ -356,7 +358,7 @@ class Resolved:
 def resolve(*, sender: str | None, sender_kind: PrincipalKind | None, operator_id: str | None,
             config: ScopeConfig) -> Resolved:
     kind = sender_kind if sender_kind is not None else PrincipalKind.BOT
-    if kind is PrincipalKind.PERSON and operator_id and sender == operator_id:
+    if kind is PrincipalKind.PERSON and is_operator_sender(sender, operator_id):
         return Resolved(FULL, ScopeAudience.OPERATOR, kind, config.legacy_allowed)
     if sender in config.overrides:
         scope = config.overrides[sender].scope_id

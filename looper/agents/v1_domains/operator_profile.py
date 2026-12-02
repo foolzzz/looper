@@ -21,7 +21,10 @@ PROFILE = _object({
 }, closed=True)
 SOURCE = _object({"source": _NULL_STR}, closed=True)
 RESULTS: dict = {}
-VIEW = _object({"enabled": _BOOL}, closed=True)
+VIEW = _object({"enabled": _BOOL, "group_turns_isolated": _BOOL, "group_isolation_reason": _NULL_STR}, closed=True)
+HOLD_RULE_EN = ("Once the profile has been on, group turns return to main only when the profile is off AND main has "
+                "started a new session.")
+HOLD_RULE_ZH = "资料开启过之后，只有「资料关闭」且「主会话已开启新会话」，群聊回合才会回到主会话。"
 OPERATIONS = (
     Operation("profile.get", "POST", "/api/v1/profile/get",
               "Read the compiled operator profile.",
@@ -59,8 +62,14 @@ def _invalid(exc: operator_profile.ProfileError) -> OpError:
 
 async def impact(server, operation, arguments, principal, headers):
     if operation.operation_id == "profile_settings.update":
-        return (f"Set {operator_profile.ENABLED_KEY} to {str(arguments['enabled'] is True).lower()}? "
-                "This controls injection of the compiled profile into the Manager's private resident content.")
+        if arguments["enabled"] is True:
+            return (f"Set {operator_profile.ENABLED_KEY} to true? The compiled profile goes into the Manager's private "
+                    "resident content of the main session, so group turns no longer run in main: each group gets "
+                    "sessions of its own that hold only that group's chat, and groups no longer see your direct chats. "
+                    "A session search setting that is stored as enabled takes effect while this holds. Direct chats stay in main.")
+        return (f"Set {operator_profile.ENABLED_KEY} to false? New main turns get no profile. "
+                f"{HOLD_RULE_EN} Until then group turns stay in sessions of their own, because main's current "
+                f"session keeps what it was given. {HOLD_RULE_ZH}")
     if operation.operation_id != "profile_source.update":
         return None
     try:

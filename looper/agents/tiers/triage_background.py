@@ -47,7 +47,7 @@ async def dispatch(agent: ManagerAgent, envelope: MessageEnvelope, target: compl
     if agent._turned_off or not chat_settings.delivery_enabled():
         return
     try:
-        routed = session_routing.routes(agent.agent_id)
+        routed = session_routing.group_isolation(agent.agent_id) is session_routing.GroupIsolation.ISOLATED
         operator = await agent._router.completion_operator(target.channel_id) if routed else None
         batch = uuid.uuid4()
         rows = await store.claim(*target.key, batch, kind="triage")

@@ -220,8 +220,10 @@ async def _manager_session_labels() -> list[tuple[str, str | None]]:
     from .managers_api import DEFAULT_MANAGER_ID
     from .session_routing import SessionKey, SessionKind, resident_label
 
-    return [(resident_label(DEFAULT_MANAGER_ID, SessionKey(SessionKind(row["kind"]), row["channel_id"], row["chat"])),
-             row["runtime_type"]) for row in await manager_sessions.list(DEFAULT_MANAGER_ID) if row["session_id"]]
+    return [(resident_label(DEFAULT_MANAGER_ID, SessionKey(
+                SessionKind(row["kind"]), row["channel_id"], row["chat"],
+                scope_fingerprint=row.get("scope_fingerprint"))), row["runtime_type"])
+            for row in await manager_sessions.list(DEFAULT_MANAGER_ID) if row["session_id"]]
 
 
 async def reclaim_unused(runtime_root: Path) -> list[Path]:
@@ -229,6 +231,7 @@ async def reclaim_unused(runtime_root: Path) -> list[Path]:
     the session directories of agents whose saved session is not of their runtime type. A live task's persisted
     Planner storage label is kept too, including after the schedule's stored session was reset."""
     from ..db import agent_sessions, schedules, tasks
+    from .managers_api import DEFAULT_MANAGER_ID
 
     try:
         keep = await current_copies(runtime_root)
@@ -239,7 +242,7 @@ async def reclaim_unused(runtime_root: Path) -> list[Path]:
         saved += [(f"planner-schedule-{row['id']}", row["planner_session_runtime"])
                   for row in await schedules.list_schedules() if row["planner_session_id"]]
         saved += await tasks.live_planner_session_labels()
-        if session_routing.routing_enabled():
+        if session_routing.group_isolation(DEFAULT_MANAGER_ID) is session_routing.GroupIsolation.ISOLATED:
             saved += await _manager_session_labels()
         lines = command_lines()
         removed = reclaim(runtime_root, keep=keep, command_lines=lines)
