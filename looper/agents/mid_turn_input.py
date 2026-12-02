@@ -261,10 +261,11 @@ class MidTurnInputs:
 
     async def _mark_consumed(self, envelope: MessageEnvelope, token: TurnToken) -> None:
         """Make the consumption durable; a failure leaves today's at-least-once replay in charge."""
-        if self.agent._bus is None:
+        bus = getattr(self.agent, "_bus", None)
+        if bus is None:
             return
         try:
-            await self.agent._bus.mark_consumed(envelope, token.message_id)
+            await bus.mark_consumed(envelope, token.message_id)
         except Exception:
             logger.warning("could not record that %s was consumed into %s", envelope.message_id, token.message_id,
                            exc_info=True)
