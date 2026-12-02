@@ -17,6 +17,8 @@ before it asks the user (``research_order``; off by default).
 (``outbound_enabled``; off by default), configured only through ``outbound_gateway.get/update``.
 Lark is wired first; Telegram follows separately.
 
+``manager.shell_sandbox.enabled`` / ``.allowed_domains``: the default Manager's optional shell sandbox, off by
+default; its v1 operations are ``manager_shell_sandbox.get`` and ``manager_shell_sandbox.update``.
 ``manager.delivery_guard.enabled``: operator-only delivery guard configuration, disabled by default.
 The Manager behavior is wired separately; its v1 operations are ``delivery_guard.get`` and ``delivery_guard.update``.
 
@@ -50,9 +52,10 @@ refresh them. Until loaded, the switches are off and the brief's time is 09:15.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from datetime import time
 from enum import Enum
@@ -72,6 +75,9 @@ DEFAULT_RESEARCH_ORDER = False
 METRICS_ENABLED_KEY = "manager.metrics.enabled"
 DEFAULT_METRICS_ENABLED = False
 DELIVERY_GUARD_KEY = "manager.delivery_guard.enabled"
+SHELL_SANDBOX_KEY = "manager.shell_sandbox.enabled"
+SHELL_SANDBOX_DOMAINS_KEY = "manager.shell_sandbox.allowed_domains"
+DEFAULT_SHELL_SANDBOX_DOMAINS: tuple[str, ...] = ("*",)
 DEFAULT_DELIVERY_GUARD_ENABLED = False
 MID_TURN_INPUT_KEY = "manager.mid_turn_input.enabled"
 DEFAULT_MID_TURN_INPUT_ENABLED = False
@@ -133,6 +139,8 @@ _metrics_enabled = DEFAULT_METRICS_ENABLED
 _outbound_enabled = DEFAULT_OUTBOUND_ENABLED
 _outbound_limits = dict(OUTBOUND_DEFAULTS)
 _delivery_guard_enabled = DEFAULT_DELIVERY_GUARD_ENABLED
+_shell_sandbox_enabled = False
+_shell_sandbox_domains = DEFAULT_SHELL_SANDBOX_DOMAINS
 _mid_turn_input_enabled = DEFAULT_MID_TURN_INPUT_ENABLED
 _delivery_enabled = DEFAULT_DELIVERY_ENABLED
 _morning_brief_enabled = DEFAULT_MORNING_BRIEF_ENABLED
@@ -208,6 +216,64 @@ def outbound_limits() -> dict[str, float | int]:
 
 def outbound_view() -> dict[str, Any]:
     return {"outbound_enabled": outbound_enabled(), **outbound_limits()}
+
+
+def manager_shell_sandbox_enabled() -> bool:
+    return _shell_sandbox_enabled
+
+
+def manager_shell_sandbox_domains() -> tuple[str, ...]:
+    return _shell_sandbox_domains
+
+
+def set_manager_shell_sandbox(enabled: bool, domains: tuple[str, ...] = DEFAULT_SHELL_SANDBOX_DOMAINS) -> None:
+    global _shell_sandbox_enabled, _shell_sandbox_domains
+    _shell_sandbox_enabled, _shell_sandbox_domains = enabled, tuple(domains)
+
+
+def manager_shell_sandbox_view() -> dict[str, Any]:
+    return {"enabled": _shell_sandbox_enabled, "allowed_domains": list(_shell_sandbox_domains)}
+
+
+def checked_shell_sandbox_domains(domains: Sequence[str]) -> tuple[str, ...]:
+    """``*`` (every domain) or external domain names (``task_manager_network.validate_domains``); ValueError else."""
+    from . import task_manager_network
+
+    if isinstance(domains, str) or not all(isinstance(domain, str) for domain in domains):
+        raise ValueError("allowed_domains must be a list of strings")
+    named = task_manager_network.validate_domains([domain for domain in domains if domain != "*"])
+    return tuple(dict.fromkeys((*(["*"] if "*" in domains else []), *named)))
+
+
+def _stored_shell_sandbox_domains(raw: str | None) -> tuple[str, ...]:
+    """The stored list; one that cannot be read allows no domain rather than every one."""
+    if raw is None:
+        return DEFAULT_SHELL_SANDBOX_DOMAINS
+    try:
+        return checked_shell_sandbox_domains(json.loads(raw))
+    except (ValueError, TypeError):
+        logger.warning("Ignoring an unreadable %s: the sandboxed shell reaches no domain", SHELL_SANDBOX_DOMAINS_KEY)
+        return ()
+
+
+async def update_manager_shell_sandbox(changes: Mapping[str, Any]) -> dict[str, Any]:
+    """Persist the operator's choices; a key that is absent stays, null restores its default."""
+    values: dict[str, str | None] = {}
+    enabled, domains = _shell_sandbox_enabled, _shell_sandbox_domains
+    if "enabled" in changes:
+        value = changes["enabled"]
+        if value is not None and not isinstance(value, bool):
+            raise ValueError("enabled must be true, false or null")
+        values[SHELL_SANDBOX_KEY] = None if value is None else ("true" if value else "false")
+        enabled = bool(value)
+    if "allowed_domains" in changes:
+        value = changes["allowed_domains"]
+        domains = DEFAULT_SHELL_SANDBOX_DOMAINS if value is None else checked_shell_sandbox_domains(value)
+        values[SHELL_SANDBOX_DOMAINS_KEY] = None if value is None else json.dumps(list(domains))
+    if values:
+        await db_settings.put_settings(values)
+    set_manager_shell_sandbox(enabled, domains)
+    return manager_shell_sandbox_view()
 
 
 def delivery_guard_enabled() -> bool:
@@ -384,7 +450,7 @@ async def load() -> bool:
     """Read the stored settings. Called at startup and again when settings are saved or a configuration import is
     applied. A missing value is the default. A failed re-read turns the in-memory browser switches off while the
     stored rows may stay on, and still raises. Answers whether stopping a reply is on."""
-    from . import receipts_settings, status_card
+    from . import operator_profile, receipts_settings, status_card
     from .browser import browser_settings
 
     global _turn_context_enabled, _timezone, _reply_language
@@ -393,18 +459,22 @@ async def load() -> bool:
             STOP_ENABLED_KEY, COMPLETION_TURNS_KEY, RESEARCH_ORDER_KEY, METRICS_ENABLED_KEY, DELIVERY_GUARD_KEY,
             MID_TURN_INPUT_KEY,
             TURN_CONTEXT_KEY, TIMEZONE_KEY, REPLY_LANGUAGE_KEY, OUTBOUND_ENABLED_KEY, DELIVERY_ENABLED_KEY,
-            session_routing.ROUTING_KEY, session_routing.MAX_RESIDENT_KEY, status_card.ENABLED_KEY,
+            session_routing.ROUTING_KEY, session_routing.PROFILE_KEY, session_routing.PROFILE_HELD_KEY,
+            session_routing.MAX_RESIDENT_KEY,
+            status_card.ENABLED_KEY,
             session_routing.MAX_RESIDENT_TOTAL_KEY, session_routing.IDLE_RECLAIM_KEY,
             receipts_settings.ENABLED_KEY,
             browser_settings.ENABLED_KEY, browser_settings.USER_CHROME_KEY, browser_settings.DESKTOP_KEY,
             browser_settings.RETENTION_DAYS_KEY,
             *("channels.outbound." + key for key in OUTBOUND_DEFAULTS),
             MORNING_BRIEF_ENABLED_KEY, MORNING_BRIEF_TIME_KEY, MORNING_BRIEF_CUTOFF_KEY,
+            SHELL_SANDBOX_KEY, SHELL_SANDBOX_DOMAINS_KEY,
         ])
     except Exception as exc:
         browser_settings.note_unreadable(exc)
         raise
     session_routing.apply_stored(stored)
+    await operator_profile.backfill_held(stored)
     _turn_context_enabled = stored.get(TURN_CONTEXT_KEY) == "true"
     _timezone = stored.get(TIMEZONE_KEY)
     _reply_language = stored.get(REPLY_LANGUAGE_KEY, "zh-CN")
@@ -414,6 +484,8 @@ async def load() -> bool:
     set_metrics_enabled(stored.get(METRICS_ENABLED_KEY) == "true")
     set_research_order(stored.get(RESEARCH_ORDER_KEY) == "true")
     set_delivery_guard_enabled(stored.get(DELIVERY_GUARD_KEY) == "true")
+    set_manager_shell_sandbox(stored.get(SHELL_SANDBOX_KEY) == "true",
+                              _stored_shell_sandbox_domains(stored.get(SHELL_SANDBOX_DOMAINS_KEY)))
     set_mid_turn_input_enabled(stored.get(MID_TURN_INPUT_KEY) == "true")
     set_delivery_enabled(stored.get(DELIVERY_ENABLED_KEY) == "true")
     set_morning_brief_enabled(stored.get(MORNING_BRIEF_ENABLED_KEY) == "true")
@@ -517,8 +589,13 @@ async def update(body: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def session_routing_view() -> dict[str, Any]:
+    from .managers_api import DEFAULT_MANAGER_ID
+
+    reason = session_routing.isolation_reason(DEFAULT_MANAGER_ID)
     return {"session_routing_enabled": session_routing.routing_enabled(),
-            "max_resident": session_routing.max_resident()}
+            "max_resident": session_routing.max_resident(),
+            "group_turns_isolated": reason is not None,
+            "group_isolation_reason": None if reason is None else reason.value}
 
 
 def checked_session_routing(body: Mapping[str, Any]) -> dict[str, Any]:

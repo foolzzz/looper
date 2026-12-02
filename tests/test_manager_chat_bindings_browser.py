@@ -290,6 +290,8 @@ def test_real_serve_managers_readback_matches_typed_binding_writes(tmp_path, das
                 try:
                     page = context.new_page()
                     page.set_default_timeout(10000)
+                    from tests.dashboard_sign_in import sign_in_playwright
+                    sign_in_playwright(page, api.base_url, api.token)
                     page.goto(f"{api.base_url}/#settings/managers")
                     expect(_chats(page, "Manager")).to_contain_text("Example room")
                     expect(page.get_by_text("Implicit room", exact=True)).to_have_count(0)

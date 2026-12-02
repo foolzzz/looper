@@ -1026,6 +1026,8 @@ class Launch:
     llmrec: LlmrecRoute | LlmrecSkip | None = None
     # The outbound review's PreToolUse hook (``outbound_hook.ToolHook``) on a runtime with one; None: no hook.
     tool_hook: Any = None
+    # The default Manager's optional shell sandbox (``task_manager_sandbox.ShellSandbox``); None: not sandboxed.
+    shell_sandbox: Any = None
     # Frozen only for ACP; existing launch signatures and records do not include it.
     acp_reviewer: AcpReviewerSettings | None = None
 
@@ -1415,27 +1417,29 @@ async def _check_profile(values: Mapping[str, Any], roles: Iterable[AgentType]) 
             raise SettingsError(str(exc)) from None
 
 
-async def update_system(data: Any) -> dict[str, Any]:
+async def update_system(data: Any, *, expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
     from ..db import agent_setting_layers
 
     values = layer_update(data, Layer.SYSTEM)
     # The processor inherits the shared defaults too, but they need not run it: its launch says why when they cannot.
     await _check_profile(values, TOOL_ROLES)
-    await agent_setting_layers.put_layer(Layer.SYSTEM.value, None, None, values)
+    await agent_setting_layers.put_layer(Layer.SYSTEM.value, None, None, values, expected_env=expected_env)
     return await settings_view()
 
 
-async def update_role(role: str, data: Any) -> dict[str, Any]:
+async def update_role(role: str, data: Any, *,
+                      expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
     from ..db import agent_setting_layers
 
     agent = _role(role)
     values = layer_update(data, Layer.ROLE, agent)
     await _check_profile(values, [agent])
-    await agent_setting_layers.put_layer(Layer.ROLE.value, agent.value, None, values)
+    await agent_setting_layers.put_layer(Layer.ROLE.value, agent.value, None, values, expected_env=expected_env)
     return await settings_view()
 
 
-async def update_project(project_id: str, data: Any, role: str | None = None) -> dict[str, Any]:
+async def update_project(project_id: str, data: Any, role: str | None = None, *,
+                         expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
     """Set the project's layer, or with ``role`` that role's layer in the project."""
     import asyncpg
 
@@ -1448,7 +1452,8 @@ async def update_project(project_id: str, data: Any, role: str | None = None) ->
     # As for the shared defaults, the project layer's profile need not run the processor.
     await _check_profile(values, [agent] if agent else TASK_ROLES)
     try:
-        await agent_setting_layers.put_layer(scope.value, agent.value if agent else None, project_id, values)
+        await agent_setting_layers.put_layer(scope.value, agent.value if agent else None, project_id, values,
+                                             expected_env=expected_env)
     except asyncpg.ForeignKeyViolationError:  # deleted meanwhile
         raise SettingsNotFound(f"project {project_id!r} not found") from None
     return await project_settings_view(project_id)

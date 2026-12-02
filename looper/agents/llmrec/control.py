@@ -101,7 +101,7 @@ async def _bypass(launch, *, agent_id, task_id):
         from looper.db import activity
 
         try:
-            await activity.insert_activity(task_id=task_id, worker=agent_id, kind="error",
+            await activity.insert_activity(task_id=task_id, worker=agent_id, kind="error", category=activity.ActivityCategory.PROGRESS,
                 summary="Model requests of this run are not recorded: the recording proxy was unavailable.")
         except Exception:
             logger.debug("could not insert request recording bypass activity")
@@ -114,7 +114,7 @@ async def _gateway_unavailable(launch, *, agent_id, task_id):
         from looper.db import activity
 
         try:
-            await activity.insert_activity(task_id=task_id, worker=agent_id, kind="error",
+            await activity.insert_activity(task_id=task_id, worker=agent_id, kind="error", category=activity.ActivityCategory.PROGRESS,
                 summary="This run cannot start: the local gateway is unavailable.")
         except Exception:
             logger.debug("could not insert gateway failure activity")

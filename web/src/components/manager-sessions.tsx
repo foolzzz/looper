@@ -34,6 +34,8 @@ function SessionMarks({ row }: { row: ManagerSessionRow }) {
 
 interface SessionList {
   routing_enabled: boolean;
+  group_turns_isolated?: boolean;
+  group_isolation_reason?: string | null;
   sessions: ManagerSessionRow[];
 }
 
@@ -87,14 +89,20 @@ export function ManagerSessions({ managerId }: { managerId?: string }) {
     }
   };
 
-  const rows = view == null ? null : view.routing_enabled ? view.sessions : view.sessions.filter((row) => row.kind === "main");
+  const rows = view == null ? null : view.routing_enabled || view.group_turns_isolated ? view.sessions : view.sessions.filter((row) => row.kind === "main");
 
   return (
     <div className="mt-4 space-y-2" aria-label="Manager sessions">
       <h3 className="text-xs font-medium text-muted-foreground">会话</h3>
       {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
-      {view && !view.routing_enabled && (
+      {view && !view.routing_enabled && !view.group_turns_isolated && (
         <p className="text-sm text-muted-foreground">按会话分开是关的，这里只显示主会话。</p>
+      )}
+      {view && !view.routing_enabled && view.group_turns_isolated && (
+        <p className="text-sm text-muted-foreground">
+          按会话分开是关的，但群聊回合与主会话隔离：{view.group_isolation_reason === "main_holds_profile"
+            ? "主会话当前还保留着画像，在主会话发送 /new 开启新会话后才会恢复。" : "管家画像已开启。"}
+        </p>
       )}
       {rows == null ? (
         <p className="text-sm text-muted-foreground">正在读取会话…</p>

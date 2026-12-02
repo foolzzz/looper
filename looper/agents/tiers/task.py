@@ -60,6 +60,10 @@ from ...db import activity as db_activity, ledger as db_ledger, plans as db_plan
 # Told each task's id and final status when it ends.
 TaskEndListener = Callable[[str, str], Awaitable[None]]
 
+# What a Planner's final status means to the operator; any other reported status is progress.
+_STATUS_CATEGORY = {"completed": db_activity.ActivityCategory.STEP_FINISHED,
+                    "failed": db_activity.ActivityCategory.STEP_FAILED}
+
 
 def resolve_work_dir(raw: str | None) -> str:
     """The absolute directory a task runs in; there is no default.
@@ -557,7 +561,7 @@ class TaskRouter:
         project = await db_projects.get_task_project(task.task_id)
 
         async def note(kind: str, text: str) -> None:
-            await db_activity.insert_activity(task_id=task.task_id, worker="planner", kind=kind, summary=text[:500])
+            await db_activity.insert_activity(task_id=task.task_id, worker="planner", kind=kind, category=db_activity.ActivityCategory.PROGRESS, summary=text[:500])
 
         row = {"id": task.task_id, "work_dir": task.work_dir, "workspace_dir": task.workspace_dir,
                "workspace_mode": task.workspace_mode, "workspace_base": task.workspace_base}
@@ -640,7 +644,7 @@ class TaskRouter:
             await db_activity.insert_activity(
                 task_id=task_id,
                 worker="planner",
-                kind="phase",
+                kind="phase", category=_STATUS_CATEGORY.get(status, db_activity.ActivityCategory.PROGRESS),
                 summary=envelope.payload.get("summary", status),
             )
         except Exception:
@@ -722,7 +726,7 @@ class TaskRouter:
         try:
             worktree = await task_workspaces.finish(task_id, completed=True, pool=pool)
         except task_workspaces.TaskWorkspaceError as exc:
-            await db_activity.insert_activity(task_id=task_id, worker="planner", kind="error",
+            await db_activity.insert_activity(task_id=task_id, worker="planner", kind="error", category=db_activity.ActivityCategory.PROGRESS,
                                               summary=f"Warning: {exc}"[:500], pool=pool)
             return _WorkspaceFinish(warning=str(exc))
         except Exception:
@@ -731,7 +735,7 @@ class TaskRouter:
         if worktree is None or worktree.state is not task_workspaces.WorktreeState.REMOVED:
             return _WorkspaceFinish()
         await db_activity.insert_activity(
-            task_id=task_id, worker="planner", kind="phase",
+            task_id=task_id, worker="planner", kind="phase", category=db_activity.ActivityCategory.PROGRESS,
             summary=f"The task's work is on branch {worktree.branch} of {worktree.repo_dir}, "
                     f"at {(worktree.result_commit or '')[:12]}; its worktree is removed. Merge the branch "
                     "when you are ready: Looper does not"[:500], pool=pool)
@@ -761,7 +765,7 @@ class TaskRouter:
             finished = await self._finish_task_workspace(task_id, task.get("workspace_mode"), pool=conn)
             await db_tasks.update_task_status(task_id, "completed", pool=conn, notify=False)
             summary = "Completed by the operator in direct mode"
-            await db_activity.insert_activity(task_id=task_id, worker="operator", kind="phase", summary=summary,
+            await db_activity.insert_activity(task_id=task_id, worker="operator", kind="phase", category=db_activity.ActivityCategory.PROGRESS, summary=summary,
                                               pool=conn)
         loaded = self._tasks.get(task_id)
         if loaded is not None:

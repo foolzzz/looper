@@ -262,7 +262,7 @@ class GateCourier:
                                                receipt.external_ids[0] if receipt.external_ids else None)
         if not receipt.success:
             await db_activity.insert_activity(
-                task_id=row["task_id"], worker="planner", kind="error",
+                task_id=row["task_id"], worker="planner", kind="error", category=db_activity.ActivityCategory.PROGRESS,
                 summary=f"Gate {row['step_key']}: could not send to {chat.label()}: {receipt.error}"[:500])
         return True
 

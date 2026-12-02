@@ -171,7 +171,7 @@ def test_task_status_shape(monkeypatch, tmp_path):
         await _task(pool, work, mode="worktree")
         await pool.execute("INSERT INTO task_journal(task_id,step_id,kind,summary) VALUES "
                            "('task-one','','progress','Latest progress')")
-        await activity.insert_activity(task_id="task-one", kind="phase", summary="Recent activity", pool=pool)
+        await activity.insert_activity(task_id="task-one", kind="phase", category=activity.ActivityCategory.PROGRESS, summary="Recent activity", pool=pool)
         ops = TaskManagerOps(_platform(tmp_path), url="http://127.0.0.1:9")
         header = f"Bearer {ops.issue('task-one')}"
         answer = await ops.call(header, "task_status", {})

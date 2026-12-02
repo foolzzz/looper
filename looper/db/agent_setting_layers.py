@@ -128,18 +128,24 @@ async def list_layers(
     return layers
 
 
+class EnvChanged(Exception):
+    """The layer's environment is not the one the write expected: nothing was written."""
+
+
 async def put_layer(
     scope: str,
     role: str | None,
     project_id: str | None,
     values: Mapping[str, Any],
     *,
+    expected_env: Mapping[str, str | None] | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> None:
     """Set the fields in ``values`` on one layer (``None`` unsets a field; ``env`` replaces the list).
 
-    A row left with nothing set is removed. Raises ``asyncpg.ForeignKeyViolationError`` for an unknown project
-    or Agent Profile.
+    A row left with nothing set is removed. With ``expected_env`` (``{key: value}``), writes only while the layer's
+    environment is that one, compared in the write's transaction with the row locked, and raises ``EnvChanged``
+    otherwise. Raises ``asyncpg.ForeignKeyViolationError`` for an unknown project or Agent Profile.
     """
     unknown = sorted(set(values) - set(FIELDS))
     if unknown:
@@ -153,6 +159,18 @@ async def put_layer(
     placeholders = [f"${i}" + ("::jsonb" if c == "env" else "") for i, c in enumerate(columns, start=4)]
     assignments = ", ".join(f"{c} = EXCLUDED.{c}" for c in columns)
     async with pool.acquire() as conn, conn.transaction():
+        if expected_env is not None:
+            # Insert an empty row or take the existing one's lock, whichever it is: a change in flight is waited
+            # for, and its environment is what comes back. The rollback of a refusal removes an inserted row.
+            current = await conn.fetchval(
+                "INSERT INTO agent_setting_layers (scope, role, project_id) VALUES ($1, $2, $3) "
+                "ON CONFLICT (scope, (COALESCE(role, '')), (COALESCE(project_id, ''))) "
+                "DO UPDATE SET updated_at = agent_setting_layers.updated_at RETURNING env",
+                scope, role, project_id,
+            )
+            entries = json.loads(current) if isinstance(current, str) else current
+            if {entry["key"]: entry.get("value") for entry in entries} != dict(expected_env):
+                raise EnvChanged
         await conn.execute(
             f"INSERT INTO agent_setting_layers (scope, role, project_id, {', '.join(columns)}) "
             f"VALUES ($1, $2, $3, {', '.join(placeholders)}) "

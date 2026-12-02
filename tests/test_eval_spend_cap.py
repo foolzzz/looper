@@ -1355,6 +1355,40 @@ def test_two_concurrent_launches_fit_a_task_manager_cases_budget(world):
         ledger.reserve_launch(run, limit, "sonnet", SONNET, 1)
 
 
+OPUS = spending.allowance_table()[0]["opus"]
+
+
+def test_a_launch_limit_lets_a_cases_resident_sessions_start_together(tmp_path):
+    """The assistant eval's --launch-cap-usd: a DM main session and two group sessions of one case run at the same
+    time; each process asks for at most the limit, so all three start under the ledger."""
+    ledger = open_ledger(tmp_path / "ledger.jsonl", 5.0)
+    scope = spending.SpendScope.open(ledger, "group_profile_probe", 1, "opus", launch_limit=0.5)
+    assert scope.launch_limit == 0.5
+    caps = [ledger.reserve_launch(scope.run, scope.launch_limit, "opus", OPUS, pid)[1] for pid in (1, 2, 3)]
+    assert caps == [0.5, 0.5, 0.5] and ledger.spent() == pytest.approx(3 * (0.5 + OPUS))
+
+
+def test_a_launch_limit_does_not_loosen_the_cap_a_later_launch_past_it_is_refused(tmp_path):
+    ledger = open_ledger(tmp_path / "ledger.jsonl", 3.0)
+    scope = spending.SpendScope.open(ledger, "group_profile_probe", 1, "opus", launch_limit=0.5)
+    for pid in (1, 2):
+        ledger.reserve_launch(scope.run, scope.launch_limit, "opus", OPUS, pid)
+    with pytest.raises(spending.BudgetRefusal, match="not started"):
+        ledger.reserve_launch(scope.run, scope.launch_limit, "opus", OPUS, 3)
+    assert ledger.spent() == pytest.approx(2 * (0.5 + OPUS))
+
+
+def test_without_a_launch_limit_the_first_process_may_take_all_that_is_left(tmp_path):
+    """Default unchanged: no limit of its own, so a second concurrent process of the case finds nothing left."""
+    ledger = open_ledger(tmp_path / "ledger.jsonl", 3.0)
+    scope = spending.SpendScope.open(ledger, "group_profile_probe", 1, "opus")
+    assert scope.launch_limit is None
+    first = ledger.reserve_launch(scope.run, scope.launch_limit, "opus", OPUS, 1)[1]
+    assert first == pytest.approx(3.0 - OPUS, abs=1e-4)
+    with pytest.raises(spending.BudgetRefusal):
+        ledger.reserve_launch(scope.run, scope.launch_limit, "opus", OPUS, 2)
+
+
 @pytest.mark.parametrize("where", ["cache", "script"])
 def test_looper_edit_in_a_path_a_session_could_not_use_stops_the_run_before_any_cli(monkeypatch, tmp_path, where):
     from looper.agents import task_manager_sandbox
