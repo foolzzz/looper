@@ -598,7 +598,9 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   runtime declaring `MID_TURN_INPUT` and a resident implementing the native input interface (currently the
   non-hosted Claude Code resident). Both inputs must resolve to the operator; other sessions, API clients,
   commands, gate/intent replies, attachments, quotes and chats with pending confirmations retain their queue
-  path. With routing off, merging also requires the same chat. Earlier queued messages keep their order.
+  path. With routing off, merging also requires the same chat: a message from any other chat is not merged, it
+  queues behind the running turn and gets its own reply. A merged message from the same chat is answered by
+  the one combined reply. Earlier queued messages keep their order.
   A typed input phase closes admission when top-level model generation begins, an addition is folded,
   or a top-level tool result arrives, before event callbacks; the next assistant tool call reopens the
   tool-wait window. Subagent generation does not close that window.
@@ -610,6 +612,11 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   protocol supports UUID ownership, an unconfirmed addition reserves its next native turn and buffers
   output only through that native turn's own top-level result. Its queued caller claims it by message id
   without writing stdin again or restarting the resident, even when other queued work runs before claim.
+  The moment the resident takes an addition as input (its write is confirmed, or its native turn begins), the
+  bus journal records on the stored message the turn it was consumed into (`consumed_into_turn`); a restart
+  does not replay such a message, so it is answered once and its tools run once. A message not yet consumed is
+  still replayed. A reserved addition that is stopped while an earlier completion waits for it ends with the
+  usual stopped reply (a stop is logged by type at INFO, not as an error); the completion falls back as before.
   With account admission enabled, the native reservation retains its session's existing slot until claim,
   completion or withdrawal; claiming it transfers that slot instead of acquiring a second one.
   Its run records the injected input actually
