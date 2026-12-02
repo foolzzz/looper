@@ -5493,12 +5493,22 @@ evaluation is required before the original schedule requirement is complete.
   and the settling of a send lock the episode counter. A refused send is tried
   again up to 3 times, after 1, then 5, then 15 minutes. The fourth refusal is
   `gave_up`. A send that raises, times out, or that the channel reports as
-  unknown is `uncertain` and is never sent again. In Telegram's direct mode
-  most network errors are unknown, so they become `uncertain` and a summary
-  line, not another try. The same is true of a multi-part message of which any
-  part already left, and of an outbound send whose result was not readable. A
-  restart leaves `pending` as it is and settles `sending` to `uncertain`; a
-  notice whose text was not yet written when the process stopped is not sent.
+  unknown is `uncertain` and is not sent again, unless the channel was already
+  in a failed-delivery streak (`failed_since` at or before the claim) and the
+  row is still inside Lark's one-hour idempotency window (`now - created_at`
+  is under one hour; a row exactly one hour old is not sent again). That retry
+  is `pending` on the same backoff, with the same key (`looper-notice-<row id>`;
+  a split message uses one derived key per part). A lark-cli `network` error
+  whose subtype is `dns` or `tls` proves the call never left and is a refusal,
+  so the existing retry applies even outside that window. Subtype `transport`
+  is what connection refused is classified as, and it does not prove the call
+  was unsent, so it stays unknown. A restart leaves `pending` as it is and
+  settles `sending` to `uncertain`; a notice whose text was not yet written
+  when the process stopped is not sent. In Telegram's direct mode most network
+  errors are unknown, so outside a failed-delivery streak they become
+  `uncertain` and a summary line, not another try. The same is true of a
+  multi-part message of which any part already left, and of an outbound send
+  whose result was not readable.
   While the server is draining, due retries wait. If a pending retry's schedule
   no longer notifies, has no target, keeps the alert on the dashboard, or the
   chat is off the allowlist, it is `gave_up` without another send. A schedule
@@ -5514,12 +5524,12 @@ evaluation is required before the original schedule requirement is complete.
   | --- | --- | --- |
   | The alert switches on (e opens) | Created `pending`, no due time. Every `pending` row of an earlier episode, alert or recovery, becomes `superseded`; one whose text was written and that no send had tried is recorded as `dashboard` in the outbox, in the switch's transaction | |
   | The notice is written | `pending`, due now; `dashboard` if it does not go to a chat (also when a later switch had already superseded it). A chat notice already `superseded` stays so, is not sent, and is recorded as `dashboard` in the outbox | The same |
-  | The alert switches off (e closes) | A `pending` alert becomes `superseded` and is not sent, and is recorded as `dashboard` in the outbox if its text was written and no send had tried it. A `sending` alert stays until its result | Created `pending`, no due time |
-  | Due, while `pending` | Claim `sending` and send | Claim `sending` only when the alert is neither `pending` nor `sending`. Otherwise stay `pending`, and do not count a retry |
+  | The alert switches off (e closes) | A `pending` alert becomes `superseded` and is not sent, except one already queued to go out again after an unknown during an outage: that one stays `pending`. A superseded row is recorded as `dashboard` in the outbox if its text was written and no send had tried it. A `sending` alert stays until its result | Created `pending`, no due time |
+  | Due, while `pending` | Claim `sending` and send. An unknown queued again whose row is now an hour old or older settles `uncertain` without another send | Claim `sending` when the alert is terminal, or `pending` only because an unknown is queued to go out again. A `sending` alert, and any other `pending` alert, waits and does not count a retry |
   | Send accepted | `sent` | `sent` |
   | Send refused, fewer than 3 retries | `pending`, after 1, then 5, then 15 minutes; `superseded` if e has closed or a later episode is open | `pending`, on the same backoff; `superseded` if a later episode has opened |
   | Send refused after 3 retries | `gave_up`; `superseded` in the same cases | `gave_up`; `superseded` in the same case |
-  | Send raised, timed out, or unknown | `uncertain`, never sent again | `uncertain`, never sent again |
+  | Send raised, timed out, or unknown | `uncertain`, not sent again, unless the failed-delivery streak started at or before the claim and the row is under one hour old: then `pending` on the refusal backoff with the same key. `superseded` instead when the episode has already moved | the same |
   | A later episode opens | A `pending` alert is `superseded`. A `sending` one stays until its result | A `pending` recovery is `superseded` and is not sent. A `sending` one stays until its result |
   | The schedule is deleted | The rows go with it. A finished send updates nothing | The rows go with it. A finished send updates nothing |
   | The process restarts | `pending` stays. `sending` becomes `uncertain` | `pending` stays. `sending` becomes `uncertain` |
@@ -5529,7 +5539,8 @@ evaluation is required before the original schedule requirement is complete.
   `gave_up` or `superseded` (the chat was to get it and did not) adds
   `补充：<local time> 的失败告警没有送达，涉及连续 <n> 次运行。` for a failure
   alert, and the same shape without the streak for another kind. `uncertain`
-  says `可能没有送达` instead. `<n>` is the streak at the latest failure of that
+  or `sending` says `可能没有送达`. A `pending` alert says `正在补发`. The resent
+  alert itself starts with `补发：原定 <local time> 发出`. `<n>` is the streak at the latest failure of that
   episode, not the count when the alert opened. A later episode does not send
   the previous episode's pending text, and its recovery does not name the
   previous episode's alert. A recovery that itself fails is retried with the
@@ -9874,7 +9885,7 @@ PostgreSQL is a hard startup dependency. All data paths:
 | `schedule_runs` | Each firing of a schedule: `scheduled_for`, `fired_at`, `trigger` (`scheduled`, `catch_up`, `manual`), `missed`, `status` (`queued`, `gating`, `running`, then once `completed`, `failed`, `stopped`, `cancelled`, `timed_out`, `gate_failed`, or `skipped_overlap`, `skipped_missed`, `skipped_gate`, `skipped_budget`, `skipped_busy`), `task_id` (null when skipped, or once the task is deleted), `summary`, `cost_usd`, `error`, `gate_output`, `run_timeout_seconds` (the timeout it started with; null: none), `carried_from` (the latest run whose unfinished input it was given), `carried_on` (its own unfinished input was handed on to a later run), `finished_at`, `firings` (how many firings it stands for: a repeated skip is counted on one run, from `scheduled_for` to `finished_at`); going with its schedule |
 | `schedule_notifications` | Every message about a schedule: `run_id`, `kind` (`run`, and an `_alert` and a `_recovered` for each of `failures`, `stale`, `deadline`, `overlap`, `check`, `skip`), `channel`, `chat`, `text`, `status` (`sent`, `failed`, `dashboard`), `error`, `manager_event_id` (the completion event that told a run's message: the Manager's reply or its fallback; NULL otherwise; a partial index, built online on an existing database); going with its schedule |
 | `schedule_notice_episodes` | The latest episode of one alert kind of one schedule: `schedule_id`, `kind`, `episode`, `is_open`; goes with its schedule |
-| `schedule_notice_retries` | One episode of one alert kind of one schedule: `schedule_id`, `kind` (`failures`, `stale`, `deadline`, `overlap`, `check`, `skip`; a completion notice is not a row), `episode` (increases when that kind's failure period opens and is not reused), `role` (`alert` or `recovery`), `run_id` (null when the notice has no run), `state` (`pending`, claim `sending`, then `sent`, `uncertain`, `gave_up`, `superseded` or `dashboard`), `retries` (at most 3, backoff 1 then 5 then 15 minutes), `next_attempt_at`, `error`, `failures` (the streak on a failure alert), `text` (the plain body; a recovery's supplement is chosen when the row is claimed), `channel`, `chat` (the target when the text was written, then the target of the latest claimed send), `created_at` (the scheduler clock); unique on `(schedule_id, kind, episode, role)`; goes with its schedule. Terminal rows stay until prune. A restart leaves `pending` and settles `sending` to `uncertain`, which is not sent again. A notice still `sending` is described as maybe not delivered |
+| `schedule_notice_retries` | One episode of one alert kind of one schedule: `schedule_id`, `kind` (`failures`, `stale`, `deadline`, `overlap`, `check`, `skip`; a completion notice is not a row), `episode` (increases when that kind's failure period opens and is not reused), `role` (`alert` or `recovery`), `run_id` (null when the notice has no run), `state` (`pending`, claim `sending`, then `sent`, `uncertain`, `gave_up`, `superseded` or `dashboard`), `retries` (at most 3, backoff 1 then 5 then 15 minutes), `next_attempt_at`, `error`, `failures` (the streak on a failure alert), `text` (the plain body; a recovery's supplement is chosen when the row is claimed), `channel`, `chat` (the target when the text was written, then the target of the latest claimed send), `created_at` (the scheduler clock); unique on `(schedule_id, kind, episode, role)`; goes with its schedule. Terminal rows stay until prune. A restart leaves `pending` and settles `sending` to `uncertain`, which is not sent again. A notice still `sending` is described as maybe not delivered. Each send of a row uses the idempotency key `looper-notice-<id>` (one derived key per part when the text is split). An unknown during a failed-delivery streak is sent again within one hour of `created_at`; otherwise it is not |
 | `system_settings` | Settings shared by the whole system, one value per key (no row = the built-in default), such as the last library import's report and the scheduler's `scheduler.min_interval_seconds` and `scheduler.run_timeout_seconds` |
 | `library_items` | The capability catalog: kind, name, `origin` (`machine`, `upload`, `git`, `ui` or `project`), `modified`, `owner_project_id` (a project-authored item; goes with its project), `description`, source label, declared version, `sha256` of the files, size, file count, `imported_at`, `skill_version` (the current project-skill version; null when the item has none) |
 | `library_files` | Each catalog item's files: relative path, UTF-8 content, sha256, executable bit |
