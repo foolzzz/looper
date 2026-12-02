@@ -220,7 +220,8 @@ def test_manager_provider_registration_keeps_registry_warnings(monkeypatch: pyte
     warnings = ["glm-5.3[1m]: a Claude Code convention; other runtimes send it verbatim"]
     create = AsyncMock(return_value={"provider": provider, "warnings": warnings})
     monkeypatch.setattr(profile_registry, "create_provider", create)
-    answer = asyncio.run(_providers(SimpleNamespace(arguments={"action": "register", **fields})))
+    call = SimpleNamespace(arguments={"action": "register", **fields}, turn=SimpleNamespace(client_id=None))
+    answer = asyncio.run(_providers(call))
     create.assert_awaited_once_with(fields)
     assert answer["warnings"] == warnings
 

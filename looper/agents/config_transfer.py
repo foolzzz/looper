@@ -1147,8 +1147,9 @@ class _FileLayer:
 
 class _Importer:
     def __init__(self, conn: Any, target: _Target, apply: bool,
-                 created_directories: list[Path] | None = None) -> None:
+                 created_directories: list[Path] | None = None, client: bool = False) -> None:
         self.conn = conn
+        self.client = client  # an API client's import (``env_guard``)
         self.created_directories = created_directories
         self.target = target
         self.apply = apply
@@ -1343,6 +1344,7 @@ class _Importer:
                                f"{self.runtimes[name][1].name} runtime here")
 
     async def provider(self, entry: Any) -> None:
+        from . import env_guard
         from .profile_registry import Endpoint, ProviderSpec, RegistryError, ResolvedModel
         from ..db import config_transfer as db
 
@@ -1413,6 +1415,7 @@ class _Importer:
                 current["endpoints"].sort(key=lambda e: e["protocol"])
             action = self.outcome("providers", label, current, _differs({**values, "api_key": key}, current,
                                                                        (*values, "api_key")))
+            env_guard.imported_provider(self.client, current, values)
             if self.apply and action in (Action.ADDED, Action.CHANGED):
                 provider_id = await db.write_provider(self.conn, row["id"] if row else None, values, key)
             from dataclasses import replace
@@ -1651,7 +1654,10 @@ class _Importer:
     async def _write_layer(self, section: str, label: str, key: tuple[str, str | None, str | None],
                            current: Mapping[str, Any] | None, values: Mapping[str, Any], profile_id: str | None,
                            ) -> None:
+        from . import env_guard
+
         action = self.outcome(section, label, current, _differs(values, current, _LAYER_FIELDS))
+        env_guard.imported_layer(self.client, current, values)
         if self.apply and action in (Action.ADDED, Action.CHANGED):
             from ..db import config_transfer as db
 
@@ -2777,7 +2783,7 @@ class _Importer:
 
 
 async def import_config(conn: Any, data: Mapping[str, Any], *, apply: bool,
-                        created_directories: list[Path] | None = None) -> Plan:
+                        created_directories: list[Path] | None = None, client: bool = False) -> Plan:
     """The import's plan for ``data`` (from ``read_file``); with ``apply`` also written, in the caller's
     transaction. Raises ``ConfigFileError`` when the result would break a catalog cap."""
     validate_document(data)
@@ -2845,8 +2851,8 @@ async def import_config(conn: Any, data: Mapping[str, Any], *, apply: bool,
                 await conn.fetchrow("SELECT id FROM managers WHERE id = $1 FOR KEY SHARE", identity)
         if data.get("managers") or data.get("channels"):
             # Resolve the projected dependencies and reject the complete graph before any import writes.
-            await import_config(conn, data, apply=False)
-    importer = _Importer(conn, await _Target.read(conn), apply, created_directories)
+            await import_config(conn, data, apply=False, client=client)
+    importer = _Importer(conn, await _Target.read(conn), apply, created_directories, client)
     importer.block_acp_profiles(data)
     importer.imported_managers = {entry.get("id") for entry in data.get("managers", [])
                                   if isinstance(entry, Mapping) and isinstance(entry.get("id"), str)}
@@ -2918,14 +2924,14 @@ async def import_config(conn: Any, data: Mapping[str, Any], *, apply: bool,
     return importer.plan
 
 
-async def run_import(conn: Any, data: Mapping[str, Any], *, apply: bool) -> Plan:
+async def run_import(conn: Any, data: Mapping[str, Any], *, apply: bool, client: bool = False) -> Plan:
     """Preview ``data`` in a read-only transaction, or apply it in one transaction, on ``conn``: what both
-    v1 and the dashboard's import run."""
+    v1 and the dashboard's import run. ``client``: an API client's, which may not change what ``env_guard`` holds."""
     from .projects import project_directories
 
     with project_directories() as created:
         async with conn.transaction(isolation="read_committed" if apply else "repeatable_read", readonly=not apply):
-            plan = await import_config(conn, data, apply=apply, created_directories=created)
+            plan = await import_config(conn, data, apply=apply, created_directories=created, client=client)
     if apply:
         from .managers_api import _on_change
 

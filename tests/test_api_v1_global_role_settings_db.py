@@ -100,7 +100,7 @@ def test_global_layer_precedence_env_replacement_and_nullable_inheritance(tmp_pa
             assert status == 200 and _result("agent_settings.update_system", body)["system"]["values"]["run_budget_usd"] == 8
             status, body = await _post(server, "agent_settings/update_role", {"role": "worker", "values": {
                 "harness_prompt": "Role example", "run_budget_usd": 3, "system_prompt_mode": "replace",
-                "env": [{"key": "MODE", "value": "role"}, {"key": "BASE", "value": None}]}})
+                "env": [{"key": "MODE", "value": "role"}, {"key": "BASE", "value": None}]}}, operator=True)
             role = _result("agent_settings.update_role", body)["roles"]["worker"]
             assert status == 200 and role["effective"]["harness_prompt"] == {"value": "Role example", "source": "role"}
             assert role["effective"]["env"] == [{"key": "MODE", "value": "role", "source": "role"}]
@@ -114,7 +114,8 @@ def test_global_layer_precedence_env_replacement_and_nullable_inheritance(tmp_pa
             assert role["effective"]["run_budget_usd"] == {"value": 8, "source": "system"}
             assert role["effective"]["harness_prompt"] == {"value": "Shared example", "source": "system"}
             assert role["effective"]["system_prompt_mode"] == "append"
-            status, body = await _post(server, "agent_settings/update_role", {"role": "worker", "values": {"env": clear_env}})
+            status, body = await _post(server, "agent_settings/update_role", {"role": "worker", "values": {"env": clear_env}},
+                                       operator=True)
             assert status == 200 and body["result"]["roles"]["worker"]["values"]["env"] == []
             assert {e["key"]: e["value"] for e in body["result"]["roles"]["worker"]["effective"]["env"]} == {"BASE": "on", "MODE": "shared"}
             status, body = await _post(server, "agent_settings/get")
