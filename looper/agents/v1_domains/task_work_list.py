@@ -8,7 +8,7 @@ from ..ops.service import _plain
 
 _ROW = _object({
     **dict.fromkeys(("task_id", "title", "requirement_head", "project_id", "project_name", "status", "group",
-                     "created_at", "last_activity_at"), _STR),
+                     "created_at", "last_activity_at"), _STR), "gate_question": _NULL_STR,
     **dict.fromkeys(("run_no", "last_seq", "waiting_gates"), _INT),
     **dict.fromkeys(("needs_you", "unseen"), _BOOL), "ended_at": _NULL_STR}, closed=True)
 _SCHEDULE = _object({
@@ -16,15 +16,18 @@ _SCHEDULE = _object({
     **dict.fromkeys(("last_success_at", "last_task_id", "last_status", "last_ended_at"), _NULL_STR),
     "enabled": _BOOL, "running": _BOOL, "consecutive_failures": _INT}, closed=True)
 _PAGE = _object({"items": _array(_ROW), "counts": {"type": "object", "additionalProperties": _INT},
-                 "next_cursor": _NULL_STR}, closed=True)
-_SCHEDULE_PAGE = _object({"schedules": _array(_SCHEDULE), "next_cursor": _NULL_STR}, closed=True)
+                 "needs_you_total": _INT, "next_cursor": _NULL_STR}, closed=True)
+_SCHEDULE_PAGE = _object({"schedules": _array(_SCHEDULE), "failing_total": _INT, "next_cursor": _NULL_STR},
+                         closed=True)
 _RESULT = {**_object({**_PAGE["properties"], **_SCHEDULE_PAGE["properties"]}, ["next_cursor"], closed=True),
            "oneOf": [_PAGE, _SCHEDULE_PAGE]}
 RESULTS = {}
 OPERATIONS = (
     Operation("tasks.work_list", "POST", "/api/v1/tasks/work_list", "Read a work-list section.",
-        "Read a work-list section. Keyset pages include activity, waiting gates and unseen progress; "
-        "scheduled tasks are folded into one row per schedule. Operator-only.",
+        "Read a work-list section. Keyset pages include activity, waiting gates, the first line of the open "
+        "gate's question and unseen messages, gates and finished or failed steps (not progress); open pages "
+        "carry the total of tasks that need a reply, schedule pages the total of failing schedules, across all "
+        "pages. Scheduled tasks are folded into one row per schedule. Operator-only.",
         _object({"section": {"type": "string", "enum": ["open", "ended", "schedules"]},
             "project_id": _STR, "statuses": {"type": "array", "items": {"type": "string", "minLength": 1},
                                                "minItems": 1, "maxItems": 10},
