@@ -28,7 +28,7 @@ def obs():
 
 
 async def configure(fake, pool, **extra):
-    await vault.update_settings({"backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_token": TOKEN,
+    await vault.update_settings({"backend": "obs-srv", "obs_srv_scope": "whole_vault", "obs_srv_url": fake.url, "obs_srv_token": TOKEN,
                                  "writable": [], **extra})
     await memory_settings.update_settings({
         "enabled": True, "root": "mem", "rules_files": ["mem/AGENTS.md"], "required_frontmatter": ["kind"],

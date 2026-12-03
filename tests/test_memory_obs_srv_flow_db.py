@@ -34,7 +34,7 @@ def obs():
 
 
 async def configure(fake, pool, targets):
-    await vault.update_settings({"backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_token": TOKEN,
+    await vault.update_settings({"backend": "obs-srv", "obs_srv_scope": "whole_vault", "obs_srv_url": fake.url, "obs_srv_token": TOKEN,
                                  "writable": []})
     await memory_settings.update_settings(_body(targets), db=pool)
 
@@ -105,7 +105,7 @@ def test_a_confirmation_on_the_dashboard_is_written_through_obs_srv(monkeypatch,
 
 def test_the_commit_attention_does_not_run_git_for_an_obs_srv_vault(monkeypatch, obs):
     async def check(pool):
-        await vault.update_settings({"backend": "obs-srv", "obs_srv_url": obs.url, "obs_srv_token": TOKEN})
+        await vault.update_settings({"backend": "obs-srv", "obs_srv_scope": "whole_vault", "obs_srv_url": obs.url, "obs_srv_token": TOKEN})
         await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, $2)", "vault_commit.blocked.old",
                            '{"repo": "/nonexistent/repo", "branch": "looper/x", "worktree": "/w", "commit": "", '
                            '"reason": "hook_rejected"}')
