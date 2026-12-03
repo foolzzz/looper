@@ -32,7 +32,7 @@ from .. import RuntimeUnsupported, dsh, dsh_runner
 from ..channel import DeliveryResult, Fork, RunStartError
 from ..dsh_sdk_composition import (
     IDENTITY_ENV_ALLOWED,
-    KEY_ENV,
+    MODEL_VISIBLE_TOOLS,
     REQUEST_LIMIT_MARKER,
     SETTINGS_ENV_ALLOWED,
     CompositionRefused,
@@ -43,6 +43,7 @@ from ..dsh_sdk_composition import (
 from ..pricing import usage_event
 from ..runner.protocol import ErrorCode, ProtocolError
 from .errors import LeaseLost, SdkError
+from .gateway import Grant
 from .process import ProcessState, SdkProcess, ShutdownBudget
 from .runtime import SdkCapability, set_capability
 
@@ -185,8 +186,9 @@ class SdkRun:
 
     def __init__(self, *, manager: SessionManager, composition: SdkComposition, session_id: str, cwd: str,
                  route: str, model: str, effort: str, executable: str, max_turns: int, timeout_s: int,
-                 limits: Callable[[], Awaitable[TurnLimits]] | None = None) -> None:
+                 limits: Callable[[], Awaitable[TurnLimits]] | None = None, grant: Grant | None = None) -> None:
         self._limits = limits
+        self._grant = grant
         self._manager, self._composition, self._session_id = manager, composition, session_id
         self._cwd, self._route, self._model, self._effort = cwd, route, model, effort
         self._executable, self._max_turns, self._timeout_s = executable, max_turns, timeout_s
@@ -233,7 +235,8 @@ class SdkRun:
             self._process = await asyncio.to_thread(
                 self._manager.start, self._session_id, cwd=Path(self._cwd), provider=self._route, model=self._model,
                 effort=self._effort, role="worker", composition=self._composition, executable=self._executable,
-                on_note=self._on_note)
+                on_note=self._on_note,
+                secret=self._grant.token.encode() if self._grant is not None else None)
         except PluginInactive as exc:
             # No prompt was sent and the process group is gone: a typed refusal in the step's record.
             raise RuntimeUnsupported(f"{TYPED_REFUSAL}: plugin_inactive: {exc}") from None
@@ -267,7 +270,17 @@ class SdkRun:
         self._ready.set()
         self._forget_directory()
 
+    def _revoke(self) -> None:
+        """End the session's standing at the gateway first: a request the dying process still sends is refused."""
+        if self._grant is not None:
+            self._grant.revoked = True
+
+    def gateway_usage(self) -> dict[str, Any] | None:
+        """What the gateway metered for this run (admitted requests and the token usage it read), or None."""
+        return self._grant.meter.snapshot() if self._grant is not None else None
+
     async def _stop_process(self) -> None:
+        self._revoke()
         process = self._process
         if process is None:
             return
@@ -374,6 +387,7 @@ class SdkRun:
     def _stop(self, reason: str, process: SdkProcess | None, error: BaseException) -> None:
         self._stop_reason = reason
         self._stopped.set()
+        self._revoke()
         if process is not None:
             process.fail(error)  # ends the whole process group; the turn then fails with this reason
 
@@ -456,25 +470,40 @@ class SdkWorkerRuntime(dsh_runner.DshRunnerRuntime):
         if set(identity) != IDENTITY_ENV_ALLOWED:
             raise RuntimeUnsupported(f"{TYPED_REFUSAL}: run_identity: the launch carries no agent-run marker")
         session_id = "w" + uuid4().hex[:24]
+        max_requests = max_turns if max_turns > 0 else dsh_runner.RUN_MAX_REQUESTS
         text = dsh_runner._prompt_text(Path(prompt_file).read_text(encoding="utf-8"), launch, cwd=cwd)
         # The settings an operator may give a run are locale, time zone and terminal names; any other name of the
         # launch's environment is not passed on (the composition refuses it, and the runner drops it as well).
         settings = {name: value for name, value in dict(launch.env).items()
                     if name in SETTINGS_ENV_ALLOWED and isinstance(value, str)}
+        # The provider key stays in this process: the gateway admits each request of the session and forwards it with
+        # the key. The dsh process gets a per-session token over an inherited pipe, never the key.
+        try:
+            grant = self.manager.gateway.register(
+                session_id, upstream=policy.base_url, api_key=provider.api_key, model=policy.model,
+                tools=MODEL_VISIBLE_TOOLS["worker"], turn_open=lambda: self.manager.turn_open(session_id),
+                max_requests=max_requests)
+        except (OSError, ValueError, SdkError) as exc:
+            raise RuntimeUnsupported(f"{TYPED_REFUSAL}: gateway_unavailable: the DSH sdk gateway could not admit the "
+                                     f"session ({type(exc).__name__})") from None
         try:
             composition = compose(
                 root=self.manager.session_path(session_id), role="worker", route=policy.route, model=policy.model,
-                base_url=policy.base_url, workspace=cwd, inherited=child_env.inherited(), settings=settings,
-                binding={KEY_ENV: provider.api_key}, identity=identity,
-                max_requests=max_turns if max_turns > 0 else dsh_runner.RUN_MAX_REQUESTS,
+                base_url=grant.base_url, workspace=cwd, inherited=child_env.inherited(), settings=settings,
+                gateway=True, identity=identity,
+                max_requests=max_requests,
                 add_dirs=(*launch.knowledge.add_dirs, *launch.read_dirs), effort=policy.effort, context_window=launch.settings.resolved_model.model.context_window,
                 read_only=launch.read_only, system_prompt=text)
         except CompositionRefused as exc:
+            self.manager.gateway.revoke(session_id)
             raise RuntimeUnsupported(f"{TYPED_REFUSAL}: {exc}") from None
+        except BaseException:
+            self.manager.gateway.revoke(session_id)
+            raise
         return SdkRun(manager=self.manager, composition=composition, session_id=session_id, cwd=str(cwd),
                       route=policy.route, model=policy.model, effort=policy.effort,
-                      executable=str(self.dsh), max_turns=max_turns if max_turns > 0 else dsh_runner.RUN_MAX_REQUESTS,
-                      timeout_s=timeout_s, limits=limits)
+                      executable=str(self.dsh), max_turns=max_requests,
+                      timeout_s=timeout_s, limits=limits, grant=grant)
 
     def launch_record(self, launch: Launch) -> dict[str, Any]:
         record = super().launch_record(launch)
