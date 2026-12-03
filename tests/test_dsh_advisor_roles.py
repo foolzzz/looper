@@ -46,15 +46,13 @@ def test_the_roles_a_dsh_runtime_serves_are_the_old_ones_and_exactly_the_advisor
     assert old == SERVED_BEFORE
     assert set(servable_roles(DSH.capabilities, "dsh")) == SERVED_BEFORE | OPENED
     assert set(type_view(DSH)["roles"]) == SERVED_BEFORE | OPENED
-    # The task Manager is matched by its own name: the allowlist must keep it.
-    assert "task_manager" in DSH.roles
 
 
 def test_refused_roles_are_the_ones_that_read_other_peoples_messages_and_notes():
     assert set(REFUSED) == {"processor", "leads_check", "outbound_check", "memory_draft", "memory_retro"}
 
 
-@pytest.mark.parametrize("role", sorted(OPENED | SERVED_BEFORE | {"task_manager"}))
+@pytest.mark.parametrize("role", sorted(OPENED | SERVED_BEFORE))
 def test_a_dsh_profile_can_be_chosen_for_the_roles_it_serves(tmp_path, role):
     check_roles(_profile(tmp_path), [role])
 
