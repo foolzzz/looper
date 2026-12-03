@@ -168,7 +168,26 @@ V1_HEADERS = {"Cache-Control": "no-store"}
 
 # The dashboard build ships a small, fixed set of files; cap their cached bytes so a rebuilt
 # static directory cannot grow the cache without bound. LRU order is the dict's insertion order.
+# The per-file cap bounds the worst case at _STATIC_CACHE_MAX_ENTRIES * _STATIC_CACHE_MAX_FILE_BYTES;
+# a larger asset is still served, just read from disk on every request.
 _STATIC_CACHE_MAX_ENTRIES = 128
+_STATIC_CACHE_MAX_FILE_BYTES = 2 * 1024 * 1024
+
+
+def _stat_or_read_static(
+        file_path: Path, resolved: Path,
+        cached_keys: frozenset[tuple[Path, int, int]]) -> tuple[tuple[Path, int, int], bytes | None]:
+    """Worker-thread job for a dashboard request: stat the resolved file, read it only on a miss.
+
+    Both the stat and the blocking open() stay off the event loop. The key snapshot is taken on
+    the loop thread, so the worker never touches the cache itself; ``None`` bytes mark a hit.
+    """
+    stat = os.stat(resolved)
+    key = (resolved, stat.st_mtime_ns, stat.st_size)
+    if key in cached_keys:
+        return key, None
+    return key, file_path.read_bytes()
+
 
 # The Manager's tools (``ops.service``).
 AGENT_API = "/api/agent/v1/"
@@ -290,8 +309,8 @@ class AgentHTTPServer:
         self._supervisor = supervisor
         self._broadcaster = broadcaster or Broadcaster()
         self._static_dir = static_dir or default_static_dir()
-        # Dashboard file bytes keyed by (path, st_mtime_ns, st_size): a stat per request is cheap
-        # here, while the blocking open() on a cache miss runs in a worker thread.
+        # Dashboard file bytes keyed by the resolved (path, st_mtime_ns, st_size). The stat and any
+        # blocking open() run in a worker thread; only files at or below the per-file cap are stored.
         self._static_cache: dict[tuple[Path, int, int], bytes] = {}
         # Where the agents' files live: project knowledge is materialized under it.
         self._runtime_root = runtime_root
@@ -2242,7 +2261,7 @@ class AgentHTTPServer:
         if content_type is None:
             content_type = "application/octet-stream"
 
-        data = await self._read_static_bytes(file_path)
+        data = await self._read_static_bytes(file_path, resolved)
         policy = "".join(f"{key}: {value}\r\n" for key, value in DASHBOARD_HEADERS.items())
         response_headers = (
             f"HTTP/1.1 {HTTP_200}\r\n"
@@ -2256,23 +2275,28 @@ class AgentHTTPServer:
         writer.write(response_headers.encode("utf-8") + data)
         await writer.drain()
 
-    async def _read_static_bytes(self, file_path: Path) -> bytes:
+    async def _read_static_bytes(self, file_path: Path, resolved: Path) -> bytes:
         """Return dashboard bytes from the stat-keyed cache.
 
-        A cheap ``os.stat`` decides whether the cached copy is current; only a miss pays for the
-        blocking open(), and even that runs in a worker thread so the event loop never stalls on
-        the filesystem. A changed mtime or size invalidates the entry, so a rebuilt dashboard is
-        picked up without a restart.
+        One worker-thread hop per request runs the ``os.stat`` (a cold filesystem call can stall
+        for hundreds of milliseconds on this host) and, only on a miss, the blocking open(). The
+        key uses the resolved path from the traversal/symlink checks, so equivalent request
+        spellings of one file share an entry. A changed mtime or size invalidates the entry, so a
+        rebuilt dashboard is picked up without a restart. Files larger than
+        ``_STATIC_CACHE_MAX_FILE_BYTES`` are served but never cached.
         """
-        stat = os.stat(file_path)
-        key = (file_path, stat.st_mtime_ns, stat.st_size)
-        cached = self._static_cache.pop(key, None)
-        if cached is not None:
-            self._static_cache[key] = cached  # refresh LRU position
-            return cached
-        data = await asyncio.to_thread(file_path.read_bytes)
-        self._static_cache[key] = data
-        if len(self._static_cache) > _STATIC_CACHE_MAX_ENTRIES:
-            for stale_key in list(self._static_cache)[:-_STATIC_CACHE_MAX_ENTRIES]:
-                del self._static_cache[stale_key]
+        key, data = await asyncio.to_thread(
+            _stat_or_read_static, file_path, resolved, frozenset(self._static_cache))
+        if data is None:
+            cached = self._static_cache.pop(key, None)
+            if cached is not None:
+                self._static_cache[key] = cached  # refresh LRU position
+                return cached
+            # The entry was evicted between the key snapshot and this hop; re-read off the loop.
+            data = await asyncio.to_thread(file_path.read_bytes)
+        if len(data) <= _STATIC_CACHE_MAX_FILE_BYTES:
+            self._static_cache[key] = data
+            if len(self._static_cache) > _STATIC_CACHE_MAX_ENTRIES:
+                for stale_key in list(self._static_cache)[:-_STATIC_CACHE_MAX_ENTRIES]:
+                    del self._static_cache[stale_key]
         return data
