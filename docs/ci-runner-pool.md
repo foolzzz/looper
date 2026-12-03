@@ -105,9 +105,10 @@ Measured on this branch's head, four shards of a 4-way split at `-n 12` (one run
 | job (pod) cgroup, memory peak | 11.9 GB | 11.1 GB | 11.0 GB |
 | job cgroup limit / OOM kills | 16 GiB / 0 | 16 GiB / 0 | 16 GiB / 0 |
 
-- A first run with a 6 GB cap hit the cap in every shard (out-of-space errors in the database, then crash recovery
-  and hundreds of failures): the database's peak is well above the 2 to 4 GB seen at the end of earlier runs, because
-  the files of dropped schemas are only freed as the tests go. Use the peak, not the end value, when sizing.
+- A first run with a 6 GB cap hit the cap (out-of-space errors in the database, then crash recovery and hundreds of
+  failures in the shards that were read): the database's peak is well above the 2 to 4 GB seen at the end of
+  earlier runs, which were end-of-run readings. Why the peak is that high was not investigated. Size by the peak,
+  not by the end value.
 - Whose quota it counts against: the database container's cgroup has no memory limit (`memory.max` is `max`, and the
   container has no Docker memory limit), so its tmpfs and its memory are **not** bound by the pod's 16 GiB; they count
   against the node's memory. The job's own processes are bound by the pod quota; its peak includes page cache.
