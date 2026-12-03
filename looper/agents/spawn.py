@@ -176,7 +176,7 @@ def _problem(settings: AgentSettings, launch: Launch, role: str) -> str | None:
     """Why ``launch``, for ``role``, cannot run as a child: its settings, its runtime's roles and modes, its model's
     price or its route."""
     from .llmrec.gateway import unrecorded_run_problem
-    from .runtimes import ADAPTERS, Capability, can_replace_for
+    from .runtimes import ADAPTERS, Capability, can_replace_for, served_roles, serves_role
 
     if settings.error:
         return settings.error
@@ -186,9 +186,9 @@ def _problem(settings: AgentSettings, launch: Launch, role: str) -> str | None:
     if adapter is None or (not launch.explore and Capability.NO_TOOLS not in adapter.capabilities):
         return (f"Agent Profile {settings.profile.name!r} cannot run a spawned run: its runtime "
                 f"{settings.profile.runtime.type!r} has no mode without tools")
-    if adapter.roles is not None and role not in adapter.roles:
+    if not serves_role(adapter, role):
         return (f"Agent Profile {settings.profile.name!r} cannot run the {role}: its runtime "
-                f"{settings.profile.runtime.type!r} runs only the {', '.join(sorted(adapter.roles))}")
+                f"{settings.profile.runtime.type!r} runs only the {', '.join(sorted(served_roles(adapter)))}")
     if not launch.explore and not can_replace_for(adapter, launch):
         return (f"Agent Profile {settings.profile.name!r} cannot run a spawned run: its runtime "
                 f"{settings.profile.runtime.type!r} cannot replace its system prompt")
