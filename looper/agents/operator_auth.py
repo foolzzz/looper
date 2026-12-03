@@ -21,12 +21,14 @@ import os
 import re
 import secrets
 import stat
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from .held_file import HeldFile, Unusable
 from .request_guard import hostname, is_loopback
 
 logger = logging.getLogger(__name__)
@@ -86,6 +88,33 @@ def _open_root(runtime_root: Path) -> int:
         os.close(fd)
         raise
     return fd
+
+
+def _credential_file(info: os.stat_result) -> bool:
+    return info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600
+
+
+def _root_trusted(runtime_root: Path) -> bool:
+    """The checks of ``_open_root`` that a held read must repeat; False sends the caller to the ordinary read."""
+    try:
+        info = os.stat(runtime_root)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
+
+
+def _read_credential(runtime_root: Path, name: str, held: HeldFile | None, limit: int) -> bytes | None:
+    """A credential file's current bytes; the held descriptor answers when it can, else the ordinary read."""
+    if held is not None and _root_trusted(runtime_root):
+        try:
+            return held.read()
+        except Unusable:
+            pass
+    fd = _open_root(runtime_root)
+    try:
+        return _read_private(fd, name, runtime_root / name, limit)
+    finally:
+        os.close(fd)
 
 
 def _read_private(dir_fd: int, name: str, path: Path, limit: int = 4096) -> bytes | None:
@@ -243,11 +272,10 @@ def clear_password(runtime_root: Path) -> bool:
 
 def load_password(runtime_root: Path) -> PasswordRecord | None:
     path = runtime_root / PASSWORD_FILE
-    fd = _open_root(runtime_root)
-    try:
-        data = _read_private(fd, PASSWORD_FILE, path)
-    finally:
-        os.close(fd)
+    return _parse_password(_read_credential(runtime_root, PASSWORD_FILE, None, 4096), path)
+
+
+def _parse_password(data: bytes | None, path: Path) -> PasswordRecord | None:
     if data is None:
         return None
     try:
@@ -319,6 +347,17 @@ class Sessions:
         self._clock = clock
         self._memory: list[_Session] = []
         self._reported: str | None = None
+        self._held = None if runtime_root is None else HeldFile(
+            runtime_root / SESSIONS_FILE, limit=_SESSIONS_MAX_BYTES, accept=_credential_file)
+        self._parsed: tuple[bytes, list[_Session]] | None = None
+        self._parsed_lock = threading.Lock()
+
+    def _forget(self) -> None:
+        """This process changed the store: the next read starts from the file."""
+        if self._held is not None:
+            with self._parsed_lock:
+                self._parsed = None
+            self._held.drop()
 
     def _digest(self, session_id: str, binding: bytes) -> str:
         message = b"looper-session-v1\0" + binding + b"\0" + session_id.encode("utf-8", "surrogatepass")
@@ -338,12 +377,8 @@ class Sessions:
             return list(self._memory)
         path = self._root / SESSIONS_FILE
         try:
-            fd = _open_root(self._root)
-            try:
-                data = _read_private(fd, SESSIONS_FILE, path, _SESSIONS_MAX_BYTES)
-            finally:
-                os.close(fd)
-            sessions = [] if data is None else _parse_sessions(data)
+            data = _read_credential(self._root, SESSIONS_FILE, self._held, _SESSIONS_MAX_BYTES)
+            sessions = [] if data is None else self._parse_cached(data)
         except (OperatorTokenError, OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
             reason = str(exc) if isinstance(exc, (OperatorTokenError, OSError)) else (
                 f"operator credential {path} is not a session store; {_remedy(path)}")
@@ -355,6 +390,17 @@ class Sessions:
         self._reported = None
         return sessions
 
+    def _parse_cached(self, data: bytes) -> list[_Session]:
+        """Parsed once per distinct content: the bytes are compared in full, never a timestamp or a size."""
+        with self._parsed_lock:
+            if self._parsed is not None and self._parsed[0] == data:
+                return list(self._parsed[1])
+            self._parsed = None
+        sessions = _parse_sessions(data)
+        with self._parsed_lock:
+            self._parsed = (data, sessions)
+        return list(sessions)
+
     def _write(self, dir_fd: int | None, sessions: list[_Session]) -> None:
         if dir_fd is None:
             self._memory = sessions
@@ -365,6 +411,8 @@ class Sessions:
             _write_private(dir_fd, SESSIONS_FILE, (json.dumps(value) + "\n").encode())
         except OSError as exc:
             raise OperatorTokenError(f"cannot write {self._root / SESSIONS_FILE}: {exc}") from None
+        finally:
+            self._forget()
 
     def _live(self, sessions: list[_Session]) -> list[_Session]:
         now = self._clock()
@@ -404,7 +452,10 @@ class Sessions:
                     logger.error("%s; ending every browser session instead", exc)
             # What can't be read or rewritten is removed, so a signed-out session never comes back.
             if fd is not None:
-                _drop_sessions(fd, self._root)
+                try:
+                    _drop_sessions(fd, self._root)
+                finally:
+                    self._forget()
 
     def prune(self) -> None:
         """Drop expired entries, and say at start when the store is unusable. Never raises."""
@@ -422,7 +473,10 @@ class Sessions:
             if fd is None:
                 self._memory = []
             else:
-                _drop_sessions(fd, self._root)
+                try:
+                    _drop_sessions(fd, self._root)
+                finally:
+                    self._forget()
 
 
 class SignInCodes:
@@ -594,3 +648,34 @@ def direct_loopback(headers: Mapping[str, str], *, peer_host: str | None) -> boo
 
 def expired_cookie(name: str) -> str:
     return f"{name}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+
+
+class PasswordCache:
+    """The password record for the server's checks. Each call re-reads the file's whole current content through a
+    held descriptor and parses again only when the bytes differ from the ones parsed last; a record that does not
+    parse is never kept. Memory only."""
+
+    def __init__(self, runtime_root: Path) -> None:
+        self._root = runtime_root
+        self._held = HeldFile(runtime_root / PASSWORD_FILE, limit=4096, accept=_credential_file)
+        self._lock = threading.Lock()
+        self._parsed: tuple[bytes, PasswordRecord] | None = None
+
+    def get(self) -> PasswordRecord | None:
+        with self._lock:
+            data = _read_credential(self._root, PASSWORD_FILE, self._held, 4096)
+            if data is None:
+                self._parsed = None
+                return None
+            if self._parsed is not None and self._parsed[0] == data:
+                return self._parsed[1]
+            self._parsed = None
+            record = _parse_password(data, self._root / PASSWORD_FILE)
+            if record is not None:
+                self._parsed = (data, record)
+            return record
+
+    def drop(self) -> None:
+        with self._lock:
+            self._parsed = None
+            self._held.drop()

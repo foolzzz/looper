@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -24,12 +25,14 @@ from looper import child_env
 from . import (LOG_FILE, OWNER_FILE, OwnerMode, PROXY_ENV, TLS_ENV, ROUTES_DIR, ROUTE_FORMAT, ROUTE_ID, STATE_FILE, LlmrecRoute, LlmrecSkip,
                RouteFile, RouteKind, SkipReason, boot_argv, code_sha256, process_alive)
 from .. import proc_tree
+from ..held_file import HeldFile, Unusable
 from ..keeper import read_json, write_json
 
 logger = logging.getLogger(__name__)
 _control: ProxyControl | None = None
 _code_hash: str | None = None
 _code_hash_lock = threading.Lock()
+_STATE_MAX_BYTES = 1 << 20  # Larger than any proxy state; a bigger file takes the ordinary read.
 _SECRET_MARKERS = ("token", "secret", "key", "auth", "cookie")
 # Stable explanations for run metadata and the recording viewer.
 NOT_COVERED_DETAILS = {
@@ -126,6 +129,8 @@ async def _gateway_unavailable(launch, *, agent_id, task_id):
 class ProxyControl:
     def __init__(self, runtime_root, dsn, *, enabled, include_oauth=False):
         self.runtime_root = Path(runtime_root)
+        self._state_file = HeldFile(self.runtime_root / STATE_FILE, limit=_STATE_MAX_BYTES)
+        self._state_parsed: tuple[bytes, dict | None] | None = None
         self.dsn = dsn
         self.enabled = enabled
         self.include_oauth = include_oauth
@@ -190,8 +195,28 @@ class ProxyControl:
                 self._children.pop(pid, None)
             self._closed = True
 
+    def _state_json(self) -> dict | None:
+        """The proxy state file as ``read_json`` reads it. A held descriptor re-reads the whole file on every call
+        (a status poll must not pay for an open), and the parse is reused only for identical bytes."""
+        try:
+            data = self._state_file.read()
+        except Unusable:
+            return read_json(self.runtime_root / STATE_FILE)
+        if data is None:
+            return None
+        cached = self._state_parsed
+        if cached is not None and cached[0] == data:
+            return None if cached[1] is None else dict(cached[1])
+        try:
+            value = json.loads(data.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            value = None
+        value = value if isinstance(value, dict) else None
+        self._state_parsed = (data, value)
+        return None if value is None else dict(value)
+
     def _state(self) -> dict | None:
-        state = read_json(self.runtime_root / STATE_FILE)
+        state = self._state_json()
         if (not state or type(state.get("pid")) is not int or state["pid"] <= 0
                 or not isinstance(state.get("start_time"), str) or not state["start_time"]
                 or type(state.get("port")) is not int or not 0 < state["port"] < 65536

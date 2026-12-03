@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import threading
 import time
 import urllib.error
@@ -17,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from looper.agents import operator_auth
+from looper.agents.held_file import HeldFile
 from looper.agents.http_server import AgentHTTPServer
 from looper.agents.loop_watch import LoopWatch
 
@@ -53,7 +53,7 @@ class _Reads:
         self.seen: set[str] = set()
         self._delay = delay
         real_open_root, real_read_private = operator_auth._open_root, operator_auth._read_private
-        real_stat, real_read_token = os.stat, operator_auth.read_token
+        real_held_read, real_read_token = HeldFile.read, operator_auth.read_token
 
         def note(what: str) -> None:
             self.seen.add(what)
@@ -70,10 +70,9 @@ class _Reads:
             note("_read_private")
             return real_read_private(*args, **kwargs)
 
-        def stat(path, *args, **kwargs):
-            if os.path.basename(os.fspath(path)) == operator_auth.PASSWORD_FILE:
-                note("password stat")
-            return real_stat(path, *args, **kwargs)
+        def held_read(self_):
+            note("held read")
+            return real_held_read(self_)
 
         def read_token(*args, **kwargs):
             note("read_token")
@@ -82,7 +81,7 @@ class _Reads:
         monkeypatch.setattr(operator_auth, "_open_root", open_root)
         monkeypatch.setattr(operator_auth, "_read_private", read_private)
         monkeypatch.setattr(operator_auth, "read_token", read_token)
-        monkeypatch.setattr("looper.agents.http_server.os.stat", stat)
+        monkeypatch.setattr(HeldFile, "read", held_read)
 
 
 def test_sign_in_checks_never_read_files_on_the_loop_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -93,7 +92,6 @@ def test_sign_in_checks_never_read_files_on_the_loop_thread(tmp_path: Path, monk
             base = f"http://127.0.0.1:{server._port}"
             cookie_name = f"looper_session_{server._port}"
             await asyncio.to_thread(operator_auth.set_password, tmp_path, "admin", "correct horse battery")
-            server._password_key = None
 
             # A sign-in link check creates a session, which the next requests carry.
             code = server._sign_in_codes.create()
@@ -116,7 +114,7 @@ def test_sign_in_checks_never_read_files_on_the_loop_thread(tmp_path: Path, monk
             token = {"Authorization": "Bearer lmr_unrelated"}
             assert (await asyncio.to_thread(_get, f"{base}/api/v1/manager_retrieval/search", token))[0] in (401, 403)
 
-            assert reads.seen >= {"_open_root", "_read_private", "password stat", "read_token"}
+            assert reads.seen >= {"_open_root", "held read", "read_token"}
             assert reads.on_loop == []
 
     asyncio.run(run())
