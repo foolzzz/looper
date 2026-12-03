@@ -22,6 +22,28 @@ How the agent system works today is described in
 
 - **`looper service upgrade` (and `--dry-run`, and a rollback with `--to <older ref or wheel>`) now checks the service's ops file with the target's own reader before anything is stopped or installed.** A target that does not know a section or key of the file is refused, naming its message and what to remove, and nothing on the host changes. A target that cannot offer the check is refused unless the new `--skip-ops-check` is given (default off). The check runs in the installed version's upgrade code, so it protects rollbacks that start from a version that has it (v2.15.55 on); rolling back from v2.15.54 to v2.15.53 still needs the `[manager]` section removed from the ops file by hand first.
 
+## [2.15.54] - 2026-12-03
+
+Frozen at `e698e4ab3` (the merge of [#2032](https://github.com/foolzzz/looper/pull/2032), the v2.15.53 release pull request): everything merged to main after the v2.15.53 scope freeze `caaa0efc5` that is not in the `v2.15.53` tag, seven pull requests. The release body is [docs/releases/v2.15.54.md](docs/releases/v2.15.54.md). No database migration and no dependency change.
+
+### Fixed
+
+- **A Manager whose Agent Profile runs on DSH answers restricted sessions with Looper's platform tools only** ([#2035](https://github.com/foolzzz/looper/pull/2035), fixes [#2033](https://github.com/foolzzz/looper/issues/2033)): shared group turns and routed chats were refused since v2.15.30. The refusal text, a configuration-time warning and the other runtimes (Codex, Grok, OMP, pi, Cursor Agent, Coco, the ACP reviewer, and DSH on its CLI path) are not part of this release.
+
+### Changed
+
+- **Launched agents load no user-level MCP servers and see no `OBS_*` variables** ([#2006](https://github.com/foolzzz/looper/pull/2006)); on macOS a Cursor Agent run (native and TTADK) gets a private home, so personal Cursor and Claude Code rules, skills, hooks and plugins no longer apply to it.
+- **`model_uses.set` and `model_uses.clear`** ([#2017](https://github.com/foolzzz/looper/pull/2017)) set or clear the global Agent Profile of a model use; `agent_settings.update_system` now refuses a shared default profile that a use inheriting it cannot run.
+
+### Added
+
+- **An optional work directory per Manager** ([#2021](https://github.com/foolzzz/looper/pull/2021)): the file-only ops key `[manager] work_dir`, off unless set; turning it on needs the key and a restart.
+- **A per-message steer shortcut and button on the Chat and Work pages' Manager conversations** ([#2020](https://github.com/foolzzz/looper/pull/2020)), shown only while a steer is allowed.
+
+### Tests and evaluation tooling
+
+- Model-launch call sites ratcheted to the model-uses registry ([#2024](https://github.com/foolzzz/looper/pull/2024)) and the `client_relay_cancel` eval dialog matched to the API client session contract ([#2014](https://github.com/foolzzz/looper/pull/2014)); no runtime change.
+
 ## [2.15.53] - 2026-12-03
 
 Frozen at `caaa0efc5` (the merge of [#2005](https://github.com/foolzzz/looper/pull/2005)): everything merged to main after tag `v2.15.51`, up to that commit; it includes v2.15.52's frontend changes. The release body is [docs/releases/v2.15.53.md](docs/releases/v2.15.53.md). Two additive database migrations (2260 `activity_category`, 2270 `profile_engine_options`) and no dependency change. Read Before you upgrade in the release body first.
