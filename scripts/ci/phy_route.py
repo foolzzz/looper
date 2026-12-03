@@ -9,6 +9,7 @@ carries, so who may run code on the pool is decided by the repository's approval
 
     phy_route.py route   -> GITHUB_OUTPUT lines (matrix=..., reason=...)
     phy_route.py workers -> pytest worker count for the current runner, from the cgroup CPU limit
+    phy_route.py watchdog -> (hosted job of a pool run) exit 1 when a pool job is stuck queued or never finishes
 """
 
 from __future__ import annotations
@@ -24,15 +25,16 @@ from typing import Callable
 
 HOSTED = "ubuntu-24.04"
 PHY = "phy-looper"
-SHARDS = 8
-# The scale set allows 16 pods, but they share one node: the database containers run next to the pods and are not
-# limited by the pod quota. Measured on one commit, one shard took 518 s of tests alone and 1358 s with 8 shards
-# running at once (2.6x), with timeouts in 5 of 8. A hosted shard takes about 1.4x the lone pool time, so the pool
-# only wins while it runs about 3 shards at once.
-# Both limits come from the repository variables PHY_POOL_CAP and PHY_SHARD_QUOTA (integers 0..SHARDS); these are the
-# defaults for an unset or invalid value. 0 sends every shard to hosted runners.
-POOL_CAP = 3  # pool jobs (queued or running, any run or workflow) allowed at once before a new run adds more
-QUOTA = 3  # at most this many shards of ONE run on the pool
+SHARDS = 8  # shards of a hosted run: split by 8, pytest -n auto
+# A pool run is split by PER_RUN (default 4): fewer pods, each with -n 12. Measured on one branch head, the pool's
+# node limit is the disk the databases write to, not CPU; with the database data directory in memory (the pool's
+# shards do this) one run of 4 pods took about 15 min and two runs at once about 23.5 min. A run is ALL-OR-NOTHING:
+# one shard left on a hosted runner would make the hosted queue decide the run's wall clock again.
+# Both limits come from the repository variables PHY_POD_CAP (0..MAX_POD_CAP) and PHY_RUN_PODS (1..SHARDS); these
+# are the defaults for an unset or invalid value. PHY_POD_CAP=0 sends every run to hosted runners.
+MAX_POD_CAP = 16  # the scale set's own maximum
+POD_CAP = 10  # pool jobs (queued or running, any run or workflow) allowed at once; observed pod limit, see the docs
+PER_RUN = 4  # pool shards (and pods) of ONE run; the pool split is by this number
 UNHEALTHY_WAIT_MIN = 5  # a pool job that waited longer than this marks the pool unhealthy
 LOOKBACK_MIN = 30
 # A run whose route job finished less than this long ago, and whose shard jobs do not exist yet, still holds QUOTA
@@ -40,18 +42,34 @@ LOOKBACK_MIN = 30
 RESERVE_MIN = 10
 ROUTE_JOB = "Pick shard runners"  # the route job's name in python-tests.yml
 SHARD_JOB_PREFIX = "Agent system tests"
+SUMMARY_JOB = "Agent system tests"  # the required check; it runs on the pool when every shard does
 # A pool shard that hit its timeout means the pool is over-committed or stuck. GitHub reports a job that exceeded
 # `timeout-minutes` as "cancelled", so a cancelled job counts only when it ran for nearly the whole timeout; a shard
 # cancelled early by a newer push is not a signal.
 SHARD_TIMEOUT_MIN = 30  # timeout-minutes of the agent-system job
 POOL_FALLBACK_WORKERS = 4  # the worker count on the pool when the cgroup limit cannot be read (hosted runners: 4)
+# The watchdog (a hosted job of a pool run) fails the run when a pool job does not make progress: queued longer than
+# WATCH_QUEUE_MIN, or created more than SHARD_TIMEOUT_MIN + WATCH_MARGIN_MIN ago and still not finished.
+WATCH_QUEUE_MIN = 15
+WATCH_MARGIN_MIN = 5
+WATCH_POLL_SECONDS = 30
+WATCH_ERRORS_BEFORE_GIVING_UP = 10
 MAX_RUNS = 60  # bound on API fan-out; more active runs than this means the pool is busy anyway
 
 Fetch = Callable[[str], dict]
 
 
 def hosted_matrix() -> dict:
-    return {"include": [{"shard": n, "runner": HOSTED} for n in range(1, SHARDS + 1)]}
+    return {"include": [{"shard": n, "total": SHARDS, "runner": HOSTED} for n in range(1, SHARDS + 1)]}
+
+
+def pool_matrix(per_run: int = PER_RUN) -> dict:
+    return {"include": [{"shard": n, "total": per_run, "runner": PHY} for n in range(1, per_run + 1)]}
+
+
+def summary_runner(matrix: dict) -> str:
+    """The summary job (required check) goes to the pool only when every shard does."""
+    return PHY if all(entry["runner"] == PHY for entry in matrix["include"]) else HOSTED
 
 
 def _parse(ts: str | None) -> dt.datetime | None:
@@ -67,19 +85,19 @@ def _hit_timeout(job: dict, started: dt.datetime | None) -> bool:
             and (done - started).total_seconds() >= (SHARD_TIMEOUT_MIN - 1) * 60)
 
 
-def int_setting(raw: str | None, default: int, name: str, warnings: list[str]) -> int:
-    """A repository-variable value: an integer 0..SHARDS. Unset is the default; anything else invalid warns once."""
+def int_setting(raw: str | None, default: int, name: str, warnings: list[str], low: int, high: int) -> int:
+    """A repository-variable value: an integer low..high. Unset is the default; anything else invalid warns once."""
     text = (raw or "").strip()
     if not text:
         return default
-    if text.isascii() and text.isdigit() and int(text) <= SHARDS:
+    if text.isascii() and text.isdigit() and low <= int(text) <= high:
         return int(text)
-    warnings.append(f"{name}={text[:20]!r} is not an integer 0..{SHARDS}; using the default {default}")
+    warnings.append(f"{name}={text[:20]!r} is not an integer {low}..{high}; using the default {default}")
     return default
 
 
 def pool_state(fetch: Fetch, repo: str, now: dt.datetime, own_run: str = "",
-               quota: int = QUOTA) -> tuple[int, int, float, int]:
+               per_run: int = PER_RUN) -> tuple[int, int, float, int]:
     """(pool jobs queued or running, slots reserved by runs that routed but have no shards yet,
     longest start wait in minutes within the lookback, pool shards that timed out within the lookback)."""
     since = (now - dt.timedelta(minutes=LOOKBACK_MIN)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -101,7 +119,7 @@ def pool_state(fetch: Fetch, repo: str, now: dt.datetime, own_run: str = "",
                 done = _parse(job.get("completed_at"))
                 if job["status"] == "in_progress" or (
                         job["status"] == "completed" and done and done >= now - dt.timedelta(minutes=RESERVE_MIN)):
-                    reserved += quota
+                    reserved += per_run
             if PHY not in job.get("labels", []):
                 continue
             created = _parse(job.get("created_at"))
@@ -119,7 +137,7 @@ def pool_state(fetch: Fetch, repo: str, now: dt.datetime, own_run: str = "",
 
 def decide(event: str, head_repo: str, base_repo: str, requested: str, fetch: Fetch | None,
            now: dt.datetime | None = None, *, actor: str = "", own_run: str = "",
-           quota: int = QUOTA, pool_cap: int = POOL_CAP) -> tuple[dict, str]:
+           per_run: int = PER_RUN, pod_cap: int = POD_CAP) -> tuple[dict, str]:
     """Return (matrix, reason). `fetch` is only called when the answer depends on the pool."""
     if event == "pull_request" and head_repo != base_repo:
         return hosted_matrix(), "fork pull request: hosted"
@@ -131,24 +149,77 @@ def decide(event: str, head_repo: str, base_repo: str, requested: str, fetch: Fe
     if mode == "hosted":
         return hosted_matrix(), "dispatch runner=hosted"
     if mode == "phy":
-        return {"include": [{"shard": n, "runner": PHY} for n in range(1, SHARDS + 1)]}, "dispatch runner=phy"
+        return pool_matrix(per_run), "dispatch runner=phy"
     if mode != "auto":
         return hosted_matrix(), f"unknown runner input {mode!r}: hosted"
-    if quota == 0 or pool_cap == 0:
-        return hosted_matrix(), "pool quota is 0: hosted"
+    if pod_cap == 0:
+        return hosted_matrix(), "pool pod cap is 0: hosted"
     try:
         in_flight, reserved, longest, timed_out = pool_state(
-            fetch, base_repo, now or dt.datetime.now(dt.timezone.utc), own_run, quota)
+            fetch, base_repo, now or dt.datetime.now(dt.timezone.utc), own_run, per_run)
     except Exception as exc:  # any failure to learn the pool state means hosted
         return hosted_matrix(), f"pool state unavailable ({type(exc).__name__}): hosted"
     if longest > UNHEALTHY_WAIT_MIN:
         return hosted_matrix(), f"pool unhealthy (a job waited {longest:.1f} min > {UNHEALTHY_WAIT_MIN}): hosted"
     if timed_out:
         return hosted_matrix(), f"pool unhealthy ({timed_out} pool shard(s) timed out in the last {LOOKBACK_MIN} min): hosted"
-    slots = max(0, min(pool_cap - in_flight - reserved, quota, SHARDS))
-    matrix = {"include": [{"shard": n, "runner": PHY if n <= slots else HOSTED} for n in range(1, SHARDS + 1)]}
-    return matrix, (f"pool in flight {in_flight}, reserved {reserved}, longest wait {longest:.1f} min: "
-                    f"{slots} shard(s) on the pool")
+    room = pod_cap - in_flight - reserved
+    detail = f"pool in flight {in_flight}, reserved {reserved}, cap {pod_cap}, longest wait {longest:.1f} min"
+    if room >= per_run:  # all or nothing: a run never mixes the two splits
+        return pool_matrix(per_run), f"{detail}: whole run on the pool ({per_run} shards)"
+    return hosted_matrix(), f"{detail}: room for {max(room, 0)}, run needs {per_run}: whole run hosted"
+
+
+def watchdog_verdict(jobs: list[dict], now: dt.datetime) -> tuple[str, str]:
+    """('done'|'wait'|'fail', message) for the pool jobs of one run (the `jobs` API list, filter=latest)."""
+    pool_jobs = [job for job in jobs if PHY in job.get("labels", [])]
+    for job in pool_jobs:
+        if job.get("status") == "completed":
+            continue
+        created = _parse(job.get("created_at"))
+        if created is None:
+            continue
+        age = (now - created).total_seconds() / 60
+        queued = job.get("status") in ("queued", "waiting", "pending") and not job.get("started_at")
+        if queued and age > WATCH_QUEUE_MIN:
+            return "fail", (f"pool job '{job.get('name')}' has waited {age:.0f} min for a runner (limit {WATCH_QUEUE_MIN}); "
+                            "the pool looks unavailable: cancel this run and re-run it with runner=hosted")
+        if age > SHARD_TIMEOUT_MIN + WATCH_MARGIN_MIN:
+            return "fail", (f"pool job '{job.get('name')}' is not finished {age:.0f} min after it was created "
+                            f"(limit {SHARD_TIMEOUT_MIN + WATCH_MARGIN_MIN}); the pool looks lost: "
+                            "cancel this run and re-run it with runner=hosted")
+    summary = [job for job in pool_jobs if job.get("name") == SUMMARY_JOB]
+    if summary and all(job.get("status") == "completed" for job in summary):
+        return "done", "the summary job finished on the pool"
+    return "wait", f"{sum(1 for job in pool_jobs if job.get('status') != 'completed')} pool job(s) still open"
+
+
+def watchdog(fetch: Fetch, repo: str, run_id: str, sleep: Callable[[float], None], clock: Callable[[], dt.datetime],
+             max_polls: int = 10_000) -> int:
+    errors = 0
+    for _ in range(max_polls):
+        try:
+            jobs = fetch(f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100&filter=latest")["jobs"]
+            errors = 0
+        except Exception as exc:  # a broken API is not evidence that the pool is lost
+            errors += 1
+            print(f"watchdog: cannot read the run's jobs ({type(exc).__name__}) {errors}/{WATCH_ERRORS_BEFORE_GIVING_UP}",
+                  file=sys.stderr)
+            if errors >= WATCH_ERRORS_BEFORE_GIVING_UP:
+                print("watchdog: giving up; it only reports a lost pool, it does not decide anything else", file=sys.stderr)
+                return 0
+            sleep(WATCH_POLL_SECONDS)
+            continue
+        verdict, message = watchdog_verdict(jobs, clock())
+        if verdict == "fail":
+            print(f"::error::{message}")
+            return 1
+        if verdict == "done":
+            print(f"watchdog: {message}")
+            return 0
+        sleep(WATCH_POLL_SECONDS)
+    print("watchdog: poll limit reached", file=sys.stderr)
+    return 0
 
 
 def github_fetch(token: str) -> Fetch:
@@ -184,6 +255,10 @@ def main(argv: list[str]) -> int:
             raw = None
         print(cgroup_workers(raw))
         return 0
+    if cmd == "watchdog":
+        import time
+        return watchdog(github_fetch(os.environ["GITHUB_TOKEN"]), os.environ["BASE_REPO"], os.environ["GITHUB_RUN_ID"],
+                        time.sleep, lambda: dt.datetime.now(dt.timezone.utc))
     if cmd != "route":
         print(__doc__, file=sys.stderr)
         return 2
@@ -192,17 +267,18 @@ def main(argv: list[str]) -> int:
     base = os.environ.get("BASE_REPO", "")
     fetch = github_fetch(token) if token and base else None
     warnings: list[str] = []
-    quota = int_setting(os.environ.get("PHY_SHARD_QUOTA"), QUOTA, "PHY_SHARD_QUOTA", warnings)
-    pool_cap = int_setting(os.environ.get("PHY_POOL_CAP"), POOL_CAP, "PHY_POOL_CAP", warnings)
+    pod_cap = int_setting(os.environ.get("PHY_POD_CAP"), POD_CAP, "PHY_POD_CAP", warnings, 0, MAX_POD_CAP)
+    per_run = int_setting(os.environ.get("PHY_RUN_PODS"), PER_RUN, "PHY_RUN_PODS", warnings, 1, SHARDS)
     for line in warnings:
         print(f"route: warning: {line}", file=sys.stderr)
     matrix, reason = decide(event, os.environ.get("HEAD_REPO", ""), base,
                             os.environ.get("REQUESTED_RUNNER", "auto"), fetch,
                             actor=os.environ.get("ACTOR", ""), own_run=os.environ.get("GITHUB_RUN_ID", ""),
-                            quota=quota, pool_cap=pool_cap)
+                            per_run=per_run, pod_cap=pod_cap)
     print(f"route: {reason}", file=sys.stderr)
     out = os.environ.get("GITHUB_OUTPUT")
-    lines = f"matrix={json.dumps(matrix, separators=(',', ':'))}\nreason={reason}\n"
+    lines = (f"matrix={json.dumps(matrix, separators=(',', ':'))}\nreason={reason}\n"
+             f"summary_runner={summary_runner(matrix)}\npool={'true' if summary_runner(matrix) == PHY else 'false'}\n")
     if out:
         with open(out, "a", encoding="utf-8") as fh:
             fh.write(lines)
@@ -217,7 +293,8 @@ if __name__ == "__main__":
     except Exception as exc:  # never fail the route job; hosted is always safe
         print(f"route: unexpected {type(exc).__name__}: hosted", file=sys.stderr)
         if sys.argv[1:2] == ["route"]:
-            line = f"matrix={json.dumps(hosted_matrix(), separators=(',', ':'))}\nreason=unexpected error: hosted\n"
+            line = (f"matrix={json.dumps(hosted_matrix(), separators=(',', ':'))}\nreason=unexpected error: hosted\n"
+                    f"summary_runner={HOSTED}\npool=false\n")
             out = os.environ.get("GITHUB_OUTPUT")
             if out:
                 with open(out, "a", encoding="utf-8") as fh:
