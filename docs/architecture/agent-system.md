@@ -4646,6 +4646,34 @@ Verified with Claude Code 2.1.285 under the isolation flags and
 - no `~/.claude/plugins/data/project-inline/` directory was created for a
   plugin with only skills.
 
+### Manager work directories
+
+Unset, every Manager's main session (and its full-scope sessions) works in the
+server process's current directory, as before. With the ops file's
+`[manager] work_dir = "/absolute/path"` (file only, unset by default) that path
+is a base and each Manager works in `<base>/<Manager id>`, created with mode
+0700 when the server starts or the Manager is built. A Manager then no longer starts inside the
+service's checkout, and no two Managers share a directory whose instruction
+files (`CLAUDE.md`, `AGENTS.md`) Claude Code loads as project memory. Routed
+chat sessions keep their own directories under the runtime root.
+
+The server checks the base at start (`looper/agents/manager_work_dir.py`) and
+refuses to start, naming the key, when it is not absolute or not a directory;
+is inside or holds the service's own tree (checkout, package, environment,
+static files) or the runtime root; is inside or holds `~/.looper` or
+`~/.config/looper`; or has a `.git` or `.venv` of its own. A refused path is
+not created. The same checks decide the default Manager's isolation precondition for the
+optional shell sandbox, now on its own directory.
+
+Because the Manager no longer reads the checkout's development rules from its
+directory, its prompt gains one sentence (contract name `SOURCE_LOCATION`) that
+says its directory is scratch space and gives the absolute path of the Looper
+source and docs to read, never to write. Without the key the prompt is
+unchanged. A session saved in the old directory resumes by its id from the
+new one: Claude Code finds a session by id and keeps writing to its original
+transcript (measured across directories on the installed CLI; this is the CLI's
+behaviour, not a documented promise).
+
 ### Project directories
 
 The ops file's optional `[projects] root = "/absolute/path/to/projects"`
@@ -10181,7 +10209,9 @@ in), `verify_command` (an argv array that lists the dump read on stdin like
 `"daily"` dumps `source_events` once a day into the same backups directory and
 keeps 7 copies; file only), `[operator_notes] root` (an absolute path),
 `[projects] root` (an absolute parent directory for new projects; file only,
-unset by default), and
+unset by default), `[manager] work_dir` (an absolute base directory for the
+Managers' own work directories; file only, unset by default; see
+[Manager work directories](#manager-work-directories)), and
 `[runtimes] pi` and `dsh` (`"runner"` by default, or explicit `"cli"` opt-outs; file only), and
 `[agent_host] keeper` (`"off"` by default, or `"on"`; file only). Nothing is expanded: no
 variable, no `~`, no include. An unknown key, a wrong type or a bad value

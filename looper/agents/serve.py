@@ -79,7 +79,7 @@ from .message import MessageEnvelope, MessageType, TASK_ROUTER_ADDRESS, planner_
 from .runtimes.runner.supervisor import RunnerSupervisor
 from .supervisor import AgentSupervisor, cancel_tasks
 from .tiers import triage_background
-from .tiers.manager import ManagerConfig
+from .tiers.manager import DEFAULT_MANAGER_ID, ManagerConfig
 from .tiers.task import TaskRouter
 from .tiers.worker import WorkerConfig, WorkerPool
 
@@ -803,7 +803,7 @@ async def _run_agent_system_watched(
     from ..db import init_pool, ensure_schema, close_pool
 
     from . import chat_settings, links, operator_notes, persona, projects, scheduler_settings, waits
-    from . import git_confinement, git_jail
+    from . import git_confinement, git_jail, manager_work_dir
     from .runtimes import instructions
     host, port = ops.host, ops.port
     dashboard_url = links.dashboard_url(host=host, port=port, public_url=ops.public_url)
@@ -814,6 +814,13 @@ async def _run_agent_system_watched(
     git_confinement.serving()
     from .. import _PROCESS_STARTED_AT
     startup = _StartupSteps(_PROCESS_STARTED_AT)
+    manager_work_base: Path | None = None
+    if ops.manager_work_dir:
+        try:
+            manager_work_base = manager_work_dir.validate(Path(ops.manager_work_dir), runtime_root)
+        except manager_work_dir.ManagerWorkDirError as exc:
+            raise StartupCheckFailed(str(exc)) from None
+        logger.info("manager work dir base=%s", manager_work_base)
     if ops.projects_root:
         logger.info("projects root=%s", ops.projects_root)
     else:
@@ -1048,10 +1055,15 @@ async def _run_agent_system_watched(
         # --- Agent Tiers ---
 
         with startup.measure("agent_tiers"):
-            manager_shell_sandbox.configure(work_dir, runtime_root)
+            default_work_dir = work_dir
+            if manager_work_base is not None:
+                default_work_dir = manager_work_dir.manager_dir(manager_work_base, DEFAULT_MANAGER_ID)
+            manager_shell_sandbox.configure(default_work_dir, runtime_root)
             manager_config = ManagerConfig(
                 claude_bin=claude_bin,
                 work_dir=work_dir,
+                work_dir_base=manager_work_base,
+                source_dir=manager_work_dir.source_dir() if manager_work_base is not None else None,
                 ops_file=ops.path,
                 http_ready=asyncio.Event(),
                 dashboard_url=dashboard_url,
