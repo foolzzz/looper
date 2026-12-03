@@ -331,3 +331,86 @@ def test_the_switch_has_its_own_operator_only_operations(monkeypatch, tmp_path):
             assert await tool.view() == {"enabled": False, "in_effect": False}
 
     run_with_channel_configs(check, monkeypatch)
+
+
+def test_a_preview_that_lists_titles_other_people_wrote_marks_the_turn_as_holding_outside_content(monkeypatch):
+    async def check(pool):
+        ops = await world(pool)
+        await three_intents(pool)
+        await schedule(pool, "s0")
+        # The operator's own items only: the turn is not marked and an acknowledgement runs without asking.
+        own = operator_turn()
+        listed = await call(ops, own, ACK, {"action": "preview", "kinds": ["schedules"]})
+        assert listed["status"] == "ok" and own.outside == []
+        ran = await call(ops, own, ACK, {"action": "acknowledge", "kinds": ["schedules"], "expect_count": 1})
+        assert ran["status"] == "ok", ran
+        # Intent titles come from other people's messages: after the preview the same turn asks first.
+        turn = operator_turn()
+        listed = await call(ops, turn, ACK, {"action": "preview", "kinds": ["intents"]})
+        assert listed["status"] == "ok" and turn.outside, listed
+        asked = await call(ops, turn, ACK, {"action": "acknowledge", "kinds": ["intents"], "expect_count": 3})
+        assert asked["status"] == "needs_confirmation", asked
+        rejected = await call(ops, turn, ACK, {"action": "reject", "kinds": ["intents"], "expect_count": 3})
+        assert rejected["status"] == "needs_confirmation", rejected
+        assert {row["state"] for row in await pool.fetch("SELECT state FROM intents")} == {"pending"}
+        assert await pool.fetchval("SELECT count(*) FROM attention_acks WHERE item_key LIKE 'intent%'") == 0
+
+    run_with_channel_configs(check, monkeypatch)
+
+
+def test_a_confirmed_acknowledgement_and_rejection_leave_counts_and_ids_in_the_audit_but_no_titles(monkeypatch):
+    async def check(pool):
+        ops = await world(pool)
+        await three_intents(pool)
+        for action, extra in (("acknowledge", {}), ("reject", {"reason": "no"})):
+            own = operator_turn()
+            own.outside.append(("leads", "x"))
+            asked = await call(ops, own, ACK, {"action": action, "kinds": ["intents"], "expect_count": 3, **extra})
+            assert asked["status"] == "needs_confirmation", asked
+            confirming = Turn(channel=own.channel, channel_id=own.channel_id, chat=own.chat, sender=own.sender,
+                              message_id=_id(), speaker=SpeakerKind.OPERATOR)
+            done = await call(ops, confirming, "looper_confirm", {"confirmation_id": asked["confirmation_id"]})
+            assert done["status"] == "ok" and done["result"]["count"] == 3, done
+            audit = json.loads(await pool.fetchval(
+                "SELECT result FROM manager_actions WHERE tool=$1 AND status='ok' ORDER BY id DESC LIMIT 1", ACK))
+            assert audit["count"] == 3 and len(audit["item_ids"]) == 3 and "Request" not in json.dumps(audit), audit
+            assert all(item_id and "*" not in item_id for item_id in audit["item_ids"]), audit
+            if action == "acknowledge":
+                await call(ops, operator_turn(), UNDO, {})
+
+    run_with_channel_configs(check, monkeypatch)
+
+
+def test_a_confirmed_rejection_compares_the_set_not_only_the_count(monkeypatch):
+    async def check(pool):
+        ops = await world(pool)
+        await three_intents(pool)
+        own = operator_turn()
+        own.outside.append(("leads", "x"))
+        asked = await call(ops, own, ACK, {"action": "reject", "kinds": ["intents"], "expect_count": 3})
+        assert asked["status"] == "needs_confirmation", asked
+        # One listed intent leaves and another arrives: the count is still 3, the set is not the listed one.
+        first = await pool.fetchval("SELECT min(id) FROM intents")
+        await pool.execute("UPDATE intents SET state='rejected', handled_at=now(), handled_via='dashboard' "
+                           "WHERE id=$1", first)
+        event = await pool.fetchval("SELECT max(seq) FROM source_events")
+        await leads.intent(pool, [event], title="Replacement")
+        confirming = Turn(channel=own.channel, channel_id=own.channel_id, chat=own.chat, sender=own.sender,
+                          message_id=_id(), speaker=SpeakerKind.OPERATOR)
+        stale = await call(ops, confirming, "looper_confirm", {"confirmation_id": asked["confirmation_id"]})
+        assert stale["status"] == "error" and "changed" in stale["error"]["message"], stale
+        assert await pool.fetchval("SELECT count(*) FROM intents WHERE state='pending'") == 3
+
+    run_with_channel_configs(check, monkeypatch)
+
+
+def test_a_filter_with_the_todo_channel_needs_its_count():
+    async def check():
+        with pytest.raises(OpError) as refused:
+            await attention_acks.acknowledge(filter={"kinds": ["schedules"]}, expect_count=None, via="todo",
+                                             operator="operator")
+        assert refused.value.code is ErrorCode.INVALID
+
+    import asyncio
+
+    asyncio.run(check())
