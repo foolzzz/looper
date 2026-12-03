@@ -2907,6 +2907,9 @@ class WorkerPool:
                 await handle.launch()
                 if runtime.type == "acp":
                     await recorder.annotate(handle.launch_record)
+                elif hosted and (manifest := getattr(handle, "launch_record", None)):
+                    # A hosted run that planned its own launch (Agent Profile plugins) records what it ran.
+                    await recorder.annotate(manifest)
                 logger.info("%s %s%s run started (pid=%s)", role, worker_id, task_step, handle.pid)
                 wp = self._active.get(worker_id)
                 if wp is not None:

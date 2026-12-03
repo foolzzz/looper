@@ -608,7 +608,8 @@ async def update_source(value: str | None) -> dict[str, Any]:
             await vault.update_settings({
                 "backend": vault.OBS_SRV, "obs_srv_url": config.obs_url, "writable": list(config.writable),
                 "rules_file": config.rules_file, "manager_read": config.manager_read,
-                "obs_srv_vault": config.vault_name,
+                "obs_srv_vault": config.vault_name, "obs_srv_root": config.root,
+                **({"obs_srv_scope": vault.WHOLE_VAULT} if config.whole_vault else {}),
                 # No token named: the stored one stays.
                 **({"profile_source": source} if value is not None else {})})
             return {"source": source}

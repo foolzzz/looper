@@ -594,16 +594,20 @@ export async function fetchChatTargets(signal?: AbortSignal): Promise<ChatTarget
   return result.targets;
 }
 
+/** How a dashboard message to the default Manager is delivered when a reply is already running. */
+export type ChatDelivery = "queue" | "steer";
+
 export async function sendChat(
   text: string,
   sessionId?: string,
   messageId?: string,
   target: ChatTarget = { kind: "manager" },
-  options?: { newSessionProfileId?: string; signal?: AbortSignal },
+  options?: { newSessionProfileId?: string; delivery?: ChatDelivery; signal?: AbortSignal },
 ): Promise<ChatSendResponse> {
   const result = await callV1<ChatSendResponse>("/api/v1/operator_chat/send", {
     text, session_id: sessionId, message_id: messageId, target,
     ...(options?.newSessionProfileId ? { new_session_profile_id: options.newSessionProfileId } : {}),
+    ...(options?.delivery ? { delivery: options.delivery } : {}),
   }, { signal: options?.signal });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
@@ -625,6 +629,8 @@ export interface ChatTurn {
   stopping: boolean;
   /** Whether the Manager's runtime can interrupt the reply (Claude Code, Grok); a runtime run per turn cannot. */
   can_interrupt: boolean;
+  /** Whether this running turn accepts per-message steer (`delivery: "steer"`). Absent on older servers. */
+  can_steer?: boolean;
 }
 
 /** Stop the Manager's reply to a message. A 409 (no turn running, or another message's turn) resolves with its
@@ -4291,6 +4297,31 @@ export interface VendorType {
   requires_url_confirmation: boolean;
 }
 
+export interface ProfileDshPluginView {
+  id: string;
+  name: string;
+  version: string;
+  fingerprint: string;
+  config_sha256: string;
+}
+
+export interface ProfileDshPluginInput {
+  id: string;
+  name: string;
+  version: string;
+  fingerprint: string;
+  config?: Record<string, unknown>;
+}
+
+export interface ProfileEngineOptionsView {
+  dsh_plugins: ProfileDshPluginView[];
+  unreadable?: string;
+}
+
+export interface ProfileEngineOptionsInput {
+  dsh_plugins?: ProfileDshPluginInput[];
+}
+
 export interface AgentProfile {
   fallback_profile_id?: string | null;
   profile_id: string;
@@ -4302,6 +4333,7 @@ export interface AgentProfile {
   agent_teams: boolean;
   web_search: boolean;
   custom_prompt: string;
+  engine_options?: ProfileEngineOptionsView;
   runtime_id: string;
   runtime_name: string;
   runtime_type: string;
@@ -4345,6 +4377,7 @@ export interface ProfileFields {
   agent_teams?: boolean;
   web_search?: boolean;
   custom_prompt?: string;
+  engine_options?: ProfileEngineOptionsInput;
 }
 
 /** Mutable model settings. Empty numeric inputs clear overrides; invalid text is validated by the server. */
@@ -5301,6 +5334,9 @@ export interface VaultSettings {
   token_configured?: boolean;
   obs_srv_token_file?: string | null;
   obs_srv_vault?: string | null;
+  /** The folder the obs-srv backend is confined to, and the scope in force (null: not configured, refused for use). */
+  obs_srv_root?: string | null;
+  obs_srv_scope?: "root" | "whole_vault" | null;
 }
 
 export async function fetchVaultSettings(): Promise<VaultSettings> {
@@ -5317,6 +5353,8 @@ export async function updateVaultSettings(body: {
   obs_srv_token?: string;
   obs_srv_token_file?: string;
   obs_srv_vault?: string | null;
+  obs_srv_root?: string | null;
+  obs_srv_scope?: "whole_vault";
   writable?: string[];
   rules_file?: string | null;
   profile_source?: string;

@@ -103,7 +103,6 @@ def test_a_profile_whose_runtime_has_no_mode_without_tools_cannot_be_chosen_for_
 
 @pytest.mark.parametrize(("layers", "source"), [
     ((), "builtin"),
-    # The shared defaults serve every role: one that cannot run the processor is kept, and its launch says why.
     (("system",), "system"),
     (("system", "role"), "role"),
     (("system", "role", "role_project"), "role_project"),
@@ -119,8 +118,11 @@ def test_the_processor_runs_the_profile_of_its_last_layer_that_chooses_one(
         project = (await projects.create_project(name="Subscriptions", pool=pool))["id"]
         chosen = {"builtin": "claude-code/opus"}
         if "system" in layers:
-            chosen["system"] = "with-tools"
-            await agent_settings.update_system({"profile_id": await _tool_runtime_profile(pool)})
+            chosen["system"] = "system-default"
+            # The shared defaults serve the processor too: one that cannot run it is refused when it is saved.
+            with pytest.raises(agent_settings.SettingsError, match="cannot run processor"):
+                await agent_settings.update_system({"profile_id": await _tool_runtime_profile(pool)})
+            await agent_settings.update_system({"profile_id": await _profile("system-default")})
         if "role" in layers:
             chosen["role"] = "processor-role"
             await agent_settings.update_role("processor", {"profile_id": await _profile("processor-role")})
@@ -137,10 +139,7 @@ def test_the_processor_runs_the_profile_of_its_last_layer_that_chooses_one(
 
         view = await processor.chosen_profile(project, "sched-1")
         assert (view["name"], view["source"]) == (chosen[source], source)
-        if source == "system":
-            assert "lacks no_tools, which a processor needs" in view["problem"]
-        else:
-            assert view["problem"] is None
+        assert view["problem"] is None
 
     run_db(test, monkeypatch)
 

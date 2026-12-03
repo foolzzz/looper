@@ -1055,7 +1055,7 @@ def test_pi_and_dsh_profile_choices_match_their_typed_runtime_contract(dashboard
     expect(protocol).to_have_value("")
     for name, wire_protocol, efforts in (
         ("pi", "openai-responses", ("off", "minimal", "low", "medium", "high", "xhigh", "max")),
-        ("dsh", "anthropic-messages", ("low", "high", "max")),
+        ("dsh", "anthropic-messages", ("off", "low", "high", "max")),
     ):
         protocol.select_option(wire_protocol)
         expect(providers).to_have_value(pid)
