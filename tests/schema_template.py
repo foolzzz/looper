@@ -155,7 +155,7 @@ async def _script(conn: Any, schema: str) -> str:
 
     columns = await conn.fetch("""
         SELECT c.relname AS tbl, a.attname, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull,
-               a.attidentity, a.attgenerated, pg_get_expr(d.adbin, d.adrelid) AS expr,
+               a.attidentity::text AS attidentity, a.attgenerated::text AS attgenerated, pg_get_expr(d.adbin, d.adrelid) AS expr,
                CASE WHEN a.attcollation <> t.typcollation THEN
                     (SELECT quote_ident(n.nspname) || '.' || quote_ident(co.collname) FROM pg_collation co
                      JOIN pg_namespace n ON n.oid = co.collnamespace WHERE co.oid = a.attcollation) END AS collation
@@ -173,7 +173,7 @@ async def _script(conn: Any, schema: str) -> str:
         parts = [_q(col["attname"]), col["type"]]
         if col["collation"]:
             parts.append(f"COLLATE {col['collation']}")
-        if col["attidentity"] in ("a", "d"):  # "char" columns: a NUL means none, and a NUL string is truthy
+        if col["attidentity"] in ("a", "d"):  # cast to text in the query: asyncpg returns a "char" as bytes
             parts.append(f"GENERATED {'ALWAYS' if col['attidentity'] == 'a' else 'BY DEFAULT'} AS IDENTITY")
             identity.add(col["tbl"])
         elif col["attgenerated"] == "s":

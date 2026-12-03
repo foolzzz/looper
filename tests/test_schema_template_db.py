@@ -51,6 +51,31 @@ def test_a_copy_has_the_structure_rows_and_sequence_positions_of_a_migrated_sche
     asyncio.run(main())
 
 
+async def _columns(conn):
+    """Every table's columns in order, with the markers information_schema leaves out or rewrites."""
+    return [tuple(row) for row in await conn.fetch("""
+        SELECT c.relname, a.attnum, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull,
+               a.attidentity::text, a.attgenerated::text, pg_get_expr(d.adbin, d.adrelid)
+        FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+        LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
+        WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r' ORDER BY 1, 2""")]
+
+
+def test_every_column_keeps_its_identity_generated_and_default_markers():
+    async def main():
+        async with fresh_connection() as migrated, fresh_connection() as copied:
+            await connection.ensure_schema(migrated)
+            assert await schema_template.populate(copied, DSN)
+            expected = await _columns(migrated)
+            assert {row[5] for row in expected} >= {"", "a"} and {row[6] for row in expected} >= {"", "s"}, \
+                "the schema still has identity and stored generated columns for this test to cover"
+            # attnum can differ when a migration dropped a column; the order and the markers are what must match.
+            strip = lambda rows: [(r[0], r[2], *r[3:]) for r in rows]
+            assert strip(await _columns(copied)) == strip(expected)
+
+    asyncio.run(main())
+
+
 async def _next_serial(conn, sequence):
     return await conn.fetchval("SELECT nextval($1::regclass)", sequence)
 
