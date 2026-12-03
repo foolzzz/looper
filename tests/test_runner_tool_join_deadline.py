@@ -127,9 +127,30 @@ def test_bridge_close_abandons_a_never_returning_tool_and_the_result_says_unknow
             writer.close()  # the runner's connection is lost while the call is in flight
             summary = await asyncio.wait_for(bridge.wait_settled("s", "t"), 3)
             await asyncio.wait_for(bridge.close(), 3)
-        assert summary.outcome == "failed" and summary.abandoned_tools == ("looper_write",)
+        # Connection loss stays the terminal cause; the record still says the call's outcome is unknown.
+        assert summary.outcome == "lost" and summary.abandoned_tools == ("looper_write",)
         result = [e for e in events if e["type"] == "result"]
         assert len(result) == 1 and result[0]["is_error"] and result[0]["errors"] == [UNKNOWN]
+    run(exercise())
+
+
+def test_runner_settling_while_a_tool_never_returns_closes_the_turn_failed_with_unknown(monkeypatch):
+    monkeypatch.setattr(turn_module, "TOOL_JOIN_SECONDS", 0.1)
+
+    async def exercise():
+        tool, events = Never(), []
+        async with connection(control_timeout=0.5) as (bridge, reader, writer, failures):
+            _, _, beginning, prompt = await open_turn(bridge, reader, writer, turn(tools=tool), events)
+            await accept(writer, prompt)
+            await beginning
+            await send(writer, p.Request("r-1", "tools/call", dict(CALL)))
+            await tool.started.wait()
+            await update(writer, "settled", outcome="completed", final_text="done", requests=0, usage_complete=True)
+            summary = await asyncio.wait_for(bridge.wait_settled("s", "t"), 3)
+            assert summary.outcome == "failed" and summary.abandoned_tools == ("looper_write",)
+            result = [e for e in events if e["type"] == "result"]
+            assert len(result) == 1 and result[0]["is_error"] and result[0]["errors"] == [UNKNOWN]
+            assert result[0]["subtype"] == "error_during_execution" and result[0]["result"] == ""
     run(exercise())
 
 
