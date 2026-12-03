@@ -187,6 +187,28 @@ def test_shard_pytest_workers_come_from_the_picker_step() -> None:
     assert '-n "$PYTEST_WORKERS"' in run["run"] and "-n auto" not in run["run"]
 
 
+def test_pool_shards_get_the_tool_cache_path_their_python_needs() -> None:
+    job = _workflow()["jobs"]["agent-system"]
+    # Hosted runners already use this path; on the pool, child processes otherwise cannot load libpython.
+    assert job["env"]["AGENT_TOOLSDIRECTORY"] == "/opt/hostedtoolcache"
+    names = [step.get("name") or step.get("uses") for step in job["steps"]]
+    prepare = job["steps"][names.index("Use the hosted tool cache path on the self-hosted pool")]
+    assert prepare["if"].endswith("&& matrix.runner == 'phy-looper'")
+    assert names.index("Use the hosted tool cache path on the self-hosted pool") < names.index("actions/setup-python@v6")
+    check = job["steps"][names.index("Check that Python starts without LD_LIBRARY_PATH")]
+    assert check["run"].startswith("env -u LD_LIBRARY_PATH python")
+
+
+def test_only_pool_shards_turn_database_durability_off() -> None:
+    steps = _workflow()["jobs"]["agent-system"]["steps"]
+    script = next(step for step in steps if step.get("name") == "Increase PostgreSQL lock capacity")["run"]
+    guard = script.index('if [ "${{ matrix.runner }}" = phy-looper ]; then')
+    end = script.index("\nfi\n", guard)
+    for setting in ("fsync = off", "synchronous_commit = off", "full_page_writes = off"):
+        assert script.count(setting) == 1 and guard < script.index(setting) < end, setting
+    assert end < script.index("docker restart")
+
+
 @pytest.mark.parametrize("name", ["release.yml", "installed-tests.yml"])
 def test_release_and_installed_workflows_never_use_the_pool(name: str) -> None:
     text = (ROOT / ".github/workflows" / name).read_text()

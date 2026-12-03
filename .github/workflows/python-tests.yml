@@ -131,6 +131,13 @@ jobs:
         run: |
           # Concurrent schema creation/drop locks every table and index until commit.
           docker exec "${{ job.services.postgres.id }}" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_locks_per_transaction = 1024"
+          if [ "${{ matrix.runner }}" = phy-looper ]; then
+            # The pool's shards wait on the database's schema DDL (each test builds a schema). This throwaway database
+            # needs no crash safety: skip fsync, commit flushes and full-page images; checkpoint rarely, cache more.
+            for setting in "fsync = off" "synchronous_commit = off" "full_page_writes = off" "max_wal_size = '8GB'" "shared_buffers = '512MB'"; do
+              docker exec "${{ job.services.postgres.id }}" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET $setting"
+            done
+          fi
           docker restart "${{ job.services.postgres.id }}"
           for attempt in {1..30}; do
             if docker exec "${{ job.services.postgres.id }}" pg_isready -U postgres -d postgres; then
