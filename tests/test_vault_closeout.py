@@ -190,7 +190,8 @@ def test_vault_closeout_warns_and_uses_fallback_when_rules_are_unreadable(
     agent, plan, _ = _agent(tmp_path, monkeypatch)
     planner.vault.rules_text.return_value = (None, "rules missing")
     asyncio.run(agent._vault_closeout(plan, "completed"))
-    assert "The vault has no rules file:" in agent._ask.await_args.args[1]
+    prompt = agent._ask.await_args.args[1]
+    assert "rules missing. Keep notes short" in prompt and "has no rules file" not in prompt
     assert agent._activity.await_args_list[0].args == ("error", "Warning: rules missing")
 
 
