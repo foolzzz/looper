@@ -4304,8 +4304,15 @@ The tools are Looper's MCP tools, the same on every runtime.
   The dashboard form (Settings, Knowledge vault) has a Backend choice: Local
   folder, or obs-srv server with URL, a password-type token field (shows only
   whether one is configured; typing a new one replaces it), token file and
-  vault. The root is set through the API or the Manager's settings action (the
-  form keeps the stored one when it saves).
+  vault, and a scope choice (one folder, or the whole vault). For obs-srv it
+  also shows the last connection check: whether the server was reachable, the
+  token was accepted and the root exists, plus the error text. Until a check
+  has been stored those three are unknown. Test connection reads the settings
+  view again and shows the probe it carries; it does not send or show the
+  token. The Manager's settings view shows `backend`, `obs_srv_url` and the
+  scope (`obs_srv_scope` of `root` or `whole_vault`, and `obs_srv_root` when a
+  folder is set) and never the token or the token file. A files vault still
+  shows its path.
 - **Who gets the tools.** A task's Planner, Workers and Reviewers, when the
   task's project has `vault` on and the setting holds. The default Manager gets
   `looper_vault_search` and `looper_vault_read`, never a write, when the

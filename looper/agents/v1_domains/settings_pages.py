@@ -42,10 +42,24 @@ LLMREC_LIMIT = _object({"value": {"type": "number"}, "built_in": {"type": "numbe
                         "source": {"type": "string", "enum": ["setting", "built-in"]}}, closed=True)
 LLMREC_LIMITS = _object({name: LLMREC_LIMIT for name in ("retention_days", "max_total_mb")}, closed=True)
 
-_COMPACT_VAULT = _object({name: schema for name, schema in VAULT_SETTINGS["properties"].items()
-                          if name not in ("git", "manager_read", "profile_source", "worktree_root", "backend",
-                                      "obs_srv_url", "token_configured", "obs_srv_token_file",
-                                      "obs_srv_vault", "obs_srv_root", "obs_srv_scope")}, closed=True)
+# Stripped from the Manager's compact view. The two shapes below put backend, URL,
+# root and scope back on the obs-srv shape only. The token and the token file stay out.
+_COMPACT_VAULT_EXCLUDED = (
+    "git", "manager_read", "profile_source", "worktree_root", "backend",
+    "obs_srv_url", "token_configured", "obs_srv_token_file",
+    "obs_srv_vault", "obs_srv_root", "obs_srv_scope",
+)
+_COMPACT_VAULT_FILES = _object({
+    name: schema for name, schema in VAULT_SETTINGS["properties"].items() if name not in _COMPACT_VAULT_EXCLUDED
+}, closed=True)
+_COMPACT_VAULT_OBS_SRV = _object({
+    "configured": _BOOL, "backend": VAULT_SETTINGS["properties"]["backend"],
+    "obs_srv_url": VAULT_SETTINGS["properties"]["obs_srv_url"],
+    "obs_srv_root": VAULT_SETTINGS["properties"]["obs_srv_root"],
+    "obs_srv_scope": VAULT_SETTINGS["properties"]["obs_srv_scope"],
+    "writable": _array(_STR), "rules_file": _NULL_STR, "problem": _NULL_STR,
+}, closed=True)
+_COMPACT_VAULT = {"oneOf": [_COMPACT_VAULT_FILES, _COMPACT_VAULT_OBS_SRV]}
 _COMPACT_GATEWAY = _object({name: GATEWAY_SETTINGS["properties"][name] for name in
                            ("enabled", "port", "aliases")}, closed=True)
 RESULTS = {

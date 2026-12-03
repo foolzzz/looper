@@ -5331,6 +5331,19 @@ export interface VaultSettings {
   /** The folder the obs-srv backend is confined to, and the scope in force (null: not configured, refused for use). */
   obs_srv_root?: string | null;
   obs_srv_scope?: "root" | "whole_vault" | null;
+  /**
+   * Last obs-srv connection check. Absent until a probe has been stored.
+   * The token is never included.
+   */
+  probe?: VaultProbe | null;
+}
+
+/** Reachable, token accepted, root present, and the error text. No token. */
+export interface VaultProbe {
+  reachable: boolean | null;
+  token_ok: boolean | null;
+  root_ok: boolean | null;
+  error: string | null;
 }
 
 export async function fetchVaultSettings(): Promise<VaultSettings> {
