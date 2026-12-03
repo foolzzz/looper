@@ -269,6 +269,24 @@ async def run(call: Call) -> dict[str, Any]:
     return await _acknowledge(call)
 
 
+# The kinds whose titles are text other people wrote (a request recognised from a message, a commit or a delivery's
+# own text, a ledger entry); a schedule's, a login's and a reminder's title is the operator's own.
+OUTSIDE_TITLE_KINDS = frozenset({"intents", "ledger", "deliveries", "vault_commits"})
+
+
+def outside_titles(answer: Any) -> list[str]:
+    """The titles in a result (a preview's list, or what an acknowledgement or rejection covered) that other people
+    wrote: the turn that holds them holds outside content, as one that read a leads search does."""
+    if not isinstance(answer, Mapping):
+        return []
+    found = []
+    for name in ("items", "acknowledged", "rejected", "undone"):
+        for item in answer.get(name) or ():
+            if isinstance(item, Mapping) and item.get("kind") in OUTSIDE_TITLE_KINDS and item.get("title"):
+                found.append(str(item["title"]))
+    return found
+
+
 def _audit(answer: Any) -> Any:
     """What the audit trail keeps: the counts and keys, never the items' titles (they quote other people's text)."""
     if not isinstance(answer, Mapping):
@@ -276,7 +294,7 @@ def _audit(answer: Any) -> Any:
     listed = (answer.get("acknowledged") or answer.get("rejected") or answer.get("undone") or answer.get("items")
               or [])
     return {"count": answer.get("count"), "batch_id": answer.get("batch_id"),
-            "keys": [item.get("key") for item in listed if isinstance(item, Mapping)]}
+            "item_ids": [item.get("key") for item in listed if isinstance(item, Mapping)]}  # not "keys": masked
 
 
 ACK = RestrictedTool(

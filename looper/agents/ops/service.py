@@ -680,6 +680,10 @@ class ManagerOps:
                 # that found them marks the tasks it creates or adds to (RFC section 6.3).
                 turn.outside.append(("leads", json.dumps(result["leads"], ensure_ascii=False)))
                 await self._found_leads()
+            elif tool.name in attention_ack_tools.TOOL_NAMES and (titles := attention_ack_tools.outside_titles(result)):
+                # Titles of items other people wrote reach the model: the turn holds outside content from here on.
+                turn.outside.append(("leads", json.dumps(titles, ensure_ascii=False)))
+                await self._found_leads()
             elif tool.name in TAINTING_TOOLS and (tool.name != "looper_task_update" or "requirement" in arguments):
                 await self._mark_task(tool.task_id(arguments) or _created_task(result))
             audited = isinstance(tool, RestrictedTool) and tool.audit_result is not None
@@ -819,9 +823,11 @@ class ManagerOps:
             except OpError:
                 raise OpError(ErrorCode.FORBIDDEN, "the operation was not run: this Manager may no longer do "
                                                    "it") from None
-            result = _plain(await self._run_tool(tool, Call(pending.arguments, turn, self._platform, scope=scope,
-                                                          confirmation=pending.confirmation,
-                                                          mark_task=self._mark_task), watch))
+            answer = await self._run_tool(tool, Call(pending.arguments, turn, self._platform, scope=scope,
+                                                     confirmation=pending.confirmation, mark_task=self._mark_task), watch)
+            result = _plain(answer)
+            audited = isinstance(tool, RestrictedTool) and tool.audit_result is not None
+            audit = tool.audit_result(answer) if audited else None  # type: ignore[union-attr]
         except Exception as exc:
             if isinstance(exc, OpError):
                 error = exc
@@ -837,8 +843,8 @@ class ManagerOps:
             raise _Recorded(error, watch.shown) from None
         if tool.name in TAINTING_TOOLS and (tool.name != "looper_task_update" or "requirement" in pending.arguments):
             await self._mark_task(tool.task_id(pending.arguments) or _created_task(result))
-        await self._record(turn, tool, pending.arguments, Risk.HIGH, "ok", result=result, confirmation_id=pending.id,
-                           watch=watch, initiator=pending.asker)
+        await self._record(turn, tool, pending.arguments, Risk.HIGH, "ok", result=audit if audited else result,
+                           confirmation_id=pending.id, watch=watch, initiator=pending.asker)
         return result
 
     # --- Confirmation cards (``card_actions``) ---
