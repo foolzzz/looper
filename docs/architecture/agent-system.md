@@ -2991,8 +2991,24 @@ Manager tools.
   model process starts), the stored trees are referenced read-only from a fresh per-launch DSH home, the guard
   allowlist is extended by exactly the tools recorded at registration, and the launch manifest (plugin names,
   versions, fingerprints, config hashes, patch hash) is added to the step's run record. A refusal is a typed
-  step failure (`plugin_launch_refused`). Platform tools, steering, agent rooms and
-  read-only runs are not on this path yet.
+  step failure (`plugin_launch_refused`).
+  The composition can also carry the role's
+  platform tools: a Looper-shipped plugin (`looper-dsh-platform`, loaded from the package and fingerprinted
+  like the guard, shell and gateway plugins) registers the `looper_*` tools it is given and forwards each call to the
+  serve's agent API with the run's own bearer token, DSH's call id (`X-Looper-Call`) and, when set, the turn
+  (`X-Looper-Turn`). The serve still decides which tools the token may use, at which action level and with which
+  confirmation; the guard's allowlist is the role's tools plus exactly those names, and those names are part of the
+  composition's tool list, so the launch's gateway grant (which admits exactly that list) lets a `looper_*` call
+  through while any name the launch did not declare is refused. Two different tokens are involved: the run's
+  platform token authenticates the platform calls to the serve's agent API, the gateway token authenticates the model
+  requests to the gateway. Neither is in the patch file or in a process environment (the process table shows an
+  environment to the model's shell): the platform token waits in a private file in the launch's control directory
+  whose path is the only thing passed, and the plugin reads and removes the file before any tool runs; the gateway
+  token arrives over an inherited descriptor as described above. The turn is a launch-time constant, so a role that
+  spans several turns must take it from Looper's channel per call before it uses this plugin. A user plugin cannot
+  register `looper_*` tools. Answers are bounded to 100 KB as on the runner path. The Worker adapter does not hand
+  the plugin platform tools yet: a run that has a token also keeps a session, which this path refuses. Per-request
+  steering, agent rooms and read-only runs are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
   `cost` is the largest measured RSS of a running session's process tree, or the
@@ -8950,6 +8966,16 @@ names its kinds. In a chat only the operator's own turn can use `/todo 知道了
 the list) and `/todo 撤销` (the newest batch); a group, another sender and an API client are refused as for `/todo`.
 With nothing acknowledged the `/todo` and morning-brief text is unchanged; with acknowledgements one line is added
 at the end (「另有 N 项已确认（在 Needs you 页或用 /todo 撤销 可撤回）」).
+
+The Needs you page calls the same operations. An acknowledgeable item has 「知道了」 (a single delivery says 「已核对」).
+A section has 「全部知道了（N）」, which lists the titles on the page and sends `filter` `{kinds: [that kind]}` with
+`expect_count` equal to the pending count; a conflict says the count changed and reads the summary again. A collapsed
+「已确认（N）」 lists acknowledged items, each with 「撤销」 (`attention.undo` of that key). Intents also offer 「建任务」
+(`intents.build`), 「拒绝」 (`intents.reject`) and 「全部拒绝（N）」 (`attention.intents_reject`). A ledger item offers
+「完成」 (`ledger.action` close). A failing schedule offers 「停用」 (`schedule_admin.update` with `enabled` false).
+Gates, confirmations, spend holds and failure holds keep only the action they already had. The three labels are not
+interchangeable: 「知道了」 stops the reminder and leaves the item unchanged, 「拒绝」 rejects the intent, and 「完成」
+closes the ledger item.
 
 An acknowledged schedule's failure messages and alerts go to the dashboard only while the acknowledgement is
 less than 24 hours old and the alert kind is one it already named; a new kind of alert, an undone acknowledgement and
