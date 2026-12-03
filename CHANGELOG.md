@@ -18,6 +18,10 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+### Changed
+
+- **Proactive messages are on by default.** The `delivery.enabled`, `morning_brief.enabled`, `reminders.enabled`, `status_card.enabled` and `attention.enabled` switches now treat a missing `system_settings` row as on; a stored value other than `true` still turns each one off, and an explicit off keeps the previous path byte for byte. A morning brief is still sent only to a configured operator direct chat, and every class-b path stays quiet when its channel, operator or other precondition is missing. Reminders being on adds the three operator-only reminder tools to the default Manager; no tool text changes.
+
 ## [2.15.52] - 2026-12-01
 
 A frontend-only patch release on top of v2.15.51, cut from the `v2.15.51` tag with the three work-page pull requests below. The release body is [docs/releases/v2.15.52.md](docs/releases/v2.15.52.md). No backend, API, database or dependency change; a v2.15.51 backend serves it.

@@ -7140,10 +7140,11 @@ fenced (`<untrusted source="chat_history" where=… who=… at=…>`, its own `<
 into the leads search's group backstop. Off, the tool list, the prompt, the signature and the command are what they
 were before; direct-chat provenance is recorded only if idle checks are on.
 
-**One-time reminders** ([reminders RFC](rfcs/reminders-v0.zh-CN.md)). With `reminders.enabled` on, `current_scope`
+**One-time reminders** ([reminders RFC](rfcs/reminders-v0.zh-CN.md)). With `reminders.enabled` on (a missing row is
+on; a stored value other than `true` is off), `current_scope`
 adds the three reminder tools to the default Manager's tools; they are `RestrictedTool`s with `audience` `operator`,
 listed and run as the leads search is. The operator-only `reminders_settings.get/update` operations read and write
-the switch (`enabled`: true, false or null to restore off). Turning it off keeps existing reminders; turning it on
+the switch (`enabled`: true, false or null to restore the built-in on default). Turning it off keeps existing reminders; turning it on
 resumes processing under the same catch-up rules. Nothing is added to the system prompt. A reminder set in the user's direct chat
 goes back to it (the bot and the user's sender id there); one set on the dashboard goes to the user's direct chat with
 the first enabled bot of the default Manager that names an `operator_sender_id`, and is refused (`conflict`) when there
@@ -8479,7 +8480,7 @@ a pending suggestion's expiry to 24 hours after that delivery.
 Until a push succeeds, expiry falls back to 24 hours after creation, including
 legacy rows with a null `expires_at`; a channel outage cannot leave them pending forever.
 
-With `delivery.enabled` on (off by default), the initial push and new-evidence
+With `delivery.enabled` on (a missing row is on; a stored value other than `true` is off), the initial push and new-evidence
 reply ask `proactive_delivery.decide` before claiming a send. Both are `intent`
 with `normal` urgency, including a type whose display priority is `urgent`:
 neither is a blocking gate or a reminder the user set. The target chat's most
@@ -8745,8 +8746,8 @@ writes nothing.
 A proactive message is one Looper sends without being asked in that moment (a
 gate reminder, a task notice, a subscription's push, an intent, a
 completion turn or a reminder the user set). With the system setting
-`delivery.enabled` on (operator-only `proactive_delivery.update`; off by
-default, and then no send point asks), a send point asks
+`delivery.enabled` on (operator-only `proactive_delivery.update`; a missing row
+is on and a stored value other than `true` turns it off, and then no send point asks), a send point asks
 `proactive_delivery.decide` before the message goes out. The decision is the
 pure function `deliver`'s, first match wins: a source that said it has nothing
 to tell is dropped (`silent`); a gate that holds back a task (`blocking`) or a
@@ -8845,7 +8846,8 @@ the operator
 query returns. A fresh claim that then fails that check is deleted; a claim
 that continued a refusal or a zero-attempt deferral is restored with its prior
 attempt count and first unread date. The switch
-`morning_brief.enabled` is off by default and operator-only
+`morning_brief.enabled` is on by default (a missing row is on; a stored value
+other than `true` turns it off) and operator-only
 (`morning_brief.get`, `morning_brief.update`). Those operations, the generated
 CLI and Settings → Chat expose `enabled`, `time` and `cutoff`; stored times use `HH:MM`.
 An explicit cutoff must be later than send time. An absent or null cutoff derives
@@ -8861,7 +8863,7 @@ it is never a `"24:00"` time string. Internally that boundary is
 `MorningBriefBoundary.END_OF_DAY`, distinct from a wall-clock `time`.
 Updates accept only `HH:MM` or null for cutoff; null keeps derivation, including
 when the dashboard displays the end-of-day boundary. Other null fields restore their defaults.
-An invalid update changes nothing. Off, a tick reads the in-memory
+An invalid update changes nothing. With an explicit stored off, a tick reads the in-memory
 switch and does nothing else. One `morning_briefs` row per local date and chat
 makes a restart and a second server send it at most once. A send that stops
 mid-way is `uncertain` and is not sent again. Upgrades conservatively mark old
@@ -8960,9 +8962,10 @@ when the channel has one.
 One read-only summary of what waits for the operator
 ([RFC](rfcs/assistant-needs-you-v0.zh-CN.md), `looper/agents/attention.py`),
 gathered by code from what Looper already keeps: no model call, nothing
-stored. It is off until the system setting `attention.enabled` is `true`.
+stored. It is on unless the system setting `attention.enabled` has a stored
+row other than `true` (a missing row is on).
 The operator-only `attention.settings_update` operation writes the switch
-(`enabled`: true, false or null to restore off). Off, `attention.summary` answers `conflict`,
+(`enabled`: true, false or null to restore the built-in on default). Explicitly off, `attention.summary` answers `conflict`,
 the dashboard lists no page for it, `/todo` is an ordinary message for the
 Manager's model and Telegram drops the command as before; no prompt, tool
 list or command line changes either way.

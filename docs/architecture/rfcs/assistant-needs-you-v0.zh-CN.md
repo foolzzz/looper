@@ -1,6 +1,6 @@
 # RFC：「需要你处理」汇总（v0）
 
-- **状态：** 已实现，默认关闭（系统设置 `attention.enabled`）。
+- **状态：** 已实现，现已默认开启（没有 `attention.enabled` 设置行就是开；存了非 `true` 的值才关）。
 - **相关：** [agent-system.md 的 What needs you](../agent-system.md#what-needs-you)；[账本](manager-completion-ledger-v0.zh-CN.md)；[User Gates 页](gates-page-v0.zh-CN.md)；[docs/design.md 的界面设计](../../design.md#界面设计web)。
 - **最近更新：** 2026-11-20
 
@@ -30,7 +30,7 @@
 
 **D3 分区的状态是类型，不是空列表。** 每个分区是 `ok`（读到了，可能为空）、`error`（来源读失败，带原因，绝不显示成空）或 `unknown`（这个调用方读不到：没有管家列表时的 `confirmations`，没有状态读取时的 `logins`）。功能关着的分区（意图、账本）直接不出现。每个分区最多列 20 条，`count` 是全部（查询只取 20 条，另算总数）。只有每个分区都读到且为空时，页面和 `/todo` 才说「没有需要你处理的事」；有读不到的，就说读到的里面没有，并列出没读到的。
 
-**D4 开关。** `attention.enabled` 是系统设置，没有这一行就是关，只有 `true` 才开；和账本一样，这一版没有界面开关。关着时：`attention.summary` 回答 `conflict`；侧栏没有这一项；`/todo` 是一条普通消息，照旧交给模型；Telegram 照旧丢掉这个未知命令。任何提示词、工具列表和命令行都不变（有测试）。
+**D4 开关。** `attention.enabled` 是系统设置：没有这一行时按内置默认（开）处理；存了值时只有 `true` 才开，其他值都关。和账本一样，这一版没有界面开关。显式关着时：`attention.summary` 回答 `conflict`；侧栏没有这一项；`/todo` 是一条普通消息，照旧交给模型；Telegram 照旧丢掉这个未知命令。任何提示词、工具列表和命令行都不变（有测试）。
 
 **D5 接口。** `POST /api/v1/attention/summary`，只读，只给 operator（汇总里有意图和确认，API 客户端本来看不到）。回答 `{read_at, total, sections: [{kind, state, count, items, error}]}`；每条是 `{key, title, context, since, href, ref, facts}`：`href` 是 Dashboard 上的位置，`ref` 是聊天里叫它的名字（`I-0042`、`L-0012`），`facts` 是这一类自己的字段，网页和聊天各自排成文字。
 

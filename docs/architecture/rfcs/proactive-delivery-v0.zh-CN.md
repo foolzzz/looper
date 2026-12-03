@@ -54,7 +54,7 @@
 
 ## 2. 开关；关闭时什么不变
 
-- 系统设置 `delivery.enabled`（默认 `false`）：只有操作者能读写，经 `proactive_delivery.get` 和 `proactive_delivery.update`（`loopercli proactive-delivery update --enabled true`，高风险，要确认），和投递守卫（`delivery_guard`）一样不放进客户端看得到的 `chat_settings`。关闭时，由这个开关控制的发送点不调用 `deliver`，也不写 `proactive_deliveries`（测试比对）。晨报有自己的开关：它调用纯函数 `deliver`，只有送达层开着时才记一行（见晨报 RFC）。
+- 系统设置 `delivery.enabled`（没有这一行时按内置默认开；存了值时只有 `true` 是开，其他值都是关；显式关闭的行为与最初默认关闭时逐字节一致）：只有操作者能读写，经 `proactive_delivery.get` 和 `proactive_delivery.update`（`loopercli proactive-delivery update --enabled true`，高风险，要确认），和投递守卫（`delivery_guard`）一样不放进客户端看得到的 `chat_settings`。显式关闭时，由这个开关控制的发送点不调用 `deliver`，也不写 `proactive_deliveries`（测试比对）。晨报有自己的开关：它调用纯函数 `deliver`，只有送达层开着时才记一行（见晨报 RFC）。
 - 时区是用户的 `user.timezone`，由每轮上下文的设置保管和编辑（`turn_context.zone()`：存的时区，没有或不认识时用服务器时区）；送达层只读它。
 - 免打扰时段、上限和时区在 v0 不开放修改：第一个发送点（关卡提醒）都是紧急类，不受它们影响；接入第一个会产生「进摘要」的发送点时，再加它们的设置。
 
