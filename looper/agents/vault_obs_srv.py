@@ -23,15 +23,15 @@ TIMEOUT_SECONDS = 15.0
 TOKEN_MAX_BYTES = 4096
 
 
-def check_url(raw: Any) -> str:
+def check_url(raw: Any, name: str = "obs_srv_url") -> str:
     """The base URL, without a trailing slash; ``ValueError`` unless it is an http(s) URL with a host."""
     if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("obs_srv_url must be a string")
+        raise ValueError(f"{name} must be a string")
     parts = urlsplit(raw.strip())
     if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
-        raise ValueError("obs_srv_url must be an http(s) URL with a host and no credentials")
+        raise ValueError(f"{name} must be an http(s) URL with a host and no credentials")
     if parts.query or parts.fragment:
-        raise ValueError("obs_srv_url must have no query or fragment")
+        raise ValueError(f"{name} must have no query or fragment")
     return raw.strip().rstrip("/")
 
 

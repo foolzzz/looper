@@ -29,7 +29,7 @@ from looper.agents.profile_registry import (
     RuntimeSpec,
     builtin_profile,
 )
-from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind
+from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind, ResultShape
 from looper.agents.v1_domains import model_uses as model_uses_api
 from looper.loopercli import build_parser, generated_operations, render
 
@@ -250,9 +250,9 @@ def test_incompatibility_reasons_are_typed() -> None:
 def test_consult_reports_the_worker_reasons_only_when_both_seats_fail(monkeypatch: pytest.MonkeyPatch) -> None:
     profile = _legacy("codex")
     consult = _BY_ID["consult"]
-    monkeypatch.setattr(ADAPTERS["codex"], "roles", frozenset({"worker"}))
+    monkeypatch.setattr(ADAPTERS["codex"], "result_shapes", frozenset({ResultShape.WORK_RUN}))
     assert Incompatibility.RUNTIME_EXCLUDES_ROLE not in incompatibilities(consult, profile)
-    monkeypatch.setattr(ADAPTERS["codex"], "roles", frozenset())
+    monkeypatch.setattr(ADAPTERS["codex"], "result_shapes", frozenset())
     assert incompatibilities(consult, profile) == (
         Incompatibility.RUNTIME_EXCLUDES_ROLE, Incompatibility.PRICE_BLOCKS_CAP)
     empty = _legacy("claude-code", capabilities=frozenset())

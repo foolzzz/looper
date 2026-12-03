@@ -71,8 +71,11 @@ WORKER_TOOLS = ("bash", "edit", "glob", "grep", "read", "write")
 WRITE_TOOLS = frozenset({"bash", "edit", "write"})
 MODEL_VISIBLE_TOOLS: Mapping[str, tuple[str, ...]] = {"worker": WORKER_TOOLS}
 # Plugins Looper ships; each is loaded from the package directory by file URL and fingerprinted.
-LOOPER_PLUGINS = ("guard", "bash")
-LOOPER_PLUGIN_IDS = {"guard": "looper-dsh-guard", "bash": "looper-dsh-bash"}
+LOOPER_PLUGINS = ("guard", "bash", "gateway")
+LOOPER_PLUGIN_IDS = {"guard": "looper-dsh-guard", "bash": "looper-dsh-bash", "gateway": "looper-dsh-gateway"}
+# The inherited descriptor that carries a launch's gateway token (see ``dsh_plugins/gateway``). Its number is the
+# only thing in the environment; the plugin removes the variable as it reads the token.
+GATEWAY_FD_ENV = "LOOPER_GATEWAY_FD"
 # Entry ids the patch uses itself; an Agent Profile's plugin may not take one (``engine_options.RESERVED_IDS``).
 RESERVED_IDS = frozenset({"agent-default-model", "llm-deepseek", "sandbox-policy", "approval", "compaction-basic",
                           "system-prompt", *LOOPER_PLUGIN_IDS.values()})
@@ -84,7 +87,7 @@ DEFAULT_TOOL_TIMEOUT_S = 120
 MAX_TOOL_TIMEOUT_S = 600
 # What a failed entry looks like on the process's stderr after start-up: DSH's own warning, and the guard's
 # deny-all notice (it stays active but refuses every call when it cannot use its config).
-_INACTIVE_MARKERS = ("did not activate", "LOOPER_GUARD_DENY_ALL")
+_INACTIVE_MARKERS = ("did not activate", "LOOPER_GUARD_DENY_ALL", "LOOPER_GATEWAY_DENY_ALL")
 # The child environment is an allowlist. A settings entry may name only these (locale, time zone, terminal); the
 # service's own environment may add the proxy and certificate names below and PATH. Anything else (NODE_*, LD_*,
 # OPENSSL_*, BASH_ENV, PATH ...) is refused in settings and dropped from the service environment: these names load
@@ -132,7 +135,7 @@ def plugin_fingerprint(directory: Path = PLUGIN_DIR) -> str:
 
 # The digest of the tree that ships. A change to any plugin file must change this line in the same commit; the
 # launch recomputes the digest and refuses to start on a difference (a tampered or half-upgraded installation).
-LOOPER_PLUGINS_FINGERPRINT = "6816cd7c76027947b0370a2283d37d24cfac9f8a131b1b9e20c52fe4854ee8b4"
+LOOPER_PLUGINS_FINGERPRINT = "a97281a67bb1125d1c418f218f294bfb949909c75af98d18adf5de28d5440cc4"
 
 
 def require_plugin_integrity(directory: Path = PLUGIN_DIR, expected: str | None = None) -> str:
@@ -163,8 +166,11 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
               tool_timeout_s: int = DEFAULT_TOOL_TIMEOUT_S, read_only: bool = False,
               shell_env: Sequence[str] = (), plugins: Sequence[Mapping[str, Any]] = (),
               plugin_tools: Sequence[str] = (), system_prompt: str | None = None,
-              max_requests: int | None = None) -> list[dict[str, Any]]:
+              max_requests: int | None = None, gateway: bool = False) -> list[dict[str, Any]]:
     """The ``--patch`` rows of one sdk launch for a role.
+
+    ``gateway``: the launch's ``base_url`` is Looper's loopback gateway and the adapter's key is the per-launch token
+    the gateway plugin holds in memory; the real provider key is not part of the launch.
 
     Complete configs: a patch replaces each plugin's config. ``add_dirs`` are the extra directories the session
     may touch besides ``workspace``; every file tool and the shell are held to those roots. ``system_prompt`` is
@@ -222,6 +228,9 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
             continue
         rows.append({"insert": [{"id": LOOPER_PLUGIN_IDS[plugin],
                                  "name": (plugin_dir / plugin / "index.js").as_uri(), "config": extra}]})
+    if gateway:
+        rows.append({"insert": [{"id": LOOPER_PLUGIN_IDS["gateway"], "name": (plugin_dir / "gateway" / "index.js").as_uri(),
+                                 "config": {"keyEnv": key_env}}]})
     rows += [{"insert": [{"id": p["id"], "name": p["name"], "config": json.loads(json.dumps(dict(p["config"])))}]}
              for p in plugins]
     if system_prompt:
@@ -321,6 +330,7 @@ class SdkComposition:
     tools: tuple[str, ...]
     plugin_fingerprint: str
     patch_sha256: str
+    gateway: bool = False  # the launch's key is a gateway token: its process needs the token channel (``manager.start``)
     profile: str = "sdk"  # the DSH profile the launch runs in: a launch with user plugins runs in its own fresh one
 
     @property
@@ -359,8 +369,11 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
             plugin_dir: Path = PLUGIN_DIR, expected_fingerprint: str | None = None,
             plugins: Sequence[Mapping[str, Any]] = (), plugin_tools: Sequence[str] = (),
             system_prompt: str | None = None, identity: Mapping[str, str] = {},
-            max_requests: int | None = None) -> SdkComposition:
+            max_requests: int | None = None, gateway: bool = False) -> SdkComposition:
     """Everything a transport needs to start one sdk process for ``role``, or a refusal before anything is written."""
+    if gateway and binding:
+        # The provider key is exactly what the gateway keeps out of the process: a launch cannot have both.
+        raise CompositionRefused("a gateway launch carries no provider key in its environment")
     fingerprint = require_plugin_integrity(plugin_dir, expected_fingerprint)
     _require_plugin_files(plugin_dir)
     # A missing directory would make the Looper plugins fail to activate, and DSH starts anyway without them.
@@ -373,7 +386,7 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
                       add_dirs=add_dirs, effort=effort, context_window=context_window,
                       tool_timeout_s=tool_timeout_s, read_only=read_only, plugin_dir=plugin_dir,
                       shell_env=shell_environment_names(env), plugins=plugins, plugin_tools=plugin_tools,
-                      system_prompt=system_prompt, max_requests=max_requests)
+                      system_prompt=system_prompt, max_requests=max_requests, gateway=gateway)
     # Every refusal above comes before anything is created on disk.
     layout = prepare_layout(root, workspace=workspace, add_dirs=add_dirs)
     text = json.dumps(patch, sort_keys=True, ensure_ascii=False)
@@ -381,7 +394,7 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(text)
     return SdkComposition(layout, patch, env, (*MODEL_VISIBLE_TOOLS[role], *sorted(plugin_tools)), fingerprint,
-                          hashlib.sha256(text.encode("utf-8")).hexdigest())
+                          hashlib.sha256(text.encode("utf-8")).hexdigest(), gateway)
 
 
 # --- reverse requests ----------------------------------------------------------------------------------------------
