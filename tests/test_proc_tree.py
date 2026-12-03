@@ -2106,7 +2106,7 @@ def test_a_failed_record_write_leaves_no_temp_file_and_keeps_the_old_record(
 def test_the_sweep_keeps_a_record_that_is_being_rewritten(
     runtime_root: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(proc_tree, "_REREAD_DELAY_SEC", 0.5)
+    monkeypatch.setattr(proc_tree, "_REREAD_DELAY_SEC", 0.01)
     other_server = subprocess.Popen(["/bin/sleep", "30"])  # another server on this runtime root, still running
     try:
         started = proc_tree._start_time(other_server.pid)
@@ -2114,18 +2114,16 @@ def test_the_sweep_keeps_a_record_that_is_being_rewritten(
         pid, agent_started = _exited()
         path = _record(runtime_root, pid, agent_started, (other_server.pid, started))
         complete = path.read_text()
-        path.write_text("")  # a writer has truncated it and not yet written
+        real_parse = proc_tree._parse_record
+        reads: list[Path] = []
 
-        def _finish() -> None:
-            time.sleep(0.1)
-            path.write_text(complete)
+        def _first_read_sees_a_truncated_file(target: Path) -> dict[str, Any] | None:
+            reads.append(target)
+            return None if len(reads) == 1 else real_parse(target)  # a writer had truncated it; it is whole again
 
-        writer = threading.Thread(target=_finish)
-        writer.start()
-        try:
-            asyncio.run(proc_tree.sweep(runtime_root))
-        finally:
-            writer.join()
+        monkeypatch.setattr(proc_tree, "_parse_record", _first_read_sees_a_truncated_file)
+        asyncio.run(proc_tree.sweep(runtime_root))
+        assert len(reads) == 2
         assert path.read_text() == complete  # its server runs, so the record is left alone, not deleted
     finally:
         other_server.kill()
