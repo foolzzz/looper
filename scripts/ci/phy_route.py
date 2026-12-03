@@ -179,13 +179,16 @@ def watchdog_verdict(jobs: list[dict], now: dt.datetime) -> tuple[str, str]:
         created = _parse(job.get("created_at"))
         if created is None:
             continue
-        age = (now - created).total_seconds() / 60
-        queued = job.get("status") in ("queued", "waiting", "pending") and not job.get("started_at")
-        if queued and age > WATCH_QUEUE_MIN:
-            return "fail", (f"pool job '{job.get('name')}' has waited {age:.0f} min for a runner (limit {WATCH_QUEUE_MIN}); "
-                            "the pool looks unavailable: cancel this run and re-run it with runner=hosted")
-        if age > SHARD_TIMEOUT_MIN + WATCH_MARGIN_MIN:
-            return "fail", (f"pool job '{job.get('name')}' is not finished {age:.0f} min after it was created "
+        started = _parse(job.get("started_at"))
+        if started is None:  # still queued: the wait is measured from creation
+            waited = (now - created).total_seconds() / 60
+            if waited > WATCH_QUEUE_MIN:
+                return "fail", (f"pool job '{job.get('name')}' has waited {waited:.0f} min for a runner (limit {WATCH_QUEUE_MIN}); "
+                                "the pool looks unavailable: cancel this run and re-run it with runner=hosted")
+            continue
+        running = (now - started).total_seconds() / 60  # the job's own timeout counts from its start, not its queueing
+        if running > SHARD_TIMEOUT_MIN + WATCH_MARGIN_MIN:
+            return "fail", (f"pool job '{job.get('name')}' is not finished {running:.0f} min after it started "
                             f"(limit {SHARD_TIMEOUT_MIN + WATCH_MARGIN_MIN}); the pool looks lost: "
                             "cancel this run and re-run it with runner=hosted")
     summary = [job for job in pool_jobs if job.get("name") == SUMMARY_JOB]

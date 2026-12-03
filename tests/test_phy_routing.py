@@ -1,4 +1,4 @@
-"""Runner routing for the agent test shards: fork events and every failure path stay hosted; the pool is capped."""
+"""Runner routing for the agent test shards: a run is all pool (4 pods) or all hosted (8 shards); every failure path is hosted."""
 
 from __future__ import annotations
 
@@ -98,64 +98,92 @@ def test_dispatch_hosted_and_phy_are_forced_without_querying_the_pool() -> None:
         raise AssertionError("forced modes must not call the API")
     assert set(_runners(_decide("workflow_dispatch", requested="hosted", fetch=boom)[0])) == {HOSTED}
     matrix = _decide("workflow_dispatch", requested="phy", fetch=boom)[0]
-    assert set(_runners(matrix)) == {PHY} and [e["shard"] for e in matrix["include"]] == list(range(1, 9))
+    assert set(_runners(matrix)) == {PHY} and [e["shard"] for e in matrix["include"]] == list(range(1, route.PER_RUN + 1))
+    assert {e["total"] for e in matrix["include"]} == {route.PER_RUN}  # the pool split
+
+
+def test_a_hosted_run_is_split_by_eight_and_a_pool_run_by_four_never_mixed() -> None:
+    hosted = route.hosted_matrix()
+    assert [e["shard"] for e in hosted["include"]] == list(range(1, 9)) and {e["total"] for e in hosted["include"]} == {8}
+    assert (route.PER_RUN, route.POD_CAP) == (4, 10)
+    for fetch in (Pool([]), Pool([("in_progress", 3, 2.9)] * 8)):  # room / no room
+        matrix = _decide(fetch=fetch)[0]
+        assert len({e["runner"] for e in matrix["include"]}) == 1 and len({e["total"] for e in matrix["include"]}) == 1
 
 
 def test_same_repo_pull_request_and_dispatch_auto_use_the_pool_when_it_has_room() -> None:
     for event in ("pull_request", "workflow_dispatch"):
-        matrix, _ = _decide(event, fetch=Pool([]))
-        assert _runners(matrix) == [PHY] * route.QUOTA + [HOSTED] * (8 - route.QUOTA)
+        matrix, reason = _decide(event, fetch=Pool([]))
+        assert _runners(matrix) == [PHY] * route.PER_RUN and "whole run on the pool" in reason
+        assert route.summary_runner(matrix) == PHY
 
 
-@pytest.mark.parametrize("in_flight,on_pool", [(0, 3), (1, 2), (2, 1), (3, 0), (14, 0), (40, 0)])
-def test_pool_slots_are_capped_by_quota_and_by_what_is_left(in_flight: int, on_pool: int) -> None:
-    jobs = [("in_progress", 3, 2.9)] * in_flight
-    matrix, _ = _decide(fetch=Pool(jobs))
-    assert _runners(matrix).count(PHY) == on_pool == min(max(0, route.POOL_CAP - in_flight), route.QUOTA)
-    assert _runners(matrix)[:on_pool] == [PHY] * on_pool  # slots go to the lowest shard numbers
+@pytest.mark.parametrize("in_flight,on_pool", [(0, True), (5, True), (6, True), (7, False), (10, False), (40, False)])
+def test_the_whole_run_goes_to_the_pool_only_when_all_its_pods_fit(in_flight: int, on_pool: bool) -> None:
+    matrix, reason = _decide(fetch=Pool([("in_progress", 3, 2.9)] * in_flight))
+    assert on_pool == (route.POD_CAP - in_flight >= route.PER_RUN)
+    if on_pool:
+        assert _runners(matrix) == [PHY] * route.PER_RUN
+    else:  # never a partial split: all eight shards hosted, and the summary job stays hosted
+        assert _runners(matrix) == [HOSTED] * 8 and "whole run hosted" in reason
+        assert route.summary_runner(matrix) == HOSTED
 
 
-def test_a_run_that_routed_but_has_no_shards_yet_still_holds_its_slots() -> None:
+def test_the_summary_runner_is_the_pool_only_when_every_shard_is() -> None:
+    mixed = {"include": [{"shard": 1, "total": 2, "runner": PHY}, {"shard": 2, "total": 2, "runner": HOSTED}]}
+    assert route.summary_runner(mixed) == HOSTED
+    assert route.summary_runner(route.pool_matrix()) == PHY and route.summary_runner(route.hosted_matrix()) == HOSTED
+
+
+def test_a_run_that_routed_but_has_no_shards_yet_still_holds_its_pods() -> None:
     # Two runs routed one after the other, before either has created its shard jobs: the second must see the first.
     just_routed = {7: [_route_job("completed", finished_minutes_ago=1)]}
     matrix, reason = _decide(fetch=Pool([], runs=just_routed))
-    assert set(_runners(matrix)) == {HOSTED} and f"reserved {route.QUOTA}" in reason
-    # With room left over only the remainder goes to the pool: cap 5, one run reserved 3 -> 2 slots.
-    assert _runners(_decide(fetch=Pool([], runs=just_routed), quota=3, pool_cap=5)[0]).count(PHY) == 2
+    assert _runners(matrix).count(PHY) == 4 and f"reserved {route.PER_RUN}" in reason  # 10 - 4 = 6 >= 4: still fits
+    two = {7: [_route_job("completed", finished_minutes_ago=1)], 8: [_route_job("completed", finished_minutes_ago=1)]}
+    assert set(_runners(_decide(fetch=Pool([], runs=two))[0])) == {HOSTED}  # 10 - 8 = 2 < 4
+    # The cap is a setting: with room for exactly one more run it fits, with one pod less it does not.
+    assert set(_runners(_decide(fetch=Pool([], runs=two), pod_cap=12)[0])) == {PHY}
+    assert set(_runners(_decide(fetch=Pool([], runs=two), pod_cap=11)[0])) == {HOSTED}
     # A route job still running (a run that predates the serialization) reserves too.
-    assert set(_runners(_decide(fetch=Pool([], runs={7: [_route_job("in_progress")]}))[0])) == {HOSTED}
+    running = {7: [_route_job("in_progress")], 8: [_route_job("in_progress")]}
+    assert set(_runners(_decide(fetch=Pool([], runs=running))[0])) == {HOSTED}
 
 
 def test_reservations_end_when_shards_exist_or_after_the_reserve_window() -> None:
     routed = _route_job("completed", finished_minutes_ago=1)
-    # Its shards exist: only the real pool jobs count (one running -> 2 slots left of 3).
-    created = {7: [routed, _shard("in_progress"), _shard("queued", HOSTED)]}
-    assert _runners(_decide(fetch=Pool([], runs=created))[0]).count(PHY) == route.POOL_CAP - 1
+    # Its shards exist: only the real pool jobs count (7 running -> 3 left, a run needs 4 -> hosted; 6 -> pool).
+    seven = {7: [routed] + [_shard("in_progress")] * 7}
+    assert set(_runners(_decide(fetch=Pool([], runs=seven))[0])) == {HOSTED}
+    six = {7: [routed] + [_shard("in_progress")] * 6}
+    assert set(_runners(_decide(fetch=Pool([], runs=six))[0])) == {PHY}
     # Hosted-only shards (a hosted dispatch) release the reservation as soon as they exist.
-    hosted_only = {7: [routed, _shard("in_progress", HOSTED)]}
-    assert _runners(_decide(fetch=Pool([], runs=hosted_only))[0]).count(PHY) == route.QUOTA
+    hosted_only = {7: [routed, _shard("in_progress", HOSTED)], 8: [routed, _shard("in_progress", HOSTED)],
+                   9: [routed, _shard("in_progress", HOSTED)]}
+    assert set(_runners(_decide(fetch=Pool([], runs=hosted_only))[0])) == {PHY}
     # An old route job whose shards never appeared (the changes job failed) stops reserving.
-    stale = {7: [_route_job("completed", finished_minutes_ago=route.RESERVE_MIN + 1)]}
-    assert _runners(_decide(fetch=Pool([], runs=stale))[0]).count(PHY) == route.QUOTA
+    stale = {n: [_route_job("completed", finished_minutes_ago=route.RESERVE_MIN + 1)] for n in (7, 8, 9)}
+    assert set(_runners(_decide(fetch=Pool([], runs=stale))[0])) == {PHY}
 
 
 def test_the_run_that_is_routing_does_not_reserve_against_itself() -> None:
-    own = {7: [_route_job("in_progress")]}
-    assert _runners(_decide(fetch=Pool([], runs=own), own_run="7")[0]).count(PHY) == route.QUOTA
-    assert set(_runners(_decide(fetch=Pool([], runs=own), own_run="8")[0])) == {HOSTED}
+    own = {7: [_route_job("in_progress")], 6: [_route_job("in_progress")]}
+    assert set(_runners(_decide(fetch=Pool([], runs=own), own_run="7")[0])) == {PHY}  # only run 6 reserves: 4 of 10
+    three = {**own, 5: [_route_job("in_progress")]}
+    assert set(_runners(_decide(fetch=Pool([], runs=three), own_run="7")[0])) == {HOSTED}  # runs 5 and 6 hold 8 of 10
+    assert set(_runners(_decide(fetch=Pool([], runs=three), own_run="8")[0])) == {HOSTED}
 
 
-def test_the_pool_never_gets_more_than_the_cap_across_back_to_back_routes() -> None:
-    """Simulate k runs routing one after another with no shard created yet: total committed slots <= POOL_CAP."""
+def test_the_pool_never_gets_more_pods_than_the_cap_across_back_to_back_routes() -> None:
+    """Simulate k runs routing one after another with no shard created yet: committed pods <= POD_CAP."""
     runs: dict[int, list[dict]] = {}
     committed = 0
-    for run_id in range(1, 7):
+    for run_id in range(1, 9):
         runs[run_id] = []
         matrix, _ = _decide(fetch=Pool([], runs=dict(runs)), own_run=str(run_id))
-        granted = _runners(matrix).count(PHY)
-        committed += granted
+        committed += _runners(matrix).count(PHY)
         runs[run_id] = [_route_job("completed", finished_minutes_ago=1)]
-    assert committed == route.POOL_CAP
+    assert committed == 8 <= route.POD_CAP  # two runs of four fit; every later run is hosted
 
 
 def test_a_pool_shard_that_timed_out_recently_marks_the_pool_unhealthy() -> None:
@@ -167,56 +195,67 @@ def test_a_pool_shard_that_timed_out_recently_marks_the_pool_unhealthy() -> None
     assert set(_runners(_decide(fetch=Pool([], runs=hit))[0])) == {HOSTED}
     # control: a shard cancelled early (superseded by a newer push) is not a signal
     early = {1: [_shard("completed", conclusion="cancelled", minutes_ago=20, ran_minutes=4)]}
-    assert _runners(_decide(fetch=Pool([], runs=early))[0]).count(PHY) == route.QUOTA
+    assert _runners(_decide(fetch=Pool([], runs=early))[0]).count(PHY) == route.PER_RUN
     ok = {1: [_shard("completed", conclusion="success", minutes_ago=20)]}  # control: a finished shard is fine
-    assert _runners(_decide(fetch=Pool([], runs=ok))[0]).count(PHY) == route.QUOTA
+    assert _runners(_decide(fetch=Pool([], runs=ok))[0]).count(PHY) == route.PER_RUN
     old = {1: [_shard("completed", conclusion="timed_out", minutes_ago=route.LOOKBACK_MIN + 5)]}
-    assert _runners(_decide(fetch=Pool([], runs=old))[0]).count(PHY) == route.QUOTA
+    assert _runners(_decide(fetch=Pool([], runs=old))[0]).count(PHY) == route.PER_RUN
 
 
 def test_pull_requests_from_bot_accounts_stay_hosted() -> None:
     matrix, reason = _decide(fetch=Pool([]), actor="dependabot[bot]")
     assert set(_runners(matrix)) == {HOSTED} and "bot" in reason
-    assert _runners(_decide(fetch=Pool([]), actor="someone")[0]).count(PHY) == route.QUOTA  # control
-    assert _runners(_decide("workflow_dispatch", fetch=Pool([]), actor="dependabot[bot]")[0]).count(PHY) == route.QUOTA
+    assert _runners(_decide(fetch=Pool([]), actor="someone")[0]).count(PHY) == route.PER_RUN  # control
+    assert _runners(_decide("workflow_dispatch", fetch=Pool([]), actor="dependabot[bot]")[0]).count(PHY) == route.PER_RUN
 
 
 @pytest.mark.parametrize("raw,expected,warns", [
-    (None, 3, 0), ("", 3, 0), ("  ", 3, 0), ("0", 0, 0), ("5", 5, 0), ("8", 8, 0), (" 2 ", 2, 0),
-    ("9", 3, 1), ("100", 3, 1), ("-1", 3, 1), ("2.5", 3, 1), ("abc", 3, 1), ("٣", 3, 1),
+    (None, 10, 0), ("", 10, 0), ("  ", 10, 0), ("0", 0, 0), ("5", 5, 0), ("16", 16, 0), (" 12 ", 12, 0),
+    ("17", 10, 1), ("100", 10, 1), ("-1", 10, 1), ("2.5", 10, 1), ("abc", 10, 1), ("٣", 10, 1),
 ])
-def test_repository_variable_values_accept_only_integers_zero_to_eight(raw, expected, warns) -> None:
+def test_pod_cap_variable_accepts_only_integers_zero_to_sixteen(raw, expected, warns) -> None:
     warnings: list[str] = []
-    assert route.int_setting(raw, 3, "PHY_SHARD_QUOTA", warnings) == expected
+    assert route.int_setting(raw, route.POD_CAP, "PHY_POD_CAP", warnings, 0, route.MAX_POD_CAP) == expected
     assert len(warnings) == warns
 
 
-def test_quota_zero_sends_every_shard_to_hosted_without_querying_the_pool() -> None:
+@pytest.mark.parametrize("raw,expected,warns", [
+    (None, 4, 0), ("", 4, 0), ("1", 1, 0), ("8", 8, 0), ("0", 4, 1), ("9", 4, 1), ("x", 4, 1), ("-3", 4, 1),
+])
+def test_run_pods_variable_accepts_only_integers_one_to_eight(raw, expected, warns) -> None:
+    warnings: list[str] = []
+    assert route.int_setting(raw, route.PER_RUN, "PHY_RUN_PODS", warnings, 1, route.SHARDS) == expected
+    assert len(warnings) == warns
+
+
+def test_pod_cap_zero_sends_every_run_to_hosted_without_querying_the_pool() -> None:
     def boom(path: str):
-        raise AssertionError("quota 0 must not call the API")
-    for kwargs in ({"quota": 0}, {"pool_cap": 0}):
-        matrix, reason = _decide(fetch=boom, **kwargs)
-        assert set(_runners(matrix)) == {HOSTED} and "0" in reason
-    assert _runners(_decide(fetch=Pool([]), quota=8, pool_cap=8)[0]).count(PHY) == 8  # the highest accepted value
-    assert _runners(_decide(fetch=Pool([]), quota=2, pool_cap=8)[0]).count(PHY) == 2
+        raise AssertionError("pod cap 0 must not call the API")
+    matrix, reason = _decide(fetch=boom, pod_cap=0)
+    assert _runners(matrix) == [HOSTED] * 8 and "0" in reason
+    assert _runners(_decide(fetch=Pool([]), pod_cap=16)[0]).count(PHY) == 4  # the highest accepted value
+    assert _runners(_decide(fetch=Pool([]), per_run=2)[0]) == [PHY] * 2  # a smaller run
+    assert {e["total"] for e in _decide(fetch=Pool([]), per_run=2)[0]["include"]} == {2}
+    assert set(_runners(_decide(fetch=Pool([]), per_run=8, pod_cap=7)[0])) == {HOSTED}
 
 
 def test_route_command_reads_the_repository_variables_and_warns_once_per_bad_value(monkeypatch, tmp_path, capsys) -> None:
     out = tmp_path / "out"
     for key, value in {"EVENT_NAME": "pull_request", "HEAD_REPO": "o/r", "BASE_REPO": "o/r", "GITHUB_OUTPUT": str(out),
-                       "PHY_SHARD_QUOTA": "0", "PHY_POOL_CAP": "99"}.items():
+                       "PHY_POD_CAP": "0", "PHY_RUN_PODS": "99"}.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     assert route.main(["x", "route"]) == 0
     err = capsys.readouterr().err
-    assert err.count("warning:") == 1 and "PHY_POOL_CAP" in err and "PHY_SHARD_QUOTA" not in err.split("route:")[1]
+    assert err.count("warning:") == 1 and "PHY_RUN_PODS" in err and "PHY_POD_CAP" not in err.split("route:")[1]
     lines = dict(line.split("=", 1) for line in out.read_text().splitlines())
-    assert set(_runners(json.loads(lines["matrix"]))) == {HOSTED} and "quota is 0" in lines["reason"]
+    assert set(_runners(json.loads(lines["matrix"]))) == {HOSTED} and "cap is 0" in lines["reason"]
+    assert lines["summary_runner"] == HOSTED and lines["pool"] == "false"
 
 
 def test_only_jobs_on_the_pool_count() -> None:
     matrix, _ = _decide(fetch=Pool([("in_progress", 3, 2.9)] * 14, labels=["ubuntu-24.04"]))
-    assert _runners(matrix).count(PHY) == route.QUOTA
+    assert _runners(matrix).count(PHY) == route.PER_RUN
 
 
 def test_a_slow_start_in_the_lookback_window_marks_the_pool_unhealthy() -> None:
@@ -231,7 +270,7 @@ def test_fast_starts_and_old_slow_starts_do_not_mark_the_pool_unhealthy() -> Non
     fast = ("completed", 20, 19.9)
     old_slow = ("completed", route.LOOKBACK_MIN + 10, 5)  # slow, but outside the window
     matrix, _ = _decide(fetch=Pool([fast, old_slow]))
-    assert _runners(matrix).count(PHY) == route.QUOTA
+    assert _runners(matrix).count(PHY) == route.PER_RUN
 
 
 def test_a_failing_pool_query_falls_back_to_hosted() -> None:
@@ -295,7 +334,9 @@ def test_route_decisions_are_serialized_and_the_limits_come_from_repository_vari
     assert route_job["concurrency"] == {"group": "phy-route", "cancel-in-progress": False}
     assert route_job["name"] == route.ROUTE_JOB  # the script finds other runs' route jobs by this name
     env = route_job["steps"][1]["env"]
-    assert env["PHY_SHARD_QUOTA"] == "${{ vars.PHY_SHARD_QUOTA }}" and env["PHY_POOL_CAP"] == "${{ vars.PHY_POOL_CAP }}"
+    assert env["PHY_POD_CAP"] == "${{ vars.PHY_POD_CAP }}" and env["PHY_RUN_PODS"] == "${{ vars.PHY_RUN_PODS }}"
+    assert "PHY_SHARD_QUOTA" not in env and "PHY_POOL_CAP" not in env
+    assert route_job["outputs"]["summary_runner"] == "${{ steps.route.outputs.summary_runner }}"
     script = route_job["steps"][1]["run"]
     assert "${{" not in script and "vars." not in script  # values reach the script only through env
     shard = _workflow()["jobs"]["agent-system"]
@@ -324,21 +365,113 @@ def test_pool_shards_get_the_tool_cache_path_their_python_needs() -> None:
     # Hosted runners already use this path; on the pool, child processes otherwise cannot load libpython.
     assert job["env"]["AGENT_TOOLSDIRECTORY"] == "/opt/hostedtoolcache"
     names = [step.get("name") or step.get("uses") for step in job["steps"]]
-    prepare = job["steps"][names.index("Use the hosted tool cache path on the self-hosted pool")]
+    prepare = job["steps"][names.index("Prepare the self-hosted pool's job environment")]
     assert prepare["if"].endswith("&& matrix.runner == 'phy-looper'")
-    assert names.index("Use the hosted tool cache path on the self-hosted pool") < names.index("actions/setup-python@v6")
+    assert names.index("Prepare the self-hosted pool's job environment") < names.index("actions/setup-python@v6")
     check = job["steps"][names.index("Check that Python starts without LD_LIBRARY_PATH")]
     assert check["run"].startswith("env -u LD_LIBRARY_PATH python")
 
 
-def test_only_pool_shards_turn_database_durability_off() -> None:
-    steps = _workflow()["jobs"]["agent-system"]["steps"]
-    script = next(step for step in steps if step.get("name") == "Increase PostgreSQL lock capacity")["run"]
-    guard = script.index('if [ "${{ matrix.runner }}" = phy-looper ]; then')
-    end = script.index("\nfi\n", guard)
-    for setting in ("fsync = off", "synchronous_commit = off", "full_page_writes = off"):
-        assert script.count(setting) == 1 and guard < script.index(setting) < end, setting
-    assert end < script.index("docker restart")
+def test_only_pool_shards_put_the_database_on_tmpfs_with_its_settings_in_an_init_script() -> None:
+    job = _workflow()["jobs"]["agent-system"]
+    options = job["services"]["postgres"]["options"]
+    cap = "--tmpfs /var/lib/postgresql/data:size=6g"
+    # The tmpfs option is a matrix expression: only a pool shard gets it, with an explicit size cap.
+    assert f"${{{{ matrix.runner == 'phy-looper' && '{cap}' || '' }}}}" in options
+    assert options.count("tmpfs") == 1
+    script = next(step for step in job["steps"] if step.get("name") == "Increase PostgreSQL lock capacity")["run"]
+    guard = script.index('if [ "$RUNNER_LABEL" = phy-looper ]; then')
+    other = script.index("\n          else\n", guard)
+    for setting in ("fsync = off", "synchronous_commit = off", "full_page_writes = off", "max_wal_size = '1GB'",
+                    "max_locks_per_transaction = 1024"):
+        assert script.count(setting) == 1 and guard < script.index(setting) < other, setting
+    assert "docker-entrypoint-initdb.d" in script[guard:other] and "ALTER SYSTEM" not in script[guard:other]
+    assert script.count("ALTER SYSTEM") == 1 and other < script.index("ALTER SYSTEM")  # hosted keeps the old way
+    # The restart empties the tmpfs, so the wait is over TCP for the final server, then the setting is asserted.
+    assert script.index("docker-entrypoint-initdb.d") < script.index("docker restart") < script.index("-h 127.0.0.1")
+    assert "SHOW max_locks_per_transaction" in script and ") = 1024" in script
+
+
+def test_pool_shards_get_make_and_a_locale_and_hosted_shards_do_not() -> None:
+    job = _workflow()["jobs"]["agent-system"]
+    prep = next(step for step in job["steps"] if step.get("name") == "Prepare the self-hosted pool's job environment")
+    assert prep["if"].endswith("matrix.runner == 'phy-looper'") and 'LANG=C.UTF-8' in prep["run"]
+    assert "LANG" not in job["env"]  # a job-level LANG would change hosted shards too
+    install = next(step for step in job["steps"] if step.get("name") == "Install PostgreSQL clients matching the service")
+    assert install["env"]["RUNNER_LABEL"] == "${{ matrix.runner }}"
+    assert '$([ "$RUNNER_LABEL" = phy-looper ] && echo make)' in install["run"]
+
+
+def test_shards_take_their_split_from_the_matrix() -> None:
+    job = _workflow()["jobs"]["agent-system"]
+    assert job["env"]["LOOPER_TEST_SHARD"] == "${{ matrix.shard }}/${{ matrix.total }}"
+    assert "/8" not in json.dumps(job["env"]) and "/8" not in job["name"]
+    default = json.loads(re.search(r"\|\| '(\{.*\})'\) \}\}", job["strategy"]["matrix"]).group(1))
+    assert default == route.hosted_matrix()  # the fallback when the route job gave no matrix is the hosted split
+
+
+def test_the_summary_job_follows_the_route_and_a_watchdog_covers_a_lost_pool() -> None:
+    jobs = _workflow()["jobs"]
+    summary = jobs["agent-system-result"]
+    assert "route" in summary["needs"]
+    assert summary["runs-on"] == "${{ needs.route.outputs.summary_runner || 'ubuntu-24.04' }}"
+    assert summary["timeout-minutes"] == 5
+    dog = jobs["pool-watchdog"]
+    assert dog["runs-on"] == "ubuntu-24.04" and dog["needs"] == "route"  # hosted: it must run when the pool is gone
+    assert "needs.route.outputs.pool == 'true'" in dog["if"]
+    assert dog["permissions"] == {"contents": "read", "actions": "read"}
+    assert dog["timeout-minutes"] >= route.WATCH_QUEUE_MIN + route.SHARD_TIMEOUT_MIN + route.WATCH_MARGIN_MIN
+    assert dog["steps"][-1]["run"] == "python3 scripts/ci/phy_route.py watchdog"
+    assert dog["steps"][-1]["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
+
+
+# --- the watchdog ---------------------------------------------------------------------------------------------------
+
+
+def _pjob(name: str, status: str, created: float, started: float | None, runner: str = PHY) -> dict:
+    return {"name": name, "status": status, "labels": [runner], "created_at": _iso(created),
+            "started_at": _iso(started) if started is not None else None}
+
+
+SHARD_NAME = f"{route.SHARD_JOB_PREFIX} (shard 1/4)"
+
+
+def test_watchdog_fails_when_a_pool_job_stays_queued_too_long() -> None:
+    limit = route.WATCH_QUEUE_MIN
+    assert route.watchdog_verdict([_pjob(SHARD_NAME, "queued", limit + 1, None)], NOW)[0] == "fail"
+    verdict, message = route.watchdog_verdict([_pjob(SHARD_NAME, "queued", limit + 1, None)], NOW)
+    assert "runner=hosted" in message
+    assert route.watchdog_verdict([_pjob(SHARD_NAME, "queued", limit - 1, None)], NOW)[0] == "wait"  # control
+
+
+def test_watchdog_fails_when_a_started_pool_job_outlives_its_timeout_plus_margin_and_measures_from_its_start() -> None:
+    limit = route.SHARD_TIMEOUT_MIN + route.WATCH_MARGIN_MIN
+    assert route.watchdog_verdict([_pjob(SHARD_NAME, "in_progress", limit + 14, limit + 1)], NOW)[0] == "fail"
+    # a job that waited 14 min and has run 20 is healthy even though its age is over the limit
+    assert route.watchdog_verdict([_pjob(SHARD_NAME, "in_progress", limit + 14, 20)], NOW)[0] == "wait"
+
+
+def test_watchdog_is_done_when_the_summary_job_finished_and_ignores_hosted_jobs() -> None:
+    done = _pjob(route.SUMMARY_JOB, "completed", 1, 0.9)
+    assert route.watchdog_verdict([_pjob(SHARD_NAME, "completed", 20, 19), done], NOW)[0] == "done"
+    assert route.watchdog_verdict([_pjob(SHARD_NAME, "completed", 20, 19)], NOW)[0] == "wait"  # no summary yet
+    old_hosted = _pjob("Dashboard tests", "queued", 90, None, runner=HOSTED)
+    assert route.watchdog_verdict([old_hosted], NOW)[0] == "wait"  # hosted queueing is not the pool's problem
+
+
+def test_watchdog_loop_reports_a_lost_pool_and_tolerates_an_api_that_fails() -> None:
+    sleeps: list[float] = []
+    stuck = [_pjob(SHARD_NAME, "queued", route.WATCH_QUEUE_MIN + 1, None)]
+    assert route.watchdog(lambda path: {"jobs": stuck}, "o/r", "1", sleeps.append, lambda: NOW) == 1
+    healthy = iter([[_pjob(SHARD_NAME, "in_progress", 5, 4)], [_pjob(route.SUMMARY_JOB, "completed", 1, 0.9)]])
+    assert route.watchdog(lambda path: {"jobs": next(healthy)}, "o/r", "1", sleeps.append, lambda: NOW) == 0
+    assert sleeps == [route.WATCH_POLL_SECONDS]
+
+    def failing(path: str):
+        raise OSError("api down")
+    sleeps.clear()
+    assert route.watchdog(failing, "o/r", "1", sleeps.append, lambda: NOW) == 0  # an API error is not a lost pool
+    assert len(sleeps) == route.WATCH_ERRORS_BEFORE_GIVING_UP - 1
 
 
 @pytest.mark.parametrize("name", ["release.yml", "installed-tests.yml"])

@@ -58,7 +58,8 @@ def collection(tmp_path: Path):
     return collect
 
 
-def test_shards_partition_pr_collection(collection) -> None:
+@pytest.mark.parametrize("total", [8, 4])  # hosted runs split by 8, pool runs by 4
+def test_shards_partition_pr_collection(collection, total: int) -> None:
     baseline = collection(None)
     assert len(baseline) == len(set(baseline))
     assert any(node.startswith("tests/test_prompt_eval.py::") for node in baseline)
@@ -72,7 +73,7 @@ def test_shards_partition_pr_collection(collection) -> None:
     for node in baseline:
         nodes.setdefault(node.split("::", 1)[0], []).append(node)
     assigned = conftest._assign_shard_units(
-        dict(file_counts), durations, 8, nodes=nodes, test_durations=test_durations)
+        dict(file_counts), durations, total, nodes=nodes, test_durations=test_durations)
     spans = conftest._file_spans(
         dict(file_counts), durations, nodes=nodes, test_durations=test_durations)
     seen: Counter[str] = Counter()
@@ -92,8 +93,8 @@ def test_shards_partition_pr_collection(collection) -> None:
             assert count == sum(1 for node in baseline if node.startswith(f"{path}::"))
     combined: set[str] = set()
     counts = []
-    for shard in range(1, 9):
-        nodes = collection(f"{shard}/8")
+    for shard in range(1, total + 1):
+        nodes = collection(f"{shard}/{total}")
         assert nodes, f"shard {shard} is empty"
         assert nodes == [node for node in baseline if node_shard[node] == shard]
         assert combined.isdisjoint(nodes), f"shard {shard} overlaps another shard"
@@ -375,16 +376,17 @@ def test_invalid_shard_fails_at_configuration(shard: str) -> None:
 def test_workflow_runs_eight_shards_behind_stable_required_check() -> None:
     workflow = (ROOT / ".github/workflows/python-tests.yml").read_text(encoding="utf-8")
     shards = workflow.split("  agent-system:\n", 1)[1].split("\n  bridge-schema-pg18:", 1)[0]
-    # The default matrix (used when the route job gave none) is the eight hosted shards.
+    # The default matrix (used when the route job gave none) is the eight hosted shards; a pool run is split by
+    # the route job's own total (4), never mixed with hosted shards.
     default = json.loads(re.search(r"\|\| '(\{.*\})'\) \}\}", shards).group(1))
-    assert default == {"include": [{"shard": n, "runner": "ubuntu-24.04"} for n in range(1, 9)]}
-    assert "name: Agent system tests (shard ${{ matrix.shard }}/8)" in shards
-    assert "LOOPER_TEST_SHARD: ${{ matrix.shard }}/8" in shards
+    assert default == {"include": [{"shard": n, "total": 8, "runner": "ubuntu-24.04"} for n in range(1, 9)]}
+    assert "name: Agent system tests (shard ${{ matrix.shard }}/${{ matrix.total }})" in shards
+    assert "LOOPER_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.total }}" in shards
     assert "timeout-minutes: 30" in shards
     assert "fail-fast: false" in shards
     result = workflow.split("  agent-system-result:\n", 1)[1].split("\n  dashboard:", 1)[0]
     assert re.search(r"^    name: Agent system tests$", result, re.MULTILINE)
-    assert "needs: [changes, agent-system, bridge-schema-pg18, provenance, dashboard, wheel-smoke]" in result
+    assert "needs: [changes, route, agent-system, bridge-schema-pg18, provenance, dashboard, wheel-smoke]" in result
     assert "if: always()" in result
     assert "SHARDS_RESULT: ${{ needs.agent-system.result }}" in result
     assert 'test "$SHARDS_RESULT" = success' in result
@@ -400,7 +402,7 @@ def test_shards_upload_total_test_durations_even_on_failure() -> None:
     assert "junit_duration_report=total" in run  # setup + call + teardown
     upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
     assert "always()" in upload["if"]
-    assert upload["with"]["name"] == "agent-shard-junit-${{ matrix.shard }}-of-8"
+    assert upload["with"]["name"] == "agent-shard-junit-${{ matrix.shard }}-of-${{ matrix.total }}"
     assert upload["with"]["path"] == "agent-shard-junit.xml"
     assert int(upload["with"]["retention-days"]) <= 7
 
