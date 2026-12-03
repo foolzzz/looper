@@ -92,6 +92,8 @@ def parse(text: str, *, now: datetime | None = None) -> list[tuple[str, dict[str
             if reset is not None and reset > now:
                 fields["resets_at"] = reset
             found[f"agy_{slug}_{suffix}"] = fields
+    if not found:
+        logger.debug("agy usage: no readable window in the output; no limit signal")
     return list(found.items())
 
 

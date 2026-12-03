@@ -73,6 +73,12 @@ def main() -> None:
             if scenario == "auth_error":
                 output(id=message["id"], error={"code": -32000, "message": "Authentication failed: please sign in again"})
                 continue
+            if scenario == "rate_limit_code":
+                output(id=message["id"], error={"code": 429, "message": "Too many requests"})
+                continue
+            if scenario == "rate_limit_text":
+                output(id=message["id"], error={"code": -32000, "message": "Quota exceeded for this account"})
+                continue
             sessions = {"resume": {}, "close": {}, "list": {}}
             if scenario != "no_dirs":
                 sessions["additionalDirectories"] = {}
