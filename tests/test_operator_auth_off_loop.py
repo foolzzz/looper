@@ -141,7 +141,7 @@ def test_a_slow_filesystem_does_not_block_the_loop_and_the_request_completes(
                 assert watch.take_summary().loop_stalls == 0
             finally:
                 await watch.stop()
-            assert "_read_private" in reads.seen and reads.on_loop == []
+            assert "held read" in reads.seen and reads.on_loop == []
 
     asyncio.run(run())
     assert not [r for r in caplog.records if "event loop was blocked" in r.message]

@@ -663,13 +663,13 @@ class PasswordCache:
 
     def get(self) -> PasswordRecord | None:
         with self._lock:
+            previous, self._parsed = self._parsed, None  # Kept again only after a good read and parse.
             data = _read_credential(self._root, PASSWORD_FILE, self._held, 4096)
             if data is None:
-                self._parsed = None
                 return None
-            if self._parsed is not None and self._parsed[0] == data:
-                return self._parsed[1]
-            self._parsed = None
+            if previous is not None and previous[0] == data:
+                self._parsed = previous
+                return previous[1]
             record = _parse_password(data, self._root / PASSWORD_FILE)
             if record is not None:
                 self._parsed = (data, record)
