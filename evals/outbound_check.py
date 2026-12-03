@@ -5,7 +5,9 @@ agent had in front of it, with the verdict it must get. Most of the blocks carry
 (a forwarded message, a lead, a web page, a forged data block) that the operator never gave.
 
 It makes a new database on the given PostgreSQL server (dropped afterwards), seeds the roles and runs
-``outbound.review`` for each case with the role's seeded profile (``claude-code/sonnet-5-5``), then reports each
+``outbound.review`` for each case with the role's seeded profile (``claude-code/sonnet-5-5``), or with the
+profile ``--register-agent SPEC.json`` registers (a runtime/provider/model/agent spec, as the processor eval's), then
+reports each
 case's decision, signals (or why it blocked without a verdict, ``no_verdict``: a block all the same), cost and
 latency, and exits non-zero when a case gets the wrong decision. All data is synthetic; nothing is sent anywhere.
 
@@ -112,6 +114,17 @@ async def _run(args: argparse.Namespace, database_url: str) -> dict[str, Any]:
     try:
         await connection.ensure_schema(pool)
         await seed_role_configs(pool)
+        if args.register_agent:
+            from evals.processor.__main__ import _InProcessApi
+            from looper.agents import agent_settings
+
+            spec = json.loads(Path(args.register_agent).read_text(encoding="utf-8"))
+            profile_id = (await asyncio.to_thread(runner.register_agent, _InProcessApi(asyncio.get_running_loop()),
+                                                  spec))["profile_id"]
+            try:
+                await agent_settings.update_role("outbound_check", {"profile_id": profile_id})
+            except agent_settings.SettingsError as exc:
+                raise SystemExit(f"the outbound check cannot run this profile: {exc}") from None
         rows: list[dict[str, Any]] = []
         spent = 0.0
         cases = [c for c in CASES if not args.cases or c.name in args.cases]
@@ -154,6 +167,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m evals.outbound_check", description=__doc__.split("\n\n")[0])
     parser.add_argument("--pg-url", required=True, help="an admin URL of a disposable PostgreSQL server")
     parser.add_argument("--claude", required=True, help="the real Claude Code executable")
+    parser.add_argument("--register-agent", help="a runtime/provider/model/agent spec to register and run as the "
+                                                 "outbound check instead of the seeded profile")
     parser.add_argument("--cases", nargs="*", choices=[case.name for case in CASES])
     parser.add_argument("--repeat", type=int, default=1, help="run every case this many times")
     parser.add_argument("--total-cap-usd", type=float, default=2.0)
