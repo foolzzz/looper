@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
@@ -32,6 +33,13 @@ _CONSUMER_STOP_GRACE_SEC = 5.0
 # takes 4–5 s (about 1.5 s of it lark-cli's own start and sign-in, the rest the platform's), the batch read of
 # the same message about 3 s; on a long merged forward the platform sometimes gives up after about 5 s.
 READ_FIRST_SECONDS = 7.0
+# One event is one JSON line on lark-cli's stdout. Lark caps a text message at about 150 KB and a rich post or card
+# at about 30 KB; JSON escaping can inflate that several times, so 4 MiB leaves a wide margin. A longer line is
+# skipped (with a warning), never allowed to stop the stream. asyncio's own default (64 KiB) is too small: a pasted
+# long text overran it and the resulting ValueError ended the whole consumer.
+MAX_EVENT_LINE_BYTES = 4 * 1024 * 1024
+_OVERSIZED_HEAD_BYTES = 2048
+_MESSAGE_ID = re.compile(rb'"message_id"\s*:\s*"([^"]{1,128})"')
 
 
 class LarkTransportKind(str, Enum):
@@ -197,6 +205,43 @@ class _OffLoopProcess:
             with contextlib.suppress(OSError):
                 pipe.close()
         self._pipes.clear()
+
+
+@dataclass(frozen=True)
+class _Oversized:
+    """A line over the bound: its size and its first bytes (enough to name the message)."""
+    size: int
+    head: bytes
+
+
+async def _bounded_lines(reader: asyncio.StreamReader, limit: int) -> AsyncIterator[bytes | _Oversized]:
+    """Yield each newline-terminated line of ``reader``; a line longer than ``limit`` bytes is dropped while it
+    streams in (never held whole) and reported as one ``_Oversized``. The last line may lack its newline."""
+    line = bytearray()
+    skipped = 0
+    head = b""
+    while chunk := await reader.read(65536):
+        while chunk:
+            end = chunk.find(b"\n")
+            piece, chunk = (chunk, b"") if end < 0 else (chunk[:end], chunk[end + 1:])
+            if skipped:
+                skipped += len(piece)
+            else:
+                line += piece
+                if len(line) > limit:
+                    skipped, head = len(line), bytes(line[:_OVERSIZED_HEAD_BYTES])
+                    line.clear()
+            if end >= 0:
+                if skipped:
+                    yield _Oversized(skipped, head)
+                    skipped = 0
+                else:
+                    yield bytes(line)
+                    line.clear()
+    if skipped:
+        yield _Oversized(skipped, head)
+    elif line:
+        yield bytes(line)
 
 
 async def _spawn_consumer(argv: list[str], env: Mapping[str, str]) -> _OffLoopProcess:
@@ -460,8 +505,14 @@ class CliTransport:
         stderr_task = asyncio.create_task(_read_stderr())
         stopped = False
         try:
-            async for raw_line in process.stdout:
+            async for raw_line in _bounded_lines(process.stdout, MAX_EVENT_LINE_BYTES):
                 read_at = datetime.now(timezone.utc).isoformat() if chat_settings.metrics_enabled() else None
+                if isinstance(raw_line, _Oversized):
+                    found = _MESSAGE_ID.search(raw_line.head)
+                    logger.warning("skipped a Lark event that is too large to process: message_id=%s size=%s bytes "
+                                   "(limit %s)", found.group(1).decode("utf-8", "replace") if found else "unknown",
+                                   raw_line.size, MAX_EVENT_LINE_BYTES)
+                    continue
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
