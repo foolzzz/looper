@@ -296,4 +296,4 @@ async def history_read(config: Any, path: str, commit: str) -> Note:
 
 async def status(config: Any) -> dict[str, Any]:
     """obs-srv's answer about the configured vault (it needs the token and, when set, the vault name)."""
-    return await call(config, "/v1/status", None, "status")
+    return await call(config, "/v1/status", None, "vault status")
