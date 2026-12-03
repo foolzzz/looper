@@ -53,7 +53,8 @@ Planner's session by resuming it on every turn (``per_turn.PerTurnSession``);
 Grok keeps one process for it over ACP (``grok_acp``), per turn when it cannot.
 
 The types: ``claude-code`` (``claude_code``), ``codex`` (``codex``), ``omp``
-(``omp``), ``grok`` (``grok``), ``dsh`` (``dsh``), ``pi`` (``pi``) and ``api`` (``api``).
+(``omp``), ``grok`` (``grok``), ``dsh`` (``dsh``), ``pi`` (``pi``) and ``api`` (``api``), and ``agy`` (``agy``)
+when the operator switches it on.
 """
 
 from __future__ import annotations
@@ -888,6 +889,7 @@ def replace_refusal(adapter: RuntimeAdapter) -> str | None:
 
 def _adapters() -> dict[str, RuntimeAdapter]:
     from .acp import AcpRuntime
+    from .agy import AgyRuntime, enabled as agy_enabled
     from .api import ApiRuntime
     from .claude_code import ClaudeCodeRuntime
     from .coco import CocoRuntime
@@ -898,8 +900,10 @@ def _adapters() -> dict[str, RuntimeAdapter]:
     from .omp import OmpRuntime
     from .pi import PiRuntime
 
-    return {adapter.type: adapter for adapter in (
-        ClaudeCodeRuntime(), CocoRuntime(), CodexRuntime(), OmpRuntime(), GrokRuntime(), CursorAgentRuntime(), DshRuntime(), PiRuntime(), ApiRuntime(), AcpRuntime())}
+    found = (ClaudeCodeRuntime(), CocoRuntime(), CodexRuntime(), OmpRuntime(), GrokRuntime(), CursorAgentRuntime(),
+             DshRuntime(), PiRuntime(), ApiRuntime(), AcpRuntime())
+    # Agy is off until the operator sets LOOPER_AGY_RUNTIME: absent here, nothing registers, probes or lists it.
+    return {adapter.type: adapter for adapter in (*found, *((AgyRuntime(),) if agy_enabled() else ()))}
 
 
 # The runtime types, by type id. Code owns this set: a registered runtime of a type missing here cannot run.
