@@ -40,7 +40,7 @@ def _platform(**overrides):
 
 def _compose(tmp_path, **overrides):
     workspace = tmp_path / "workspace"
-    workspace.mkdir(exist_ok=True)
+    workspace.mkdir(parents=True, exist_ok=True)
     arguments = dict(root=tmp_path / "process", role="worker", route="deepseek-official", model="deepseek-flash",
                      base_url="http://127.0.0.1:9", workspace=workspace, inherited={"PATH": "/usr/bin", "LANG": "C"},
                      binding={"DEEPSEEK_API_KEY": "synthetic-key"})
