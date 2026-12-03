@@ -87,7 +87,7 @@ export function WorkChanges({ taskId, visible, pendingWorkspace = false, awaitin
         <ul className="space-y-2">
           {files.map(file => <li key={file.path} className="min-w-0 [overflow-wrap:anywhere]">
             <span className="text-xs text-muted-foreground">{STATUS[file.status]}</span>{" "}
-            <span className="whitespace-pre-wrap font-mono text-xs">{file.old_path !== null && <>{file.old_path}{" → "}</>}{file.path}</span>
+            <span className="whitespace-pre-wrap font-mono text-xs [overflow-wrap:anywhere]" title={file.old_path !== null ? `${file.old_path} → ${file.path}` : file.path}>{file.old_path !== null && <>{file.old_path}{" → "}</>}{file.path}</span>
           </li>)}
         </ul>
       </>}

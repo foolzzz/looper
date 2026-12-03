@@ -132,30 +132,37 @@ describe("Work plan on the page", () => {
     expect(earlier.querySelector("textarea")).toBeNull();
   });
 
-  it("scrolls the short conversation and keeps all detail sections in one dismissible panel", async () => {
+  it("scrolls only the conversation and keeps detail in a drawer on a short screen", async () => {
     window.innerWidth = 844;
     window.innerHeight = 390;
     await show(<WorkPage sub="task/task%201" onNavigate={() => {}} />);
-    const column = host.querySelector("[data-work-scroll]") as HTMLElement;
-    const detail = host.querySelector("[data-work-detail]") as HTMLElement;
+    const page = host.firstElementChild as HTMLElement;
+    const history = host.querySelector('[aria-label="对话历史"]') as HTMLElement;
     const composer = host.querySelector('textarea[aria-label="消息"]') as HTMLElement;
-    const conversation = host.querySelector('section[aria-label="对话"]') as HTMLElement;
-    expect(column).not.toBeNull();
-    expect(column.className).toContain("overflow-y-auto");
-    expect(detail.getAttribute("data-layout")).toBe("scroll");
-    expect(conversation.parentElement?.className).toContain("work-short-conversation");
-    expect(column.contains(composer)).toBe(true);
+    const list = host.querySelector('aside[aria-label="任务列表"]') as HTMLElement;
+    expect(page.className).toContain("overflow-x-hidden");
+    expect(host.querySelector("[data-work-scroll]")).toBeNull();
+    expect(host.querySelector(".work-short-conversation")).toBeNull();
+    expect(history.className).toContain("overflow-y-auto");
+    expect(history.contains(composer)).toBe(false);
+    expect(list.className).not.toContain("fixed");
+    expect(list.style.width).toBe("20rem");
     expect(host.querySelector("#work-steps-title")).toBeNull();
     const opener = host.querySelector('[aria-haspopup="dialog"]') as HTMLButtonElement;
+    expect(opener.textContent).toBe("任务详情");
     await act(async () => opener.click());
     const panel = host.querySelector('[role="dialog"]') as HTMLElement;
     const title = panel.querySelector("#work-steps-title") as HTMLElement;
+    expect(panel.getAttribute("aria-modal")).toBe("true");
+    expect(panel.className).toContain("fixed");
+    expect(panel.className).not.toContain("inset-0");
+    expect(panel.className).toContain("w-[min(24rem,calc(100vw-3rem))]");
     expect(panel.querySelector('[aria-label="关卡"]')).not.toBeNull();
     expect(panel.querySelectorAll('[aria-label="改动文件"]')).toHaveLength(1);
     expect(panel.className).toContain("overflow-y-auto");
     expect(panel.className).not.toContain("40dvh");
     expect(panel.contains(composer)).toBe(false);
-    expect(column.contains(title)).toBe(false);
+    expect(history.contains(title)).toBe(false);
     expect(composer.closest("[inert]")).not.toBeNull();
     expect(title.textContent).toBe("计划与步骤");
     await act(async () => panel.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
@@ -163,19 +170,21 @@ describe("Work plan on the page", () => {
     expect(composer.closest("[inert]")).toBeNull();
   });
 
-  it("keeps the side plan on a tall screen", async () => {
+  it("keeps the side plan on a wide screen", async () => {
     window.innerWidth = 1280;
     window.innerHeight = 800;
     await show(<WorkPage sub="task/task%201" onNavigate={() => {}} />);
     expect(host.querySelector("[data-work-scroll]")).toBeNull();
-    const detail = host.querySelector("[data-work-detail]") as HTMLElement;
     const panel = host.querySelector('aside[aria-label="任务详情"]') as HTMLElement;
-    expect(detail.getAttribute("data-layout")).toBe("split");
+    expect(panel.getAttribute("role")).toBeNull();
     expect(panel.querySelector("#work-steps-title")).not.toBeNull();
     expect(panel.querySelector('[aria-label="关卡"]')).not.toBeNull();
     expect(panel.querySelectorAll('[aria-label="改动文件"]')).toHaveLength(1);
     expect(panel.className).toContain("overflow-y-auto");
     expect(host.querySelectorAll('aside[aria-label="任务详情"]')).toHaveLength(1);
     expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(host.querySelectorAll('[role="separator"]')).toHaveLength(2);
+    expect([...host.querySelectorAll("button")].some((button) => button.textContent === "收起")).toBe(true);
+    expect([...host.querySelectorAll("button")].some((button) => button.textContent === "任务详情")).toBe(false);
   });
 });
