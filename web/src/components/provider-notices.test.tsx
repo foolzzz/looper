@@ -93,7 +93,7 @@ function serve(answer: Record<string, unknown>) {
 }
 
 async function saveProfile(container: HTMLElement) {
-  const select = container.querySelector<HTMLSelectElement>("#roles-processor-profile")!;
+  const select = container.querySelector<HTMLSelectElement>("#role-processor-profile")!;
   await act(async () => {
     select.value = "b";
     select.dispatchEvent(new Event("change", { bubbles: true }));
