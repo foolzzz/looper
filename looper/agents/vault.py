@@ -284,6 +284,19 @@ async def stored_root() -> str | None:
     return root.strip().rstrip("/") if isinstance(root, str) and root.strip() else None
 
 
+async def stored_connection() -> dict[str, str | None] | None:
+    """The stored obs-srv connection (url, vault, token file, root; empty text is None), or None while another
+    backend, or none, is stored."""
+    stored = await _stored_raw()
+    if stored.get("backend") != OBS_SRV:
+        return None
+    out: dict[str, str | None] = {}
+    for key in ("obs_srv_url", "obs_srv_vault", "obs_srv_token_file", "obs_srv_root"):
+        value = stored.get(key)
+        out[key] = (value.strip().rstrip("/") or None) if isinstance(value, str) else (None if value is None else str(value))
+    return out
+
+
 async def with_stored_token(body: Mapping) -> Mapping:
     """An obs-srv update that names no token and no token file keeps the stored one (the token is write-only, so
     a client never has it to send back); naming either replaces whichever was stored."""

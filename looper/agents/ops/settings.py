@@ -646,13 +646,36 @@ async def _vault_values(call: Call) -> dict[str, Any]:
         # A conversation's arguments reach the transcript: the token is set in the dashboard, or by a token file.
         raise OpError(ErrorCode.INVALID, "obs_srv_token cannot be set from a conversation: use obs_srv_token_file, "
                                          "or set the token in the dashboard's knowledge vault settings")
-    if "obs_srv_root" in values and not _direct(call.turn):
-        # The root bounds what the key can read: like the token, it is not for a model-driven call to move.
-        stored = await vault.stored_root()
-        if _root_value(values["obs_srv_root"]) != stored:
-            raise OpError(ErrorCode.FORBIDDEN, "obs_srv_root cannot be changed or cleared from a conversation: it is "
-                                               "changed only from the console or with the operator token")
+    if not _direct(call.turn):
+        await _vault_connection_guard(values)
     return dict(values)
+
+
+_OBS_SRV_CONNECTION = ("obs_srv_url", "obs_srv_vault", "obs_srv_token_file", "obs_srv_root", "obs_srv_token")
+
+
+def _same_text(requested: Any, stored: Any) -> bool:
+    text = requested.strip().rstrip("/") if isinstance(requested, str) else requested
+    return (text or None) == (stored or None)
+
+
+async def _vault_connection_guard(values: Mapping[str, Any]) -> None:
+    """The obs-srv connection (address, vault, token file, root) decides which notes the stored key reads and where it
+    is sent: like the token, only the console or the operator token moves it. Not for a model-driven call to switch
+    the backend to or from obs-srv, change or clear any of it, or clear or replace the vault while it is in use."""
+    stored = await vault.stored_connection()
+    if stored is None:
+        # Another backend (or none): nothing may turn obs-srv on or name its connection.
+        moved = values.get("backend") == vault.OBS_SRV or any(values.get(k) for k in _OBS_SRV_CONNECTION)
+    else:
+        # In use: the request must stay on obs-srv, leave the vault in place and keep every field it names.
+        moved = (values.get("backend") != vault.OBS_SRV or "path" in values or bool(values.get("obs_srv_token"))
+                 or any(k in values and not _same_text(values[k], stored.get(k))
+                        for k in _OBS_SRV_CONNECTION if k != "obs_srv_token"))
+    if moved:
+        raise OpError(ErrorCode.FORBIDDEN, "the obs-srv connection (address, vault, token, root) and the vault backend "
+                                           "cannot be changed or cleared from a conversation: it is changed only from "
+                                           "the console or with the operator token")
 
 
 async def _vault_operator(call: Call) -> None:

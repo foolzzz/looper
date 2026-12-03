@@ -390,3 +390,135 @@ def test_search_drops_hits_from_other_vaults_when_a_vault_is_named(fake: Fake, t
         hit("codex-mem/a.md", vault="default"), hit("codex-mem/b.md", vault="other"), hit("codex-mem/c.md")]})
     found = asyncio.run(vault.search(named, "x", 5))
     assert [r["path"] for r in found["results"]] == ["a.md", "c.md"] and found["matches"] == 2
+
+
+# ---- the whole obs-srv connection is the operator's, not a conversation's ----
+
+PHASES = ["_confirming", "_settings"]
+
+
+def _refused(phase: str, values: Any, channel: str = "web") -> None:
+    from looper.agents.ops import settings
+
+    with pytest.raises(OpError, match="only from the console") as caught:
+        asyncio.run(getattr(settings, phase)(_conversation(values, channel)))
+    assert caught.value.code is ErrorCode.FORBIDDEN
+
+
+@pytest.mark.parametrize("phase", PHASES)
+def test_a_conversation_cannot_clear_the_vault_while_obs_srv_is_stored(stored: dict[str, str], fake: Fake,  # noqa: F811
+                                                                       token_file: Path, phase: str) -> None:
+    _saved_with_root(stored, fake, token_file)
+    before = stored["knowledge_vault"]
+    _refused(phase, {"path": None})
+    _refused(phase, {"path": "/tmp/notes", "writable": ["inbox"]})
+    _refused(phase, {"backend": "obs-srv", "obs_srv_url": fake.url, "path": None})
+    assert stored["knowledge_vault"] == before
+
+
+@pytest.mark.parametrize("phase", PHASES)
+def test_the_two_step_removal_of_the_root_is_refused(stored: dict[str, str], fake: Fake,  # noqa: F811
+                                                     token_file: Path, phase: str) -> None:
+    _saved_with_root(stored, fake, token_file)
+    asyncio.run(vault.update_settings({"path": None}))  # the operator cleared the vault; a conversation follows
+    fake.requests.clear()
+    _refused(phase, {"backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_token_file": str(token_file)})
+    assert "knowledge_vault" not in stored and fake.requests == []
+
+
+@pytest.mark.parametrize("phase", PHASES)
+@pytest.mark.parametrize("field", ["obs_srv_url", "obs_srv_vault", "obs_srv_token_file", "obs_srv_root"])
+@pytest.mark.parametrize("requested", ["other", None, ""])
+def test_a_conversation_cannot_change_a_connection_field(stored: dict[str, str], fake: Fake,  # noqa: F811
+                                                         token_file: Path, phase: str, field: str,
+                                                         requested: Any) -> None:
+    _saved_with_root(stored, fake, token_file)
+    before = stored["knowledge_vault"]
+    if field == "obs_srv_vault" and not requested:
+        return  # no vault is stored: naming none is no change
+    _refused(phase, {"backend": "obs-srv", field: requested})
+    assert stored["knowledge_vault"] == before
+
+
+@pytest.mark.parametrize("phase", PHASES)
+def test_a_conversation_cannot_switch_away_from_or_set_a_token(stored: dict[str, str], fake: Fake,  # noqa: F811
+                                                               token_file: Path, phase: str) -> None:
+    _saved_with_root(stored, fake, token_file)
+    before = stored["knowledge_vault"]
+    _refused(phase, {"writable": ["inbox"]})  # names no backend: would replace the vault
+    _refused(phase, {"backend": "files", "path": "/tmp/notes"})
+    from types import SimpleNamespace
+
+    from looper.agents.ops import Call, Turn, settings
+
+    app = Call({"action": "knowledge_vault", "knowledge_vault": {"backend": "obs-srv", "obs_srv_token": "x"}},
+               Turn("api", None, client_id="app-1"), SimpleNamespace())  # a client app's call
+    with pytest.raises(OpError, match="only from the console"):
+        asyncio.run(settings._vault_values(app))
+    assert stored["knowledge_vault"] == before
+
+
+@pytest.mark.parametrize("phase", PHASES)
+def test_a_new_address_gets_no_request_from_a_conversation(stored: dict[str, str], fake: Fake,  # noqa: F811
+                                                           token_file: Path, phase: str) -> None:
+    _saved_with_root(stored, fake, token_file)
+    elsewhere = Fake()
+    try:
+        _refused(phase, {"backend": "obs-srv", "obs_srv_url": elsewhere.url, "obs_srv_root": "codex-mem"})
+        assert elsewhere.requests == []
+    finally:
+        elsewhere.server.shutdown()
+        elsewhere.server.server_close()
+
+
+@pytest.mark.parametrize("phase", PHASES)
+def test_a_conversation_cannot_turn_obs_srv_on_from_another_backend(stored: dict[str, str], fake: Fake,  # noqa: F811
+                                                                    token_file: Path, tmp_path: Path,
+                                                                    phase: str) -> None:
+    (tmp_path / "inbox").mkdir()
+    asyncio.run(vault.update_settings({"path": str(tmp_path), "writable": ["inbox"]}))
+    before = stored["knowledge_vault"]
+    _refused(phase, {"backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_token_file": str(token_file)})
+    _refused(phase, {"path": str(tmp_path), "obs_srv_url": fake.url})
+    assert stored["knowledge_vault"] == before and fake.requests == []
+
+
+def test_files_backend_changes_from_a_conversation_are_unchanged(stored: dict[str, str], tmp_path: Path) -> None:
+    from looper.agents.ops import settings
+
+    (tmp_path / "inbox").mkdir()
+    (tmp_path / "notes").mkdir()
+    asyncio.run(vault.update_settings({"path": str(tmp_path), "writable": ["inbox"]}))
+    asyncio.run(settings._settings(_conversation({"path": str(tmp_path), "writable": ["notes"]})))
+    assert json.loads(stored["knowledge_vault"])["writable"] == ["notes"]
+    asyncio.run(settings._settings(_conversation({"path": None})))
+    assert "knowledge_vault" not in stored
+
+
+@pytest.mark.parametrize("phase", PHASES)
+def test_the_operator_path_can_still_move_the_whole_connection(stored: dict[str, str], fake: Fake,  # noqa: F811
+                                                               token_file: Path, tmp_path: Path, phase: str) -> None:
+    from looper.agents.ops import settings
+    from looper.agents.ops.settings import API_CHANNEL
+
+    (tmp_path / "inbox").mkdir()
+    _saved_with_root(stored, fake, token_file)
+    fake.requests.clear()
+    other = Fake()
+    other.respond = lambda route, body: (200, probe_body("codex-mem", "mine"))
+    try:
+        values = {"backend": "obs-srv", "obs_srv_url": other.url, "obs_srv_token_file": str(token_file),
+                  "obs_srv_vault": "v2", "obs_srv_root": "mine"}
+        asyncio.run(getattr(settings, phase)(_conversation(values, API_CHANNEL)))
+        if phase == "_settings":
+            saved = json.loads(stored["knowledge_vault"])
+            assert saved["obs_srv_url"] == other.url and saved["obs_srv_root"] == "mine"
+            assert [r["route"] for r in other.requests] == ["/v1/folders"] and fake.requests == []
+            asyncio.run(settings._settings(_conversation({"path": None}, API_CHANNEL)))
+            assert "knowledge_vault" not in stored
+            asyncio.run(settings._settings(_conversation(
+                {"path": str(tmp_path), "writable": ["inbox"]}, API_CHANNEL)))
+            assert json.loads(stored["knowledge_vault"])["path"] == str(tmp_path)
+    finally:
+        other.server.shutdown()
+        other.server.server_close()
