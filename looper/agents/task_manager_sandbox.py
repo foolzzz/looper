@@ -63,6 +63,8 @@ CONFIG_CREDENTIAL_FILES = ("git/credentials",)
 # Plain files in HOME that hold credentials.
 HOME_CREDENTIAL_FILES = (".netrc", ".git-credentials", ".npmrc", ".pypirc", ".vault-token", ".sentryclirc",
                          ".cargo/credentials.toml", ".gem/credentials", ".pulumi/credentials.json")
+# System-wide control sockets of the container engine (denied for reading, real paths included).
+SYSTEM_CONTAINER_SOCKETS = ("/var/run/docker.sock", "/run/docker.sock")
 # Credential directories in HOME (cloud, cluster, registry and infrastructure logins).
 HOME_CREDENTIAL_DIRS = (".docker", ".kube", ".azure", ".terraform.d", ".fly")
 # Shell history often holds tokens typed on a command line.
@@ -293,7 +295,7 @@ def read_deny_entries(environment: Mapping[str, str], runtime_root: Path,
         # The container engine's control sockets (a connection gives every container and volume; obs-srv may run in
         # one). Unix-socket connections are already refused (``allowUnixSockets`` is pinned empty); denying the paths,
         # real paths included, keeps that true if a runtime lets a connect through on a readable path.
-        home / ".docker" / "run" / "docker.sock", Path("/var/run/docker.sock"), Path("/run/docker.sock"),
+        home / ".docker" / "run" / "docker.sock", *map(Path, SYSTEM_CONTAINER_SOCKETS),
         home / ".looper",  # the default runtime root, when the active one is elsewhere
         runtime_root,  # Looper's ops file, tokens, generated MCP configs and launch settings
         *([config_file] if config_file is not None else []),  # the ops file, when it lives elsewhere

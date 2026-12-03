@@ -213,6 +213,8 @@ def home(tmp_path, monkeypatch):
     for name in ("CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "CODEX_HOME", "GROK_HOME", "TRAE_HOME", "COPILOT_HOME"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(task_manager_sandbox, "SUPPORTED_PLATFORM", sys.platform)
+    # A runner may have a container engine socket; the counts below are about the operator home only.
+    monkeypatch.setattr(task_manager_sandbox, "SYSTEM_CONTAINER_SOCKETS", ())
     return home
 
 
