@@ -22,9 +22,12 @@ from typing import Callable
 HOSTED = "ubuntu-24.04"
 PHY = "phy-looper"
 SHARDS = 8
-POOL_SIZE = 16  # the scale set's maximum number of concurrent pods
-RESERVE = 2  # pods kept free for ad-hoc dispatches (review-tests.yml) and the main canary
-QUOTA = 8  # at most this many shards of ONE run on the pool, so two runs can share it
+# The scale set allows 16 pods, but they share one node: the database containers run next to the pods and are not
+# limited by the pod quota. Measured on one commit, one shard took 518 s of tests alone and 1358 s with 8 shards
+# running at once (2.6x), with timeouts in 5 of 8. A hosted shard takes about 1.4x the lone pool time, so the pool
+# only wins while it runs about 3 shards at once.
+POOL_CAP = 3  # pool jobs (queued or running, any run or workflow) allowed at once before a new run adds more
+QUOTA = 3  # at most this many shards of ONE run on the pool
 UNHEALTHY_WAIT_MIN = 5  # a pool job that waited longer than this marks the pool unhealthy
 LOOKBACK_MIN = 30
 MAX_RUNS = 60  # bound on API fan-out; more active runs than this means the pool is busy anyway
@@ -87,7 +90,7 @@ def decide(event: str, head_repo: str, base_repo: str, requested: str, fetch: Fe
         return hosted_matrix(), f"pool state unavailable ({type(exc).__name__}): hosted"
     if longest > UNHEALTHY_WAIT_MIN:
         return hosted_matrix(), f"pool unhealthy (a job waited {longest:.1f} min > {UNHEALTHY_WAIT_MIN}): hosted"
-    slots = max(0, min(POOL_SIZE - RESERVE - in_flight, QUOTA, SHARDS))
+    slots = max(0, min(POOL_CAP - in_flight, QUOTA, SHARDS))
     matrix = {"include": [{"shard": n, "runner": PHY if n <= slots else HOSTED} for n in range(1, SHARDS + 1)]}
     return matrix, f"pool in flight {in_flight}, longest wait {longest:.1f} min: {slots} shard(s) on the pool"
 

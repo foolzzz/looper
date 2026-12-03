@@ -87,11 +87,11 @@ def test_same_repo_pull_request_and_dispatch_auto_use_the_pool_when_it_has_room(
         assert _runners(matrix) == [PHY] * route.QUOTA + [HOSTED] * (8 - route.QUOTA)
 
 
-@pytest.mark.parametrize("in_flight,on_pool", [(0, 8), (6, 8), (7, 7), (10, 4), (13, 1), (14, 0), (40, 0)])
+@pytest.mark.parametrize("in_flight,on_pool", [(0, 3), (1, 2), (2, 1), (3, 0), (14, 0), (40, 0)])
 def test_pool_slots_are_capped_by_quota_and_by_what_is_left(in_flight: int, on_pool: int) -> None:
     jobs = [("in_progress", 3, 2.9)] * in_flight
     matrix, _ = _decide(fetch=Pool(jobs))
-    assert _runners(matrix).count(PHY) == on_pool == min(max(0, 16 - route.RESERVE - in_flight), route.QUOTA)
+    assert _runners(matrix).count(PHY) == on_pool == min(max(0, route.POOL_CAP - in_flight), route.QUOTA)
     assert _runners(matrix)[:on_pool] == [PHY] * on_pool  # slots go to the lowest shard numbers
 
 
