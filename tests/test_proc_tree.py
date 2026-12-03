@@ -2137,3 +2137,34 @@ def test_the_sweep_still_removes_a_record_that_stays_corrupt(runtime_root: Path)
     corrupt.write_text("{not json")
     asyncio.run(proc_tree.sweep(runtime_root))
     assert not corrupt.exists()
+
+
+def test_a_rewrite_keeps_the_mode_of_the_existing_record(tmp_path: Path) -> None:
+    path = proc_tree._write_record(tmp_path, 7, "s", (1, "x"))
+    os.chmod(path, 0o600)
+    proc_tree._write_record(tmp_path, 7, "s2", (1, "x"))
+    assert json.loads(path.read_text())["started"] == "s2"
+    assert path.stat().st_mode & 0o7777 == 0o600
+
+
+def test_a_new_record_gets_the_mode_a_plain_write_would(tmp_path: Path) -> None:
+    old_umask = os.umask(0o022)
+    try:
+        path = proc_tree._write_record(tmp_path, 8, "s", (1, "x"))
+    finally:
+        os.umask(old_umask)
+    assert path.stat().st_mode & 0o7777 == 0o644
+
+
+def test_the_sweep_removes_only_stale_temp_files(runtime_root: Path) -> None:
+    directory = runtime_root / proc_tree.RECORDS_DIR
+    directory.mkdir(parents=True)
+    stale = directory / ".5.json.1.2.abc.tmp"
+    fresh = directory / ".6.json.1.2.def.tmp"
+    stale.write_text("{")
+    fresh.write_text("{")
+    old = time.time() - proc_tree._STALE_TMP_SEC - 60
+    os.utime(stale, (old, old))
+    asyncio.run(proc_tree.sweep(runtime_root))
+    assert not stale.exists()
+    assert fresh.exists()  # a live writer's temp file

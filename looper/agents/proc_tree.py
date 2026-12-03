@@ -561,7 +561,9 @@ def _replace_atomically(path: Path, text: str) -> None:
     ``.json``, so a sweep never takes it for a record), then replaces the
     record. No fsync: a record only has to survive a process crash, not power
     loss; after power loss the agents it names are gone too. A failed write
-    leaves no temp file behind.
+    leaves no temp file behind. An existing record keeps its permissions (the
+    same semantics as ``file_io._write_atomic`` with ``mode=None``, the function
+    this one is to be unified with).
     """
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp")
     try:
@@ -569,6 +571,11 @@ def _replace_atomically(path: Path, text: str) -> None:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
+            handle.flush()
+            try:  # the replacement is a new inode: carry the existing record's mode over
+                os.fchmod(handle.fileno(), os.stat(path).st_mode & 0o7777)
+            except FileNotFoundError:
+                pass  # a new record keeps the mode a plain write gives it
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -662,6 +669,8 @@ def own_records(runtime_root: Path, *, run_dir: Path | None = None) -> None:
 
 
 _REREAD_DELAY_SEC = 0.2
+# A temp file older than this belongs to a writer that died between write and replace.
+_STALE_TMP_SEC = 300.0
 
 
 def _parse_record(path: Path) -> dict[str, Any] | None:
@@ -697,6 +706,12 @@ async def sweep(runtime_root: Path) -> None:
     orphans: list[int] = []
     ends: dict[Path, list[tuple[_Orphan, str]]] = {}
     keep: set[Path] = set()
+    for leftover in directory.glob(".*.tmp"):
+        try:
+            if time.time() - leftover.stat().st_mtime > _STALE_TMP_SEC:
+                leftover.unlink(missing_ok=True)
+        except OSError:
+            pass
     for path in sorted(directory.glob("*.json")):
         try:
             record = _parse_record(path)
