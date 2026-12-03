@@ -206,8 +206,8 @@ function WorkPageContent({
       const saved = preFullScroll.current;
       preFullScroll.current = null;
       const scroller = conversationColumn.current?.querySelector<HTMLElement>('[aria-label="对话历史"]');
-      if (scroller && saved && !saved.atBottom) {
-        scroller.scrollTop = saved.top;
+      if (scroller && saved) {
+        scroller.scrollTop = saved.atBottom ? scroller.scrollHeight : saved.top;
         scroller.dispatchEvent(new Event("scroll"));
       }
     }

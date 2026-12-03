@@ -170,16 +170,21 @@ afterEach(() => {
 });
 
 describe("Work conversation full screen", () => {
-  it("enters and exits full screen for a task conversation via API, hides global sidebar/task list/right column, and keeps new questions visible", async () => {
+  it("enters and exits full screen for a task conversation via API, hides global sidebar/task list/right column, restores column widths, and keeps new questions visible", async () => {
     vi.useFakeTimers();
     const api = installFullscreenApi("grants");
+    window.localStorage.setItem("looper.work.col-left", "24");
+    window.localStorage.setItem("looper.work.col-right", "22");
     try {
       await render(<App />);
       const sidebar = host.querySelector<HTMLElement>('aside[aria-label="Navigation"]')!;
-      const taskListPane = host.querySelector<HTMLElement>('[aria-label="工作台任务"]')!.closest<HTMLElement>("[data-work-list-pane]")!;
+      const taskListPane = host.querySelector<HTMLElement>('aside[aria-label="任务列表"]')!;
       const rightAside = host.querySelector<HTMLElement>('aside[aria-label="任务详情"]')!;
       const listClassBefore = taskListPane.className;
       const rightClassBefore = rightAside.className;
+      expect(taskListPane.style.width).toBe("24rem");
+      expect(rightAside.style.width).toBe("22rem");
+      expect(host.querySelectorAll('[role="separator"]').length).toBe(2);
 
       const enterBtn = host.querySelector<HTMLButtonElement>('button[aria-label="全屏显示对话"]')!;
       expect(enterBtn).not.toBeNull();
@@ -191,10 +196,11 @@ describe("Work conversation full screen", () => {
       expect(fullCol).not.toBeNull();
       expect(document.fullscreenElement).toBe(fullCol);
 
-      // Global sidebar, task list and right column are hidden; header, "现在", stream and input stay visible inside fullCol.
+      // Global sidebar, task list, drag handles and right column are hidden; header, "现在", stream and input stay visible inside fullCol.
       expect(sidebar.hidden).toBe(true);
       expect(taskListPane.className).toContain("hidden");
       expect(rightAside.className).toContain("hidden");
+      expect(host.querySelectorAll('[role="separator"]').length).toBe(0);
       expect(fullCol.querySelector('header[aria-label="当前任务"]')).not.toBeNull();
       expect(fullCol.querySelector("[data-now]")).not.toBeNull();
       expect(fullCol.querySelector('[aria-label="对话历史"]')).not.toBeNull();
@@ -231,7 +237,7 @@ describe("Work conversation full screen", () => {
       await settle();
       expect(fullCol.querySelector("[data-now]")?.textContent).toContain("Should we keep the legacy column?");
 
-      // Exit via the exit button restores sidebar, task list and right column widths/classes.
+      // Exit via the exit button restores sidebar, task list, drag handles and right column widths/classes.
       const exitBtn = fullCol.querySelector<HTMLButtonElement>('button[aria-label="退出全屏"]')!;
       expect(exitBtn.textContent).toContain("退出全屏");
       await act(async () => { exitBtn.click(); });
@@ -242,6 +248,9 @@ describe("Work conversation full screen", () => {
       expect(sidebar.hidden).toBe(false);
       expect(taskListPane.className).toBe(listClassBefore);
       expect(rightAside.className).toBe(rightClassBefore);
+      expect(taskListPane.style.width).toBe("24rem");
+      expect(rightAside.style.width).toBe("22rem");
+      expect(host.querySelectorAll('[role="separator"]').length).toBe(2);
     } finally {
       vi.useRealTimers();
     }
