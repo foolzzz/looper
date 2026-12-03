@@ -343,8 +343,18 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     when the operator speaks in a group. Runtimes declare their supported launch
     modes (`platform_tools`, `restricted_read`, `full`); a non-main turn requires
     the `platform_tools` mode and is refused otherwise, without falling back to
-    main. Claude Code and the in-process API runtime declare that mode; the other
-    runtimes do not. Main's launch is unchanged.
+    main. Claude Code, the in-process API runtime and the DSH runner pool
+    (`[runtimes] dsh = "runner"`, the default) declare that mode. When the
+    runner's Node/DSH prerequisites are missing there is no CLI fallback: the
+    installed adapter still declares `platform_tools`, and every launch fails
+    at start with a hint to set `dsh = "cli"` in the ops file by hand. The
+    one-shot CLI path (`dsh = "cli"`) declares only the full mode, and so does
+    the `dsh = "sdk"` transport while its experimental worker is off
+    (`SdkBoundRuntime` extends the CLI adapter), so their non-main turns are
+    refused. With `dsh_sdk_worker = "on"` the sdk Worker adapter extends the
+    runner adapter and keeps `platform_tools`. The other runtimes (Codex, Coco,
+    OMP, Grok, Cursor Agent, pi and the ACP reviewer) also declare only the
+    full mode. Main's launch is unchanged.
     Claude Code shares only its CLI login with the operator (the original
     keychain namespace on macOS), keeping settings and histories separate.
     A default macOS keychain login retains the original `HOME` so its native
@@ -2991,8 +3001,24 @@ Manager tools.
   model process starts), the stored trees are referenced read-only from a fresh per-launch DSH home, the guard
   allowlist is extended by exactly the tools recorded at registration, and the launch manifest (plugin names,
   versions, fingerprints, config hashes, patch hash) is added to the step's run record. A refusal is a typed
-  step failure (`plugin_launch_refused`). Platform tools, steering, agent rooms and
-  read-only runs are not on this path yet.
+  step failure (`plugin_launch_refused`).
+  The composition can also carry the role's
+  platform tools: a Looper-shipped plugin (`looper-dsh-platform`, loaded from the package and fingerprinted
+  like the guard, shell and gateway plugins) registers the `looper_*` tools it is given and forwards each call to the
+  serve's agent API with the run's own bearer token, DSH's call id (`X-Looper-Call`) and, when set, the turn
+  (`X-Looper-Turn`). The serve still decides which tools the token may use, at which action level and with which
+  confirmation; the guard's allowlist is the role's tools plus exactly those names, and those names are part of the
+  composition's tool list, so the launch's gateway grant (which admits exactly that list) lets a `looper_*` call
+  through while any name the launch did not declare is refused. Two different tokens are involved: the run's
+  platform token authenticates the platform calls to the serve's agent API, the gateway token authenticates the model
+  requests to the gateway. Neither is in the patch file or in a process environment (the process table shows an
+  environment to the model's shell): the platform token waits in a private file in the launch's control directory
+  whose path is the only thing passed, and the plugin reads and removes the file before any tool runs; the gateway
+  token arrives over an inherited descriptor as described above. The turn is a launch-time constant, so a role that
+  spans several turns must take it from Looper's channel per call before it uses this plugin. A user plugin cannot
+  register `looper_*` tools. Answers are bounded to 100 KB as on the runner path. The Worker adapter does not hand
+  the plugin platform tools yet: a run that has a token also keeps a session, which this path refuses. Per-request
+  steering, agent rooms and read-only runs are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
   `cost` is the largest measured RSS of a running session's process tree, or the
