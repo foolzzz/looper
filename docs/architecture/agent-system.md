@@ -4253,7 +4253,15 @@ The tools are Looper's MCP tools, the same on every runtime.
 - **Writing** (`looper_vault_write`: `path`, `content`, `expected_sha256`,
   `reason`): a Markdown note in a writable folder, at most 64 KiB, and at most
   256 KiB per run; any other path (the operator's `mine/`, say) is refused
-  with the writable folders named. The shared `vault_commit` transaction holds
+  with the writable folders named. The tool is a role's call (a Planner, Worker
+  or room seat: Looper sends the turn, no operator is in it), so it may write
+  only inside the `generated_folders` registry of the setting: relative
+  folders, each inside a writable folder, empty by default (then the tool is not
+  offered and no run writes). A path outside it is refused with `forbidden` and
+  nothing is written; the same rule holds on the files and obs-srv backends.
+  On obs-srv the commit reason is `looper: <task> <role>: <reason>`. A save
+  that does not name `generated_folders` keeps the stored ones that still lie
+  inside the writable folders. The shared `vault_commit` transaction holds
   the vault's thread lock and a repository file lock, validates the exact paths,
   writes in an owned git worktree, stages only those paths and verifies the
   committed bytes, modes and message before an ff-only merge into the checked-out
