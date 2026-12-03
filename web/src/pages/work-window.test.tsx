@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkConversation, type WorkConversationProps } from "@/components/work-conversation";
 import type { TaskDetail } from "@/lib/api";
 import { clearWorkConversationMemory } from "@/lib/use-work-conversation-state";
+import { fitWorkColumns, workColumnDragMax, WORK_CONVERSATION_MIN_PX } from "@/lib/work";
 import { WorkPage } from "@/pages/work";
 
 const api = vi.hoisted(() => ({
@@ -317,5 +318,128 @@ describe("work window message scroll", () => {
     history().scrollTop = history().scrollHeight;
     await act(async () => { history().dispatchEvent(new Event("scroll")); });
     expect(jump()).toBeUndefined();
+  });
+});
+
+describe("fitWorkColumns", () => {
+  it("keeps the conversation at 480px by shrinking the right column first", () => {
+    expect(WORK_CONVERSATION_MIN_PX).toBe(480);
+    expect(fitWorkColumns({ viewportPx: 1100, rootPx: 16, leftRem: 28, rightRem: 32, rightOpen: true }))
+      .toEqual({ leftRem: 21.7, rightRem: 16 });
+    expect(fitWorkColumns({ viewportPx: 1280, rootPx: 16, leftRem: 28, rightRem: 32, rightOpen: true }))
+      .toEqual({ leftRem: 28, rightRem: 21 });
+    expect(fitWorkColumns({ viewportPx: 1440, rootPx: 16, leftRem: 24, rightRem: 30, rightOpen: true }))
+      .toEqual({ leftRem: 24, rightRem: 30 });
+    expect(fitWorkColumns({ viewportPx: 1100, rootPx: 16, leftRem: 20, rightRem: 18, rightOpen: true }))
+      .toEqual({ leftRem: 20, rightRem: 17.7 });
+    // A reserved panel (the manager attention column) comes out of the conversation budget.
+    expect(fitWorkColumns({ viewportPx: 1200, rootPx: 16, leftRem: 28, rightRem: 18, rightOpen: false, reservedPx: 320 }))
+      .toEqual({ leftRem: 24.5, rightRem: 0 });
+    // Below the rem minima, the sides still give way so the conversation holds 480px.
+    expect(fitWorkColumns({ viewportPx: 900, rootPx: 16, leftRem: 16, rightRem: 16, rightOpen: true }))
+      .toEqual({ leftRem: 16, rightRem: 9.2 });
+  });
+
+  it("returns the stored widths again once the viewport can hold them", () => {
+    const stored = { rootPx: 16, leftRem: 28, rightRem: 32, rightOpen: true };
+    expect(fitWorkColumns({ ...stored, viewportPx: 1100 })).toEqual({ leftRem: 21.7, rightRem: 16 });
+    expect(fitWorkColumns({ ...stored, viewportPx: 1920 })).toEqual({ leftRem: 28, rightRem: 32 });
+  });
+
+  it("stops a drag where the conversation would drop below 480px", () => {
+    expect(workColumnDragMax({ side: "right", viewportPx: 1280, rootPx: 16, otherRem: 20, rightOpen: true })).toBe(29);
+    expect(workColumnDragMax({ side: "left", viewportPx: 1280, rootPx: 16, otherRem: 32, rightOpen: true })).toBe(17);
+    expect(workColumnDragMax({ side: "left", viewportPx: 1280, rootPx: 16, otherRem: 18, rightOpen: true })).toBe(28);
+    expect(workColumnDragMax({ side: "right", viewportPx: 1100, rootPx: 16, otherRem: 16, rightOpen: true })).toBe(21.7);
+    expect(workColumnDragMax({ side: "left", viewportPx: 1100, rootPx: 16, otherRem: 16, rightOpen: true })).toBe(21.7);
+  });
+});
+
+describe("work window viewport clamp", () => {
+  function aside(label: string): HTMLElement {
+    return host.querySelector(`aside[aria-label="${label}"]`) as HTMLElement;
+  }
+  function paintedConversation(viewport: number): number {
+    const left = Number.parseFloat(aside("任务列表").style.width);
+    const detail = host.querySelector('aside[aria-label="任务详情"]') as HTMLElement | null;
+    const right = detail && !detail.className.includes("fixed") ? Number.parseFloat(detail.style.width) : 0;
+    return viewport - left * 16 - right * 16 - host.querySelectorAll('[role="separator"]').length * 8;
+  }
+  async function drag(label: string, clientX: number) {
+    const handle = host.querySelector(`[aria-label="${label}"]`) as HTMLElement;
+    await act(async () => {
+      handle.dispatchEvent(new PointerEvent("pointerdown", { clientX: 0, button: 0, pointerId: 1, bubbles: true }));
+      handle.dispatchEvent(new PointerEvent("pointermove", { clientX, button: 0, pointerId: 1, bubbles: true }));
+      handle.dispatchEvent(new PointerEvent("pointerup", { clientX, button: 0, pointerId: 1, bubbles: true }));
+    });
+  }
+  async function resizeTo(width: number) {
+    window.innerWidth = width;
+    await act(async () => { window.dispatchEvent(new Event("resize")); });
+  }
+
+  it("stops drags at 1280 and at 1100 before the conversation is under 480px", async () => {
+    window.innerWidth = 1280;
+    await show(<WorkPage sub="task/task%201" onNavigate={vi.fn()} />);
+    await drag("调整右栏宽度", -4000);
+    expect(aside("任务列表").style.width).toBe("20rem");
+    expect(aside("任务详情").style.width).toBe("29rem");
+    expect(host.querySelector('[aria-label="调整右栏宽度"]')?.getAttribute("aria-valuemax")).toBe("29");
+    expect(paintedConversation(1280)).toBeGreaterThanOrEqual(480);
+
+    localStorage.setItem("looper.work.col-left", "16");
+    localStorage.setItem("looper.work.col-right", "32");
+    await reopen(1280);
+    await drag("调整左栏宽度", 4000);
+    expect(aside("任务列表").style.width).toBe("17rem");
+    expect(aside("任务详情").style.width).toBe("32rem");
+    expect(paintedConversation(1280)).toBeGreaterThanOrEqual(480);
+
+    localStorage.setItem("looper.work.col-left", "16");
+    localStorage.setItem("looper.work.col-right", "16");
+    await reopen(1100);
+    expect(host.querySelectorAll('[role="separator"]')).toHaveLength(2);
+    await drag("调整右栏宽度", -4000);
+    expect(aside("任务详情").style.width).toBe("21.7rem");
+    expect(aside("任务列表").style.width).toBe("16rem");
+    expect(paintedConversation(1100)).toBeGreaterThanOrEqual(480);
+
+    localStorage.setItem("looper.work.col-left", "16");
+    localStorage.setItem("looper.work.col-right", "16");
+    await reopen(1100);
+    await drag("调整左栏宽度", 4000);
+    expect(aside("任务列表").style.width).toBe("21.7rem");
+    expect(aside("任务详情").style.width).toBe("16rem");
+    expect(paintedConversation(1100)).toBeGreaterThanOrEqual(480);
+    expect(host.querySelector('[aria-label="调整左栏宽度"]')?.getAttribute("aria-valuemax")).toBe("21.7");
+  });
+
+  it("re-clamps stored widths on load and on resize, and restores them when the viewport grows", async () => {
+    localStorage.setItem("looper.work.col-left", "28");
+    localStorage.setItem("looper.work.col-right", "32");
+    window.innerWidth = 1100;
+    await show(<WorkPage sub="task/task%201" onNavigate={vi.fn()} />);
+    expect(aside("任务列表").style.width).toBe("21.7rem");
+    expect(aside("任务详情").style.width).toBe("16rem");
+    expect(paintedConversation(1100)).toBeGreaterThanOrEqual(480);
+    expect(localStorage.getItem("looper.work.col-left")).toBe("28");
+    expect(localStorage.getItem("looper.work.col-right")).toBe("32");
+    // Dragging into the stop does not replace the wider stored preference.
+    await drag("调整右栏宽度", -4000);
+    expect(localStorage.getItem("looper.work.col-right")).toBe("32");
+    expect(aside("任务详情").style.width).toBe("16rem");
+
+    await resizeTo(1600);
+    expect(aside("任务列表").style.width).toBe("28rem");
+    expect(aside("任务详情").style.width).toBe("32rem");
+    expect(paintedConversation(1600)).toBeGreaterThanOrEqual(480);
+    expect(localStorage.getItem("looper.work.col-left")).toBe("28");
+    expect(localStorage.getItem("looper.work.col-right")).toBe("32");
+
+    await resizeTo(1100);
+    expect(aside("任务列表").style.width).toBe("21.7rem");
+    expect(aside("任务详情").style.width).toBe("16rem");
+    expect(paintedConversation(1100)).toBeGreaterThanOrEqual(480);
+    expect(localStorage.getItem("looper.work.col-left")).toBe("28");
   });
 });

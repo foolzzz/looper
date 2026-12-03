@@ -20,8 +20,8 @@ import { callV1, V1Error } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
 import { TaskStatusMark } from "@/pages/tasks";
 import {
-  awaitingTaskWorkspace, isMissingOperation, isUnstartedTask, markSeen, taskConversationsGet, taskTitle,
-  workStatusLabel, workSelection, workStorage,
+  awaitingTaskWorkspace, fitWorkColumns, isMissingOperation, isUnstartedTask, markSeen, taskConversationsGet, taskTitle,
+  WORK_LEFT_COLUMN, WORK_RIGHT_COLUMN, workColumnDragMax, workStatusLabel, workSelection, workStorage,
 } from "@/lib/work";
 import { isGateShown } from "@/lib/gates";
 import { WorkConversationStateProvider, useWorkConversationStore, workConversationKey } from "@/lib/use-work-conversation-state";
@@ -41,10 +41,6 @@ function detailEpochOf(epochs: Map<string, number>, id: string): number {
 
 const THREE_COLUMNS = "(min-width: 1100px)";
 const LIST_IN_FLOW = "(min-width: 800px)";
-const LEFT_MIN = 16;
-const LEFT_MAX = 28;
-const RIGHT_MIN = 16;
-const RIGHT_MAX = 32;
 type Drawer = "list" | "detail";
 const FOCUSABLE = "button:not(:disabled), a[href], summary";
 
@@ -137,9 +133,10 @@ function WorkPageContent({
   const [switcher, setSwitcher] = useState(false);
   const [finder, setFinder] = useState(true);
   const [drawers, setDrawers] = useState<Drawer[]>([]);
-  const [leftRem, setLeftRem] = useState(() => workStorage.colLeft());
-  const [rightRem, setRightRem] = useState(() => workStorage.colRight());
+  const [leftPref, setLeftPref] = useState(() => workStorage.colLeft());
+  const [rightPref, setRightPref] = useState(() => workStorage.colRight());
   const [rightCollapsed, setRightCollapsed] = useState(() => workStorage.rightCollapsed());
+  const [viewportPx, setViewportPx] = useState(() => window.innerWidth);
   const [draftControlId, setDraftControlId] = useState("");
   const [draftSaving, setDraftSaving] = useState(false);
   const [controlBusy, setControlBusy] = useState(false);
@@ -160,6 +157,11 @@ function WorkPageContent({
   const onFinder = useCallback((available: boolean) => setFinder(available), []);
   const threeColumns = useMedia(THREE_COLUMNS);
   const listInFlow = useMedia(LIST_IN_FLOW);
+  useEffect(() => {
+    const read = () => setViewportPx(window.innerWidth);
+    window.addEventListener("resize", read);
+    return () => window.removeEventListener("resize", read);
+  }, []);
   const detailOpen = !threeColumns && drawers.includes("detail");
   const listOpen = !listInFlow && drawers.includes("list");
   const topDrawer = drawers.filter(item => (item === "list" ? listOpen : detailOpen)).at(-1) ?? null;
@@ -371,9 +373,30 @@ function WorkPageContent({
   }, [switcher, topDrawer]);
 
   const showAttention = selection.kind === "manager";
+  const rootPx = rootRem();
+  // The attention column sits beside the manager conversation from the `xl` breakpoint (80rem) up.
+  const attentionBeside = showAttention && viewportPx >= 80 * rootPx - 0.5;
+  const reservedPx = attentionBeside ? 20 * rootPx : 0;
+  const rightOpen = threeColumns && Boolean(selected) && !rightCollapsed;
+  const fitted = fitWorkColumns({
+    viewportPx, rootPx, leftRem: leftPref, rightRem: rightPref, rightOpen, reservedPx,
+  });
+  const leftMax = workColumnDragMax({
+    side: "left", viewportPx, rootPx, otherRem: rightOpen ? fitted.rightRem : 0, rightOpen, reservedPx,
+  });
+  const rightMax = workColumnDragMax({
+    side: "right", viewportPx, rootPx, otherRem: fitted.leftRem, rightOpen: true, reservedPx: 0,
+  });
   const remember = (next: number) => Math.round(next * 10) / 10;
-  const setLeft = (next: number) => { const width = remember(next); setLeftRem(width); workStorage.setColLeft(width); };
-  const setRight = (next: number) => { const width = remember(next); setRightRem(width); workStorage.setColRight(width); };
+  // A drag that cannot grow past the width already on screen must not replace a wider stored preference.
+  const commitColumn = (side: "left" | "right", next: number) => {
+    const width = remember(next);
+    const shown = side === "left" ? fitted.leftRem : fitted.rightRem;
+    const pref = side === "left" ? leftPref : rightPref;
+    if (Math.abs(width - shown) < 0.05 && width < pref - 0.05) return;
+    if (side === "left") { setLeftPref(width); workStorage.setColLeft(width); }
+    else { setRightPref(width); workStorage.setColRight(width); }
+  };
   const collapseRight = (collapsed: boolean) => { setRightCollapsed(collapsed); workStorage.setRightCollapsed(collapsed); };
   const drawerZ = (which: Drawer) => {
     const visible = drawers.filter(item => (item === "list" ? listOpen : detailOpen));
@@ -419,7 +442,7 @@ function WorkPageContent({
           ? "flex h-full min-h-0 shrink-0 flex-col border-r border-border"
           : "fixed inset-y-0 left-0 flex min-h-0 w-[min(20rem,calc(100vw-3rem))] flex-col overflow-y-auto border-r border-border bg-background"}
         style={listInFlow
-          ? { width: threeColumns ? `${leftRem}rem` : "20rem" }
+          ? { width: threeColumns ? `${fitted.leftRem}rem` : "20rem" }
           : { zIndex: drawerZ("list") }}
       >
         {listOpen && <div className="shrink-0 border-b border-border p-3"><Button type="button" variant="outline" onClick={() => closeDrawer("list")}>关闭</Button></div>}
@@ -434,7 +457,7 @@ function WorkPageContent({
         />
         </div>
       </aside>
-      {threeColumns && <ColumnHandle label="调整左栏宽度" edge="left" value={leftRem} min={LEFT_MIN} max={LEFT_MAX} onChange={setLeft} />}
+      {threeColumns && <ColumnHandle label="调整左栏宽度" edge="left" value={fitted.leftRem} min={Math.min(WORK_LEFT_COLUMN.min, leftMax)} max={leftMax} onChange={next => commitColumn("left", next)} />}
       <div inert={topDrawer ? true : undefined} className="flex h-full min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
         <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
           {selection.kind === "manager" ? (
@@ -488,7 +511,7 @@ function WorkPageContent({
         {showAttention && <WorkAttention />}
       </div>
       {threeColumns && selected && !rightCollapsed && (
-        <ColumnHandle label="调整右栏宽度" edge="right" value={rightRem} min={RIGHT_MIN} max={RIGHT_MAX} onChange={setRight} />
+        <ColumnHandle label="调整右栏宽度" edge="right" value={fitted.rightRem} min={Math.min(WORK_RIGHT_COLUMN.min, rightMax)} max={rightMax} onChange={next => commitColumn("right", next)} />
       )}
       {threeColumns && selected && rightCollapsed && (
         <div className="flex shrink-0 items-start border-l border-border p-2">
@@ -496,7 +519,7 @@ function WorkPageContent({
         </div>
       )}
       {threeColumns && selected && !rightCollapsed && (
-        <aside aria-label="任务详情" className="flex min-h-0 shrink-0 flex-col overflow-y-auto border-l border-border" style={{ width: `${rightRem}rem` }}>
+        <aside aria-label="任务详情" className="flex min-h-0 shrink-0 flex-col overflow-y-auto border-l border-border" style={{ width: `${fitted.rightRem}rem` }}>
           <div className="shrink-0 border-b border-border p-3">
             <Button type="button" variant="outline" aria-expanded={true} onClick={() => collapseRight(true)}>收起</Button>
           </div>
