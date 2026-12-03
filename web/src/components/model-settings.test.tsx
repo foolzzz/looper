@@ -23,7 +23,8 @@ const provider = (changes: Partial<Provider> = {}): Provider => ({
 const model = (changes: Partial<Model> = {}): Model => ({
   model_id: "model-1", provider_id: "provider-1", provider_name: "Account", provider_enabled: true, name: "exact[1m]", protocol: "openai-chat",
   chat_dialect: null, effective_chat_dialect: "deepseek", context_window: null, efforts: null, background_model: null, input_usd_per_mtok: null, output_usd_per_mtok: null,
-  cache_read_usd_per_mtok: null, cache_write_usd_per_mtok: null, catalog_order: 0, builtin: false, profile_count: 0,
+  cache_read_usd_per_mtok: null, cache_write_usd_per_mtok: null, catalog_order: 0, builtin: false, declared_free: false,
+  profile_count: 0,
   endpoint: endpoint("openai-chat"), prices: Object.fromEntries(PRICE_FIELDS.map((key) => [key,
     { override: null, effective: null, source: "unknown" }])) as Model["prices"], warnings: [], created_at: "", updated_at: "", ...changes,
 });
@@ -161,6 +162,42 @@ it("omits every unset create field so server defaults apply and preserves a type
   } }]);
   expect(container.textContent).toContain("Input: 0 (free)");
   expect(container.querySelector('[role="status"]')).toBeNull();
+});
+
+const freeSwitch = () => container.querySelector<HTMLButtonElement>(
+  '[role="switch"][aria-label="Declare this model self-hosted and free"]')!;
+
+it("sends declared_free on a new model only after the operator toggles it", async () => {
+  await open(); await add();
+  expect(freeSwitch().getAttribute("aria-checked")).toBe("false");
+  await submit();
+  expect(writes[0].body.models[0]).not.toHaveProperty("declared_free");
+  await add();
+  await act(async () => freeSwitch().click());
+  expect(freeSwitch().getAttribute("aria-checked")).toBe("true");
+  await submit();
+  expect(writes[1].body.models[0].declared_free).toBe(true);
+});
+
+it("round trips a declared_free edit, labels the row and keeps an untouched edit byte-identical", async () => {
+  data.models = [model()];
+  await open(); await edit();
+  expect(freeSwitch().getAttribute("aria-checked")).toBe("false");
+  await act(async () => freeSwitch().click());
+  await submit();
+  expect(writes[0].body.declared_free).toBe(true);
+  expect(data.models[0].declared_free).toBe(true);
+  expect(container.textContent).toContain("Declared self-hosted and free");
+  await edit();
+  expect(freeSwitch().getAttribute("aria-checked")).toBe("true");
+  await submit();
+  expect(writes[1].body).not.toHaveProperty("declared_free");
+  await edit();
+  await act(async () => freeSwitch().click());
+  await submit();
+  expect(writes[2].body.declared_free).toBe(false);
+  expect(data.models[0].declared_free).toBe(false);
+  expect(container.textContent).not.toContain("Declared self-hosted and free");
 });
 
 it("keeps an already registered create visible as an action error", async () => {

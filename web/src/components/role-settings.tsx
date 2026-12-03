@@ -461,7 +461,7 @@ export function RolesSection({ sub }: { sub: string }) {
                 onSave={async (changes) => {
                   const next = await updateSystemSettings(changes);
                   setSettings(next);
-                  return next.system.values;
+                  return { ...next.system.values, save_warnings: next.save_warnings };
                 }}
                 harnessHint={
                   <>
@@ -530,7 +530,7 @@ export function RolesSection({ sub }: { sub: string }) {
                         onSave={async (changes) => {
                           const next = await updateRoleSettings(role, changes);
                           setSettings(next);
-                          return next.roles[role].values;
+                          return { ...next.roles[role].values, save_warnings: next.save_warnings };
                         }}
                         harnessHint={
                           role === "reviewer"

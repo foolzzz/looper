@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { EDIT_BOX, EditDelete, FormFooter, LABEL, RegistryList, Row, RowName, SELECT } from "@/components/registry-ui";
 import {
   addModels, deleteModel, protocolLabel, updateModel,
@@ -16,7 +17,7 @@ const PRICES: { key: PriceField; label: string }[] = [
   { key: "cache_write_usd_per_mtok", label: "Cache write" },
 ];
 type NumericField = PriceField | "context_window";
-type ModelDefaults = Partial<Pick<Model, NumericField | "efforts" | "background_model" | "name" | "chat_dialect">>;
+type ModelDefaults = Partial<Pick<Model, NumericField | "efforts" | "background_model" | "name" | "chat_dialect" | "declared_free">>;
 type EffortSupport = "unknown" | "none" | "supported";
 interface ModelDraft {
   protocol: ApiProtocol | "";
@@ -27,11 +28,14 @@ interface ModelDraft {
   efforts: string;
   background: string;
   dialect: ChatDialect | "";
+  /** null on a new model: do not send the flag, so the default "no price" behaviour stays untouched. */
+  declaredFree: boolean | null;
 }
 
 function modelDraft(model: ModelDefaults = {}, protocol: ModelDraft["protocol"] = ""): ModelDraft {
   return {
     protocol, name: model.name ?? "", suggestion: "", dialect: model.chat_dialect ?? "",
+    declaredFree: typeof model.declared_free === "boolean" ? model.declared_free : null,
     numbers: {
       context_window: model.context_window == null ? "" : String(model.context_window),
       input_usd_per_mtok: model.input_usd_per_mtok == null ? "" : String(model.input_usd_per_mtok),
@@ -88,6 +92,9 @@ function ModelForm({ model, provider, registry, onDone }: {
     const protocol = draft.protocol;
     if (!protocol) return;
     const fields = modelSettings(draft);
+    // Sent only when the operator actually toggled it: an untouched form stays byte-identical (default "no price").
+    const initialFree = model?.declared_free ?? null;
+    if (draft.declaredFree !== initialFree) fields.declared_free = draft.declaredFree ?? false;
     let savedWarnings: string[] = [];
     const done = await action.run(async () => {
       const answer = model ? await updateModel(model.model_id, fields)
@@ -175,6 +182,20 @@ function ModelForm({ model, provider, registry, onDone }: {
         ? "Empty clears the override and uses a built-in price if known. 0 means explicitly free."
         : "Empty: Looper's built-in price when it knows this model, otherwise 0, so its runs count as free. Enter prices to count real spend and let spend caps stop its runs."}</p>
     </fieldset>
+    <div className="flex items-start justify-between gap-3 rounded-md border border-border px-4 py-3">
+      <div className="space-y-1">
+        <span className="text-sm">Self-hosted and free (cost 0)</span>
+        <p className="text-[11px] text-muted-foreground">
+          An explicit operator declaration: every run bills cost 0 and spend caps always hold, even with no price
+          list. Only the operator can set this; API clients and the Manager cannot.
+        </p>
+      </div>
+      <Switch
+        checked={draft.declaredFree ?? false}
+        onChange={(declaredFree) => set({ declaredFree })}
+        label="Declare this model self-hosted and free"
+      />
+    </div>
     {model && <div className="space-y-1 text-xs text-muted-foreground">
       <p>Changes affect {model.profile_count} Agent Profiles. Changes to efforts apply to subsequent runs; existing runs keep their launch settings.</p>
       {profiles.length > 0 && <ul className="list-inside list-disc">{profiles.map((profile) => <li key={profile.profile_id}>{profile.name}</li>)}</ul>}
@@ -209,6 +230,9 @@ function ModelRow({ model, provider, registry }: { model: Model; provider: Provi
       const price = model.prices[key];
       return `${label}: ${price.effective === null ? "unknown" : price.effective === 0 ? "0 (free)" : `${price.effective} (${price.source})`}`;
     }).join(" · ")}</p>
+    {model.declared_free && (
+      <p className="text-xs text-warning">Declared self-hosted and free: runs bill cost 0 and spend caps always hold.</p>
+    )}
     {model.warnings.map((warning) => <p key={warning} className="text-xs text-warning">{warning}</p>)}
   </Row>;
 }

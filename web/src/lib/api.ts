@@ -4271,9 +4271,11 @@ export interface Model {
   background_model: string | null;
   catalog_order: number;
   builtin: boolean;
+  /** An explicit operator declaration that the model is self-hosted and free (cost 0). */
+  declared_free: boolean;
   profile_count: number;
   endpoint: ProviderEndpoint;
-  prices: Record<PriceField, { override: number | null; effective: number | null; source: "override" | "builtin" | "unknown" }>;
+  prices: Record<PriceField, { override: number | null; effective: number | null; source: "override" | "builtin" | "unknown" | "declared_free" }>;
   warnings: string[];
   created_at: string;
   updated_at: string;
@@ -4379,7 +4381,15 @@ export type ModelFields = Partial<Record<PriceField | "context_window", number |
   efforts?: string[] | null;
   background_model?: string | null;
   chat_dialect?: ChatDialect | null;
+  /** Operator-only: declares the model self-hosted and free, which lifts its spend cap. */
+  declared_free?: boolean;
 };
+
+/** A typed warning a save answers with. The save still succeeds; only a capped launch refuses the binding. */
+export interface SaveWarning {
+  reason: "price_blocks_cap";
+  use_ids: string[];
+}
 
 /** A model's account, exact name and protocol are immutable after creation. */
 export type CreateModelFields = ModelFields & Pick<Model, "provider_id" | "name" | "protocol">;
@@ -4547,8 +4557,8 @@ export async function clearLoginProblem(providerId: string): Promise<{ provider:
 }
 
 /** Register an Agent Profile; refused (400) when its runtime cannot use the selected model and its derived account. */
-export async function createAgentProfile(fields: ProfileFields): Promise<{ profile: AgentProfile; warnings: string[] }> {
-  const result = await callV1<{ profile: AgentProfile; warnings: string[] }>("/api/v1/profiles/create", fields);
+export async function createAgentProfile(fields: ProfileFields): Promise<{ profile: AgentProfile; warnings: string[]; save_warnings?: SaveWarning[] }> {
+  const result = await callV1<{ profile: AgentProfile; warnings: string[]; save_warnings?: SaveWarning[] }>("/api/v1/profiles/create", fields);
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   window.dispatchEvent(new Event(REGISTRY_CHANGED_EVENT));
   return result;
@@ -4557,8 +4567,8 @@ export async function createAgentProfile(fields: ProfileFields): Promise<{ profi
 export async function updateAgentProfile(
   profileId: string,
   fields: ProfileFields,
-): Promise<{ profile: AgentProfile; warnings: string[] }> {
-  const result = await callV1<{ profile: AgentProfile; warnings: string[] }>("/api/v1/profiles/update",
+): Promise<{ profile: AgentProfile; warnings: string[]; save_warnings?: SaveWarning[] }> {
+  const result = await callV1<{ profile: AgentProfile; warnings: string[]; save_warnings?: SaveWarning[] }>("/api/v1/profiles/update",
     { profile_id: profileId, fields });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   window.dispatchEvent(new Event(REGISTRY_CHANGED_EVENT));
@@ -4674,6 +4684,8 @@ export interface AgentSettings {
   /** `boundaries`: what the runs of roles a task's Planner defines end with, and where it comes from. */
   system: LayerState & { boundaries: { value: string; source: "builtin" | "system" } };
   roles: Record<AgentRole, LayerState>;
+  /** Present only on an update_role answer whose saved profile runs an unpriced model; the save still succeeds. */
+  save_warnings?: SaveWarning[] | null;
 }
 
 /** A project's layer and its roles' layers, with what applies to each role in the project. */
