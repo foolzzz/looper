@@ -78,6 +78,7 @@ describe("Agent Profiles", () => {
         return Response.json({ status: "ok", result: { checks: [] } });
       }
       if (url === "/api/v1/registry/view") return Response.json({ status: "ok", result: registry });
+      if (url === "/api/v1/dsh_plugins/list") return Response.json({ status: "ok", result: { plugins: [], builtin_allowlist: [] } });
       if (init?.body) requests.push({ url, body: (JSON.parse(String(init.body)).fields ?? JSON.parse(String(init.body))) });
       const answer = { profile: PROFILE, warnings: [] };
       return new Response(JSON.stringify({ status: "ok", result: answer }), { status: 200 });

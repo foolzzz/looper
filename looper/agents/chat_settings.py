@@ -24,6 +24,8 @@ The Manager behavior is wired separately; its v1 operations are ``delivery_guard
 
 ``manager.mid_turn_input.enabled``: whether the default Manager merges eligible operator messages into a
 running user turn; disabled by default, configured only through ``mid_turn_input.get/update``.
+``manager.mid_turn_input.on_demand``: a separate key; on (with ``enabled`` off) only messages sent with
+``delivery=steer`` may join a running turn. Default off; configured only through ``mid_turn_steer.get/update``.
 
 ``ledger.enabled``: whether the ledger records what waits for the user, what was decided and who does what
 (off by default). The ledger reads it from the database (``db.ledger.enabled``); this module does not keep a
@@ -81,6 +83,8 @@ DEFAULT_SHELL_SANDBOX_DOMAINS: tuple[str, ...] = ("*",)
 DEFAULT_DELIVERY_GUARD_ENABLED = False
 MID_TURN_INPUT_KEY = "manager.mid_turn_input.enabled"
 DEFAULT_MID_TURN_INPUT_ENABLED = False
+MID_TURN_ON_DEMAND_KEY = "manager.mid_turn_input.on_demand"
+DEFAULT_MID_TURN_ON_DEMAND = False
 OUTBOUND_ENABLED_KEY = "channels.outbound.enabled"
 DEFAULT_OUTBOUND_ENABLED = False
 OUTBOUND_DEFAULTS = dict(send_qps=5, write_qps=15, edit_interval_seconds=1, max_in_flight=4)
@@ -142,6 +146,7 @@ _delivery_guard_enabled = DEFAULT_DELIVERY_GUARD_ENABLED
 _shell_sandbox_enabled = False
 _shell_sandbox_domains = DEFAULT_SHELL_SANDBOX_DOMAINS
 _mid_turn_input_enabled = DEFAULT_MID_TURN_INPUT_ENABLED
+_mid_turn_on_demand = DEFAULT_MID_TURN_ON_DEMAND
 _delivery_enabled = DEFAULT_DELIVERY_ENABLED
 _morning_brief_enabled = DEFAULT_MORNING_BRIEF_ENABLED
 _morning_brief_time = DEFAULT_MORNING_BRIEF_TIME
@@ -324,6 +329,28 @@ async def update_mid_turn_input(value: bool | None) -> dict[str, bool]:
     return mid_turn_input_view()
 
 
+def mid_turn_on_demand() -> bool:
+    return _mid_turn_on_demand
+
+
+def set_mid_turn_on_demand(value: bool) -> None:
+    global _mid_turn_on_demand
+    _mid_turn_on_demand = value
+
+
+def mid_turn_steer_view() -> dict[str, bool]:
+    return {"on_demand": _mid_turn_on_demand}
+
+
+async def update_mid_turn_steer(value: bool | None) -> dict[str, bool]:
+    """Persist the per-message switch; a key of its own so the global merge switch's contract stays unchanged."""
+    if value is not None and not isinstance(value, bool):
+        raise ValueError("on_demand must be true, false or null")
+    await db_settings.put_settings({MID_TURN_ON_DEMAND_KEY: None if value is None else ("true" if value else "false")})
+    set_mid_turn_on_demand(DEFAULT_MID_TURN_ON_DEMAND if value is None else value)
+    return mid_turn_steer_view()
+
+
 def delivery_enabled() -> bool:
     return _delivery_enabled
 
@@ -457,7 +484,7 @@ async def load() -> bool:
     try:
         stored = await db_settings.get_settings([
             STOP_ENABLED_KEY, COMPLETION_TURNS_KEY, RESEARCH_ORDER_KEY, METRICS_ENABLED_KEY, DELIVERY_GUARD_KEY,
-            MID_TURN_INPUT_KEY,
+            MID_TURN_INPUT_KEY, MID_TURN_ON_DEMAND_KEY,
             TURN_CONTEXT_KEY, TIMEZONE_KEY, REPLY_LANGUAGE_KEY, OUTBOUND_ENABLED_KEY, DELIVERY_ENABLED_KEY,
             session_routing.ROUTING_KEY, session_routing.PROFILE_KEY, session_routing.PROFILE_HELD_KEY,
             session_routing.MAX_RESIDENT_KEY,
@@ -487,6 +514,7 @@ async def load() -> bool:
     set_manager_shell_sandbox(stored.get(SHELL_SANDBOX_KEY) == "true",
                               _stored_shell_sandbox_domains(stored.get(SHELL_SANDBOX_DOMAINS_KEY)))
     set_mid_turn_input_enabled(stored.get(MID_TURN_INPUT_KEY) == "true")
+    set_mid_turn_on_demand(stored.get(MID_TURN_ON_DEMAND_KEY) == "true")
     set_delivery_enabled(stored.get(DELIVERY_ENABLED_KEY) == "true")
     set_morning_brief_enabled(stored.get(MORNING_BRIEF_ENABLED_KEY) == "true")
     raw_time = stored.get(MORNING_BRIEF_TIME_KEY)
