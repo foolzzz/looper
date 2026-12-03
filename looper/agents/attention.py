@@ -714,16 +714,36 @@ def _kind_named(name: str) -> str | None:
     return None
 
 
+_SEEN_COUNT = re.compile(r"^(.*\S)\s+(\d+)$")
+
+
 async def _ack_reply(name: str, managers: Any) -> str:
+    """``/todo 知道了 <分类> <N>``: acknowledge the category's pending items if there are N of them now. Without N it only
+    lists them and asks for the count, so an item that arrived after the operator last looked is never acknowledged."""
+    seen = None
+    if (counted := _SEEN_COUNT.match(name)) is not None:
+        name, seen = counted.group(1), int(counted.group(2))
     kind = _kind_named(name)
     ackable = "、".join(_TITLES[k] for k in attention_acks.ACKABLE)
     if kind is None:
         return f"没有「{_plain(name)}」这个分类。可以「知道了」的分类：{ackable}。"
     if kind not in attention_acks.ACKABLE:
         return f"「{_TITLES[kind]}」不能「知道了」，它在等你决定：{attention_acks.NOT_ACKABLE[kind]}。"
+    if seen is None:
+        read = await read_section(kind, managers, wide=True)
+        if read["state"] != "ok":
+            return f"没能读取「{_TITLES[kind]}」，稍后再试。"
+        if not read["pending"]:
+            return f"「{_TITLES[kind]}」里没有待处理的项。"
+        pending = read["pending"]
+        lines = [f"「{_TITLES[kind]}」现在有 {read['count']} 项待处理：",
+                 *(f"- {_plain(item['title'])}" for item in pending[:SHOWN])]
+        if len(pending) > SHOWN:
+            lines.append(f"- 另有 {len(pending) - SHOWN} 项")
+        return "\n".join([*lines, "", f"确认请发 /todo 知道了 {name} {read['count']}（数字是你看到的项数，对不上会拒绝）。"])
     try:
-        done = await attention_acks.acknowledge(filter={"kinds": [kind]}, via="todo", operator="operator",
-                                                managers=managers)
+        done = await attention_acks.acknowledge(filter={"kinds": [kind]}, expect_count=seen, via="todo",
+                                                operator="operator", managers=managers)
     except OpError as exc:
         return f"没能「知道了」：{exc}"
     if not done["count"]:
