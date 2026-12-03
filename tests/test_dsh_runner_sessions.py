@@ -153,7 +153,9 @@ rpc.method('test/routes', () => ({routes: sdk.ctx.llm.listProviders().map(p => p
                 {"add_dirs": [str(file)]}, {"add_dirs": [str(lease.directory / "missing")]},
                 *({"env": value} for value in (None, [], {"BAD-NAME": "x"}, {"OK": 1})),
                 {"system_prompt": {"mode": "append", "text": 1}},
-                *({"tools": {**params["tools"], "builtin": value}} for value in (None, [], "read", ["unknown"], [1])),
+                *({"tools": {**params["tools"], "builtin": value}} for value in (None, "read", ["unknown"], [1])),
+                # No built-in tool is a routed Manager session's: any other role needs "read".
+                *({"role": role, "tools": {**params["tools"], "builtin": []}} for role in ("planner", "worker", "reviewer")),
                 *({"limits": value} for value in (None, [], {})),
                 *({"limits": {**params["limits"], "tool_timeout_s": value}} for value in (0, 1.5, "120")),
                 *({"limits": {**params["limits"], "max_requests_per_turn": value}} for value in (-1, 1.5, "30")),
