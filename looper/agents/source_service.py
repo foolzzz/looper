@@ -91,6 +91,15 @@ def _load_names(path: Path) -> dict[str, Any]:
     return data
 
 
+def _load_pass_names(directory: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Both name files of the outside collector, read in one worker call.
+
+    The stat and file reads are synchronous, so a pass runs this off the event-loop thread; keeping the two
+    reads in one call preserves their ordering and the shared ``_name_cache`` view the pass works from.
+    """
+    return (_load_names(directory / "chats.json"), _load_names(directory / "users.json"))
+
+
 def _chat_kind(entry: Any) -> str | None:
     if not isinstance(entry, Mapping):
         return None
@@ -354,7 +363,7 @@ async def _pass(source: Mapping[str, Any], directory: Path, mode: str, trigger: 
         await store.interrupt_stale_runs(conn, source["id"])
         run_id = report.run_id = await store.start_run(conn, source["id"], mode,
                                                        "manual" if days is not None else trigger, now=now)
-    names = (_load_names(directory / "chats.json"), _load_names(directory / "users.json"))
+    names = await asyncio.to_thread(_load_pass_names, directory)
     import_since = now - timedelta(days=days) if days is not None else None
     failures: list[str] = []
     try:
