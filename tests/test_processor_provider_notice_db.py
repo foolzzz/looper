@@ -48,8 +48,8 @@ async def _world(pool: Any, *, enabled: bool = True, project: str = "p-one", sch
     await stream.source(pool)
     await pool.execute("INSERT INTO projects (id, name) VALUES ($1, $1) ON CONFLICT DO NOTHING", project)
     await pool.execute(
-        "INSERT INTO schedules (id, project_id, name, cron, timezone, requirement, kind, enabled) "
-        "VALUES ($1, $2, $1, '*/5 * * * *', 'UTC', 'Read', 'subscription', $3)", schedule, project, enabled)
+        "INSERT INTO schedules (id, project_id, name, cron, timezone, requirement, kind, enabled, run_budget_usd) "
+        "VALUES ($1, $2, $1, '*/5 * * * *', 'UTC', 'Read', 'subscription', $3, 0.5)", schedule, project, enabled)
     await pool.execute(
         "INSERT INTO subscriptions (schedule_id, source_id, chat_kinds, sender_kinds, max_age_minutes, max_events, "
         "text_max_chars, output_kind) VALUES ($1, $2, '{group}', '{user}', $3, $4, 200, 'push')",
