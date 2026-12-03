@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 
 KIND = "processor_provider_change"
 NOTICES_MAX = 50  # a save's answer carries at most this many; ``notices_omitted`` counts the rest
+SCAN_MAX = 200  # subscriptions read per save (by id, the same ones before and after); the rest get no notice
+ANSWER_KEYS = ("notices", "notices_omitted")
 
 # A provider the processor would run on, or None when it would not run (refused, or unreadable).
 Provider = tuple[str, str] | None
@@ -40,8 +42,8 @@ async def _subscriptions(project_id: str | None, schedule_id: str | None) -> lis
         FROM schedules s JOIN subscriptions sub ON sub.schedule_id = s.id
         WHERE s.kind = 'subscription' AND s.enabled
           AND ($1::text IS NULL OR s.project_id = $1) AND ($2::text IS NULL OR s.id = $2)
-        ORDER BY s.id
-        """, project_id, schedule_id)
+        ORDER BY s.id LIMIT $3
+        """, project_id, schedule_id, SCAN_MAX)
     return [dict(row) for row in rows]
 
 
@@ -60,8 +62,18 @@ async def _provider(row: Mapping[str, Any]) -> Provider:
 
 async def snapshot(*, project_id: str | None = None, schedule_id: str | None = None) -> Snapshot:
     """Each enabled subscription in reach (all of them; one project's; one schedule) with the provider its processor
-    would run on now."""
-    return {row["id"]: (row, await _provider(row)) for row in await _subscriptions(project_id, schedule_id)}
+    would run on now. The save has not happened yet: a failure here is logged and gives an empty snapshot, so no
+    notice, and never stops the save."""
+    try:
+        return {row["id"]: (row, await _provider(row)) for row in await _subscriptions(project_id, schedule_id)}
+    except Exception:
+        logger.warning("cannot read the processor providers before a save", exc_info=True)
+        return {}
+
+
+def carried(answer: Mapping[str, Any]) -> dict[str, Any]:
+    """The notice fields of a save's answer, for an entry point that rebuilds its own answer from it."""
+    return {key: answer[key] for key in ANSWER_KEYS if key in answer}
 
 
 async def _has_pending(row: Mapping[str, Any]) -> bool:
@@ -78,6 +90,21 @@ async def _has_pending(row: Mapping[str, Any]) -> bool:
         """, row["source_id"], cursor, row["max_age_minutes"]))
 
 
+def _window(minutes: int) -> str:
+    days, rest = divmod(minutes, 1440)
+    hours, mins = divmod(rest, 60)
+    return "".join(f"{n}{unit}" for n, unit in ((days, "天"), (hours, "小时"), (mins, "分钟")) if n) or "0分钟"
+
+
+def fact_lines(answer: Mapping[str, Any]) -> list[str]:
+    """The notices of a save's answer as the operator-facing facts a Manager's reply carries, one line each."""
+    lines = [f"「{n['schedule_name']}」下一次运行会把待处理的消息（最多 {n['max_events']} 条、最近 "
+             f"{_window(n['max_age_minutes'])}以内）发给 {n['provider']}，按它计费。" for n in answer.get("notices", ())]
+    if answer.get("notices_omitted"):
+        lines.append(f"另有 {answer['notices_omitted']} 个订阅同样受影响。")
+    return lines
+
+
 async def notices(before: Snapshot, *, project_id: str | None = None, schedule_id: str | None = None,
                   ) -> dict[str, Any]:
     """``{"notices": [...]}`` (plus ``notices_omitted`` past ``NOTICES_MAX``) for the subscriptions whose provider
@@ -86,7 +113,16 @@ async def notices(before: Snapshot, *, project_id: str | None = None, schedule_i
     A subscription gets one when its processor now runs on a provider other than the one it ran on, and a message
     can go to it: a change between two providers always; one from "would not run" only when its window holds a
     stored message (otherwise nothing is held back). None when it no longer runs, when the provider is the same, and
-    for a subscription that was not enabled when the save started."""
+    for a subscription that was not enabled when the save started. The save is committed by now: a failure here is
+    logged and gives no notice, it never reaches the caller as a failed save."""
+    try:
+        return await _notices(before, project_id, schedule_id)
+    except Exception:
+        logger.warning("cannot compute the processor provider notices after a save", exc_info=True)
+        return {}
+
+
+async def _notices(before: Snapshot, project_id: str | None, schedule_id: str | None) -> dict[str, Any]:
     found: list[dict[str, Any]] = []
     for row in await _subscriptions(project_id, schedule_id):
         if row["id"] not in before:

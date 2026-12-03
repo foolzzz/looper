@@ -95,6 +95,7 @@ RESULTS = {"settings.set": _object({
     "manager_session": _object({"selected": {"anyOf": [
         _object({"profile_id": _STR, "name": _STR}, closed=True), {"type": "null"}]}}, closed=True),
     "note": _STR,
+    **PROVIDER_NOTICES,
 }, ["layer", "changes", "effective"], closed=True)}
 
 

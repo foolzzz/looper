@@ -212,3 +212,156 @@ def test_the_answers_schema_accepts_the_notice(monkeypatch: pytest.MonkeyPatch) 
             "claude-subscription", "other-account")
 
     run_db(test, monkeypatch)
+
+
+# --- every entry point that changes a processor's profile carries the same notice ---
+
+
+async def _use_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    from looper.agents.v1_domains import model_uses
+
+    operation = next(op for op in model_uses.OPERATIONS if op.operation_id == name)
+    answer = await model_uses.run(None, operation, arguments, api_v1.OPERATOR, {})
+    api_v1.validate_arguments(operation.result, answer)
+    return answer
+
+
+def test_the_model_uses_page_carries_the_notice_and_its_schema_accepts_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        await _world(pool)
+        answer = await _use_call("model_uses.set", {"use_id": "processor.subscription", "profile_id": OTHER})
+        assert answer["status"] == "applied"
+        notice = _only(answer)
+        assert (notice["provider"], notice["max_events"], notice["max_age_minutes"]) == (
+            "other-account", MAX_EVENTS, MAX_AGE)
+        # The same choice again, a profile of the provider it already runs on: no field at all.
+        again = await _use_call("model_uses.set", {"use_id": "processor.subscription", "profile_id": OTHER})
+        assert "notices" not in again
+        # Clearing returns the processor to the built-in provider: that is a change too.
+        back = await _use_call("model_uses.clear", {"use_id": "processor.subscription"})
+        assert _only(back)["provider"] == "claude-subscription"
+
+    run_db(test, monkeypatch)
+
+
+def test_the_model_uses_page_has_no_notice_for_a_use_that_is_not_the_processor(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        await _world(pool)
+        answer = await _use_call("model_uses.set", {"use_id": "planner", "profile_id": OTHER})
+        assert answer["status"] == "applied" and "notices" not in answer
+
+    run_db(test, monkeypatch)
+
+
+def test_the_schedule_admin_operation_carries_the_notice(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        from types import SimpleNamespace
+
+        from looper.agents.v1_domains import schedule_writes
+
+        await _world(pool)
+        operation = next(op for op in schedule_writes.OPERATIONS if op.operation_id == "schedule_admin.update")
+        server = SimpleNamespace(_runtime_root=None, _scheduler=None)
+        answer = await schedule_writes.run(server, operation, {
+            "schedule_id": "s-one", "fields": {"profile_overrides": {"processor": OTHER}}}, api_v1.OPERATOR, {})
+        api_v1.validate_arguments(operation.result, answer)
+        assert _only(answer)["provider"] == "other-account"
+
+    run_db(test, monkeypatch)
+
+
+def test_the_manager_tools_carry_the_notice_and_say_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        from looper.agents.ops import Call, Turn
+        from looper.agents.ops import schedules as ops_schedules
+        from looper.agents.ops import settings as ops_settings
+
+        await _world(pool)
+        turn = Turn(None, None)
+        row = await pool.fetchrow("SELECT * FROM schedules WHERE id = 's-one'")
+        answer = await ops_schedules._update(
+            Call({"schedule": "s-one", "fields": {"profiles": {"processor": OTHER}}}, turn, None), dict(row), {})
+        assert _only(answer)["provider"] == "other-account"
+        said = [block for block in turn.blocks if "other-account" in block]
+        assert said and f"最多 {MAX_EVENTS} 条" in said[0] and "1小时35分钟" in said[0]
+        # Choosing the processor's profile through the settings tool says it as well (no schedule override now).
+        turn = Turn(None, None)
+        answer = await ops_settings._set(Call({"role": "processor", "values": {"profile": HAIKU}}, turn, None))
+        assert answer["effective"]["processor"]["profile"]["value"]
+        assert "notices" not in answer  # the schedule's own choice still decides: the provider did not change
+        turn = Turn(None, None)
+        await agent_settings.update_project("p-one", {"profile_id": None}, role="processor")
+        await schedules.update_schedule("s-one", {"profile_overrides": {}})
+        answer = await ops_settings._set(Call({"role": "processor", "values": {"profile": OTHER}}, turn, None))
+        assert _only(answer)["provider"] == "other-account"
+        assert any("other-account" in block for block in turn.blocks)
+
+    run_db(test, monkeypatch)
+
+
+# --- a failure of the notice never fails or alters a committed save ---
+
+
+def test_a_failing_notice_read_after_the_save_is_logged_and_the_save_answers(
+        monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    async def test(pool: Any) -> None:
+        from looper.agents import processor_provider_notice as module
+
+        await _world(pool)
+        real = module._subscriptions
+        calls = {"n": 0}
+
+        async def second_read_fails(project_id: str | None, schedule_id: str | None) -> list[dict[str, Any]]:
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise RuntimeError("database went away")
+            return await real(project_id, schedule_id)
+
+        monkeypatch.setattr(module, "_subscriptions", second_read_fails)
+        answer = await agent_settings.update_role("processor", {"profile_id": OTHER})
+        assert "notices" not in answer and "roles" in answer
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope = 'role' AND role = 'processor'") == OTHER
+
+    run_db(test, monkeypatch)
+
+
+def test_a_failing_snapshot_before_the_save_does_not_stop_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        from looper.agents import processor_provider_notice as module
+
+        await _world(pool)
+
+        async def broken(project_id: str | None, schedule_id: str | None) -> list[dict[str, Any]]:
+            raise RuntimeError("database went away")
+
+        monkeypatch.setattr(module, "_subscriptions", broken)
+        answer = await agent_settings.update_role("processor", {"profile_id": OTHER})
+        assert "notices" not in answer and "roles" in answer
+
+    run_db(test, monkeypatch)
+
+
+def test_the_computation_reads_at_most_scan_max_subscriptions(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        from looper.agents import processor_provider_notice as module
+
+        monkeypatch.setattr(module, "SCAN_MAX", 2)
+        for n in range(4):
+            await _world(pool, project=f"p-{n}", schedule=f"s-{n}")
+        answer = await agent_settings.update_role("processor", {"profile_id": OTHER})
+        assert sorted(n["schedule_id"] for n in answer["notices"]) == ["s-0", "s-1"]
+
+    run_db(test, monkeypatch)
+
+
+def test_fact_lines_say_the_window_in_chinese_units() -> None:
+    from looper.agents import processor_provider_notice as module
+
+    answer = {"notices": [{"schedule_name": "收件", "max_events": 5, "max_age_minutes": 1500, "provider": "acct"}],
+              "notices_omitted": 2}
+    assert module.fact_lines(answer) == [
+        "「收件」下一次运行会把待处理的消息（最多 5 条、最近 1天1小时以内）发给 acct，按它计费。",
+        "另有 2 个订阅同样受影响。"]
+    assert module.fact_lines({}) == []
+    assert module.carried({"notices": [1], "x": 2}) == {"notices": [1]}

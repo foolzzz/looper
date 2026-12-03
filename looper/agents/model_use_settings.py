@@ -12,10 +12,11 @@ to run all four.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
-from . import agent_settings
+from . import agent_settings, processor_provider_notice
 from .agent_settings import EMPTY_LAYER, AgentType, Layer, index_layers, resolve
 from .model_uses import (
     REGISTRY, Incompatibility, ModelUse, SideEffect, _parse_profile, incompatibilities, list_uses,
@@ -124,9 +125,10 @@ async def affected_subscriptions(role: AgentType, new: Any | None) -> int:
     return count
 
 
-async def _result(use: ModelUse, status: str, count: int) -> dict[str, Any]:
+async def _result(use: ModelUse, status: str, count: int, notices: Mapping[str, Any] | None = None,
+                  ) -> dict[str, Any]:
     row = next(item for item in (await list_uses())["uses"] if item["id"] == use.id)
-    return {"use_id": use.id, "status": status, "affected_subscriptions": count, "use": row}
+    return {"use_id": use.id, "status": status, "affected_subscriptions": count, "use": row, **(notices or {})}
 
 
 async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal: str) -> dict[str, Any]:
@@ -137,12 +139,12 @@ async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal
         return await _result(use, NEEDS_ACKNOWLEDGEMENT, count)
     before = await _role_profile_id(use.role)
     try:
-        await agent_settings.update_role(use.role.value, {"profile_id": new.id if new is not None else None})
+        saved = await agent_settings.update_role(use.role.value, {"profile_id": new.id if new is not None else None})
     except agent_settings.SettingsError as exc:  # the profile changed or went away since the check above
         raise OpError(ErrorCode.INVALID, str(exc), details={"reason": "incompatible_profile"}) from None
     logger.info("model use %s: role profile %s -> %s, %d subscription confirmations invalidated, by %s",
                 use.id, before, new.id if new is not None else None, count, principal)
-    return await _result(use, APPLIED, count)
+    return await _result(use, APPLIED, count, processor_provider_notice.carried(saved))
 
 
 async def set_use(use_id: str, profile_id: str, *, acknowledge: bool = False, principal: str = "operator",
