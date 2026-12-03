@@ -1,8 +1,9 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Markdown } from "@/components/markdown";
 import { Button } from "@/components/ui/button";
 import { fetchTaskActivityWindow, isActiveTask, streamTaskActivity, type ActivityEvent, type TaskDetail, type UserGate } from "@/lib/api";
-import { formatWhen } from "@/lib/work";
+import { formatWhen, noteWorkActivity } from "@/lib/work";
 import { gateAnchor, isGateShown } from "@/lib/gates";
 import { cn } from "@/lib/utils";
 import type { WorkIdentity, WorkPaneMessage } from "./work-conversation";
@@ -54,6 +55,26 @@ function phaseRunAnchor(seqs: number[], memory: Map<number, number>): number {
     if (!memory.has(seq)) memory.set(seq, anchor);
   }
   return anchor;
+}
+
+/** The page leaves a fixed slot for this block. Without that slot, the block stays with the feed.
+ * Children mount only after the slot is known, so a gate thread is not opened twice. */
+function PlaceNow({ children }: { children: ReactNode }) {
+  const [slot, setSlot] = useState<HTMLElement | null | undefined>(undefined);
+  useLayoutEffect(() => {
+    const next = document.querySelector<HTMLElement>("[data-work-now]");
+    setSlot(current => current === next ? current : next);
+  });
+  if (slot === undefined) return null;
+  const frame = (
+    <div className={slot
+      ? "bg-background max-[800px]:static"
+      : "sticky top-0 z-10 border-b border-border bg-background max-[800px]:static"}>
+      {children}
+    </div>
+  );
+  if (slot) return createPortal(frame, slot);
+  return frame;
 }
 
 const activityRow = (event: ActivityEvent): WorkFeedRow => ({
@@ -229,6 +250,7 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
         const cursor = Math.max(0, ...events.map(event => event.seq));
         stop = streamTaskActivity(taskId, cursor, event => {
           if (!valid() || event.task_id !== taskId) return;
+          noteWorkActivity(taskId, event.seq);
           setState(value => ({ ...value, events: bySeq([...value.events, event]) }));
         }, () => {
           if (valid()) setState(value => ({ ...value, error: "live" }));
@@ -277,9 +299,9 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
 
   return (
     <>
-      {(shared || taskId) && <div className="sticky top-0 z-10 border-b border-border bg-background max-[800px]:static">
-        {shared && <WorkNow task={shared} messages={messages} onGateChanged={onGateChanged} />}
-        {taskId && <Button type="button" variant="outline" className="my-2" aria-pressed={showAll} onClick={() => setShowAll(value => !value)}>显示全部活动</Button>}
+      {shared && <PlaceNow><WorkNow task={shared} messages={messages} onGateChanged={onGateChanged} /></PlaceNow>}
+      {taskId && <div className="border-b border-border">
+        <Button type="button" variant="outline" className="my-2" aria-pressed={showAll} onClick={() => setShowAll(value => !value)}>显示全部活动</Button>
       </div>}
       {taskId && view.loading && <p role="status" data-work-rows-loading className="text-xs text-muted-foreground">正在加载活动…</p>}
       {taskId && !view.loading && !view.error && !view.events.length && <p role="status" className="text-xs text-muted-foreground">暂无活动</p>}

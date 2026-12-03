@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChatComposer, type ComposerCopy } from "@/components/chat-composer";
 import { WorkActivityFeed, WorkMessageRow, WorkSinceAway, type WorkFeedRecord } from "@/components/work-activity-feed";
 import { Button } from "@/components/ui/button";
@@ -203,6 +203,54 @@ function sendFailure(error: unknown): string {
   return error.message;
 }
 
+const NEAR_BOTTOM = 48;
+
+/** Shows "跳到最新" after new rows arrive while the reader is away from the bottom. */
+function useJumpToLatest(viewport: { current: HTMLDivElement | null }) {
+  const [show, setShow] = useState(false);
+  const away = useRef(false);
+  const height = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const element = viewport.current;
+    if (!element || element.clientHeight <= 0) return;
+    const gap = element.scrollHeight - element.scrollTop - element.clientHeight;
+    const atBottom = gap <= NEAR_BOTTOM;
+    const previous = height.current;
+    height.current = element.scrollHeight;
+    if (previous === null) {
+      away.current = !atBottom;
+      return;
+    }
+    const grew = element.scrollHeight > previous + 1;
+    if (atBottom) {
+      away.current = false;
+      setShow(false);
+    } else if (grew && away.current) setShow(true);
+  });
+  useEffect(() => {
+    const element = viewport.current;
+    if (!element) return;
+    const onScroll = () => {
+      if (element.clientHeight <= 0) return;
+      const gap = element.scrollHeight - element.scrollTop - element.clientHeight;
+      away.current = gap > NEAR_BOTTOM;
+      if (!away.current) setShow(false);
+    };
+    element.addEventListener("scroll", onScroll);
+    return () => element.removeEventListener("scroll", onScroll);
+  }, [viewport]);
+  const jump = () => {
+    const element = viewport.current;
+    if (!element) return;
+    element.scrollTop = element.scrollHeight;
+    away.current = false;
+    height.current = element.scrollHeight;
+    setShow(false);
+    element.dispatchEvent(new Event("scroll"));
+  };
+  return { show, jump };
+}
+
 /**
  * The Work centre pane. An adapter supplies identity, whether sending is allowed,
  * the shared task, stream events and the send/stop callbacks.
@@ -214,6 +262,7 @@ export function WorkConversation(props: WorkConversationProps) {
   } = props;
   const ownerKey = identity.kind === "manager" ? `manager:${identity.sessionId ?? ""}` : `${identity.kind}:${identity.taskId}`;
   const position = useWorkConversationViewport(identity, history === "ready" || history === "empty" || messages.length > 0);
+  const jump = useJumpToLatest(position.viewport);
   if (missing) return <p role="status" data-identity={ownerKey}>{NOT_FOUND}</p>;
 
   const folded = foldStream(messages, events ?? []);
@@ -229,6 +278,7 @@ export function WorkConversation(props: WorkConversationProps) {
       data-turn-state={props.turnState}
       className="flex h-full min-h-0 flex-1 flex-col"
     >
+      <div className="relative flex min-h-0 flex-1 flex-col">
       <div ref={position.viewport} aria-label="对话历史" className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 [overflow-anchor:none]">
         {history === "loading" && shown.length === 0 && <p role="status">{loadingText ?? LOADING}</p>}
         {history === "error" && (
@@ -255,6 +305,8 @@ export function WorkConversation(props: WorkConversationProps) {
             {position.divider === `message:${message.id}` && <WorkSinceAway />}
             <WorkMessageRow message={message} />
           </div>)}
+      </div>
+      {jump.show && <Button type="button" variant="outline" className="absolute bottom-3 right-3 z-10" onClick={jump.jump}>跳到最新</Button>}
       </div>
       <div className="shrink-0 space-y-2 border-t border-border p-4">
         {refusal && <p role="status" className="text-xs text-muted-foreground">{refusal}</p>}
