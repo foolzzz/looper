@@ -50,6 +50,7 @@ _FIELD = r'"%s"\s*:\s*"([A-Za-z0-9_.\-]{1,128})"'
 _MESSAGE_ID = re.compile((_FIELD % "message_id").encode())
 _CHAT_ID = re.compile((_FIELD % "chat_id").encode())
 _CHAT_TYPE = re.compile((_FIELD % "chat_type").encode())
+_SENDER_ID = re.compile((_FIELD % "sender_id").encode())
 
 
 def event_line_cap(value: Any) -> int:
@@ -72,7 +73,7 @@ def _oversized_event(over: "_Oversized", limit: int) -> dict[str, Any]:
         return found.group(1).decode("ascii") if found else ""
 
     return {"type": OVERSIZED_EVENT, "message_id": field(_MESSAGE_ID), "chat_id": field(_CHAT_ID),
-            "chat_type": field(_CHAT_TYPE), "size": over.size, "limit": limit}
+            "chat_type": field(_CHAT_TYPE), "sender_id": field(_SENDER_ID), "size": over.size, "limit": limit}
 
 
 class LarkTransportKind(str, Enum):
