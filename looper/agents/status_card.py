@@ -1,11 +1,11 @@
 """The status card: a typed snapshot of what Looper is doing, assembled by code.
 
-Off until the system setting ``status_card.enabled`` is ``true`` (no row, or anything other than ``true``, is off).
-While it is off, ``status_card.get`` answers conflict and ``/status`` stays an ordinary message. The snapshot
-itself does not check the switch, so a test can build one either way. A section is ``ok``, ``error`` (its source
-could not be read: the text never says that source is empty) or ``unknown`` (this caller cannot read it). A
-feature that is off leaves its section out, so the ``recent`` receipts section exists only while action receipts are on.
-Manager lanes add separate interactive and background queue counts only while their switch is on.
+On unless the system setting ``status_card.enabled`` has an explicit row other than ``true`` (no row takes the
+built-in default). While it is off, ``status_card.get`` answers conflict and ``/status`` stays an ordinary message.
+The snapshot itself does not check the switch, so a test can build one either way. A section is ``ok``, ``error``
+(its source could not be read: the text never says that source is empty) or ``unknown`` (this caller cannot read
+it). A feature that is off leaves its section out, so the ``recent`` receipts section exists only while action
+receipts are on. Manager lanes add separate interactive and background queue counts only while their switch is on.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 logger = logging.getLogger(__name__)
 
 ENABLED_KEY = "status_card.enabled"
+DEFAULT_ENABLED = True
 FORBIDDEN = "状态只在你本人的私聊和控制台里看。"
 _FAILURE_CHARS = 300
 _LABELS = {"manager": "管家", "tasks": "任务", "schedules": "定时任务", "waiting": "等你", "reminders": "提醒", "recent": "最近"}
@@ -30,7 +31,7 @@ _WAITING = {"gates": "关卡", "confirmations": "确认", "schedules": "失败�
             "reminders": "未确认送达的提醒", "task_manager_refs": "任务管家改了别的分支或标签"}
 _BACKGROUND = {"completion": "收尾", "own": "自己发起"}
 
-_enabled = False
+_enabled = DEFAULT_ENABLED
 
 # A reply marked with this is shown on the live stream and stored in no chat a later session reads.
 EPHEMERAL_CHAT = "ephemeral_chat"
@@ -193,13 +194,14 @@ class StatusSnapshot(TypedDict):
 
 
 def enabled() -> bool:
-    """Whether the card is on. Until ``load`` reads the row, it is off; a failed read stays off."""
+    """Whether the card is on. Before ``load`` runs it keeps the built-in default (on)."""
     return _enabled
 
 
 def apply_stored(value: str | None) -> None:
-    """Apply a stored ``status_card.enabled`` value. Only ``true`` is on."""
-    set_enabled(value == "true")
+    """Apply a stored ``status_card.enabled`` value: no row takes the built-in default, a row is on only when
+    it is ``true``."""
+    set_enabled(DEFAULT_ENABLED if value is None else value == "true")
 
 
 def set_enabled(value: bool) -> None:
@@ -224,13 +226,13 @@ def view() -> dict[str, bool]:
 
 
 async def update(value: bool | None) -> dict[str, bool]:
-    """Persist the operator's choice. Null deletes the row and restores off."""
+    """Persist the operator's choice. Null deletes the row and restores the built-in default (on)."""
     if value is not None and not isinstance(value, bool):
         raise ValueError("enabled must be true, false or null")
     from ..db import system_settings as db_settings
 
     await db_settings.put_settings({ENABLED_KEY: None if value is None else ("true" if value else "false")})
-    set_enabled(False if value is None else value)
+    set_enabled(DEFAULT_ENABLED if value is None else value)
     return view()
 
 

@@ -32,11 +32,11 @@ running user turn; disabled by default, configured only through ``mid_turn_input
 second copy. Turning it on names the enabled bots that have no operator id.
 
 ``delivery.enabled``: whether proactive messages pass the delivery layer (``proactive_delivery``) before they go
-out; off by default (proactive delivery RFC section 2). Operator-only, through ``proactive_delivery.get`` and
+out; on by default (proactive delivery RFC section 2). Operator-only, through ``proactive_delivery.get`` and
 ``proactive_delivery.update``, like the delivery guard.
 
 ``morning_brief.enabled``, ``morning_brief.time`` and ``morning_brief.cutoff``: the weekday morning brief
-(off by default, 09:15 to 12:00 local).
+(on by default, 09:15 to 12:00 local; it sends only to a configured operator direct chat).
 Operator-only, through ``morning_brief.get`` and ``morning_brief.update``. Not part of the chat settings clients see.
 
 ``manager.session_routing.enabled`` and ``manager.sessions.max_resident``: whether the default Manager gives each
@@ -49,7 +49,7 @@ Turn context, timezone and reply language have separate operator-only
 
 Stop, completion turns, research order, metrics, delivery guard, outbound writes, turn context, the delivery
 layer, session routing and the morning brief are kept in memory: ``load`` reads them at startup and updates
-refresh them. Until loaded, the switches are off and the brief's time is 09:15.
+refresh them. Until loaded, each switch keeps its built-in default and the brief's time is 09:15.
 """
 
 from __future__ import annotations
@@ -91,11 +91,11 @@ OUTBOUND_DEFAULTS = dict(send_qps=5, write_qps=15, edit_interval_seconds=1, max_
 # Rate and edit defaults are conservative platform assumptions, to verify (RFC section 7).
 OUTBOUND_FIELDS = ("outbound_enabled", *OUTBOUND_DEFAULTS)
 DELIVERY_ENABLED_KEY = "delivery.enabled"
-DEFAULT_DELIVERY_ENABLED = False
+DEFAULT_DELIVERY_ENABLED = True
 MORNING_BRIEF_ENABLED_KEY = "morning_brief.enabled"
 MORNING_BRIEF_TIME_KEY = "morning_brief.time"
 MORNING_BRIEF_CUTOFF_KEY = "morning_brief.cutoff"
-DEFAULT_MORNING_BRIEF_ENABLED = False
+DEFAULT_MORNING_BRIEF_ENABLED = True
 DEFAULT_MORNING_BRIEF_TIME = "09:15"
 DEFAULT_MORNING_BRIEF_CUTOFF = "12:00"
 _MORNING_BRIEF_TIME = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
@@ -351,6 +351,12 @@ async def update_mid_turn_steer(value: bool | None) -> dict[str, bool]:
     return mid_turn_steer_view()
 
 
+def _stored_flag(stored: Mapping[str, Any], key: str, default: bool) -> bool:
+    """A stored switch: no row takes the default, an explicit row is on only when it is ``true``."""
+    value = stored.get(key)
+    return default if value is None else value == "true"
+
+
 def delivery_enabled() -> bool:
     return _delivery_enabled
 
@@ -366,7 +372,7 @@ def delivery_view() -> dict[str, bool]:
 
 
 async def update_delivery(value: bool | None) -> dict[str, bool]:
-    """Persist the operator's choice; null restores the default, off."""
+    """Persist the operator's choice; null restores the built-in default (on)."""
     if value is not None and not isinstance(value, bool):
         raise ValueError("enabled must be true, false or null")
     await db_settings.put_settings({DELIVERY_ENABLED_KEY: None if value is None else ("true" if value else "false")})
@@ -515,8 +521,8 @@ async def load() -> bool:
                               _stored_shell_sandbox_domains(stored.get(SHELL_SANDBOX_DOMAINS_KEY)))
     set_mid_turn_input_enabled(stored.get(MID_TURN_INPUT_KEY) == "true")
     set_mid_turn_on_demand(stored.get(MID_TURN_ON_DEMAND_KEY) == "true")
-    set_delivery_enabled(stored.get(DELIVERY_ENABLED_KEY) == "true")
-    set_morning_brief_enabled(stored.get(MORNING_BRIEF_ENABLED_KEY) == "true")
+    set_delivery_enabled(_stored_flag(stored, DELIVERY_ENABLED_KEY, DEFAULT_DELIVERY_ENABLED))
+    set_morning_brief_enabled(_stored_flag(stored, MORNING_BRIEF_ENABLED_KEY, DEFAULT_MORNING_BRIEF_ENABLED))
     raw_time = stored.get(MORNING_BRIEF_TIME_KEY)
     set_morning_brief_time(raw_time if isinstance(raw_time, str) and _MORNING_BRIEF_TIME.fullmatch(raw_time)
                            else DEFAULT_MORNING_BRIEF_TIME)

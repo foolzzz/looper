@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from ..db import connection, intent_rules as rules, intents as db_intents, tasks as db_tasks
 from ..db import intent_rule_execution as ledger
-from . import intent_rules as management, leads_model, projects
+from . import chat_settings, intent_rules as management, leads_model, projects
 from .intent_rule_evaluation import (PreparedCandidate, PreparedMRBatch, RuleDecision, evaluate,
                                      prepare_message_candidates)
 from .intent_rule_verifier import VerifiedFact, VerificationUnavailable, parse_target, verify
@@ -290,11 +290,17 @@ async def claim_and_create(conn, candidate, decision, fresh_facts, versions, *, 
     flags = {row["key"]: row["value"] for row in await conn.fetch(
         "SELECT key,value FROM system_settings WHERE key=ANY($1::text[])",
         ["intents.rules.enabled", "intents.enabled", "delivery.enabled", "user.timezone"])}
+    # delivery.enabled defaults on: a missing row is on, only an explicit other value is off.
+    stored_delivery = flags.get("delivery.enabled")
+    delivery_on = (chat_settings.DEFAULT_DELIVERY_ENABLED if stored_delivery is None
+                   else stored_delivery == "true")
     reason = None
-    for key, code in (("intents.rules.enabled", "switch_off"), ("intents.enabled", "intents_off"), ("delivery.enabled", "delivery_off")):
+    for key, code in (("intents.rules.enabled", "switch_off"), ("intents.enabled", "intents_off")):
         if flags.get(key) != "true" and (not manual or key == "intents.enabled"):
             reason = code
             break
+    if reason is None and not manual and not delivery_on:
+        reason = "delivery_off"
     if not manual and flags.get("intents.rules.enabled") != "true":
         raise _AdmissionPaused
     if config["generation"] != work["generation"] or versions.get("timezone") != flags.get("user.timezone"):

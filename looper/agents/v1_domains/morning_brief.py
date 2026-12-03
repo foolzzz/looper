@@ -16,7 +16,8 @@ OPERATIONS = (
     Operation("morning_brief.get", "POST", "/api/v1/morning_brief/get",
               "Read the morning brief: whether it is on, its local send time and catch-up cutoff.",
               "Read the morning brief: whether it is on, its local send time and catch-up cutoff. "
-              "It is off by default, with send time 09:15 and cutoff 12:00. cutoff_source is stored or derived. "
+              "It is on by default (an install without an operator direct chat stays quiet), with send time 09:15 "
+              "and cutoff 12:00. cutoff_source is stored or derived. "
               'An end-of-day cutoff is {"kind":"end_of_day"}, meaning local 24:00, exclusive.',
               _object({}, closed=True), VIEW, operator_only=True,
               level=ActionLevel.INSIDE),  # Reads Looper's own morning-brief setting.
@@ -25,7 +26,8 @@ OPERATIONS = (
               "Turn the morning brief on or off, or set its local send time and catch-up cutoff. "
               "Cutoff must be later than send time. Null cutoff derives noon for sends before noon, otherwise "
               "send time plus three hours, capped at local 24:00 (exclusive), read back as "
-              '{"kind":"end_of_day"}. Other null fields restore defaults. Off sends nothing.',
+              '{"kind":"end_of_day"}. Other null fields restore defaults. Off sends nothing; on, a brief goes '
+              "only to a configured operator direct chat.",
               _object({"enabled": {"type": ["boolean", "null"]}, "time": _TIME, "cutoff": _TIME}, required=[], closed=True), VIEW,
               risk="high", confirms=True, operator_only=True,
               level=ActionLevel.INSIDE),  # Stores only Looper's own morning-brief setting; sends nothing.

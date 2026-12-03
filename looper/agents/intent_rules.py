@@ -91,9 +91,10 @@ async def _catalog(conn: Any, *, lock: bool = False) -> dict:
 
 def _flags(catalog: dict) -> dict[str, bool]:
     values = {row["key"]: row["value"] for row in catalog["dependencies"]}
+    delivery = values.get(chat_settings.DELIVERY_ENABLED_KEY)
     return {"enabled": values.get(leads_model.INTENTS_RULES_ENABLED_KEY) == "true",
             "intents_enabled": values.get(leads_model.INTENTS_ENABLED_KEY) == "true",
-            "delivery_enabled": values.get(chat_settings.DELIVERY_ENABLED_KEY) == "true"}
+            "delivery_enabled": chat_settings.DEFAULT_DELIVERY_ENABLED if delivery is None else delivery == "true"}
 
 
 def _preconditions(config: dict, catalog: dict, executor_available: bool) -> list[dict]:

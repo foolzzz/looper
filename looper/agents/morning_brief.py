@@ -25,9 +25,10 @@ only while ``delivery.enabled`` is on, under the same key as the post, and the c
 that row. A later try replaces a rejected receipt on that row. One already recorded as sent or unknown keeps
 its outcome, sent time and external id.
 
-``morning_brief.enabled`` is off by default. While it is off a tick reads the in-memory switch and stops. One
-row of ``morning_briefs`` per local date and direct chat makes a restart and a second server send it at most
-once; a send that stopped in the middle is ``uncertain`` and is not sent again.
+``morning_brief.enabled`` is on by default; an explicit stored off reads the in-memory switch and stops a tick
+before it opens the database. Without a configured operator direct chat the tick only records a skip row, sends
+and decides nothing. One row of ``morning_briefs`` per local date and direct chat makes a restart and a second
+server send it at most once; a send that stopped in the middle is ``uncertain`` and is not sent again.
 """
 
 from __future__ import annotations

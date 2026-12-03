@@ -1,9 +1,9 @@
 """What needs the operator ("needs you"): one read-only summary, gathered by code from what Looper already keeps.
 It calls no model and stores nothing.
 
-Off until the system setting ``attention.enabled`` is ``true`` (no row is off). While it is off, ``attention.summary``
-(``POST /api/v1/attention/summary``) answers ``conflict``, the dashboard shows no page for it, and ``/todo`` is an
-ordinary message: no prompt, tool list or command line changes either way.
+On unless the system setting ``attention.enabled`` has an explicit row other than ``true``. While it is off,
+``attention.summary`` (``POST /api/v1/attention/summary``) answers ``conflict``, the dashboard shows no page for it,
+and ``/todo`` is an ordinary message: no prompt, tool list or command line changes either way.
 
 The sections, in this order (``KINDS``):
 
@@ -55,6 +55,7 @@ from .log_redaction import redact_diagnostic
 logger = logging.getLogger(__name__)
 
 ENABLED_KEY = "attention.enabled"
+DEFAULT_ENABLED = True
 KINDS = ("gates", "confirmations", "schedules", "logins", "intents", "ledger", "deliveries", "cost", "failure_holds", "reminders", "vault_commits", "task_manager_refs")
 SHOWN = 20
 DELIVERY_WINDOW = timedelta(hours=72)
@@ -79,12 +80,13 @@ _catchup_checks: CatchupChecks | None = None
 
 
 async def enabled() -> bool:
-    """Whether the summary is on (``attention.enabled`` is ``true``)."""
-    return (await db_settings.get_settings([ENABLED_KEY])).get(ENABLED_KEY) == "true"
+    """Whether the summary is on: no row takes ``DEFAULT_ENABLED``, a row is on only when it is ``true``."""
+    value = (await db_settings.get_settings([ENABLED_KEY])).get(ENABLED_KEY)
+    return DEFAULT_ENABLED if value is None else value == "true"
 
 
 async def update(value: bool | None) -> dict[str, bool]:
-    """Persist the operator's choice; null removes the row and restores off."""
+    """Persist the operator's choice; null removes the row and restores the built-in default (on)."""
     if value is not None and not isinstance(value, bool):
         raise ValueError("enabled must be true, false or null")
     await db_settings.put_settings({ENABLED_KEY: None if value is None else str(value).lower()})
