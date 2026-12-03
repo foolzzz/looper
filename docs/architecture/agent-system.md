@@ -712,7 +712,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   permission mode at a launch or resume). A mismatch, an unanswered request, a launch that cannot be built or a
   machine that cannot run the sandbox refuses the turn: the process is killed, the message is not written, the reply
   names the failed check and a typed reason (`manager_shell_sandbox.RefusalReason`: `sandbox_unavailable`,
-  `launch_not_built`, `settings_mismatch`, `readback_unanswered`, `runtime_unsupported`, `work_dir_not_isolated`), the turn's record and the chat's status line start
+  `launch_not_built`, `settings_mismatch`, `readback_unanswered`, `runtime_unsupported`, `work_dir_not_isolated`, `vault_setting_unreadable`), the turn's record and the chat's status line start
   with `shell_sandbox/<reason>`, and the log has the detail. There is no unsandboxed fallback. A change takes effect from the next message; turns the CLI starts on its
   own between messages run in the process as it was started. Verified on macOS only, by the opt-in
   `tests/test_manager_shell_sandbox_probe.py`. The sandbox covers Bash and its children: file tools are held by the
@@ -4292,6 +4292,18 @@ The tools are Looper's MCP tools, the same on every runtime.
     the root, so they read the same as on the `files` backend. A root deeper
     than one folder fetches 30 hits and keeps those inside, so a rare match
     can be missed;
+  - `obs_srv_admin_url` (optional; same checks as `obs_srv_url`): the server's
+    admin address. Looper never calls it; the Manager's shell sandbox denies it
+    like `obs_srv_url`. When it is empty, only `obs_srv_url` is denied: the admin
+    port is not guessed. A save that leaves the field out keeps the stored
+    address (like the token); naming it as null or empty clears it.
+
+  With the obs-srv backend the Manager's shell sandbox also denies the vault
+  client's key directory, the configured token file for reading (real path and
+  as written), and the homes of the other agent CLIs that can hold an inline
+  key in an MCP configuration. The addresses and the token file come from the
+  raw stored setting; when it cannot be read the turn is refused with
+  `vault_setting_unreadable` and no shell starts.
 
   To get a key: `obs-cli admin key add --user looper --name looper --vault
   default` prints the token once; paste it into the dashboard's token field.
