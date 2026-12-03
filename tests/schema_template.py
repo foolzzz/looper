@@ -173,10 +173,10 @@ async def _script(conn: Any, schema: str) -> str:
         parts = [_q(col["attname"]), col["type"]]
         if col["collation"]:
             parts.append(f"COLLATE {col['collation']}")
-        if col["attidentity"]:
+        if col["attidentity"] in ("a", "d"):  # "char" columns: a NUL means none, and a NUL string is truthy
             parts.append(f"GENERATED {'ALWAYS' if col['attidentity'] == 'a' else 'BY DEFAULT'} AS IDENTITY")
             identity.add(col["tbl"])
-        elif col["attgenerated"]:
+        elif col["attgenerated"] == "s":
             parts.append(f"GENERATED ALWAYS AS ({col['expr']}) STORED")
             generated.setdefault(col["tbl"], set()).add(col["attname"])
         elif col["expr"] is not None:
