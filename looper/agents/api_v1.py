@@ -587,7 +587,8 @@ def _document(ops: Sequence[Operation]) -> dict[str, Any]:
                     "code": {"$ref": "#/components/schemas/ErrorCode"}, "message": _STR, "field": _STR,
                     "details": _object({"manager_id": _STR, "state": _STR, "phase": _NULL_STR,
                                         "method": _NULL_STR, "current_version": _INT, "requested_runtime": _STR,
-                                        "supported": _STR}, [], closed=True)}, ["code", "message"])}),
+                                        "supported": _STR, "reason": _STR, "reasons": _array(_STR),
+                                        "affected_uses": _array(_STR)}, [], closed=True)}, ["code", "message"])}),
                 "OpOk": _object({"status": {"const": "ok"}, "result": _OBJ, "notes": _array(_STR)},
                                 ["status", "result"]),
                 "OpNeedsConfirmation": _object({
