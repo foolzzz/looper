@@ -41,10 +41,15 @@ LLMREC_LIMIT = _object({"value": {"type": "number"}, "built_in": {"type": "numbe
                         "source": {"type": "string", "enum": ["setting", "built-in"]}}, closed=True)
 LLMREC_LIMITS = _object({name: LLMREC_LIMIT for name in ("retention_days", "max_total_mb")}, closed=True)
 
-_COMPACT_VAULT = _object({name: schema for name, schema in VAULT_SETTINGS["properties"].items()
-                          if name not in ("git", "manager_read", "profile_source", "worktree_root", "backend",
-                                      "obs_srv_url", "token_configured", "obs_srv_token_file",
-                                      "obs_srv_vault")}, closed=True)
+# Files keeps path. obs-srv has no path and no token fields: backend and URL instead.
+_COMPACT_VAULT_FILES = _object({
+    "configured": _BOOL, "path": _NULL_STR, "writable": _array(_STR), "rules_file": _NULL_STR, "problem": _NULL_STR,
+}, closed=True)
+_COMPACT_VAULT_OBS_SRV = _object({
+    "configured": _BOOL, "backend": {"type": "string", "enum": ["obs-srv"]}, "obs_srv_url": _NULL_STR,
+    "writable": _array(_STR), "rules_file": _NULL_STR, "problem": _NULL_STR,
+}, closed=True)
+_COMPACT_VAULT = {"oneOf": [_COMPACT_VAULT_FILES, _COMPACT_VAULT_OBS_SRV]}
 _COMPACT_GATEWAY = _object({name: GATEWAY_SETTINGS["properties"][name] for name in
                            ("enabled", "port", "aliases")}, closed=True)
 RESULTS = {

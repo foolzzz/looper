@@ -23,6 +23,7 @@ export function VaultSettingsSection() {
   const [rulesFile, setRulesFile] = useState("");
   const [profileSource, setProfileSource] = useState("关于我.md");
   const [saving, setSaving] = useState(false);
+  const [probing, setProbing] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
 
@@ -54,6 +55,22 @@ export function VaultSettingsSection() {
     const timer = setTimeout(() => setSaved(false), 2000);
     return () => clearTimeout(timer);
   }, [saved]);
+
+  const testConnection = async () => {
+    // TODO(obs-srv-save-probe): run the same probe the save path uses, then show
+    // reachable, token_ok, root_ok and the error text. Until that probe is part
+    // of this tree, reload the existing settings view. Never send or log the token.
+    setProbing(true);
+    setError("");
+    try {
+      const value = await fetchVaultSettings();
+      setSettings((current) => current ? { ...current, probe: value.probe ?? null } : value);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setProbing(false);
+    }
+  };
 
   const save = async (body: Parameters<typeof updateVaultSettings>[0]) => {
     setSaving(true);
@@ -166,6 +183,8 @@ export function VaultSettingsSection() {
                 The vault to use when the key is bound to several. Optional for a key bound to one.
               </p>
             </div>
+            <ObsSrvProbe id={id} settings={settings} token={token} probing={probing} disabled={saving || probing}
+                         onTest={() => void testConnection()} />
           </>)}
           <div className="space-y-1.5">
             <label htmlFor={`${id}-writable`} className="text-xs font-medium text-muted-foreground">Writable folders</label>
@@ -203,6 +222,47 @@ export function VaultSettingsSection() {
       {settings && !loadError && <ResidentProfileSwitch />}
     </Card>
   );
+}
+
+function probeWord(value: boolean | null | undefined): string {
+  if (value === true) return "yes";
+  if (value === false) return "no";
+  return "unknown";
+}
+
+/** Drop a token the operator just typed. The stored token is not in the page. */
+function redactToken(text: string, token: string): string {
+  const secret = token.trim();
+  if (!secret || !text.includes(secret)) return text;
+  const cleaned = text.split(secret).join("").replace(/\s+/g, " ").trim();
+  return cleaned || "The connection check failed.";
+}
+
+function ObsSrvProbe({ id, settings, token, probing, disabled, onTest }: {
+  id: string;
+  settings: VaultSettings;
+  token: string;
+  probing: boolean;
+  disabled: boolean;
+  onTest: () => void;
+}) {
+  const probe = settings.probe;
+  const probeError = redactToken(probe?.error ?? "", token);
+  return <div className="space-y-1.5">
+    <p id={`${id}-probe`} className="text-xs font-medium text-muted-foreground">Last connection check</p>
+    <ul aria-labelledby={`${id}-probe`} className="space-y-0.5 text-xs text-muted-foreground">
+      <li>Reachable: {probeWord(probe?.reachable)}</li>
+      <li>Token ok: {probeWord(probe?.token_ok)}</li>
+      <li>Root ok: {probeWord(probe?.root_ok)}</li>
+    </ul>
+    <p role={probeError ? "alert" : "status"}
+       className={probeError ? "break-words text-sm text-destructive" : "text-xs text-muted-foreground"}>
+      {probeError || (probe ? "No error." : "Not tested yet.")}
+    </p>
+    <Button type="button" variant="outline" disabled={disabled} onClick={onTest}>
+      {probing ? "Testing…" : "Test connection"}
+    </Button>
+  </div>;
 }
 
 function ResidentProfileSwitch() {

@@ -758,6 +758,21 @@ def _effective(view: Mapping[str, Any]) -> dict[str, Any]:
     return effective
 
 
+# A files vault keeps the path the Manager already sees. obs-srv has no path: show the backend and URL, never the token.
+_MANAGER_VAULT_KEYS = ("configured", "path", "writable", "rules_file", "problem")
+_MANAGER_OBS_SRV_KEYS = ("configured", "backend", "obs_srv_url", "writable", "rules_file", "problem")
+_MANAGER_VAULT_HIDDEN = ("obs_srv_token", "token", "token_configured", "obs_srv_token_file")
+
+
+def _knowledge_vault_for_manager(view: Mapping[str, Any]) -> dict[str, Any]:
+    """The vault slice of the Manager's settings view. obs-srv replaces ``path: null`` with the backend and URL."""
+    keys = _MANAGER_OBS_SRV_KEYS if view.get("backend") == vault.OBS_SRV else _MANAGER_VAULT_KEYS
+    shown = {key: view[key] for key in keys if key in view}
+    for name in _MANAGER_VAULT_HIDDEN:
+        shown.pop(name, None)
+    return shown
+
+
 async def _view(call: Call) -> dict[str, Any]:
     from ..v1_domains import gateway
 
@@ -777,8 +792,7 @@ async def _view(call: Call) -> dict[str, Any]:
                 "roles": {role: {"set": _layer_set(entry["values"], profiles),
                                  "effective": _effective(entry["effective"]), "timeout_seconds": timeouts.get(role)}
                           for role, entry in view["roles"].items() if role in _TOOL_ROLES},
-                "knowledge_vault": {key: vault_view[key] for key in
-                                    ("configured", "path", "writable", "rules_file", "problem")}}
+                "knowledge_vault": _knowledge_vault_for_manager(vault_view)}
         if call.arguments.get("role") == AgentType.MANAGER.value and (session := await _manager_session(profiles, call.manager_id)):
             answer["manager_session"] = session
         from ..failures import FailureTyping, typing_mode

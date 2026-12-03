@@ -5301,6 +5301,19 @@ export interface VaultSettings {
   token_configured?: boolean;
   obs_srv_token_file?: string | null;
   obs_srv_vault?: string | null;
+  /**
+   * Last obs-srv connection check. Absent until a probe has been stored.
+   * The token is never included.
+   */
+  probe?: VaultProbe | null;
+}
+
+/** Reachable, token accepted, root present, and the error text. No token. */
+export interface VaultProbe {
+  reachable: boolean | null;
+  token_ok: boolean | null;
+  root_ok: boolean | null;
+  error: string | null;
 }
 
 export async function fetchVaultSettings(): Promise<VaultSettings> {

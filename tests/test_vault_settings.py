@@ -275,6 +275,34 @@ def test_the_vault_action_preserves_dashboard_validation_errors(monkeypatch: pyt
     assert caught.value.code is ErrorCode.INVALID and "bad vault" in str(caught.value)
 
 
+def test_the_manager_view_shows_obs_srv_backend_and_url_without_a_path_or_token(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents import api_v1
+    from looper.agents.v1_domains import gateway
+    from looper.agents.v1_domains.settings_pages import _COMPACT_VAULT_OBS_SRV
+
+    token = "obs-srv-token-value"
+    vault_view = {**_view(), "configured": True, "backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9",
+                  "token_configured": True, "obs_srv_token_file": "/tmp/token", "obs_srv_vault": "work",
+                  "path": None, "obs_srv_token": token}
+    monkeypatch.setattr(gateway, "settings", AsyncMock(return_value={"enabled": False, "port": None, "aliases": []}))
+    monkeypatch.setattr(settings.db_profiles, "list_profiles", AsyncMock(return_value=[]))
+    monkeypatch.setattr(settings.db_roles, "list_configs", AsyncMock(return_value=[]))
+    monkeypatch.setattr(settings, "_read", AsyncMock(return_value={"system": {"values": {}}, "roles": {}}))
+    monkeypatch.setattr(settings.scheduler_settings, "settings_view", AsyncMock(return_value={}))
+    monkeypatch.setattr(settings.llmrec_settings, "settings_view", AsyncMock(return_value={}))
+    monkeypatch.setattr(vault, "settings_view", AsyncMock(return_value=vault_view))
+    call = Call({"action": "view"}, Turn("web", "A"), SimpleNamespace(runtime_root=None))
+    shown = asyncio.run(settings._settings(call))["knowledge_vault"]
+    assert shown == {"configured": True, "backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9",
+                     "writable": [], "rules_file": None, "problem": None}
+    assert "path" not in shown and token not in json.dumps(shown)
+    assert "token_configured" not in shown and "obs_srv_token_file" not in shown
+    api_v1.validate_arguments(_COMPACT_VAULT_OBS_SRV, shown)
+    with pytest.raises(OpError):
+        api_v1.validate_arguments(_COMPACT_VAULT_OBS_SRV, {**shown, "obs_srv_token": token})
+
+
 def test_the_global_settings_view_includes_the_vault_without_git(monkeypatch: pytest.MonkeyPatch) -> None:
     from looper.agents.v1_domains import gateway
 
