@@ -460,7 +460,7 @@ def _set_json(database_url: str, key: str, value: str) -> None:
 @contextmanager
 def running_server(*, database_url: str, runtime_root: Path, bin_dir: Path, log_path: Path,
                    home: Path | None = None, notes_root: Path | None = None,
-                   projects_root: Path | None = None,
+                   projects_root: Path | None = None, manager_work_dir: Path | None = None,
                    gh_diffs: dict[str, str] | None = None, gh_views: dict[str, dict[str, Any]] | None = None,
                    startup_timeout: float = 90.0, env: dict[str, str] | None = None,
                    pi_runtime: str = "cli", dsh_runtime: str = "cli",
@@ -482,6 +482,7 @@ def running_server(*, database_url: str, runtime_root: Path, bin_dir: Path, log_
                                database_url=database_url, host="127.0.0.1", port=port,
                                operator_notes_root=str(notes_root) if notes_root else "",
                                projects_root=str(projects_root) if projects_root is not None else "",
+                               manager_work_dir=str(manager_work_dir) if manager_work_dir is not None else "",
                                pi_runtime=pi_runtime, dsh_runtime=dsh_runtime,
                                keeper_mode=ops_config.KeeperMode(keeper_mode))
     ops_config.write_private(ops.path, ops_config.render(ops))

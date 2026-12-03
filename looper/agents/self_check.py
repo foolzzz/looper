@@ -72,6 +72,7 @@ DATABASE_FIX = (
 LARK_CLI_FIX = "install lark-cli and sign in, or turn the Lark channel off on the Settings page"
 CODEX_LOGIN_FIX = "run `codex login` and sign in with ChatGPT, or give the Agent Profiles an API key provider"
 CURSOR_LOGIN_FIX = "run `cursor-agent login` on this machine"
+CURSOR_MCP_FIX = "remove the servers from ~/.cursor/mcp.json, or give the Agent Profiles another runtime"
 GROK_LOGIN_FIX = "run `grok login` on this machine, or give the Agent Profiles another runtime"
 GIT_FIX = "install git 2.40 or later: https://git-scm.com/downloads"
 STEP_WORKTREES_FIX = ("put the project's default directory on a branch of a git checkout with nothing in progress, "
@@ -339,8 +340,10 @@ async def grok_login_check() -> Check:
     return await asyncio.to_thread(check_grok_login, profiles, problem, grok_login.cached_probe)
 
 
-def check_cursor_login(profiles: int | None, probe: Callable[[], cursor_login.LoginStatus | None]) -> Check:
-    """Check Cursor's existing login only when an Agent Profile uses it."""
+def check_cursor_login(profiles: int | None, probe: Callable[[], cursor_login.LoginStatus | None],
+                       refusal: str | None = None) -> Check:
+    """Check Cursor's existing login only when an Agent Profile uses it. ``refusal``: why Cursor Agent cannot start
+    on this system whatever the login (``cursor_login.user_mcp_refusal``)."""
     from .runtimes.cursor_login import LoginState
 
     if profiles is None:
@@ -348,6 +351,8 @@ def check_cursor_login(profiles: int | None, probe: Callable[[], cursor_login.Lo
                      "not checked: the Agent Profiles are stored in PostgreSQL, which is unreachable")
     if not profiles:
         return Check("cursor_login", "Cursor login", SKIP, "not checked: no Agent Profile uses the Cursor login")
+    if refusal is not None:
+        return Check("cursor_login", "Cursor login", FAIL, f"Cursor Agent unavailable: {refusal}", CURSOR_MCP_FIX)
     status = probe()
     if status is None:
         return Check("cursor_login", "Cursor login", PENDING, "checking")
@@ -369,7 +374,7 @@ async def cursor_login_check() -> Check:
     except Exception:
         logger.warning("cannot read whether an Agent Profile uses the Cursor login", exc_info=True)
         profiles = None
-    return check_cursor_login(profiles, cursor_login.cached_status)
+    return check_cursor_login(profiles, cursor_login.cached_status, cursor_login.user_mcp_refusal())
 
 
 async def _ttadk_runtime_rows(*, pool: Any = None) -> list[dict[str, Any]]:
@@ -894,7 +899,8 @@ async def run_checks(ops: OpsConfig, *, claude_bin: str = "claude", command: boo
     codex = await asyncio.to_thread(check_codex_login, facts.codex_login_profiles, facts.codex_login_problem,
                                     probe_login)
     grok = check_grok_login(facts.grok_login_profiles, facts.grok_login_problem, grok_login.probe_login)
-    cursor = await asyncio.to_thread(check_cursor_login, facts.cursor_login_profiles, cursor_login.probe_login)
+    cursor = await asyncio.to_thread(check_cursor_login, facts.cursor_login_profiles, cursor_login.probe_login,
+                                    cursor_login.user_mcp_refusal())
     coco = await asyncio.to_thread(check_coco_login, facts.coco_login_profiles, facts.coco_login_problem,
                                    coco_login.probe_login)
     pg_dump, _ = await asyncio.to_thread(check_pg_dump, facts.server_version_num, facts.schema_change_pending, ops)
