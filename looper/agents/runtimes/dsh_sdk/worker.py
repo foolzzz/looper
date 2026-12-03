@@ -246,12 +246,23 @@ class SdkRun:
             self._remove_directory()  # a refusal after the patch was written leaves nothing behind
             code = getattr(exc, "code", None)
             raise RuntimeUnsupported(f"{TYPED_REFUSAL}: plugin_launch_refused: "
-                                     f"{code + ': ' if code else ''}{exc}") from None
+                                     f"{code + ': ' if code else ''}{self._without_root(exc)}") from None
         except (dsh_plugins.PluginError, OSError) as exc:
             self._remove_directory()
-            raise RuntimeUnsupported(f"{TYPED_REFUSAL}: plugin_launch_refused: {exc}") from None
+            raise RuntimeUnsupported(f"{TYPED_REFUSAL}: plugin_launch_refused: {self._without_root(exc)}") from None
+        except Exception as exc:  # e.g. a profile-creation timeout: typed too, and nothing is left behind
+            self._remove_directory()
+            raise RuntimeUnsupported(f"{TYPED_REFUSAL}: plugin_launch_refused: "
+                                     f"{type(exc).__name__}") from None
         self._composition = plan.composition
         self.launch_record = {"dsh_plugin_launch": dict(plan.manifest)}
+
+    def _without_root(self, exc: BaseException) -> str:
+        """The refusal's text for a step record: the runtime root's absolute path is not part of it."""
+        text = str(exc)
+        for root in {str(self._manager.runtime_root), str(self._manager.runtime_root.resolve())}:
+            text = text.replace(root, "<runtime>")
+        return text
 
     async def launch(self) -> None:
         await self._refuse_budget_caps()

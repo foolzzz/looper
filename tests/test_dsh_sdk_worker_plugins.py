@@ -243,3 +243,100 @@ class TestTheEntryAndDefaults:
         with pytest.raises(RuntimeUnsupported, match="sdk_worker_refused: agent_room"):
             s.run(launch, tools=object())
         no_process_started(s)
+
+
+class ReplacedProfile(FakeEngine):
+    """An engine whose profile creation fails or changes the store after the patch was written."""
+
+    def __init__(self, action) -> None:
+        super().__init__()
+        self.action = action
+
+    def init_profile(self, dsh_home, profile):
+        self.action()
+        return super().init_profile(dsh_home, profile)
+
+
+@pytest.mark.usefixtures("pnpm_stub", "switch")
+class TestRoundTwo:
+    def _guard(self, handle):
+        return next(item for row in handle._composition.patch for item in row.get("insert", [])
+                    if item["id"] == "looper-dsh-guard")
+
+    @pytest.mark.parametrize("limit", [1, 7, 50])
+    def test_the_plugin_path_carries_the_same_request_cap_as_the_plain_path(self, setup, tmp_path, limit):
+        """Mutation: composing the plugin path with ``max_requests=None`` leaves the guard without a cap."""
+        s = setup("worker", "--tools", PLUGIN_TOOLS, "--call", "synthetic_ro")
+        launch = with_plugins(s, ref(registered(s, tmp_path)))
+        handle = s.run(launch, max_turns=limit)
+        asyncio.run(handle.launch())
+        try:
+            assert self._guard(handle)["config"]["maxRequests"] == limit
+            plain = s.run(max_turns=limit)
+            assert self._guard(plain)["config"]["maxRequests"] == limit
+        finally:
+            asyncio.run(handle.end())
+
+    def test_a_refusal_after_the_patch_was_written_leaves_no_session_directory(self, setup, tmp_path):
+        """The store changes while the profile is made, so the last verification refuses after the patch exists.
+        Mutation: replacing the directory removal in the refusal branch with ``pass`` turns this red."""
+        s = setup("worker", "--tools", PLUGIN_TOOLS, "--call", "synthetic_ro")
+        version = registered(s, tmp_path)
+        store = s.manager.runtime_root / "dsh-plugins" / "store" / version.fingerprint
+        seen: list[bool] = []
+
+        def tamper():
+            seen.append(any(s.manager.session_dir.rglob("looper.json")))
+            target = next(p for p in sorted(store.rglob("index.js")) if "node_modules" not in p.parts)
+            _unseal(store)
+            target.write_text(target.read_text() + " ")
+
+        launch = with_plugins(s, ref(version))
+        s.runtime.plugin_engine = lambda: ReplacedProfile(tamper)
+
+        async def main():
+            with pytest.raises(RuntimeUnsupported, match="plugin_launch_refused"):
+                await s.run(launch).launch()
+
+        asyncio.run(main())
+        assert seen == [True]  # the patch was on disk when the refusal came
+        no_process_started(s)
+
+    def test_an_untyped_profile_failure_is_a_typed_refusal_and_cleans_up(self, setup, tmp_path):
+        """Mutation: catching only ``PluginError``/``OSError`` lets the timeout escape untyped."""
+        import subprocess
+
+        s = setup("worker", "--tools", PLUGIN_TOOLS, "--call", "synthetic_ro")
+        launch = with_plugins(s, ref(registered(s, tmp_path)))
+
+        def timeout():
+            raise subprocess.TimeoutExpired(["dsh", str(s.manager.runtime_root)], 60)
+
+        s.runtime.plugin_engine = lambda: ReplacedProfile(timeout)
+
+        async def main():
+            with pytest.raises(RuntimeUnsupported, match="sdk_worker_refused: plugin_launch_refused") as info:
+                await s.run(launch).launch()
+            return str(info.value)
+
+        text = asyncio.run(main())
+        assert str(s.manager.runtime_root) not in text
+        no_process_started(s)
+
+    def test_a_refusal_text_never_carries_the_runtime_roots_path(self, setup, tmp_path):
+        s = setup("worker", "--tools", PLUGIN_TOOLS, "--call", "synthetic_ro")
+        launch = with_plugins(s, ref(registered(s, tmp_path)))
+
+        def missing():
+            raise OSError(2, "No such file", str(s.manager.runtime_root / "dsh-plugins" / "x"))
+
+        s.runtime.plugin_engine = lambda: ReplacedProfile(missing)
+
+        async def main():
+            with pytest.raises(RuntimeUnsupported, match="plugin_launch_refused") as info:
+                await s.run(launch).launch()
+            return str(info.value)
+
+        text = asyncio.run(main())
+        assert str(s.manager.runtime_root) not in text and str(tmp_path) not in text
+        no_process_started(s)
