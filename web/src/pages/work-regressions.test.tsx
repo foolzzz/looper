@@ -19,11 +19,6 @@ function Harness({ initial = "" }: { initial?: string }) {
   return <WorkPage sub={sub} onNavigate={setSub} />;
 }
 async function show(initial = "") { await act(async () => { root.render(<Harness initial={initial} />); }); await settle(); }
-async function click(name: string) {
-  const el = [...host.querySelectorAll("button")].find(el => el.textContent?.includes(name))!;
-  expect(el).toBeTruthy();
-  await act(async () => { el.click(); }); await settle();
-}
 async function remount(initial = "") { act(() => root.unmount()); root = createRoot(host); await show(initial); }
 beforeEach(() => {
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
@@ -48,15 +43,14 @@ beforeEach(() => {
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-it("reaches the eleventh scheduled run through the server cursor", async () => {
-  await show(); await click("Nightly");
+it("links scheduled work to the schedules page instead of listing its runs", async () => {
+  await show();
   const schedules = host.querySelector('[aria-label="定时任务"]')!;
-  const more = [...schedules.querySelectorAll("button")].find(el => el.textContent === "加载更多")!;
-  expect(more).toBeTruthy(); await act(async () => { more.click(); }); await settle();
-  expect(schedules.querySelector('a[href="#work/task/run-11"]')).not.toBeNull();
-  expect(calls.find(call => call.path.includes("tasks/page") && call.body.before === "older")?.body).toEqual({ schedule_id: "s", limit: 10, before: "older" });
-  await remount();
-  expect(host.querySelector('[aria-label="定时任务"] a[href="#work/task/run-11"]')).not.toBeNull();
+  const entry = schedules.querySelector("[data-schedules-entry]") as HTMLAnchorElement;
+  expect(entry.getAttribute("href")).toBe("#schedules");
+  expect(entry.textContent).toContain("定时任务");
+  expect(schedules.querySelector('a[href="#work/task/run-11"]')).toBeNull();
+  expect(calls.some(call => call.path.includes("tasks/page"))).toBe(false);
 });
 
 it("reads deep-linked and reloaded tasks independently with the latest watermark", async () => {
@@ -80,9 +74,9 @@ it("distinguishes selected task loading, missing and error states without markin
   expect(calls.some(c => c.path.includes("mark_seen"))).toBe(false);
 });
 
-it("rebuilds loaded pages and expanded schedule runs before restoring delayed content", async () => {
-  await show(); await click("Nightly"); await click("已结束");
-  const ended = host.querySelector('[aria-label="已结束"]')!;
+it("rebuilds loaded ended pages before restoring a delayed list", async () => {
+  await show();
+  const ended = host.querySelector('[aria-label="最近完成"]')!;
   await act(async () => { [...ended.querySelectorAll("button")].find(el => el.textContent === "加载更多")!.click(); }); await settle();
   const list = host.querySelector('[aria-label="工作台任务"]') as HTMLElement;
   list.scrollTop = 600; await act(async () => { list.dispatchEvent(new Event("scroll")); });
@@ -91,8 +85,9 @@ it("rebuilds loaded pages and expanded schedule runs before restoring delayed co
   expect(reloaded.scrollTop).toBe(0);
   expect(sessionStorage.getItem("looper.work.scroll")).toBe("600");
   held = false; await act(async () => { releases.splice(0).forEach(resolve => resolve()); }); await settle();
-  expect(host.querySelector('[aria-label="已结束"] a[href="#work/task/later"]')).not.toBeNull();
-  expect(host.querySelector('[aria-label="定时任务"] a[href="#work/task/run-9"]')).not.toBeNull();
+  expect(host.querySelector('[aria-label="最近完成"] a[href="#work/task/later"]')).not.toBeNull();
+  expect(host.querySelector('[aria-label="定时任务"] a[href="#work/task/run-9"]')).toBeNull();
+  expect(host.querySelector("[data-schedules-entry]")?.getAttribute("href")).toBe("#schedules");
   expect(reloaded.scrollTop).toBe(600);
 });
 
@@ -122,8 +117,11 @@ it("waits for a hidden narrow-screen list to have layout before restoring", asyn
   const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(0);
   let resized!: () => void;
   vi.stubGlobal("ResizeObserver", class {
-    constructor(callback: () => void) { resized = callback; }
-    observe() {}
+    callback: () => void;
+    constructor(callback: () => void) { this.callback = callback; }
+    observe(target: Element) {
+      if (target instanceof HTMLElement && target.getAttribute("aria-label") === "工作台任务") resized = this.callback;
+    }
     disconnect() {}
   });
   sessionStorage.setItem("looper.work.scroll", "600");
