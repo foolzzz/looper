@@ -100,8 +100,8 @@ async def _digest(pool: Any, key: str, day: date, *, channel: str = "channel-lar
 
 async def _schedule(pool: Any, schedule_id: str, name: str, project_id: str, failures: int) -> None:
     await pool.execute(
-        "INSERT INTO schedules (id, project_id, name, cron, timezone, requirement, consecutive_failures) "
-        "VALUES ($1, $2, $3, '0 9 * * *', 'UTC', 'Check it', $4)",
+        "INSERT INTO schedules (id, project_id, name, cron, timezone, requirement, enabled, consecutive_failures) "
+        "VALUES ($1, $2, $3, '0 9 * * *', 'UTC', 'Check it', true, $4)",
         schedule_id, project_id, name, failures)
 
 
