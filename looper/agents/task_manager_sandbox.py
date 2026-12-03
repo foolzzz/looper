@@ -255,6 +255,14 @@ def read_deny_entries(environment: Mapping[str, str], runtime_root: Path,
     logins.append(home / ".copilot")
     if (environment.get("COPILOT_HOME") or "").strip():
         logins.append(Path(environment["COPILOT_HOME"]).expanduser())
+    # Other agent CLIs that can hold MCP servers keep a server's inline bearer key in their own configuration: Cursor
+    # (``~/.cursor``), Gemini/Antigravity (``~/.gemini``; ``GEMINI_CLI_HOME`` replaces the home it sits under) and omp
+    # (``~/.omp``; its agent directory can be moved by ``PI_CODING_AGENT_DIR``). The variable names are the CLIs'
+    # documented ones, not checked against an installed CLI here.
+    logins += [home / ".cursor", home / ".gemini", home / ".omp"]
+    for variable, suffix in (("CURSOR_CONFIG_DIR", ""), ("GEMINI_CLI_HOME", ".gemini"), ("PI_CODING_AGENT_DIR", "")):
+        if (environment.get(variable) or "").strip():
+            logins.append(Path(environment[variable]).expanduser() / suffix)
     credentials = (
         home / ".ssh",  # SSH keys
         home / ".aws",  # cloud credentials
@@ -543,17 +551,21 @@ def installation_paths() -> tuple[str, ...]:
 def shell_sandbox(work_dir: Path, *, environments: Sequence[Mapping[str, str]], runtime_root: Path,
                   config_file: Path | None, service: tuple[str, int], allowed_domains: Sequence[str],
                   mcp_rules: Sequence[str], installation: Sequence[str] | None = None,
-                  checkout: str | None = None, vault_url: str | None = None) -> ShellSandbox:
+                  checkout: str | None = None, vault_url: str | None = None,
+                  vault_admin_url: str | None = None, vault_token_file: str | None = None) -> ShellSandbox:
     """The sandbox of a Manager launch in ``work_dir``. ``environments``: the CLI's first, then any other whose home
     or client file must be protected too (the server's). ``service``: the address Looper's server published.
     ``installation`` (default: the running interpreter's environment and Looper package) and ``checkout`` (the
     directory above the package) are what the service loads on its next start. ``vault_url``: the obs-srv address of
-    the knowledge vault, when that is its backend (denied like the service port).
+    the knowledge vault, when that is its backend (denied like the service port); ``vault_admin_url``: its admin
+    address, when the setting names one (denied the same way; none is guessed); ``vault_token_file``: the token file
+    the setting names (denied for reading, as the real path and as written).
     Blocking (resolves paths)."""
     real = os.path.realpath(work_dir)
     read_deny = tuple(dict.fromkeys((
         *(path for environment in environments for path in read_deny_paths(environment, runtime_root, config_file)),
-        *client_deny_paths(environments, work_dir))))
+        *client_deny_paths(environments, work_dir),
+        *((os.path.realpath(vault_token_file), vault_token_file) if vault_token_file else ()))))
     homes = dict.fromkeys(spelling for environment in environments
                           for home in (str(environment.get("HOME") or Path.home()),)
                           for spelling in (home, os.path.realpath(home)))
@@ -596,5 +608,6 @@ def shell_sandbox(work_dir: Path, *, environments: Sequence[Mapping[str, str]], 
         *(f"{tool}({pattern})" for pattern in edit_patterns for tool in ("Edit", "Write")))))
     return ShellSandbox(
         work_dir=real, read_deny=read_deny, write_deny=write_deny,
-        allowed_domains=tuple(allowed_domains), denied_domains=tuple(dict.fromkeys((*service_denied_domains(*service), *vault_denied_domains(vault_url)))),
+        allowed_domains=tuple(allowed_domains), denied_domains=tuple(dict.fromkeys((
+            *service_denied_domains(*service), *vault_denied_domains(vault_url), *vault_denied_domains(vault_admin_url)))),
         allow_rules=tuple(dict.fromkeys((*SHELL_ALLOWED_TOOLS, *sorted(mcp_rules)))), deny_rules=deny_rules)
