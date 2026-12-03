@@ -744,8 +744,7 @@ class ResidentCursor(PerTurnSession):
             self._cwd = cwd
 
     def _split(self, command: list[str]) -> tuple[list[str], str | None, str]:
-        message = ("a resident Cursor Agent command starts with env CURSOR_CONFIG_DIR=<dir> CURSOR_DATA_DIR=<dir> "
-                   "[HOME=<dir>] <program>")
+        message = "a resident Cursor Agent command starts with env CURSOR_CONFIG_DIR=<dir> CURSOR_DATA_DIR=<dir> <program>"
         if len(command) < 4 or command[0] != "env" or not command[1].startswith("CURSOR_CONFIG_DIR=") \
                 or not command[2].startswith("CURSOR_DATA_DIR="):
             raise ValueError(message)
