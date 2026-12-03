@@ -210,10 +210,17 @@ class AgyChannel:
             event["modelUsage"] = {self._model or "agy": tokens}
         if self._denials:
             event["permission_denials"] = self._denials
+        from . import agy_login
+
         if error:
             event["errors"] = [error]
             if self._login_required:
+                # Never a silent failure: the run says why, and the login state (Needs you) hears of it at once.
+                event["errors"] = [f"{agy_login.SIGNED_OUT_NOTICE}: {error}"]
                 event["login_required"] = True
+                agy_login.note_run_signed_out()
+        else:
+            agy_login.note_run_succeeded()
         return event
 
     def _failed(self, response: Mapping[str, Any], method: str) -> str:

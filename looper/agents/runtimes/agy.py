@@ -12,8 +12,9 @@ listing, signature or record changes. Verified against agy 1.5.22 by reading its
   the operator's ``~/.gemini``, which holds the operator's MCP servers (the knowledge vault's among them), rules,
   skills and hooks. Measured: with it the operator's skills, MCP servers and rules do not load. What it does not
   cover is the project's own ``AGENTS.md``, ``.agents/skills`` and ``.agents/hooks.json``: agy loads them from the
-  work directory (the hooks run commands), so a repository that carries hooks is a risk that a later change checks
-  for before the run starts.
+  work directory (the hooks run commands, and nothing switches them off), so ``run_command`` refuses to start a run
+  when the work directory, an added directory or any parent of them up to the repository root holds
+  ``.agents/hooks.json`` or ``.agents/agents`` (``workspace_hooks_refusal``).
 - **Login.** agy keeps its login in the macOS login keychain (a generic password item), found through ``HOME``;
   there is no credential file to link. A run therefore keeps the operator's real ``HOME`` (never a private one),
   and Looper never reads, copies or passes the token. The key variables agy would take instead of that login
@@ -35,7 +36,7 @@ import shutil
 import subprocess
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -64,6 +65,9 @@ CREDENTIAL_VARS = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXA
 ARGV_TAIL = ("--disable-telemetry",)
 RUN_HOME_IDLE_SEC = 24 * 3600
 _PROBE_TIMEOUT_SEC = 15
+# What agy runs or loads from a workspace without being asked, and with no way to switch it off (measured with
+# --sandbox and --disable-slash-commands: both leave workspace hooks running): hook commands and agent definitions.
+WORKSPACE_HOOK_PATHS = (".agents/hooks.json", ".agents/agents")
 _RUN_HOME = re.compile(r"[0-9a-f]{32}")
 _VERSION = re.compile(r"\d+\.\d+\.\d+\S*")
 
@@ -79,6 +83,47 @@ def _base_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     ``CREDENTIAL_VARS``. ``HOME`` stays the operator's (the login lives in its keychain)."""
     own = {*child_env.RUNTIMES, *CREDENTIAL_VARS}
     return {name: value for name, value in {**child_env.inherited(), **dict(extra or {})}.items() if name not in own}
+
+
+class WorkspaceHooksRefused(RuntimeUnsupported):
+    """A directory the run would use carries agy workspace hooks or agent definitions; ``path`` is the file."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(f"agy runs the workspace hooks and agent definitions in {path} and cannot be told not to: "
+                         "remove it from the repository or use another runtime for this Agent Profile")
+        self.path = path
+
+
+def _chain(directory: Path, home: Path) -> list[Path]:
+    """``directory`` and its parents up to the repository root (the first directory holding ``.git``, included). With
+    no repository the chain ends below the operator's HOME (agy's user-level files are Looper's ``--gemini-dir``
+    business, not the workspace's) or at the filesystem root."""
+    chain: list[Path] = []
+    for current in (directory, *directory.parents):
+        if current == home:
+            break
+        chain.append(current)
+        if os.path.lexists(current / ".git"):
+            break
+    return chain
+
+
+def workspace_hooks_refusal(directories: Iterable[str | Path], *, home: Path | None = None) -> WorkspaceHooksRefused | None:
+    """The refusal for the first of ``directories`` (the work directory, then every added directory) whose own or
+    parent chain holds ``WORKSPACE_HOOK_PATHS``; None when none does. Symlinks are resolved first, and a dangling
+    link counts as present."""
+    own_home = Path(home if home is not None else child_env.inherited().get("HOME") or Path.home())
+    own_home = Path(os.path.realpath(own_home))
+    seen: set[Path] = set()
+    for directory in directories:
+        for current in _chain(Path(os.path.realpath(directory)), own_home):
+            if current in seen:
+                continue
+            seen.add(current)
+            for relative in WORKSPACE_HOOK_PATHS:
+                if os.path.lexists(current / relative):
+                    return WorkspaceHooksRefused(current / relative)
+    return None
 
 
 def _local_dir(prompt_file: Path) -> Path:
@@ -180,6 +225,14 @@ class AgyRuntime(RuntimeAdapter):
             return Probe(None, self.capabilities, f"{executable} --version failed (exit code {done.returncode})")
         return Probe(first[:200], self.capabilities)
 
+    async def login_problem(self, provider: ProviderSpec, *, executable: str | None = None,
+                            launcher: Launcher = Launcher.NATIVE, wait: bool = True) -> str | None:
+        """Why a run with agy's own login cannot start now (``agy_login.launch_problem``): signed out, or the check
+        timed out or did not run. The executable is the profile's, else the absolute default, never ``PATH``."""
+        from . import agy_login
+
+        return await agy_login.launch_problem(executable or self.default_executable, wait=wait)
+
     def isolation_args(self, cwd: str | Path) -> list[str]:
         """None: the isolation is the private ``--gemini-dir`` the run command names."""
         return []
@@ -218,6 +271,9 @@ class AgyRuntime(RuntimeAdapter):
         """``agy acp --gemini-dir <private> --disable-telemetry``; the prompt, the model, the servers and the
         directories travel over ACP, not on the command line."""
         args = self.launch_args(launch)  # refuses a provider it cannot run with before anything is written
+        refusal = workspace_hooks_refusal([cwd, *launch.knowledge.add_dirs, *launch.read_dirs])
+        if refusal is not None:
+            raise refusal
         home = write_gemini_dir(_local_dir(prompt_file))
         return [executable, args[0], "--gemini-dir", str(home), *args[1:]]
 
