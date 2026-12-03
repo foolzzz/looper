@@ -547,7 +547,7 @@ describe("Work requirement task switches", () => {
 describe("Work requirement on the page", () => {
   function media(wide: boolean) {
     vi.stubGlobal("matchMedia", (query: string) => ({
-      matches: wide && query === "(min-width: 1280px)",
+      matches: wide && (query.includes("1100") || query.includes("800")),
       media: query,
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
