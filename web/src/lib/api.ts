@@ -5334,6 +5334,8 @@ export interface VaultSettings {
   token_configured?: boolean;
   obs_srv_token_file?: string | null;
   obs_srv_vault?: string | null;
+  /** The vault server's admin address, when the setting names one (the settings page does not edit it). */
+  obs_srv_admin_url?: string | null;
   /** The folder the obs-srv backend is confined to, and the scope in force (null: not configured, refused for use). */
   obs_srv_root?: string | null;
   obs_srv_scope?: "root" | "whole_vault" | null;
