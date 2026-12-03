@@ -712,7 +712,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   permission mode at a launch or resume). A mismatch, an unanswered request, a launch that cannot be built or a
   machine that cannot run the sandbox refuses the turn: the process is killed, the message is not written, the reply
   names the failed check and a typed reason (`manager_shell_sandbox.RefusalReason`: `sandbox_unavailable`,
-  `launch_not_built`, `settings_mismatch`, `readback_unanswered`, `runtime_unsupported`, `work_dir_not_isolated`), the turn's record and the chat's status line start
+  `launch_not_built`, `settings_mismatch`, `readback_unanswered`, `runtime_unsupported`, `work_dir_not_isolated`, `vault_setting_unreadable`), the turn's record and the chat's status line start
   with `shell_sandbox/<reason>`, and the log has the detail. There is no unsandboxed fallback. A change takes effect from the next message; turns the CLI starts on its
   own between messages run in the process as it was started. Verified on macOS only, by the opt-in
   `tests/test_manager_shell_sandbox_probe.py`. The sandbox covers Bash and its children: file tools are held by the
@@ -2849,12 +2849,19 @@ Manager tools.
 
   The adapter can also build a tool-less launch (`Launch.no_tools`), always on
   that CLI path (the runner mode delegates it) and only for the pinned version.
-  Two roles select it: the advisor and its judge (`advice_check`). A DSH
-  profile is refused, where it is chosen and again where the run launches
-  (`RuntimeAdapter.roles`, checked by `check_roles`, `spawn` and the processor),
-  for every other tool-less role (the processor, the leads check, the outbound
-  check and the two memory roles); the roles it served before keep working,
-  the task Manager included. Only this launch replaces the system prompt
+  Five roles select it: the advisor and its judge (`advice_check`), the
+  outbound check and the two memory roles (`memory_draft`, `memory_retro`);
+  each runs as a spawned run through the one-shot CLI path and reads only its
+  final text reply. A runtime serves a role when its capabilities cover what
+  the role needs (`ROLE_CAPABILITIES`) and, when it declares
+  `RuntimeAdapter.result_shapes`, the role's `ROLE_RESULT_SHAPES` entry is among
+  them (`runtimes.serves_role`, checked by `check_roles`, `spawn` and the
+  processor). DSH declares every shape it served before and the spawned text
+  reply, not the extraction shape of the processor and the leads check: a DSH
+  profile is refused for those two, where it is chosen and again where the run
+  launches. The roles it served before keep working, the task Manager
+  included. The outbound check's verdict gates a message the same way on DSH as
+  elsewhere: a timeout, a crash, an empty or an unparseable reply blocks it. Only this launch replaces the system prompt
   (`replaces_prompt_without_tools`, read through `runtimes.can_replace_for`):
   Looper's text is then the whole system prompt and DSH adds no section. The
   provider's answer does not name the model that gave it, so a DSH run cannot
@@ -4282,6 +4289,18 @@ The tools are Looper's MCP tools, the same on every runtime.
     the root, so they read the same as on the `files` backend. A root deeper
     than one folder fetches 30 hits and keeps those inside, so a rare match
     can be missed;
+  - `obs_srv_admin_url` (optional; same checks as `obs_srv_url`): the server's
+    admin address. Looper never calls it; the Manager's shell sandbox denies it
+    like `obs_srv_url`. When it is empty, only `obs_srv_url` is denied: the admin
+    port is not guessed. A save that leaves the field out keeps the stored
+    address (like the token); naming it as null or empty clears it.
+
+  With the obs-srv backend the Manager's shell sandbox also denies the vault
+  client's key directory, the configured token file for reading (real path and
+  as written), and the homes of the other agent CLIs that can hold an inline
+  key in an MCP configuration. The addresses and the token file come from the
+  raw stored setting; when it cannot be read the turn is refused with
+  `vault_setting_unreadable` and no shell starts.
 
   To get a key: `obs-cli admin key add --user looper --name looper --vault
   default` prints the token once; paste it into the dashboard's token field.
@@ -8929,6 +8948,31 @@ less than 24 hours old and the alert kind is one it already named; a new kind of
 a lapsed one send as before. Housekeeping notes items their source no longer lists (`missing_since`, cleared if they
 return) and deletes rows undone, or missing, for 30 days; a source that cannot be read is left alone.
 
+#### The Manager's acknowledgement tools
+
+`looper_attention_ack` (actions `preview`, `acknowledge`, `reject`) and `looper_attention_undo` are the default
+Manager's, behind their own switch `attention.manager_ack.enabled` (operator only: `attention.manager_ack_get` /
+`attention.manager_ack_update`, default off, and in effect only while `attention.enabled` is on). Off, the tool list
+and the system prompt are byte-identical to before. They are `RestrictedTool(Audience.OPERATOR)` mounted in
+`_with_operator_tools`, so they are not in `MANAGER_TOOLS` (and so not an API client's tools), they are in
+`OPERATOR_GROUP_DENIED_TOOLS` (the operator's group session does not list them), and each call, and each
+confirmation, checks again that the turn is the operator's own: not autonomous, not a group, `operator_call`.
+
+They add no rule of their own: acknowledging goes through `attention_acks.acknowledge` (so the same count check, the
+same refusal of gates, confirmations, spend holds and failure holds with the operation to use, the same "shows again"
+rules), undo through `attention_acks.undo`, and `reject` (intents only) through `attention_acks.reject_intents`, that
+is `intents.reject`. The tool description says the difference in one line: acknowledging stops the reminders and the
+intent stays pending until it expires; rejecting closes it and the same request is not proposed again for 30 days.
+`preview` lists what a kinds filter holds (key, kind, title; at most 20) and changes nothing; the model acts on that
+list with keys or with kinds and `expect_count`.
+
+A turn that holds outside content (`Call.outside`: leads the turn's search found, a session that found leads,
+another person's message, a session mark that cannot be read) does not run an acknowledge or a reject: the tool
+returns a confirmation whose page is generated by the server from its own read (the titles, quoted), and the
+confirmation covers exactly that list; a rejection confirmed after the pending intents changed is refused. Forwarded
+messages and attachments carry no mark on main, so a turn that only read those is a clean turn to this check; a
+`Turn.untrusted` mark would close that. The audit trail keeps the counts and keys of a call, never the titles.
+
 ### Morning brief
 
 On a workday (Monday to Friday; a weekday holiday still sends), at
@@ -11219,6 +11263,45 @@ reports the start outcome.
 goes through the API and `loopercli`. `looper config export` / `import` have been removed; their
 `loopercli config export` / `import` replacements require the running service. The dashboard, Telegram and Lark
 keep their existing entry points and share the same configuration core.
+
+## Running review tests on the runner pool
+
+A reviewer who owes a test run, or a mutation check, can run it on the self-hosted runner pool instead of a laptop
+with the manually dispatched `Review tests` workflow (`.github/workflows/review-tests.yml`). It is dispatch-only (no
+pull request, push or schedule trigger), has a read-only token and no secrets, and only checks out an existing
+branch of this repository. Its inputs reach the shell through environment variables after a regex check, never
+through script text. The job sets `AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache` and checks that Python starts without
+`LD_LIBRARY_PATH`, so child processes started with a clean environment can load Python's shared library on the pool
+(see the runner pool doc's "Python's shared library" section once it lands).
+
+### How a reviewer uses it
+
+Dispatch it for the branch under review. `gh workflow run` prints the URL of the run it created; follow and
+download exactly that run. Do not look the run up with `gh run list --limit 1`: another dispatch, yours or another
+reviewer's, can be listed first, and the result you record would belong to a different run.
+
+```bash
+gh workflow run review-tests.yml --ref main -f ref=<branch> -f pytest_args="tests/test_x.py -k name" -f expect=pass
+# prints: https://github.com/<owner>/<repo>/actions/runs/<run-id>
+gh run watch <run-id> --exit-status
+gh run download <run-id> -n review-tests
+```
+
+The step summary of the run lists the branch, the checked-out commit SHA, `pytest_args` and `expect`. Compare the
+SHA with the head of the pull request (or with the single mutation commit's parent) before you record a verdict.
+
+For a mutation check, a reviewer never pushes to the implementer's branch. Push a throwaway branch
+`review/<pr>-<mutation>` that holds only the mutation commit on top of the PR head and dispatch with `expect=fail`.
+The job succeeds only when the selected tests fail: pytest exits non-zero and the junit file shows at least one
+failure and no errors. A collection error or a missing junit file is not a caught mutation and fails the job.
+`expect=fail` is accepted only for refs under the fixed prefix `review/`; any other branch with `expect=fail` is
+refused before checkout. A `review/<pr>-<mutation>` branch holds only the mutation commit, is deleted right after the
+run (`git push origin --delete review/<pr>-<mutation>`), and never gets a pull request: a pull request would run
+regular CI on mutated code and could be merged by mistake.
+With `expect=pass` (the default) the job succeeds only when pytest exits 0.
+
+The run uses the same PostgreSQL service and Python version as the CI shards. `pytest_args` accepts only plain
+characters (letters, digits and `_ . / : = , @ [ ] - ` and space).
 
 ## Configuration
 
