@@ -126,10 +126,14 @@ def pool_state(fetch: Fetch, repo: str, now: dt.datetime, own_run: str = "",
             started = _parse(job.get("started_at"))
             if job["status"] in ("queued", "in_progress", "waiting", "pending"):
                 in_flight += 1
+            # A shard that ran into its timeout was created at least SHARD_TIMEOUT_MIN ago, so a timeout counts by when
+            # the job finished; a start wait counts by when the job was created.
+            finished = _parse(job.get("completed_at"))
+            if _hit_timeout(job, started) and ((finished is not None and finished >= window) or (
+                    finished is None and created is not None and created >= window)):
+                timed_out += 1
             if created is None or created < window:
                 continue
-            if _hit_timeout(job, started):
-                timed_out += 1
             end = started or now
             longest = max(longest, (end - created).total_seconds() / 60)
     return in_flight, reserved, longest, timed_out

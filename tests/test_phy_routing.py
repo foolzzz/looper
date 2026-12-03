@@ -198,7 +198,7 @@ def test_a_pool_shard_that_timed_out_recently_marks_the_pool_unhealthy() -> None
     assert _runners(_decide(fetch=Pool([], runs=early))[0]).count(PHY) == route.PER_RUN
     ok = {1: [_shard("completed", conclusion="success", minutes_ago=20)]}  # control: a finished shard is fine
     assert _runners(_decide(fetch=Pool([], runs=ok))[0]).count(PHY) == route.PER_RUN
-    old = {1: [_shard("completed", conclusion="timed_out", minutes_ago=route.LOOKBACK_MIN + 5)]}
+    old = {1: [_shard("completed", conclusion="timed_out", minutes_ago=route.LOOKBACK_MIN + 40, ran_minutes=30)]}
     assert _runners(_decide(fetch=Pool([], runs=old))[0]).count(PHY) == route.PER_RUN
 
 
@@ -323,7 +323,9 @@ def test_python_tests_routes_only_the_agent_shards() -> None:
     assert jobs["agent-system"]["runs-on"] == "${{ matrix.runner }}"
     assert "needs.route.outputs.matrix" in jobs["agent-system"]["strategy"]["matrix"]
     for name, job in jobs.items():
-        if name != "agent-system":
+        if name == "agent-system-result":  # the required check follows the route: the pool only if every shard is there
+            assert job["runs-on"] == "${{ needs.route.outputs.summary_runner || 'ubuntu-24.04' }}"
+        elif name != "agent-system":
             assert str(job["runs-on"]).startswith("ubuntu-"), name  # short jobs and the route job stay hosted
     assert jobs["route"]["permissions"] == {"contents": "read", "actions": "read"}
     assert jobs["route"]["steps"][1]["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
@@ -381,7 +383,7 @@ def test_only_pool_shards_put_the_database_on_tmpfs_with_its_settings_in_an_init
     assert options.count("tmpfs") == 1
     script = next(step for step in job["steps"] if step.get("name") == "Increase PostgreSQL lock capacity")["run"]
     guard = script.index('if [ "$RUNNER_LABEL" = phy-looper ]; then')
-    other = script.index("\n          else\n", guard)
+    other = script.index("\nelse\n", guard)
     for setting in ("fsync = off", "synchronous_commit = off", "full_page_writes = off", "max_wal_size = '1GB'",
                     "max_locks_per_transaction = 1024"):
         assert script.count(setting) == 1 and guard < script.index(setting) < other, setting
