@@ -11,6 +11,7 @@ platform tools is unchanged.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -79,23 +80,29 @@ def test_without_platform_tools_the_patch_environment_and_tools_are_unchanged(tm
         assert other.tools == plain.tools
         assert json.dumps(other.patch, sort_keys=True).replace(str(tmp_path / f"b{index}"), "") == json.dumps(
             plain.patch, sort_keys=True).replace(str(tmp_path / "a"), "")
-        assert sdk.PLATFORM_TOKEN_ENV not in other.env
+        assert sdk.PLATFORM_TOKEN_FILE_ENV not in other.env
+        assert not other.layout.token_file.exists()
         assert list(_inserts(other.patch)) == ["looper-dsh-guard", "looper-dsh-bash"]
 
 
-def test_the_token_is_in_the_process_environment_only(tmp_path):
+def test_the_token_waits_in_a_private_file_and_in_no_environment(tmp_path):
     composition = _compose(tmp_path, platform=_platform())
-    assert composition.env[sdk.PLATFORM_TOKEN_ENV] == TOKEN
+    file = composition.layout.token_file
+    assert composition.env[sdk.PLATFORM_TOKEN_FILE_ENV] == str(file)
+    assert file.read_text() == TOKEN and (file.stat().st_mode & 0o777) == 0o600
+    assert file.parent == composition.layout.control and file.parent.stat().st_mode & 0o077 == 0
+    assert TOKEN not in "\0".join(composition.env.values()) and not any("TOKEN" in n and n != sdk.PLATFORM_TOKEN_FILE_ENV
+                                                                      for n in composition.env)
     assert TOKEN not in composition.patch_file.read_text() and TOKEN not in json.dumps(composition.patch)
     assert TOKEN not in repr(composition) and TOKEN not in repr(_platform())
     # The model's shell is the bash plugin's allowlist, built from the environment minus DSH_* and the key.
     shell = _inserts(composition.patch)["looper-dsh-bash"]["config"]["envNames"]
-    assert sdk.PLATFORM_TOKEN_ENV not in shell and sdk.KEY_ENV not in shell
+    assert sdk.PLATFORM_TOKEN_FILE_ENV not in shell and sdk.KEY_ENV not in shell
     # Neither settings nor the service's own environment can set it.
     with pytest.raises(sdk.CompositionRefused):
-        _compose(tmp_path / "s", settings={sdk.PLATFORM_TOKEN_ENV: "x"})
-    inherited = {"PATH": "/usr/bin", sdk.PLATFORM_TOKEN_ENV: "from-service"}
-    assert sdk.PLATFORM_TOKEN_ENV not in _compose(tmp_path / "i", inherited=inherited).env
+        _compose(tmp_path / "s", settings={sdk.PLATFORM_TOKEN_FILE_ENV: "/x"})
+    inherited = {"PATH": "/usr/bin", sdk.PLATFORM_TOKEN_FILE_ENV: "/from-service"}
+    assert sdk.PLATFORM_TOKEN_FILE_ENV not in _compose(tmp_path / "i", inherited=inherited).env
 
 
 @pytest.mark.parametrize("bad", [
@@ -132,8 +139,11 @@ def test_a_user_plugin_cannot_take_a_platform_tool_name_or_the_plugin_id(tmp_pat
 
 
 def test_a_read_only_composition_has_no_platform_tools(tmp_path):
-    with pytest.raises(sdk.CompositionRefused):
+    # The platform-specific refusal is the one that answers (it is checked before the generic read-only refusal).
+    with pytest.raises(sdk.CompositionRefused, match="platform tools"):
         _compose(tmp_path, read_only=True, platform=_platform())
+    with pytest.raises(sdk.CompositionRefused, match="no read-only composition: its tool set"):
+        _compose(tmp_path / "plain", read_only=True)
 
 
 def test_the_platform_plugin_comes_before_user_plugins_and_each_keeps_its_row(tmp_path):
@@ -186,10 +196,18 @@ def api():
     stand_in.close()
 
 
-def _run(tmp_path, plugin, scenario, *, token=TOKEN):
+def _run(tmp_path, plugin, scenario, *, token=TOKEN, token_file=None):
     path = tmp_path / "scenario.json"
     path.write_text(json.dumps(scenario))
-    env = {"PATH": "/usr/bin:/bin", **({sdk.PLATFORM_TOKEN_ENV: token} if token else {})}
+    env = {"PATH": "/usr/bin:/bin"}
+    if token_file is not None:
+        env[sdk.PLATFORM_TOKEN_FILE_ENV] = str(token_file)
+    elif token:
+        file = tmp_path / "token-file"
+        fd = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(token)
+        env[sdk.PLATFORM_TOKEN_FILE_ENV] = str(file)
     node = shutil.which("node")
     done = subprocess.run([node, str(HARNESS), str(sdk.PLUGIN_DIR / plugin / "index.js"), str(path)], cwd=tmp_path,
                           env=env, capture_output=True, text=True, timeout=60)
@@ -324,3 +342,85 @@ def test_the_guard_allows_the_platform_tools_of_the_role_and_refuses_any_other(t
     assert out["guard"][0] is None
     assert out["guard"][1] == "LOOPER_TOOL: looper_room_inbox is not enabled for this session"
     assert out["guard"][2].startswith("LOOPER_TOOL: looper_tasks is not enabled")
+
+
+# --- the token is gone from the disk and from every process the model's shell can inspect --------------------------
+
+
+@needs_node
+def test_the_plugin_takes_the_token_file_and_removes_it_before_any_tool_runs(tmp_path, api):
+    file = tmp_path / "token-file"
+    fd = os.open(file, os.O_WRONLY | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(TOKEN)
+    out, _ = _run(tmp_path, "platform", {"config": _config(api), "calls": [{"tool": "looper_room_inbox", "callId": "c"}]},
+                  token_file=file)
+    assert out["registered"] == ["looper_room_post", "looper_room_inbox"] and not file.exists()
+    assert api.requests[0]["headers"]["authorization"] == f"Bearer {TOKEN}"  # it is kept in memory after the removal
+
+
+@needs_node
+@pytest.mark.parametrize("kind", ["group", "other", "symlink", "empty", "wide", "missing", "directory", "not_a_token"])
+def test_a_token_file_that_is_not_private_and_plain_is_refused_unread(tmp_path, api, kind):
+    file = tmp_path / "token-file"
+    real = tmp_path / "real"
+    if kind == "symlink":
+        real.write_text(TOKEN)
+        real.chmod(0o600)
+        file.symlink_to(real)
+    elif kind == "directory":
+        file.mkdir()
+    elif kind != "missing":
+        body = {"empty": "", "wide": "x" * 5000, "not_a_token": "two words"}.get(kind, TOKEN)
+        fd = os.open(file, os.O_WRONLY | os.O_CREAT, {"group": 0o640, "other": 0o604}.get(kind, 0o600))
+        with os.fdopen(fd, "w") as handle:
+            handle.write(body)
+        if kind in ("group", "other"):
+            file.chmod({"group": 0o640, "other": 0o604}[kind])
+    out, stderr = _run(tmp_path, "platform", {"config": _config(api)}, token_file=file)
+    assert out["registered"] == [] and "LOOPER_PLATFORM_DENY_ALL" in stderr and TOKEN not in stderr
+    if kind == "symlink":
+        assert real.exists()  # a link is never followed, so the target is neither read nor removed
+
+
+def _ancestor_probe(tmp_path, api, token_env: dict[str, str]):
+    """Load the platform plugin and the shipped shell plugin in one node process, as DSH does, and run a command in
+    the shell that walks its own ancestors' environments (``/proc/<pid>/environ`` on Linux, ``ps -E`` on macOS).
+    Returns the names found per ancestor and the whole text, so a test can look for values."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    walker = (
+        'p=$$; found=""; while [ "$p" -gt 1 ]; do '
+        'if [ -r /proc/$p/environ ]; then tr "\\0" "\\n" < /proc/$p/environ; '
+        'else ps -E -ww -o command= -p $p | tr " " "\\n"; fi; '
+        'p=$(ps -o ppid= -p $p | tr -d " "); [ -n "$p" ] || break; done'
+    )
+    scenario = {"config": {"cwd": str(workspace), "roots": [str(workspace)], "envNames": ["PATH"],
+                           "defaultTimeoutS": 30, "maxTimeoutS": 60},
+                "also": [{"plugin": str(sdk.PLUGIN_DIR / "platform" / "index.js"), "config": _config(api)}],
+                "calls": [{"tool": "bash", "callId": "p", "args": {"description": "probe", "command": walker}}]}
+    path = tmp_path / "probe.json"
+    path.write_text(json.dumps(scenario))
+    file = tmp_path / "token-file"
+    fd = os.open(file, os.O_WRONLY | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(TOKEN)
+    env = {"PATH": "/usr/bin:/bin", sdk.PLATFORM_TOKEN_FILE_ENV: str(file), **token_env}
+    done = subprocess.run([shutil.which("node"), str(HARNESS), str(sdk.PLUGIN_DIR / "bash" / "index.js"), str(path)],
+                          cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    result = json.loads(done.stdout)["calls"][0]
+    assert result["ok"], result
+    return result["value"]
+
+
+@needs_node
+def test_the_models_shell_cannot_read_the_platform_token_from_any_ancestor(tmp_path, api):
+    # Positive control: a value that IS in the plugin host's environment is found by the same walk, so an empty
+    # finding for the token means the token is absent, not that the walk cannot see environments.
+    control = "probe-control-4c19"
+    seen = _ancestor_probe(tmp_path, api, {"DSH_PROBE_CONTROL": control})
+    assert f"DSH_PROBE_CONTROL={control}" in seen, "the ancestor walk cannot read environments on this machine"
+    assert TOKEN not in seen
+    assert sdk.PLATFORM_TOKEN_FILE_ENV in seen  # only the path of the (already removed) file is visible
+    assert not (tmp_path / "token-file").exists()

@@ -1,6 +1,7 @@
 // Test harness: loads one Looper-shipped DSH plugin with a stand-in plugin context and runs a scenario.
 // usage: node dsh_plugin_harness.mjs <plugin index.js> <scenario.json>; prints one JSON object on stdout.
-// scenario: { config, calls: [{ tool, args, callId, abortAfterMs? }], guard?: [{ name, arguments }] }
+// scenario: { config, calls: [{ tool, args, callId, abortAfterMs? }], guard?: [{ name, arguments }],
+//             also?: [{ plugin, config }] }  (also: other plugins applied first, in this same process, as DSH would)
 import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
@@ -15,6 +16,7 @@ const ctx = {
   on: (event, fn) => { handlers[event] = fn },
   effect: () => {},
 }
+for (const extra of scenario.also ?? []) (await import(pathToFileURL(extra.plugin).href)).apply(ctx, extra.config)
 plugin.apply(ctx, scenario.config)
 const out = { registered: [...tools.keys()], schemas: Object.fromEntries([...tools].map(([k, v]) => [k, v.parameters])), calls: [], guard: [] }
 for (const call of scenario.calls ?? []) {

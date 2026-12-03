@@ -2948,9 +2948,14 @@ Manager tools.
   like the guard and shell plugins) registers the `looper_*` tools it is given and forwards each call to the
   serve's agent API with the run's own bearer token, DSH's call id (`X-Looper-Call`) and, when set, the turn
   (`X-Looper-Turn`). The serve still decides which tools the token may use, at which action level and with which
-  confirmation; the guard's allowlist is the role's tools plus exactly those names. The token is in the process
-  environment under a `DSH_` name (never in the patch file, never in the model's shell); answers are bounded to
-  100 KB as on the runner path. The Worker adapter does not hand it tools yet: a run that has a token also keeps a
+  confirmation; the guard's allowlist is the role's tools plus exactly those names. The token is in neither the patch
+  file nor any process environment (the process table shows an environment to the model's shell): the host writes
+  it to a private file in the launch's control directory, passes only that file's path, and the plugin reads and
+  removes the file before any tool runs, so afterwards it exists only in the process's memory. The turn is a
+  launch-time constant, so a role that spans several turns must take it from Looper's channel per call before it
+  uses this plugin. The provider key is a separate matter: DSH reads it from the launch environment, so it stays
+  in the process table until the admission gateway ships (see above). A user plugin cannot register `looper_*`
+  tools. Answers are bounded to 100 KB as on the runner path. The Worker adapter does not hand it tools yet: a run that has a token also keeps a
   session, which this path refuses. Per-request admission, steering, agent rooms, read-only runs and Agent Profile
   plugins are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of

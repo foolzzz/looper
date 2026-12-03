@@ -76,9 +76,10 @@ MODEL_VISIBLE_TOOLS: Mapping[str, tuple[str, ...]] = {"worker": WORKER_TOOLS}
 LOOPER_PLUGINS = ("guard", "bash", "platform")
 LOOPER_PLUGIN_IDS = {"guard": "looper-dsh-guard", "bash": "looper-dsh-bash", "platform": "looper-dsh-platform"}
 # The platform tools plugin forwards the role's looper_* tools to the serve's agent API with the run's own token.
-# The token travels in this variable of the process environment: ``DSH_*`` names never reach the model's shell
-# (``shell_environment_names``) and the patch file, which is hashed and recorded, never holds it.
-PLATFORM_TOKEN_ENV = "DSH_LOOPER_PLATFORM_TOKEN"
+# The token is in neither the patch file (hashed and recorded) nor any environment (the process table shows a process's
+# environment to the model's shell): it waits in a private file whose path travels in this variable, and the plugin
+# reads and removes it before any tool runs.
+PLATFORM_TOKEN_FILE_ENV = "DSH_LOOPER_PLATFORM_TOKEN_FILE"
 PLATFORM_TOOL_PREFIX = "looper_"
 # Entry ids the patch uses itself; an Agent Profile's plugin may not take one (``engine_options.RESERVED_IDS``).
 RESERVED_IDS = frozenset({"agent-default-model", "llm-deepseek", "sandbox-policy", "approval", "compaction-basic",
@@ -187,7 +188,7 @@ def plugin_fingerprint(directory: Path = PLUGIN_DIR) -> str:
 
 # The digest of the tree that ships. A change to any plugin file must change this line in the same commit; the
 # launch recomputes the digest and refuses to start on a difference (a tampered or half-upgraded installation).
-LOOPER_PLUGINS_FINGERPRINT = "873caec5b2d849a09aadd544a11b40f79904197fdf47961f7a25161cf26289fe"
+LOOPER_PLUGINS_FINGERPRINT = "536c63246339b2b56317e4524f6725008ea137878a7273a7bbf310a37eb698fe"
 
 
 def require_plugin_integrity(directory: Path = PLUGIN_DIR, expected: str | None = None) -> str:
@@ -233,6 +234,8 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
     tools = MODEL_VISIBLE_TOOLS.get(role)
     if tools is None:
         raise CompositionRefused(f"the sdk entry has no composition for the {role} role yet")
+    if platform is not None and read_only:
+        raise CompositionRefused("the sdk entry has no read-only composition with platform tools: they can write")
     if read_only and WRITE_TOOLS & set(tools):
         # The runner refuses this combination too; there is no read-only composition of the worker tool set.
         raise CompositionRefused("the sdk entry has no read-only composition: its tool set can write and run commands")
@@ -249,8 +252,6 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
     platform_names = platform.names if platform is not None else ()
     if set(platform_names) & (set(tools) | set(plugin_tools)):
         raise CompositionRefused("a user plugin's tool takes the name of a platform tool")
-    if platform is not None and read_only:
-        raise CompositionRefused("the sdk entry has no read-only composition with platform tools: they can write")
     if (isinstance(tool_timeout_s, bool) or not isinstance(tool_timeout_s, int)
             or not 0 < tool_timeout_s <= MAX_TOOL_TIMEOUT_S):
         raise CompositionRefused(f"the tool timeout must be a whole number of seconds from 1 to {MAX_TOOL_TIMEOUT_S}")
@@ -316,6 +317,11 @@ class SdkLayout:
         return self.control / "looper.json"
 
     @property
+    def token_file(self) -> Path:
+        """Where the run's platform token waits for the plugin to take it (read once, then removed)."""
+        return self.control / "platform-token"
+
+    @property
     def env(self) -> dict[str, str]:
         home = self.home
         return {"HOME": str(home), "DSH_HOME": str(self.root / "dsh"), "DSH_AGENTS_HOME": str(self.root / "agents"),
@@ -357,13 +363,14 @@ def prepare_layout(root: str | Path, *, workspace: str | Path, add_dirs: Sequenc
 
 def sdk_environment(layout: SdkLayout, *, inherited: Mapping[str, str], settings: Mapping[str, str] = {},
                     binding: Mapping[str, str] = {}, identity: Mapping[str, str] = {},
-                    platform_token: str | None = None) -> dict[str, str]:
+                    platform_token_file: str | Path | None = None) -> dict[str, str]:
     """The child environment, built from fixed name lists. A settings name outside ``SETTINGS_ENV_ALLOWED`` and a
     binding name other than the provider key are refused (they would run code or pick the interpreter before and
     outside every plugin check); the service's own variables outside ``SERVICE_ENV_ALLOWED`` are dropped. ``PATH``
     comes from the service only. Looper's layout, the run's identity (``IDENTITY_ENV_ALLOWED`` only) and the provider
-    binding are authoritative. ``platform_token`` (the run's token for the platform tools plugin) is set under
-    ``PLATFORM_TOKEN_ENV`` and nowhere else."""
+    binding are authoritative. ``platform_token_file`` (the private file that holds the run's token for the platform tools plugin, which
+    reads and removes it before any tool runs) is set under ``PLATFORM_TOKEN_FILE_ENV`` and nowhere else: the token
+    itself never goes into an environment, because the process table shows it to the model's shell."""
     refused = sorted({*(n for n in settings if n not in SETTINGS_ENV_ALLOWED), *(n for n in binding if n != KEY_ENV),
                       *(n for n in identity if n not in IDENTITY_ENV_ALLOWED)})
     if refused:
@@ -371,7 +378,7 @@ def sdk_environment(layout: SdkLayout, *, inherited: Mapping[str, str], settings
     visible = {k: v for k, v in inherited.items() if k in SERVICE_ENV_ALLOWED and k not in settings}
     visible.update(settings)
     visible.setdefault("PATH", os.defpath)
-    token = {PLATFORM_TOKEN_ENV: platform_token} if platform_token else {}
+    token = {PLATFORM_TOKEN_FILE_ENV: str(platform_token_file)} if platform_token_file else {}
     return {**visible, **layout.env, **identity, **binding, **token}
 
 
@@ -435,8 +442,10 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
     _require_directory(workspace, "working directory")
     for extra in add_dirs:
         _require_directory(extra, "added directory")
-    env = sdk_environment(SdkLayout(Path(root).absolute()), inherited=inherited, settings=settings, binding=binding,
-                          identity=identity, platform_token=platform.token if platform else None)
+    layout_for_env = SdkLayout(Path(root).absolute())
+    env = sdk_environment(layout_for_env, inherited=inherited, settings=settings, binding=binding,
+                          identity=identity,
+                          platform_token_file=layout_for_env.token_file if platform else None)
     patch = sdk_patch(role=role, route=route, model=model, base_url=base_url, workspace=workspace,
                       add_dirs=add_dirs, effort=effort, context_window=context_window,
                       tool_timeout_s=tool_timeout_s, read_only=read_only, plugin_dir=plugin_dir,
@@ -448,6 +457,11 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
     fd = os.open(layout.patch_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(text)
+    if platform is not None:
+        # Created after the layout, private and exclusive; the plugin unlinks it in apply(), before any tool runs.
+        token_fd = os.open(layout.token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(token_fd, "w", encoding="utf-8") as handle:
+            handle.write(platform.token)
     return SdkComposition(layout, patch, env,
                           (*MODEL_VISIBLE_TOOLS[role], *sorted(plugin_tools), *(platform.names if platform else ())),
                           fingerprint,
