@@ -11168,6 +11168,33 @@ goes through the API and `loopercli`. `looper config export` / `import` have bee
 `loopercli config export` / `import` replacements require the running service. The dashboard, Telegram and Lark
 keep their existing entry points and share the same configuration core.
 
+## Running review tests on the runner pool
+
+A reviewer who owes a test run, or a mutation check, can run it on the self-hosted runner pool instead of a laptop
+with the manually dispatched `Review tests` workflow (`.github/workflows/review-tests.yml`). It is dispatch-only (no
+pull request, push or schedule trigger), has a read-only token and no secrets, and only checks out an existing
+branch of this repository. Its inputs reach the shell through environment variables after a regex check, never
+through script text.
+
+### How a reviewer uses it
+
+Dispatch it for the branch under review, then follow the run and fetch the junit file and log:
+
+```bash
+gh workflow run review-tests.yml --ref main -f ref=<branch> -f pytest_args="tests/test_x.py -k name" -f expect=pass
+gh run watch "$(gh run list --workflow review-tests.yml --limit 1 --json databaseId --jq '.[0].databaseId')" --exit-status
+gh run download "$(gh run list --workflow review-tests.yml --limit 1 --json databaseId --jq '.[0].databaseId')" -n review-tests
+```
+
+For a mutation check, a reviewer never pushes to the implementer's branch. Push a throwaway branch
+`review/<pr>-<mutation>` that holds only the mutation commit on top of the PR head and dispatch with `expect=fail`.
+The job succeeds only when the selected tests fail: pytest exits non-zero and the junit file shows at least one
+failure and no errors. A collection error or a missing junit file is not a caught mutation and fails the job.
+With `expect=pass` (the default) the job succeeds only when pytest exits 0.
+
+The run uses the same PostgreSQL service and Python version as the CI shards. `pytest_args` accepts only plain
+characters (letters, digits and `_ . / : = , @ [ ] - ` and space).
+
 ## Configuration
 
 Agent behavior is configured via the `role_configs` table (Settings → Roles); the harness, Agent Profile
