@@ -48,6 +48,7 @@ from .instructions import InstructionFile
 
 if TYPE_CHECKING:
     from ..agent_settings import Launch
+    from ..failures import Evidence, Failure
     from ..profile_registry import LegacyProviderSpec as ProviderSpec
     from ..run_usage import Usage
     from .channel import RunChannel
@@ -233,6 +234,14 @@ class AgyRuntime(RuntimeAdapter):
 
         return await agy_login.launch_problem(executable or self.default_executable, wait=wait)
 
+    async def after_run(self, launch: Launch, command: list[str]) -> list[str]:
+        """Observe the account's quota windows (``agy_usage``: at most once a minute per process, and only with
+        ``engine.limit_signals.enabled`` on). Nothing to report to the operator."""
+        from . import agy_usage
+
+        await agy_usage.observe(launch.profile.provider.id, command[0])
+        return []
+
     def isolation_args(self, cwd: str | Path) -> list[str]:
         """None: the isolation is the private ``--gemini-dir`` the run command names."""
         return []
@@ -301,6 +310,21 @@ class AgyRuntime(RuntimeAdapter):
 
     def cost(self, usage: Usage, provider: ProviderSpec) -> RunCost:
         return RunCost(usage, CostSource.PROVIDER_PRICE)
+
+    def failure_signal(self, result_event: dict[str, Any] | None, evidence: Evidence) -> Failure | None:
+        """A signed-out login, or a rate limit (HTTP 429 by its status; by its words only as text)."""
+        from ..failures import Failure, FailureCause, Signal
+
+        if result_event is None or result_event.get("is_error") is not True:
+            return None
+        if result_event.get("login_required") is True:
+            return Failure(FailureCause.LOGIN)
+        if result_event.get("api_error_status") == 429:
+            return Failure(FailureCause.RATE_LIMIT, Signal.TYPED if result_event.get("api_error_typed") else Signal.TEXT)
+        return None
+
+    def rate_limited(self, result: Mapping[str, Any]) -> bool:
+        return result.get("is_error") is True and result.get("api_error_status") == 429
 
     def budget_error(self, result_event: dict[str, Any] | None) -> str | None:
         return None
