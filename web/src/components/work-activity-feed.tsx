@@ -6,6 +6,7 @@ import { fetchTaskActivityWindow, isActiveTask, streamTaskActivity, type Activit
 import { formatWhen, noteWorkActivity } from "@/lib/work";
 import { gateAnchor, isGateShown } from "@/lib/gates";
 import { cn } from "@/lib/utils";
+import type { SteerState } from "@/lib/composer";
 import type { WorkIdentity, WorkPaneMessage } from "./work-conversation";
 import { useWorkConversationStore, workConversationKey } from "@/lib/use-work-conversation-state";
 import { WorkNow } from "./work-now";
@@ -163,16 +164,29 @@ export function openWorkGate(step: string, scope: ParentNode = document): boolea
   return true;
 }
 
+const WORK_STEER_LABELS: Record<SteerState, string> = {
+  merging: "并入中…",
+  merged: "已并入本轮",
+  queued: "排队中",
+  disconnected: "连接中断，未确认是否回答；没看到回答请重发",
+};
+
 export function WorkMessageRow({ message }: { message: WorkPaneMessage }) {
   const known = message.role === "user" || message.role === "assistant";
   return (
-    <div data-message-id={message.id} data-role={message.role}
+    <div data-message-id={message.id} data-role={message.role} data-steer-state={message.steerState}
       className={cn("flex", message.role === "user" ? "justify-end" : "justify-start")}>
       <div className={cn("min-w-0 max-w-[85%] rounded-lg px-4 py-2.5 text-sm [overflow-wrap:anywhere]",
         message.role === "user" ? "border border-border bg-card text-card-foreground"
           : known ? "bg-muted text-foreground" : "text-muted-foreground")}>
         {message.role === "assistant" ? <Markdown>{message.content}</Markdown>
           : <p className="whitespace-pre-wrap">{message.content}</p>}
+        {message.steerState && (
+          <p role="status" className={cn("mt-1.5 text-xs",
+            message.steerState === "disconnected" ? "text-destructive" : "text-muted-foreground")}>
+            {WORK_STEER_LABELS[message.steerState]}
+          </p>
+        )}
         {message.outcome === "stopped" && <p className="mt-1.5 text-xs text-muted-foreground">已停止</p>}
       </div>
     </div>
