@@ -55,15 +55,20 @@ def _split(raw: bytes) -> tuple[bytes, bytes]:
 
 
 class _ReadBytesRecorder:
-    """Counts Path.read_bytes calls and records which thread each one ran on."""
+    """Counts Path.read_bytes calls inside the staged static dir and records their threads.
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    Server startup also reads package files through Path.read_bytes, so the patch cannot assume
+    the path carries any test state; only reads under the static root are recorded.
+    """
+
+    def __init__(self, static_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.calls: list[tuple[str, int]] = []
         real_read_bytes = Path.read_bytes
 
-        def read_bytes(self: Path) -> bytes:
-            self.calls.append((str(self), threading.get_ident()))
-            return real_read_bytes(self)
+        def read_bytes(path: Path) -> bytes:
+            if path.is_relative_to(static_root):
+                self.calls.append((str(path), threading.get_ident()))
+            return real_read_bytes(path)
 
         monkeypatch.setattr(Path, "read_bytes", read_bytes)
 
@@ -99,7 +104,7 @@ def test_cached_hit_does_not_open_the_file_and_is_byte_identical(
     (static / "assets").mkdir(parents=True)
     asset = static / "assets" / "app.js"
     asset.write_bytes(b"console.log('dashboard');")
-    reads = _ReadBytesRecorder(monkeypatch)
+    reads = _ReadBytesRecorder(static, monkeypatch)
 
     async def run() -> None:
         async with _serving(static, tmp_path / "runtime") as server:
@@ -119,7 +124,7 @@ def test_changed_mtime_re_reads_the_file(tmp_path: Path, monkeypatch: pytest.Mon
     static.mkdir()
     asset = static / "app.js"
     asset.write_bytes(b"v1")
-    reads = _ReadBytesRecorder(monkeypatch)
+    reads = _ReadBytesRecorder(static, monkeypatch)
 
     async def run() -> None:
         async with _serving(static, tmp_path / "runtime") as server:
@@ -141,7 +146,7 @@ def test_changed_size_re_reads_the_file(tmp_path: Path, monkeypatch: pytest.Monk
     static.mkdir()
     asset = static / "app.js"
     asset.write_bytes(b"v1")
-    reads = _ReadBytesRecorder(monkeypatch)
+    reads = _ReadBytesRecorder(static, monkeypatch)
 
     async def run() -> None:
         async with _serving(static, tmp_path / "runtime") as server:
@@ -161,7 +166,7 @@ def test_file_read_runs_off_the_event_loop_thread(
     static = tmp_path / "static"
     static.mkdir()
     (static / "app.js").write_bytes(b"console.log('dashboard');")
-    reads = _ReadBytesRecorder(monkeypatch)
+    reads = _ReadBytesRecorder(static, monkeypatch)
 
     async def run() -> None:
         loop_thread = threading.get_ident()
@@ -180,7 +185,7 @@ def test_missing_file_still_answers_not_found_without_reading(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     static = tmp_path / "static"
     static.mkdir()  # no index.html: the SPA fallback cannot rescue an unknown path
-    reads = _ReadBytesRecorder(monkeypatch)
+    reads = _ReadBytesRecorder(static, monkeypatch)
 
     async def run() -> None:
         async with _serving(static, tmp_path / "runtime") as server:
@@ -241,7 +246,7 @@ def test_cache_key_uses_the_resolved_path(tmp_path: Path, monkeypatch: pytest.Mo
     (static / "assets").mkdir(parents=True)
     asset = static / "app.js"
     asset.write_bytes(b"console.log('dashboard');")
-    reads = _ReadBytesRecorder(monkeypatch)
+    reads = _ReadBytesRecorder(static, monkeypatch)
 
     async def run() -> None:
         async with _serving(static, tmp_path / "runtime") as server:
@@ -264,7 +269,7 @@ def test_file_over_the_size_cap_is_served_but_not_cached(
     big.write_bytes(b"z" * (cap + 1))
     small = static / "small.js"
     small.write_bytes(b"small")
-    reads = _ReadBytesRecorder(monkeypatch)
+    reads = _ReadBytesRecorder(static, monkeypatch)
 
     async def run() -> None:
         async with _serving(static, tmp_path / "runtime") as server:
