@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from looper.agents import keeper
 from looper.agents.llmrec import STATE_FILE
 from looper.agents.llmrec import control
 
@@ -166,3 +167,158 @@ def test_cancel_during_health_state_read_keeps_cache(tmp_path: Path, monkeypatch
                     await task
 
     asyncio.run(run())
+
+
+_STATE = {"pid": 1, "start_time": "t", "port": 9, "instance": "i"}
+
+
+class _Stop(Exception):
+    pass
+
+
+def _record_state_reads(owner: control.ProxyControl, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    readers: list[int] = []
+
+    def recording_state() -> dict:
+        readers.append(threading.get_ident())
+        return dict(_STATE)
+
+    monkeypatch.setattr(owner, "_state", recording_state)
+    return readers
+
+
+def _run_site(owner: control.ProxyControl, readers: list[int], make) -> None:
+    async def run() -> int:
+        try:
+            await make()
+        except _Stop:
+            pass
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(run())
+    assert readers, "the call never read the proxy state"
+    assert loop_thread not in readers
+
+
+def test_close_reads_owner_and_state_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = _owner(tmp_path)
+    readers = _record_state_reads(owner, monkeypatch)
+    owner_readers: list[int] = []
+
+    def recording_read(path: Path) -> None:
+        owner_readers.append(threading.get_ident())
+        return None
+
+    monkeypatch.setattr(keeper, "read_json", recording_read)
+    _run_site(owner, readers, owner.close)
+    assert owner_readers and threading.get_ident() not in owner_readers
+
+
+def test_ownership_check_reads_state_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = _owner(tmp_path)
+    readers = _record_state_reads(owner, monkeypatch)
+    _run_site(owner, readers, lambda: owner._owns_process(dict(_STATE)))
+
+
+def test_stop_rechecks_state_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = _owner(tmp_path)
+    readers = _record_state_reads(owner, monkeypatch)
+
+    async def stopped(state) -> bool:
+        return False
+
+    monkeypatch.setattr(owner, "_running", stopped)
+    _run_site(owner, readers, lambda: owner._stop(dict(_STATE)))
+    assert len(readers) == 1
+
+
+def test_start_reads_state_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = _owner(tmp_path)
+    readers = _record_state_reads(owner, monkeypatch)
+
+    async def healthy(*, cached=False) -> dict:
+        return {"healthy": True}
+
+    monkeypatch.setattr(owner, "_health", healthy)
+    owner._outdated = False
+
+    async def start() -> None:
+        assert await owner._start(port=9) is True
+
+    _run_site(owner, readers, start)
+
+    readers.clear()
+    owner._start_attempted = False
+
+    async def unhealthy(*, cached=False) -> None:
+        return None
+
+    async def no_boot(*args, **kwargs):
+        raise _Stop
+
+    monkeypatch.setattr(owner, "_health", unhealthy)
+    monkeypatch.setattr(control.asyncio, "create_subprocess_exec", no_boot)
+    _run_site(owner, readers, owner._start)
+
+
+def test_cache_reported_reads_state_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = _owner(tmp_path)
+    readers = _record_state_reads(owner, monkeypatch)
+
+    async def no_context() -> None:
+        raise _Stop
+
+    monkeypatch.setattr(control, "_health_verify_context", no_context)
+    _run_site(owner, readers, lambda: owner.cache_reported("r", 1))
+
+
+def test_set_gateway_reads_state_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.db import system_settings
+
+    owner = _owner(tmp_path)
+    readers = _record_state_reads(owner, monkeypatch)
+
+    async def healthy(*, cached=False) -> dict:
+        return {"healthy": True}
+
+    async def put(values) -> None:
+        raise _Stop
+
+    monkeypatch.setattr(owner, "_health", healthy)
+    monkeypatch.setattr(system_settings, "put_settings", put)
+    _run_site(owner, readers, lambda: owner.set_gateway(False, port=9))
+
+
+def test_at_start_reads_state_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.db import system_settings
+
+    owner = _owner(tmp_path)
+    readers = _record_state_reads(owner, monkeypatch)
+
+    async def settings(keys) -> dict:
+        return {"healthy": True}
+
+    async def healthy(*, cached=False) -> None:
+        return None
+
+    monkeypatch.setattr(system_settings, "get_settings", settings)
+    monkeypatch.setattr(owner, "_health", healthy)
+    _run_site(owner, readers, lambda: owner.at_start([]))
+
+
+def test_no_async_method_reads_state_on_the_loop() -> None:
+    # Covers the sites that need a live proxy to drive (launch attach paths, the boot wait loop).
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(control))
+    offenders = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AsyncFunctionDef):
+            for call in ast.walk(node):
+                if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                        and call.func.attr == "_state") or (
+                        isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                        and call.func.id == "read_json"):
+                    offenders.append((node.name, call.lineno))
+    assert offenders == []
