@@ -84,6 +84,7 @@ jobs:
       LOOPER_TEST_SHARD: ${{ matrix.shard }}/8
     steps:
       - name: Record the job deadline
+        if: needs.changes.outputs.docs_only != 'true'
         # Setup time counts against the job limit, so the test step is interrupted relative to the job start.
         env:
           JOB_LIMIT_MINUTES: 30
