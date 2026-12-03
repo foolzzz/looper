@@ -1079,9 +1079,16 @@ is already resident or inside a turn (that turn finishes, and the process is
 reclaimed by the idle ticker or by closing the task). The tool tokens it holds
 (`ops/task_manager.py`) check both switches, so once it is off the running turn's
 further tool calls are refused with the token's usual rejection.
-The independent `task_manager` role defaults to Sonnet; task profile overrides take
-precedence over that role and never inherit the owning Manager's profile. Other
-runtimes are refused rather than substituted.
+The independent `task_manager` role defaults to Sonnet. Its global default is the role
+layer, set through Settings → Roles, as a profile layer only (`agent_settings.update_role`) and `model_uses.set`,
+and read back from `agent_settings.get` and `model_uses.list`. A task profile override
+still takes precedence and does not rewrite that role layer. The role never inherits
+the owning Manager's profile or the shared default's profile. Saving a profile whose
+runtime is not Claude Code is refused at save time: `agent_settings.update_role`
+answers `invalid` with `details.reason` `not_claude_code`; `model_uses.set` keeps
+`details.reason` `incompatible_profile` and lists `not_claude_code` in `details.reasons`.
+Other runtimes are refused rather than substituted. DSH does not name the task Manager
+among the roles it can run. It has no role configuration row that its launch reads, so `roles.*` (Enabled, prompt, turns, timeout) does not take it. The Manager settings tool's role list is unchanged.
 
 Direct launches append the fixed task instructions and a bounded, fenced brief.
 They run inside Claude Code's Bash sandbox with the fixed configuration described below, keep the
@@ -2859,8 +2866,9 @@ Manager tools.
   processor). DSH declares every shape it served before and the spawned text
   reply, not the extraction shape of the processor and the leads check: a DSH
   profile is refused for those two, where it is chosen and again where the run
-  launches. The roles it served before keep working, the task Manager
-  included. The outbound check's verdict gates a message the same way on DSH as
+  launches. The roles it served before keep working, except the task
+  Manager: it needs a Claude Code sandbox, so DSH does not declare its result
+  shape and a DSH profile is refused for it. The outbound check's verdict gates a message the same way on DSH as
   elsewhere: a timeout, a crash, an empty or an unparseable reply blocks it. Only this launch replaces the system prompt
   (`replaces_prompt_without_tools`, read through `runtimes.can_replace_for`):
   Looper's text is then the whole system prompt and DSH adds no section. The
@@ -10943,7 +10951,7 @@ notify a channel, or call the task-end listener. A task the background is workin
 | `/api/v1/resident_limits/{get,update}` | POST | `resident_limits.{get,update}` |
 | `/api/v1/clients/{list,create,revoke}` | POST | `clients.{list,create,revoke}` |
 | `/api/v1/roles/{list,get,update,reset_prompt}` | POST | `roles.{list,get,update,reset_prompt}` |
-| `/api/v1/agent_settings/{get,update_system,update_role}` | POST | `agent_settings.{get,update_system,update_role}`. `update_system` refuses a shared default that a use inheriting it could not run (the processor's four uses, while the processor has no role-layer profile), answering `invalid` with `details.reason` `default_cannot_run_uses` and `details.affected_uses`; before this it saved and the processor's launch failed. |
+| `/api/v1/agent_settings/{get,update_system,update_role}` | POST | `agent_settings.{get,update_system,update_role}`. `update_system` refuses a shared default that a use inheriting it could not run (the processor's four uses, while the processor has no role-layer profile), answering `invalid` with `details.reason` `default_cannot_run_uses` and `details.affected_uses`; before this it saved and the processor's launch failed. `update_role` for `task_manager` refuses a profile that is not Claude Code at save time with `details.reason` `not_claude_code` and writes nothing. |
 | `/api/v1/model_uses/list` | POST | `model_uses.list`. `problem` is null only when the evaluated checks pass: profile compatibility, whether an API-key provider has a stored key (the value is not read), and the unrecorded-run and price checks the launch itself calls, including explorer. Null does not mean a launch will succeed. Not evaluated: whether the runtime is signed in, whether the runtime is available on this machine, whether the role is turned off, and whether the runtime accepts consult. |
 | `/api/v1/model_uses/set` | POST | `model_uses.set`. Sets the global (role-layer) Agent Profile of one use through `agent_settings.update_role`, the same write Settings → Roles makes. Refusals are typed in `details.reason`: `unknown_use`, `follows_other_use` (manager.background, manager.handoff, consult and gate have no setting of their own), `unknown_profile`, `incompatible_profile` (with `details.reasons`). The processor's four uses share one role layer, so a profile has to run all four. `outbound_check` needs the operator. A change that would make confirmed subscriptions stale (processor, and the leads check for extractions that check items) answers `needs_acknowledgement` with `affected_subscriptions` and writes nothing until `acknowledge_invalidation` is true. `task_manager` takes Claude Code profiles only. Runs already started keep the profile they started with. |
 | `/api/v1/model_uses/clear` | POST | `model_uses.clear`. Removes the use's role-layer choice, with the same refusals, operator requirement and acknowledgement as `model_uses.set`. A use with no built-in profile (`memory_retro`) then shows its `problem` and does not run. |
