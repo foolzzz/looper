@@ -20,7 +20,7 @@ How the agent system works today is described in
 
 ### Changed
 
-- **Failure typing records by default.** With no `engine.failure_typing` row, failed runs are classified and stored (`record`). An explicit `off` still writes a record's close exactly as before. `act` stays off until set. An unknown stored value, or a read that fails, still counts as `off`.
+- **Failure typing records by default** ([#2037](https://github.com/foolzzz/looper/pull/2037)). With no `engine.failure_typing` row, failed runs are classified and stored (`record`). An explicit `off` still writes a record's close exactly as before. `act` stays off until set. An unknown stored value, or a read that fails, still counts as `off`.
 
 ## [2.15.52] - 2026-12-01
 
