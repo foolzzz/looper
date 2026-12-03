@@ -271,15 +271,22 @@ async def _stored_raw() -> Mapping:
 
 
 async def with_stored_token(body: Mapping) -> Mapping:
-    """An obs-srv update that names no token and no token file keeps the stored one (the token is write-only, so
-    a client never has it to send back); naming either replaces whichever was stored."""
-    if body.get("backend") != OBS_SRV or any(body.get(key) not in (None, "")
-                                             for key in ("obs_srv_token", "obs_srv_token_file")):
+    """An obs-srv update keeps what the stored setting has for a field the body leaves out: the token (write-only, so
+    a client never has it to send back; naming a token or a token file replaces whichever was stored) and the admin
+    address (a client that does not know the field must not drop it by omission; naming it as null or empty clears it)."""
+    if body.get("backend") != OBS_SRV:
+        return body
+    keep_token = all(body.get(key) in (None, "") for key in ("obs_srv_token", "obs_srv_token_file"))
+    keep_admin = "obs_srv_admin_url" not in body
+    if not keep_token and not keep_admin:
         return body
     stored = await _stored_raw()
     if stored.get("backend") != OBS_SRV:
         return body
-    return {**body, **{key: stored[key] for key in ("obs_srv_token", "obs_srv_token_file") if stored.get(key)}}
+    kept = {key: stored[key] for key in ("obs_srv_token", "obs_srv_token_file") if keep_token and stored.get(key)}
+    if keep_admin and stored.get("obs_srv_admin_url"):
+        kept["obs_srv_admin_url"] = stored["obs_srv_admin_url"]
+    return {**body, **kept}
 
 
 async def read_text(config: VaultConfig, path: str) -> str:

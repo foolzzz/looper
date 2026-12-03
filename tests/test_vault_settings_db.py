@@ -50,3 +50,53 @@ def test_saved_vault_becomes_unconfigured_when_its_folder_vanishes(
         assert await vault.active() is None
 
     run_db(test, monkeypatch)
+
+
+_OBS = {"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:18080", "obs_srv_token": "synthetic-token-0123456789",
+        "writable": ["codex-mem"], "rules_file": None}
+_ADMIN = "http://127.0.0.1:19090"
+
+
+def test_a_save_that_leaves_out_the_admin_address_keeps_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        from looper.agents import task_manager_sandbox as sandbox
+
+        await vault.update_settings({**_OBS, "obs_srv_admin_url": _ADMIN})
+        # What the settings page sends: no token typed, no admin field.
+        page = {"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:18080", "obs_srv_vault": None,
+                "writable": ["codex-mem", "notes"], "rules_file": None}
+        view = await vault.update_settings(page)
+        assert view["obs_srv_admin_url"] == _ADMIN
+        denials = await vault.sandbox_denials()
+        assert denials.admin_url == _ADMIN
+        assert set(sandbox.vault_denied_domains(_ADMIN)) and "127.0.0.1:19090" in sandbox.vault_denied_domains(_ADMIN)
+        # A save that names a new token also keeps it.
+        await vault.update_settings({**_OBS, "obs_srv_token": "another-synthetic-token-0123"})
+        assert (await vault.sandbox_denials()).admin_url == _ADMIN
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("cleared", [None, ""])
+def test_naming_the_admin_address_as_empty_clears_it(monkeypatch: pytest.MonkeyPatch, cleared: str | None) -> None:
+    async def test(pool: Any) -> None:
+        await vault.update_settings({**_OBS, "obs_srv_admin_url": _ADMIN})
+        view = await vault.update_settings({**_OBS, "obs_srv_admin_url": cleared})
+        assert view["obs_srv_admin_url"] is None
+        assert (await vault.sandbox_denials()).admin_url is None
+
+    run_db(test, monkeypatch)
+
+
+def test_naming_another_admin_address_replaces_it_and_a_bad_one_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        from looper.agents import projects
+
+        await vault.update_settings({**_OBS, "obs_srv_admin_url": _ADMIN})
+        view = await vault.update_settings({**_OBS, "obs_srv_admin_url": "http://127.0.0.1:19091"})
+        assert view["obs_srv_admin_url"] == "http://127.0.0.1:19091"
+        with pytest.raises(projects.RequestError):
+            await vault.update_settings({**_OBS, "obs_srv_admin_url": "nope"})
+        assert (await vault.sandbox_denials()).admin_url == "http://127.0.0.1:19091"
+
+    run_db(test, monkeypatch)
