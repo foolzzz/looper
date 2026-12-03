@@ -343,12 +343,18 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     when the operator speaks in a group. Runtimes declare their supported launch
     modes (`platform_tools`, `restricted_read`, `full`); a non-main turn requires
     the `platform_tools` mode and is refused otherwise, without falling back to
-    main. Claude Code, the in-process API runtime and the DSH runner pool declare
-    that mode. The DSH one-shot CLI path (`[runtimes] dsh = "cli"`, also the
-    fallback when the runner's Node/DSH prerequisites are missing) and the other
-    runtimes (Codex, Coco, OMP, Grok, Cursor Agent, pi and the ACP reviewer)
-    declare only the full mode, so their non-main turns are refused. Main's
-    launch is unchanged.
+    main. Claude Code, the in-process API runtime and the DSH runner pool
+    (`[runtimes] dsh = "runner"`, the default) declare that mode. When the
+    runner's Node/DSH prerequisites are missing there is no CLI fallback: the
+    installed adapter still declares `platform_tools`, and every launch fails
+    at start with a hint to set `dsh = "cli"` in the ops file by hand. The
+    one-shot CLI path (`dsh = "cli"`) declares only the full mode, and so does
+    the `dsh = "sdk"` transport while its experimental worker is off
+    (`SdkBoundRuntime` extends the CLI adapter), so their non-main turns are
+    refused. With `dsh_sdk_worker = "on"` the sdk Worker adapter extends the
+    runner adapter and keeps `platform_tools`. The other runtimes (Codex, Coco,
+    OMP, Grok, Cursor Agent, pi and the ACP reviewer) also declare only the
+    full mode. Main's launch is unchanged.
     Claude Code shares only its CLI login with the operator (the original
     keychain namespace on macOS), keeping settings and histories separate.
     A default macOS keychain login retains the original `HOME` so its native
