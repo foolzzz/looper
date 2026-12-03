@@ -134,7 +134,7 @@ describe("Knowledge vault settings", () => {
 
   const OBS: VaultSettings = {
     configured: true, backend: "obs-srv", obs_srv_url: "http://obs.local:9000", token_configured: true,
-    obs_srv_token_file: null, obs_srv_vault: "work", path: null, writable: ["codex-mem"], rules_file: null,
+    obs_srv_token_file: null, obs_srv_vault: "work", obs_srv_root: "codex-mem", obs_srv_scope: "root", path: null, writable: ["codex-mem"], rules_file: null,
     profile_source: "关于我.md", git: false, problem: null,
   };
 
@@ -148,12 +148,13 @@ describe("Knowledge vault settings", () => {
     await edit("obs-srv URL", " http://obs.local:9000 ");
     await edit("obs-srv token", "tok-123");
     await edit("obs-srv vault", "work");
+    await edit("obs-srv root folder", " codex-mem/ ");
     expect((field("obs-srv token") as HTMLInputElement).type).toBe("password");
     put = async () => Response.json({ status: "ok", result: OBS });
     await submit();
     expect(JSON.parse(String(sent().body))).toEqual({
       backend: "obs-srv", obs_srv_url: "http://obs.local:9000", obs_srv_vault: "work", obs_srv_token: "tok-123",
-      writable: [], rules_file: null });
+      obs_srv_root: "codex-mem/", writable: [], rules_file: null });
     expect(field("obs-srv token").value).toBe("");
     expect(container.innerHTML).not.toContain("tok-123");
     expect(container.textContent).toContain("A token is configured.");
@@ -165,10 +166,26 @@ describe("Knowledge vault settings", () => {
     expect(field("obs-srv URL").value).toBe("http://obs.local:9000");
     expect(field("obs-srv vault").value).toBe("work");
     await edit("obs-srv vault", "");
+    put = async () => Response.json({ status: "ok", result: { ...OBS, obs_srv_vault: null } });
     await submit();
     expect(JSON.parse(String(sent().body))).toEqual({
-      backend: "obs-srv", obs_srv_url: "http://obs.local:9000", obs_srv_vault: null, writable: ["codex-mem"],
-      rules_file: null });
+      backend: "obs-srv", obs_srv_url: "http://obs.local:9000", obs_srv_vault: null, obs_srv_root: "codex-mem",
+      writable: ["codex-mem"], rules_file: null });
+    expect(container.textContent).toContain("Scope: the folder codex-mem only.");
+  });
+
+  it("makes the whole-vault choice explicit and warns about personal areas", async () => {
+    settings = { ...OBS, obs_srv_root: null, obs_srv_scope: null, problem: "scope is not configured" };
+    await render();
+    expect(container.textContent).toContain("Scope: not configured.");
+    await act(async () => {
+      const select = field("obs-srv scope") as unknown as HTMLSelectElement;
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(select, "whole_vault");
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(container.textContent).toContain("Looper will be able to read the whole vault, including personal areas.");
+    await submit();
+    expect(JSON.parse(String(sent().body))).toMatchObject({ obs_srv_root: null, obs_srv_scope: "whole_vault" });
   });
 
   it("shows the last obs-srv connection check and does not repeat a typed token", async () => {

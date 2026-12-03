@@ -23,6 +23,12 @@ from tests.test_projects_api import _call, _server
 pytestmark = pytest.mark.usefixtures("current_turn")
 
 
+@pytest.fixture(autouse=True)
+def _no_obs_srv_stored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests have no database: a conversation's vault change reads the stored obs-srv connection, here none."""
+    monkeypatch.setattr(vault, "stored_connection", AsyncMock(return_value=None))
+
+
 @pytest.fixture
 def stored_vault(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     """The settings table in memory; all validation, serialization and readback are the real vault's."""
@@ -275,15 +281,24 @@ def test_the_vault_action_preserves_dashboard_validation_errors(monkeypatch: pyt
     assert caught.value.code is ErrorCode.INVALID and "bad vault" in str(caught.value)
 
 
-def test_the_manager_view_shows_obs_srv_backend_and_url_without_a_path_or_token(
+def test_the_manager_view_shows_obs_srv_backend_url_and_scope_without_a_path_or_token(
         monkeypatch: pytest.MonkeyPatch) -> None:
     from looper.agents import api_v1
     from looper.agents.v1_domains import gateway
-    from looper.agents.v1_domains.settings_pages import _COMPACT_VAULT_OBS_SRV
+    from looper.agents.v1_domains.settings_pages import (
+        VAULT_SETTINGS, _COMPACT_VAULT_EXCLUDED, _COMPACT_VAULT_FILES, _COMPACT_VAULT_OBS_SRV)
+
+    assert set(_COMPACT_VAULT_FILES["properties"]) == set(VAULT_SETTINGS["properties"]) - set(_COMPACT_VAULT_EXCLUDED)
+    assert {"token_configured", "obs_srv_token_file"} <= set(_COMPACT_VAULT_EXCLUDED)
+    assert "path" not in _COMPACT_VAULT_OBS_SRV["properties"]
+    assert {"backend", "obs_srv_url", "obs_srv_root", "obs_srv_scope"} <= set(_COMPACT_VAULT_OBS_SRV["properties"])
+    for hidden in ("token_configured", "obs_srv_token_file", "obs_srv_vault"):
+        assert hidden not in _COMPACT_VAULT_OBS_SRV["properties"]
 
     token = "obs-srv-token-value"
     vault_view = {**_view(), "configured": True, "backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9",
                   "token_configured": True, "obs_srv_token_file": "/tmp/token", "obs_srv_vault": "work",
+                  "obs_srv_root": "codex-mem", "obs_srv_scope": "root",
                   "path": None, "obs_srv_token": token}
     monkeypatch.setattr(gateway, "settings", AsyncMock(return_value={"enabled": False, "port": None, "aliases": []}))
     monkeypatch.setattr(settings.db_profiles, "list_profiles", AsyncMock(return_value=[]))
@@ -295,12 +310,19 @@ def test_the_manager_view_shows_obs_srv_backend_and_url_without_a_path_or_token(
     call = Call({"action": "view"}, Turn("web", "A"), SimpleNamespace(runtime_root=None))
     shown = asyncio.run(settings._settings(call))["knowledge_vault"]
     assert shown == {"configured": True, "backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9",
+                     "obs_srv_root": "codex-mem", "obs_srv_scope": "root",
                      "writable": [], "rules_file": None, "problem": None}
     assert "path" not in shown and token not in json.dumps(shown)
     assert "token_configured" not in shown and "obs_srv_token_file" not in shown
     api_v1.validate_arguments(_COMPACT_VAULT_OBS_SRV, shown)
     with pytest.raises(OpError):
         api_v1.validate_arguments(_COMPACT_VAULT_OBS_SRV, {**shown, "obs_srv_token": token})
+
+    vault.settings_view.return_value = {**vault_view, "obs_srv_root": None, "obs_srv_scope": "whole_vault"}
+    whole = asyncio.run(settings._settings(call))["knowledge_vault"]
+    assert whole["obs_srv_scope"] == "whole_vault" and whole["obs_srv_root"] is None
+    assert "obs_srv_token_file" not in whole and token not in json.dumps(whole)
+    api_v1.validate_arguments(_COMPACT_VAULT_OBS_SRV, whole)
 
 
 def test_the_global_settings_view_includes_the_vault_without_git(monkeypatch: pytest.MonkeyPatch) -> None:

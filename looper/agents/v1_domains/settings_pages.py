@@ -31,7 +31,8 @@ VAULT_SETTINGS = _object({
     "configured": _BOOL, "path": _NULL_STR, "writable": _array(_STR), "rules_file": _NULL_STR,
     "manager_read": _BOOL, "profile_source": _STR, "worktree_root": _NULL_STR, "git": _BOOL, "problem": _NULL_STR,
     "backend": {"type": "string", "enum": ["obs-srv"]}, "obs_srv_url": _NULL_STR, "token_configured": _BOOL,
-    "obs_srv_token_file": _NULL_STR, "obs_srv_vault": _NULL_STR,
+    "obs_srv_token_file": _NULL_STR, "obs_srv_vault": _NULL_STR, "obs_srv_root": _NULL_STR,
+    "obs_srv_scope": {"anyOf": [{"type": "string", "enum": ["root", "whole_vault"]}, {"type": "null"}]},
 }, ["configured", "path", "writable", "rules_file", "manager_read", "profile_source", "git", "problem"], closed=True)
 SCHEMAS = {"SchedulerSetting": SCHEDULER_SETTING, "SchedulerSettings": SCHEDULER_SETTINGS,
            "WaitSetting": WAIT_SETTING, "WaitSettings": WAIT_SETTINGS, "VaultSettings": VAULT_SETTINGS}
@@ -41,12 +42,21 @@ LLMREC_LIMIT = _object({"value": {"type": "number"}, "built_in": {"type": "numbe
                         "source": {"type": "string", "enum": ["setting", "built-in"]}}, closed=True)
 LLMREC_LIMITS = _object({name: LLMREC_LIMIT for name in ("retention_days", "max_total_mb")}, closed=True)
 
-# Files keeps path. obs-srv has no path and no token fields: backend and URL instead.
+# Stripped from the Manager's compact view. The two shapes below put backend, URL,
+# root and scope back on the obs-srv shape only. The token and the token file stay out.
+_COMPACT_VAULT_EXCLUDED = (
+    "git", "manager_read", "profile_source", "worktree_root", "backend",
+    "obs_srv_url", "token_configured", "obs_srv_token_file",
+    "obs_srv_vault", "obs_srv_root", "obs_srv_scope",
+)
 _COMPACT_VAULT_FILES = _object({
-    "configured": _BOOL, "path": _NULL_STR, "writable": _array(_STR), "rules_file": _NULL_STR, "problem": _NULL_STR,
+    name: schema for name, schema in VAULT_SETTINGS["properties"].items() if name not in _COMPACT_VAULT_EXCLUDED
 }, closed=True)
 _COMPACT_VAULT_OBS_SRV = _object({
-    "configured": _BOOL, "backend": {"type": "string", "enum": ["obs-srv"]}, "obs_srv_url": _NULL_STR,
+    "configured": _BOOL, "backend": VAULT_SETTINGS["properties"]["backend"],
+    "obs_srv_url": VAULT_SETTINGS["properties"]["obs_srv_url"],
+    "obs_srv_root": VAULT_SETTINGS["properties"]["obs_srv_root"],
+    "obs_srv_scope": VAULT_SETTINGS["properties"]["obs_srv_scope"],
     "writable": _array(_STR), "rules_file": _NULL_STR, "problem": _NULL_STR,
 }, closed=True)
 _COMPACT_VAULT = {"oneOf": [_COMPACT_VAULT_FILES, _COMPACT_VAULT_OBS_SRV]}
@@ -93,7 +103,8 @@ _VAULT_UPDATE = _object({"path": _NULL_STR, "writable": _array(_STR), "rules_fil
                          "manager_read": _BOOL, "profile_source": _STR, "worktree_root": _NULL_STR,
                          "backend": {"type": "string", "enum": ["files", "obs-srv"]}, "obs_srv_url": _STR,
                          "obs_srv_token_file": _NULL_STR, "obs_srv_token": _NULL_STR,
-                         "obs_srv_vault": _NULL_STR}, [], closed=True) | {"minProperties": 1}
+                         "obs_srv_vault": _NULL_STR, "obs_srv_root": _NULL_STR,
+                         "obs_srv_scope": {"type": "string", "enum": ["root", "whole_vault"]}}, [], closed=True) | {"minProperties": 1}
 
 OPERATIONS = (
     _operation("scheduler_settings.get", "Read scheduler settings and their effective sources.",

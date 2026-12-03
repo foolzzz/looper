@@ -234,7 +234,10 @@ DSH 插件是引擎属性，不进能力目录。本节只描述登记：把操�
 - **冒烟**：用本地假端点启动一次 `dsh --profile` 副本，stdout 出现非协议行则以 `stdout_polluted` 拒绝登记；工具集与不带插件的基线启动做差得到该插件注册的工具；插件工具与内置工具同名（定义不同，或同名出现两次）时记录并以 `tool_name_collision` 拒绝，不会被集合差悄悄吃掉（定义逐字节相同的同名工具无法区分，属已知限制）。冒烟没有沙箱，环境从空构造（私有 HOME 与 DSH home，无操作者令牌与数据库地址，本地假模型端点）。
 - **版本**：同名重登是新的不可变版本并成为默认选择，旧版本保留给运行中的会话；回滚是 `select` 旧版本；被 Profile 引用的插件不能卸载，错误里点名这些 Profile（引用查询随 Profile 字段落地，当前没有 Profile 字段，返回空）。
 - **可选内置插件**：显式白名单（代码常量，逐个评审），排除 hooks 桥和 MCP 客户端；config 键必须已知，路径型取值必须是绝对路径并通过与源目录相同的检查，config 进指纹，导出时凡键名含 key/token/secret/pass/pwd/jwt/private/auth/credential/cookie/session 的字符串、对象和数组整体掩码，形如 `Bearer …` 的取值掩码，URL 里的用户名密码和查询串/片段里名字像秘密的参数值替换，形如 JWT、常见令牌前缀、长令牌样 blob 或自带 token/secret 字样的无空白取值整体掩码，名字像秘密的键下的数字掩码（`max`、`limit`、`timeout` 这类计数键除外），路径值只留哈希。
-- **未包含**：dashboard 页面、网关与平台工具；使用见第 11 节。
+- **控制台界面（实验）**：
+  - Settings → Agent Runtimes 展示 **DSH 本地插件** 卡片（带 Experimental / 实验标记）：读取并经确认切换实验开关（`dsh_plugins.switch_get` / `switch_update`），展示 `loopercli dsh-plugins register` 与 `loopercli confirm` 登记命令（登记保留在 CLI，因为需要核对服务端暂存的文件清单与指纹），列出已登记插件的名称、版本、短指纹、工具和当前选用版本，支持切换选用版本（`dsh_plugins.select`）与卸载（`dsh_plugins.unregister` 经确认执行，被 Profile 引用时行内展示服务端拒绝原因）。
+  - Settings → Agent Profiles 编辑 DSH 运行时的 Profile 时，展示带 Experimental / 实验标记的已登记插件勾选列表（显示版本与短指纹），旁边给出沙箱约束与模型 API key 两条警示原文，保存写入 `engine_options.dsh_plugins`（未改动勾选时省略该字段以保留既有配置），服务端返回的类型化拒绝原因（非 Worker 角色、agent room 开启、开关关闭等）在勾选区行内展示。
+- **未包含**：网关与平台工具，以及网页端直接登记插件；sdk 入口使用见第 11 节。
 
 
 ## 11. Profile 使用本地插件（实验，默认关闭）
@@ -246,4 +249,5 @@ DSH 插件是引擎属性，不进能力目录。本节只描述登记：把操�
 - **Reviewer**：以 `Access.FULL` 启动（`Launch.access_level` 只对 Planner 返回只读），因此不给 Reviewer 绑定带插件的 Profile。
 - **启动计划**（纯函数 `dsh_sdk_launch.plan_launch`）：对每个插件 `verify_registered`；patch 的 insert 条目与 #1990 的组合合并；插件树从存储只读引用到每次新建的 home；守卫白名单只多出记录在案的插件工具；清单含每个插件的名称、版本、指纹、config 哈希和 patch 哈希。已固定的旧指纹仍可启动，只有「没有选中版本」算未选。
 - **开关**：操作者专用的 `dsh_plugins.switch_get` 与 `switch_update`，说明里写明「在准入网关上线之前，插件还能读到这个 Profile 的模型 API key。」
-- **未包含**：sdk 入口本身（#1989）；在它合入前 `sdk_entry_enabled` 恒为假，带插件的 Profile 启动即拒绝。
+- **接入 sdk Worker 路径**：`[runtimes] dsh = "sdk"` 且 `dsh_sdk_worker = "on"` 时，装上 Worker 适配器才会把 `sdk_entry_enabled` 置真，管理器关闭时还原；没装适配器的进程里带插件的 Profile 仍启动即拒绝。Worker 的 `hosted_run` 发现 Profile 带插件，就把启动计划推迟到 `SdkRun.launch()`：此刻才读操作者开关（不沿用准备阶段的读数）、才启动引擎一次，再调用 `plan_launch`；任何拒绝（校验失败、开关已关、版本未选）都是带 `plugin_launch_refused` 的类型化步骤失败，发生在模型进程启动之前，并清掉计划已写的目录。进程用计划的新 profile 启动（`--profile` 不再是固定的 `sdk`）；启动后的 `require_active` 与不带插件时是同一套检查，首个请求的工具集必须等于角色工具加上记录在案的插件工具，否则停进程。启动清单写进该步骤的运行记录（`dsh_plugin_launch`），内容只有名称、版本、指纹、config 哈希、patch 哈希和工具名，不含 config 本身。agent room 的运行在计划之前就被拒。
+- **验收脚本**（保留为回归测试）：`tests/test_dsh_sdk_worker_plugins.py`（假进程，默认运行）和 `tests/test_dsh_sdk_worker_installed.py`（真实 dsh，`LOOPER_TEST_INSTALLED_DSH=1`，模型端点是回环桩，脚本化一次插件工具调用）：插件工具出现在首个请求的工具列表里并只被调用一次；步骤输出按 Planner 读取的方式记录；清单记录插件名与指纹；负例：改动已登记插件的一个字节，启动被拒、零请求。

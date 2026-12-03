@@ -45,9 +45,29 @@ class InputResident(_Resident):
             raise
 
 
-@pytest.fixture
-def enabled(monkeypatch):
-    monkeypatch.setattr(chat_settings, "_mid_turn_input_enabled", True, raising=False)
+def switch_off(monkeypatch):
+    """Turn every mid-turn switch off, whichever mode the fixture selected."""
+    monkeypatch.setattr(chat_settings, "_mid_turn_input_enabled", False)
+    monkeypatch.setattr(chat_settings, "_mid_turn_on_demand", False)
+
+
+@pytest.fixture(params=["all", "on_demand_steer"])
+def enabled(request, monkeypatch):
+    """The global switch (messages carry no field), or only the per-message key with every user message sent
+    as ``delivery=steer``: the merge paths below must behave the same in both."""
+    if request.param == "all":
+        monkeypatch.setattr(chat_settings, "_mid_turn_input_enabled", True, raising=False)
+    else:
+        monkeypatch.setattr(chat_settings, "_mid_turn_input_enabled", False, raising=False)
+        monkeypatch.setattr(chat_settings, "_mid_turn_on_demand", True, raising=False)
+        create = MessageEnvelope.create.__func__
+
+        def steered(cls, **kwargs):
+            if kwargs.get("message_type") is MessageType.USER_MESSAGE and kwargs.get("target") == MANAGER_ADDRESS:
+                kwargs["payload"] = {**kwargs["payload"], "delivery": "steer"}
+            return create(cls, **kwargs)
+
+        monkeypatch.setattr(MessageEnvelope, "create", classmethod(steered))
     monkeypatch.setattr(session_routing, "_routing_enabled", True)
     async def operator(channel_id):
         return OPEN_ID
@@ -251,7 +271,7 @@ def test_disabling_input_keeps_pending_settlement_order(enabled, tmp_path):
         try:
             await rig.bus.publish(second)
             await asyncio.wait_for(entered.wait(), 5)
-            enabled.setattr(chat_settings, "_mid_turn_input_enabled", False)
+            switch_off(enabled)
             await rig.bus.publish(third)
             await drained(rig)
             release.set()
@@ -552,7 +572,7 @@ def test_resume_retry_preserves_accepted_inputs(enabled, tmp_path, disable_befor
         await rig.bus.publish(second)
         await until(lambda: bool(rig.main.inputs))
         if disable_before_retry:
-            enabled.setattr(chat_settings, "_mid_turn_input_enabled", False)
+            switch_off(enabled)
         rig.main.release.set()
         await rig.reply(first)
         await rig.reply(second)
