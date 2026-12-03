@@ -58,6 +58,17 @@ describe("Work task row", () => {
     expect(host.querySelector("[data-gate-question]")).toBeNull();
   });
 
+  it("shows the unread dot only when the server says unseen", () => {
+    const running = {
+      ...base, status: "running", group: "in_progress", needs_you: false, waiting_gates: 0,
+      last_seq: 50, last_activity_at: "2026-12-02T12:00:00Z", unseen: false,
+    };
+    act(() => root.render(<WorkTaskLink task={running} current={false} onActivate={vi.fn()} />));
+    expect(host.querySelector("[data-unseen]")).toBeNull();
+    act(() => root.render(<WorkTaskLink task={{ ...running, last_seq: 1, last_activity_at: "2020-01-01T00:00:00Z", unseen: true }} current={false} onActivate={vi.fn()} />));
+    expect(host.querySelector("[data-unseen]")?.textContent).toContain("未读");
+  });
+
   it("uses the local creation time for an untitled task without displaying its id", () => {
     const created = "2026-11-25T10:20:00Z";
     const local = new Date(created).toLocaleString("zh-CN", {

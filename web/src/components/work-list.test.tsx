@@ -213,6 +213,8 @@ describe("Work list", () => {
     const entry = schedules.querySelector("[data-schedules-entry]")!;
     expect(entry.getAttribute("href")).toBe("#schedules");
     expect(entry.textContent).toBe("定时任务 · 失败共 2 · 有任务在跑");
+    expect(entry.className).not.toContain("mx-");
+    expect(entry.className).toContain("px-3");
     expect(schedules.querySelector("a[href^='#work/task/']")).toBeNull();
     expect(calls.some((call) => call.url.includes("/tasks/page"))).toBe(false);
     expect(host.querySelector('[aria-label="最近完成"]')?.textContent).toContain("最近完成");
@@ -274,8 +276,9 @@ describe("Work list", () => {
     await show();
     expect(seen).toEqual({ open: 2, schedules: 2 });
     expect(host.querySelector('[data-work-group="needs_you"] h2')?.textContent).toBe("等你回复");
-    expect(host.querySelector("[data-schedules-entry]")?.textContent).toBe("定时任务 · 失败 3 · 有任务在跑");
-    expect(host.textContent).not.toMatch(/共|已加载/);
+    expect(host.querySelector("[data-schedules-entry]")?.textContent).toBe("定时任务 · 已加载失败 1 · 有任务在跑");
+    expect(host.textContent).not.toMatch(/共/);
+    expect(host.querySelector("[data-schedules-entry]")?.textContent).not.toContain("失败 3");
   });
 
   it("does not call a loaded count a total when the response has no total", async () => {
@@ -284,8 +287,29 @@ describe("Work list", () => {
     scheduleCursor = "more-schedules";
     await show();
     expect(host.querySelector('[data-work-group="needs_you"] h2')?.textContent).toBe("等你回复 · 已加载 3");
-    expect(host.querySelector("[data-schedules-entry]")?.textContent).toBe("定时任务 · 失败 3（已加载） · 有任务在跑");
-    expect(host.textContent).not.toMatch(/共/);
+    expect(host.querySelector("[data-schedules-entry]")?.textContent).toBe("定时任务 · 已加载失败 1 · 有任务在跑");
+    expect(host.textContent).not.toMatch(/失败共|失败 3/);
+  });
+
+  it("counts loaded failing schedules instead of summing their consecutive failures", async () => {
+    withTotals = false;
+    handler = (url, method, body) => {
+      if (url.includes("tasks/work_list") && body.section === "schedules") {
+        return { status: 200, body: { status: "ok", result: {
+          schedules: [
+            { ...SCHEDULE, schedule_id: "s1", consecutive_failures: 4, running: false },
+            { ...SCHEDULE, schedule_id: "s2", consecutive_failures: 0, running: false },
+            { ...SCHEDULE, schedule_id: "s3", consecutive_failures: 2, running: true },
+          ],
+          next_cursor: null,
+        } } };
+      }
+      return answer(url, method, body);
+    };
+    await show();
+    const entry = host.querySelector("[data-schedules-entry]");
+    expect(entry?.textContent).toBe("定时任务 · 已加载失败 2 · 有任务在跑");
+    expect(entry?.textContent).not.toMatch(/失败 6|失败共|失败 4/);
   });
 
   it("degrades", async () => {

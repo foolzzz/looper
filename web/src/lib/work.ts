@@ -81,8 +81,6 @@ export interface SelectResult {
 const LAST_PROJECT = "looper.work.last-project";
 const SCROLL_KEY = "looper.work.scroll";
 const SELECTION_KEY = "looper.work.selection";
-const COLLAPSED_KEY = "looper.work.collapsed-projects";
-const ENDED_OPEN_KEY = "looper.work.ended-open";
 
 function readStore(store: Storage, key: string): string | null {
   try {
@@ -107,14 +105,23 @@ function viewValue<T>(key: string, fallback: T): T {
   catch { return fallback; }
 }
 
+type ActivityNote = (taskId: string, seq: number) => void;
+const activityNotes = new Set<ActivityNote>();
+
+/** A live activity event for an open task. The work page marks it seen; nothing here reads on a timer. */
+export function noteWorkActivity(taskId: string, seq: number): void {
+  if (!taskId || !(seq > 0)) return;
+  activityNotes.forEach((note) => note(taskId, seq));
+}
+
+export function subscribeWorkActivity(note: ActivityNote): () => void {
+  activityNotes.add(note);
+  return () => { activityNotes.delete(note); };
+}
+
 export const workStorage = {
   pages: (key: string): number => Math.max(1, Number(viewValue(`pages.${key}`, 1)) || 1),
   setPages: (key: string, count: number) => writeStore(sessionStorage, `looper.work.pages.${key}`, String(count)),
-  expanded: (): string[] => {
-    const value = viewValue<unknown>("expanded", []);
-    return Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : [];
-  },
-  setExpanded: (ids: string[]) => writeStore(sessionStorage, "looper.work.expanded", JSON.stringify(ids)),
   filters: (): { project: string; status: string } => {
     const value = viewValue("filters", { project: "", status: "" });
     return { project: typeof value.project === "string" ? value.project : "", status: typeof value.status === "string" ? value.status : "" };
@@ -126,17 +133,6 @@ export const workStorage = {
   setScroll: (n: number) => writeStore(sessionStorage, SCROLL_KEY, String(n)),
   selection: () => readStore(sessionStorage, SELECTION_KEY),
   setSelection: (value: string) => writeStore(sessionStorage, SELECTION_KEY, value),
-  collapsed: (): string[] => {
-    try {
-      const value = JSON.parse(readStore(localStorage, COLLAPSED_KEY) ?? "[]") as unknown;
-      return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-    } catch {
-      return [];
-    }
-  },
-  setCollapsed: (ids: string[]) => writeStore(localStorage, COLLAPSED_KEY, JSON.stringify(ids)),
-  endedOpen: () => readStore(localStorage, ENDED_OPEN_KEY) === "true",
-  setEndedOpen: (open: boolean) => writeStore(localStorage, ENDED_OPEN_KEY, open ? "true" : "false"),
 };
 
 function done<T>(value: T | V1PendingConfirmation): T {
@@ -262,17 +258,17 @@ export function waitingHeading(total: number | null, loaded: number, paging: boo
 }
 
 /**
- * `failingTotal` is the schedules page's failing_total (every page). Without it, a sum of the
- * loaded rows is labelled as loaded whenever another page exists.
+ * `failingTotal` is the schedules page's failing_total (every failing schedule, all pages).
+ * Without it, the loaded pages are not a total: count schedules that have failures, and say so.
  */
 export function scheduleSummary(failingTotal: number | null, schedules: WorkSchedule[], paging: boolean): string {
   const running = schedules.some((item) => item.running);
   const run = running ? " · 有任务在跑" : "";
   if (typeof failingTotal === "number") return `定时任务 · 失败共 ${failingTotal}${run}`;
-  const failures = schedules.reduce((sum, item) => sum + item.consecutive_failures, 0);
-  const loaded = paging ? "（已加载）" : "";
-  const fail = failures > 0 ? ` · 失败 ${failures}${loaded}` : paging ? " · 已加载" : "";
-  return `定时任务${fail}${run}`;
+  const failing = schedules.filter((item) => item.consecutive_failures > 0).length;
+  if (failing > 0) return `定时任务 · 已加载失败 ${failing}${run}`;
+  if (paging) return `定时任务 · 已加载${run}`;
+  return `定时任务${run}`;
 }
 
 export function taskTitle(title: string | null | undefined, createdAt?: string, taskId?: string): string {

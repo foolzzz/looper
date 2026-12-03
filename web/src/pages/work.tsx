@@ -14,19 +14,21 @@ import { WorkCost } from "@/components/work-cost";
 import { WorkControls, type WorkControlResult } from "@/components/work-controls";
 import { WorkDraft } from "@/components/work-draft";
 import { openWorkGate } from "@/components/work-activity-feed";
-import { fetchTaskDetail, isActiveTask, TaskDetailError, type TaskDetail, type UserGate } from "@/lib/api";
+import { fetchTaskDetail, isActiveTask, streamTaskActivity, TaskDetailError, type TaskDetail, type UserGate } from "@/lib/api";
 import { startPolling } from "@/lib/polling";
 import { callV1, V1Error } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
 import { TaskStatusMark } from "@/pages/tasks";
 import {
-  awaitingTaskWorkspace, isMissingOperation, isUnstartedTask, markSeen, taskConversationsGet, taskTitle,
-  workStatusLabel, workSelection, workStorage,
+  awaitingTaskWorkspace, isMissingOperation, isUnstartedTask, markSeen, subscribeWorkActivity, taskConversationsGet,
+  taskTitle, workStatusLabel, workSelection, workStorage,
 } from "@/lib/work";
 import { isGateShown } from "@/lib/gates";
 import { WorkConversationStateProvider, useWorkConversationStore, workConversationKey } from "@/lib/use-work-conversation-state";
 
 const LINK = "text-sm text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+const MARK_SEEN_GAP_MS = 5000;
+const ENDED_TASK = new Set(["completed", "failed", "cancelled", "stopped"]);
 
 /** Next generation for one task's shared detail. A late result from an older number is dropped. */
 function takeDetailEpoch(epochs: Map<string, number>, id: string): number {
@@ -245,31 +247,61 @@ function WorkPageContent({
     return () => ctrl.abort();
   }, [taskId, retry, rememberSeen]);
   const taskOpen = detail.id === taskId && Boolean(detail.task);
+  const taskEnded = ENDED_TASK.has(selected?.status ?? "");
+  // Mark seen again only when a newer event arrives, at most once per gap. No read while the page is
+  // hidden or the task has ended. An active task's feed already has the live stream; other open tasks
+  // follow that same stream here so a quiet page does not keep asking.
   useEffect(() => {
-    if (!taskId || !taskOpen) return;
-    const ctrl = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (!taskId || !taskOpen || taskEnded) return;
     let stopped = false;
-    const tick = () => {
-      callV1<{ activity: { seq: number }[] }>("/api/v1/tasks/activity", { task_id: taskId, limit: 1 }, { signal: ctrl.signal })
-        .then((activity) => {
-          if (stopped || ctrl.signal.aborted || "status" in activity) return;
-          rememberSeen(taskId, Math.max(0, ...activity.activity.map(event => event.seq)));
-        })
-        .catch(() => {
-          // The next interval tries the latest seq again. Leaving the page aborts this read.
-        })
-        .finally(() => {
-          if (!stopped) timer = setTimeout(tick, 5000);
-        });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopStream: (() => void) | undefined;
+    let latest = -1;
+    let markedAt = Date.now();
+    const hidden = () => document.visibilityState === "hidden";
+    const marked = () => seen.current.startsWith(`${taskId}:`) ? Number(seen.current.slice(taskId.length + 1)) : -1;
+    const clearTimer = () => { clearTimeout(timer); timer = undefined; };
+    const arm = () => {
+      if (stopped || hidden() || !(latest > marked())) return;
+      const wait = MARK_SEEN_GAP_MS - (Date.now() - markedAt);
+      if (wait <= 0) {
+        clearTimer();
+        const seq = latest;
+        markedAt = Date.now();
+        rememberSeen(taskId, seq);
+        return;
+      }
+      if (timer !== undefined) return;
+      timer = setTimeout(() => { timer = undefined; arm(); }, wait);
     };
-    timer = setTimeout(tick, 5000);
+    const observe = (id: string, seq: number) => {
+      if (stopped || id !== taskId || !(seq > 0)) return;
+      latest = Math.max(latest, seq);
+      arm();
+    };
+    const unsubscribe = subscribeWorkActivity(observe);
+    const follow = () => {
+      if (stopped || hidden() || active || stopStream) return;
+      const since = Math.max(0, marked());
+      stopStream = streamTaskActivity(taskId, since, (event) => {
+        if (event.task_id === taskId && typeof event.seq === "number") observe(taskId, event.seq);
+      });
+    };
+    const onVisibility = () => {
+      if (hidden()) { clearTimer(); stopStream?.(); stopStream = undefined; return; }
+      follow();
+      arm();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    follow();
     return () => {
       stopped = true;
-      clearTimeout(timer);
-      ctrl.abort();
+      clearTimer();
+      unsubscribe();
+      stopStream?.();
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [taskId, taskOpen, rememberSeen]);
+  }, [taskId, taskOpen, taskEnded, active, rememberSeen]);
 
   useEffect(() => {
     if (sub === "") return;

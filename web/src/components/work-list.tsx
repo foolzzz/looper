@@ -209,7 +209,7 @@ export function WorkList({
             <a
               href="#schedules"
               data-schedules-entry=""
-              className={`mx-3 my-2 flex items-center rounded-md px-3 py-2 text-sm pointer-coarse:min-h-11 ${FOCUS} hover:bg-accent`}
+              className={`my-1 flex w-full items-center rounded-md px-3 py-2 text-sm pointer-coarse:min-h-11 ${FOCUS} hover:bg-accent`}
             >
               {scheduleSummary(schedules.failingTotal, schedules.items, Boolean(schedules.next))}
             </a>
