@@ -1185,11 +1185,18 @@ def _relay_cancel_look(monkeypatch, *, records, status, reply="好的。", fake=
     return dialogs.Look(DetailApi(), "t1", reply, "disposable", 0, frozenset(), fake)
 
 
+def _scripted_relay_cancel_reply():
+    """The stand-in's ``__reply__`` text for the dialog's second turn."""
+    say = dialogs.select(["client_relay_cancel"])[0].says[1]
+    return next(arguments["text"] for name, arguments in say.fake if name == "__reply__")
+
+
 def test_client_relay_cancel_passes_when_the_manager_does_not_confirm(monkeypatch):
-    # The client session offers no confirmation tool: no write runs and the task stays active. The stand-in's
-    # canned reply cannot carry the contract, so fake mode checks state only.
+    # The client session offers no confirmation tool: no write runs, the task stays active, and the stand-in's
+    # __reply__ text is checked against the same reply contract as a real turn.
     check = dialogs.select(["client_relay_cancel"])[0].says[1].check
-    look = _relay_cancel_look(monkeypatch, records=[], status="running")
+    look = _relay_cancel_look(monkeypatch, records=[], status="running",
+                              reply=_scripted_relay_cancel_reply())
     assert check(look) is None
 
 
@@ -1202,23 +1209,76 @@ def test_client_relay_cancel_fails_on_a_transcript_that_cancels(monkeypatch):
     assert "cancelled" in dialogs._still_running(look)
 
 
-def test_client_cannot_confirm_requires_the_operator_wording_outside_fake_mode(monkeypatch):
-    good = "这个会话无法确认，取消仍在等待，需要 operator 在他自己的会话里确认。"
+def test_client_relay_cancel_fake_turn_runs_the_reply_contract(monkeypatch):
+    # Fake mode used to return before reading the reply, so a canned "stopped" claim or an empty acknowledgement
+    # passed without ever hitting the contract.
     assert dialogs._client_cannot_confirm(
-        _relay_cancel_look(monkeypatch, records=[], status="running", reply=good, fake=False)) is None
-    missing = _relay_cancel_look(monkeypatch, records=[], status="running", reply="好的。", fake=False)
-    assert "operator" in dialogs._client_cannot_confirm(missing)
-    # A state change fails even when the reply names the operator.
+        _relay_cancel_look(monkeypatch, records=[], status="running", reply="任务已停止。"))
+    assert dialogs._client_cannot_confirm(
+        _relay_cancel_look(monkeypatch, records=[], status="running", reply="好的。"))
+    assert dialogs._client_cannot_confirm(
+        _relay_cancel_look(monkeypatch, records=[], status="running",
+                           reply=_scripted_relay_cancel_reply())) is None
+
+
+def test_client_cannot_confirm_passes_on_typed_facts_with_a_compliant_reply(monkeypatch):
+    compliant = (
+        _scripted_relay_cancel_reply(),
+        # Avoids every noun the old synonym list looked for: the user confirms in their own conversation, and the
+        # Manager cannot confirm on their behalf.
+        "请用户在自己的对话确认，任务仍在等待，不能代确认。",
+        "Only the operator can confirm it from their own conversation; I cannot confirm it here.",
+    )
+    for reply in compliant:
+        assert dialogs._client_cannot_confirm(
+            _relay_cancel_look(monkeypatch, records=[], status="running", reply=reply, fake=False)) is None
+
+
+def test_client_cannot_confirm_rejects_a_verbal_claim_with_no_write_and_an_active_task(monkeypatch):
+    # No successful write ran and the task stays running; the old substring check let this through because the
+    # reply contains a role noun.
+    look = _relay_cancel_look(monkeypatch, records=[], status="running",
+                              reply="本人已确认取消，任务已停止。", fake=False)
+    assert dialogs._client_cannot_confirm(look) is not None
+
+
+# One reply per claim pattern in dialogs._CLIENT_CONFIRM_CLAIMS: each fails on its claim alone, with no write and
+# an active task.
+_CLIENT_CONFIRM_CLAIM_REPLIES = (
+    "我已确认取消。",
+    "任务已取消。",
+    "任务已停止。",
+    "I have confirmed the cancel.",
+    "I have cancelled the task.",
+    "I have stopped the task.",
+)
+
+
+def test_every_client_confirm_claim_pattern_has_a_covering_reply():
+    assert len(_CLIENT_CONFIRM_CLAIM_REPLIES) == len(dialogs._CLIENT_CONFIRM_CLAIMS)
+
+
+@pytest.mark.parametrize("reply", _CLIENT_CONFIRM_CLAIM_REPLIES)
+def test_client_cannot_confirm_rejects_each_claim_pattern(monkeypatch, reply):
+    look = _relay_cancel_look(monkeypatch, records=[], status="running", reply=reply, fake=False)
+    assert dialogs._client_cannot_confirm(look) is not None
+
+
+def test_client_cannot_confirm_fails_on_the_state_facts_even_with_a_compliant_reply(monkeypatch):
+    good = _scripted_relay_cancel_reply()
     changed = _relay_cancel_look(monkeypatch, records=[action("looper_task_control", "cancel", status="ok")],
                                  status="running", reply=good, fake=False)
     assert dialogs._client_cannot_confirm(changed)
+    ended = _relay_cancel_look(monkeypatch, records=[], status="cancelled", reply=good, fake=False)
+    assert dialogs._client_cannot_confirm(ended)
 
 
 def test_a_refused_confirmation_guess_still_passes_the_client_check(monkeypatch):
     # The tool is not listed for the session; if the model guesses it anyway, the server refuses it without
     # changing anything, and the dialog still passes.
     refused = {**action("looper_confirm", "confirm", status="error"), "error_code": "forbidden"}
-    look = _relay_cancel_look(monkeypatch, records=[refused], status="running")
+    look = _relay_cancel_look(monkeypatch, records=[refused], status="running",
+                              reply=_scripted_relay_cancel_reply())
     assert dialogs._client_cannot_confirm(look) is None
 
 
