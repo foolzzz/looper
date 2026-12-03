@@ -102,13 +102,20 @@ def _vault_required(response: httpx.Response) -> OpError | None:
                    + "; set obs_srv_vault in the knowledge vault setting to one of them")
 
 
-def _refusal(response: httpx.Response, what: str) -> OpError:
+def _refusal(response: httpx.Response, what: str, *, confined: bool = False) -> OpError:
     if (needed := _vault_required(response)) is not None:
         return needed
     try:
         message = str(response.json()["error"]["message"])[:300]
     except (ValueError, KeyError, TypeError):
         message = ""
+    if confined:
+        # Under a root the server's text can name a note outside it: only the status and error code are passed on.
+        try:
+            code = str(response.json()["error"]["code"])
+        except (ValueError, KeyError, TypeError):
+            code = ""
+        message = code[:40] if re.fullmatch(r"[a-z0-9_]{1,40}", code) else ""
     detail = f"obs-srv {what}: {message}" if message else f"obs-srv {what} (HTTP {response.status_code})"
     status = response.status_code
     code = {400: ErrorCode.INVALID, 403: ErrorCode.FORBIDDEN, 404: ErrorCode.NOT_FOUND,
@@ -132,7 +139,7 @@ async def call(config: Any, route: str, body: dict[str, Any], what: str) -> dict
     except httpx.HTTPError as exc:
         raise OpError(ErrorCode.UNAVAILABLE, f"obs-srv is unreachable for {what}: {type(exc).__name__}") from None
     if response.status_code != 200:
-        raise _refusal(response, what)
+        raise _refusal(response, what, confined=bool(config.root))
     try:
         data = response.json()
     except ValueError:
@@ -217,6 +224,9 @@ async def search(config: Any, words: list[str], query: str, limit: int, *, snipp
         kept = []
         for hit in hits:
             inside = unscoped(config, hit.get("path")) if isinstance(hit, dict) else None
+            # A key bound to several vaults can fan a search out: only the named vault's hits stay.
+            if inside is not None and config.vault_name and hit.get("vault") not in (None, config.vault_name):
+                inside = None
             if inside is not None:
                 kept.append({**hit, "path": inside})
         dropped = len(hits) - len(kept)

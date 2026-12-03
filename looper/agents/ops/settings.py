@@ -386,7 +386,7 @@ async def _confirming(call: Call) -> str | None:
         return await _wait_confirming(call)
     if call.arguments["action"] == "knowledge_vault":
         await _vault_operator(call)
-        values = _vault_values(call)
+        values = await _vault_values(call)
         try:
             config = None if values == {"path": None} else vault.check_config(await vault.with_stored_token(values))
         except ValueError as exc:
@@ -395,13 +395,18 @@ async def _confirming(call: Call) -> str | None:
         writable = before["writable"]
         before_folders = (", ".join(str(item) for item in writable) if isinstance(writable, (list, tuple))
                           else str(writable or "")) or "无"
-        after = {"path": (str(config.path) if config.path else f"obs-srv {config.obs_url}" + (f"（根目录 {config.root}）" if config.root else "")) if config else None,
+        after = {"path": (str(config.path) if config.path else f"obs-srv {config.obs_url}") if config else None,
                  "writable": list(config.writable) if config else [],
                  "rules_file": config.rules_file if config else None}
+        before_obs = before.get("backend") == vault.OBS_SRV
+        before_place = before["path"] or (f"obs-srv {before.get('obs_srv_url')}" if before_obs and before.get("obs_srv_url") else None)
+        after_obs = bool(config and config.backend == vault.OBS_SRV)
         manager_read = bool(config and config.manager_read)
         return "\n".join([
             "要修改知识库设置吗？",
-            f"- 目录：{before['path'] or '未配置'} → {after['path'] or '未配置'}",
+            f"- 目录：{before_place or '未配置'} → {after['path'] or '未配置'}",
+            *([f"- 根目录：{_root_words(before.get('obs_srv_root'), before_obs)} → "
+               f"{_root_words(config.root if config else None, after_obs)}"] if before_obs or after_obs else []),
             f"- 可写目录：{before_folders} → {', '.join(after['writable']) or '无'}",
             f"- 规则文件：{before['rules_file'] or '无'} → {after['rules_file'] or '无'}",
             *([f"- 画像文件：{before.get('profile_source', vault.DEFAULT_PROFILE_SOURCE)} → "
@@ -622,7 +627,18 @@ def _values(arguments: Mapping[str, Any]) -> dict[str, Any]:
     return dict(values)
 
 
-def _vault_values(call: Call) -> dict[str, Any]:
+def _root_words(root: Any, obs_srv: bool) -> str:
+    return (root or "无（整个知识库）") if obs_srv else "无"
+
+
+def _root_value(raw: Any) -> Any:
+    """A requested obs_srv_root as the setting would keep it: None for unset, the trimmed folder otherwise."""
+    if raw is None or raw == "":
+        return None
+    return raw.strip().rstrip("/") if isinstance(raw, str) else raw
+
+
+async def _vault_values(call: Call) -> dict[str, Any]:
     values = call.arguments.get("knowledge_vault")
     if not isinstance(values, Mapping) or not values:
         raise OpError(ErrorCode.INVALID, "knowledge_vault: give a nonempty settings object ({\"path\": null} clears it)")
@@ -630,6 +646,12 @@ def _vault_values(call: Call) -> dict[str, Any]:
         # A conversation's arguments reach the transcript: the token is set in the dashboard, or by a token file.
         raise OpError(ErrorCode.INVALID, "obs_srv_token cannot be set from a conversation: use obs_srv_token_file, "
                                          "or set the token in the dashboard's knowledge vault settings")
+    if "obs_srv_root" in values and not _direct(call.turn):
+        # The root bounds what the key can read: like the token, it is not for a model-driven call to move.
+        stored = await vault.stored_root()
+        if _root_value(values["obs_srv_root"]) != stored:
+            raise OpError(ErrorCode.FORBIDDEN, "obs_srv_root cannot be changed or cleared from a conversation: it is "
+                                               "changed only from the console or with the operator token")
     return dict(values)
 
 
@@ -847,7 +869,7 @@ async def _settings(call: Call) -> dict[str, Any]:
         return await _wait_set(call)
     if action == "knowledge_vault":
         await _vault_operator(call)
-        return {"knowledge_vault": await answered(vault.update_settings(_vault_values(call)))}
+        return {"knowledge_vault": await answered(vault.update_settings(await _vault_values(call)))}
     return await _set(call)
 
 

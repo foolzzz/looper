@@ -277,6 +277,13 @@ async def _stored_raw() -> Mapping:
     return value if isinstance(value, Mapping) else {}
 
 
+async def stored_root() -> str | None:
+    """The obs-srv root now stored (None: none, or another backend)."""
+    stored = await _stored_raw()
+    root = stored.get("obs_srv_root") if stored.get("backend") == OBS_SRV else None
+    return root.strip().rstrip("/") if isinstance(root, str) and root.strip() else None
+
+
 async def with_stored_token(body: Mapping) -> Mapping:
     """An obs-srv update that names no token and no token file keeps the stored one (the token is write-only, so
     a client never has it to send back); naming either replaces whichever was stored."""

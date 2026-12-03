@@ -4228,7 +4228,11 @@ The tools are Looper's MCP tools, the same on every runtime.
   one probe: obs-srv must answer, accept the token and, when a root is set,
   list it as a folder; otherwise the save is refused (400, nothing stored, no
   fallback to the `files` backend), and a settings update that does not name
-  `obs_srv_root` keeps the stored root (`null` or `""` clears it). Search maps to `/v1/search` (same `limit` 1 to 30; `words` is obs-srv's
+  `obs_srv_root` keeps the stored root (`null` or `""` clears it). Like the token, the root is a privacy
+  boundary: a conversation (the Manager's settings tool, any client-app call) can only keep it, any other value
+  is refused, and it is changed from the console or with the operator token (the save-time probe still runs). With a root set, a
+  read error returns only the status and error code (the server's text can name an outside note), and with
+  `obs_srv_vault` set, hits from other vaults are dropped. Search maps to `/v1/search` (same `limit` 1 to 30; `words` is obs-srv's
   matched terms, `matches` its total, `truncated` when there are more), read to
   `/v1/read` (first 64 KiB, `sha256` of the whole file as obs-srv reports it) and
   write to one `/v1/apply` `write` op (`expected_sha256` null is obs-srv's

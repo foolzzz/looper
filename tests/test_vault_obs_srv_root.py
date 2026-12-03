@@ -269,3 +269,124 @@ def test_against_a_real_obs_srv() -> None:
             "backend": "obs-srv", "obs_srv_url": os.environ["LOOPER_TEST_OBS_SRV_URL"],
             "obs_srv_token_file": os.environ["LOOPER_TEST_OBS_SRV_TOKEN_FILE"],
             "obs_srv_root": "no-such-root-for-looper-test"})))
+
+
+# ---- the root is a privacy boundary: a conversation cannot move it ----
+
+def _conversation(values: Any, channel: str = "web") -> Any:
+    from types import SimpleNamespace
+
+    from looper.agents.ops import Call, Turn
+
+    return Call({"action": "knowledge_vault", "knowledge_vault": values}, Turn(channel, "A", message_id="m1"),
+                SimpleNamespace())
+
+
+def _saved_with_root(stored: dict[str, str], fake: Fake, token_file: Path) -> dict[str, Any]:  # noqa: F811
+    fake.respond = lambda route, body: (200, probe_body("codex-mem", "mine"))
+    body = {**OBS_ROOT, "obs_srv_url": fake.url, "obs_srv_token_file": str(token_file)}
+    asyncio.run(vault.update_settings(body))
+    return body
+
+
+@pytest.mark.parametrize("requested", [None, "", "mine", "codex-mem/sub", "  ", 7])
+@pytest.mark.parametrize("phase", ["_confirming", "_settings"])
+def test_a_conversation_cannot_change_or_clear_the_root(stored: dict[str, str], fake: Fake,  # noqa: F811
+                                                        token_file: Path, requested: Any, phase: str) -> None:
+    from looper.agents.ops import settings
+
+    body = _saved_with_root(stored, fake, token_file)
+    before = stored["knowledge_vault"]
+    values = {"backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_root": requested, "writable": ["inbox"]}
+    with pytest.raises(OpError, match="only from the console") as caught:
+        asyncio.run(getattr(settings, phase)(_conversation(values)))
+    assert caught.value.code is ErrorCode.FORBIDDEN
+    assert stored["knowledge_vault"] == before and asyncio.run(vault.settings_view())["obs_srv_root"] == "codex-mem"
+    assert body["obs_srv_root"] == "codex-mem"
+
+
+@pytest.mark.parametrize("requested", ["absent", "codex-mem", "codex-mem/"])
+def test_a_conversation_that_keeps_the_root_still_saves(stored: dict[str, str], fake: Fake,  # noqa: F811
+                                                        token_file: Path, requested: str) -> None:
+    from looper.agents.ops import settings
+
+    _saved_with_root(stored, fake, token_file)
+    values: dict[str, Any] = {"backend": "obs-srv", "obs_srv_url": fake.url, "writable": ["inbox"]}
+    if requested != "absent":
+        values["obs_srv_root"] = requested
+    asyncio.run(settings._settings(_conversation(values)))
+    saved = json.loads(stored["knowledge_vault"])
+    assert saved["obs_srv_root"] == "codex-mem" and saved["writable"] == ["inbox"]
+
+
+def test_the_operator_token_path_changes_the_root_and_probes(stored: dict[str, str], fake: Fake,  # noqa: F811
+                                                             token_file: Path) -> None:
+    from looper.agents.ops import settings
+    from looper.agents.ops.settings import API_CHANNEL
+
+    _saved_with_root(stored, fake, token_file)
+    fake.requests.clear()
+    values = {"backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_root": "mine"}
+    asyncio.run(settings._settings(_conversation(values, API_CHANNEL)))
+    assert json.loads(stored["knowledge_vault"])["obs_srv_root"] == "mine"
+    assert [r["route"] for r in fake.requests] == ["/v1/folders"]
+    asyncio.run(vault.update_settings({**values, "obs_srv_root": None}))  # the console route clears it
+    assert "obs_srv_root" not in json.loads(stored["knowledge_vault"])
+
+
+def test_a_client_app_on_the_api_channel_is_not_the_operator(stored: dict[str, str], fake: Fake,  # noqa: F811
+                                                             token_file: Path) -> None:
+    from types import SimpleNamespace
+
+    from looper.agents.ops import Call, Turn, settings
+    from looper.agents.ops.settings import API_CHANNEL
+
+    _saved_with_root(stored, fake, token_file)
+    call = Call({"action": "knowledge_vault", "knowledge_vault": {"backend": "obs-srv", "obs_srv_root": None}},
+                Turn(API_CHANNEL, None, client_id="app-1"), SimpleNamespace())
+    with pytest.raises(OpError, match="only from the console"):
+        asyncio.run(settings._vault_values(call))
+
+
+def test_the_confirmation_shows_the_root_and_the_url_on_both_sides(stored: dict[str, str], fake: Fake,  # noqa: F811
+                                                                   token_file: Path) -> None:
+    from looper.agents.ops import settings
+    from looper.agents.ops.settings import API_CHANNEL
+
+    _saved_with_root(stored, fake, token_file)
+    same = asyncio.run(settings._confirming(_conversation(
+        {"backend": "obs-srv", "obs_srv_url": fake.url, "writable": ["inbox"]})))
+    assert f"- 目录：obs-srv {fake.url} → obs-srv {fake.url}" in same
+    assert "- 根目录：codex-mem → codex-mem" in same
+    cleared = asyncio.run(settings._confirming(_conversation(
+        {"backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_root": None}, API_CHANNEL)))
+    assert "- 根目录：codex-mem → 无（整个知识库）" in cleared and "未配置" not in cleared
+
+
+# ---- the server's error text and other vaults' hits stay out under a root ----
+
+@pytest.mark.parametrize(("status", "code"), [(404, "not_found"), (403, "forbidden"), (400, "invalid")])
+def test_a_read_error_under_a_root_carries_no_server_text(config: vault.VaultConfig, fake: Fake,  # noqa: F811
+                                                          status: int, code: str) -> None:
+    fake.respond = lambda route, body: error(status, code, "no such note: mine/secret-plan.md")
+    with pytest.raises(OpError) as caught:
+        asyncio.run(vault.read(config, "x.md"))
+    assert "secret-plan" not in str(caught.value) and "mine" not in str(caught.value)
+    assert code in str(caught.value)
+
+
+def test_without_a_root_the_server_text_is_still_passed_on(fake: Fake, token_file: Path) -> None:  # noqa: F811
+    plain = vault.check_config({"backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_token_file": str(token_file)})
+    fake.respond = lambda route, body: error(404, "not_found", "no such note: x.md")
+    with pytest.raises(OpError, match="no such note: x.md"):
+        asyncio.run(vault.read(plain, "x.md"))
+
+
+def test_search_drops_hits_from_other_vaults_when_a_vault_is_named(fake: Fake, token_file: Path) -> None:  # noqa: F811
+    named = vault.check_config({"backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_token_file": str(token_file),
+                                "obs_srv_root": "codex-mem", "obs_srv_vault": "default"})
+    hit = lambda path, **extra: {"path": path, "matched_terms": 1, "snippet": path, **extra}  # noqa: E731
+    fake.respond = lambda route, body: (200, {"total": 3, "hits": [
+        hit("codex-mem/a.md", vault="default"), hit("codex-mem/b.md", vault="other"), hit("codex-mem/c.md")]})
+    found = asyncio.run(vault.search(named, "x", 5))
+    assert [r["path"] for r in found["results"]] == ["a.md", "c.md"] and found["matches"] == 2

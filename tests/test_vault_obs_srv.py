@@ -498,7 +498,7 @@ def test_a_conversation_cannot_carry_the_token_but_the_api_can(stored: dict[str,
     body = {**OBS, "obs_srv_url": fake.url, "obs_srv_token": TOKEN}
     chat = Call({"action": "knowledge_vault", "knowledge_vault": body}, Turn(channel="lark", chat="c"), None)
     with pytest.raises(OpError, match="cannot be set from a conversation") as caught:
-        ops_settings._vault_values(chat)
+        asyncio.run(ops_settings._vault_values(chat))
     assert TOKEN not in str(caught.value)
     api = Call({"action": "knowledge_vault", "knowledge_vault": body}, Turn(channel=API_CHANNEL, chat=None), None)
-    assert ops_settings._vault_values(api)["obs_srv_token"] == TOKEN
+    assert asyncio.run(ops_settings._vault_values(api))["obs_srv_token"] == TOKEN
