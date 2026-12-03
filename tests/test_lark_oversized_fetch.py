@@ -151,6 +151,7 @@ def test_a_fetched_message_still_over_the_cap_is_answered_and_recorded(tmp_path:
             assert transport.reads == ["om_big"]
             assert [c["text"] for c in transport.sent()] == [REPLY]
             assert len(too_large_windows(instance)) == 1 and bus.journal.undelivered() == []
+            assert SECRET not in json.dumps(instance.healthcheck())  # the fetched text is never recorded
         finally:
             await instance.stop()
             await bus.shutdown()

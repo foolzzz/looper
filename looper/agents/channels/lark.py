@@ -1222,7 +1222,7 @@ class LarkChannelAdapter(ChannelAdapter):
             if not group and decision is not None:
                 decision = replace(decision, sender_policy=SenderPolicy.LISTED)
             answer = self._admits(sender, decision, group=group, log_refusal=False)
-        await self._report_too_large(message_id, chat_id or (event or {}).get("chat_id") or "", size, answer, group)
+        await self._report_too_large(message_id, chat_id or (event or {}).get("chat_id") or "", size, bool(answer), group)
 
     async def _fetch_oversized(self, message_id: str, chat_id: str, chat_type: str) -> dict[str, Any] | None:
         """The message as a normal inbound event, read by id (one retry on a transient failure); None when it
