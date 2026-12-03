@@ -1,0 +1,40 @@
+name: phy memprobe (temporary)
+on:
+  push:
+    branches: [codex/phy-ci-routing]
+    paths: [.github/workflows/phy-memprobe.yml]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: phy-looper
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+          --tmpfs /var/lib/postgresql/data:size=10g --memory 13g --memory-swap 13g
+    steps:
+      - name: Probe the database container's memory
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
+        run: |
+          cg() { docker exec "$PG_ID" sh -c "cat /sys/fs/cgroup/$1 2>/dev/null || echo n/a"; }
+          echo "limit: memory.max=$(cg memory.max)"
+          echo "empty: memory.current=$(cg memory.current)"
+          echo "docker: $(docker inspect -f 'Memory={{.HostConfig.Memory}} Swap={{.HostConfig.MemorySwap}}' "$PG_ID")"
+          # 1) fill the tmpfs past its cap: expect ENOSPC at 10g, not an OOM kill
+          docker exec "$PG_ID" sh -c 'dd if=/dev/zero of=/var/lib/postgresql/data/fill bs=1M count=11000 2>&1 | tail -2; echo "dd exit=$?"' || true
+          docker exec "$PG_ID" df -m /var/lib/postgresql/data | awk 'NR==2{print "tmpfs after fill: size_mb=" $2 " used_mb=" $3}'
+          echo "full tmpfs: memory.current=$(cg memory.current)"
+          echo "full tmpfs: memory.stat shmem=$(docker exec "$PG_ID" sh -c "grep '^shmem ' /sys/fs/cgroup/memory.stat")"
+          echo "full tmpfs: memory.events: $(cg memory.events | tr '\n' ' ')"
+          docker exec "$PG_ID" rm -f /var/lib/postgresql/data/fill
+          # 2) exceed the memory limit with ordinary process memory (tmpfs now empty): see what happens
+          docker exec "$PG_ID" sh -c 'timeout 120 tail /dev/zero; echo "tail exit=$?"' || true
+          echo "after limit hit: memory.events: $(cg memory.events | tr '\n' ' ')"
+          docker inspect -f 'OOMKilled={{.State.OOMKilled}} running={{.State.Running}}' "$PG_ID"
+          docker exec -e PGPASSWORD=postgres "$PG_ID" psql -h 127.0.0.1 -U postgres -Atc 'select 1' || echo "database not answering"
