@@ -17,6 +17,7 @@ import mimetypes
 import os
 import re
 import secrets
+import threading
 import time
 import uuid
 import urllib.parse
@@ -294,6 +295,7 @@ class AgentHTTPServer:
         self._sign_in_codes = operator_auth.SignInCodes()
         self._login_limiter = operator_auth.LoginLimiter()
         self._sign_in_lock = asyncio.Lock()
+        self._password_lock = threading.Lock()
         self._password_key: tuple[int, ...] | None = None
         self._password: operator_auth.PasswordRecord | None = None
         self._password_error: operator_auth.OperatorTokenError | None = None
@@ -337,7 +339,7 @@ class AgentHTTPServer:
         api_v1.find("GET", f"{api_v1.PREFIX}/openapi.json")
         if self._config_imports:
             self._config_imports.clear()  # what a previous server left pending
-        self._sessions.prune()
+        await asyncio.to_thread(self._sessions.prune)
         self._server = await asyncio.start_server(
             self._handle_connection, self._host, self._port
         )
@@ -572,7 +574,7 @@ class AgentHTTPServer:
                 writer.close()
                 return
 
-            if area is operator_auth.Access.OPERATOR and not self._is_operator(headers):
+            if area is operator_auth.Access.OPERATOR and not await self._is_operator(headers):
                 credential = operator_auth.presented(headers, port=self._port)
                 reason = operator_auth.WRONG if credential else operator_auth.REFUSAL
                 logger.warning("refused %s %s from %s: no operator credential%s", method, path, peer_host,
@@ -587,7 +589,7 @@ class AgentHTTPServer:
             if area is operator_auth.Access.CLIENT:
                 try:
                     credential = operator_auth.bearer(headers)
-                    token = (operator_auth.read_token(self._runtime_root)
+                    token = (await asyncio.to_thread(operator_auth.read_token, self._runtime_root)
                              if self._runtime_root and credential and credential.startswith("lmr_") else None)
                     if operator_auth.is_retrieval(headers, token=token, peer_host=peer_host):
                         # Scope is checked before body reads, uploads, streams or v1 dispatch. Never trust a
@@ -714,7 +716,7 @@ class AgentHTTPServer:
     async def _client_principal(self, headers: Mapping[str, str], peer_host: str | None) -> api_v1.Principal | None:
         """Who calls ``/api/v1``: the operator, an API client (a local, direct caller with an ``lpc_`` bearer token),
         or nobody. ``find`` raises when the database is down."""
-        if self._is_operator(headers):
+        if await self._is_operator(headers):
             return api_v1.OPERATOR
         token = operator_auth.bearer(headers)
         if (token is None or not token.startswith(db_api_clients.TOKEN_PREFIX)
@@ -1018,7 +1020,8 @@ class AgentHTTPServer:
                         result = {"signed_out": True}
                     # The password functions end the stored sessions; unused sign-in links end here.
                     self._sign_in_codes = operator_auth.SignInCodes()
-                    self._password_key = None
+                    with self._password_lock:
+                        self._password_key = None
                 return api_v1.OK, {"status": "ok", "result": result}
             if name == "system.check":
                 if self._ops_config is None:
@@ -1243,7 +1246,7 @@ class AgentHTTPServer:
             writer.write(_json_response(HTTP_405, {"error": "method not allowed"}))
             await writer.drain()
             return
-        if not self._has_session(headers):
+        if not await self._has_session(headers):
             writer.write(_json_response(HTTP_403, {"error": "operator session required"}))
             await writer.drain()
             return
@@ -1618,7 +1621,7 @@ class AgentHTTPServer:
             },
             "channels": {"web": web_health},
             "checks": await self._checks_now(),
-            "can_sign_out": self._has_session(headers),
+            "can_sign_out": await self._has_session(headers),
         }
         channels: Callable[[], list[dict[str, Any]]] = getattr(getattr(self, "_channels", None), "list_channels", list)
         status["channels"].update({channel["channel_id"]: channel for channel in channels() if "catchup" in channel})
@@ -1964,6 +1967,11 @@ class AgentHTTPServer:
         await recheck_limits(self._worker_pool)
 
     def _password_record(self) -> operator_auth.PasswordRecord | None:
+        """Reads files: call it off the loop (``asyncio.to_thread``). The lock keeps the cache pair consistent."""
+        with self._password_lock:
+            return self._password_record_locked()
+
+    def _password_record_locked(self) -> operator_auth.PasswordRecord | None:
         if self._runtime_root is None:
             return None
         try:
@@ -1989,14 +1997,18 @@ class AgentHTTPServer:
     def _session_cookie_name(self) -> str:
         return operator_auth.session_cookie_name(self._port)
 
-    def _is_operator(self, headers: Mapping[str, str]) -> bool:
+    async def _is_operator(self, headers: Mapping[str, str]) -> bool:
         return (operator_auth.is_operator(headers, token=self._operator_token)
-                or self._has_session(headers))
+                or await self._has_session(headers))
 
-    def _has_session(self, headers: Mapping[str, str]) -> bool:
+    async def _has_session(self, headers: Mapping[str, str]) -> bool:
         session_id = operator_auth.cookie(headers, self._session_cookie_name())
         if session_id is None:
             return False
+        # The session store and the password record are files read on every check; one thread hop does both.
+        return await asyncio.to_thread(self._has_session_blocking, session_id)
+
+    def _has_session_blocking(self, session_id: str) -> bool:
         if self._sessions.valid(session_id, operator_auth.LINK_SESSION):
             return True
         try:
@@ -2042,7 +2054,7 @@ class AgentHTTPServer:
                           headers: Mapping[str, str] | None = None, cookies: tuple[str, ...] = ()) -> None:
         unusable = False
         try:
-            record = self._password_record()
+            record = await asyncio.to_thread(self._password_record)
         except operator_auth.OperatorTokenError:
             record = None
             unusable = True
@@ -2078,7 +2090,7 @@ class AgentHTTPServer:
         if method == "GET" and path == "/login":
             code = query.get("code")
             old = self._expired_token_cookie(headers)
-            signed_in = self._has_session(headers)
+            signed_in = await self._has_session(headers)
             if (code is not None and not signed_in and self._operator_token
                     and operator_auth.direct_loopback(headers, peer_host=peer_host)
                     and self._sign_in_codes.redeem(code)):
@@ -2117,7 +2129,7 @@ class AgentHTTPServer:
             return
         if path == "/logout":
             try:
-                record = self._password_record()
+                record = await asyncio.to_thread(self._password_record)
             except operator_auth.OperatorTokenError:
                 record = None
             try:
@@ -2149,7 +2161,7 @@ class AgentHTTPServer:
                 await self._sign_in_response(writer, HTTP_400)
                 return
             try:
-                record = self._password_record()
+                record = await asyncio.to_thread(self._password_record)
                 if record is None:
                     await self._login_page(writer, HTTP_401)
                     return
@@ -2211,7 +2223,7 @@ class AgentHTTPServer:
             await writer.drain()
             return
 
-        if page and not self._is_operator(headers or {}):
+        if page and not await self._is_operator(headers or {}):
             await self._login_page(writer, cookies=self._expired_token_cookie(headers or {}))
             return
 
