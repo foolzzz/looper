@@ -406,11 +406,12 @@ class MorningBriefService:
         if not await leads_model.rules_enabled(db=conn):
             await self._one_current(conn, policy, now, day, start, needs, summary, channel_id, chat)
             return
-        from ..db import attention as attention_store
         from .intent_rule_delivery import confirmation_locks, discovery_locks
 
-        rows, _ = await attention_store.pending_intents(attention.SHOWN, db=conn, rules_on=True)
-        intent_ids = [row['id'] for row in rows]
+        # The intents the brief lists are collect()'s pending ones (acknowledged intents are not pending).
+        read = await attention.read_section('intents', self._managers)
+        intent_ids = [int(item['key'].removeprefix('intent:')) for item in read['pending'][:attention.SHOWN]] \
+            if read['state'] == 'ok' else []
         # Digest progress may refer to a merged intent. Protect that parent too.
         origin = await store.first_attempt_date(conn, channel_id, chat) or day
         deferred = await store.digests(conn, channel_id=channel_id, chat=chat, until=now,

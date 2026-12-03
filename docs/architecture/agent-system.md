@@ -2953,15 +2953,30 @@ Manager tools.
   budget cap cannot be checked before each model request here, so such a launch is refused before
   any process starts (`budget_cap_unsupported`); the request-count limit is counted by the guard
   plugin inside the process and refuses request N + 1 before it leaves, so the endpoint never
-  receives it (every model call counts, including the session's own helper calls). Until the admission gateway ships, a plugin can still read this
-  Profile's model API key, and so can the model's shell through the process table. The step's
+  receives it (every model call counts, including the session's own helper calls). The provider
+  key is not in the process: its model adapter points at a Looper loopback gateway (in the serve
+  process) and its key is a per-session token that Looper writes to an inherited pipe, which a
+  Looper-shipped plugin reads once into memory and closes (never an environment variable or a file).
+  The gateway forwards a request with the real key only while the session has a turn that Looper
+  opened and that is still running, the token is that session's own, the session's request limit
+  holds, and the request's path, model and tool list are the session's; any other request gets a
+  typed refusal with a status DSH does not retry (401, 402, 403, 404), and the session is revoked
+  before its process is ended. Token usage is metered per session from the response (kept as the
+  gateway's own counts; it is not yet booked into the run's usage record). Every admitted request
+  counts toward the request limit, a provider 429 or 5xx and DSH's retry after it included. Known limits:
+  admission is decided when a request starts, so one already forwarded when the session is revoked
+  is still answered and metered (ending the process cuts it);
+  the gateway constrains the model's requests, not the code of a plugin (which runs in the process
+  as the operator and can read the token from its own memory); the token only works against this
+  gateway, for that session, during a turn; a same-user process that can attach to the dsh process
+  can still read its memory. The step's
   output, usage and session id are recorded as on the runner path. A Worker whose Agent Profile pins plugins
   takes this path with a launch plan made when the run launches: the operator's switch is read then, every plugin
   is verified against the store (a changed byte, a missing or unselected version refuses the launch before any
   model process starts), the stored trees are referenced read-only from a fresh per-launch DSH home, the guard
   allowlist is extended by exactly the tools recorded at registration, and the launch manifest (plugin names,
   versions, fingerprints, config hashes, patch hash) is added to the step's run record. A refusal is a typed
-  step failure (`plugin_launch_refused`). Platform tools, per-request admission, steering, agent rooms and
+  step failure (`plugin_launch_refused`). Platform tools, steering, agent rooms and
   read-only runs are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
@@ -3099,13 +3114,37 @@ Manager tools.
   --disable-auto-update --model <model>` with the prompt written to stdin,
   then stdin closed; there is no positional prompt or effort setting.
 
-  Cursor runs keep the operator's `HOME` and Cursor login. The operator's
-  personal Cursor and Claude Code configuration (hooks, MCP servers, skills,
-  rules and plugins) applies to these runs and cannot be turned off. This
-  differs from Claude Code's `--setting-sources project` and the homes of
-  Looper's own used by Codex and Grok. `loads_operator_config` is true for
-  this runtime; each run records `personal_config: ["cursor", "claude-code"]`.
-  The prompt view identifies this operator configuration as not shown.
+  On macOS a Cursor run gets a private `HOME` (`<run>/home`, a TTADK run's
+  own `<run>/home-ttadk`, so a run directory shared by both never mixes their
+  links) that links only
+  the login keychain (`Library/Keychains`; through TTADK also
+  `.ttadk/auth.json` and `.ttadk/setting.json`). Measured with Cursor CLI
+  2026.12.02: the login is looked up in `HOME`'s login keychain, an empty
+  `HOME` is signed out, and the CLI has no flag or variable that leaves
+  `~/.cursor/mcp.json` out. So the operator's own Cursor and Claude Code
+  configuration (MCP servers, rules, skills, hooks, plugins) is not loaded,
+  and neither is the vault's server. What this gives up compared with the
+  earlier layout: the operator's personal rules, skills, hooks and plugins no
+  longer apply to Cursor runs. `loads_operator_config` is false, each run
+  records `personal_config: []`, and the prompt view has no operator
+  configuration block. Elsewhere (the keychain layout is not verified) a run
+  keeps the operator's `HOME`, `loads_operator_config` is true, the record is
+  `personal_config: ["cursor", "claude-code"]`, and a launch refuses
+  (`RuntimeUnsupported`) while `~/.cursor/mcp.json` configures any server.
+  The login probe (Agent Profiles, Needs-you `logins`) asks with the same
+  private `HOME`. Where the refusal applies, the runtime's probe returns it as
+  its error (the runtime list shows Cursor Agent unavailable) and the
+  `cursor_login` check fails with it (a Needs-you `logins` item) while an
+  Agent Profile uses Cursor, so the operator sees it without starting a task.
+  The private `HOME` is also what Cursor gives the processes it starts. Looper
+  puts the operator's `HOME` back into the environment of every stdio MCP
+  server it passes (unless the server sets `HOME` itself). Measured with the
+  real CLI: the agent's shell commands run with the private `HOME` and the CLI
+  has no flag or variable that changes that, so on macOS tools that read
+  `~/.gitconfig`, `~/.ssh` or a `gh` login see an empty home in a Cursor run;
+  the runtime notes tell the agent so. After a TTADK run its `auth.json` link
+  is inspected (`linked_login.inspect_homes`): a copy in its place is removed,
+  the link put back and the run records a note.
 
   Looper writes its own state in
   `<runtime_root>/.local/cursor-agent/runs/<sha256>/`, named by the instructions
@@ -4357,6 +4396,33 @@ The tools are Looper's MCP tools, the same on every runtime.
   the vault on; an agent with a shell can still edit the vault's files
   directly (the tools are the supported way, not an enforced boundary); Looper
   gives no isolation between processes of the same user.
+- **No user-level MCP server in a launch.** An operator may have configured
+  each local agent CLI with an MCP server of the vault service, under that
+  CLI's own key. An agent Looper launches must not load it: its writes would
+  skip Looper's write proposal and be recorded under the CLI's own identity.
+  Every runtime therefore starts without the operator's user-level MCP
+  configuration, and keeps only the servers Looper installs for the run (its
+  own and the catalog's). The mechanism per runtime
+  (`tests/test_agent_user_mcp_isolation.py` holds the contract):
+
+  | Runtime | How user-level MCP stays out |
+  |---|---|
+  | Claude Code (every role and access level) | `--strict-mcp-config` with only Looper's `--mcp-config`, and `--setting-sources` is `project` or empty. The one exception is a task Manager's direct session, which loads a user-scope server by a name the operator allows for it (`tasks.conversations.manager_mcp`) |
+  | Codex, Coco | a generated `CODEX_HOME` / `TRAE_HOME` that holds only Looper's config |
+  | Grok | a generated `GROK_HOME` and `HOME`, and the scans of Claude Code's and Cursor's MCP directories off |
+  | OMP | a generated `HOME` |
+  | pi | `--no-mcp --no-extensions` and a generated `HOME` |
+  | DSH | a generated `HOME`, `DSH_HOME` and configuration bundle |
+  | Cursor Agent | no flag or variable leaves `~/.cursor/mcp.json` out for one run, so on macOS a run's `HOME` is a private directory that links only the login keychain (through TTADK also its two sign-in files); the login still works and `mcp list` shows no operator server. On other systems the keychain layout is not verified: the run keeps the operator's `HOME` and a launch is refused with a typed error naming the file, the reason and the remedy while that file configures any server |
+  | ACP reviewer | the separate minimal config directory the write policy checked, as `HOME` and `GROK_HOME`; Looper injects no server |
+  | API | no CLI: the loop runs inside `looper serve` |
+
+  No launch carries an `OBS_*` variable: `child_env.inherited()` is an
+  allowlist, and every adapter's `environment` is wrapped
+  (`RuntimeAdapter.__init_subclass__`) to drop the vault's variables that the
+  Agent settings or a provider's own variables set. This keeps an agent from
+  inheriting a configured client; it is not a sandbox, since an agent with a
+  shell can still run a vault client with a key it finds on disk.
 
 ### Memory candidates: what Looper may write to the vault once confirmed
 
@@ -4698,6 +4764,34 @@ Verified with Claude Code 2.1.285 under the isolation flags and
   under one prefix;
 - no `~/.claude/plugins/data/project-inline/` directory was created for a
   plugin with only skills.
+
+### Manager work directories
+
+Unset, every Manager's main session (and its full-scope sessions) works in the
+server process's current directory, as before. With the ops file's
+`[manager] work_dir = "/absolute/path"` (file only, unset by default) that path
+is a base and each Manager works in `<base>/<Manager id>`, created with mode
+0700 when the server starts or the Manager is built. A Manager then no longer starts inside the
+service's checkout, and no two Managers share a directory whose instruction
+files (`CLAUDE.md`, `AGENTS.md`) Claude Code loads as project memory. Routed
+chat sessions keep their own directories under the runtime root.
+
+The server checks the base at start (`looper/agents/manager_work_dir.py`) and
+refuses to start, naming the key, when it is not absolute or not a directory;
+is inside or holds the service's own tree (checkout, package, environment,
+static files) or the runtime root; is inside or holds `~/.looper` or
+`~/.config/looper`; or has a `.git` or `.venv` of its own. A refused path is
+not created. The same checks decide the default Manager's isolation precondition for the
+optional shell sandbox, now on its own directory.
+
+Because the Manager no longer reads the checkout's development rules from its
+directory, its prompt gains one sentence (contract name `SOURCE_LOCATION`) that
+says its directory is scratch space and gives the absolute path of the Looper
+source and docs to read, never to write. Without the key the prompt is
+unchanged. A session saved in the old directory resumes by its id from the
+new one: Claude Code finds a session by id and keeps writing to its original
+transcript (measured across directories on the installed CLI; this is the CLI's
+behaviour, not a documented promise).
 
 ### Project directories
 
@@ -8799,6 +8893,43 @@ A quiet brief waits for an eligible tick before its catch-up cutoff; otherwise i
 unconsumed digest stays for the next workday. The brief has its own switch and
 still calls `deliver` while the delivery switch is off.
 
+### Needs you: acknowledging items
+
+An acknowledgement ("知道了") is reminder-layer state in `attention_acks` (migration order 2280): one row per
+item key with the item's title, the operator, the channel it came through (`web` or `todo`), a batch id, the filter
+that selected it and a fingerprint of the facts that decide when it shows again. It never stores a source status and
+never changes a source: an intent is built or rejected through `intents.build` / `intents.reject`, a ledger item
+closed through the ledger, a schedule turned off through the schedule update, all as before. Rejecting an intent
+persists a `rejected` state that the recognizer reads for 30 days (`extraction.REJECTED_WITHIN`: the same request is
+merged into the rejected intent instead of raised again); acknowledging persists only its own row, the intent stays
+pending and expires after 24 hours.
+
+`attention.collect()` and `attention.earliest()` read each section, split it into pending and acknowledged items and
+count the pending ones (the source's count less the acknowledged items it read), so the badge, `/todo`, the morning
+brief, the status card and idle checks all follow. A kind with acknowledgements is read up to 500 items before the
+split; a kind without any is read as before. Each section also carries `acknowledged_count` and up to 20
+`acknowledged` items (additive). An acknowledged item shows again as pending by its kind's rule: a schedule for a new
+alert kind at once, and after 24 hours when it failed since; a login for a different failure, or still failing after
+24 hours; an intent when it becomes urgent; a ledger item when it becomes overdue or its due time moves; a single
+delivery when its reason changes; a catch-up gap or message-stream alert when its detail changes or after 24 hours; a
+reminder when its state changes; a vault commit when the commit or reason changes. Gates, confirmations, spend holds,
+failure holds and task Manager reports cannot be acknowledged: `attention.ack` answers `not_ackable` with the
+operation that answers them.
+
+Operations (operator only, level inside): `attention.ack` takes `keys` (1 to 20 item keys) or `filter`
+`{kinds, older_than_days}` with `expect_count`, the number of pending items the operator saw: a different count
+answers conflict and writes nothing; `attention.undo` takes `keys` or a `batch_id`; `attention.intents_reject`
+rejects the pending intents of the same filter shape through `intents.reject`. There is no clear-all: a filter always
+names its kinds. In a chat only the operator's own turn can use `/todo 知道了 <分类>` (a category key or its title in
+the list) and `/todo 撤销` (the newest batch); a group, another sender and an API client are refused as for `/todo`.
+With nothing acknowledged the `/todo` and morning-brief text is unchanged; with acknowledgements one line is added
+at the end (「另有 N 项已确认（在 Needs you 页或用 /todo 撤销 可撤回）」).
+
+An acknowledged schedule's failure messages and alerts go to the dashboard only while the acknowledgement is
+less than 24 hours old and the alert kind is one it already named; a new kind of alert, an undone acknowledgement and
+a lapsed one send as before. Housekeeping notes items their source no longer lists (`missing_since`, cleared if they
+return) and deletes rows undone, or missing, for 30 days; a source that cannot be read is left alone.
+
 ### Morning brief
 
 On a workday (Monday to Friday; a weekday holiday still sends), at
@@ -10239,7 +10370,9 @@ in), `verify_command` (an argv array that lists the dump read on stdin like
 `"daily"` dumps `source_events` once a day into the same backups directory and
 keeps 7 copies; file only), `[operator_notes] root` (an absolute path),
 `[projects] root` (an absolute parent directory for new projects; file only,
-unset by default), and
+unset by default), `[manager] work_dir` (an absolute base directory for the
+Managers' own work directories; file only, unset by default; see
+[Manager work directories](#manager-work-directories)), and
 `[runtimes] pi` and `dsh` (`"runner"` by default, or explicit `"cli"` opt-outs; file only), and
 `[agent_host] keeper` (`"off"` by default, or `"on"`; file only). Nothing is expanded: no
 variable, no `~`, no include. An unknown key, a wrong type or a bad value

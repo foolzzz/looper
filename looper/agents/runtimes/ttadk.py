@@ -143,6 +143,8 @@ def _sign_in_problem(executable: str, tool: str) -> TtadkProblem | None:
                 for name, child in zip(cursor_login.DIRECTORY_VARS, ("config", "data")):
                     (directory / child).mkdir(mode=0o700)
                     env[name] = str(directory / child)
+                if cursor_login.isolates_home():  # The HOME a run gets: only the sign-in files are linked.
+                    env["HOME"] = str(cursor_login.link_login(directory / cursor_login.HOME_DIR, ttadk=True))
                 timeout = _CURSOR_SIGN_IN_TIMEOUT_SEC
             done = subprocess.run([executable, "models", "-t", tool, "-f", "json"],
                                   capture_output=True, text=True, stdin=subprocess.DEVNULL,
