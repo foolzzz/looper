@@ -5,9 +5,12 @@ A fresh install has no message source and no subscription, so the switches spend
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -17,6 +20,8 @@ from looper.agents.ops import Turn
 from looper.agents.ops import intents_recognize
 from looper.agents.ops import leads as ops_leads
 from looper.agents.ops.service import MANAGER_TOOLS, ManagerOps, Platform
+from tests import leads_support as sup
+from tests import subscription_support as stream
 from tests.db_support import DSN, explicit_message_switches_off, run_db
 from tests.test_manager_tools_db import _converse
 
@@ -92,37 +97,129 @@ def test_default_on_is_quiet_without_a_source_or_subscription(
     run_db(check, monkeypatch, timeout=30)
 
 
-def test_explicit_off_matches_the_old_manager_and_a_missing_row_adds_both_tools(
+async def _turn_input(prepared: list, tmp_path, name: str) -> tuple[Any, Any]:
+    chat = await _converse(tmp_path / name, [[("looper_overview", {})]], ["hi"])
+    return chat, prepared[-1]
+
+
+def _watch_prepared(monkeypatch: pytest.MonkeyPatch) -> list:
+    from looper.agents.tiers.manager import ManagerAgent
+
+    prepared: list = []
+    prepare = ManagerAgent._prepare_turn
+
+    async def keep(self, *args, **kwargs):
+        result = await prepare(self, *args, **kwargs)
+        if result.signature is not None:
+            prepared.append(result)
+        return result
+
+    monkeypatch.setattr(ManagerAgent, "_prepare_turn", keep)
+    return prepared
+
+
+def test_a_fresh_install_turn_is_byte_identical_to_the_default_off_turn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    """No message source: the missing rows (on) add neither contract nor tool, so the input is the explicit-off one."""
+    async def check(pool) -> None:
+        prepared = _watch_prepared(monkeypatch)
+        fresh, fresh_turn = await _turn_input(prepared, tmp_path, "fresh")
+        await explicit_message_switches_off(pool)
+        off, off_turn = await _turn_input(prepared, tmp_path, "off")
+        assert fresh.tools == off.tools == [tool.name for tool in MANAGER_TOOLS]
+        assert fresh_turn.system_prompt.text == off_turn.system_prompt.text
+        assert fresh_turn.system_prompt.layers["contract"]["name"] == "TOOLS_CONTRACT"
+        # The command line (the prompt file's hash, the tool config) names each run's own directory; masked, it is
+        # the same bytes. The signature's other parts are digests of that directory-bound environment.
+        assert len(fresh_turn.signature) == len(off_turn.signature)
+        masked = [re.sub(r"mcp/[0-9a-f]{64}\.json", "mcp/<config>.json",
+                         repr(turn.signature[0]).replace(str(tmp_path / name), "<root>"))
+                  for turn, name in ((fresh_turn, "fresh"), (off_turn, "off"))]
+        assert masked[0] == masked[1]
+
+    run_db(check, monkeypatch, timeout=60)
+
+
+def test_a_message_source_adds_recognition_on_the_next_turn_and_leads_wait_for_a_lead(
     monkeypatch: pytest.MonkeyPatch, tmp_path,
 ) -> None:
     async def check(pool) -> None:
-        from looper.agents.tiers.manager import ManagerAgent
-
-        prepared: list = []
-        prepare = ManagerAgent._prepare_turn
-
-        async def keep(self, *args, **kwargs):
-            result = await prepare(self, *args, **kwargs)
-            if result.signature is not None:
-                prepared.append(result)
-            return result
-
-        monkeypatch.setattr(ManagerAgent, "_prepare_turn", keep)
-        await explicit_message_switches_off(pool)
-        off = await _converse(tmp_path / "off", [[("looper_overview", {})]], ["hi"])
-        workflows = any(tool.name == "looper_task_create" and "workflow" in tool.schema.get("properties", {})
-                        for tool in MANAGER_TOOLS)
-        assert off.tools == [tool.name for tool in MANAGER_TOOLS]
-        assert prepared[0].system_prompt.layers["contract"]["name"] == "TOOLS_CONTRACT"
-        assert len(prepared[0].signature) == 6 + workflows
-        await pool.execute("DELETE FROM system_settings WHERE key = ANY($1::text[])", list(_KEYS))
-        on = await _converse(tmp_path / "on", [[("looper_overview", {})]], ["hi"])
-        assert ops_leads.LEADS_TOOL in on.tools and intents_recognize.TOOL_NAME in on.tools
-        assert prepared[1].system_prompt.layers["contract"]["name"] == (
+        prepared = _watch_prepared(monkeypatch)
+        base, _ = await _turn_input(prepared, tmp_path, "base")
+        await pool.execute("INSERT INTO event_sources (id, kind, name, ingest_mode) "
+                           "VALUES ('src', 'lark_user', 'Stream', 'collect')")
+        with_source, turn = await _turn_input(prepared, tmp_path, "source")
+        assert with_source.tools == [*base.tools, intents_recognize.TOOL_NAME]
+        assert turn.system_prompt.layers["contract"]["name"] == "TOOLS_CONTRACT+INTENTS_RECOGNIZE_CONTRACT"
+        assert ops_leads.LEADS_TOOL not in with_source.tools
+        await sup.lead(pool, [await stream.add(pool, "aurora", sent_at=datetime.now(timezone.utc), source_id="src")],
+                       source_id="src")
+        with_lead, turn = await _turn_input(prepared, tmp_path, "lead")
+        assert ops_leads.LEADS_TOOL in with_lead.tools and intents_recognize.TOOL_NAME in with_lead.tools
+        assert turn.system_prompt.layers["contract"]["name"] == (
             "TOOLS_CONTRACT+LEADS_CONTRACT+INTENTS_RECOGNIZE_CONTRACT")
-        assert len(prepared[1].signature) == 7
+        await pool.execute("UPDATE event_sources SET ingest_mode = 'off'")  # re-read on the next turn
+        stopped, _ = await _turn_input(prepared, tmp_path, "stopped")
+        assert intents_recognize.TOOL_NAME not in stopped.tools and ops_leads.LEADS_TOOL in stopped.tools
+
+    run_db(check, monkeypatch, timeout=90)
+
+
+def test_explicit_off_hides_both_even_with_a_source_and_leads(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    async def check(pool) -> None:
+        prepared = _watch_prepared(monkeypatch)
+        await pool.execute("INSERT INTO event_sources (id, kind, name, ingest_mode) "
+                           "VALUES ('src', 'lark_user', 'Stream', 'collect')")
+        await sup.lead(pool, [await stream.add(pool, "aurora", sent_at=datetime.now(timezone.utc), source_id="src")],
+                       source_id="src")
+        await explicit_message_switches_off(pool)
+        off, turn = await _turn_input(prepared, tmp_path, "off")
+        assert off.tools == [tool.name for tool in MANAGER_TOOLS]
+        assert turn.system_prompt.layers["contract"]["name"] == "TOOLS_CONTRACT"
 
     run_db(check, monkeypatch, timeout=60)
+
+
+def test_each_part_reports_its_typed_reason_and_the_settings_show_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents import intents, message_parts as parts
+    from looper.agents.message_parts import Part, Reason
+
+    async def reasons(pool) -> dict:
+        return {state.part: state.reason for state in await parts.states(pool)}
+
+    async def check(pool) -> None:
+        assert await reasons(pool) == {Part.RECOGNITION: Reason.NO_MESSAGE_SOURCE,
+                                       Part.EXTRACTION: Reason.NO_CONFIRMED_SUBSCRIPTION,
+                                       Part.LEADS: Reason.NO_MESSAGE_SOURCE}
+        await pool.execute("INSERT INTO event_sources (id, kind, name, ingest_mode) "
+                           "VALUES ('src', 'lark_user', 'Stream', 'off')")
+        got = await reasons(pool)
+        assert got[Part.RECOGNITION] is Reason.NO_MESSAGE_SOURCE and got[Part.LEADS] is Reason.NO_LEADS
+        await pool.execute("UPDATE event_sources SET ingest_mode = 'collect'")
+        assert (await reasons(pool))[Part.RECOGNITION] is Reason.PRESENT
+        await explicit_message_switches_off(pool)
+        assert set((await reasons(pool)).values()) == {Reason.SWITCH_OFF}
+        await pool.execute("DELETE FROM system_settings WHERE key = ANY($1::text[])", list(_KEYS))
+        shown = (await intents.settings_get(db=pool))["parts"]
+        assert {item["part"]: item["reason"] for item in shown} == {
+            "recognition": "present", "extraction": "no_confirmed_subscription", "leads": "no_leads"}
+        assert all(item["present"] == (item["reason"] == "present") for item in shown)
+
+    run_db(check, monkeypatch)
+
+
+def test_an_unreadable_gate_counts_as_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents import message_parts as parts
+
+    async def boom(*_args, **_kwargs):
+        raise RuntimeError("no database")
+
+    monkeypatch.setattr(parts.leads_model, "leads_enabled", boom)
+    monkeypatch.setattr(parts.leads_model, "intents_enabled", boom)
+    for state in (asyncio.run(parts.recognition_state()), asyncio.run(parts.leads_state()),
+                  asyncio.run(parts.extraction_state())):
+        assert state.reason is parts.Reason.UNREADABLE and not state.present
 
 
 def test_explicit_off_hides_on_request_recognition(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -132,6 +229,8 @@ def test_explicit_off_hides_on_request_recognition(monkeypatch: pytest.MonkeyPat
         listing = await ops.current_listing(Turn(channel="web", chat="c", message_id="m"))
         assert [tool["name"] for tool in listing] == [tool.name for tool in MANAGER_TOOLS]
         assert not await intents_recognize.enabled()
+        await pool.execute("INSERT INTO event_sources (id, kind, name, ingest_mode) "
+                           "VALUES ('src', 'lark_user', 'Stream', 'collect')")
         await pool.execute("DELETE FROM system_settings WHERE key = $1", leads_model.INTENTS_ON_REQUEST_KEY)
         await pool.execute("UPDATE system_settings SET value = 'true' WHERE key = $1", leads_model.INTENTS_ENABLED_KEY)
         assert await intents_recognize.enabled() is True

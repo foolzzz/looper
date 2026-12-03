@@ -16,7 +16,7 @@ from looper.agents.bus import MessageBus
 from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
 from looper.agents.ops.service import ManagerOps, Platform
 from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
-from tests.db_support import DSN, explicit_message_switches_off, run_db
+from tests.db_support import DSN, run_db
 from tests.manager_surface_support import assert_main_surfaces
 from tests.prompt_sections import assert_frozen, planner_prompt
 from tests.test_manager_session_routing_db import _Resident
@@ -124,7 +124,6 @@ async def observe(root, monkeypatch, *, entry="web"):
 @pytest.mark.parametrize("stable", [False, True])
 def test_disabled_or_unset_persona_matches_main(monkeypatch, tmp_path, stored, stable):
     async def check(pool):
-        await explicit_message_switches_off(pool)
         if stored is not None:
             await pool.execute("INSERT INTO system_settings (key,value) VALUES ('manager.persona',$1)", stored)
         await persona.load()
@@ -145,7 +144,6 @@ def test_profile_off_audiences_match_main_bytes_without_identity_reads(monkeypat
     from looper.agents import operator_identity, session_routing
 
     async def check(pool):
-        await explicit_message_switches_off(pool)
         monkeypatch.setattr(session_routing, "_routing_enabled", False)
         read = AsyncMock(side_effect=RuntimeError("identity must not be read"))
         monkeypatch.setattr(operator_identity, "operator_sender_id", read)
@@ -180,7 +178,6 @@ def test_resident_profile_off_matches_fixed_main_baseline(monkeypatch, tmp_path,
     from looper.agents import operator_profile
 
     async def check(pool):
-        await explicit_message_switches_off(pool)
         root = tmp_path / "vault"
         root.mkdir()
         (root / "关于我.md").write_text("## Name\nSynthetic operator\n", encoding="utf-8")

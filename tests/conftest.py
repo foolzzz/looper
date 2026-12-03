@@ -445,13 +445,6 @@ _DEFAULT_MANAGER = {
 }
 
 # Reads the agents make, answered as a database that holds no projects and no settings yet.
-# The three message switches are stored false here: a real install with no row has them on, and
-# the database tests cover that. Unit tests keep the Manager they measured before that default.
-_UNIT_MESSAGE_SWITCHES_OFF = {
-    "leads.enabled": "false",
-    "intents.enabled": "false",
-    "intents.on_request.enabled": "false",
-}
 _AGENT_DB_READS = (
     ("llm_records", "process_record_runs", []),
     ("managers", "get_manager", _DEFAULT_MANAGER),
@@ -470,7 +463,7 @@ _AGENT_DB_READS = (
     ("task_worktrees", "get", None),
     ("tasks", "others_active_in", False),
     ("activity", "list_activity", []),
-    ("system_settings", "get_settings", _UNIT_MESSAGE_SWITCHES_OFF),
+    ("system_settings", "get_settings", {}),
     ("agent_setting_layers", "list_layers", []),
     # No stored built-in binding: the settings fall to the code's own built-in profile.
     ("profile_registry", "get_profile", None),

@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from manager_mcp_stand_in import manager_endpoint, mcp_manager_claude
-from tests.db_support import DSN, explicit_message_switches_off, run_db
+from tests.db_support import DSN, run_db, stored_lead
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -39,8 +39,8 @@ async def _setup(case: str, root: Path, pool: Any) -> tuple[Any, dict[str, Any]]
                                                  "Review pull requests.", "task_scope": "all"}, conn=conn)
         return ManagerDefinition.from_row(row), payload
     if case == "leads":
-        await pool.execute("INSERT INTO system_settings (key, value) VALUES ('leads.enabled', 'true') "
-                           "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
+        await pool.execute("INSERT INTO system_settings (key, value) VALUES ('leads.enabled', 'true')")
+        await stored_lead(pool)  # the leads search needs a source and a lead
     if case == "custom_prompt":
         await pool.execute("INSERT INTO role_configs (role, system_prompt) VALUES ('manager', $1) ON CONFLICT (role) "
                            "DO UPDATE SET system_prompt = EXCLUDED.system_prompt", "You are a terse Manager.")
@@ -114,8 +114,6 @@ def test_off_the_manager_is_launched_and_told_as_before_and_on_only_the_turns_st
     from looper.agents.tiers.state_view import STABLE_CONTEXT_CONTRACT, STABLE_CONTEXT_KEY
 
     async def test(pool: Any) -> None:
-        await explicit_message_switches_off(pool)
-
         async def turn_on() -> None:
             await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, 'true')", STABLE_CONTEXT_KEY)
 

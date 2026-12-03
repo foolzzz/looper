@@ -13,7 +13,7 @@ from looper.agents import chat_settings, session_routing
 from dataclasses import replace
 from looper.agents.library import library_sha256
 from looper.agents.ops.service import ManagerOps, Platform
-from tests.db_support import DSN, explicit_message_switches_off, run_db
+from tests.db_support import DSN, run_db
 from tests.manager_surface_support import assert_main_surfaces
 from tests.test_manager_session_routing_db import _Rig, _web
 
@@ -33,7 +33,6 @@ def test_disabled_wire_contract_matches_main(monkeypatch, tmp_path):
     monkeypatch.setattr(session_routing, "_routing_enabled", False)
     monkeypatch.delenv("LOOPER_MCP_TRACE", raising=False)
     async def body(pool):
-        await explicit_message_switches_off(pool)
         rig = _Rig(tmp_path)
         rig.main.hold = True
         rig.manager.ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:9", token="tok",

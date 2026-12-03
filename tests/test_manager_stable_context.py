@@ -79,12 +79,7 @@ def _chat(root: Path, messages: list[str], *, body: str | None = None, between: 
 
 @pytest.fixture
 def stable(agent_db: Any) -> Any:
-    agent_db.get_settings.return_value = {
-        STABLE_CONTEXT_KEY: "true",
-        "leads.enabled": "false",
-        "intents.enabled": "false",
-        "intents.on_request.enabled": "false",
-    }
+    agent_db.get_settings.return_value = {STABLE_CONTEXT_KEY: "true"}
     agent_db.list_projects.return_value = PROJECTS
     return agent_db
 

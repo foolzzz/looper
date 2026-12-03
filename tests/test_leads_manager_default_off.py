@@ -6,6 +6,7 @@ Runs only when LOOPER_TEST_DATABASE_URL points at a disposable database.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,8 @@ import pytest
 
 from looper.agents.ops import leads as ops_leads
 from looper.agents.ops.service import MANAGER_TOOLS
+from tests import leads_support as sup
+from tests import subscription_support as stream
 from tests.db_support import DSN, explicit_message_switches_off, run_db
 from tests.test_manager_tools_db import _converse
 
@@ -46,6 +49,8 @@ def test_off_the_manager_is_launched_as_before_and_on_only_the_leads_search_is_a
         await explicit_message_switches_off(pool)
         off = await _converse(tmp_path / "off", [[("looper_overview", {})]], ["hi"])
         await pool.execute("UPDATE system_settings SET value = 'true' WHERE key = 'leads.enabled'")
+        await stream.source(pool)  # the leads search needs a source and a lead to search
+        await sup.lead(pool, [await stream.add(pool, "aurora", sent_at=datetime.now(timezone.utc))])
         on = await _converse(tmp_path / "on", [[("looper_overview", {})]], ["hi"])
         before, after = prepared
 

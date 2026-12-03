@@ -23,7 +23,7 @@ from looper.agents.ops import Turn
 from looper.agents.ops import reminders as ops_reminders
 from looper.agents.ops.service import MANAGER_TOOLS, ManagerOps, Platform, scope_for
 from looper.db import connection, proactive_deliveries as deliveries, reminders as store
-from tests.db_support import DSN, dropped_tables, explicit_message_switches_off, run_db, run_with_channel_configs
+from tests.db_support import DSN, dropped_tables, run_db, run_with_channel_configs
 from tests.test_manager_tools_db import _converse
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -134,7 +134,6 @@ def test_off_the_manager_is_launched_as_before_and_on_only_its_tool_listing_chan
 ) -> None:
     async def test(pool: Any) -> None:
         prepared = _prepared(monkeypatch)
-        await explicit_message_switches_off(pool)
         assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key LIKE 'reminders.%'") == 0
         off = await _converse(tmp_path / "off", [[("looper_overview", {})]], ["hi"])
         await _switch(pool)
@@ -167,7 +166,6 @@ def test_only_the_default_manager_has_them_only_while_on_and_only_in_the_users_o
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def test(pool: Any) -> None:
-        await explicit_message_switches_off(pool)
         await _operator(pool)
         ops = _ops()
         assert not set(NAMES) & set(_names(await ops.current_listing(_web())))

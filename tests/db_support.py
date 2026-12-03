@@ -30,6 +30,21 @@ async def explicit_message_switches_off(pool: Any) -> None:
         "('leads.enabled', 'false'), ('intents.enabled', 'false'), "
         "('intents.on_request.enabled', 'false') "
         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
+async def usable_message_source(pool: Any, source_id: str = "src_gate") -> None:
+    """A message source that ingests: recognition appears in a Manager's turn only with one."""
+    await pool.execute("INSERT INTO event_sources (id, kind, name, ingest_mode) VALUES ($1, 'lark_user', 'Gate', "
+                       "'collect') ON CONFLICT (id) DO UPDATE SET ingest_mode = 'collect'", source_id)
+
+
+async def stored_lead(pool: Any, source_id: str = "src_lead") -> None:
+    """One stored lead on a source that does not ingest: the leads search appears in a Manager's turn with it, and
+    recognition (which needs an ingesting source) does not."""
+    await pool.execute("INSERT INTO event_sources (id, kind, name, ingest_mode) VALUES ($1, 'lark_user', 'Lead', "
+                       "'off') ON CONFLICT (id) DO NOTHING", source_id)
+    await pool.execute(
+        "INSERT INTO message_leads (source_id, kind, summary, confidence, valid_until, first_sent_at, last_sent_at) "
+        "VALUES ($1, 'fact', 'Synthetic lead', 'high', now() + interval '30 days', now(), now())", source_id)
+
 # Schema DDL and DROP SCHEMA get this budget of their own. The caller's ``timeout`` stays on the test body, so a
 # migration that stalls under load is not reported as a slow test, and a slow test still fails at its own deadline.
 SCHEMA_PHASE_TIMEOUT = 30.0

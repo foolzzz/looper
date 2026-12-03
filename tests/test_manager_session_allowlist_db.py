@@ -102,9 +102,6 @@ async def _seed(pool: Any, root: Path) -> None:
                 "manager.session_search.enabled", "manager.lanes.enabled"):
         await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, 'true') "
                            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", key)
-    await pool.execute(
-        "INSERT INTO system_settings (key, value) VALUES ('intents.on_request.enabled', 'false') "
-        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
 
 
 async def _operator(channel_id: str) -> str:
