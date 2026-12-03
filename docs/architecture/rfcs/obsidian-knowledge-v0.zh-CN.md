@@ -59,10 +59,10 @@
 `problem` 是已保存的配置现在不成立的原因（如目录被删），这时工具一律拒绝并给出这条原因。
 `POST /api/v1/knowledge_vault/update` 收 `{path, writable?, rules_file?}`，`{"path": null}` 清除配置；回 get 的完整内容；operator 单次执行，client token 先确认再执行。
 
-**obs-srv 后端的根**：`backend: "obs-srv"` 时可设 `obs_srv_root`（知识库里的相对目录，如 `codex-mem`），相当于 files 后端的 `path`：
+**obs-srv 后端的根**：`backend: "obs-srv"` 时必须选范围：设 `obs_srv_root`，或显式 `obs_srv_scope: "whole_vault"`（只能走运营者路径；确认文案写明「Looper 将能读取整个知识库，包括个人区域」）。`obs_srv_root`（知识库里的相对目录，如 `codex-mem`），相当于 files 后端的 `path`：
 搜索只在根里（向 obs-srv 指定根的顶层目录，返回里不在根内的命中一律丢弃），读写在路径前拼上根，越出根的路径（`..`、绝对路径、
 编码的点或分隔符、折叠成分隔符的 Unicode 字符）在发请求前就拒绝，obs-srv 把名字解析到根外笔记时也拒绝并不返回内容；模型看到的路径、
-`profile_source`、`rules_file`、`writable` 都相对于根，和 files 后端一致。不设根即整个知识库可达（不变）。保存 obs-srv 设置时探测一次
+`profile_source`、`rules_file`、`writable` 都相对于根，和 files 后端一致。既无根也无整库选择的保存被拒绝；已存的这类 obs-srv 行是「范围未配置」，所有使用方（知识库工具、管家读取、记忆 MCP、SessionStart 钩子）一律拒绝使用，不当作整库；设置页和每次读回都显示范围（`obs_srv_scope`：`root` / `whole_vault` / null）。保存 obs-srv 设置时探测一次
 （可达、令牌有效、根目录存在），失败则拒绝保存，不回落到 files。
 根和令牌一样是隐私边界：对话里（Manager 的设置工具、客户端应用的调用）只能保持原值，改动或清空一律拒绝，只能在控制台或用运营者令牌改；有根时读错误只返回状态码和错误码（服务端文本可能带出根外笔记名），设了 `obs_srv_vault` 时丢弃其他知识库的命中。
 

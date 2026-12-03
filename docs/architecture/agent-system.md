@@ -4203,12 +4203,19 @@ The tools are Looper's MCP tools, the same on every runtime.
     `vault_required` (a key bound to several vaults and none named), the tool
     error lists the candidate vaults and names `obs_srv_vault` as the setting
     to fill;
-  - `obs_srv_root` (optional; a vault-relative folder such as `codex-mem`, no
+  - `obs_srv_root` (required unless `obs_srv_scope` is `whole_vault`; a vault-relative folder such as `codex-mem`, no
     leading `/`, no `..`, no parts starting with `.`, no encoded dots or
     separators, no control or Unicode-folded separator characters). It is the
     backend's root, the counterpart of the `files` backend's `path`: nothing
-    outside it is searched, read or written. Unset, the whole vault is
-    reachable, as before. With a root set, `search` asks obs-srv for the root's
+    outside it is searched, read or written. Saving with neither a root nor
+    `obs_srv_scope: "whole_vault"` is refused. Reading the whole vault is an
+    explicit choice (`obs_srv_scope: "whole_vault"`, no root), whose
+    confirmation says Looper will be able to read the whole vault, including
+    personal areas; the settings page and every read-back show the scope
+    (`obs_srv_scope`: `root`, `whole_vault`, or null for not configured). A
+    stored obs-srv row with neither is "scope not configured": every consumer
+    (vault tools, the Manager's reads, the memory MCP and the SessionStart
+    hook) refuses to use it and none treats it as the whole vault. With a root set, `search` asks obs-srv for the root's
     top-level folder (its space) and drops any hit that is not strictly
     inside the root; `read` and `write` send `<root>/<path>`, and a read whose
     answer resolves to a note outside the root (obs-srv resolves bare names
@@ -4228,8 +4235,9 @@ The tools are Looper's MCP tools, the same on every runtime.
   one probe: obs-srv must answer, accept the token and, when a root is set,
   list it as a folder; otherwise the save is refused (400, nothing stored, no
   fallback to the `files` backend), and a settings update that does not name
-  `obs_srv_root` keeps the stored root (`null` or `""` clears it). Like the token, the whole obs-srv
-  connection (address, vault, token file, root) is operator-only: a conversation (the Manager's settings tool, any
+  `obs_srv_root` and `obs_srv_scope` keeps the stored scope (clearing the root
+  needs `obs_srv_scope: "whole_vault"` with it). Like the token, the whole obs-srv
+  connection (address, vault, token file, root, scope) is operator-only: a conversation (the Manager's settings tool, any
   client-app call) can only keep what is stored. It cannot switch the vault backend to or from obs-srv, change or
   clear any of those fields, or clear or replace the vault while obs-srv is stored; all of that is refused (FORBIDDEN).
   Only the console or the operator token changes it (the save-time probe still runs). Changes that stay on the
