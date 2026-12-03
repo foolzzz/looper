@@ -324,6 +324,7 @@ def test_serve_builds_the_watchdog_from_the_ops_thresholds(monkeypatch, tmp_path
     from dataclasses import replace
 
     from looper.agents import serve
+    from looper.agents.runtimes import ADAPTERS
     from looper.ops_config import OpsConfig
 
     seen = []
@@ -347,7 +348,10 @@ def test_serve_builds_the_watchdog_from_the_ops_thresholds(monkeypatch, tmp_path
     monkeypatch.setattr(serve, "LoopWatch", Recorder)
     monkeypatch.setattr(serve, "_run_agent_system_watched", stop_early)
     ops = replace(OpsConfig(runtime_root=tmp_path, path=tmp_path / "ops/server.toml"),
-                  loop_stack_seconds=2.5, loop_count_seconds=0.4)
+                  loop_stack_seconds=2.5, loop_count_seconds=0.4, pi_runtime="cli", dsh_runtime="cli")
+    # Startup must not swap the process-wide runtime adapters (a leaked unavailable dsh adapter broke other tests).
+    monkeypatch.setitem(ADAPTERS, "pi", ADAPTERS["pi"])
+    monkeypatch.setitem(ADAPTERS, "dsh", ADAPTERS["dsh"])
     with pytest.raises(Stop):
         asyncio.run(serve._run_agent_system(ops=ops, runtime_root=tmp_path, work_dir=tmp_path, claude_bin="claude",
                                            skip_backup=True))
