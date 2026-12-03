@@ -287,7 +287,10 @@ def test_a_codex_transport_envelope_pauses_and_the_step_resumes(tmp_path, varian
             _until(lambda: probe_log.exists() and "False" in probe_log.read_text(), "failed real TCP probe")
             pauses = _query(url, "SELECT id, reason, state, end_reason, continuation FROM task_network_pauses")
             assert len(pauses) == 1 and pauses[0]["state"] == "paused" and pauses[0]["end_reason"] is None
-            assert pauses[0]["continuation"]["kind"] == "step"
+            continuation = pauses[0]["continuation"]
+            if isinstance(continuation, str):  # jsonb comes back as text on some drivers
+                continuation = json.loads(continuation)
+            assert continuation["kind"] == "step"
             assert int((state / f"{variant}.count").read_text()) == 1  # no redispatch while the probe fails
 
             endpoint.listen()
