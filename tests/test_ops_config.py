@@ -593,3 +593,13 @@ def test_manager_provider_refuses_key_arguments() -> None:
         _provider_call({"action": "register", "api_key": SECRET})
     assert error.value.code.value == "forbidden"
     assert SECRET not in str(error.value)
+
+
+def test_declared_free_is_in_the_executable_schema_but_not_in_what_a_model_is_shown():
+    tool = next(item for item in manager_config.TOOLS if item.name == "looper_models")
+    # The operator console and API still send and validate it ...
+    assert check_arguments(tool.schema, {"action": "update", "model": "model-test", "declared_free": True})
+    # ... while the listing a model sees leaves it out, so the model-visible schema stays what it was.
+    shown = tool.listing()["inputSchema"]["properties"]
+    assert "declared_free" not in shown and "input_usd_per_mtok" in shown
+    assert "declared_free" in tool.schema["properties"]

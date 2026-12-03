@@ -32,7 +32,7 @@ from ..projects import HTTP_400, RequestError, project_name
 from ..llmrec.dialects import ChatDialect
 from ..runtimes import ApiProtocol, AuthKind, VendorType
 from ..tiers.journal import clip
-from . import API_CHANNEL, Call, ErrorCode, OpError, Risk, Tool, check_arguments, prompt_fields
+from . import API_CHANNEL, OPERATOR_ONLY_KEY, Call, ErrorCode, OpError, Risk, Tool, check_arguments, prompt_fields
 from .tasks import _TASK_ID, _request_error, _task, _task_argument
 
 T = TypeVar("T")
@@ -909,7 +909,7 @@ _MODEL_SETTINGS = {
                      "description": "OpenAI Chat Completions dialect; null uses the provider vendor default. "
                                     "Applies only to openai-chat models."},
     # Operator-only: declaring a model free lifts its spend cap. A non-operator call that names it is refused.
-    "declared_free": {"type": "boolean",
+    "declared_free": {"type": "boolean", OPERATOR_ONLY_KEY: True,
                       "description": "Declare the model self-hosted and free (cost 0). Operator only: this lifts "
                                      "the model's spend cap; the Manager tool and API clients cannot set it."},
 }

@@ -110,6 +110,11 @@ class ModelPrice:
         return view
 
 
+# Declared free: every price field of ``ModelPrice`` is a known zero, taken from the dataclass so a price field
+# added later is covered too.
+FREE_PRICE = ModelPrice(**{field.name: 0.0 for field in fields(ModelPrice)})
+
+
 PRICES_AS_OF = "2026-10-14"
 PRICE_SOURCES = (
     "https://platform.claude.com/docs/en/about-claude/pricing",
@@ -235,7 +240,7 @@ def pricer(provider: LegacyProviderSpec | ProviderSpec | ResolvedModel, *,
         if getattr(entry, "declared_free", False):
             # An explicit operator declaration that the model is self-hosted and free: every token kind is
             # priced at a known zero, so its runs bill cost 0 and a spend cap always holds.
-            price = ModelPrice(0.0, 0.0, 0.0, 0.0)
+            price = FREE_PRICE
         else:
             # A model's one-hour write price is the built-in one: a catalog entry sets only the four.
             price = ModelPrice(**{name: getattr(entry, name) if getattr(entry, name) is not None

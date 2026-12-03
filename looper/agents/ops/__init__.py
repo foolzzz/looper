@@ -252,6 +252,9 @@ class Call:
         return self.scope.scoped
 
 
+OPERATOR_ONLY_KEY = "x-operator-only"  # a schema property marked with it is left out of ``Tool.listing``
+
+
 @dataclass(frozen=True)
 class Tool:
     """One catalog entry: an MCP tool of the Manager.
@@ -279,7 +282,13 @@ class Tool:
 
     def listing(self) -> dict[str, Any]:
         """The tool as MCP's ``tools/list`` names it."""
-        return {"name": self.name, "description": self.description, "inputSchema": dict(self.schema)}
+        schema = dict(self.schema)
+        properties = schema.get("properties")
+        if properties:
+            # An operator-only property is accepted by the operator console and API but never shown to a model.
+            schema["properties"] = {key: value for key, value in properties.items()
+                                    if not (isinstance(value, Mapping) and value.get(OPERATOR_ONLY_KEY))}
+        return {"name": self.name, "description": self.description, "inputSchema": schema}
 
 
 @dataclass(frozen=True)

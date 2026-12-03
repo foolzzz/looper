@@ -1074,7 +1074,7 @@ def provider_view(row: Mapping[str, Any], logins: Mapping[str, Mapping[str, str]
 
 def model_view(row: Mapping[str, Any]) -> dict[str, Any]:
     """A callable model's identity, settings and usage, without account secrets."""
-    from .runtimes.pricing import ModelPrice, model_price
+    from .runtimes.pricing import FREE_PRICE, model_price
     from .llmrec.dialects import ChatDialect, default_dialect
 
     account = row["provider"]
@@ -1085,7 +1085,7 @@ def model_view(row: Mapping[str, Any]) -> dict[str, Any]:
     declared_free = bool(row.get("declared_free"))
     if declared_free:
         # The explicit free declaration wins: every token kind is a known zero regardless of the price fields.
-        effective = ModelPrice(0.0, 0.0, 0.0, 0.0)
+        effective = FREE_PRICE
     else:
         effective = model_price(provider, row["name"])
     prices = {name: {"override": row[name], "effective": getattr(effective, name),
