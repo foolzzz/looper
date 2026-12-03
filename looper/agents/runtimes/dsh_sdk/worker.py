@@ -9,8 +9,13 @@ events are projected onto the same event shapes the headless stream produces (``
 recording, usage, cost and result reading are the code the runner path uses. Looper's instructions go into the
 process's system prompt through the composition; the task text is the first prompt.
 
-What this path does not do yet: platform tools, per-request admission, steering a running turn, the agent room, a
-read-only run and Agent Profile plugins. A launch that needs one of them is refused before any process starts.
+A Worker whose Agent Profile loads DSH plugins takes the same path with a launch plan (``dsh_sdk_launch``): the
+plugins are verified against the store, the guard's allowlist is extended by exactly their recorded tools, and the
+launch manifest goes into the step's launch record. The plan is made when the run launches (it reads the operator's
+switch and starts the engine once), and any refusal comes before a model process starts.
+
+What this path does not do yet: platform tools, per-request admission, steering a running turn, the agent room and a
+read-only run. A launch that needs one of them is refused before any process starts.
 """
 
 from __future__ import annotations
@@ -26,9 +31,10 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from .... import child_env
+from ... import dsh_plugin_switch, dsh_plugins, engine_options
 from ...agent_settings import AgentType
 from ...run_usage import Usage
-from .. import RuntimeUnsupported, dsh, dsh_runner
+from .. import RuntimeUnsupported, dsh, dsh_runner, dsh_sdk_launch
 from ..channel import DeliveryResult, Fork, RunStartError
 from ..dsh_sdk_composition import (
     IDENTITY_ENV_ALLOWED,
@@ -183,10 +189,13 @@ class SdkRun:
     send_timeout = 3.0
     pid = None  # a hosted session never enters the process-tree cleanup; the manager owns the process
 
-    def __init__(self, *, manager: SessionManager, composition: SdkComposition, session_id: str, cwd: str,
+    def __init__(self, *, manager: SessionManager, composition: SdkComposition | None, session_id: str, cwd: str,
                  route: str, model: str, effort: str, executable: str, max_turns: int, timeout_s: int,
-                 limits: Callable[[], Awaitable[TurnLimits]] | None = None) -> None:
+                 limits: Callable[[], Awaitable[TurnLimits]] | None = None,
+                 planner: Callable[[], Awaitable[LaunchPlan]] | None = None) -> None:
         self._limits = limits
+        self._planner = planner  # a Worker with Agent Profile plugins: its composition is planned at launch
+        self.launch_record: dict[str, Any] = {}
         self._manager, self._composition, self._session_id = manager, composition, session_id
         self._cwd, self._route, self._model, self._effort = cwd, route, model, effort
         self._executable, self._max_turns, self._timeout_s = executable, max_turns, timeout_s
@@ -208,7 +217,9 @@ class SdkRun:
     @property
     def command(self) -> list[str]:
         """Record-safe: the launch's identity (patch and plugin digests), never the patch's contents or the key."""
-        return ["dsh", "--profile", "sdk", "--patch-sha256", self._composition.patch_sha256,
+        if self._composition is None:  # planned at launch
+            return ["dsh", "--profile", dsh_plugins.PROFILE, "--patch-sha256", "(planned at launch)"]
+        return ["dsh", "--profile", self._composition.profile, "--patch-sha256", self._composition.patch_sha256,
                 "--plugins-sha256", self._composition.plugin_fingerprint]
 
     @property
@@ -226,8 +237,38 @@ class SdkRun:
                 f"{TYPED_REFUSAL}: budget_cap_unsupported: the DSH sdk Worker path cannot enforce a run or task "
                 "budget cap; remove the cap or run the Worker on the runner")
 
+    async def _plan(self) -> None:
+        """The launch plan of a Worker with plugins, before anything is started. A refusal is typed and final."""
+        assert self._planner is not None
+        try:
+            plan = await self._planner()
+        except CompositionRefused as exc:
+            self._remove_directory()  # a refusal after the patch was written leaves nothing behind
+            code = getattr(exc, "code", None)
+            raise RuntimeUnsupported(f"{TYPED_REFUSAL}: plugin_launch_refused: "
+                                     f"{code + ': ' if code else ''}{self._without_root(exc)}") from None
+        except (dsh_plugins.PluginError, OSError) as exc:
+            self._remove_directory()
+            raise RuntimeUnsupported(f"{TYPED_REFUSAL}: plugin_launch_refused: {self._without_root(exc)}") from None
+        except Exception as exc:  # e.g. a profile-creation timeout: typed too, and nothing is left behind
+            self._remove_directory()
+            raise RuntimeUnsupported(f"{TYPED_REFUSAL}: plugin_launch_refused: "
+                                     f"{type(exc).__name__}") from None
+        self._composition = plan.composition
+        self.launch_record = {"dsh_plugin_launch": dict(plan.manifest)}
+
+    def _without_root(self, exc: BaseException) -> str:
+        """The refusal's text for a step record: the runtime root's absolute path is not part of it."""
+        text = str(exc)
+        for root in {str(self._manager.runtime_root), str(self._manager.runtime_root.resolve())}:
+            text = text.replace(root, "<runtime>")
+        return text
+
     async def launch(self) -> None:
         await self._refuse_budget_caps()
+        if self._planner is not None:
+            await self._plan()
+        assert self._composition is not None
         self._loop = asyncio.get_running_loop()
         try:
             self._process = await asyncio.to_thread(
@@ -287,9 +328,11 @@ class SdkRun:
 
     def _forget_directory(self) -> None:
         """A finished, clean run leaves nothing behind; a failed one keeps its directory (stderr log) to read."""
-        if not self._clean:
-            return
-        directory = self._composition.layout.root
+        if self._clean:
+            self._remove_directory()
+
+    def _remove_directory(self) -> None:
+        directory = self._manager.session_path(self._session_id)
         if directory.parent == self._manager.session_dir.absolute() and directory.name == self._session_id:
             shutil.rmtree(directory, ignore_errors=True)
 
@@ -353,6 +396,7 @@ class SdkRun:
             self._projection.tool_names = None
             try:
                 # The post-hoc backstop to the check before the first prompt: this request already left.
+                assert self._composition is not None
                 self._composition.require_active(
                     stderr=process.stderr_text() if process is not None else "", tool_names=names)
             except PluginInactive as exc:
@@ -461,20 +505,43 @@ class SdkWorkerRuntime(dsh_runner.DshRunnerRuntime):
         # launch's environment is not passed on (the composition refuses it, and the runner drops it as well).
         settings = {name: value for name, value in dict(launch.env).items()
                     if name in SETTINGS_ENV_ALLOWED and isinstance(value, str)}
+        arguments: dict[str, Any] = dict(
+            root=self.manager.session_path(session_id), route=policy.route, model=policy.model,
+            base_url=policy.base_url, workspace=cwd, inherited=child_env.inherited(), settings=settings,
+            binding={KEY_ENV: provider.api_key}, identity=identity,
+            max_requests=max_turns if max_turns > 0 else dsh_runner.RUN_MAX_REQUESTS,
+            add_dirs=(*launch.knowledge.add_dirs, *launch.read_dirs), effort=policy.effort,
+            context_window=launch.settings.resolved_model.model.context_window, read_only=launch.read_only,
+            system_prompt=text)
+        run = dict(manager=self.manager, session_id=session_id, cwd=str(cwd), route=policy.route, model=policy.model,
+                   effort=policy.effort, executable=str(self.dsh),
+                   max_turns=max_turns if max_turns > 0 else dsh_runner.RUN_MAX_REQUESTS, timeout_s=timeout_s,
+                   limits=limits)
+        options = getattr(launch.profile, "engine_options", engine_options.NONE)
+        if options.dsh_plugins:
+            # The plan is made when the run launches: it reads the operator's switch and starts the engine once.
+            return SdkRun(composition=None, planner=self._planner(launch, arguments), **run)
         try:
-            composition = compose(
-                root=self.manager.session_path(session_id), role="worker", route=policy.route, model=policy.model,
-                base_url=policy.base_url, workspace=cwd, inherited=child_env.inherited(), settings=settings,
-                binding={KEY_ENV: provider.api_key}, identity=identity,
-                max_requests=max_turns if max_turns > 0 else dsh_runner.RUN_MAX_REQUESTS,
-                add_dirs=(*launch.knowledge.add_dirs, *launch.read_dirs), effort=policy.effort, context_window=launch.settings.resolved_model.model.context_window,
-                read_only=launch.read_only, system_prompt=text)
+            composition = compose(role="worker", **arguments)
         except CompositionRefused as exc:
             raise RuntimeUnsupported(f"{TYPED_REFUSAL}: {exc}") from None
-        return SdkRun(manager=self.manager, composition=composition, session_id=session_id, cwd=str(cwd),
-                      route=policy.route, model=policy.model, effort=policy.effort,
-                      executable=str(self.dsh), max_turns=max_turns if max_turns > 0 else dsh_runner.RUN_MAX_REQUESTS,
-                      timeout_s=timeout_s, limits=limits)
+        return SdkRun(composition=composition, **run)
+
+    def plugin_engine(self) -> dsh_plugins.Engine:
+        """The engine a plugin launch's fresh DSH profile is created by: the installed DSH of this adapter."""
+        return dsh_plugins.DshEngine(str(self.dsh))
+
+    def _planner(self, launch: Launch, arguments: Mapping[str, Any]) -> Callable[[], Awaitable[LaunchPlan]]:
+        runtime_root = self.manager.runtime_root
+
+        async def plan() -> LaunchPlan:
+            # The switch is read at the moment of launch, and an agent room never reaches this path (refused above).
+            switch_on = await dsh_plugin_switch.enabled()
+            return await asyncio.to_thread(
+                dsh_sdk_launch.plan_launch, profile=launch.profile, role="worker", runtime_root=runtime_root,
+                switch_on=switch_on, room_on=False, engine=self.plugin_engine(), **arguments)
+
+        return plan
 
     def launch_record(self, launch: Launch) -> dict[str, Any]:
         record = super().launch_record(launch)
@@ -489,10 +556,10 @@ class SdkWorkerRuntime(dsh_runner.DshRunnerRuntime):
         return record
 
 
-def install_worker(manager: SessionManager) -> tuple[Any, SdkCapability]:
+def install_worker(manager: SessionManager) -> tuple[Any, SdkCapability, Any]:
     """Put ``SdkWorkerRuntime`` in place of the runner's adapter and open the Worker role on the transport.
 
-    Returns what ``runtime.restore`` and ``set_capability`` need to undo both. The runner's adapter must be
+    Returns what ``runtime.restore``, ``set_capability`` and ``dsh_sdk_launch.restore_entry`` need to undo all three. The runner's adapter must be
     installed already (``dsh_runner.enable``): this does not start one."""
     from .. import ADAPTERS
 
@@ -501,4 +568,5 @@ def install_worker(manager: SessionManager) -> tuple[Any, SdkCapability]:
         # No runner to keep the other roles on: start nothing rather than guess which adapter they would get.
         raise RuntimeUnsupported("the DSH sdk Worker path needs the runner adapter for the other roles")
     ADAPTERS["dsh"] = SdkWorkerRuntime(previous, manager)
-    return previous, set_capability(SdkCapability(composition_ready=True))
+    # Only now may a Worker whose Agent Profile loads plugins launch: ``launch_problem`` stops one everywhere else.
+    return previous, set_capability(SdkCapability(composition_ready=True)), dsh_sdk_launch.open_entry()

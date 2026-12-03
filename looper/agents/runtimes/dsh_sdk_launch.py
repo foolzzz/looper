@@ -28,9 +28,23 @@ from . import dsh_sdk_composition as sdk
 
 log = logging.getLogger(__name__)
 
-# Whether a Worker's launch takes the sdk entry. The entry itself ([runtimes] dsh = "sdk") is a separate change; it
-# sets this to its own answer. Until then no launch takes it, so a profile with plugins cannot run anywhere.
+# Whether a Worker's launch takes the sdk entry: false until the sdk Worker adapter is installed (``open_entry``,
+# called by ``dsh_sdk.worker.install_worker`` and undone when the manager closes), so with the entry off a profile
+# with plugins cannot run anywhere.
 sdk_entry_enabled: Callable[[], bool] = lambda: False
+
+
+def open_entry() -> Callable[[], bool]:
+    """The sdk Worker adapter is installed: Workers with plugins take the sdk entry. Returns the previous hook, for
+    ``restore_entry`` when the adapter is removed."""
+    global sdk_entry_enabled
+    previous, sdk_entry_enabled = sdk_entry_enabled, lambda: True
+    return previous
+
+
+def restore_entry(previous: Callable[[], bool]) -> None:
+    global sdk_entry_enabled
+    sdk_entry_enabled = previous
 
 
 class PluginLaunchRefused(sdk.CompositionRefused):

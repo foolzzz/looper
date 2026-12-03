@@ -242,7 +242,9 @@ def test_error_details_are_optional_and_typed():
     assert details["properties"] == {"manager_id": {"type": "string"}, "state": {"type": "string"},
         "phase": {"type": ["string", "null"]}, "method": {"type": ["string", "null"]},
         "current_version": {"type": "integer"},
-        "requested_runtime": {"type": "string"}, "supported": {"type": "string"}}
+        "requested_runtime": {"type": "string"}, "supported": {"type": "string"},
+        "reason": {"type": "string"}, "reasons": {"type": "array", "items": {"type": "string"}},
+        "affected_uses": {"type": "array", "items": {"type": "string"}}}
 
 
 def test_requirement_expected_version_is_optional_and_not_a_tool():

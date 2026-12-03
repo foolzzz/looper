@@ -415,15 +415,22 @@ last has a default in `run`, `dialogs`, `resident-profile` and the operator-logi
   model not in the table. The gate pins `CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000` on every process.
 - **A total must leave room for the processes alive at once**: each holds `cap + allowance` until it settles. A case
   with two sessions needs `2 x (cap + allowance)` free beside what is already spent.
-- **Only a process's own evidence releases its reservation**: a final `result` with its `total_cost_usd`, no input
-  written to it and no turn event after that result, then its exit (an exit other than 0 settles at the cost plus one
-  allowance). Every launch follows that rule. When the reservation stays open, the launch records why: the type names
-  of the stream events after the last result, whether any input was written after that result, and the exit code or
-  signal. The record has no message text. A case's verdict never releases a reservation: its settlement is what it recorded plus the
-  reservation of every process
-  without that evidence, running or killed, and an interrupted or errored case also keeps what it held. So a killed
-  process lowers what is left by `cap + allowance`. To leave sessions idle when they are stopped, a run on a ledger
-  waits up to 120 seconds for the running turns before it stops its server, and reads the spend after the stop.
+- **Only a process's own evidence releases its reservation.** A final `result` with `total_cost_usd`, no input written
+  after it and no turn event after it, settles at that cost (plus one allowance when the exit is not 0). The same
+  reported cost, with no allowance, settles when the only later events are `command_lifecycle` and the process exits 0.
+  Dollar figures on structured events also settle the launch once it has ended, when nothing after the latest
+  figure is a new model request: the highest `total_cost_usd`, or the highest sum of one event's `modelUsage` costs.
+  A line that is not a JSON event is not a cost and does not release the reservation. Background task notices
+  (`task_notification`, `task_started`, `task_updated`, `background_tasks_changed`) are not a new model request. That
+  charge is marked `settled-from-records`, adds no allowance, and is never above the reservation (`cap + allowance`).
+  A later model turn, an input after the figure, a line that is not a JSON event, or no figure keeps the reservation.
+  When the process has exited, the open launch is marked `unknown-cost`. After the server stops, and before its database is dropped, recorded costs for that launch's session
+  can replace the reservation under the same ceiling, and only when every matched row has a finite cost and the tail is
+  not a model turn. A process that is still running, or whose wrapper died while the child may still be running, is not
+  released. The record of an open launch has no message text. A case's verdict never releases a reservation on its own:
+  the settlement is what the case recorded plus every launch still open, and an interrupted or errored case also keeps
+  what it held. To leave sessions idle when they are stopped, a run on a ledger waits up to 120 seconds for the running
+  turns before it stops its server, and reads the spend after the stop.
 - **Checked before every launch, before anything is reserved**: the `--settings` flag, the layers
   `--setting-sources` selects (all three without the flag), the global configuration's `env`, the remote and
   administrator-managed settings, and the process environment. The launch is refused when a source sets
