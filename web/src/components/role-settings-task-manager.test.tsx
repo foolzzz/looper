@@ -82,6 +82,7 @@ it("offers the task Manager only its profile layer, with no role configuration c
   expect(container.querySelector("#role-task_manager-profile")).toBeTruthy();
   expect(panel.textContent).not.toContain("Role prompt and limits");
   expect(panel.textContent).not.toContain("Disabled");
-  expect(panel.querySelector("textarea")).toBeNull();
+  for (const text of ["Max Turns", "Timeout", "Display Name", "Reset to recommended"]) expect(panel.textContent).not.toContain(text);
+  expect(panel.querySelector("[id^='role-config-']")).toBeNull();
   expect(fetcher.mock.calls.some(([path]) => String(path).includes("/roles/update"))).toBe(false);
 });
