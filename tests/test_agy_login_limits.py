@@ -198,8 +198,8 @@ def test_a_probe_that_takes_seconds_never_delays_the_event_loops_notes(tmp_path)
     elapsed = time.monotonic() - started
     still_probing = thread.is_alive()
     thread.join(10)
-    assert still_probing, "the probe finished before the notes ran: the measurement means nothing"
     assert elapsed < 0.5, f"the notes waited {elapsed:.2f} s for the probe"
+    assert still_probing, "the probe finished before the notes ran: the measurement means nothing"
 
 
 def test_callers_during_a_probe_share_it(tmp_path):
