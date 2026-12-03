@@ -207,6 +207,8 @@ def test_the_answers_schema_accepts_the_notice(monkeypatch: pytest.MonkeyPatch) 
         api_v1.validate_arguments(global_settings.AGENT_SETTINGS, answer)
         project = await agent_settings.update_project("p-one", {"profile_id": HAIKU}, role="processor")
         api_v1.validate_arguments(global_settings.PROJECT_AGENT_SETTINGS, project)
-        assert "notices" not in project
+        # The role layer chose the other account just above, so the project's choice moves the processor back.
+        assert (_only(project)["provider"], _only(project)["previous_provider"]) == (
+            "claude-subscription", "other-account")
 
     run_db(test, monkeypatch)
