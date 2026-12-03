@@ -969,7 +969,8 @@ def test_the_vault_address_joins_the_denied_domains_and_nothing_changes_without_
     (VaultConfig(path=Path("/synthetic/vault"), writable=(), rules_file=None), False),
     (None, False),
 ])
-def test_attach_denies_the_configured_vault_server_only_for_the_obs_srv_backend(tmp_path, monkeypatch, config, denied):
+def test_attach_denies_the_configured_vault_server_only_for_the_obs_srv_backend(
+        tmp_path, monkeypatch, on_macos, config, denied):
     work, runtime = tmp_path / "work", tmp_path / "runtime"
     work.mkdir(), runtime.mkdir()
     seen: list = []
