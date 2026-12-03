@@ -353,8 +353,8 @@ def test_repeated_gateway_checks_without_an_installed_controller_do_not_grow_the
     from looper.db import system_settings
 
     root = _root(tmp_path)
+    (root / STATE_FILE).parent.mkdir(parents=True)
     (root / STATE_FILE).write_text(json.dumps(_state(4242)))
-    os.chmod(root / STATE_FILE, 0o600)
     monkeypatch.setattr(system_settings, "get_settings", AsyncMock(return_value={"gateway.enabled": "true"}))
     monkeypatch.setattr(self_check, "_translated_profile_rows", AsyncMock(return_value=[]))
     monkeypatch.setattr(control, "_control", None)

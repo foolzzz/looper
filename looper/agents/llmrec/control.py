@@ -127,7 +127,7 @@ async def _gateway_unavailable(launch, *, agent_id, task_id):
 
 
 class ProxyControl:
-    def close(self) -> None:
+    def release_state_file(self) -> None:
         """Release the held state-file descriptor (throwaway instances call this when done)."""
         self._state_file.close()
 

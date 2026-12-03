@@ -487,7 +487,7 @@ async def llmrec_check(*, runtime_root: Path | None = None, database_url: str = 
                 try:
                     proxy = (await temporary.status(cached=cached))["proxy"]
                 finally:
-                    temporary.close()
+                    temporary.release_state_file()
         else:
             status = await control.status(cached=cached)
             enabled, proxy = status["enabled"], status["proxy"]
@@ -554,7 +554,7 @@ async def gateway_check(*, runtime_root: Path | None = None, database_url: str =
                 await control.status(cached=cached) if control is not None else {})
         finally:
             if temporary is not None:
-                temporary.close()
+                temporary.release_state_file()
         proxy = status.get("proxy", {})
         if proxy.get("state") is None:
             return Check("gateway", "Local gateway", WARN, "gateway status unavailable")
