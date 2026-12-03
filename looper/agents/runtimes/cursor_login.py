@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ... import child_env
+from . import linked_login
 
 ENV_UNSET = ("CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "CURSOR_API_ENDPOINT", "AGENT_CLI_CREDENTIAL_STORE")
 DIRECTORY_VARS = ("CURSOR_CONFIG_DIR", "CURSOR_DATA_DIR")
@@ -31,8 +32,13 @@ FIXED_ENV = (("NO_OPEN_BROWSER", "1"),)
 # 2026.12.02: the login is looked up in HOME's login keychain, so an empty HOME is signed out and one that links
 # only ``Library/Keychains`` is signed in and loads none of ``~/.cursor``. TTADK also needs its own sign-in files.
 HOME_DIR = "home"
+TTADK_HOME_DIR = "home-ttadk"  # a TTADK run's own HOME, so a run directory shared with a native run never mixes them
 LOGIN_LINKS = ("Library/Keychains",)
 TTADK_LINKS = (".ttadk/auth.json", ".ttadk/setting.json")
+
+
+def home_dir(ttadk: bool) -> str:
+    return TTADK_HOME_DIR if ttadk else HOME_DIR
 
 
 def isolates_home() -> bool:
@@ -42,6 +48,38 @@ def isolates_home() -> bool:
 
 def operator_home() -> Path:
     return Path(child_env.inherited().get("HOME") or Path.home())
+
+
+# Where Cursor Agent reads the operator's own MCP servers (relative to HOME).
+USER_MCP_FILE = ".cursor/mcp.json"
+
+
+def user_mcp_servers(home: str | Path) -> tuple[str, ...]:
+    """The names of the MCP servers the operator configured for Cursor Agent in ``home``. A missing or unreadable
+    file, or one that is not a JSON object with an ``mcpServers`` object, configures none (Cursor loads none from it
+    either)."""
+    try:
+        raw = json.loads((Path(home) / USER_MCP_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    servers = raw.get("mcpServers") if isinstance(raw, dict) else None
+    return tuple(sorted(servers)) if isinstance(servers, dict) else ()
+
+
+def user_mcp_refusal(home: str | Path | None = None) -> str | None:
+    """Why a Cursor Agent run cannot start where HOME stays the operator's (not macOS): its runs load the MCP
+    servers of the operator's own configuration, so a server set up for their own use (the knowledge vault's among
+    them) would be in an agent's tools, with the operator's key, outside Looper's tools and records. A private HOME
+    (macOS) loads none of them, so there is nothing to refuse. None when the run can start."""
+    if isolates_home():
+        return None
+    names = user_mcp_servers(home or operator_home())
+    if not names:
+        return None
+    return (f"Cursor Agent runs on this system load the MCP servers of the operator's own Cursor configuration "
+            f"({USER_MCP_FILE}: {', '.join(names)}) and Looper does not let agents load them, so private tools "
+            "(such as the knowledge vault's) never reach a task agent: remove the servers from that file, or use "
+            "another runtime for this Agent Profile")
 
 
 def link_file(link: Path, target: Path) -> None:
@@ -67,12 +105,31 @@ def link_login(home: Path, *, ttadk: bool = False, source: Path | None = None) -
 
 
 def copy_links(source_home: Path, home: Path) -> None:
-    """Replicate the login links of a run's private HOME into another (a session's)."""
+    """Replicate the login links of a run's private HOME into another (a session's): the links the source has."""
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     for relative in (*LOGIN_LINKS, *TTADK_LINKS):
         link = source_home / relative
         if link.is_symlink():
             link_file(home / relative, Path(os.readlink(link)))
+TTADK_AUTH_FILE = ".ttadk/auth.json"
+
+
+def ttadk_target(source: Path | None = None) -> Path:
+    return ((source if source is not None else operator_home()) / TTADK_AUTH_FILE).absolute()
+
+
+def inspect_ttadk_homes(run: Path, *, source: Path | None = None) -> list[linked_login.LinkProblem]:
+    """Every home in the run directory ``run`` whose TTADK ``auth.json`` is a copy of the operator's file or another
+    entry in place of the link (``linked_login.inspect_homes``): a copy would fork the sign-in's refresh token. Each
+    is put right (the entry removed, the link put back), so it is reported once. A missing link is not a problem:
+    only a TTADK run's home is given one, and only when the operator's file exists."""
+    if not Path(run).is_dir():
+        return []
+    return linked_login.inspect_homes((Path(run),), {TTADK_AUTH_FILE: ttadk_target(source)},
+                                      is_login_home=lambda _: False, login="TTADK sign-in",
+                                      removed="as a TTADK sign-out would")
+
+
 # From cursor-agent --list-models on 2026-10-30; no built-in prices.
 SUGGESTED_MODELS = ("auto", "gpt-5.3-codex", "gpt-5.6-sol-high", "composer-2.5", "gemini-3.7-flash-high")
 _STATUS_TIMEOUT_SEC = 20.0
