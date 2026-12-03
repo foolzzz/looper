@@ -55,7 +55,12 @@ def test_a_dsh_reply_is_the_runs_reply_for_both_roles(monkeypatch: pytest.Monkey
         assert done.failure is None and done.reply == FOUND and done.record_id is not None
         assert done.cost_usd is not None and done.profile is not None
         [seen] = _seen(tmp_path)
-        assert "--patch" in seen["argv"] and "processor" in seen["cwd"]  # one tool-less launch
+        # One tool-less launch: its patch (read by the stand-in when it started) switches off the tool plugins, which
+        # a launch with tools does not.
+        from looper.agents.runtimes import dsh
+
+        disabled = {row["id"] for row in seen["patch"] if row.get("disabled")}
+        assert set(dsh.NO_TOOLS_DISABLED) <= disabled and "processor" in seen["cwd"]
 
     run_db(test, monkeypatch, setup=_setup)
 
@@ -131,5 +136,74 @@ def test_a_reply_the_extraction_parser_cannot_read_is_asked_for_once_more_then_s
                                      budget_usd=0.5, timeout_s=20)
         assert asked.skipped is extraction.SkipReason.INVALID_REPLY
         assert calls == ["", extraction.REFORMAT_REMINDER] and len(_seen(tmp_path)) == 2
+
+    run_db(test, monkeypatch, setup=_setup)
+
+
+# --- Only a DSH profile chosen for the processor runs it: an inherited default still refuses ---
+
+PROJECT = "proj-a"
+REFUSED = "runs only the "
+
+
+async def _run_with_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str, role: str | None,
+                          project_id: str | None = None) -> Any:
+    """``processor.run`` (in a project) with the stand-in DSH profile stored on one layer only, through the real layer loading."""
+    from looper.agents import agent_settings, processor
+    from looper.agents.agent_settings import AgentType
+    from looper.db import agent_setting_layers
+    from tests.test_agent_settings import _row
+
+    profile = _dsh_settings(tmp_path).profile
+    rows = [{"scope": scope, "role": role, "project_id": project_id, "profile": _row(profile)}]
+
+    async def list_layers(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return rows
+
+    async def unchecked(settings: Any, role: Any, *, wait: bool = True) -> Any:
+        return settings  # the login and the key of the stand-in's provider are not what this tests
+
+    monkeypatch.setattr(agent_setting_layers, "list_layers", list_layers)
+    monkeypatch.setattr(agent_settings, "_check_profile_settings", unchecked)
+    return await processor.run(
+        owner="sched-1", instructions="Report incidents.", input_text=BATCH,
+        input_ref={"from_seq": 3, "to_seq": 9, "render": "lines_v1"}, quiet_word=QUIET, budget_usd=0.5,
+        timeout_s=20, runtime_root=tmp_path / "rt", project_id=PROJECT, schedule_id="sched-1",
+        role=AgentType.PROCESSOR)
+
+
+@pytest.mark.parametrize("scope,role,project_id", [
+    ("system", None, None),  # the shared default
+    ("project", None, PROJECT),  # a project's default
+])
+def test_an_inherited_dsh_default_still_refuses_the_processor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scope: str, role: str | None, project_id: str | None,
+) -> None:
+    """The shared and the project default are not checked for the processor when saved, so a DSH profile there must
+    not start running chat messages on another provider: the run is refused as on the runtime's earlier shape."""
+    from looper.agents.processor import ProcessorFailure
+
+    async def test(pool: Any) -> None:
+        done = await _run_with_layer(tmp_path, monkeypatch, scope, role, project_id)
+        assert done.failure is ProcessorFailure.REFUSED and done.reply is None
+        assert REFUSED in done.detail and "processor" in done.detail and "extraction" not in done.detail
+        assert "leads_check" not in done.detail  # the same text as before the shape was served
+        assert _seen(tmp_path) == []
+
+    run_db(test, monkeypatch, setup=_setup)
+
+
+@pytest.mark.parametrize("scope,role,project_id", [
+    ("role", "processor", None),
+    ("role_project", "processor", PROJECT),
+    ("schedule", "processor", None),
+])
+def test_a_dsh_profile_chosen_for_the_processor_itself_runs_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scope: str, role: str | None, project_id: str | None,
+) -> None:
+    async def test(pool: Any) -> None:
+        done = await _run_with_layer(tmp_path, monkeypatch, scope, role, project_id)
+        assert done.failure is None, done.detail
+        assert len(_seen(tmp_path)) == 1
 
     run_db(test, monkeypatch, setup=_setup)
