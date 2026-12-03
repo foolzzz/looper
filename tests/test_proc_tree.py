@@ -2175,8 +2175,8 @@ def test_a_record_is_rewritten_in_place_when_its_owner_cannot_be_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
     path = proc_tree._write_record(tmp_path, 7, "s", (1, "x"))
-    inode = path.stat().st_ino
     real_stat = os.stat
+    inode = real_stat(path).st_ino
     original = real_stat(path)
     fake_original = SimpleNamespace(st_mode=original.st_mode, st_uid=original.st_uid + 1000, st_gid=original.st_gid)
 
@@ -2187,7 +2187,7 @@ def test_a_record_is_rewritten_in_place_when_its_owner_cannot_be_set(
     monkeypatch.setattr(proc_tree.os, "fchown", _refuse)
     with caplog.at_level(logging.WARNING, logger=proc_tree.logger.name):
         proc_tree._write_record(tmp_path, 7, "s2", (1, "x"))
-    assert path.stat().st_ino == inode  # same inode: written in place, the owner stays
+    assert real_stat(path).st_ino == inode  # same inode: written in place, the owner stays
     assert json.loads(path.read_text())["started"] == "s2"
     assert [p.name for p in tmp_path.iterdir()] == ["7.json"]
     assert [r for r in caplog.records if str(path) in r.getMessage()]
