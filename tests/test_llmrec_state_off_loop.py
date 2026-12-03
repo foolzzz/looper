@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from pathlib import Path
@@ -230,6 +231,53 @@ def test_stop_rechecks_state_off_the_loop(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(owner, "_running", stopped)
     _run_site(owner, readers, lambda: owner._stop(dict(_STATE)))
     assert len(readers) == 1
+
+
+def test_stop_does_not_delete_state_published_after_its_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = _owner(tmp_path)
+    state_file = owner.runtime_root / STATE_FILE
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(json.dumps(_STATE))
+    replacement = {**_STATE, "pid": _STATE["pid"] + 1, "instance": "replacement"}
+    real_to_thread = asyncio.to_thread
+    published: list[bool] = []
+
+    async def to_thread_then_publish(func, /, *args, **kwargs):
+        result = await real_to_thread(func, *args, **kwargs)
+        # A concurrent start publishes in the first loop turn after a state read returns.
+        if not published and getattr(func, "__name__", "") in ("_state", "_unlink_state_if_same"):
+            published.append(True)
+            state_file.write_text(json.dumps(replacement))
+        return result
+
+    monkeypatch.setattr(control.asyncio, "to_thread", to_thread_then_publish)
+    async def stopped(state) -> bool:
+        return False
+
+    monkeypatch.setattr(owner, "_running", stopped)
+
+    async def run() -> None:
+        await owner._stop(dict(_STATE))
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert json.loads(state_file.read_text()) == replacement
+
+
+def test_start_port_check_tolerates_missing_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = _owner(tmp_path)
+    owner._outdated = False
+
+    async def healthy(*, cached=False) -> dict:
+        return {"healthy": True}
+
+    async def no_owner() -> None:
+        return None
+
+    monkeypatch.setattr(owner, "_health", healthy)
+    monkeypatch.setattr(owner, "_claim_owner", no_owner)
+    monkeypatch.setattr(owner, "_state", lambda: None)
+    assert asyncio.run(owner._start(port=9)) is False
 
 
 def test_start_reads_state_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

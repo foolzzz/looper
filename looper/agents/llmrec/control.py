@@ -203,6 +203,13 @@ class ProxyControl:
         # Periodic ticks and status polls read this file; a slow disk must not stall the loop.
         return await asyncio.to_thread(self._state)
 
+    def _unlink_state_if_same(self, state) -> bool:
+        current = self._state()
+        if current is None or all(current[key] == state[key] for key in ("instance", "pid", "start_time")):
+            (self.runtime_root / STATE_FILE).unlink(missing_ok=True)
+            return True
+        return False
+
     async def _running(self, state) -> bool:
         child = self._children.get(state["pid"]) if state else None
         if child is not None and child.returncode is not None:
@@ -282,10 +289,9 @@ class ProxyControl:
         child = self._children.pop(state["pid"], None)
         if child is not None:
             await asyncio.wait_for(child.wait(), 5)
-        current = await self._read_state()
-        if not preserve_state and (current is None or all(
-                current[key] == state[key] for key in ("instance", "pid", "start_time"))):
-            (self.runtime_root / STATE_FILE).unlink(missing_ok=True)
+        # Read, compare and unlink in one thread call: an await between them would let a
+        # concurrent _start publish a new state file that this unlink then deletes.
+        if not preserve_state and await asyncio.to_thread(self._unlink_state_if_same, state):
             self._start_attempted = False
         self._health_cache, self._health_at = None, 0.0
         if not preserve_state:
@@ -300,7 +306,8 @@ class ProxyControl:
                 port = self.gateway_port
             if await self._health():
                 if not self._outdated:
-                    return port is None or (await self._read_state())["port"] == port
+                    current = await self._read_state()
+                    return port is None or bool(current and current["port"] == port)
                 # Kept agents still use this process, including idle resident routes.
                 # Defer replacement until every route has ended; never advertise it as ready.
                 if self._has_active_routes():
