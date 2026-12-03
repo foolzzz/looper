@@ -14,7 +14,7 @@ RESULTS = {}
 OPERATIONS = (
     Operation("turn_context_settings.get", "POST", "/api/v1/turn_context_settings/get",
               "Read turn context, timezone and reply language settings.",
-              "Read turn context, timezone and reply language settings. Turn context is disabled by default.",
+              "Read turn context, timezone and reply language settings. Turn context is enabled by default.",
               _object({}, closed=True), VIEW, operator_only=True,
               level=ActionLevel.INSIDE),  # reads only Looper's own turn-context settings
     Operation("turn_context_settings.update", "POST", "/api/v1/turn_context_settings/update",

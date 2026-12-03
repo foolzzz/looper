@@ -10,12 +10,12 @@ RESULTS = {}
 OPERATIONS = (
     Operation("stable_context_settings.get", "POST", "/api/v1/stable_context_settings/get",
               "Read whether stable Manager context is on.",
-              "Read whether stable Manager context is on. It is off by default.",
+              "Read whether stable Manager context is on. It is on by default.",
               _object({}, closed=True), VIEW, risk="read", operator_only=True,
               level=ActionLevel.INSIDE),  # reads only Looper's feature setting
     Operation("stable_context_settings.update", "POST", "/api/v1/stable_context_settings/update",
               "Turn stable Manager context on or off.",
-              "Turn stable Manager context on or off. Null restores the default, off. The next Manager turn reads "
+              "Turn stable Manager context on or off. Null restores the default, on. The next Manager turn reads "
               "the switch: on sends a versioned state block and change notes; off sends the original sections.",
               _object({"enabled": {"type": ["boolean", "null"]}}, closed=True), VIEW,
               risk="high", confirms=True, operator_only=True,

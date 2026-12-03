@@ -8,9 +8,9 @@ in a read-only turn of its own (``dm_only``) instead of the code notice (``off``
 ledger RFC section 3.7).
 
 ``manager.research_order``: whether the default Manager's contract says where to look things up, and in what order,
-before it asks the user (``research_order``; off by default).
+before it asks the user (``research_order``; on by default, an explicit stored false turns it off).
 
-``manager.metrics.enabled``: operator-only observational metrics, off by default; edited through
+``manager.metrics.enabled``: operator-only observational metrics, on by default (an explicit stored false turns it off); edited through
 ``manager_metrics_settings.get`` and ``manager_metrics_settings.update``, separately from client chat settings.
 
 ``channels.outbound.enabled``: the operator's shared write gateway and durable channel outbox
@@ -19,7 +19,7 @@ Lark is wired first; Telegram follows separately.
 
 ``manager.shell_sandbox.enabled`` / ``.allowed_domains``: the default Manager's optional shell sandbox, off by
 default; its v1 operations are ``manager_shell_sandbox.get`` and ``manager_shell_sandbox.update``.
-``manager.delivery_guard.enabled``: operator-only delivery guard configuration, disabled by default.
+``manager.delivery_guard.enabled``: operator-only delivery guard configuration, enabled by default (an explicit stored false turns it off).
 The Manager behavior is wired separately; its v1 operations are ``delivery_guard.get`` and ``delivery_guard.update``.
 
 ``manager.mid_turn_input.enabled``: whether the default Manager merges eligible operator messages into a
@@ -28,7 +28,7 @@ running user turn; disabled by default, configured only through ``mid_turn_input
 ``delivery=steer`` may join a running turn. Default off; configured only through ``mid_turn_steer.get/update``.
 
 ``ledger.enabled``: whether the ledger records what waits for the user, what was decided and who does what
-(off by default). The ledger reads it from the database (``db.ledger.enabled``); this module does not keep a
+(on by default, an explicit stored false turns it off). The ledger reads it from the database (``db.ledger.enabled``); this module does not keep a
 second copy. Turning it on names the enabled bots that have no operator id.
 
 ``delivery.enabled``: whether proactive messages pass the delivery layer (``proactive_delivery``) before they go
