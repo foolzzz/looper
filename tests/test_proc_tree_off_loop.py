@@ -78,8 +78,11 @@ def test_a_reaped_agent_drops_its_record_off_the_loop(runtime_root: Path, monkey
     async def run() -> Path:
         calls.loop_thread = threading.get_ident()
         await proc_tree.sweep(runtime_root)
-        process = await proc_tree.spawn("/bin/sh", "-c", "exit 0")
+        # A process that exits at once can be gone before its start time is read, and is then never recorded.
+        process = await proc_tree.spawn("/bin/sleep", "30")
         record = runtime_root / proc_tree.RECORDS_DIR / f"{process.pid}.json"
+        assert record.exists()
+        process.kill()
         await process.wait()
         await asyncio.gather(*proc_tree._forgetting)
         assert process.pid not in proc_tree._recorded
