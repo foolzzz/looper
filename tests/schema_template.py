@@ -100,7 +100,9 @@ async def _unsupported(conn: Any, schema: str) -> list[str]:
             FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_type t ON t.oid = a.atttypid
             WHERE c.relnamespace = $1::text::regnamespace AND c.relkind = 'r'
               AND a.attnum > 0 AND NOT a.attisdropped AND (a.attstorage <> t.typstorage
-                   OR a.attcompression::text <> '' OR a.attoptions IS NOT NULL OR a.attacl IS NOT NULL)""",
+                   OR a.attcompression::text <> '' OR a.attacl IS NOT NULL
+                   -- pg_attver is stamped by the server itself on some builds, not set by a migration
+                   OR EXISTS (SELECT 1 FROM unnest(a.attoptions) AS option WHERE option NOT LIKE 'pg_attver=%'))""",
         "function that is not a plain function": """
             SELECT count(*) FROM pg_proc WHERE pronamespace = $1::text::regnamespace AND (prokind <> 'f' OR proacl IS NOT NULL)""",
         "constraint kind": """
