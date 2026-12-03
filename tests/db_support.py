@@ -131,12 +131,29 @@ async def _bounded(awaitable: Awaitable[Any], timeout: float | None, *, phase: s
     raise TimeoutError(f"{phase} exceeded {timeout:g}s")
 
 
+async def _copy_template(pool: Any) -> bool:
+    """Fill the new schema from the worker's template. False when this run must use the migrations."""
+    from looper.db import connection
+    from tests import schema_template
+
+    ensure = connection.ensure_schema
+    if (os.environ.get("LOOPER_TEST_SCHEMA_TEMPLATE") == "0" or getattr(ensure, "__module__", None) != connection.__name__
+            or not asyncio.iscoroutinefunction(ensure)):
+        return False
+    return await schema_template.populate(pool, DSN)
+
+
 def run_db(
     test: Callable[[Any], Awaitable[None]], monkeypatch: pytest.MonkeyPatch | None = None, *,
     before: str | Callable[[Any], Awaitable[None]] | None = None, setup: Callable[[Any], Awaitable[None]] | None = None,
-    timeout: float | None = None, max_size: int = 3,
+    timeout: float | None = None, max_size: int = 3, migrate: bool = False,
 ) -> None:
     """Run ``test(pool)`` on a new, migrated schema. With ``monkeypatch`` the pool is also the server's pool.
+
+    The schema is a copy of one the migrations built once for this worker (``tests/schema_template.py``). ``migrate``
+    runs ``ensure_schema`` into the new schema instead, for a test that is about the migration itself; so does a
+    ``before`` (the migration then meets a database that already has tables), a replaced ``ensure_schema``, and
+    ``LOOPER_TEST_SCHEMA_TEMPLATE=0``.
 
     ``before`` (SQL, or a coroutine function of the pool) runs ahead of the migration, ``setup(pool)`` after it and
     ahead of the test. ``timeout`` bounds ``setup`` and the test body only. Opening the schema, ``before``, and
@@ -159,7 +176,8 @@ def run_db(
                 await before(pool)
             elif before:
                 await pool.execute(before)
-            await connection.ensure_schema(pool)
+            if migrate or before or not await _copy_template(pool):
+                await connection.ensure_schema(pool)
             return pool
 
         try:
