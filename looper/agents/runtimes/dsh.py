@@ -860,7 +860,7 @@ class DshChannel:
 
 
 def _web_search(launch: Launch) -> bool:
-    if launch.explore:
+    if launch.no_web:
         return False
     search = dict(launch.env).get("DSH_ALLOW_WEB_SEARCH", "false")
     if search not in ("true", "false"):
@@ -1021,7 +1021,7 @@ def _launch_patch(launch: Launch, cwd: str | Path) -> list[dict[str, Any]]:
         "approval": {"policy": "never"},
         "skill-filesystem": {"includeDefaultRoots": False, "customSkillDirs": list(catalog.skill_dirs), "watch": False},
         "session-telemetry-otel": {"mode": "DISABLED"},
-        "tool-web": {"fetch": not launch.explore, "search": search, "searchTimeoutMs": 60000, "fetchTimeoutMs": 30000,
+        "tool-web": {"fetch": not launch.no_web, "search": search, "searchTimeoutMs": 60000, "fetchTimeoutMs": 30000,
                      "fetchMaxOutputChars": 200000, "searchMaxQueries": 4, "searchMaxResults": 8},
         "compaction-basic": {"auto": True, "thresholdRatio": .8, "headroomTokens": 65536,
                              "retainRatio": .16, "maxTokens": 65536, "compactionRetries": 1,

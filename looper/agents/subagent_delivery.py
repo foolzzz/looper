@@ -43,7 +43,7 @@ async def deliver_room(service: SpawnService, room: RoomService, spawn_id: int) 
         if (row is None or row["kind"] != "explorer" or row["finished_at"] is None
                 or row["delivery"] != "room" or row["delivered_at"] is not None or not row.get("spawner")):
             return False
-        project = await conn.fetchrow("SELECT p.* FROM projects p JOIN tasks t ON t.project_id=p.id "
+        project = await conn.fetchrow("SELECT p.*, t.research AS task_research FROM projects p JOIN tasks t ON t.project_id=p.id "
                                       "WHERE t.id=$1", row["task_id"])
         if (project is None or project["subagents"] != "on"
                 or not ProjectExecution.from_row(project).room_on):

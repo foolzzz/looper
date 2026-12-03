@@ -128,6 +128,8 @@ from ..bus import MessageBus
 from ..supervisor import cancel_and_wait
 from ..kept_run import AdoptOutcome, AdoptResult, RunHold
 from ..agent_settings import AgentSettings, AgentType, Harness, Launch, fallback_settings, load_agent_settings
+from .. import research
+from ..library import EMPTY_LIBRARY
 from ..claude_cli import (
     AUTONOMOUS_INPUT,
     AutonomousHandler,
@@ -1052,6 +1054,10 @@ class PlannerAgent:
         self._agent_settings: AgentSettings | None = None
         # The project's execution settings as last read; everything inherits until the project is read.
         self._execution = ProjectExecution()
+        # A research task's work tree as its Planner first started (``_note_research_start``); None until then.
+        self._research_tree: dict[str, str] | None = None
+        # Whether the task is a research task, as its Planner's last turn read it.
+        self._research = False
         self._unknown_budget_models: tuple[str, ...] = ()
         self._condition_attempts: set[str] = set()
         # What the running Claude was started with (None before the first start).
@@ -5361,7 +5367,12 @@ class PlannerAgent:
             # the turn; the next one tries again.
             await self._use_own_session_label(stop_turn=True)
         knowledge = await self._load_knowledge(plan)
-        library = await self._load_installed(plan)
+        # A research task's Planner (``research.task_access``) runs with Looper's own server only: no installed item.
+        access = research.task_access(await db_tasks.get_task(self._task_id), AgentType.PLANNER)
+        self._research = access is not None
+        library = EMPTY_LIBRARY if access is not None else await self._load_installed(plan)
+        if access is not None and self._research_tree is None:
+            await self._note_research_start(plan)
         if self._ops is not None and self._token is not None:
             library = await self._ops.library_with_server(library, self._runtime_root, self._token)
             self._token_files.add(library.mcp_config)
@@ -5384,9 +5395,14 @@ class PlannerAgent:
         except Exception:
             self._vault = None
             logger.warning("planner %s cannot read the knowledge vault setting", self.agent_id, exc_info=True)
-        launch = Launch(agent_settings, library, knowledge, role=AgentType.PLANNER,
-                        read_dirs=tuple(step.workspace.path for step in plan.steps
-                                        if step.isolated and step.workspace is not None))  # never with agent teams
+        try:
+            launch = Launch(agent_settings, library, knowledge, role=AgentType.PLANNER, access=access,
+                            read_dirs=tuple(step.workspace.path for step in plan.steps
+                                            if step.isolated and step.workspace is not None))  # never with agent teams
+        except RuntimeUnsupported as exc:
+            # A research task never runs where read-only is only checked afterwards (``Launch._check_research``).
+            raise PlannerTurnError(f"cannot start the research task's Planner: {exc}",
+                                   failure=failures.start_failure(exc)) from None
         launch = await llmrec.attach(launch, agent_id=self.agent_id, task_id=self._task_id,
                                    reuse=True, cwd=plan.work_dir)
         # Compose the shared role guidance after resolving the launch; its runtime keeps its reading tools
@@ -6636,6 +6652,7 @@ class PlannerAgent:
             await self._distill_lessons(plan)
         await self._vault_closeout(plan, "completed")
 
+        await self._check_research_tree(plan)
         summary = plan.final_summary
         if not summary:
             parts = [f"任务完成: {plan.requirement[:80]}"]
@@ -6659,6 +6676,12 @@ class PlannerAgent:
         process = await self._process_record(plan)
         if process is not None:
             summary += "\n\n" + workflows.process_record_summary(process)
+        if self._research:
+            # The result is the Planner's final, written by Looper (a research task's agents write no file).
+            try:
+                await asyncio.to_thread(research.write_result, self._runtime_root, self._task_id, summary)
+            except OSError:
+                logger.warning("research task %s: cannot write its result file", self._task_id, exc_info=True)
         await self._bus.publish(MessageEnvelope.create(
             source=self.agent_address,
             target=TASK_ROUTER_ADDRESS,
@@ -6704,13 +6727,39 @@ class PlannerAgent:
             return None
         return cap if spent >= cap else None
 
+    async def _note_research_start(self, plan: TaskPlan) -> None:
+        """Remember the work tree a research task starts from, when nothing else may change it meanwhile."""
+        try:
+            if not await db_tasks.others_active_in(plan.work_dir, self._task_id):
+                self._research_tree = await workspaces.tree_state(plan.work_dir) or {}
+        except Exception:
+            logger.warning("planner %s cannot read its research task's work tree", self.agent_id, exc_info=True)
+
+    async def _check_research_tree(self, plan: TaskPlan) -> None:
+        """A research task that changed its work tree has failed its one promise: say so in its activity (the
+        detection; the launches' read-only access is what prevents it)."""
+        if self._research_tree is None:
+            return
+        try:
+            if await db_tasks.others_active_in(plan.work_dir, self._task_id):
+                return
+            now = await workspaces.tree_state(plan.work_dir)
+        except Exception:
+            logger.warning("planner %s cannot compare its research task's work tree", self.agent_id, exc_info=True)
+            return
+        if now is not None and (changed := workspaces.changed_between(self._research_tree, now)):
+            logger.error("research task %s changed its work tree (%d paths)", self._task_id, len(changed))
+            await self._activity("error", f"Warning: the research task changed its work tree: "
+                                          f"{', '.join(changed[:10])}"[:500],
+                                 category=db_activity.ActivityCategory.PROGRESS)
+
     async def _vault_closeout(self, plan: TaskPlan, ended: str) -> None:
         """Keep lasting notes once per Planner; failures warn, but a hook block fails the task.
 
         A task restarted later has a new Planner, whose own ending gets its own closeout.
         """
-        if self._vault_closed:
-            return
+        if self._vault_closed or self._research:
+            return  # a research task keeps nothing in the vault or in memory
         if await memory_closeout.applies(self, plan):  # memory-write-path RFC D11: [MEMORY] replaces [VAULT]
             return await memory_closeout.run(self, plan, ended)
         try:

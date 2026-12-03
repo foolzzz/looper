@@ -259,6 +259,7 @@ class CodexRuntime(RuntimeAdapter):
         return [
             "--json", "--skip-git-repo-check", *permissions,
             *binding.args,
+            *(["-c", 'web_search="disabled"'] if launch.no_web and not launch.explore else []),
             *(["-c", 'web_search="disabled"', "-c", "agents.enabled=false",
                "-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"] if launch.explore else []),
             *(arg for directory in dict.fromkeys(mounts) for arg in ("--add-dir", directory)),
@@ -604,8 +605,9 @@ def _instruction_lines() -> list[str]:
 def _with_mcp(lines: list[str], launch: Launch) -> str:
     from ..agent_settings import AgentType
 
-    if launch.explore:
+    if launch.no_web:
         lines.insert(0, 'web_search = "disabled"')
+    if launch.explore:
         features = lines.index("[features]")
         lines[features + 1:features + 1] = ["multi_agent = false", "multi_agent_v2 = false"]
         lines += ["", "[agents]", "enabled = false"]

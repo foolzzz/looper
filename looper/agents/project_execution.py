@@ -444,7 +444,25 @@ class ProjectExecution:
                 logger.warning("ignoring project %s's %s: %s", (row or {}).get("id"), field, exc)
         values["acceptance_checks"] = acceptance_checks_mode((row or {}).get("acceptance_checks"))
         values["subagents_on"] = (row or {}).get("subagents") == "on"
-        return cls(**values)
+        execution = cls(**values)
+        # A row read for a research task (``db.projects.get_task_project``) carries the task's marker.
+        return execution.researched() if (row or {}).get("task_research") else execution
+
+    def researched(self) -> ProjectExecution:
+        """The settings of a research task's agents: no agent room, knowledge vault, advisor, explorers, lessons,
+        operator notes, roles, wait commands or acceptance checks (commands), whatever the project says (a
+        research task only reads and reports)."""
+        return replace(self, agent_room=AgentRoom.OFF, vault=VaultMode.OFF, advisor=AdvisorMode.OFF,
+                       subagents=SubagentsMode.OFF, subagents_on=False, distill_lessons=LessonsMode.OFF,
+                       memory_lessons=MemoryLessonsMode.OFF, operator_notes=OperatorNotesMode.OFF,
+                       planner_roles=PlannerRoles.OFF, wait_commands=WaitCommands.OFF,
+                       acceptance_checks=AcceptanceChecksMode.OFF)
+
+    @classmethod
+    def for_task(cls, project: Mapping[str, Any] | None, task: Mapping[str, Any] | None) -> ProjectExecution:
+        """The settings of ``project`` for ``task``: a research task's are ``researched``."""
+        execution = cls.from_row(project)
+        return execution.researched() if (task or {}).get("research") else execution
 
     def view(self) -> dict[str, Any]:
         """Plain JSON fields; unset explorer fields and disabled acceptance checks stay absent."""
