@@ -293,6 +293,55 @@ ROLE_CAPABILITIES: Mapping[str, frozenset[Capability]] = {
     "memory_draft": frozenset({Capability.RUN, Capability.NO_TOOLS}),
     "memory_retro": frozenset({Capability.RUN, Capability.NO_TOOLS}),
 }
+
+
+class ResultShape(str, Enum):
+    """What a role hands back, which a runtime must have been verified to deliver (``result_shapes``).
+
+    A capability says what a runtime can do; a shape says which of the ways Looper reads a run's result it has
+    been checked against. A role needs one shape (``ROLE_RESULT_SHAPES``).
+    """
+
+    MANAGER_TURNS = "manager_turns"  # the Manager's resident session
+    TASK_MANAGER_TURNS = "task_manager_turns"  # a task's own Manager session
+    PLANNER_TURNS = "planner_turns"  # a Planner's resident session
+    WORK_RUN = "work_run"  # one run that works with tools and ends with its report (a Worker, an Explorer)
+    REVIEW_RUN = "review_run"  # one run that ends with a review verdict (a Reviewer)
+    REPLY_TEXT = "reply_text"  # a spawned run's one final text reply, which the role's own parser reads
+    EXTRACTION = "extraction"  # the processor's run over a batch of messages, read as extracted items
+
+
+ROLE_RESULT_SHAPES: Mapping[str, ResultShape] = {
+    "manager": ResultShape.MANAGER_TURNS,
+    "task_manager": ResultShape.TASK_MANAGER_TURNS,
+    "planner": ResultShape.PLANNER_TURNS,
+    "worker": ResultShape.WORK_RUN,
+    "explorer": ResultShape.WORK_RUN,
+    "reviewer": ResultShape.REVIEW_RUN,
+    "processor": ResultShape.EXTRACTION,
+    "leads_check": ResultShape.EXTRACTION,
+    "advisor": ResultShape.REPLY_TEXT,
+    "advice_check": ResultShape.REPLY_TEXT,
+    "outbound_check": ResultShape.REPLY_TEXT,
+    "memory_draft": ResultShape.REPLY_TEXT,
+    "memory_retro": ResultShape.REPLY_TEXT,
+}
+
+
+def serves_role(adapter: "RuntimeAdapter", role: str) -> bool:
+    """False when ``adapter`` declares the shapes it was verified for and ``role``'s shape is not among them.
+
+    Capabilities (``ROLE_CAPABILITIES``) are checked separately, against the stored runtime."""
+    return adapter.result_shapes is None or ROLE_RESULT_SHAPES[role] in adapter.result_shapes
+
+
+def served_roles(adapter: "RuntimeAdapter") -> tuple[str, ...] | None:
+    """The roles ``adapter``'s shapes allow, in role order; None when it declares no limit."""
+    if adapter.result_shapes is None:
+        return None
+    return tuple(role for role in ROLE_RESULT_SHAPES if serves_role(adapter, role))
+
+
 # The roles whose runs have tools: every role but the processor. A profile chosen for all of them at once (the
 # shared defaults) or as another profile's fallback is checked against these; a profile is checked for the processor
 # where it is chosen for it (its role, in a project, by a schedule) and again when the processor launches.
@@ -492,8 +541,9 @@ class RuntimeAdapter(ABC):
     default_executable: ClassVar[str]
     capabilities: ClassVar[frozenset[Capability]]
     image_input: ClassVar[ImageInput] = ImageInput.NONE
-    # The only roles allowed; None leaves ROLE_CAPABILITIES to decide.
-    roles: ClassVar[frozenset[str] | None] = None
+    # The result shapes it was verified for (a role needs one, ``ROLE_RESULT_SHAPES``); None leaves
+    # ROLE_CAPABILITIES to decide.
+    result_shapes: ClassVar[frozenset[ResultShape] | None] = None
     # Runs and calls tools inside looper serve, with no executable to find or probe.
     in_process: ClassVar[bool] = False
     platform_tools_in_process: ClassVar[bool] = False
