@@ -87,7 +87,8 @@ SCHEDULE_PATCH = {**_object({**_FIELDS, "enabled": _BOOL}, [], closed=True),
 SCHEMAS = {"ScheduleCreate": SCHEDULE_CREATE, "SchedulePatch": SCHEDULE_PATCH}
 RESULTS = {
     "schedules.create": _object({"schedule": LISTED_SCHEDULE, "enabled": _BOOL}),
-    "schedules.update": _object({"schedule": LISTED_SCHEDULE, "changed": _array(_STR), **PROVIDER_NOTICES}),
+    "schedules.update": _object({"schedule": LISTED_SCHEDULE, "changed": _array(_STR), **PROVIDER_NOTICES},
+                                ["schedule", "changed"]),
     **{f"schedules.{action}": _object({"schedule": LISTED_SCHEDULE, "note": _STR}, ["schedule"])
        for action in ("enable", "disable")},
     "schedules.run": _object({"schedule": _STR, "project": _STR, "run": LISTED_RUN, "note": _STR}),
