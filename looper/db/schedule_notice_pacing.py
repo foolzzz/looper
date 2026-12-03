@@ -35,11 +35,16 @@ def within_window(row: Mapping[str, Any] | None, now: datetime) -> bool:
 
 
 async def record_push(conn: Db, schedule_id: str, kind: str, now: datetime) -> None:
-    """Note a message of this kind that reached the chat: the window restarts and the suppressed count clears."""
-    await conn.execute(
-        "INSERT INTO schedule_notice_pacing (schedule_id, kind, last_chat_at, suppressed_episodes) "
-        "VALUES ($1, $2, $3, 0) ON CONFLICT (schedule_id, kind) DO UPDATE "
-        "SET last_chat_at = EXCLUDED.last_chat_at, suppressed_episodes = 0", schedule_id, kind, now)
+    """Note a message of this kind that reached the chat: the window restarts and the suppressed count clears.
+
+    A schedule deleted while the send was in flight has nothing left to pace, so the missing row is not an error."""
+    try:
+        await conn.execute(
+            "INSERT INTO schedule_notice_pacing (schedule_id, kind, last_chat_at, suppressed_episodes) "
+            "VALUES ($1, $2, $3, 0) ON CONFLICT (schedule_id, kind) DO UPDATE "
+            "SET last_chat_at = EXCLUDED.last_chat_at, suppressed_episodes = 0", schedule_id, kind, now)
+    except asyncpg.ForeignKeyViolationError:
+        return
 
 
 async def record_suppression(conn: Db, schedule_id: str, kind: str) -> None:
