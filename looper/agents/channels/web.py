@@ -246,6 +246,7 @@ class WebChannelAdapter(ChannelAdapter):
         new_session_profile_id: str | None = None,
         client: Mapping[str, str] | None = None,
         persist: bool = True,
+        delivery: str | None = None,
     ) -> dict[str, str]:
         """Send a chat message (``message_id``, in the chat ``session_id``) to its agent; its answer is saved to
         that chat under ``reply_message_id(message_id)``. ``supplement_id``: a message to a task's Planner, stored
@@ -274,6 +275,7 @@ class WebChannelAdapter(ChannelAdapter):
                     **({"client": {"id": client["id"], "name": client["name"]}} if client is not None else {}),
                 },
                 **({"supplement_id": supplement_id} if supplement_id is not None else {}),
+                **({"delivery": delivery} if delivery is not None else {}),
                 **({"new_session_profile_id": new_session_profile_id} if new_session_profile_id else {}),
             },
             correlation_id=correlation_id,
@@ -359,7 +361,7 @@ class WebChannelAdapter(ChannelAdapter):
                     "kind": "agent.phase",
                     # What the agent is doing (``activity``: thinking or tool, with the tool's name), when it says.
                     "payload": {"label": envelope.payload.get("text", ""),
-                                **{key: envelope.payload[key] for key in ("activity", "tool")
+                                **{key: envelope.payload[key] for key in ("activity", "tool", "steer")
                                    if envelope.payload.get(key)}},
                 }
             case MessageType.CLARIFICATION_REQUEST:
