@@ -1,7 +1,8 @@
-"""Cursor Agent runs with the operator's login and personal configuration.
+"""Cursor Agent runs with the operator's login, in a private HOME.
 
-Looper owns the run's config, data and plugin directories, but
-keeps HOME: Cursor also loads the operator's Cursor and Claude Code content.
+Looper owns the run's config, data, plugin and HOME directories. On macOS the HOME links only the login
+keychain (``cursor_login``), so Cursor loads none of the operator's own Cursor or Claude Code content, MCP servers
+included; on other systems it keeps the operator's HOME (and refuses while ``~/.cursor/mcp.json`` has servers).
 A Worker or Reviewer sends one prompt on stdin and reads stream-json; only
 assistant text after the last tool call or retry is the run's report.
 """
@@ -50,12 +51,18 @@ logger = logging.getLogger(__name__)
 
 
 HOME_LAYOUT_ID = "cursor-operator-home/v1"
+PRIVATE_LAYOUT_ID = "cursor-private-home/v1"
+HOME_DIR = cursor_login.HOME_DIR
 CONFIG_DIR = "config"
 DATA_DIR = "data"
 PLUGIN_DIR = "looper-plugin"
 INSTRUCTIONS_FILE = "looper-instructions.md"
 INSTRUCTION_NAMES = ("AGENTS.md", "CLAUDE.md", "CLAUDE.local.md")
 PERSONAL_CONFIG = ("cursor", "claude-code")
+
+
+def layout_id() -> str:
+    return PRIVATE_LAYOUT_ID if cursor_login.isolates_home() else HOME_LAYOUT_ID
 _PROBE_TIMEOUT_SEC = 10.0
 # Cursor CLI 2026.10.22: MCP request() defaults to 6e4 ms, RequestTimeout is -32001.
 # Leave ten seconds for the HTTP round trip and serialization.
@@ -130,7 +137,7 @@ def write_ttadk_shim(local: Path) -> Path:
 def write_run_dir(local: Path, files: Mapping[str, str], *, instructions: str = "") -> Path:
     """Restore a content-named plugin, leaving the CLI's own state alongside it."""
     # Instructions now travel on stdin, but still separate runs with different prompts.
-    named = HOME_LAYOUT_ID + "\n" + instructions + "\0" + "\0".join(f"{path}\0{text}" for path, text in sorted(files.items()))
+    named = layout_id() + "\n" + instructions + "\0" + "\0".join(f"{path}\0{text}" for path, text in sorted(files.items()))
     key = hashlib.sha256(named.encode("utf-8")).hexdigest()
     directory = local / "cursor-agent"
     directory.mkdir(parents=True, exist_ok=True)
@@ -142,7 +149,7 @@ def write_run_dir(local: Path, files: Mapping[str, str], *, instructions: str = 
         _write_private(run / INSTRUCTIONS_FILE, instructions)
         for path, text in files.items():
             _write_private(run / PLUGIN_DIR / path, text)
-        for name in (CONFIG_DIR, DATA_DIR):
+        for name in (CONFIG_DIR, DATA_DIR, *((HOME_DIR,) if cursor_login.isolates_home() else ())):
             (run / name).mkdir(exist_ok=True, mode=0o700)
             os.chmod(run / name, 0o700)
 
@@ -165,6 +172,16 @@ def write_run_dir(local: Path, files: Mapping[str, str], *, instructions: str = 
         if building is not None:
             shutil.rmtree(building, ignore_errors=True)
     return target
+
+
+def _assignments_end(command: list[str], *, fixed: bool = False) -> int:
+    """The index after the ``NAME=value`` words that follow ``env``. ``fixed``: only the directories Looper puts
+    first (CURSOR_CONFIG_DIR, CURSOR_DATA_DIR and a private HOME), so a TMPDIR goes before PATH."""
+    index = 1
+    while index < len(command) and re.match(r"[A-Z_]+=", command[index]) \
+            and (not fixed or command[index].startswith(("CURSOR_CONFIG_DIR=", "CURSOR_DATA_DIR=", "HOME="))):
+        index += 1
+    return index
 
 
 def run_tmpdir(directory: Path) -> Path:
@@ -209,11 +226,12 @@ def mcp_servers(library: AgentLibrary) -> tuple[dict[str, dict[str, Any]], list[
     return translated, skipped
 
 
-# Where Cursor Agent reads the operator's own MCP servers (relative to HOME, which a run keeps). Verified against
-# Cursor CLI 2026.10.22 (``agent mcp list`` with a throwaway HOME): a server in this file loads although
-# CURSOR_CONFIG_DIR and CURSOR_DATA_DIR are the run's own, a server in HOME's ``.claude.json`` or ``.mcp.json`` does
-# not, and the CLI has no flag or variable that leaves the file out for one run (``mcp disable`` writes a list into
-# the config directory, which every run replaces).
+# Where Cursor Agent reads the operator's own MCP servers (relative to HOME). Verified against Cursor CLI
+# 2026.12.02 (``cursor-agent mcp list``): a server in this file loads although CURSOR_CONFIG_DIR and CURSOR_DATA_DIR
+# are the run's own, a server in HOME's ``.claude.json`` or ``.mcp.json`` does not, and the CLI's help lists no flag
+# or variable that leaves the file out for one run. What keeps it out is a private HOME (``cursor_login.link_login``):
+# with only ``Library/Keychains`` linked, ``mcp list`` shows no server and the login still works. Only where HOME
+# stays the operator's (not macOS) does a launch refuse while the file configures a server.
 USER_MCP_FILE = ".cursor/mcp.json"
 
 
@@ -230,16 +248,19 @@ def user_mcp_servers(home: str | Path) -> tuple[str, ...]:
 
 
 def refuse_user_mcp(env: Mapping[str, str]) -> None:
-    """Cursor Agent keeps the operator's HOME, so its runs load the MCP servers of the operator's own configuration:
-    a server the operator set up for their own use (the knowledge vault's among them) would be in an agent's tools,
-    with the operator's key, outside Looper's tools and records. Without a way to turn them off for a run, a launch
-    refuses while that file configures any server."""
+    """Where Cursor Agent keeps the operator's HOME, its runs load the MCP servers of the operator's own
+    configuration: a server the operator set up for their own use (the knowledge vault's among them) would be in an
+    agent's tools, with the operator's key, outside Looper's tools and records. Without a way to turn them off for a
+    run there, a launch refuses while that file configures any server. A private HOME (macOS) needs no refusal."""
+    if cursor_login.isolates_home():
+        return
     names = user_mcp_servers(env.get("HOME") or Path.home())
     if names:
         raise RuntimeUnsupported(
-            f"Cursor Agent runs load the MCP servers of the operator's own Cursor configuration ({USER_MCP_FILE}: "
-            f"{', '.join(names)}) and cannot leave them out: remove them from that file or use a project's own "
-            ".cursor/mcp.json for them, or run this agent with another runtime")
+            f"Cursor Agent runs on this system load the MCP servers of the operator's own Cursor configuration "
+            f"({USER_MCP_FILE}: {', '.join(names)}) and Looper does not let agents load them, so private tools "
+            "(such as the knowledge vault's) never reach a task agent: remove the servers from that file, or use "
+            "another runtime for this Agent Profile")
 
 
 def runtime_notes(servers: list[str]) -> str:
@@ -250,8 +271,9 @@ def runtime_notes(servers: list[str]) -> str:
         "",
         "- Looper reads only your final message. When the instructions ask for a reply or a report in a given shape "
         "(such as a JSON block), put all of it in that final message.",
-        "- Rules, skills and tools from the user's own Cursor and Claude Code configuration may also be loaded. "
-        "Where they conflict with Looper's instructions, follow Looper's.",
+        *(() if cursor_login.isolates_home() else (
+            "- Rules, skills and tools from the user's own Cursor and Claude Code configuration may also be loaded. "
+            "Where they conflict with Looper's instructions, follow Looper's.",)),
     ]
     if "looper" in servers:
         lines.append("- Looper platform tools include `looper_room_inbox`, `looper_room_post` and other "
@@ -273,11 +295,18 @@ class CursorAgentRuntime(RuntimeAdapter):
     ttadk_runtime_name = "ttadk-cursor-agent"
     login_models = cursor_login.SUGGESTED_MODELS
     effort_levels = ()
-    isolation_id = HOME_LAYOUT_ID
     read_only = ReadOnly.CHECK
     runtime_cost_capped = False
     can_replace_system_prompt = False
-    loads_operator_config = True
+
+    @property
+    def isolation_id(self) -> str:  # type: ignore[override]
+        return layout_id()
+
+    @property
+    def loads_operator_config(self) -> bool:  # type: ignore[override]
+        """True only where a run keeps the operator's HOME (not macOS)."""
+        return not cursor_login.isolates_home()
 
     def is_model_event(self, event: Mapping[str, Any]) -> bool:
         if event.get("type") == "system" and event.get("subtype") == "cursor_event":
@@ -359,6 +388,8 @@ class CursorAgentRuntime(RuntimeAdapter):
 
     def _program(self, executable: str, launch: Launch, run: Path) -> list[str]:
         program = ["env", f"CURSOR_CONFIG_DIR={run / CONFIG_DIR}", f"CURSOR_DATA_DIR={run / DATA_DIR}"]
+        if cursor_login.isolates_home():
+            program.append(f"HOME={run / HOME_DIR}")
         if launch.profile.runtime.launcher is Launcher.TTADK:
             shim_dir = write_ttadk_shim(run.parent.parent.parent)
             program += [f"PATH={shim_dir}{os.pathsep}{self.environment(launch).get('PATH', '')}",
@@ -379,6 +410,8 @@ class CursorAgentRuntime(RuntimeAdapter):
             files[".mcp.json"] = json.dumps({"mcpServers": servers}, ensure_ascii=False)
         run = write_run_dir(_local_dir(prompt_file), files, instructions=runtime_prompt_text(
             launch, prompt_file.read_text(encoding="utf-8"), runtime_notes(list(servers))))
+        if cursor_login.isolates_home():
+            cursor_login.link_login(run / HOME_DIR, ttadk=launch.profile.runtime.launcher is Launcher.TTADK)
         if private_run:
             # Identical prompts can run concurrently: cache inputs, not execution state.
             source = run
@@ -391,7 +424,7 @@ class CursorAgentRuntime(RuntimeAdapter):
             ttadk.check_args(args)
         program = self._program(executable, launch, run)
         if private_run:
-            program.insert(3, f"TMPDIR={prepare_tmpdir(run)}")
+            program.insert(_assignments_end(program, fixed=True), f"TMPDIR={prepare_tmpdir(run)}")
         return [*program, *args]
 
     def run_command(self, executable: str, *, cwd: str | Path, prompt_file: Path, launch: Launch,
@@ -439,8 +472,9 @@ class CursorAgentRuntime(RuntimeAdapter):
         servers, _ = mcp_servers(launch.library)
         return [
             PromptBlock("Default prompt", "runtime", None, "Cursor's default prompt (not shown)"),
-            PromptBlock("Operator configuration", "runtime", None,
-                        "the operator's own Cursor and Claude Code rules, skills and hooks (not shown)"),
+            *([] if cursor_login.isolates_home() else [PromptBlock(
+                "Operator configuration", "runtime", None,
+                "the operator's own Cursor and Claude Code rules, skills and hooks (not shown)")]),
             PromptBlock("Looper instructions", "looper",
                         instructions_block(runtime_prompt_text(launch, looper_prompt, runtime_notes(list(servers)))),
                         "stdin (before the turn prompt)"),
@@ -474,9 +508,9 @@ class CursorAgentRuntime(RuntimeAdapter):
 
     async def after_run(self, launch: Launch, command: list[str]) -> list[str]:
         # Resident commands have no TMPDIR: their session keeps it until reclamation.
-        if len(command) > 3 and command[3].startswith("TMPDIR="):
+        if len(command) > 3 and command[1].startswith("CURSOR_CONFIG_DIR="):
             directory = Path(command[1].partition("=")[2]).parent
-            if command[3] == f"TMPDIR={run_tmpdir(directory)}":
+            if f"TMPDIR={run_tmpdir(directory)}" in command[:_assignments_end(command)]:
                 await asyncio.to_thread(shutil.rmtree, run_tmpdir(directory), ignore_errors=True)
         return []
 
@@ -485,7 +519,7 @@ class CursorAgentRuntime(RuntimeAdapter):
                 if result_event and "routed_model" in result_event else {})
 
     def launch_record(self, launch: Launch) -> dict[str, Any]:
-        record: dict[str, Any] = {"personal_config": list(PERSONAL_CONFIG)}
+        record: dict[str, Any] = {"personal_config": [] if cursor_login.isolates_home() else list(PERSONAL_CONFIG)}
         if launch.profile.runtime.launcher is Launcher.TTADK:
             record["launcher"] = {"kind": "ttadk", "version": launch.profile.runtime.version,
                                   "tool": "cursor-cli", "mode": None}
@@ -652,9 +686,12 @@ class CursorStream:
 
 def sync_dir(*, source: Path, home: Path) -> None:
     """Copy Looper's generated input to the owner; an expired run leaves the last copy usable."""
-    for directory in (home, home / CONFIG_DIR, home / DATA_DIR):
+    private = cursor_login.isolates_home()
+    for directory in (home, home / CONFIG_DIR, home / DATA_DIR, *((home / HOME_DIR,) if private else ())):
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(directory, 0o700)
+    if private:
+        cursor_login.copy_links(source / HOME_DIR, home / HOME_DIR)
     if not source.is_dir():
         return
     inputs = {Path(INSTRUCTIONS_FILE): (source / INSTRUCTIONS_FILE).read_text(encoding="utf-8")}
@@ -707,11 +744,12 @@ class ResidentCursor(PerTurnSession):
             self._cwd = cwd
 
     def _split(self, command: list[str]) -> tuple[list[str], str | None, str]:
-        message = "a resident Cursor Agent command starts with env CURSOR_CONFIG_DIR=<dir> CURSOR_DATA_DIR=<dir> <program>"
+        message = ("a resident Cursor Agent command starts with env CURSOR_CONFIG_DIR=<dir> CURSOR_DATA_DIR=<dir> "
+                   "[HOME=<dir>] <program>")
         if len(command) < 4 or command[0] != "env" or not command[1].startswith("CURSOR_CONFIG_DIR=") \
                 or not command[2].startswith("CURSOR_DATA_DIR="):
             raise ValueError(message)
-        index = 4 if command[3].startswith("PATH=") else 3
+        index = _assignments_end(command)
         if len(command) <= index:
             raise ValueError(message)
         if command[-2] == "--resume":
@@ -755,6 +793,8 @@ class ResidentCursor(PerTurnSession):
         for index in range(1, len(rest)):
             if rest[index - 1] == "--plugin-dir" and rest[index] == str(source / PLUGIN_DIR):
                 rest[index] = str(home / PLUGIN_DIR)
+        if rest and rest[0].startswith("HOME="):
+            rest[0] = f"HOME={home / HOME_DIR}"
         return ["env", f"CURSOR_CONFIG_DIR={home / CONFIG_DIR}", f"CURSOR_DATA_DIR={home / DATA_DIR}",
                 f"TMPDIR={prepare_tmpdir(home)}", *rest, *(["--resume", self._session] if self._session else [])]
 

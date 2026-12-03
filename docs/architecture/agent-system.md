@@ -3081,13 +3081,23 @@ Manager tools.
   --disable-auto-update --model <model>` with the prompt written to stdin,
   then stdin closed; there is no positional prompt or effort setting.
 
-  Cursor runs keep the operator's `HOME` and Cursor login. The operator's
-  personal Cursor and Claude Code configuration (hooks, MCP servers, skills,
-  rules and plugins) applies to these runs and cannot be turned off. This
-  differs from Claude Code's `--setting-sources project` and the homes of
-  Looper's own used by Codex and Grok. `loads_operator_config` is true for
-  this runtime; each run records `personal_config: ["cursor", "claude-code"]`.
-  The prompt view identifies this operator configuration as not shown.
+  On macOS a Cursor run gets a private `HOME` (`<run>/home`) that links only
+  the login keychain (`Library/Keychains`; through TTADK also
+  `.ttadk/auth.json` and `.ttadk/setting.json`). Measured with Cursor CLI
+  2026.12.02: the login is looked up in `HOME`'s login keychain, an empty
+  `HOME` is signed out, and the CLI has no flag or variable that leaves
+  `~/.cursor/mcp.json` out. So the operator's own Cursor and Claude Code
+  configuration (MCP servers, rules, skills, hooks, plugins) is not loaded,
+  and neither is the vault's server. What this gives up compared with the
+  earlier layout: the operator's personal rules, skills, hooks and plugins no
+  longer apply to Cursor runs. `loads_operator_config` is false, each run
+  records `personal_config: []`, and the prompt view has no operator
+  configuration block. Elsewhere (the keychain layout is not verified) a run
+  keeps the operator's `HOME`, `loads_operator_config` is true, the record is
+  `personal_config: ["cursor", "claude-code"]`, and a launch refuses
+  (`RuntimeUnsupported`) while `~/.cursor/mcp.json` configures any server.
+  The login probe (Agent Profiles, Needs-you `logins`) asks with the same
+  private `HOME`.
 
   Looper writes its own state in
   `<runtime_root>/.local/cursor-agent/runs/<sha256>/`, named by the instructions
@@ -4321,7 +4331,7 @@ The tools are Looper's MCP tools, the same on every runtime.
   | OMP | a generated `HOME` |
   | pi | `--no-mcp --no-extensions` and a generated `HOME` |
   | DSH | a generated `HOME`, `DSH_HOME` and configuration bundle |
-  | Cursor Agent | no supported way: it keeps the operator's `HOME` and loads `~/.cursor/mcp.json` whatever the run's config and data directories are (no flag or variable leaves it out for one run). A launch is refused with a typed error while that file configures any server |
+  | Cursor Agent | no flag or variable leaves `~/.cursor/mcp.json` out for one run, so on macOS a run's `HOME` is a private directory that links only the login keychain (through TTADK also its two sign-in files); the login still works and `mcp list` shows no operator server. On other systems the keychain layout is not verified: the run keeps the operator's `HOME` and a launch is refused with a typed error naming the file, the reason and the remedy while that file configures any server |
   | ACP reviewer | the separate minimal config directory the write policy checked, as `HOME` and `GROK_HOME`; Looper injects no server |
   | API | no CLI: the loop runs inside `looper serve` |
 

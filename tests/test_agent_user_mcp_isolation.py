@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -377,6 +378,115 @@ def test_cursor_other_files_do_not_load(tmp_path: Path, monkeypatch: pytest.Monk
     assert cursor_agent.user_mcp_servers(home) == ()
 
 
+# --- Cursor Agent: a private HOME that links only the login ---
+
+
+@pytest.fixture
+def private_cursor_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The operator's HOME (with the vault's server in ``.cursor/mcp.json`` and a login keychain) and the layout
+    where a run gets a private HOME (the macOS one)."""
+    _real_cursor_file(monkeypatch)
+    monkeypatch.setattr(cursor_agent.cursor_login, "isolates_home", lambda: True)
+    operator = _operator_home(tmp_path, monkeypatch)
+    (operator / "Library" / "Keychains").mkdir(parents=True)
+    (operator / "Library" / "Keychains" / "login.keychain-db").write_text("fake keychain")
+    (operator / ".ttadk").mkdir()
+    for name in ("auth.json", "setting.json"):
+        (operator / ".ttadk" / name).write_text("{}")
+    return operator
+
+
+def _cursor_run_home(command: list[str], operator: Path) -> Path:
+    assigned = _assignments(command)
+    home = Path(assigned["HOME"])
+    assert home != operator and operator not in home.parents
+    assert Path(assigned["CURSOR_CONFIG_DIR"]).parent == home.parent  # beside the run's config and data
+    return home
+
+
+def _visible_from(home: Path) -> list[str]:
+    """Every path a Cursor process with this HOME finds: the files and links (not what a link leads to)."""
+    return sorted(str(path.relative_to(home)) for path in home.rglob("*") if path.is_file() or path.is_symlink())
+
+
+@pytest.mark.parametrize("make", ["run_command", "resident_command"])
+def test_cursor_run_home_links_only_the_login(private_cursor_home: Path, tmp_path: Path, make: str) -> None:
+    command = getattr(ADAPTERS["cursor-agent"], make)("cursor-agent", cwd=tmp_path,
+                                                      prompt_file=_prompt(tmp_path / "runtime"), launch=_cursor())
+    home = _cursor_run_home(command, private_cursor_home)
+    assert _visible_from(home) == ["Library/Keychains"]
+    assert (home / "Library" / "Keychains").resolve() == (private_cursor_home / "Library" / "Keychains").resolve()
+    assert not (home / ".cursor").exists() and not (home / ".claude.json").exists()
+    assert _clean(_tree_text(home.parent)) and not any(str(private_cursor_home) in word for word in command
+                                                       if word.startswith("HOME="))
+
+
+def test_cursor_refusal_applies_only_where_the_operators_home_is_kept(private_cursor_home: Path, tmp_path: Path,
+                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """Control: the same operator home refuses without the private HOME, so the launch above proves the isolation."""
+    adapter = ADAPTERS["cursor-agent"]
+    assert adapter.run_command("cursor-agent", cwd=tmp_path, prompt_file=_prompt(tmp_path / "r1"), launch=_cursor())
+    monkeypatch.setattr(cursor_agent.cursor_login, "isolates_home", lambda: False)
+    with pytest.raises(RuntimeUnsupported, match=r"\.cursor/mcp\.json: obs.*remove the servers from that file"):
+        adapter.run_command("cursor-agent", cwd=tmp_path, prompt_file=_prompt(tmp_path / "r2"), launch=_cursor())
+
+
+def test_cursor_private_home_is_a_different_layout_with_its_own_record(private_cursor_home: Path,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter = ADAPTERS["cursor-agent"]
+    assert adapter.loads_operator_config is False and adapter.isolation_id == cursor_agent.PRIVATE_LAYOUT_ID
+    assert adapter.launch_record(_cursor())["personal_config"] == []
+    assert "Operator configuration" not in [block.name for block in adapter.prompt_blocks(_cursor(), "x")]
+    monkeypatch.setattr(cursor_agent.cursor_login, "isolates_home", lambda: False)
+    assert adapter.loads_operator_config is True and adapter.isolation_id == cursor_agent.HOME_LAYOUT_ID
+    assert adapter.launch_record(_cursor())["personal_config"] == list(cursor_agent.PERSONAL_CONFIG)
+
+
+def test_cursor_resident_turns_keep_the_private_home(private_cursor_home: Path, tmp_path: Path) -> None:
+    adapter = ADAPTERS["cursor-agent"]
+    command = adapter.resident_command("cursor-agent", cwd=tmp_path, prompt_file=_prompt(tmp_path / "runtime"),
+                                       launch=_cursor())
+    session = adapter.resident_session("label")
+    session._base, _, _ = session._split(command)
+    argv = session._turn_argv()
+    session_home = Path(_assignments(argv)["HOME"])
+    assert session_home != private_cursor_home and session_home.parent == Path(_assignments(argv)["CURSOR_DATA_DIR"]).parent
+    assert argv.count(f"HOME={session_home}") == 1 and [w for w in argv if w.startswith("HOME=")] == [f"HOME={session_home}"]
+    assert _visible_from(session_home) == ["Library/Keychains"]
+
+
+def test_ttadk_cursor_run_home_also_links_ttadks_sign_in_files(private_cursor_home: Path, tmp_path: Path) -> None:
+    from test_ttadk_cursor_agent import _launch as ttadk_launch
+
+    command = ADAPTERS["cursor-agent"].run_command("ttadk", cwd=tmp_path, prompt_file=_prompt(tmp_path / "runtime"),
+                                                   launch=ttadk_launch())
+    home = _cursor_run_home(command, private_cursor_home)
+    assert _visible_from(home) == [".ttadk/auth.json", ".ttadk/setting.json", "Library/Keychains"]
+    assert (home / ".ttadk" / "auth.json").resolve() == (private_cursor_home / ".ttadk" / "auth.json").resolve()
+
+
+def test_cursor_status_probe_asks_with_the_private_home(private_cursor_home: Path,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The sign-in the operator sees is the one a run has: the probe's HOME links the keychain, not the operator's."""
+    import subprocess
+
+    seen: dict[str, str] = {}
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.update(kwargs["env"])
+        seen["links"] = ",".join(_visible_from(Path(kwargs["env"]["HOME"])))
+        return subprocess.CompletedProcess(argv, 0, '{"status": "authenticated", "isAuthenticated": true}', "")
+
+    monkeypatch.setattr(cursor_agent.cursor_login.subprocess, "run", run)
+    assert cursor_agent.cursor_login.probe_login("cursor-agent").state is cursor_agent.cursor_login.LoginState.LOGGED_IN
+    assert seen["HOME"] != str(private_cursor_home) and seen["links"] == "Library/Keychains"
+
+
+def test_cursor_login_links_skip_what_the_operator_does_not_have(tmp_path: Path) -> None:
+    home = cursor_agent.cursor_login.link_login(tmp_path / "home", ttadk=True, source=tmp_path / "nobody")
+    assert home.is_dir() and _visible_from(home) == []
+
+
 # --- ACP ---
 
 
@@ -427,3 +537,39 @@ def test_real_cli_lists_no_obs_server_in_a_looper_launch(runtime: str, tmp_path:
 
     assert re.search(r"(?<![a-z0-9])obs(?![a-z0-9])", listed({"HOME": str(operator)}).lower()), "control"
     assert _clean(listed({name: assigned[name] for name in names}))
+
+
+@pytest.mark.skipif(not os.environ.get("LOOPER_REAL_CURSOR"), reason="set LOOPER_REAL_CURSOR to the real cursor-agent")
+def test_real_cursor_lists_no_obs_server_and_stays_signed_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real CLI (``mcp list`` and ``status`` start no model turn). The control, in the operator's own home, must
+    list the server; the home of a launch built the way Looper builds it must not, and the real login must still
+    count as signed in there (skipped when the machine is not signed in at all)."""
+    import subprocess
+
+    executable = os.environ["LOOPER_REAL_CURSOR"]
+    real_home = os.environ["HOME"]
+    monkeypatch.setattr(cursor_agent.cursor_login, "isolates_home", lambda: True)
+    _real_cursor_file(monkeypatch)
+    operator = _operator_home(tmp_path, monkeypatch)
+    command = ADAPTERS["cursor-agent"].run_command(executable, cwd=tmp_path, prompt_file=_prompt(tmp_path / "runtime"),
+                                                   launch=_cursor())
+    assigned = _assignments(command)
+
+    def mcp_list(variables: dict[str, str]) -> str:
+        done = subprocess.run([executable, "mcp", "list"], env={**os.environ, **variables, "NO_OPEN_BROWSER": "1"},
+                              capture_output=True, text=True, timeout=60, cwd=tmp_path, check=False,
+                              stdin=subprocess.DEVNULL)
+        return done.stdout + done.stderr
+
+    own = {"CURSOR_CONFIG_DIR": str(tmp_path / "control-config"), "CURSOR_DATA_DIR": str(tmp_path / "control-data")}
+    for directory in own.values():
+        Path(directory).mkdir()
+    assert re.search(r"(?<![a-z0-9])obs(?![a-z0-9])", mcp_list({"HOME": str(operator), **own}).lower()), "control"
+    assert _clean(mcp_list({name: assigned[name] for name in ("HOME", "CURSOR_CONFIG_DIR", "CURSOR_DATA_DIR")}))
+    monkeypatch.setenv("HOME", real_home)
+    cursor_login = cursor_agent.cursor_login
+    monkeypatch.setattr(cursor_login, "isolates_home", lambda: False)
+    if cursor_login.probe_login(executable).state is not cursor_login.LoginState.LOGGED_IN:
+        pytest.skip("this machine's Cursor is not signed in")
+    monkeypatch.setattr(cursor_login, "isolates_home", lambda: True)
+    assert cursor_login.probe_login(executable).state is cursor_login.LoginState.LOGGED_IN

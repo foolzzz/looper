@@ -930,6 +930,9 @@ def _no_operator_cursor_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
     from looper.agents.runtimes import cursor_agent
 
     monkeypatch.setattr(cursor_agent, "USER_MCP_FILE", "/dev/null/mcp.json")
+    # Tests see the layout where a run keeps the operator's HOME, whatever system they run on; a test of the
+    # private HOME turns it on (``cursor_login.isolates_home``).
+    monkeypatch.setattr(cursor_agent.cursor_login, "isolates_home", lambda: False)
 
 
 @pytest.fixture(scope="session", autouse=True)
