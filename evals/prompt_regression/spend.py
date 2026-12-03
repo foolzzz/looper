@@ -22,28 +22,34 @@ subagent). The output limit is: the launcher pins ``CLAUDE_CODE_MAX_OUTPUT_TOKEN
 source the CLI takes its environment from and refuses the launch, before anything is reserved, when one sets another
 limit, a model alias, the subagent model or a context-window variable, or cannot be read.
 
-Every launch's reservation is replaced by a real figure only on that process's own evidence: a final
-``result`` whose ``total_cost_usd`` is read from its output, no input written to it and no turn event after that
-result, and its exit (plus one allowance unless it exited 0). Arguments are not read to choose another rule.
-The exception is a tail of one or more events whose type is exactly ``command_lifecycle`` and nothing else.
-When that final result had a usable cost, no input was written after it, every written input was echoed, and
-the process exited 0 with no signal, the reservation becomes the reported cost, without the allowance. Any
-other type after the result, an input written after it, an unechoed input, a non-zero exit, a signal, or no
-usable cost keeps the reservation (the cap plus one allowance), and so does every other open launch. When the
-reservation stays open, the launch records why, with no message
-text. The record holds: the type names of stream events after the last result (at most 64, each at most 64
-characters, a letter then letters, digits, ``_`` or ``-``; a ``system`` event is ``system:<subtype>`` when the
-subtype fits the same rule and the whole label fits in 64 characters); whether any input was written after that
-result; whether a result event was seen; how many later lines were not JSON or had no string type; whether more
-than 64 of those events were seen; how many user inputs the wrapper wrote and how many the stream echoed (counts
-only); the exit code or signal; and ``process_state`` (``exited``, ``running``, ``wrapper_gone`` or ``unknown``).
-The runner does not settle a launch: a case total is not a cost the process reported, and a dead wrapper can
-leave the child running. If the wrapper never recorded a state, that close adds ``process_state`` only —
-``running`` while its pid is alive, ``wrapper_gone`` when it is not, ``unknown`` when the pid cannot be checked —
-and releases nothing. A process that ends without a reported cost keeps its reservation. The reservation is still
-taken before the process starts, and it is replaced only by a cost the process reported, so an unreported launch
-cannot be spent twice. A case's settlement, whatever its verdict, adds the reservation of every process still
-open, running or dead, to what the case recorded. An interrupted or errored case also keeps what it held.
+Every launch's reservation is replaced by a real figure on that process's own evidence. A final ``result`` whose
+``total_cost_usd`` is read from its output, with no input written to it and no turn event after that result,
+settles at the reported cost, plus one allowance unless the exit was 0. Arguments are not read to choose another
+rule. The same reported cost, with no allowance, is used when the tail is one or more events whose type is exactly
+``command_lifecycle`` and nothing else, no input was written after the result, every written input was echoed, and
+the process exited 0. Dollar figures the process already printed also replace the reservation once the process has
+ended, when nothing after the latest figure is a new model request. The figure is the highest ``total_cost_usd``,
+the highest sum of one event's ``modelUsage`` costs, or a whole line ``Total cost:`` or ``cost:``. Background task
+notices (``task_notification``, ``task_started``, ``task_updated``, ``background_tasks_changed``) are not a new
+model request. That charge is marked ``settled-from-records``, adds no allowance, and is never above the
+reservation. A later model turn, an input after the figure, a line that is not a cost, a signal after
+``command_lifecycle``, or no figure keeps the reservation (the cap plus one allowance). When the process has
+exited, that open launch is marked ``unknown-cost``, beside the reason rather than inside it. The reason holds the
+type names of stream events after the last result (at most 64, each at most 64 characters, a letter then letters,
+digits, ``_`` or ``-``; a ``system`` event is ``system:<subtype>`` when the subtype fits the same rule and the whole
+label fits in 64 characters); whether any input was written after that result; whether a result event was seen; how
+many later lines were not JSON or had no string type; whether more than 64 of those events were seen; how many user
+inputs the wrapper wrote and how many the stream echoed (counts only); the exit code or signal; ``process_state``
+(``exited``, ``running``, ``wrapper_gone`` or ``unknown``); and ``session_id`` when the stream named one. No message
+text is stored. After the server has stopped, and before its database is dropped, recorded costs for that session
+can replace an exited ``unknown-cost`` reservation under the same ceiling and the same marker, and only when every
+matched row has a finite cost and the tail is not a model turn. A process that is still running, or whose wrapper
+is gone, is not released. The runner does not settle a launch from the case total: that total is not a cost the
+process reported, and a dead wrapper can leave the child running. If the wrapper never recorded a state, that close
+adds ``process_state`` only and releases nothing. The reservation is still taken before the process starts, so an
+unreported launch cannot be spent twice. A case's settlement, whatever its verdict, adds the reservation of every
+process still open, running or dead, to what the case recorded. An interrupted or errored case also keeps what it
+held.
 """
 
 from __future__ import annotations
@@ -364,26 +370,76 @@ class SpendLedger:
             self._append(row)
         return launch, cap
 
-    def settle_launch(self, run: str, launch: str, spent: float) -> None:
+    def settle_launch(self, run: str, launch: str, spent: float, *, settlement: str | None = None) -> None:
+        row = {"kind": "launch", "run": run, "launch": launch, "spent_usd": round(spent, 6),
+               "state": "done", "at": _now()}
+        if settlement == SETTLED_FROM_RECORDS:
+            row["settlement"] = SETTLED_FROM_RECORDS
         with self.locked():
-            self._append({"kind": "launch", "run": run, "launch": launch, "spent_usd": round(spent, 6),
-                          "state": "done", "at": _now()})
+            self._append(row)
 
     def note_open_launch(self, run: str, launch: str, *, tail_types: list[str], input_after_result: bool,
                          code: int, result_seen: bool, tail_unparsed: int, tail_truncated: bool,
-                         inputs_written: int, inputs_echoed: int, process_state: str) -> None:
-        """Record why an open launch was not settled. Names, counts, flags and the exit; no stream text."""
+                         inputs_written: int, inputs_echoed: int, process_state: str,
+                         settlement: str | None = None, session_id: str | None = None) -> None:
+        """Record why an open launch was not settled. Names, counts, flags and the exit; no stream text.
+
+        ``unknown-cost`` sits beside the reason. ``session_id`` is inside the reason, and only when it matches
+        the id rule. Callers that omit either leave the row as they did before.
+        """
         state_name = process_state if process_state in _PROCESS_STATES else ProcessState.UNKNOWN.value
         reason = {"tail_types": list(tail_types), "input_after_result": bool(input_after_result),
                   "exit_code": code if code >= 0 else None, "signal": -code if code < 0 else None,
                   "result_seen": bool(result_seen), "tail_unparsed": max(0, int(tail_unparsed)),
                   "tail_truncated": bool(tail_truncated), "inputs_written": max(0, int(inputs_written)),
                   "inputs_echoed": max(0, int(inputs_echoed)), "process_state": state_name}
+        if isinstance(session_id, str) and _SESSION_ID.fullmatch(session_id):
+            reason["session_id"] = session_id
+        extra = {"settlement": UNKNOWN_COST} if settlement == UNKNOWN_COST else {}
         with self.locked():
             row = self._runs(self.rows).get(run, {}).get("launches", {}).get(launch)
             if row is None or row.get("state") != "open":
                 return
-            self._append({**row, "open_because": reason, "at": _now()})
+            self._append({**row, "open_because": reason, **extra, "at": _now()})
+
+    def settle_open_from_records(self, run: str, records: list[Mapping[str, Any]]) -> list[str]:
+        """Replace exited ``unknown-cost`` reservations with recorded session costs. Returns the launches released.
+
+        A launch is released only when the process has exited, the tail is not a model turn, and every record for
+        its session has a finite cost of at least 0. The charge is the sum of those costs, and never more than the
+        reservation. A missing cost, another session, a launch that is still running, or a wrapper that is gone
+        leaves the reservation. Two launches that name one session are each clamped to their own reservation, so
+        the approval still holds.
+        """
+        grouped: dict[str, list[float | None]] = {}
+        for record in records:
+            session = record.get("session_id")
+            if isinstance(session, str):
+                grouped.setdefault(session, []).append(_finite_cost(record.get("cost_usd")))
+        released: list[str] = []
+        with self.locked():
+            launches = self._runs(self.rows).get(run, {}).get("launches", {})
+            for launch_id, row in launches.items():
+                if row.get("state") != "open" or row.get("settlement") != UNKNOWN_COST:
+                    continue
+                reason = row.get("open_because")
+                if not isinstance(reason, dict) or reason.get("process_state") != ProcessState.EXITED.value:
+                    continue
+                if _records_blocked(reason):
+                    continue
+                session = reason.get("session_id")
+                costs = grouped.get(session) if isinstance(session, str) else None
+                if not costs or any(cost is None for cost in costs):
+                    continue
+                reservation = float(row["spent_usd"])
+                if "cap_usd" in row and "allowance_usd" in row:
+                    reservation = min(reservation,
+                                      round(float(row["cap_usd"]) + float(row["allowance_usd"]), 6))
+                charge = min(float(sum(cost for cost in costs if cost is not None)), reservation)
+                self._append({"kind": "launch", "run": run, "launch": launch_id, "spent_usd": round(charge, 6),
+                              "state": "done", "settlement": SETTLED_FROM_RECORDS, "at": _now()})
+                released.append(launch_id)
+        return released
 
     def note_process_states(self, run: str) -> None:
         """Record wrapper liveness for open launches the wrapper itself did not describe. Releases nothing."""
@@ -647,6 +703,37 @@ BETWEEN_TURNS = frozenset({"control_response", "keep_alive", "rate_limit_event"}
 # Nothing else may be in the tail. A non-zero exit or a signal keeps the reservation, so this is not
 # BETWEEN_TURNS (those settle with one allowance when the exit is not 0).
 _SETTLED_TAIL = frozenset({"command_lifecycle"})
+# A background task notice is bookkeeping. It does not start a model request and does not keep a reservation.
+_BACKGROUND_SUBTYPES = frozenset({
+    "task_notification", "task_started", "task_updated", "background_tasks_changed",
+})
+_BACKGROUND_LABELS = frozenset(f"system:{name}" for name in _BACKGROUND_SUBTYPES)
+SETTLED_FROM_RECORDS = "settled-from-records"
+UNKNOWN_COST = "unknown-cost"
+_SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+# A cost the CLI printed as its own line. Anything around the figure is not a cost and is not stored.
+_COST_LINE = re.compile(r"(?i)^(?:total cost|cost):\s*\$?\s*(\d+(?:\.\d+)?)\s*(?:usd)?\s*$")
+
+
+def _finite_cost(value: object) -> float | None:
+    """A non-negative finite number of dollars, or ``None``. ``bool`` is not a number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return float(value)
+
+
+def _records_blocked(reason: Mapping[str, Any]) -> bool:
+    """True when the tail may be a model request the records do not include yet."""
+    if reason.get("input_after_result") or reason.get("tail_unparsed") or reason.get("tail_truncated"):
+        return True
+    if reason.get("inputs_written") != reason.get("inputs_echoed"):
+        return True
+    labels = reason.get("tail_types") or []
+    if not isinstance(labels, list):
+        return True
+    return any(label not in _BACKGROUND_LABELS for label in labels)
 
 
 _TYPE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
@@ -676,9 +763,11 @@ class TurnState:
     ``finished`` holds only while the last of them has had no input and no turn event after it.
     ``command_lifecycle`` after the result does not count as finished: a non-zero exit keeps the reservation.
     ``reported_cost_for_lifecycle_tail`` is that reported cost only when the tail is exactly that type.
+    ``evidence_cost`` is the best dollar figure still safe to charge when the clean result is not finished: it goes
+    stale when a model turn, an input, or a non-cost line follows it. Background task notices do not stale it.
 
     The open-launch facts name stream events after that last result, count lines that were not events, and count
-    user inputs written and echoed. They keep no message text.
+    user inputs written and echoed. They keep no message text. ``session_id`` is included only when one was seen.
     """
 
     def __init__(self) -> None:
@@ -700,6 +789,9 @@ class TurnState:
         self._input_after_result = False
         self._inputs_written = 0
         self._inputs_echoed = 0
+        self._usage_cost: float | None = None
+        self._usage_stale = False
+        self._session_id: str | None = None
 
     @property
     def finished(self) -> bool:
@@ -719,12 +811,70 @@ class TurnState:
                 return None
             return self.cost
 
+    def evidence_cost(self) -> float | None:
+        """The newest safe dollar figure, or ``None`` when a later model turn means it is only a lower bound.
+
+        A message still waiting to be echoed is a turn that has not started, the same rule as ``finished``.
+        """
+        with self._lock:
+            if self._usage_stale or self._usage_cost is None or (self._echoes and self._waiting):
+                return None
+            return self._usage_cost
+
     def open_facts(self) -> dict[str, Any]:
         with self._lock:
-            return {"tail_types": list(self._tail_types), "input_after_result": self._input_after_result,
-                    "result_seen": self._result_seen, "tail_unparsed": self._tail_unparsed,
-                    "tail_truncated": self._tail_truncated, "inputs_written": self._inputs_written,
-                    "inputs_echoed": self._inputs_echoed}
+            facts = {"tail_types": list(self._tail_types), "input_after_result": self._input_after_result,
+                     "result_seen": self._result_seen, "tail_unparsed": self._tail_unparsed,
+                     "tail_truncated": self._tail_truncated, "inputs_written": self._inputs_written,
+                     "inputs_echoed": self._inputs_echoed}
+            if self._session_id is not None:
+                facts["session_id"] = self._session_id
+            return facts
+
+    def _note_usage(self, amount: float) -> None:
+        """Keep the higher figure. A new figure is current: an earlier turn no longer makes it stale."""
+        self._usage_cost = max(self._usage_cost or 0.0, amount)
+        self._usage_stale = False
+
+    def _note_session(self, event: Mapping[str, Any]) -> None:
+        raw = event.get("session_id")
+        if isinstance(raw, str) and _SESSION_ID.fullmatch(raw):
+            self._session_id = raw
+
+    def _event_dollars(self, event: Mapping[str, Any]) -> float | None:
+        """The dollars on one event: ``total_cost_usd`` and the sum of that event's ``modelUsage`` costs.
+
+        Usage totals are cumulative, so callers keep the max across events and do not add events together.
+        """
+        total = _finite_cost(event.get("total_cost_usd"))
+        usage = event.get("modelUsage")
+        summed: float | None = None
+        if isinstance(usage, dict):
+            parts = [_finite_cost(item.get("costUSD")) for item in usage.values() if isinstance(item, dict)]
+            kept = [part for part in parts if part is not None]
+            if kept:
+                summed = float(sum(kept))
+        if total is None:
+            return summed
+        if summed is None:
+            return total
+        return max(total, summed)
+
+    def _starts_turn(self, kind: object, event: Mapping[str, Any]) -> bool:
+        """True when this event may be a model request the latest dollar figure does not include."""
+        if not isinstance(kind, str) or kind in BETWEEN_TURNS:
+            return False
+        return not (kind == "system" and event.get("subtype") in _BACKGROUND_SUBTYPES)
+
+    def _begin_evidence(self) -> None:
+        """A printed cost line is a new evidence boundary. Later events are a tail, as after a result."""
+        self._saw_result = True
+        self._tail_types = []
+        self._tail_events = 0
+        self._tail_exact = True
+        self._tail_unparsed = 0
+        self._tail_truncated = False
+        self._input_after_result = False
 
     def _note_tail(self, event: Mapping[str, Any], kind: object) -> None:
         if not self._saw_result:
@@ -739,6 +889,8 @@ class TurnState:
             self._tail_types.append(label)
 
     def _note_unparsed(self) -> None:
+        if self._usage_cost is not None:
+            self._usage_stale = True
         if self._saw_result:
             self._tail_unparsed += 1
             self._finished = False
@@ -748,6 +900,8 @@ class TurnState:
         with self._lock:
             if data and self._saw_result:
                 self._input_after_result = True
+            if data and self._usage_cost is not None:
+                self._usage_stale = True
             self._finished = False
             *lines, self._partial = (self._partial + data).split(b"\n")
             for line in lines:
@@ -767,11 +921,19 @@ class TurnState:
         except ValueError:
             event = None
         if not isinstance(event, dict):
+            text = line.decode("utf-8", "replace").strip()
+            match = _COST_LINE.fullmatch(text)
             with self._lock:
-                self._note_unparsed()
+                if match:
+                    self._begin_evidence()
+                    self._note_usage(float(match.group(1)))
+                else:
+                    self._note_unparsed()
             return
         kind = event.get("type")
         with self._lock:
+            self._note_session(event)
+            dollars = self._event_dollars(event)
             if kind == "result":
                 self._result_seen = True
                 reported = event.get("total_cost_usd")
@@ -789,6 +951,8 @@ class TurnState:
                     self._input_after_result = False
                 elif self._saw_result:
                     self._note_tail(event, kind)
+                if dollars is None and self._usage_cost is not None:
+                    self._usage_stale = True
             elif not isinstance(kind, str):
                 # A type that is not a string (an object, a number, null) is not a name and must not be hashed.
                 self._note_unparsed()
@@ -796,6 +960,10 @@ class TurnState:
                 if kind not in BETWEEN_TURNS:
                     self._finished = False
                 self._note_tail(event, kind)
+                if self._starts_turn(kind, event) and self._usage_cost is not None:
+                    self._usage_stale = True
+            if dollars is not None:
+                self._note_usage(dollars)
             if isinstance(kind, str) and kind == "user" and str(event.get("uuid")) in self._waiting:
                 self._waiting.remove(str(event.get("uuid")))
                 self._echoes = True
@@ -894,24 +1062,32 @@ def launch(config_path: str, args: list[str]) -> int:
     relay.join(timeout=5)
     # Its own evidence. A final result with no input and no turn event after it settles at the reported cost, plus
     # one allowance unless the exit was 0. A final result followed only by command_lifecycle settles at the
-    # reported cost on exit 0, with no allowance. Anything else keeps the reservation and records why.
+    # reported cost on exit 0, with no allowance. A process that has ended, and whose latest dollar figure was not
+    # followed by a model turn, settles at that figure (never above the reservation, no allowance). Anything else
+    # keeps the reservation. Once the process has exited, that open row is marked unknown-cost.
     relay_done = not relay.is_alive()
     lifecycle_cost = state.reported_cost_for_lifecycle_tail(code) if relay_done else None
+    usage = state.evidence_cost() if relay_done else None
+    try:
+        child_state = (ProcessState.EXITED if child.poll() is not None else ProcessState.RUNNING).value
+    except OSError:
+        child_state = ProcessState.UNKNOWN.value
     if relay_done and state.cost is not None and state.finished:
         ledger.settle_launch(config["run"], launch_id, state.cost if code == 0 else state.cost + allowance)
     elif lifecycle_cost is not None:
         ledger.settle_launch(config["run"], launch_id, lifecycle_cost)
+    elif relay_done and child_state == ProcessState.EXITED.value and usage is not None:
+        reservation = round(cap + allowance, 6)
+        ledger.settle_launch(config["run"], launch_id, min(usage, reservation), settlement=SETTLED_FROM_RECORDS)
     else:
         facts = state.open_facts()
-        try:
-            child_state = (ProcessState.EXITED if child.poll() is not None else ProcessState.RUNNING).value
-        except OSError:
-            child_state = ProcessState.UNKNOWN.value
         ledger.note_open_launch(config["run"], launch_id, tail_types=facts["tail_types"],
                                 input_after_result=facts["input_after_result"], code=code,
                                 result_seen=facts["result_seen"], tail_unparsed=facts["tail_unparsed"],
                                 tail_truncated=facts["tail_truncated"], inputs_written=facts["inputs_written"],
-                                inputs_echoed=facts["inputs_echoed"], process_state=child_state)
+                                inputs_echoed=facts["inputs_echoed"], process_state=child_state,
+                                settlement=UNKNOWN_COST if child_state == ProcessState.EXITED.value else None,
+                                session_id=facts.get("session_id"))
     if code < 0:  # end the way the process did; SIGKILL cannot be caught or handled
         try:
             signal.signal(-code, signal.SIG_DFL)

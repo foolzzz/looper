@@ -716,6 +716,273 @@ os.kill(os.getpid(), signal.SIGKILL)
     assert launch["spent_usd"] == pytest.approx(0.04 + SONNET)
 
 
+_KILL = "os.kill(os.getpid(), signal.SIGTERM)"
+
+
+@pytest.mark.parametrize("lines, expected", [
+    (
+        (
+            'print(json.dumps({"type": "result", "total_cost_usd": 0.094}), flush=True)',
+            'print(json.dumps({"type": "system", "subtype": "task_notification"}), flush=True)',
+            _KILL,
+        ),
+        0.094,
+    ),
+    (
+        (
+            'print(json.dumps({"type": "result", "modelUsage": {"sonnet": {"costUSD": 0.05}, '
+            '"opus": {"costUSD": 0.044}}}), flush=True)',
+            'print(json.dumps({"type": "system", "subtype": "task_started"}), flush=True)',
+            _KILL,
+        ),
+        0.094,
+    ),
+    (
+        (
+            'print("Total cost: $0.094", flush=True)',
+            _KILL,
+        ),
+        0.094,
+    ),
+    (
+        (
+            'print("cost: 0.094 USD", flush=True)',
+            _KILL,
+        ),
+        0.094,
+    ),
+    (
+        (
+            'print(json.dumps({"type": "result", "total_cost_usd": 0.01, "modelUsage": '
+            '{"sonnet": {"costUSD": 0.094}}}), flush=True)',
+            'print(json.dumps({"type": "system", "subtype": "background_tasks_changed"}), flush=True)',
+            _KILL,
+        ),
+        0.094,
+    ),
+    (
+        (
+            'print(json.dumps({"type": "result", "modelUsage": {"sonnet": {"costUSD": 0.2}}}), flush=True)',
+            'print(json.dumps({"type": "result", "total_cost_usd": 0.094}), flush=True)',
+            'print(json.dumps({"type": "system", "subtype": "task_updated"}), flush=True)',
+            _KILL,
+        ),
+        0.2,
+    ),
+])
+def test_a_signaled_launch_settles_at_the_usage_it_printed(world, lines, expected):
+    """A process ended by a signal settles at the dollars it already printed.
+
+    A background task notice is not a new model request. The charge is that usage, not the reservation and not
+    the usage plus an allowance. A later lower total does not replace a higher one.
+    """
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    _program(world, *lines)
+    done = call(script)
+    assert done.returncode != 0, done.stderr
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "done" and "open_because" not in launch
+    assert launch["settlement"] == "settled-from-records"
+    assert launch["spent_usd"] == pytest.approx(expected)
+    assert ledger.spent() == pytest.approx(expected)
+
+
+def test_background_notices_after_a_result_settle_without_the_allowance(world):
+    """Exit 0 with only a background task notice after the result settles at the reported cost."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    _program(world, 'print(json.dumps({"type": "result", "total_cost_usd": 0.094}), flush=True)',
+             'print(json.dumps({"type": "system", "subtype": "task_notification"}), flush=True)')
+    done = call(script)
+    assert done.returncode == 0, done.stderr
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "done" and "open_because" not in launch
+    assert launch["settlement"] == "settled-from-records"
+    assert launch["spent_usd"] == pytest.approx(0.094)
+    assert ledger.spent() == pytest.approx(0.094)
+
+
+def test_a_signaled_launch_without_usage_stays_reserved_until_its_session_records_match(world):
+    """No dollar figure: the reservation stays, marked unknown-cost, until this session's records all have a cost."""
+    from decimal import Decimal
+
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, scope = wrapper(world, ledger, per_call=0.5)
+    _program(world, 'print(json.dumps({"type": "system", "subtype": "init", "session_id": "sess-1"}), flush=True)',
+             _KILL)
+    done = call(script)
+    assert done.returncode != 0, done.stderr
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "open"
+    assert launch["settlement"] == "unknown-cost"
+    assert launch["spent_usd"] == pytest.approx(0.5 + SONNET)
+    assert launch["open_because"] == _open_reason(exit_code=None, signal=signal.SIGTERM, session_id="sess-1")
+    assert ledger.spent() == pytest.approx(0.5 + SONNET)
+    records = [
+        [{"session_id": "other", "cost_usd": 0.094}],
+        [{"session_id": "sess-1", "cost_usd": None}, {"session_id": "sess-1", "cost_usd": 0.094}],
+        [{"session_id": "sess-1", "cost_usd": True}],
+        [{"session_id": "sess-1", "cost_usd": Decimal("0.094")}],
+    ]
+    for rows in records:
+        assert ledger.settle_open_from_records(scope.run, rows) == []
+        assert ledger.spent() == pytest.approx(0.5 + SONNET)
+    released = ledger.settle_open_from_records(scope.run, [
+        {"session_id": "sess-1", "cost_usd": 0.04}, {"session_id": "sess-1", "cost_usd": 0.054}])
+    assert released == [launch["launch"]]
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "done" and "open_because" not in launch
+    assert launch["settlement"] == "settled-from-records"
+    assert launch["spent_usd"] == pytest.approx(0.094)
+    assert ledger.settle_open_from_records(scope.run, [{"session_id": "sess-1", "cost_usd": 0.01}]) == []
+    assert ledger.spent() == pytest.approx(0.094)
+
+
+@pytest.mark.parametrize("tail", [
+    'print(json.dumps({"type": "assistant", "message": {"content": "secret-turn-text"}}), flush=True)',
+    'print(json.dumps({"type": "system", "subtype": "init"}), flush=True)',
+])
+def test_records_cannot_release_an_in_flight_turn(world, tail):
+    """A model turn after a printed cost keeps the reservation, and session records do not release it."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, scope = wrapper(world, ledger, per_call=0.5)
+    _program(world, 'print(json.dumps({"type": "result", "total_cost_usd": 0.094, "session_id": "sess-1"}), flush=True)',
+             tail, _KILL)
+    done = call(script)
+    assert done.returncode != 0, done.stderr
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "open" and launch["settlement"] == "unknown-cost"
+    assert launch["spent_usd"] == pytest.approx(0.5 + SONNET)
+    assert "secret-turn-text" not in ledger.path.read_text()
+    assert ledger.settle_open_from_records(scope.run, [{"session_id": "sess-1", "cost_usd": 0.094}]) == []
+    assert ledger.spent() == pytest.approx(0.5 + SONNET)
+
+
+def test_a_lifecycle_signal_is_not_settled_from_session_records(world):
+    """command_lifecycle after a result, then a signal, keeps the reservation even when records name the session."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, scope = wrapper(world, ledger, per_call=0.5)
+    _program(world, _READ, _ECHO,
+             'print(json.dumps({"type": "result", "total_cost_usd": 0.08, "session_id": "sess-1"}), flush=True)',
+             _LIFE, "os.kill(os.getpid(), signal.SIGKILL)")
+    done = _run_user(script, _USER)
+    assert done.returncode == 128 + signal.SIGKILL, done.stderr
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "open" and launch["settlement"] == "unknown-cost"
+    assert launch["spent_usd"] == pytest.approx(0.5 + SONNET)
+    assert launch["open_because"]["tail_types"] == ["command_lifecycle"]
+    assert launch["open_because"]["signal"] == signal.SIGKILL
+    assert launch["open_because"]["session_id"] == "sess-1"
+    assert ledger.settle_open_from_records(scope.run, [{"session_id": "sess-1", "cost_usd": 0.08}]) == []
+    assert ledger.spent() == pytest.approx(0.5 + SONNET)
+
+
+def test_session_records_above_the_reservation_settle_at_the_reservation(world):
+    """Recorded dollars can lower a reservation, never raise it."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, scope = wrapper(world, ledger, per_call=0.5)
+    _program(world, 'print(json.dumps({"type": "system", "subtype": "init", "session_id": "sess-1"}), flush=True)',
+             _KILL)
+    assert call(script).returncode != 0
+    (launch,) = launch_rows(ledger)
+    reservation = launch["spent_usd"]
+    released = ledger.settle_open_from_records(scope.run, [{"session_id": "sess-1", "cost_usd": 10.0}])
+    assert released == [launch["launch"]]
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "done" and launch["settlement"] == "settled-from-records"
+    assert launch["spent_usd"] == pytest.approx(reservation)
+    assert ledger.spent() == pytest.approx(reservation)
+
+
+def test_a_cost_mentioned_inside_another_line_is_not_usage(world):
+    """A cost is only a whole line. Text around it is not stored and does not release the reservation."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 2.0)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    _program(world, 'print("note Total cost: $0.094 extra", flush=True)', _KILL)
+    assert call(script).returncode != 0
+    (launch,) = launch_rows(ledger)
+    assert launch["state"] == "open" and launch["settlement"] == "unknown-cost"
+    assert launch["spent_usd"] == pytest.approx(0.5 + SONNET)
+    blob = ledger.path.read_text()
+    assert "0.094" not in blob and "note Total cost" not in blob
+
+
+def test_records_do_not_release_a_launch_the_runner_only_annotated(world):
+    """Still running, a dead wrapper, or a row with no unknown-cost mark stays reserved."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 5.0)
+    scope = spending.SpendScope.open(ledger, "case", 1, "sonnet")
+
+    def leave(process_state: str, *, settlement: str | None) -> None:
+        launch, _ = ledger.reserve_launch(scope.run, 0.5, "sonnet", SONNET, os.getpid())
+        ledger.note_open_launch(scope.run, launch, tail_types=[], input_after_result=False, code=-15,
+                                result_seen=False, tail_unparsed=0, tail_truncated=False, inputs_written=0,
+                                inputs_echoed=0, process_state=process_state, settlement=settlement,
+                                session_id="sess-1")
+
+    leave("running", settlement="unknown-cost")
+    leave("wrapper_gone", settlement="unknown-cost")
+    leave("exited", settlement=None)
+    held = ledger.spent()
+    assert ledger.settle_open_from_records(scope.run, [{"session_id": "sess-1", "cost_usd": 0.02}]) == []
+    assert ledger.spent() == pytest.approx(held)
+    assert all(row["state"] == "open" for row in launch_rows(ledger))
+
+
+def test_reading_spend_after_the_server_settles_exited_unknown_launches(world, monkeypatch, capsys):
+    """The post-stop read settles an exited unknown-cost launch; a failed read releases nothing."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 5.0)
+    scope = spending.SpendScope.open(ledger, "case", 1, "sonnet")
+    launch, _ = ledger.reserve_launch(scope.run, 0.5, "sonnet", SONNET, 1)
+    ledger.note_open_launch(scope.run, launch, tail_types=[], input_after_result=False, code=-15,
+                            result_seen=False, tail_unparsed=0, tail_truncated=False, inputs_written=0,
+                            inputs_echoed=0, process_state="exited", settlement="unknown-cost", session_id="sess-1")
+    monkeypatch.setattr(runner, "recorded_spend", lambda url: 0.02)
+    monkeypatch.setattr(runner, "recorded_session_costs", lambda url: [
+        {"session_id": "sess-1", "cost_usd": 0.02}])
+    into: list[float] = []
+    with runner._read_spend_after("postgresql://nobody@127.0.0.1:1/never", into, scope):
+        pass
+    assert into == [pytest.approx(0.02)]
+    (row,) = launch_rows(ledger)
+    assert row["state"] == "done" and row["settlement"] == "settled-from-records"
+    assert row["spent_usd"] == pytest.approx(0.02)
+
+    def boom(_url: str) -> list[dict]:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(runner, "recorded_session_costs", boom)
+    second, _ = ledger.reserve_launch(scope.run, 0.5, "sonnet", SONNET, 1)
+    ledger.note_open_launch(scope.run, second, tail_types=[], input_after_result=False, code=-15,
+                            result_seen=False, tail_unparsed=0, tail_truncated=False, inputs_written=0,
+                            inputs_echoed=0, process_state="exited", settlement="unknown-cost", session_id="sess-2")
+    held = ledger.spent()
+    with runner._read_spend_after("postgresql://nobody@127.0.0.1:1/never", [], scope):
+        pass
+    assert ledger.spent() == pytest.approx(held)
+    assert "RuntimeError" in capsys.readouterr().err
+
+
+def test_settling_signaled_usage_does_not_let_later_launches_pass_the_cap(world, monkeypatch):
+    """Releasing a signaled launch at its printed cost still refuses a launch the approval cannot hold."""
+    ledger = open_ledger(world.root / "ledger.jsonl", 0.50)
+    script, _ = wrapper(world, ledger, per_call=0.5)
+    _program(world, 'print(json.dumps({"type": "result", "total_cost_usd": 0.094}), flush=True)',
+             'print(json.dumps({"type": "system", "subtype": "task_notification"}), flush=True)', _KILL)
+    assert call(script).returncode != 0
+    assert ledger.spent() == pytest.approx(0.094)
+    world.claude.write_text(FAKE)
+    world.claude.chmod(0o755)
+    monkeypatch.setenv("FAKE_COST", "0.04")
+    started = call(script, "--max-budget-usd", "0.2")
+    assert started.returncode == 0, started.stderr
+    assert ledger.spent() == pytest.approx(0.134)
+    refused = call(script, "--max-budget-usd", "0.2")
+    assert refused.returncode == spending.REFUSED_EXIT, refused.stderr
+    assert ledger.spent() == pytest.approx(0.134)
+    assert ledger.spent() <= 0.50
+
+
 def held_open(script: Path, *args: str) -> subprocess.Popen:
     process = subprocess.Popen([str(script), "--print", "--model", "sonnet", *ONE_SHOT_ARGV, *args],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)

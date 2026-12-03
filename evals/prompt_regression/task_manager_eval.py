@@ -49,7 +49,7 @@ from . import task_manager_cases as cases
 from . import spend as spending
 from . import task_manager_cli, task_manager_deny_probe
 from .runner import (DEFAULT_OUT_DIR, REPO_ROOT, TURN_SETTLE_SEC, Api, EvalError, _confirmed, fresh_database,
-                     init_repository, install_claude, running_server, write_result)
+                     init_repository, install_claude, running_server, settle_recorded_launches, write_result)
 from .spend import BudgetRefusal, SpendScope
 from .task_manager_cases import Case, Outcome, Turn
 
@@ -885,6 +885,7 @@ def run_case(case: Case, rep: int, *, mode: str, behavior: str, admin_url: str, 
                             row["cost_usd"] = max(row["cost_usd"], run.case_cost())
                         except Exception as exc:  # the case's reservation still counts what is unsettled
                             row["cost_read_error"] = type(exc).__name__
+                        settle_recorded_launches(spend, run.url)
                 finally:
                     # A turn that timed out or raised was not checked: check the launches however the case ended.
                     if operator_login and "abort" not in row:
