@@ -252,6 +252,9 @@ class AgyRuntime(RuntimeAdapter):
 
     def check_pairing(self, provider: ProviderSpec, model: str, effort: str | None = None, *,
                       executable: str | None = None, launcher: Launcher = Launcher.NATIVE) -> None:
+        if executable and not os.path.isabs(executable):
+            raise RuntimeUnsupported("Agy needs an absolute executable path (never resolved through PATH, where another "
+                                     f"tool's wrapper of the same name can sit first); got {executable!r}")
         if effort:
             raise RuntimeUnsupported("Agy takes no effort level: the model id carries it; leave effort empty")
 

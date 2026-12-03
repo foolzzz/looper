@@ -20,6 +20,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import re
 import subprocess
 import threading
@@ -121,10 +122,15 @@ def forget_polls() -> None:
 def run_usage(executable: str) -> str | None:
     """The output of ``<executable> usage --json`` (an absolute path); None when it did not run or exited non-zero."""
     from .agy import _base_env
+    from . import agy_login
 
+    if not os.path.isabs(executable):
+        logger.debug("agy usage: the executable is not an absolute path; no limit signal")
+        return None
     try:
         done = subprocess.run([executable, "usage", "--json"], capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL, timeout=TIMEOUT_SEC, check=False, env=_base_env())
+                              stdin=subprocess.DEVNULL, timeout=TIMEOUT_SEC, check=False, env=_base_env(),
+                              cwd=agy_login.NEUTRAL_CWD)
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         logger.debug("agy usage: did not run (%s); no limit signal", type(exc).__name__)
         return None

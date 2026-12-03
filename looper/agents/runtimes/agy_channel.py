@@ -30,7 +30,12 @@ READ_ONLY_KINDS = frozenset({"read", "search"})
 # A run with every tool: what changes files, runs commands, fetches pages, or is another kind the agent defines
 # (its MCP tools arrive as ``other``). An unknown kind, or a missing one, is refused.
 FULL_KINDS = frozenset({"read", "search", "edit", "delete", "move", "execute", "fetch", "other"})
-_AUTH_ERROR = re.compile(r"(?i)\b(auth(?:entication|orization)?|sign[ -]?in|log[ -]?in|credentials?|unauthori[sz]ed)\b")
+# agy reports no typed authentication error (ACP's -32000 code is the generic server error: quota errors use it too),
+# so the match is text, and narrow: the CLI's own sign-in wording. Words such as credentials, authorization or login
+# also appear in unrelated errors (an MCP server's, say) and do not match. A false match is cheap anyway: it only makes
+# the next launch probe the login again, and the probe decides.
+_AUTH_ERROR = re.compile(r"(?i)\b(please sign[ -]?in|not signed in|sign[ -]?in required|authentication (?:failed|required)"
+                         r"|unauthenticated)\b")
 # A rate-limit or quota error: the JSON-RPC code or ``data`` status 429 is typed, these words in the message are text.
 _RATE_LIMIT_TEXT = re.compile(r"(?i)\b429\b|rate[ _-]?limit|resource[ _-]?exhausted|quota")
 _DENIED_INPUT_CHARS = 500

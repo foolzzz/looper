@@ -5,7 +5,8 @@ Looper never reads the keychain, a credential file or the token, and never opens
 signed in it exits 0) with the executable the Agent Profile names, as an absolute path, never through ``PATH``
 (another tool's wrapper of the same name can sit first there). The answer is cached for ``_PROBE_TTL_SEC``, like
 ``cursor_login``. A run whose ACP session fails with an authentication error reports it here too
-(``note_run_signed_out``), so the notice does not wait for the next probe.
+(``note_run_signed_out``): the notice shows at once, the cache is dropped and the next launch probes again, so the probe
+decides (the report alone never refuses a launch). The probe never runs under a lock the event loop takes.
 
 Three outcomes, each its own state: signed in, signed out (``SIGNED_OUT_NOTICE``: the operator signs in again in a
 terminal) and not known (the probe timed out, did not run or answered something else): a timeout is never reported
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import enum
+import os
 import subprocess
 import threading
 import time
@@ -23,8 +25,9 @@ from dataclasses import dataclass
 SIGNED_OUT_NOTICE = "agy 登录失效，请在终端运行 agy 重新登录"
 PROBE_TIMEOUT_SEC = 10.0
 _PROBE_TTL_SEC = 30.0
-# How long a run's authentication failure stands in for the probe before the probe is asked again.
-_RUN_REPORT_HOLD_SEC = 600.0
+# The probe and the usage poll run here, not in the server's directory: nothing of a workspace (hooks, agent
+# definitions) sits at the filesystem root.
+NEUTRAL_CWD = os.path.abspath(os.sep)
 _SIGN_IN_TEXT = "please sign in"
 
 
@@ -55,9 +58,11 @@ def probe_login(executable: str) -> LoginStatus:
     """Ask agy now. ``executable`` is the Agent Profile's agy (an absolute path)."""
     from .agy import _base_env
 
+    if not os.path.isabs(executable):
+        return LoginStatus(LoginState.UNKNOWN, f"{executable!r} is not an absolute path")
     try:
         done = subprocess.run([executable, "models"], capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                              timeout=PROBE_TIMEOUT_SEC, check=False, env=_base_env())
+                              timeout=PROBE_TIMEOUT_SEC, check=False, env=_base_env(), cwd=NEUTRAL_CWD)
         return parse_models(done.returncode, done.stdout or "", done.stderr or "")
     except subprocess.TimeoutExpired:
         return LoginStatus(LoginState.TIMED_OUT, f"`agy models` did not answer within {PROBE_TIMEOUT_SEC:g} s")
@@ -67,58 +72,89 @@ def probe_login(executable: str) -> LoginStatus:
         return LoginStatus(LoginState.UNKNOWN, f"`agy models` did not run: {type(exc).__name__}")
 
 
-_lock = threading.Lock()
+_lock = threading.Lock()  # guards the bookkeeping below only, never a probe
 _probed: dict[str, tuple[float, LoginStatus]] = {}
-_run_reported: float | None = None
+_inflight: dict[str, "_Flight"] = {}
+# Bumped whenever a run reports an authentication failure: a probe that started before it never publishes.
+_generation = 0
+# Monotonic time of a run's authentication failure that no later probe has answered; None when there is none.
+_reported: float | None = None
 
 
-def _run_report_active(now: float) -> bool:
-    return _run_reported is not None and now - _run_reported <= _RUN_REPORT_HOLD_SEC
+class _Flight:
+    """One probe in progress for an executable; later callers wait for its answer instead of starting another."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.status = LoginStatus(LoginState.UNKNOWN, "the login check did not finish")
 
 
 def cached_probe(executable: str) -> LoginStatus:
-    """The current answer for ``executable``, sharing at most one probe per cache interval; a recent authentication
-    failure of a run stands in for it."""
+    """The current answer for ``executable``: a fresh-enough cached probe, else one probe shared by every caller (runs
+    in a worker thread). The subprocess runs outside ``_lock``, so ``note_run_*`` on the event loop never wait for it. A
+    run's authentication failure drops the cache, so the next call asks agy again and the probe decides."""
+    global _generation, _reported
     with _lock:
-        now = time.monotonic()
-        if _run_report_active(now):
-            return LoginStatus(LoginState.NOT_LOGGED_IN, SIGNED_OUT_NOTICE)
         found = _probed.get(executable)
-        if found is None or now - found[0] > _PROBE_TTL_SEC:
-            found = (now, probe_login(executable))
-            _probed[executable] = found
-        return found[1]
+        if found is not None and time.monotonic() - found[0] <= _PROBE_TTL_SEC:
+            return found[1]
+        flight = _inflight.get(executable)
+        leader = flight is None
+        if leader:
+            flight = _inflight[executable] = _Flight()
+        generation = _generation
+    assert flight is not None
+    if not leader:
+        flight.done.wait(PROBE_TIMEOUT_SEC + 5.0)
+        return flight.status
+    status = LoginStatus(LoginState.UNKNOWN, "the login check did not run")
+    try:
+        status = probe_login(executable)
+    finally:
+        with _lock:
+            if generation == _generation:
+                _probed[executable] = (time.monotonic(), status)
+                _reported = None
+            flight.status = status
+            _inflight.pop(executable, None)
+        flight.done.set()
+    return status
 
 
 def cached_status(executable: str) -> LoginStatus | None:
-    """What is known without waiting: a run's reported failure or a fresh-enough probe; None when neither."""
-    now = time.monotonic()
-    if _run_report_active(now):
+    """What is known without waiting: a run's unanswered authentication failure or a fresh-enough probe; None when
+    neither. Only for views: a launch asks ``cached_probe``."""
+    if _reported is not None:
         return LoginStatus(LoginState.NOT_LOGGED_IN, SIGNED_OUT_NOTICE)
     found = _probed.get(executable)
-    return found[1] if found is not None and now - found[0] <= _PROBE_TTL_SEC else None
+    return found[1] if found is not None and time.monotonic() - found[0] <= _PROBE_TTL_SEC else None
 
 
 def note_run_signed_out() -> None:
-    """A run's ACP session failed with an authentication error: the login is gone whatever the probe last said."""
-    global _run_reported
-    with _lock:
-        _run_reported = time.monotonic()
+    """A run's ACP session failed with an authentication error: the login is suspect. The notice shows at once, and the
+    next launch asks agy again whatever the cache holds (it does not refuse on the run's word: the operator may
+    have signed in again). Called on the event loop: it takes no lock and starts no probe."""
+    global _generation, _reported
+    _generation += 1
+    _reported = time.monotonic()
+    _probed.clear()
 
 
 def note_run_succeeded() -> None:
-    """A run got an answer, so the login works: the failure a run reported earlier no longer stands."""
-    global _run_reported
-    with _lock:
-        _run_reported = None
-        _probed.clear()
+    """A run got an answer, so the login works: the suspicion ends and a cached "not signed in" answer is dropped (a
+    signed-in answer stays, so successful runs do not multiply probes). Lock-free, like ``note_run_signed_out``."""
+    global _reported
+    _reported = None
+    for key, (_, status) in list(_probed.items()):
+        if status.state is not LoginState.LOGGED_IN:
+            _probed.pop(key, None)
 
 
 def forget_probe() -> None:
-    global _run_reported
-    with _lock:
-        _probed.clear()
-        _run_reported = None
+    global _generation, _reported
+    _generation += 1
+    _reported = None
+    _probed.clear()
 
 
 def problem_text(status: LoginStatus) -> str | None:
