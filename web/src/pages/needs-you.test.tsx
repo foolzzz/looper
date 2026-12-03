@@ -246,6 +246,8 @@ describe("Needs you page", () => {
     const section = host.querySelector('section[aria-label="Failing schedules"]')!;
     expect(section.textContent).toContain("nobody replied, paused automatically");
     expect(section.textContent).toContain("恢复");
+    // An auto-paused schedule waits to be resumed; turning it off would mean nothing, so 停用 is not offered.
+    expect(Array.from(section.querySelectorAll("button"), (node) => node.textContent)).not.toContain("停用");
     const resume = Array.from(section.querySelectorAll("button")).find((node) => node.textContent === "恢复")!;
     await act(async () => { resume.click(); });
     expect(callV1).toHaveBeenCalledWith("/api/v1/schedule_admin/update", {
@@ -370,7 +372,7 @@ describe("Needs you actions", () => {
     expect(callV1).toHaveBeenCalledWith("/api/v1/attention/ack", { keys: ["delivery:subscription:1"] });
   });
 
-  it("lists titles in the bulk dialog, sends the pending count, and reloads on conflict", async () => {
+  it("lists titles in the bulk dialog, sends the frozen count, and keeps the snapshot open on a count conflict", async () => {
     await showSections([okSection("reminders", [
       attentionItem({ key: "reminder:1", title: "First reminder" }),
       attentionItem({ key: "reminder:2", title: "Second reminder" }),
@@ -393,11 +395,69 @@ describe("Needs you actions", () => {
 
     await act(async () => { buttonNamed(section, "全部知道了（4）").click(); });
     const again = host.querySelector("[role=dialog]")!;
-    vi.mocked(callV1).mockRejectedValueOnce(new V1Error(409, "conflict", "3 items match now, not 4"));
+    vi.mocked(callV1).mockRejectedValueOnce(new V1Error(409, "conflict", "3 items match now, not 4: read the list again"));
     await act(async () => { buttonNamed(again, "知道了").click(); });
-    expect(host.textContent).toContain("数目已经变了，已重新读取。");
-    expect(host.querySelector("[role=dialog]")).toBeNull();
+    // The dialog stays open on its unchanged snapshot; the list behind it has been re-read.
+    const kept = host.querySelector("[role=dialog]")!;
+    expect(kept.getAttribute("aria-label")).toBe("全部知道了（4）");
+    expect(kept.textContent).toContain("列表已经变了，请取消后重新核对。");
+    expect(kept.textContent).toContain("First reminder");
     expect(fetchAttention).toHaveBeenCalledTimes(3);
+    await act(async () => { buttonNamed(kept, "取消").click(); });
+    expect(host.querySelector("[role=dialog]")).toBeNull();
+  });
+
+  it("freezes the count and titles a 15-second poll changes while the bulk dialog is open", async () => {
+    vi.useFakeTimers();
+    try {
+      const two = [
+        attentionItem({ key: "reminder:1", title: "First reminder" }),
+        attentionItem({ key: "reminder:2", title: "Second reminder" }),
+      ];
+      await showSections([okSection("reminders", two, { count: 2 })]);
+      const section = host.querySelector('section[aria-label="未确认送达的提醒"]')!;
+      await act(async () => { buttonNamed(section, "全部知道了（2）").click(); });
+      expect(host.querySelector("[role=dialog]")!.getAttribute("aria-label")).toBe("全部知道了（2）");
+
+      // A poll lands a third item while the operator is still reading the dialog.
+      vi.mocked(fetchAttention).mockResolvedValue({
+        read_at: "2026-11-20T08:00:15Z", total: 3, sections: [
+          okSection("reminders", [...two, attentionItem({ key: "reminder:3", title: "Third reminder" })], { count: 3 }),
+        ],
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(buttonNamed(section, "全部知道了（3）")).toBeTruthy();
+      const dialog = host.querySelector("[role=dialog]")!;
+      expect(dialog.getAttribute("aria-label")).toBe("全部知道了（2）");
+      expect(dialog.textContent).toContain("First reminder");
+      expect(dialog.textContent).toContain("Second reminder");
+      expect(dialog.textContent).not.toContain("Third reminder");
+
+      vi.mocked(callV1).mockRejectedValueOnce(
+        new V1Error(409, "conflict", "3 items match now, not 2: read the list again"));
+      await act(async () => { buttonNamed(dialog, "知道了").click(); });
+      expect(callV1).toHaveBeenCalledWith("/api/v1/attention/ack", {
+        filter: { kinds: ["reminders"] }, expect_count: 2,
+      });
+      const kept = host.querySelector("[role=dialog]")!;
+      expect(kept).not.toBeNull();
+      expect(kept.getAttribute("aria-label")).toBe("全部知道了（2）");
+      expect(kept.textContent).toContain("列表已经变了，请取消后重新核对。");
+      // Mount read, the 15-second poll and the re-read after the conflict each fetched the summary.
+      expect(fetchAttention).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the server's reason for a 409 that is not a count mismatch", async () => {
+    await showSections([okSection("reminders", [attentionItem({ key: "reminder:1", title: "Ping" })])]);
+    await act(async () => { buttonNamed(host, "全部知道了（1）").click(); });
+    vi.mocked(callV1).mockRejectedValueOnce(new V1Error(409, "conflict", "cannot read: reminders"));
+    await act(async () => { buttonNamed(host.querySelector("[role=dialog]")!, "知道了").click(); });
+    const dialog = host.querySelector("[role=dialog]")!;
+    expect(dialog.textContent).toContain("cannot read: reminders");
+    expect(dialog.textContent).not.toContain("列表已经变了");
   });
 
   it("rejects every pending intent from the same kind of dialog", async () => {
@@ -427,6 +487,7 @@ describe("Needs you actions", () => {
     expect(details.open).toBe(false);
     expect(details.textContent).toContain("已确认（2）");
     expect(details.textContent).toContain("另有 1 项已确认");
+    expect(details.textContent).toContain("超出的项没有逐条撤销入口");
     expect(host.textContent).toContain("Nothing waits for you");
     vi.mocked(callV1).mockResolvedValue({ count: 1, undone: [] });
     await act(async () => { buttonNamed(details, "撤销").click(); });

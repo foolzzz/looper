@@ -141,8 +141,12 @@ function isPending(value: unknown): value is V1PendingConfirmation {
   return Boolean(value) && typeof value === "object" && (value as { status?: string }).status === "needs_confirmation";
 }
 
+/**
+ * A count-mismatch 409 from a bulk filter. The backend's mismatch messages both say "match now" and its own tests
+ * pin that wording; other 409s (the feature off, a section that cannot be read) keep the server's own reason.
+ */
 function isCountConflict(err: unknown): boolean {
-  return err instanceof V1Error && err.status === 409;
+  return err instanceof V1Error && err.status === 409 && /match now/.test(err.message);
 }
 
 function ackCount(section: AttentionSection): number {
@@ -246,7 +250,7 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
             onClick={() => void operate("/api/v1/ledger/action",
               { item: namedId(item, "ledger:", /^(?:[Ll]-)?\d{1,18}$/), action: "close" }, "仍需要确认后才能完成。")}>完成</Button>
         )}
-        {scheduleId && (
+        {scheduleId && !paused && (
           <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
             onClick={() => void operate("/api/v1/schedule_admin/update",
               { schedule_id: scheduleId, fields: { enabled: false } }, "仍需要确认后才能停用。")}>停用</Button>
@@ -299,14 +303,26 @@ function Acknowledged({ items, total, onChanged }: {
           </li>
         ))}
       </ul>
-      {hidden > 0 && <p className="mt-1 text-xs text-muted-foreground">另有 {hidden} 项已确认</p>}
+      {hidden > 0 && (
+        <p className="mt-1 text-xs text-muted-foreground">
+          另有 {hidden} 项已确认；这里只展示最近 {items.length} 项，超出的项没有逐条撤销入口。
+        </p>
+      )}
       {problem && <p role="alert" className="mt-1 text-xs text-destructive [overflow-wrap:anywhere]">{text(problem)}</p>}
     </details>
   );
 }
 
-function Section({ section, onChanged, onConflict }: {
-  section: AttentionSection; onChanged: () => Promise<void>; onConflict: (message: string) => void;
+/** What the bulk dialog freezes when it opens: a 15-second poll must not change what the operator confirms. */
+interface BulkAsk {
+  mode: "ack" | "reject";
+  count: number;
+  items: AttentionItem[];
+  more: number;
+}
+
+function Section({ section, onChanged }: {
+  section: AttentionSection; onChanged: () => Promise<void>;
 }) {
   const { kind, state, items } = section;
   const more = Math.max(0, section.count - items.length);
@@ -315,15 +331,20 @@ function Section({ section, onChanged, onConflict }: {
   const note = state === "ok" ? actionNote(kind) : null;
   const acknowledged = section.acknowledged ?? [];
   const acknowledgedTotal = ackCount(section);
-  const [ask, setAsk] = useState<null | "ack" | "reject">(null);
+  const [ask, setAsk] = useState<BulkAsk | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
-  async function sendBulk(mode: "ack" | "reject") {
+  function openBulk(mode: BulkAsk["mode"]) {
+    setProblem("");
+    setAsk({ mode, count: section.count, items, more });
+  }
+  async function sendBulk() {
+    if (!ask) return;
     setBusy(true); setProblem("");
-    const path = mode === "ack" ? "/api/v1/attention/ack" : "/api/v1/attention/intents_reject";
-    const body = mode === "ack"
-      ? { filter: { kinds: [kind] }, expect_count: section.count }
-      : { filter: { kinds: ["intents"] }, expect_count: section.count };
+    const path = ask.mode === "ack" ? "/api/v1/attention/ack" : "/api/v1/attention/intents_reject";
+    const body = ask.mode === "ack"
+      ? { filter: { kinds: [kind] }, expect_count: ask.count }
+      : { filter: { kinds: ["intents"] }, expect_count: ask.count };
     try {
       const result = await callV1(path, body);
       if (isPending(result)) {
@@ -331,12 +352,11 @@ function Section({ section, onChanged, onConflict }: {
         if (isPending(confirmed)) { setProblem("仍需要确认后才能继续。"); return; }
       }
       setAsk(null);
-      onConflict("");
       await onChanged();
     } catch (err) {
       if (isCountConflict(err)) {
-        setAsk(null);
-        onConflict("数目已经变了，已重新读取。");
+        // The snapshot stays: the list behind it is re-read, and the operator cancels and reopens to review.
+        setProblem("列表已经变了，请取消后重新核对。");
         await onChanged();
       } else setProblem(errorText(err));
     } finally { setBusy(false); }
@@ -354,10 +374,10 @@ function Section({ section, onChanged, onConflict }: {
           <div className="flex flex-wrap gap-2">
             {kind === "intents" && (
               <Button type="button" variant="outline" size="sm" disabled={busy}
-                onClick={() => { onConflict(""); setProblem(""); setAsk("reject"); }}>全部拒绝（{section.count}）</Button>
+                onClick={() => openBulk("reject")}>全部拒绝（{section.count}）</Button>
             )}
             <Button type="button" variant="outline" size="sm" disabled={busy}
-              onClick={() => { onConflict(""); setProblem(""); setAsk("ack"); }}>全部知道了（{section.count}）</Button>
+              onClick={() => openBulk("ack")}>全部知道了（{section.count}）</Button>
           </div>
         )}
       </div>
@@ -380,21 +400,21 @@ function Section({ section, onChanged, onConflict }: {
         </>
       )}
       {ask && (
-        <ConfirmDialog title={ask === "ack" ? `全部知道了（${section.count}）` : `全部拒绝（${section.count}）`}
+        <ConfirmDialog title={ask.mode === "ack" ? `全部知道了（${ask.count}）` : `全部拒绝（${ask.count}）`}
           onClose={() => { if (!busy) setAsk(null); }}>
           <p className="text-sm text-muted-foreground">
-            {ask === "ack" ? ACK_COPY : `${REJECT_COPY}${ACK_INTENT_COPY}`}
+            {ask.mode === "ack" ? ACK_COPY : `${REJECT_COPY}${ACK_INTENT_COPY}`}
           </p>
           <ul className="list-disc space-y-1 pl-5 text-sm">
-            {items.map((item) => <li key={item.key} className="[overflow-wrap:anywhere]">{text(item.title)}</li>)}
+            {ask.items.map((item) => <li key={item.key} className="[overflow-wrap:anywhere]">{text(item.title)}</li>)}
           </ul>
-          {more > 0 && (
-            <p className="text-xs text-muted-foreground">另有 {more} 项不在上面的标题里。发送时按 {section.count} 项核对数目。</p>
+          {ask.more > 0 && (
+            <p className="text-xs text-muted-foreground">另有 {ask.more} 项不在上面的标题里。发送时按 {ask.count} 项核对数目。</p>
           )}
           {problem && <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">{text(problem)}</p>}
           <div className="flex flex-wrap justify-end gap-2">
             <Button type="button" variant="outline" disabled={busy} onClick={() => setAsk(null)}>取消</Button>
-            <Button type="button" disabled={busy} onClick={() => void sendBulk(ask)}>{ask === "ack" ? "知道了" : "拒绝"}</Button>
+            <Button type="button" disabled={busy} onClick={() => void sendBulk()}>{ask.mode === "ack" ? "知道了" : "拒绝"}</Button>
           </div>
         </ConfirmDialog>
       )}
@@ -407,7 +427,6 @@ export function NeedsYouPage() {
   const [summary, setSummary] = useState<AttentionSummary | null>(null);
   const [error, setError] = useState("");
   const [off, setOff] = useState(false);
-  const [conflict, setConflict] = useState("");
   const latest = useRef(0);
 
   const read = useCallback(async (signal?: AbortSignal) => {
@@ -458,7 +477,6 @@ export function NeedsYouPage() {
         )}
       </div>
 
-      {conflict && <p role="status" className="text-sm text-muted-foreground">{conflict}</p>}
       {off && (
         <p role="status" className="text-sm text-muted-foreground">
           This summary is off. Set the system setting <code className="font-mono text-xs">attention.enabled</code> to
@@ -480,7 +498,7 @@ export function NeedsYouPage() {
       )}
 
       {shown.map((section) => (
-        <Section key={section.kind} section={section} onChanged={() => read()} onConflict={setConflict} />
+        <Section key={section.kind} section={section} onChanged={() => read()} />
       ))}
 
       {summary && (clear.length > 0 || unknown.length > 0) && (
