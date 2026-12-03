@@ -60,7 +60,10 @@ def _delivery(envelope: MessageEnvelope) -> str | None:
 
 def can_steer(agent: ManagerAgent) -> bool:
     """Whether a message sent with delivery=steer to this Manager may join its running turn right now."""
-    session = agent._session_now()
+    session_now = getattr(agent, "_session_now", None)
+    session = session_now() if session_now is not None else None
+    if session is None:
+        return False
     return (enabled(agent.agent_id) and Capability.MID_TURN_INPUT in session.claude_runtime.capabilities
             and isinstance(session.claude, MidTurnInput))
 
