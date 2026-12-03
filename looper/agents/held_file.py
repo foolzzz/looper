@@ -70,6 +70,19 @@ class HeldFile:
         with self._lock:
             self._close()
 
+    def close(self) -> None:
+        """Release the descriptor for good; a later read would simply open it again."""
+        self.drop()
+
+    def __del__(self) -> None:
+        # A throwaway owner must not pin a descriptor for the life of the process.
+        fd, self._fd = getattr(self, "_fd", None), None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
     def _close(self) -> None:
         fd, self._fd = self._fd, None
         if fd is not None:

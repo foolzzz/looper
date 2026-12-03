@@ -316,3 +316,68 @@ def test_held_file_reports_missing_and_refuses_what_is_not_a_small_regular_file(
     path.mkdir()
     with pytest.raises(Unusable):
         held.read()
+
+
+def _open_fds() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+def test_close_releases_the_descriptor_and_a_later_read_opens_again(tmp_path: Path) -> None:
+    path = tmp_path / "f"
+    path.write_bytes(b"abc")
+    held = HeldFile(path, limit=8)
+    before = _open_fds()
+    assert held.read() == b"abc"
+    assert _open_fds() == before + 1
+    held.close()
+    assert _open_fds() == before
+    assert held.read() == b"abc"
+    held.close()
+    assert _open_fds() == before
+
+
+def test_a_throwaway_held_file_does_not_pin_a_descriptor_once_dropped(tmp_path: Path) -> None:
+    path = tmp_path / "f"
+    path.write_bytes(b"abc")
+    before = _open_fds()
+    for _ in range(20):
+        assert HeldFile(path, limit=8).read() == b"abc"
+    assert _open_fds() == before
+
+
+def test_repeated_gateway_checks_without_an_installed_controller_do_not_grow_the_fd_count(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from looper.agents import self_check
+    from looper.db import system_settings
+
+    root = _root(tmp_path)
+    (root / STATE_FILE).write_text(json.dumps(_state(4242)))
+    os.chmod(root / STATE_FILE, 0o600)
+    monkeypatch.setattr(system_settings, "get_settings", AsyncMock(return_value={"gateway.enabled": "true"}))
+    monkeypatch.setattr(self_check, "_translated_profile_rows", AsyncMock(return_value=[]))
+    monkeypatch.setattr(control, "_control", None)
+
+    async def run() -> None:
+        await self_check.gateway_check(runtime_root=root)  # warm imports and caches
+        before = _open_fds()
+        for _ in range(200):
+            await self_check.gateway_check(runtime_root=root)
+        assert _open_fds() == before
+
+    asyncio.run(run())
+
+
+def test_a_held_read_refuses_a_runtime_root_that_became_group_writable(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    sessions = _sessions(root)
+    sid = sessions.create(operator_auth.LINK_SESSION)
+    assert sessions.valid(sid, operator_auth.LINK_SESSION)  # warm: the descriptor is held now
+    os.chmod(root, 0o770)
+    try:
+        assert not operator_auth._root_trusted(root)
+        assert not sessions.valid(sid, operator_auth.LINK_SESSION)
+    finally:
+        os.chmod(root, 0o700)
+    assert sessions.valid(sid, operator_auth.LINK_SESSION)
