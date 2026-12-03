@@ -2849,12 +2849,19 @@ Manager tools.
 
   The adapter can also build a tool-less launch (`Launch.no_tools`), always on
   that CLI path (the runner mode delegates it) and only for the pinned version.
-  Two roles select it: the advisor and its judge (`advice_check`). A DSH
-  profile is refused, where it is chosen and again where the run launches
-  (`RuntimeAdapter.roles`, checked by `check_roles`, `spawn` and the processor),
-  for every other tool-less role (the processor, the leads check, the outbound
-  check and the two memory roles); the roles it served before keep working,
-  the task Manager included. Only this launch replaces the system prompt
+  Five roles select it: the advisor and its judge (`advice_check`), the
+  outbound check and the two memory roles (`memory_draft`, `memory_retro`);
+  each runs as a spawned run through the one-shot CLI path and reads only its
+  final text reply. A runtime serves a role when its capabilities cover what
+  the role needs (`ROLE_CAPABILITIES`) and, when it declares
+  `RuntimeAdapter.result_shapes`, the role's `ROLE_RESULT_SHAPES` entry is among
+  them (`runtimes.serves_role`, checked by `check_roles`, `spawn` and the
+  processor). DSH declares every shape it served before and the spawned text
+  reply, not the extraction shape of the processor and the leads check: a DSH
+  profile is refused for those two, where it is chosen and again where the run
+  launches. The roles it served before keep working, the task Manager
+  included. The outbound check's verdict gates a message the same way on DSH as
+  elsewhere: a timeout, a crash, an empty or an unparseable reply blocks it. Only this launch replaces the system prompt
   (`replaces_prompt_without_tools`, read through `runtimes.can_replace_for`):
   Looper's text is then the whole system prompt and DSH adds no section. The
   provider's answer does not name the model that gave it, so a DSH run cannot

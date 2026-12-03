@@ -29,7 +29,7 @@ from ... import child_env
 from ..run_usage import Usage
 from . import (
     ApiProtocol, AuthKind, Capability, Launcher, Probe, PromptBlock, ProviderBinding, ResidentTransport, RunCost,
-    ReadOnly, RuntimeAdapter, RuntimeUnsupported, instructions, runtime_prompt_text,
+    ReadOnly, ResultShape, RuntimeAdapter, RuntimeUnsupported, instructions, runtime_prompt_text,
 )
 from .instructions import Delivery, InstructionFile
 from .per_turn import PerTurnSession
@@ -357,10 +357,11 @@ class DshRuntime(RuntimeAdapter):
     default_executable = "dsh"
     capabilities = frozenset({Capability.RUN, Capability.MCP, Capability.RESIDENT_SESSION, Capability.RESUME,
                               Capability.NO_TOOLS})
-    # The roles it serves: every one it served before its tool-less launch (the task Manager is named for
-    # ``check_roles``), then those opened one stage at a time. The other tool-less roles stay refused.
-    roles = frozenset({"manager", "task_manager", "planner", "worker", "explorer", "reviewer",
-                       "advisor", "advice_check"})
+    # What it serves: every shape it served before its tool-less launch, then the final text reply of a spawned
+    # tool-less run (the advisor, its judge, the outbound check and the memory roles). The processor's extraction
+    # stays refused.
+    result_shapes = frozenset({ResultShape.MANAGER_TURNS, ResultShape.TASK_MANAGER_TURNS, ResultShape.PLANNER_TURNS,
+                               ResultShape.WORK_RUN, ResultShape.REVIEW_RUN, ResultShape.REPLY_TEXT})
     protocols = frozenset({ApiProtocol.ANTHROPIC_MESSAGES})
     auth_kinds = frozenset({AuthKind.API_KEY})
     effort_levels = EFFORT_LEVELS
