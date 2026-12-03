@@ -39,7 +39,7 @@ describe("SaveWarningBanner", () => {
       <SaveWarningBanner warnings={[{ reason: "price_blocks_cap", use_ids: ["processor.run", "consult"] }]} />,
     ));
     expect(box.querySelector('[role="status"]')).not.toBeNull();
-    expect(box.textContent).toContain("price_blocks_cap");
+    expect(box.textContent).toContain("模型缺少完整价格");
     expect(box.textContent).toContain("processor.run");
     expect(box.textContent).toContain("consult");
     act(() => root2.unmount());

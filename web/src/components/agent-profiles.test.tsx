@@ -904,7 +904,7 @@ describe("Agent Profiles", () => {
     await act(async () => root.render(<AgentProfileForm profile={PROFILE} registry={REGISTRY} onDone={done} />));
     await submit();
     const banner = container.querySelector('[role="status"]')!;
-    expect(banner.textContent).toContain("price_blocks_cap");
+    expect(banner.textContent).toContain("模型缺少完整价格");
     expect(banner.textContent).toContain("processor.run");
     expect(banner.textContent).toContain("consult");
     expect(done).not.toHaveBeenCalled();
