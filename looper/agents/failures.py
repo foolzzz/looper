@@ -317,10 +317,13 @@ def codex(result: Mapping[str, Any] | None, evidence: Evidence) -> Failure | Non
     # Both channels here are Codex's error envelope: the failed result's errors[] and the stream's codex_error
     # system events. The recorder never puts tool output or the model's replies into either.
     texts = [str(error) for error in (result or {}).get("errors") or []] + evidence.codex_messages[::-1]
-    if any(_CODEX_TRANSPORT_TEXT.search(text) for text in texts):
-        return Failure(FailureCause.CONNECTION_FAILED)
+    # Typed codex_error_info was read above and wins. Here the envelope has no code, so text is the fallback; a limit,
+    # capacity, context or TLS message is classified first, so an envelope that carries one of those next to
+    # transport text never opens a network pause.
     if (cause := _text(_CODEX_TEXT, texts)) is not None:
         return Failure(cause, Signal.TEXT)
+    if any(_CODEX_TRANSPORT_TEXT.search(text) for text in texts):
+        return Failure(FailureCause.CONNECTION_FAILED)
     return None
 
 

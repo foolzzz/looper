@@ -145,3 +145,22 @@ def test_codex_transport_envelope_is_typed_while_other_text_rules_stay_text():
                 "errors": ["Selected model is at capacity"]}
     assert classify(ADAPTERS["codex"], capacity, Evidence()) == Failure(
         FailureCause.PROVIDER_OVERLOADED, Signal.TEXT)
+
+
+@pytest.mark.parametrize("limit,cause", [
+    ("exceeded retry limit, last status: 429", FailureCause.RATE_LIMIT),
+    ("Selected model is at capacity", FailureCause.PROVIDER_OVERLOADED),
+])
+def test_a_limit_message_next_to_transport_text_does_not_open_a_network_pause(limit, cause):
+    from looper.agents.failures import classify
+
+    result = {"type": "result", "subtype": "error_during_execution", "is_error": True,
+              "errors": ["stream disconnected before completion", limit]}
+    assert failures.network_unavailable(ADAPTERS["codex"], result, Evidence()) is False
+    assert classify(ADAPTERS["codex"], result, Evidence()) == Failure(cause, Signal.TEXT)
+    # The same pair split across the system event and the result envelope behaves the same.
+    evidence = Evidence()
+    evidence.observe({"type": "system", "subtype": "codex_error", "message": "error sending request"})
+    evidence.observe({"type": "system", "subtype": "codex_error", "message": limit})
+    generic = {"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["turn failed"]}
+    assert failures.network_unavailable(ADAPTERS["codex"], generic, evidence) is False
