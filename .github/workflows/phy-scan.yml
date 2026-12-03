@@ -15,11 +15,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        trial: [B]
+        trial: [C]
         total: [8]
         runner: [phy-looper]
-        workers: [6]
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        workers: [12]
+        shard: [1, 2, 3, 4]
     services:
       postgres:
         image: postgres:16
@@ -101,6 +101,7 @@ jobs:
             docker exec "$PG_ID" sh -c 'echo "pg cpu.max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo n/a) memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a)"'
             echo "loadavg=$(cut -d' ' -f1-3 /proc/loadavg)"
             echo "disks: $(awk '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+)$/ {printf "%s ", $3}' /proc/diskstats)"
+            echo "locale variable names: $(env | grep -o -E '^(LC_[A-Z]+|LANG|LANGUAGE)=' | tr -d '=' | tr '\n' ' ')"
           } 2>&1 | tee "$RUNNER_TEMP/node.txt"
           cat > "$RUNNER_TEMP/sample.sh" <<'EOF'
           cg=/sys/fs/cgroup
