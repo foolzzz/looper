@@ -416,7 +416,7 @@ def test_shard_hang_names_itself_and_is_interrupted_before_the_job_limit() -> No
     assert steps.index(record) < steps.index(next(s for s in steps if s.get("name") == "Run the tests"))
     limit = int(record["env"]["JOB_LIMIT_MINUTES"])
     margin = int(record["env"]["INTERRUPT_MARGIN_MINUTES"])
-    assert limit == job["timeout-minutes"]
+    assert limit == int(job["timeout-minutes"])
     assert 0 < margin < limit
     assert "TEST_INTERRUPT_AT" in record["run"]
     # A hang must stay red: nothing swallows the exit status.
