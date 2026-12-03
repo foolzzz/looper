@@ -243,8 +243,8 @@ def test_checker_accepts_a_read_only_pool_job(tmp_path) -> None:
 
 
 @pytest.mark.parametrize("mutation,needle", [
-    (lambda t: t.replace("steps: [{run: echo hi}]", "steps: [{run: echo '${{ secrets.TOKEN }}'}]"), "secrets"),
-    (lambda t: t.replace("steps: [{run: echo hi}]", "steps: [{run: echo '${{ github.token }}'}]"), "github.token"),
+    (lambda t: t.replace("steps: [{run: echo hi}]", "steps: [{run: \"echo '${{ secrets.TOKEN }}'\"}]"), "secrets"),
+    (lambda t: t.replace("steps: [{run: echo hi}]", "steps: [{run: \"echo '${{ github.token }}'\"}]"), "github.token"),
     (lambda t: t.replace("contents: read", "contents: write"), "permissions"),
     (lambda t: t.replace("contents: read", "contents: read\n  actions: read"), "permissions"),
     (lambda t: t.replace("permissions:\n  contents: read\n", ""), "permissions"),
@@ -258,7 +258,7 @@ def test_checker_rejects_what_would_hand_privileges_to_the_pool(tmp_path, mutati
 
 
 def test_checker_ignores_secrets_in_hosted_only_jobs(tmp_path) -> None:
-    text = SAFE + "  b:\n    runs-on: ubuntu-24.04\n    permissions: {contents: write}\n    steps: [{run: echo '${{ secrets.T }}'}]\n"
+    text = SAFE + "  b:\n    runs-on: ubuntu-24.04\n    permissions: {contents: write}\n    steps: [{run: \"echo '${{ secrets.T }}'\"}]\n"
     assert checker.violations(_write(tmp_path, "w.yml", text)) == []
 
 

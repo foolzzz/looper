@@ -425,9 +425,12 @@ def test_workflow_keeps_docs_only_required_jobs_successful() -> None:
     assert "web: ${{ steps.filter.outputs.web }}" in workflow
     for job in ("agent-system", "bridge-schema-pg18", "provenance", "dashboard"):
         body = re.split(r"\n  (?=\S)", workflow.split(f"  {job}:\n", 1)[1])[0]
-        assert "needs: changes" in body
         if job == "agent-system":
-            assert not re.search(r"^    if:", body, re.MULTILINE)
+            # It also waits for the runner picker, and still runs when the picker failed (all shards hosted).
+            assert "needs: [changes, route]" in body
+            assert "if: ${{ !cancelled() && needs.changes.result == 'success' }}" in body
+        else:
+            assert "needs: changes" in body
         steps = body.split("    steps:\n", 1)[1].split("      - ")[1:]
         assert steps
         assert all("if: needs.changes.outputs.docs_only != 'true'" in step
@@ -466,7 +469,7 @@ def test_workflow_docs_filter_uses_actual_changed_paths(
     tmp_path: Path, event: str, change: str, expected: str,
 ) -> None:
     workflow = (ROOT / ".github/workflows/python-tests.yml").read_text(encoding="utf-8")
-    changes = workflow.split("  changes:\n", 1)[1].split("\n  agent-system:", 1)[0]
+    changes = workflow.split("  changes:\n", 1)[1].split("\n  route:", 1)[0]
     script = textwrap.dedent(changes.split("        run: |\n", 1)[1])
 
     def git(*args: str) -> str:
@@ -511,9 +514,11 @@ def _workflow() -> dict:
 
 
 def test_workflow_runs_on_pull_requests_and_dispatch_only() -> None:
-    assert _workflow()["on"] == {
-        "pull_request": "", "workflow_dispatch": "",
-    }
+    on = _workflow()["on"]
+    assert set(on) == {"pull_request", "workflow_dispatch"}
+    assert on["pull_request"] == ""
+    # The only dispatch input chooses where the agent shards run (see test_phy_routing.py).
+    assert list(on["workflow_dispatch"]["inputs"]) == ["runner"]
 
 
 @pytest.mark.parametrize("event,ref,head,web,docs,canary,dashboard", [
