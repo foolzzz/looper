@@ -58,6 +58,8 @@ jobs:
           [[ "$REVIEW_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$REVIEW_REF" != *..* ]] || { echo "refused: ref is not a plain branch name"; exit 1; }
           [[ -n "$REVIEW_PYTEST_ARGS" && "$REVIEW_PYTEST_ARGS" =~ ^[][A-Za-z0-9_./:=,@\ -]+$ ]] || { echo "refused: pytest_args must be non-empty and use only plain characters"; exit 1; }
           [[ "$REVIEW_EXPECT" == pass || "$REVIEW_EXPECT" == fail ]] || { echo "refused: expect must be pass or fail"; exit 1; }
+          # expect=fail is for throwaway mutation branches only; it must never be recorded for a real branch.
+          [[ "$REVIEW_EXPECT" == pass || "$REVIEW_REF" == review/* ]] || { echo "refused: expect=fail is accepted only for branches under review/"; exit 1; }
           # The ref must be a branch of this repository (anonymous read; the repository is public).
           git ls-remote --exit-code --heads "https://github.com/${GITHUB_REPOSITORY}.git" "refs/heads/${REVIEW_REF}" > /dev/null \
             || { echo "refused: ${REVIEW_REF} is not a branch of this repository"; exit 1; }
@@ -88,6 +90,17 @@ jobs:
           git fetch --no-tags origin refs/tags/v2.13.165:refs/tags/v2.13.165
           test "$(git rev-parse v2.13.165^{commit})" = f2935092d44c4707d92d4b60c32a334a934d4db9
           git cat-file -e f2935092d44c4707d92d4b60c32a334a934d4db9:looper/db/schema.sql
+
+      - name: Record what was checked out
+        # Lets a reviewer match the verdict to a branch, a commit and the inputs of this exact run.
+        run: |
+          {
+            echo "### Review tests"
+            echo "- ref: \`${REVIEW_REF}\`"
+            echo "- commit: \`$(git rev-parse HEAD)\`"
+            echo "- pytest_args: \`${REVIEW_PYTEST_ARGS}\`"
+            echo "- expect: \`${REVIEW_EXPECT}\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/setup-python@v6
         with:

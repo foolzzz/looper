@@ -87,8 +87,29 @@ GOOD = {"REVIEW_REF": "codex/some-branch", "REVIEW_PYTEST_ARGS": "tests/test_a.p
 
 
 def test_validation_accepts_a_branch_and_a_plain_selection() -> None:
-    good = {**GOOD, "REVIEW_PYTEST_ARGS": "tests/test_a.py::test_b[case-1] -k name", "REVIEW_EXPECT": "fail"}
+    good = {**GOOD, "REVIEW_PYTEST_ARGS": "tests/test_a.py::test_b[case-1] -k name"}
     assert _validator(good).returncode == 0
+
+
+@pytest.mark.parametrize("ref", ["codex/some-branch", "main", "reviews/x", "xreview/1-m"])
+def test_expect_fail_is_refused_for_a_ref_outside_the_review_prefix(ref: str) -> None:
+    result = _validator({**GOOD, "REVIEW_REF": ref, "REVIEW_EXPECT": "fail"})
+    assert result.returncode != 0 and "only for branches under review/" in result.stdout
+
+
+def test_expect_fail_is_accepted_for_a_review_branch_and_pass_for_any_ref() -> None:
+    assert _validator({**GOOD, "REVIEW_REF": "review/2047-drop-check", "REVIEW_EXPECT": "fail"}).returncode == 0
+    assert _validator({**GOOD, "REVIEW_REF": "review/2047-drop-check", "REVIEW_EXPECT": "pass"}).returncode == 0
+    assert _validator({**GOOD, "REVIEW_REF": "main", "REVIEW_EXPECT": "pass"}).returncode == 0
+
+
+def test_the_run_summary_records_the_commit_and_the_inputs() -> None:
+    steps = _steps()
+    record = _step("Record what was checked out")
+    checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+    assert steps.index(checkout) < steps.index(record)
+    for needle in ("git rev-parse HEAD", "$REVIEW_REF", "$REVIEW_PYTEST_ARGS", "$REVIEW_EXPECT", "$GITHUB_STEP_SUMMARY"):
+        assert needle in record["run"] or "${" + needle[1:] + "}" in record["run"]
 
 
 @pytest.mark.parametrize("change", [
