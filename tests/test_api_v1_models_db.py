@@ -194,3 +194,30 @@ def test_parameterized_model_api_registration_and_background_update_roundtrip(tm
                 assert status == 400 and answer["error"]["code"] == "invalid", answer
             assert len(await db.list_models(provider_id="prov-test")) == 2
     run_with_models(run, monkeypatch)
+
+
+def test_declared_free_is_allowed_for_the_operator_and_typed_refused_for_a_client(tmp_path, monkeypatch):
+    async def run(pool):
+        async with _api(tmp_path, pool) as call:
+            # The operator's console token may declare a model self-hosted and free.
+            model = await _create(call, name="declared-free", declared_free=True)
+            assert model["declared_free"] is True
+            assert all(price["source"] == "declared_free" and price["effective"] == 0
+                       for price in model["prices"].values())
+            mid = model["model_id"]
+            status, answer = await call("models.update", {"model": mid, "declared_free": False})
+            assert status == 200 and answer["result"]["model"]["declared_free"] is False
+            # An API client cannot lift the spend cap: a typed refusal before anything is written.
+            status, answer = await call("models.create", {**CREATE, "name": "client-free",
+                                                           "declared_free": True}, client=True)
+            assert status == 400, answer
+            assert answer["error"]["code"] == "invalid"
+            assert answer["error"]["field"] == "declared_free"
+            assert answer["error"]["details"] == {"reason": "operator_only"}
+            status, answer = await call("models.update", {"model": mid, "declared_free": True}, client=True)
+            assert status == 400 and answer["error"]["details"] == {"reason": "operator_only"}, answer
+            # A client request that omits the flag is unaffected.
+            status, answer = await call("models.update", {"model": mid, "context_window": 256}, client=True)
+            assert status == 200 and answer["result"]["model"]["context_window"] == 256, answer
+            assert (await db.get_model(mid))["declared_free"] is False
+    run_with_models(run, monkeypatch)

@@ -1758,3 +1758,16 @@ def test_gateway_env_refuses_unavailable_alias_without_revealing_key(tmp_path, m
         assert captured.out == '' and message in captured.err
     finally:
         server.close()
+
+
+def test_render_names_a_typed_save_warning_and_its_uses(capsys):
+    answer = {"status": "ok", "result": {
+        "use_id": "processor.extraction", "status": "applied", "affected_subscriptions": 0,
+        "save_warnings": [{"reason": "price_blocks_cap",
+                           "use_ids": ["processor.extraction", "processor.intent_recognition"]}]}}
+    loopercli.render(answer)
+    out = capsys.readouterr().out
+    assert "warning: price_blocks_cap affects processor.extraction, processor.intent_recognition" in out
+    # JSON output keeps the typed envelope untouched for scripts.
+    loopercli.finish(0, answer, as_json=True)
+    assert json.loads(capsys.readouterr().out) == answer
