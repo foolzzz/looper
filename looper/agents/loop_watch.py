@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import sys
 import threading
 import time
 import traceback
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from os.path import basename
 from types import FrameType
 
 from .supervisor import cancel_tasks
@@ -25,15 +27,46 @@ class LoopSummary:
     process_stalls: int = 0
 
 
+# Bounds of the two thresholds. The count threshold cannot go below what the heartbeat can resolve.
+MIN_COUNT_SECONDS = 0.1
+MAX_STACK_SECONDS = 5.0  # the later stack samples are at 5 s and 15 s
+SUMMARY_SECONDS = 60.0
+_SUMMARY_TOP = 3  # innermost-frame categories named in one summary line
+_CATEGORY_WIDTH = 48
+
+
+@dataclass(frozen=True)
+class LoopWatchConfig:
+    """The event-loop watchdog's two thresholds, in seconds.
+
+    A block of at least ``count_seconds`` is counted (no stack) and reported in a summary line once a minute;
+    a block of at least ``stack_seconds`` also logs the loop thread's stack.
+    """
+
+    stack_seconds: float = 1.0
+    count_seconds: float = 0.25
+
+    def __post_init__(self) -> None:
+        for name, value in (("stack_seconds", self.stack_seconds), ("count_seconds", self.count_seconds)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"{name} must be a finite number of seconds")
+        if not MIN_COUNT_SECONDS <= self.count_seconds <= self.stack_seconds <= MAX_STACK_SECONDS:
+            raise ValueError(f"need {MIN_COUNT_SECONDS} <= count_seconds <= stack_seconds <= {MAX_STACK_SECONDS}")
+
+
 class LoopWatch:
     """A heartbeat task and a daemon observer; start and stop on the loop thread."""
 
     _INTERVAL = 0.25
-    _STACK_AT = (1.0, 5.0, 15.0)
 
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic,
+    def __init__(self, config: LoopWatchConfig = LoopWatchConfig(), *, clock: Callable[[], float] = time.monotonic,
                  frames: Callable[[], Mapping[int, FrameType]] = sys._current_frames,
-                 log: Callable[..., None] = logger.warning) -> None:
+                 log: Callable[..., None] = logger.warning, summary_seconds: float = SUMMARY_SECONDS) -> None:
+        self._config = config
+        self._stack_at = (config.stack_seconds, 5.0, 15.0)
+        # The heartbeat must wake several times within the count threshold to see a block that long.
+        self._beat_interval = min(self._INTERVAL, max(0.02, config.count_seconds / 5))
+        self._summary_seconds = summary_seconds
         self._clock, self._frames, self._log = clock, frames, log
         self._stalls: deque[tuple[float, float]] = deque(maxlen=128)
         self._stop = threading.Event()
@@ -47,13 +80,18 @@ class LoopWatch:
         self._stack_stage = 0
         self._last_frame: tuple[object, int] | None = None
         self._loop_stalls = self._loop_max_stall_ms = self._process_stalls = 0
+        # Blocks of at least ``count_seconds``, for the per-minute summary line.
+        self._blocks = self._blocks_max_ms = 0
+        self._block_categories: Counter[str] = Counter()
+        self._sample: tuple[float, str] | None = None  # (heartbeat time, innermost frame) of the block in progress
+        self._summary_at = 0.0
 
     def start(self) -> None:
         if self._thread is not None:
             raise RuntimeError("the event-loop watchdog has already started")
         loop = asyncio.get_running_loop()
         self._loop_thread_id = threading.get_ident()
-        self._beat = self._observed_beat = self._last_wake = self._clock()
+        self._beat = self._observed_beat = self._last_wake = self._summary_at = self._clock()
         self._task = loop.create_task(self._heartbeat(), name="looper-loop-heartbeat")
         self._thread = threading.Thread(target=self._watch, name="looper-loop-watch", daemon=True)
         self._thread.start()
@@ -67,12 +105,38 @@ class LoopWatch:
 
     async def _heartbeat(self) -> None:
         while True:
-            now = self._clock()
-            if now - self._beat > 1.0:
-                with self._lock:
-                    self._stalls.append((self._beat, now))
-            self._beat = now
-            await asyncio.sleep(self._INTERVAL)
+            self._beat_once()
+            await asyncio.sleep(self._beat_interval)
+
+    def _beat_once(self) -> None:
+        now = self._clock()
+        previous = self._beat
+        if now - previous > 1.0:
+            with self._lock:
+                self._stalls.append((previous, now))
+        self._beat = now
+        gap = now - previous
+        # A gap that overlaps a time the whole process was not scheduled is not a loop block.
+        if gap >= self._config.count_seconds and self._process_resumed <= previous:
+            sample = self._sample
+            category = sample[1] if sample is not None and sample[0] == previous else "unknown"
+            with self._lock:
+                self._blocks += 1
+                self._blocks_max_ms = max(self._blocks_max_ms, int(gap * 1000))
+                self._block_categories[category] += 1
+
+    def _flush_blocks(self, now: float) -> None:
+        """One bounded line for the blocks counted since the last one; nothing when there were none."""
+        with self._lock:
+            count, longest, categories = self._blocks, self._blocks_max_ms, self._block_categories
+            window = now - self._summary_at
+            self._blocks = self._blocks_max_ms = 0
+            self._block_categories = Counter()
+            self._summary_at = now
+        if not count:
+            return
+        top = ", ".join(f"{name[:_CATEGORY_WIDTH]}={n}" for name, n in categories.most_common(_SUMMARY_TOP))
+        self._log("loop blocks window=%ds count=%d max_ms=%d top=%s", round(window), count, longest, top)
 
     def _watch(self) -> None:
         while not self._stop.wait(self._INTERVAL):
@@ -80,6 +144,8 @@ class LoopWatch:
 
     def _check(self) -> None:
         now = self._clock()
+        if now - self._summary_at >= self._summary_seconds:
+            self._flush_blocks(now)
         oversleep = now - self._last_wake - self._INTERVAL
         self._last_wake = now
         beat = self._beat
@@ -106,14 +172,16 @@ class LoopWatch:
 
         began = max(beat, self._process_resumed)
         duration = now - began
-        if duration <= 1.0:
+        if duration >= self._config.count_seconds and (self._sample is None or self._sample[0] != beat):
+            self._sample = (beat, self._innermost_category())
+        if duration <= self._config.stack_seconds:
             return
         if self._stall_start is None:
             self._stall_start = began
             with self._lock:
                 self._loop_stalls += 1
         self._record_max(duration)
-        if self._stack_stage >= len(self._STACK_AT) or duration < self._STACK_AT[self._stack_stage]:
+        if self._stack_stage >= len(self._stack_at) or duration < self._stack_at[self._stack_stage]:
             return
         self._stack_stage += 1
         frame = self._frames().get(self._loop_thread_id)
@@ -127,6 +195,14 @@ class LoopWatch:
             self._log("event loop blocked for %.1f s so far; loop thread stack:\n%s", duration, stack)
         finally:
             del frame  # Do not retain a running thread's frames between samples.
+
+    def _innermost_category(self) -> str:
+        """``file.py:function`` of the loop thread's innermost frame: a cheap hint at what blocked it."""
+        frame = self._frames().get(self._loop_thread_id)
+        try:
+            return f"{basename(frame.f_code.co_filename)}:{frame.f_code.co_name}" if frame is not None else "unknown"
+        finally:
+            del frame
 
     def _clear_stall(self) -> None:
         self._stall_start = None

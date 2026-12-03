@@ -72,7 +72,7 @@ from .idle_checks import IdleCheckService, PostFn
 from .morning_brief import MorningBriefService
 from .metrics_alerts import MetricsAlertService
 from .http_server import AgentHTTPServer
-from .loop_watch import LoopWatch
+from .loop_watch import LoopWatch, LoopWatchConfig
 from .log_redaction import log_to_stderr
 from .scheduler import Scheduler
 from .message import MessageEnvelope, MessageType, TASK_ROUTER_ADDRESS, planner_address
@@ -778,7 +778,7 @@ async def _run_agent_system_owned(
     previous_lanes = lanes_settings.enabled()
     previous_routing = session_routing.routing_enabled()
     previous_max_resident = session_routing.max_resident()
-    loop_watch = LoopWatch()
+    loop_watch = LoopWatch(LoopWatchConfig(ops.loop_stack_seconds, ops.loop_count_seconds))
     loop_watch.start()  # Observe synchronous startup work before the first await.
     try:
         await _run_agent_system_watched(ops=ops, runtime_root=runtime_root, work_dir=work_dir,
