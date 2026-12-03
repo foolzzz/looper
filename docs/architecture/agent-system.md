@@ -2953,15 +2953,30 @@ Manager tools.
   budget cap cannot be checked before each model request here, so such a launch is refused before
   any process starts (`budget_cap_unsupported`); the request-count limit is counted by the guard
   plugin inside the process and refuses request N + 1 before it leaves, so the endpoint never
-  receives it (every model call counts, including the session's own helper calls). Until the admission gateway ships, a plugin can still read this
-  Profile's model API key, and so can the model's shell through the process table. The step's
+  receives it (every model call counts, including the session's own helper calls). The provider
+  key is not in the process: its model adapter points at a Looper loopback gateway (in the serve
+  process) and its key is a per-session token that Looper writes to an inherited pipe, which a
+  Looper-shipped plugin reads once into memory and closes (never an environment variable or a file).
+  The gateway forwards a request with the real key only while the session has a turn that Looper
+  opened and that is still running, the token is that session's own, the session's request limit
+  holds, and the request's path, model and tool list are the session's; any other request gets a
+  typed refusal with a status DSH does not retry (401, 402, 403, 404), and the session is revoked
+  before its process is ended. Token usage is metered per session from the response (kept as the
+  gateway's own counts; it is not yet booked into the run's usage record). Every admitted request
+  counts toward the request limit, a provider 429 or 5xx and DSH's retry after it included. Known limits:
+  admission is decided when a request starts, so one already forwarded when the session is revoked
+  is still answered and metered (ending the process cuts it);
+  the gateway constrains the model's requests, not the code of a plugin (which runs in the process
+  as the operator and can read the token from its own memory); the token only works against this
+  gateway, for that session, during a turn; a same-user process that can attach to the dsh process
+  can still read its memory. The step's
   output, usage and session id are recorded as on the runner path. A Worker whose Agent Profile pins plugins
   takes this path with a launch plan made when the run launches: the operator's switch is read then, every plugin
   is verified against the store (a changed byte, a missing or unselected version refuses the launch before any
   model process starts), the stored trees are referenced read-only from a fresh per-launch DSH home, the guard
   allowlist is extended by exactly the tools recorded at registration, and the launch manifest (plugin names,
   versions, fingerprints, config hashes, patch hash) is added to the step's run record. A refusal is a typed
-  step failure (`plugin_launch_refused`). Platform tools, per-request admission, steering, agent rooms and
+  step failure (`plugin_launch_refused`). Platform tools, steering, agent rooms and
   read-only runs are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
