@@ -31,6 +31,8 @@ export interface WorkTask {
   waiting_gates: number;
   needs_you: boolean;
   unseen: boolean;
+  /** First line of the open gate's question. Null when this row has no unanswered gate. */
+  gate_question?: string | null;
 }
 
 export interface WorkSchedule {
@@ -52,6 +54,10 @@ export interface WorkListResult {
   schedules?: WorkSchedule[];
   next_cursor: string | null;
   counts?: Record<string, number>;
+  /** Tasks that need a reply, across every page of this section. Absent on older responses. */
+  needs_you_total?: number;
+  /** Failing schedules, across every page. Absent on older responses. */
+  failing_total?: number;
 }
 
 export interface SelectCandidate {
@@ -75,8 +81,6 @@ export interface SelectResult {
 const LAST_PROJECT = "looper.work.last-project";
 const SCROLL_KEY = "looper.work.scroll";
 const SELECTION_KEY = "looper.work.selection";
-const COLLAPSED_KEY = "looper.work.collapsed-projects";
-const ENDED_OPEN_KEY = "looper.work.ended-open";
 const COL_LEFT = "looper.work.col-left";
 const COL_RIGHT = "looper.work.col-right";
 const RIGHT_COLLAPSED = "looper.work.right-collapsed";
@@ -214,14 +218,23 @@ function viewValue<T>(key: string, fallback: T): T {
   catch { return fallback; }
 }
 
+type ActivityNote = (taskId: string, seq: number) => void;
+const activityNotes = new Set<ActivityNote>();
+
+/** A live activity event for an open task. The work page marks it seen; nothing here reads on a timer. */
+export function noteWorkActivity(taskId: string, seq: number): void {
+  if (!taskId || !(seq > 0)) return;
+  activityNotes.forEach((note) => note(taskId, seq));
+}
+
+export function subscribeWorkActivity(note: ActivityNote): () => void {
+  activityNotes.add(note);
+  return () => { activityNotes.delete(note); };
+}
+
 export const workStorage = {
   pages: (key: string): number => Math.max(1, Number(viewValue(`pages.${key}`, 1)) || 1),
   setPages: (key: string, count: number) => writeStore(sessionStorage, `looper.work.pages.${key}`, String(count)),
-  expanded: (): string[] => {
-    const value = viewValue<unknown>("expanded", []);
-    return Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : [];
-  },
-  setExpanded: (ids: string[]) => writeStore(sessionStorage, "looper.work.expanded", JSON.stringify(ids)),
   filters: (): { project: string; status: string } => {
     const value = viewValue("filters", { project: "", status: "" });
     return { project: typeof value.project === "string" ? value.project : "", status: typeof value.status === "string" ? value.status : "" };
@@ -233,17 +246,6 @@ export const workStorage = {
   setScroll: (n: number) => writeStore(sessionStorage, SCROLL_KEY, String(n)),
   selection: () => readStore(sessionStorage, SELECTION_KEY),
   setSelection: (value: string) => writeStore(sessionStorage, SELECTION_KEY, value),
-  collapsed: (): string[] => {
-    try {
-      const value = JSON.parse(readStore(localStorage, COLLAPSED_KEY) ?? "[]") as unknown;
-      return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-    } catch {
-      return [];
-    }
-  },
-  setCollapsed: (ids: string[]) => writeStore(localStorage, COLLAPSED_KEY, JSON.stringify(ids)),
-  endedOpen: () => readStore(localStorage, ENDED_OPEN_KEY) === "true",
-  setEndedOpen: (open: boolean) => writeStore(localStorage, ENDED_OPEN_KEY, open ? "true" : "false"),
   colLeft: () => columnRem(readStore(localStorage, COL_LEFT), 20, 16, 28),
   setColLeft: (rem: number) => writeStore(localStorage, COL_LEFT, String(rem)),
   colRight: () => columnRem(readStore(localStorage, COL_RIGHT), 18, 16, 32),
@@ -350,18 +352,42 @@ export function workSelection(sub: string): { kind: "manager" } | { kind: "task"
   return match ? { kind: "task", taskId: decodeURIComponent(match[1]) } : { kind: "manager" };
 }
 
-export function groupByProject(tasks: WorkTask[]): { id: string; name: string; tasks: WorkTask[] }[] {
-  const groups: { id: string; name: string; tasks: WorkTask[] }[] = [];
-  for (const task of tasks) {
-    const id = task.project_id ?? "";
-    let group = groups.find((item) => item.id === id);
-    if (!group) {
-      group = { id, name: task.project_name || "无项目", tasks: [] };
-      groups.push(group);
-    }
-    group.tasks.push(task);
-  }
-  return groups;
+/** Open-list bucket. Ended rows stay in the ended section and are not passed here. */
+export function workAttention(task: WorkTask): "needs_you" | "active" | "waiting" {
+  if (task.needs_you || task.waiting_gates > 0 || task.status === "awaiting_budget") return "needs_you";
+  if (task.status === "waiting" || task.status === "pending") return "waiting";
+  return "active";
+}
+
+/** waiting + pending from the section counts, or null when this response did not give those keys. */
+export function waitingTotal(counts: Record<string, number> | null | undefined): number | null {
+  if (!counts || (!("waiting" in counts) && !("pending" in counts))) return null;
+  return (counts.waiting ?? 0) + (counts.pending ?? 0);
+}
+
+/** `total` is needs_you_total. Without it, a later page is not called a total. */
+export function needsYouHeading(total: number | null, loaded: number, paging: boolean): string {
+  if (typeof total === "number") return `等你回复 · 共 ${total}`;
+  return paging ? `等你回复 · 已加载 ${loaded}` : "等你回复";
+}
+
+export function waitingHeading(total: number | null, loaded: number, paging: boolean): string {
+  if (total !== null) return `等待中 · ${total}`;
+  return paging ? `等待中 · 已加载 ${loaded}` : `等待中 · ${loaded}`;
+}
+
+/**
+ * `failingTotal` is the schedules page's failing_total (every failing schedule, all pages).
+ * Without it, the loaded pages are not a total: count schedules that have failures, and say so.
+ */
+export function scheduleSummary(failingTotal: number | null, schedules: WorkSchedule[], paging: boolean): string {
+  const running = schedules.some((item) => item.running);
+  const run = running ? " · 有任务在跑" : "";
+  if (typeof failingTotal === "number") return `定时任务 · 失败共 ${failingTotal}${run}`;
+  const failing = schedules.filter((item) => item.consecutive_failures > 0).length;
+  if (failing > 0) return `定时任务 · 已加载失败 ${failing}${run}`;
+  if (paging) return `定时任务 · 已加载${run}`;
+  return `定时任务${run}`;
 }
 
 export function taskTitle(title: string | null | undefined, createdAt?: string, taskId?: string): string {
@@ -378,6 +404,12 @@ export function unavailableCopy(section: "open" | "ended" | "schedules"): string
 export interface WorkSection<T> {
   items: T[];
   next: string | null;
+  /** Status totals for the whole section. Null when this response did not include them. */
+  counts: Record<string, number> | null;
+  /** needs_you_total from the latest page of this section, or null when the response omitted it. */
+  needsYouTotal: number | null;
+  /** failing_total from the latest page of this section, or null when the response omitted it. */
+  failingTotal: number | null;
   error: string | null;
   missing: boolean;
   loading: boolean;
@@ -394,6 +426,9 @@ export function useWorkSection<T>(
 ): WorkSection<T> {
   const [items, setItems] = useState<T[]>([]);
   const [next, setNext] = useState<string | null>(null);
+  const [counts, setCounts] = useState<Record<string, number> | null>(null);
+  const [needsYouTotal, setNeedsYouTotal] = useState<number | null>(null);
+  const [failingTotal, setFailingTotal] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [missing, setMissing] = useState(false);
   const [loading, setLoading] = useState(active);
@@ -417,6 +452,8 @@ export function useWorkSection<T>(
     const request = async () => {
       const rows: T[] = [];
       let cursor: string | null = null;
+      let latestNeeds: number | null = null;
+      let latestFailing: number | null = null;
       const wanted = workStorage.pages(storageKey);
       pageCount.current = 0;
       do {
@@ -428,9 +465,17 @@ export function useWorkSection<T>(
         }, ctrl.signal);
         if (token !== seq.current) return;
         rows.push(...((section === "schedules" ? page.schedules : page.items) ?? []) as T[]);
+        // The latest page replaces both totals. A page that omits one leaves it null, so a
+        // previous response's "共 N" cannot outlive a response that did not give that total.
+        latestNeeds = typeof page.needs_you_total === "number" ? page.needs_you_total : null;
+        latestFailing = typeof page.failing_total === "number" ? page.failing_total : null;
+        if (page.counts) setCounts(page.counts);
         cursor = page.next_cursor;
         pageCount.current++;
       } while (cursor && pageCount.current < wanted);
+      if (token !== seq.current) return;
+      setNeedsYouTotal(latestNeeds);
+      setFailingTotal(latestFailing);
       setItems(rows);
       nextRef.current = cursor;
       setNext(cursor);
@@ -453,6 +498,12 @@ export function useWorkSection<T>(
     };
   }, [active, section, projectId, status, generation, storageKey]);
 
+  function rememberPageTotals(page: WorkListResult) {
+    if (page.counts) setCounts(page.counts);
+    if (typeof page.needs_you_total === "number") setNeedsYouTotal(page.needs_you_total);
+    if (typeof page.failing_total === "number") setFailingTotal(page.failing_total);
+  }
+
   const loadMore = useCallback(() => {
     if (!nextRef.current || loadingRef.current) return;
     const ctrl = new AbortController();
@@ -471,6 +522,7 @@ export function useWorkSection<T>(
       if (token !== seq.current) return;
       const rows = (section === "schedules" ? page.schedules : page.items) ?? [];
       setItems((prev) => [...prev, ...(rows as T[])]);
+      rememberPageTotals(page);
       workStorage.setPages(storageKey, ++pageCount.current);
       nextRef.current = page.next_cursor;
       setNext(page.next_cursor);
@@ -485,5 +537,5 @@ export function useWorkSection<T>(
   }, [section, projectId, status, storageKey]);
 
   const retry = useCallback(() => setGeneration((n) => n + 1), []);
-  return { items, next, error, missing, loading, ready, retry, loadMore };
+  return { items, next, counts, needsYouTotal, failingTotal, error, missing, loading, ready, retry, loadMore };
 }

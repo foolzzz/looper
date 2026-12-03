@@ -346,8 +346,9 @@ def test_schedules_failing_total_spans_pages(tmp_path, monkeypatch):
         await seed(pool, "manual")
         await pool.execute("INSERT INTO projects(id,name) VALUES ('q','q')")
         for sid, project, failure in (("s1", "p", 0), ("s2", "p", 3), ("s3", "p", 1), ("s4", "q", 2)):
-            await pool.execute("INSERT INTO schedules(id,name,project_id,cron,timezone,requirement,consecutive_failures) "
-                               "VALUES ($1,$1,$2,'* * * * *','UTC','scheduled',$3)", sid, project, failure)
+            await pool.execute(
+                "INSERT INTO schedules(id,name,project_id,cron,timezone,requirement,enabled,consecutive_failures) "
+                "VALUES ($1,$1,$2,'* * * * *','UTC','scheduled',true,$3)", sid, project, failure)
         async with v1_api(tmp_path, pool) as call:
             cursor, totals, seen = None, [], []
             while True:
@@ -372,9 +373,11 @@ def test_schedules_failing_total_is_the_schedules_page_count(tmp_path, monkeypat
         from looper.db import schedules
         await pool.execute("INSERT INTO projects(id,name) VALUES ('p','p'),('q','q')")
         kinds = {  # schedule id -> (project, extra columns)
-            "healthy": ("p", ""), "failures": ("p", ", consecutive_failures=2"),
-            "failures_alert": ("p", ", failures_alert_at=now()"), "stale": ("p", ", stale_alert_at=now()"),
-            "deadline": ("q", ", deadline_alert_at=now()"), "overlap": ("q", ", overlap_alert_at=now()"),
+            "healthy": ("p", ""), "failures": ("p", ", enabled=true, consecutive_failures=2"),
+            "failures_alert": ("p", ", enabled=true, failures_alert_at=now()"),
+            "stale": ("p", ", enabled=true, stale_alert_at=now()"),
+            "deadline": ("q", ", enabled=true, deadline_alert_at=now()"),
+            "overlap": ("q", ", enabled=true, overlap_alert_at=now()"),
             "unanswered": ("q", ", enabled=false, pause_reason='unanswered', paused_at=now()"),
             "paused_other": ("q", ", enabled=false, pause_reason='operator', paused_at=now()"),
         }
