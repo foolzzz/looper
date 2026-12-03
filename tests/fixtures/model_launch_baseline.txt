@@ -44,6 +44,7 @@ looper/agents/processor.py	run_facts	0	load_agent_settings	leads_check,processor
 looper/agents/processor.py	run	0	load_agent_settings	leads_check,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription
 looper/agents/processor.py	_run_once	0	load_agent_settings	leads_check,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription
 looper/agents/processor.py	_run_once	0	single_run.run_once	leads_check,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription
+looper/agents/processor_provider_notice.py	_provider	0	load_agent_settings	processor.subscription
 looper/agents/projects.py	_refuse_room_for_plugin_worker	0	load_agent_settings	worker
 looper/agents/spawn.py	run_child	0	single_run.run_once	advisor,advice_check,explorer,memory_draft,memory_retro,outbound_check
 looper/agents/spawn.py	spawn	0	model_call.call	advisor,advice_check,explorer,memory_draft,memory_retro,outbound_check
