@@ -273,6 +273,68 @@ describe("Knowledge vault settings", () => {
     expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("knowledge_vault/update"))).toBe(false);
   });
 
+  const MISSING_BOTS = [{ channel_id: "channel-lark", channel_type: "lark", name: "Example Lark" }];
+  const stubProfile = (profile: Record<string, unknown>) => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/profile_settings/get" || url === "/api/v1/profile_settings/update") {
+        return Response.json({ status: "ok", result: profile });
+      }
+      if (url === "/api/v1/knowledge_vault/get") return Response.json({ status: "ok", result: settings });
+      throw new Error(`Unexpected request: ${url}`);
+    });
+  };
+  const missingNotice = () => [...container.querySelectorAll('[role="alert"]')]
+    .find((node) => node.textContent?.includes("My ID"));
+
+  it("shows the missing-operator notice with a channel link while the profile is on", async () => {
+    stubProfile({ enabled: true, group_turns_isolated: true, group_isolation_reason: "profile_on",
+      missing_operator_ids: MISSING_BOTS });
+    await render();
+    const notice = missingNotice()!;
+    expect(notice.textContent).toContain("Example Lark");
+    expect(notice.textContent).toContain("受限共享会话");
+    expect(notice.querySelector('a[href="#settings/channels"]')).not.toBeNull();
+  });
+
+  it("shows no missing-operator notice when the profile is off or every bot has an id", async () => {
+    stubProfile({ enabled: false, group_turns_isolated: false, group_isolation_reason: null,
+      missing_operator_ids: MISSING_BOTS });
+    await render();
+    expect(missingNotice()).toBeUndefined();
+
+    stubProfile({ enabled: true, group_turns_isolated: true, group_isolation_reason: "profile_on",
+      missing_operator_ids: [] });
+    await render();
+    expect(missingNotice()).toBeUndefined();
+  });
+
+  it("renders the bots returned by the enable call until the switch goes off", async () => {
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/v1/profile_settings/get") {
+        return Response.json({ status: "ok", result: { enabled: false } });
+      }
+      if (url === "/api/v1/profile_settings/update") {
+        const body = JSON.parse(String(init?.body));
+        return Response.json({ status: "ok", result: body.enabled
+          ? { enabled: true, group_turns_isolated: true, group_isolation_reason: "profile_on",
+              missing_operator_ids: MISSING_BOTS }
+          : { enabled: false, group_turns_isolated: true, group_isolation_reason: "main_holds_profile" } });
+      }
+      if (url === "/api/v1/knowledge_vault/get") return Response.json({ status: "ok", result: settings });
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    await render();
+    expect(missingNotice()).toBeUndefined();
+    const toggle = container.querySelector<HTMLButtonElement>('[role="switch"][aria-label="管家常驻画像"]')!;
+    await act(async () => toggle.click());
+    expect(missingNotice()!.textContent).toContain("Example Lark");
+    await act(async () => toggle.click());
+    expect(missingNotice()).toBeUndefined();
+  });
+
   it("turns off the vault with only path=null and clears the form", async () => {
     settings = CONFIGURED;
     put = async () => Response.json({ status: "ok", result: EMPTY });
