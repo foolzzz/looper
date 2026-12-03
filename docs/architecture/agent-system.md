@@ -11575,8 +11575,8 @@ implementation supplies it and is retested.
   (`app_id_env` and `app_secret_env`, from before, are dropped from the row at
   startup, and from an imported file; a row without `profile` gets an empty
   one, so Settings shows the field). It receives with `lark-cli event
-  consume im.message.receive_v1 --as bot`, one flat JSON event per line. It
-  reads lines up to a cap of 4 MiB by default (an assumption: no official
+  consume im.message.receive_v1 --as bot`, one flat JSON event per line.
+  It reads lines up to a cap of 4 MiB by default (an assumption: no official
   figure was found; the channel's optional `max_event_bytes`, an integer from
   65536 to 67108864, changes it, and a value outside that range is ignored
   with one warning). A longer line is never buffered whole and never stops the
@@ -11587,7 +11587,7 @@ implementation supplies it and is retested.
   when the fetched message @-mentions the bot) gets one short reply per message
   id, and a `too_large` record (chat, time, message id and size, never the
   content) appears with the catch-up records in system status and the
-  attention list.
+  attention list. It
   handles direct messages (`chat_type` `p2p`) and, in a group chat (`group`),
   only a message that @-mentions the bot: one whose `mentions` hold the bot's
   own open_id (from the bot's info at startup; never a match on names).
