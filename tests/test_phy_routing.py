@@ -375,7 +375,7 @@ def test_pool_shards_get_the_tool_cache_path_their_python_needs() -> None:
 def test_only_pool_shards_put_the_database_on_tmpfs_with_its_settings_in_an_init_script() -> None:
     job = _workflow()["jobs"]["agent-system"]
     options = job["services"]["postgres"]["options"]
-    cap = "--tmpfs /var/lib/postgresql/data:size=6g"
+    cap = "--tmpfs /var/lib/postgresql/data:size=16g"
     # The tmpfs option is a matrix expression: only a pool shard gets it, with an explicit size cap.
     assert f"${{{{ matrix.runner == 'phy-looper' && '{cap}' || '' }}}}" in options
     assert options.count("tmpfs") == 1

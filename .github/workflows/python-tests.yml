@@ -124,7 +124,7 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-          ${{ matrix.runner == 'phy-looper' && '--tmpfs /var/lib/postgresql/data:size=6g' || '' }}
+          ${{ matrix.runner == 'phy-looper' && '--tmpfs /var/lib/postgresql/data:size=16g' || '' }}
     env:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       LOOPER_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.total }}
@@ -240,6 +240,15 @@ jobs:
           RUNNER_LABEL: ${{ matrix.runner }}
         run: echo "PYTEST_WORKERS=$(python scripts/ci/phy_route.py workers)" >> "$GITHUB_ENV"
 
+      - name: Sample the database's tmpfs use
+        if: needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper'
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
+        run: |
+          # A sample every 5 s until the database container is gone; the report step prints the maximum. An empty
+          # tracking id keeps the runner from killing the sampler when this step ends.
+          RUNNER_TRACKING_ID="" setsid nohup bash -c 'while docker exec "$PG_ID" true 2>/dev/null; do docker exec "$PG_ID" df -m /var/lib/postgresql/data 2>/dev/null | awk "NR==2{print \$3}" >> "$RUNNER_TEMP/tmpfs-used.log"; sleep 5; done' </dev/null >/dev/null 2>&1 &
+
       - name: Run the tests
         if: needs.changes.outputs.docs_only != 'true'
         # Let idle workers take queued slow cases instead of leaving one worker with a long tail.
@@ -255,6 +264,7 @@ jobs:
           echo "job cgroup: memory.max=$(read_cg memory.max) memory.peak=$(read_cg memory.peak) oom_kill=$(grep -h '^oom_kill ' /sys/fs/cgroup/memory.events 2>/dev/null | cut -d' ' -f2)"
           docker exec "$PG_ID" sh -c 'echo "database container cgroup: memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a) memory.peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) oom_kill=$(grep -h "^oom_kill " /sys/fs/cgroup/memory.events 2>/dev/null | cut -d" " -f2)"' || true
           docker exec "$PG_ID" df -m /var/lib/postgresql/data | awk 'NR==2{print "database tmpfs: size_mb=" $2 " used_mb=" $3}' || true
+          sort -n "$RUNNER_TEMP/tmpfs-used.log" 2>/dev/null | tail -1 | awk '{print "database tmpfs: peak used_mb=" $1}'
           echo "docker memory limit of the database container: $(docker inspect -f '{{.HostConfig.Memory}}' "$PG_ID") bytes (0 = none)"
           grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
 
