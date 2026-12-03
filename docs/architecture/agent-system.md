@@ -712,7 +712,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   permission mode at a launch or resume). A mismatch, an unanswered request, a launch that cannot be built or a
   machine that cannot run the sandbox refuses the turn: the process is killed, the message is not written, the reply
   names the failed check and a typed reason (`manager_shell_sandbox.RefusalReason`: `sandbox_unavailable`,
-  `launch_not_built`, `settings_mismatch`, `readback_unanswered`, `runtime_unsupported`, `work_dir_not_isolated`), the turn's record and the chat's status line start
+  `launch_not_built`, `settings_mismatch`, `readback_unanswered`, `runtime_unsupported`, `work_dir_not_isolated`, `vault_setting_unreadable`), the turn's record and the chat's status line start
   with `shell_sandbox/<reason>`, and the log has the detail. There is no unsandboxed fallback. A change takes effect from the next message; turns the CLI starts on its
   own between messages run in the process as it was started. Verified on macOS only, by the opt-in
   `tests/test_manager_shell_sandbox_probe.py`. The sandbox covers Bash and its children: file tools are held by the
@@ -2953,8 +2953,23 @@ Manager tools.
   budget cap cannot be checked before each model request here, so such a launch is refused before
   any process starts (`budget_cap_unsupported`); the request-count limit is counted by the guard
   plugin inside the process and refuses request N + 1 before it leaves, so the endpoint never
-  receives it (every model call counts, including the session's own helper calls). Until the admission gateway ships, a plugin can still read this
-  Profile's model API key, and so can the model's shell through the process table. The step's
+  receives it (every model call counts, including the session's own helper calls). The provider
+  key is not in the process: its model adapter points at a Looper loopback gateway (in the serve
+  process) and its key is a per-session token that Looper writes to an inherited pipe, which a
+  Looper-shipped plugin reads once into memory and closes (never an environment variable or a file).
+  The gateway forwards a request with the real key only while the session has a turn that Looper
+  opened and that is still running, the token is that session's own, the session's request limit
+  holds, and the request's path, model and tool list are the session's; any other request gets a
+  typed refusal with a status DSH does not retry (401, 402, 403, 404), and the session is revoked
+  before its process is ended. Token usage is metered per session from the response (kept as the
+  gateway's own counts; it is not yet booked into the run's usage record). Every admitted request
+  counts toward the request limit, a provider 429 or 5xx and DSH's retry after it included. Known limits:
+  admission is decided when a request starts, so one already forwarded when the session is revoked
+  is still answered and metered (ending the process cuts it);
+  the gateway constrains the model's requests, not the code of a plugin (which runs in the process
+  as the operator and can read the token from its own memory); the token only works against this
+  gateway, for that session, during a turn; a same-user process that can attach to the dsh process
+  can still read its memory. The step's
   output, usage and session id are recorded as on the runner path. A Worker whose Agent Profile pins plugins
   takes this path with a launch plan made when the run launches: the operator's switch is read then, every plugin
   is verified against the store (a changed byte, a missing or unselected version refuses the launch before any
@@ -2964,19 +2979,21 @@ Manager tools.
   step failure (`plugin_launch_refused`).
   The composition can also carry the role's
   platform tools: a Looper-shipped plugin (`looper-dsh-platform`, loaded from the package and fingerprinted
-  like the guard and shell plugins) registers the `looper_*` tools it is given and forwards each call to the
+  like the guard, shell and gateway plugins) registers the `looper_*` tools it is given and forwards each call to the
   serve's agent API with the run's own bearer token, DSH's call id (`X-Looper-Call`) and, when set, the turn
   (`X-Looper-Turn`). The serve still decides which tools the token may use, at which action level and with which
-  confirmation; the guard's allowlist is the role's tools plus exactly those names. The token is in neither the patch
-  file nor any process environment (the process table shows an environment to the model's shell): the host writes
-  it to a private file in the launch's control directory, passes only that file's path, and the plugin reads and
-  removes the file before any tool runs, so afterwards it exists only in the process's memory. The turn is a
-  launch-time constant, so a role that spans several turns must take it from Looper's channel per call before it
-  uses this plugin. The provider key is a separate matter: DSH reads it from the launch environment, so it stays
-  in the process table until the admission gateway ships (see above). A user plugin cannot register `looper_*`
-  tools. Answers are bounded to 100 KB as on the runner path. The Worker adapter does not hand it platform tools yet: a run that has a token also keeps a
-  session, which this path refuses. Per-request admission, steering, agent rooms and read-only runs are not on this
-  path yet.
+  confirmation; the guard's allowlist is the role's tools plus exactly those names, and those names are part of the
+  composition's tool list, so the launch's gateway grant (which admits exactly that list) lets a `looper_*` call
+  through while any name the launch did not declare is refused. Two different tokens are involved: the run's
+  platform token authenticates the platform calls to the serve's agent API, the gateway token authenticates the model
+  requests to the gateway. Neither is in the patch file or in a process environment (the process table shows an
+  environment to the model's shell): the platform token waits in a private file in the launch's control directory
+  whose path is the only thing passed, and the plugin reads and removes the file before any tool runs; the gateway
+  token arrives over an inherited descriptor as described above. The turn is a launch-time constant, so a role that
+  spans several turns must take it from Looper's channel per call before it uses this plugin. A user plugin cannot
+  register `looper_*` tools. Answers are bounded to 100 KB as on the runner path. The Worker adapter does not hand
+  the plugin platform tools yet: a run that has a token also keeps a session, which this path refuses. Per-request
+  steering, agent rooms and read-only runs are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
   `cost` is the largest measured RSS of a running session's process tree, or the
@@ -4281,6 +4298,18 @@ The tools are Looper's MCP tools, the same on every runtime.
     the root, so they read the same as on the `files` backend. A root deeper
     than one folder fetches 30 hits and keeps those inside, so a rare match
     can be missed;
+  - `obs_srv_admin_url` (optional; same checks as `obs_srv_url`): the server's
+    admin address. Looper never calls it; the Manager's shell sandbox denies it
+    like `obs_srv_url`. When it is empty, only `obs_srv_url` is denied: the admin
+    port is not guessed. A save that leaves the field out keeps the stored
+    address (like the token); naming it as null or empty clears it.
+
+  With the obs-srv backend the Manager's shell sandbox also denies the vault
+  client's key directory, the configured token file for reading (real path and
+  as written), and the homes of the other agent CLIs that can hold an inline
+  key in an MCP configuration. The addresses and the token file come from the
+  raw stored setting; when it cannot be read the turn is refused with
+  `vault_setting_unreadable` and no shell starts.
 
   To get a key: `obs-cli admin key add --user looper --name looper --vault
   default` prints the token once; paste it into the dashboard's token field.

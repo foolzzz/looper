@@ -424,3 +424,71 @@ def test_the_models_shell_cannot_read_the_platform_token_from_any_ancestor(tmp_p
     assert TOKEN not in seen
     assert sdk.PLATFORM_TOKEN_FILE_ENV in seen  # only the path of the (already removed) file is visible
     assert not (tmp_path / "token-file").exists()
+
+
+# --- with the admission gateway ------------------------------------------------------------------------------------
+
+
+def _gateway_launch(tmp_path):
+    """A launch with platform tools through the gateway path: no provider key, a platform token file."""
+    return _compose(tmp_path, platform=_platform(), binding={}, gateway=True)
+
+
+def _post_tools(grant, *names):
+    import httpx
+    body = {"model": "deepseek-flash", "messages": [], "tools": [{"name": name} for name in names]}
+    with httpx.Client(timeout=10, trust_env=False) as client:
+        return client.post(grant.base_url + "/v1/messages", content=json.dumps(body),
+                           headers={"x-api-key": grant.token})
+
+
+def test_a_gateway_launch_carries_the_platform_tools_in_its_declared_tool_list(tmp_path):
+    composition = _gateway_launch(tmp_path)
+    assert composition.gateway is True
+    assert composition.tools == (*sdk.MODEL_VISIBLE_TOOLS["worker"], "looper_room_inbox", "looper_room_post")
+    inserts = _inserts(composition.patch)
+    assert {"looper-dsh-gateway", "looper-dsh-platform", "looper-dsh-guard"} <= set(inserts)
+    guard = inserts["looper-dsh-guard"]["config"]["allow"]
+    assert {"looper_room_post", "looper_room_inbox"} <= set(guard)
+    # Two different secrets: the gateway token is not in the environment (its pipe is the manager's), the platform
+    # token waits in the private file; the provider key is in neither.
+    assert TOKEN not in "\0".join(composition.env.values()) and sdk.KEY_ENV not in composition.env
+    assert composition.layout.token_file.read_text() == TOKEN
+
+
+def test_the_gateway_grant_built_from_the_composition_admits_a_platform_call_and_refuses_an_undeclared_name(tmp_path):
+    from looper.agents.runtimes.dsh_sdk.gateway import SdkGateway
+    from tests.dsh_installed_stand_in import MessagesServer
+    composition = _gateway_launch(tmp_path)
+    gateway = SdkGateway()
+    try:
+        with MessagesServer([["a"], ["b"]]) as upstream:
+            grant = gateway.register("s1", upstream=upstream.url, api_key="synthetic-provider-key",
+                                     model="deepseek-flash", tools=sdk.MODEL_VISIBLE_TOOLS["worker"],
+                                     turn_open=lambda: True)
+            # As the Worker adapter does once the launch is composed.
+            grant.tools = frozenset(composition.tools)
+            admitted = _post_tools(grant, "read", "looper_room_post")
+            refused = _post_tools(grant, "looper_schedule_create")
+    finally:
+        gateway.close()
+    assert admitted.status_code == 200
+    assert refused.status_code == 403 and refused.json()["error"]["reason"] == "tool"
+    assert len(upstream.requests) == 1
+
+
+def test_without_the_composition_tools_the_gateway_refuses_a_platform_call(tmp_path):
+    # The grant a launch gets before its composition is applied admits only the fixed tools: the integration point is
+    # exactly the assignment of the composition's tool list.
+    from looper.agents.runtimes.dsh_sdk.gateway import SdkGateway
+    from tests.dsh_installed_stand_in import MessagesServer
+    gateway = SdkGateway()
+    try:
+        with MessagesServer([["a"]]) as upstream:
+            grant = gateway.register("s1", upstream=upstream.url, api_key="synthetic-provider-key",
+                                     model="deepseek-flash", tools=sdk.MODEL_VISIBLE_TOOLS["worker"],
+                                     turn_open=lambda: True)
+            refused = _post_tools(grant, "looper_room_post")
+    finally:
+        gateway.close()
+    assert refused.status_code == 403 and refused.json()["error"]["reason"] == "tool"
