@@ -2943,8 +2943,16 @@ Manager tools.
   plugin inside the process and refuses request N + 1 before it leaves, so the endpoint never
   receives it (every model call counts, including the session's own helper calls). Until the admission gateway ships, a plugin can still read this
   Profile's model API key, and so can the model's shell through the process table. The step's
-  output, usage and session id are recorded as on the runner path. Platform tools, per-request admission,
-  steering, agent rooms, read-only runs and Agent Profile plugins are not on this path yet.
+  output, usage and session id are recorded as on the runner path. The composition can carry the role's
+  platform tools: a Looper-shipped plugin (`looper-dsh-platform`, loaded from the package and fingerprinted
+  like the guard and shell plugins) registers the `looper_*` tools it is given and forwards each call to the
+  serve's agent API with the run's own bearer token, DSH's call id (`X-Looper-Call`) and, when set, the turn
+  (`X-Looper-Turn`). The serve still decides which tools the token may use, at which action level and with which
+  confirmation; the guard's allowlist is the role's tools plus exactly those names. The token is in the process
+  environment under a `DSH_` name (never in the patch file, never in the model's shell); answers are bounded to
+  100 KB as on the runner path. The Worker adapter does not hand it tools yet: a run that has a token also keeps a
+  session, which this path refuses. Per-request admission, steering, agent rooms, read-only runs and Agent Profile
+  plugins are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
   `cost` is the largest measured RSS of a running session's process tree, or the
