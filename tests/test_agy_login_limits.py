@@ -20,7 +20,7 @@ from looper.agents.agent_settings import AgentType
 from looper.agents.failures import Failure, FailureCause, Signal
 from looper.agents.knowledge import AgentKnowledge
 from looper.agents.runtimes import agy_login, agy_usage
-from looper.agents.runtimes.base import RuntimeUnsupported
+from looper.agents.runtimes import RuntimeUnsupported
 from looper.agents.runtimes.agy import (
     AgyRuntime, WorkspaceHooksRefused, workspace_hooks_refusal,
 )
