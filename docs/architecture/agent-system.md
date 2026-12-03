@@ -2825,8 +2825,8 @@ Manager tools.
   (`loopercli dsh-plugins register`, operator-only, confirmed with the file list and fingerprint; see
   [the RFC](rfcs/dsh-runtime-v0.zh-CN.md), section 10). An Agent Profile may pin registered plugins in
   `engine_options.dsh_plugins` (experimental, off until an operator turns on the `dsh.plugins.enabled` switch; see
-  section 11 of the RFC). Only a Worker may run such a profile, and the DSH `sdk` entry that loads them is not yet
-  launchable, so a launch with plugins fails closed. The DSH effort accepts `off`, `low`, `high` and `max`; empty stays `high`.
+  section 11 of the RFC). Only a Worker may run such a profile, and only on the experimental DSH `sdk` Worker path
+  (`[runtimes] dsh = "sdk"` with `dsh_sdk_worker = "on"`); everywhere else a launch with plugins fails closed. The DSH effort accepts `off`, `low`, `high` and `max`; empty stays `high`.
   Any saved model of the provider is accepted and its id is sent unchanged,
   so a gateway's own model ids work; only the catalog aliases
   `deepseek-flash[1m]` and `deepseek-v4-pro[1m]` lose their `[1m]` suffix on
@@ -2955,8 +2955,14 @@ Manager tools.
   plugin inside the process and refuses request N + 1 before it leaves, so the endpoint never
   receives it (every model call counts, including the session's own helper calls). Until the admission gateway ships, a plugin can still read this
   Profile's model API key, and so can the model's shell through the process table. The step's
-  output, usage and session id are recorded as on the runner path. Platform tools, per-request admission,
-  steering, agent rooms, read-only runs and Agent Profile plugins are not on this path yet.
+  output, usage and session id are recorded as on the runner path. A Worker whose Agent Profile pins plugins
+  takes this path with a launch plan made when the run launches: the operator's switch is read then, every plugin
+  is verified against the store (a changed byte, a missing or unselected version refuses the launch before any
+  model process starts), the stored trees are referenced read-only from a fresh per-launch DSH home, the guard
+  allowlist is extended by exactly the tools recorded at registration, and the launch manifest (plugin names,
+  versions, fingerprints, config hashes, patch hash) is added to the step's run record. A refusal is a typed
+  step failure (`plugin_launch_refused`). Platform tools, per-request admission, steering, agent rooms and
+  read-only runs are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
   `cost` is the largest measured RSS of a running session's process tree, or the
@@ -3093,13 +3099,37 @@ Manager tools.
   --disable-auto-update --model <model>` with the prompt written to stdin,
   then stdin closed; there is no positional prompt or effort setting.
 
-  Cursor runs keep the operator's `HOME` and Cursor login. The operator's
-  personal Cursor and Claude Code configuration (hooks, MCP servers, skills,
-  rules and plugins) applies to these runs and cannot be turned off. This
-  differs from Claude Code's `--setting-sources project` and the homes of
-  Looper's own used by Codex and Grok. `loads_operator_config` is true for
-  this runtime; each run records `personal_config: ["cursor", "claude-code"]`.
-  The prompt view identifies this operator configuration as not shown.
+  On macOS a Cursor run gets a private `HOME` (`<run>/home`, a TTADK run's
+  own `<run>/home-ttadk`, so a run directory shared by both never mixes their
+  links) that links only
+  the login keychain (`Library/Keychains`; through TTADK also
+  `.ttadk/auth.json` and `.ttadk/setting.json`). Measured with Cursor CLI
+  2026.12.02: the login is looked up in `HOME`'s login keychain, an empty
+  `HOME` is signed out, and the CLI has no flag or variable that leaves
+  `~/.cursor/mcp.json` out. So the operator's own Cursor and Claude Code
+  configuration (MCP servers, rules, skills, hooks, plugins) is not loaded,
+  and neither is the vault's server. What this gives up compared with the
+  earlier layout: the operator's personal rules, skills, hooks and plugins no
+  longer apply to Cursor runs. `loads_operator_config` is false, each run
+  records `personal_config: []`, and the prompt view has no operator
+  configuration block. Elsewhere (the keychain layout is not verified) a run
+  keeps the operator's `HOME`, `loads_operator_config` is true, the record is
+  `personal_config: ["cursor", "claude-code"]`, and a launch refuses
+  (`RuntimeUnsupported`) while `~/.cursor/mcp.json` configures any server.
+  The login probe (Agent Profiles, Needs-you `logins`) asks with the same
+  private `HOME`. Where the refusal applies, the runtime's probe returns it as
+  its error (the runtime list shows Cursor Agent unavailable) and the
+  `cursor_login` check fails with it (a Needs-you `logins` item) while an
+  Agent Profile uses Cursor, so the operator sees it without starting a task.
+  The private `HOME` is also what Cursor gives the processes it starts. Looper
+  puts the operator's `HOME` back into the environment of every stdio MCP
+  server it passes (unless the server sets `HOME` itself). Measured with the
+  real CLI: the agent's shell commands run with the private `HOME` and the CLI
+  has no flag or variable that changes that, so on macOS tools that read
+  `~/.gitconfig`, `~/.ssh` or a `gh` login see an empty home in a Cursor run;
+  the runtime notes tell the agent so. After a TTADK run its `auth.json` link
+  is inspected (`linked_login.inspect_homes`): a copy in its place is removed,
+  the link put back and the run records a note.
 
   Looper writes its own state in
   `<runtime_root>/.local/cursor-agent/runs/<sha256>/`, named by the instructions
@@ -4215,10 +4245,33 @@ The tools are Looper's MCP tools, the same on every runtime.
     `vault_required` (a key bound to several vaults and none named), the tool
     error lists the candidate vaults and names `obs_srv_vault` as the setting
     to fill;
+  - `obs_srv_root` (required unless `obs_srv_scope` is `whole_vault`; a vault-relative folder such as `codex-mem`, no
+    leading `/`, no `..`, no parts starting with `.`, no encoded dots or
+    separators, no control or Unicode-folded separator characters). It is the
+    backend's root, the counterpart of the `files` backend's `path`: nothing
+    outside it is searched, read or written. Saving with neither a root nor
+    `obs_srv_scope: "whole_vault"` is refused. Reading the whole vault is an
+    explicit choice (`obs_srv_scope: "whole_vault"`, no root), whose
+    confirmation says Looper will be able to read the whole vault, including
+    personal areas; the settings page and every read-back show the scope
+    (`obs_srv_scope`: `root`, `whole_vault`, or null for not configured). A
+    stored obs-srv row with neither is "scope not configured": every consumer
+    (vault tools, the Manager's reads, the memory MCP and the SessionStart
+    hook) refuses to use it and none treats it as the whole vault. With a root set, `search` asks obs-srv for the root's
+    top-level folder (its space) and drops any hit that is not strictly
+    inside the root; `read` and `write` send `<root>/<path>`, and a read whose
+    answer resolves to a note outside the root (obs-srv resolves bare names
+    across the vault) is refused `forbidden` without its content; a path that
+    would leave the root is refused before any request. Every path the model
+    sees, and `profile_source`, `rules_file` and `writable`, are relative to
+    the root, so they read the same as on the `files` backend. A root deeper
+    than one folder fetches 30 hits and keeps those inside, so a rare match
+    can be missed;
   - `obs_srv_admin_url` (optional; same checks as `obs_srv_url`): the server's
     admin address. Looper never calls it; the Manager's shell sandbox denies it
     like `obs_srv_url`. When it is empty, only `obs_srv_url` is denied: the admin
-    port is not guessed.
+    port is not guessed. A save that leaves the field out keeps the stored
+    address (like the token); naming it as null or empty clears it.
 
   With the obs-srv backend the Manager's shell sandbox also denies the vault
   client's key directory, the configured token file for reading (real path and
@@ -4232,7 +4285,19 @@ The tools are Looper's MCP tools, the same on every runtime.
 
   `path` and `worktree_root` are not accepted; `writable`, `rules_file`,
   `manager_read` and `profile_source` keep their meaning, and `writable` is
-  Looper's own policy on top of obs-srv's spaces. Search maps to `/v1/search` (same `limit` 1 to 30; `words` is obs-srv's
+  Looper's own policy on top of obs-srv's spaces. Saving the settings makes
+  one probe: obs-srv must answer, accept the token and, when a root is set,
+  list it as a folder; otherwise the save is refused (400, nothing stored, no
+  fallback to the `files` backend), and a settings update that does not name
+  `obs_srv_root` and `obs_srv_scope` keeps the stored scope (clearing the root
+  needs `obs_srv_scope: "whole_vault"` with it). Like the token, the whole obs-srv
+  connection (address, vault, token file, root, scope) is operator-only: a conversation (the Manager's settings tool, any
+  client-app call) can only keep what is stored. It cannot switch the vault backend to or from obs-srv, change or
+  clear any of those fields, or clear or replace the vault while obs-srv is stored; all of that is refused (FORBIDDEN).
+  Only the console or the operator token changes it (the save-time probe still runs). Changes that stay on the
+  files backend are as before. With a root set, a
+  read error returns only the status and error code (the server's text can name an outside note), and with
+  `obs_srv_vault` set, hits from other vaults are dropped. Search maps to `/v1/search` (same `limit` 1 to 30; `words` is obs-srv's
   matched terms, `matches` its total, `truncated` when there are more), read to
   `/v1/read` (first 64 KiB, `sha256` of the whole file as obs-srv reports it) and
   write to one `/v1/apply` `write` op (`expected_sha256` null is obs-srv's
@@ -4251,7 +4316,8 @@ The tools are Looper's MCP tools, the same on every runtime.
   The dashboard form (Settings, Knowledge vault) has a Backend choice: Local
   folder, or obs-srv server with URL, a password-type token field (shows only
   whether one is configured; typing a new one replaces it), token file and
-  vault.
+  vault. The root is set through the API or the Manager's settings action (the
+  form keeps the stored one when it saves).
 - **Who gets the tools.** A task's Planner, Workers and Reviewers, when the
   task's project has `vault` on and the setting holds. The default Manager gets
   `looper_vault_search` and `looper_vault_read`, never a write, when the
@@ -4327,6 +4393,33 @@ The tools are Looper's MCP tools, the same on every runtime.
   the vault on; an agent with a shell can still edit the vault's files
   directly (the tools are the supported way, not an enforced boundary); Looper
   gives no isolation between processes of the same user.
+- **No user-level MCP server in a launch.** An operator may have configured
+  each local agent CLI with an MCP server of the vault service, under that
+  CLI's own key. An agent Looper launches must not load it: its writes would
+  skip Looper's write proposal and be recorded under the CLI's own identity.
+  Every runtime therefore starts without the operator's user-level MCP
+  configuration, and keeps only the servers Looper installs for the run (its
+  own and the catalog's). The mechanism per runtime
+  (`tests/test_agent_user_mcp_isolation.py` holds the contract):
+
+  | Runtime | How user-level MCP stays out |
+  |---|---|
+  | Claude Code (every role and access level) | `--strict-mcp-config` with only Looper's `--mcp-config`, and `--setting-sources` is `project` or empty. The one exception is a task Manager's direct session, which loads a user-scope server by a name the operator allows for it (`tasks.conversations.manager_mcp`) |
+  | Codex, Coco | a generated `CODEX_HOME` / `TRAE_HOME` that holds only Looper's config |
+  | Grok | a generated `GROK_HOME` and `HOME`, and the scans of Claude Code's and Cursor's MCP directories off |
+  | OMP | a generated `HOME` |
+  | pi | `--no-mcp --no-extensions` and a generated `HOME` |
+  | DSH | a generated `HOME`, `DSH_HOME` and configuration bundle |
+  | Cursor Agent | no flag or variable leaves `~/.cursor/mcp.json` out for one run, so on macOS a run's `HOME` is a private directory that links only the login keychain (through TTADK also its two sign-in files); the login still works and `mcp list` shows no operator server. On other systems the keychain layout is not verified: the run keeps the operator's `HOME` and a launch is refused with a typed error naming the file, the reason and the remedy while that file configures any server |
+  | ACP reviewer | the separate minimal config directory the write policy checked, as `HOME` and `GROK_HOME`; Looper injects no server |
+  | API | no CLI: the loop runs inside `looper serve` |
+
+  No launch carries an `OBS_*` variable: `child_env.inherited()` is an
+  allowlist, and every adapter's `environment` is wrapped
+  (`RuntimeAdapter.__init_subclass__`) to drop the vault's variables that the
+  Agent settings or a provider's own variables set. This keeps an agent from
+  inheriting a configured client; it is not a sandbox, since an agent with a
+  shell can still run a vault client with a key it finds on disk.
 
 ### Memory candidates: what Looper may write to the vault once confirmed
 
@@ -10736,8 +10829,10 @@ notify a channel, or call the task-end listener. A task the background is workin
 | `/api/v1/resident_limits/{get,update}` | POST | `resident_limits.{get,update}` |
 | `/api/v1/clients/{list,create,revoke}` | POST | `clients.{list,create,revoke}` |
 | `/api/v1/roles/{list,get,update,reset_prompt}` | POST | `roles.{list,get,update,reset_prompt}` |
-| `/api/v1/agent_settings/{get,update_system,update_role}` | POST | `agent_settings.{get,update_system,update_role}` |
+| `/api/v1/agent_settings/{get,update_system,update_role}` | POST | `agent_settings.{get,update_system,update_role}`. `update_system` refuses a shared default that a use inheriting it could not run (the processor's four uses, while the processor has no role-layer profile), answering `invalid` with `details.reason` `default_cannot_run_uses` and `details.affected_uses`; before this it saved and the processor's launch failed. |
 | `/api/v1/model_uses/list` | POST | `model_uses.list`. `problem` is null only when the evaluated checks pass: profile compatibility, whether an API-key provider has a stored key (the value is not read), and the unrecorded-run and price checks the launch itself calls, including explorer. Null does not mean a launch will succeed. Not evaluated: whether the runtime is signed in, whether the runtime is available on this machine, whether the role is turned off, and whether the runtime accepts consult. |
+| `/api/v1/model_uses/set` | POST | `model_uses.set`. Sets the global (role-layer) Agent Profile of one use through `agent_settings.update_role`, the same write Settings → Roles makes. Refusals are typed in `details.reason`: `unknown_use`, `follows_other_use` (manager.background, manager.handoff, consult and gate have no setting of their own), `unknown_profile`, `incompatible_profile` (with `details.reasons`). The processor's four uses share one role layer, so a profile has to run all four. `outbound_check` needs the operator. A change that would make confirmed subscriptions stale (processor, and the leads check for extractions that check items) answers `needs_acknowledgement` with `affected_subscriptions` and writes nothing until `acknowledge_invalidation` is true. `task_manager` takes Claude Code profiles only. Runs already started keep the profile they started with. |
+| `/api/v1/model_uses/clear` | POST | `model_uses.clear`. Removes the use's role-layer choice, with the same refusals, operator requirement and acknowledgement as `model_uses.set`. A use with no built-in profile (`memory_retro`) then shows its `problem` and does not run. |
 | `/api/v1/models/{get,add_many}` | POST | `models.{get,add_many}` |
 | `/api/v1/profiles/{create,update,delete,prompt_preview}` | POST | `profiles.{create,update,delete,prompt_preview}` |
 | `/api/v1/project_knowledge/{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` | POST | `project_knowledge.{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` |

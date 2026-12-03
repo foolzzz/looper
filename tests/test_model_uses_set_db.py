@@ -1,0 +1,293 @@
+"""model_uses.set and model_uses.clear: typed refusals, operator-only use points, the subscription
+acknowledgement, the shared-default check, and the unchanged resolution when nothing is set."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pytest
+
+from looper.agents import agent_settings, api_v1, model_use_settings
+from looper.agents.agent_settings import AgentType, SettingsError, load_agent_settings
+from looper.agents.model_uses import REGISTRY, SideEffect, list_uses
+from looper.agents.ops import ErrorCode, OpError
+from looper.agents.runtimes import adapter
+from looper.agents.v1_domains import model_uses as api
+from looper.db import agent_setting_layers
+from tests import subscription_support as stream
+from tests.db_support import run_db
+
+_SONNET = "agent-claude-code-sonnet-5-5"
+_HAIKU = "agent-claude-code-haiku-5-5"
+_CLIENT = api_v1.Principal("client", "client-1", "synthetic client")
+_OP = {op.operation_id: op for op in api.OPERATIONS}
+_NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+async def _codex_profile(pool) -> str:
+    """A profile whose runtime has no tool-less mode: it cannot run the processor, a tool-less check, or the task Manager."""
+    capabilities = [item.value for item in adapter("codex").capabilities]
+    await pool.execute(
+        "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) VALUES "
+        "('rt-synthetic-codex', 'synthetic codex', 'codex', 'native', $1)", capabilities)
+    await pool.execute(
+        "INSERT INTO llm_models (id, provider_id, name, protocol) VALUES "
+        "('model-synthetic-codex', 'prov-codex-login', 'synthetic-model', 'openai-responses')")
+    await pool.execute(
+        "INSERT INTO agent_profiles (id, name, runtime_id, model_id) VALUES "
+        "('profile-synthetic-codex', 'synthetic codex profile', 'rt-synthetic-codex', 'model-synthetic-codex')")
+    return "profile-synthetic-codex"
+
+
+async def _role_rows(pool) -> list[tuple[str, str | None]]:
+    rows = await pool.fetch("SELECT role, profile_id FROM agent_setting_layers WHERE scope = 'role' ORDER BY role")
+    return [(row["role"], row["profile_id"]) for row in rows]
+
+
+async def _call(name: str, arguments: dict, principal=api_v1.OPERATOR):
+    await api.impact(None, _OP[name], arguments, principal, {})
+    return await api.run(None, _OP[name], arguments, principal, {})
+
+
+async def _refused(name: str, arguments: dict, principal=api_v1.OPERATOR) -> OpError:
+    with pytest.raises(OpError) as caught:
+        await _call(name, arguments, principal)
+    return caught.value
+
+
+async def _confirmed_subscription(pool, schedule_id: str, *, check_items: bool = False) -> None:
+    await stream.source(pool, f"src-{schedule_id}")
+    await pool.execute("INSERT INTO projects (id, name) VALUES ('p-synthetic', 'Synthetic') ON CONFLICT DO NOTHING")
+    await pool.execute(
+        "INSERT INTO schedules (id, project_id, name, cron, timezone, requirement, kind) "
+        "VALUES ($1, 'p-synthetic', $1, '*/5 * * * *', 'UTC', 'Read', 'subscription')", schedule_id)
+    await pool.execute(
+        "INSERT INTO subscriptions (schedule_id, source_id, chat_kinds, sender_kinds, max_age_minutes, max_events, "
+        "text_max_chars, output_kind, target_confirmed_at, target_confirmed_version, check_items) "
+        "VALUES ($1, $2, '{p2p}', '{user}', 180, 500, 200, 'push', $3, 'synthetic-version', $4)",
+        schedule_id, f"src-{schedule_id}", _NOW, check_items)
+
+
+def test_set_writes_the_role_layer_through_update_role(monkeypatch) -> None:
+    calls = []
+    real = agent_settings.update_role
+
+    async def spy(role, data, **kwargs):
+        calls.append((role, data))
+        return await real(role, data, **kwargs)
+
+    monkeypatch.setattr(agent_settings, "update_role", spy)
+
+    async def check(pool) -> None:
+        body = await _call("model_uses.set", {"use_id": "worker", "profile_id": _SONNET})
+        assert calls == [("worker", {"profile_id": _SONNET})]
+        assert body["status"] == "applied" and body["affected_subscriptions"] == 0
+        assert body["use"]["layer"] == "role" and body["use"]["profile"]["profile_id"] == _SONNET
+        assert await _role_rows(pool) == [("worker", _SONNET)]
+        assert api_v1.validate_arguments(_OP["model_uses.set"].result, body) == body
+        # The worker's seat use, consult, shows what the worker and reviewer share: they differ now.
+        by_id = {row["id"]: row for row in (await list_uses())["uses"]}
+        assert by_id["consult"]["profile"] is None
+        cleared = await _call("model_uses.clear", {"use_id": "worker"})
+        assert cleared["use"]["layer"] == "builtin" and await _role_rows(pool) == []
+
+    run_db(check, monkeypatch)
+
+
+def test_a_use_that_follows_another_has_no_setting_of_its_own(monkeypatch) -> None:
+    async def check(pool) -> None:
+        followers = [use.id for use in REGISTRY if use.follows is not None]
+        assert {"manager.background", "manager.handoff", "consult", "gate"} <= set(followers)
+        for use_id in followers:
+            for name, arguments in (("model_uses.set", {"use_id": use_id, "profile_id": _SONNET}),
+                                    ("model_uses.clear", {"use_id": use_id})):
+                refused = await _refused(name, arguments)
+                assert refused.code is ErrorCode.INVALID and refused.details == {"reason": "follows_other_use"}
+        assert await _role_rows(pool) == []
+
+    run_db(check, monkeypatch)
+
+
+def test_an_unknown_use_or_profile_is_refused_with_its_reason(monkeypatch) -> None:
+    async def check(pool) -> None:
+        unknown_use = await _refused("model_uses.set", {"use_id": "nope", "profile_id": _SONNET})
+        assert unknown_use.code is ErrorCode.NOT_FOUND and unknown_use.details == {"reason": "unknown_use"}
+        unknown_profile = await _refused("model_uses.set", {"use_id": "worker", "profile_id": "missing"})
+        assert unknown_profile.code is ErrorCode.NOT_FOUND and unknown_profile.details == {"reason": "unknown_profile"}
+        assert await _role_rows(pool) == []
+
+    run_db(check, monkeypatch)
+
+
+def test_an_incompatible_profile_is_refused_with_typed_reasons_and_nothing_is_written(monkeypatch) -> None:
+    async def check(pool) -> None:
+        codex = await _codex_profile(pool)
+        # Every tool-less use, whichever of the processor's four purposes names it, refuses a runtime with no tool-less mode.
+        for use_id in ("processor.extraction", "processor.subscription", "leads_check", "advisor", "memory_draft"):
+            refused = await _refused("model_uses.set", {"use_id": use_id, "profile_id": codex})
+            assert refused.code is ErrorCode.INVALID
+            assert refused.details["reason"] == "incompatible_profile"
+            assert "runtime_lacks_no_tools" in refused.details["reasons"]
+        # The task Manager is Claude Code only.
+        refused = await _refused("model_uses.set", {"use_id": "task_manager", "profile_id": codex})
+        assert refused.details["reason"] == "incompatible_profile"
+        assert "not_claude_code" in refused.details["reasons"]
+        assert await _role_rows(pool) == []
+        # A compatible profile still goes through for the same uses.
+        for use_id in ("processor.extraction", "task_manager"):
+            assert (await _call("model_uses.set", {"use_id": use_id, "profile_id": _SONNET}))["status"] == "applied"
+        assert await _role_rows(pool) == [("processor", _SONNET), ("task_manager", _SONNET)]
+
+    run_db(check, monkeypatch)
+
+
+def test_the_task_manager_role_default_is_set_and_cleared_through_the_same_operations(monkeypatch) -> None:
+    async def check(pool) -> None:
+        body = await _call("model_uses.set", {"use_id": "task_manager", "profile_id": _HAIKU})
+        assert body["use"]["profile"]["profile_id"] == _HAIKU and body["use"]["layer"] == "role"
+        settings = await load_agent_settings(AgentType.TASK_MANAGER, manager_session=False, wait=False)
+        assert settings.profile.id == _HAIKU
+        body = await _call("model_uses.clear", {"use_id": "task_manager"})
+        assert body["use"]["layer"] == "builtin" and body["use"]["profile"]["profile_id"] != _HAIKU
+
+    run_db(check, monkeypatch)
+
+
+def test_outbound_check_needs_the_operator_and_the_other_uses_do_not(monkeypatch) -> None:
+    assert {use.id for use in REGISTRY if SideEffect.OPERATOR_ONLY in use.side_effects} == {"outbound_check"}
+
+    async def check(pool) -> None:
+        for name, arguments in (("model_uses.set", {"use_id": "outbound_check", "profile_id": _SONNET}),
+                                ("model_uses.clear", {"use_id": "outbound_check"})):
+            refused = await _refused(name, arguments, _CLIENT)
+            assert refused.code is ErrorCode.FORBIDDEN and refused.details == {"reason": "operator_only"}
+            # The refusal comes from the confirmation step too, before a client is asked to confirm.
+            with pytest.raises(OpError):
+                await api.impact(None, _OP[name], arguments, _CLIENT, {})
+        assert await _role_rows(pool) == []
+        assert (await _call("model_uses.set", {"use_id": "outbound_check", "profile_id": _HAIKU}))["status"] == "applied"
+        assert await _role_rows(pool) == [("outbound_check", _HAIKU)]
+        assert (await _call("model_uses.clear", {"use_id": "outbound_check"}))["status"] == "applied"
+        # A client may change a use that is not operator-only.
+        assert (await _call("model_uses.set", {"use_id": "worker", "profile_id": _SONNET}, _CLIENT))["status"] == "applied"
+
+    run_db(check, monkeypatch)
+
+
+def test_clear_leaves_a_use_without_a_default_unconfigured(monkeypatch) -> None:
+    async def check(pool) -> None:
+        before = {row["id"]: row for row in (await list_uses())["uses"]}["memory_retro"]
+        assert before["no_default"] is True and "explicit profile" in before["problem"]
+        set_body = await _call("model_uses.set", {"use_id": "memory_retro", "profile_id": _SONNET})
+        assert set_body["use"]["problem"] is None and set_body["use"]["layer"] == "role"
+        cleared = await _call("model_uses.clear", {"use_id": "memory_retro"})
+        assert cleared["use"]["layer"] == "builtin"
+        assert "explicit profile" in cleared["use"]["problem"]
+        assert await _role_rows(pool) == []
+
+    run_db(check, monkeypatch)
+
+
+def test_a_change_that_invalidates_confirmed_subscriptions_needs_acknowledgement(monkeypatch) -> None:
+    async def check(pool) -> None:
+        await _confirmed_subscription(pool, "sub-global")
+        await _confirmed_subscription(pool, "sub-pinned")
+        await pool.execute("INSERT INTO schedule_profile_overrides (schedule_id, role, profile_id) "
+                           "VALUES ('sub-pinned', 'processor', $1)", _HAIKU)
+        arguments = {"use_id": "processor.extraction", "profile_id": _SONNET}
+        waiting = await _call("model_uses.set", arguments)
+        # Only the subscription that follows the global profile is counted; nothing is written.
+        assert waiting["status"] == "needs_acknowledgement" and waiting["affected_subscriptions"] == 1
+        assert await _role_rows(pool) == []
+        applied = await _call("model_uses.set", {**arguments, "acknowledge_invalidation": True})
+        assert applied["status"] == "applied" and applied["affected_subscriptions"] == 1
+        assert await _role_rows(pool) == [("processor", _SONNET)]
+        # The same profile again changes nothing, so nothing is invalidated and no acknowledgement is asked.
+        again = await _call("model_uses.set", arguments)
+        assert again["status"] == "applied" and again["affected_subscriptions"] == 0
+        # Clearing goes back to the built-in profile: that invalidates the confirmation as well.
+        cleared = await _call("model_uses.clear", {"use_id": "processor.leads_backfill"})
+        assert cleared["status"] == "needs_acknowledgement" and cleared["affected_subscriptions"] == 1
+        assert await _role_rows(pool) == [("processor", _SONNET)]
+        cleared = await _call("model_uses.clear", {"use_id": "processor.leads_backfill", "acknowledge_invalidation": True})
+        assert cleared["status"] == "applied" and await _role_rows(pool) == []
+
+    run_db(check, monkeypatch)
+
+
+def test_the_leads_check_counts_only_extractions_that_check_items(monkeypatch) -> None:
+    async def check(pool) -> None:
+        await _confirmed_subscription(pool, "sub-plain")
+        arguments = {"use_id": "leads_check", "profile_id": _SONNET}
+        assert (await _call("model_uses.set", arguments))["status"] == "applied"
+        assert await _role_rows(pool) == [("leads_check", _SONNET)]
+        await _call("model_uses.clear", {"use_id": "leads_check"})
+        await _confirmed_subscription(pool, "sub-checked", check_items=True)
+        waiting = await _call("model_uses.set", arguments)
+        assert waiting["status"] == "needs_acknowledgement" and waiting["affected_subscriptions"] == 1
+        assert await _role_rows(pool) == []
+
+    run_db(check, monkeypatch)
+
+
+def test_a_use_with_no_subscription_binding_never_asks(monkeypatch) -> None:
+    async def check(pool) -> None:
+        await _confirmed_subscription(pool, "sub-any")
+        for use in REGISTRY:
+            if use.follows is None and SideEffect.INVALIDATES_SUBSCRIPTIONS not in use.side_effects:
+                assert await model_use_settings.affected_subscriptions(use.role, None) == 0, use.id
+
+    run_db(check, monkeypatch)
+
+
+def test_a_shared_default_is_refused_when_a_use_inheriting_it_cannot_run(monkeypatch) -> None:
+    async def check(pool) -> None:
+        codex = await _codex_profile(pool)
+        with pytest.raises(SettingsError) as caught:
+            await agent_settings.update_system({"profile_id": codex})
+        assert caught.value.details["reason"] == "default_cannot_run_uses"
+        assert caught.value.details["affected_uses"] == [
+            "processor.subscription", "processor.extraction", "processor.intent_recognition",
+            "processor.leads_backfill"]
+        assert "runtime_lacks_no_tools" in caught.value.details["reasons"]
+        assert await pool.fetchval("SELECT count(*) FROM agent_setting_layers WHERE scope = 'system'") == 0
+        # The v1 operation answers the same refusal, typed.
+        from looper.agents.v1_domains import global_settings
+        operation = next(op for op in global_settings.OPERATIONS if op.operation_id == "agent_settings.update_system")
+        with pytest.raises(OpError) as refused:
+            await global_settings.run(None, operation, {"values": {"profile_id": codex}}, api_v1.OPERATOR, {})
+        assert refused.value.details["reason"] == "default_cannot_run_uses"
+        # A role layer of its own shadows the default, so the processor is no longer affected.
+        await _call("model_uses.set", {"use_id": "processor.extraction", "profile_id": _SONNET})
+        await agent_settings.update_system({"profile_id": codex})
+        assert await pool.fetchval("SELECT profile_id FROM agent_setting_layers WHERE scope = 'system'") == codex
+
+    run_db(check, monkeypatch)
+
+
+def test_a_shared_default_that_every_use_can_run_is_saved(monkeypatch) -> None:
+    async def check(pool) -> None:
+        await agent_settings.update_system({"profile_id": _SONNET})
+        assert await pool.fetchval("SELECT profile_id FROM agent_setting_layers WHERE scope = 'system'") == _SONNET
+
+    run_db(check, monkeypatch)
+
+
+def test_with_no_setting_every_use_resolves_as_it_did_before(monkeypatch) -> None:
+    """Section 3.4 test four: this change adds writes only, so a database nothing wrote to resolves as before."""
+    async def check(pool) -> None:
+        assert await pool.fetchval("SELECT count(*) FROM agent_setting_layers") == 0
+        body = await list_uses()
+        for use in REGISTRY:
+            row = next(item for item in body["uses"] if item["id"] == use.id)
+            settings = await load_agent_settings(use.role, manager_session=False, manager_id="manager", wait=False)
+            assert row["layer"] == "builtin"
+            assert (row["profile"]["name"], row["profile"]["model"]) == (settings.profile.name, settings.profile.model)
+        # A set followed by a clear leaves the layers as they were.
+        for use_id in ("worker", "explorer", "task_manager", "processor.extraction"):
+            await _call("model_uses.set", {"use_id": use_id, "profile_id": _SONNET, "acknowledge_invalidation": True})
+            await _call("model_uses.clear", {"use_id": use_id, "acknowledge_invalidation": True})
+        assert await pool.fetchval("SELECT count(*) FROM agent_setting_layers") == 0
+        assert await agent_setting_layers.list_layers(None) == []
+
+    run_db(check, monkeypatch)
