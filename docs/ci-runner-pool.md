@@ -90,13 +90,38 @@ watchdog, the dashboard, provenance and bridge jobs stay hosted.
 
 ### Memory of a pool shard
 
-Each pool shard's database is a Docker service container with a tmpfs data directory capped at 6 GB
-(`--tmpfs /var/lib/postgresql/data:size=6g`), so a full tmpfs fails the tests with an out-of-space error in the
-database instead of hanging. A database used 2.3 to 3.7 GB in the trials. A `Report the pool shard's memory use`
-step prints, for every pool shard, the job's cgroup limit and peak, the database container's cgroup peak and limit,
-the tmpfs's used size and the node's available memory.
+Each pool shard's database is a Docker service container whose data directory is a tmpfs capped at 12 GB
+(`--tmpfs /var/lib/postgresql/data:size=12g`), so a full tmpfs fails the tests with an out-of-space error from the
+database instead of hanging the job. A `Report the pool shard's memory use` step prints, for every pool shard, the
+job's cgroup limit and peak, the database container's cgroup peak and limit, the tmpfs's used size and its sampled
+peak, and the node's available memory.
 
-Measured numbers: to be filled in from this branch's own pool run.
+Measured on this branch's head, four shards of a 4-way split at `-n 12` (one run, pool shards 2, 3 and 4 of 4):
+
+| | shard 2/4 | shard 3/4 | shard 4/4 |
+|---|---|---|---|
+| database tmpfs, peak used (5 s samples) | 7.0 GB | 7.6 GB | 7.2 GB |
+| database container cgroup, memory peak | 8.7 GB | 9.5 GB | 9.0 GB |
+| job (pod) cgroup, memory peak | 11.9 GB | 11.1 GB | 11.0 GB |
+| job cgroup limit / OOM kills | 16 GiB / 0 | 16 GiB / 0 | 16 GiB / 0 |
+
+- A first run with a 6 GB cap hit the cap in every shard (out-of-space errors in the database, then crash recovery
+  and hundreds of failures): the database's peak is well above the 2 to 4 GB seen at the end of earlier runs, because
+  the files of dropped schemas are only freed as the tests go. Use the peak, not the end value, when sizing.
+- Whose quota it counts against: the database container's cgroup has no memory limit (`memory.max` is `max`, and the
+  container has no Docker memory limit), so its tmpfs and its memory are **not** bound by the pod's 16 GiB; they count
+  against the node's memory. The job's own processes are bound by the pod quota; its peak includes page cache.
+- Node budget, computed from the table (not a measurement of 10 pods): a pod costs about 9.5 GB for the database plus
+  up to 12 GB for the job, so about 21 GB; 10 pods at once would be about 210 GB against a node reporting about
+  188 GB total. The job figure includes reclaimable cache, so the real figure is lower: the node's available memory
+  read at the end of these runs, with 4 pods running, was 104 to 144 GB. Two runs of four pods (8 pods) were
+  measured earlier with at least 54 GB available at the lowest point. Ten pods at once was **not** measured; if the
+  pool is run at the default `PHY_POD_CAP` of 10, memory is the first limit to watch, and `PHY_POD_CAP=8` (two runs)
+  is the setting that matches what was measured.
+- If the node runs out of memory the kernel's OOM killer picks a process by its score; which one it would pick here
+  (a database server, a test worker, or another pod's process) was not tested and is not stated. What is verified is
+  the failure of a full tmpfs: the database returns out-of-space errors, tests fail, and the job ends with failures
+  instead of hanging.
 
 ## Who can run code on the pool
 
