@@ -130,6 +130,7 @@ class OpsConfig:
     message_backups: str = "off"  # "daily" dumps source_events once a day; omitted from the file until then
     operator_notes_root: str = ""
     projects_root: str = ""
+    manager_work_dir: str = ""  # base directory of the Managers' own work directories; "" keeps the process cwd
     pi_runtime: str = "runner"
     dsh_runtime: str = "runner"
     dsh_sdk_worker: str = "off"  # "on": with dsh = "sdk", Worker steps run on the sdk entry (experimental)
@@ -294,6 +295,7 @@ SETTINGS = (
     _Setting("dsh_sdk_worker", "runtimes", "dsh_sdk_worker", _off_or_on),
     _Setting("keeper_mode", "agent_host", "keeper", _keeper_mode),
     _Setting("projects_root", "projects", "root", _absolute_path),
+    _Setting("manager_work_dir", "manager", "work_dir", _absolute_path),
     _Setting("probe_notify_channel", "probe", "notify_channel", _probe_channel),
     _Setting("probe_notify_chat", "probe", "notify_chat", _probe_chat),
     _Setting("probe_after_minutes", "probe", "after_minutes", _probe_after_minutes),
@@ -551,6 +553,7 @@ def render(config: OpsConfig) -> str:
         f"root = {_toml_string(config.operator_notes_root)}" if config.operator_notes_root
         else '# root = "/absolute/path/to/claude/projects"',
         *(["", "[projects]", f"root = {_toml_string(config.projects_root)}"] if config.projects_root else []),
+        *(["", "[manager]", f"work_dir = {_toml_string(config.manager_work_dir)}"] if config.manager_work_dir else []),
         "",
         "# Check the service every minute and alert through Lark after a sustained failure.",
         "[probe]" if probe_configured else "# [probe]",
