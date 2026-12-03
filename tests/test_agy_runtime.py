@@ -30,7 +30,8 @@ from looper.agents.runtimes import (
     VendorType, _adapters,
 )
 from looper.agents.runtimes.agy import ARGV_TAIL, CREDENTIAL_VARS, ENABLE_VAR, AgyRuntime, enabled, write_gemini_dir
-from looper.agents.runtimes.agy_channel import FULL_KINDS, READ_ONLY_KINDS
+from looper.agents.runtimes import agy_channel
+from looper.agents.runtimes.agy_channel import FULL_KINDS, READ_ONLY_KINDS, AgyChannel
 from looper.agents.chat_scopes import LaunchMode
 
 FAKE = Path(__file__).with_name("fake_agy_acp.py")
@@ -95,7 +96,7 @@ def _requests(trace: Path) -> list[dict[str, Any]]:
     return [entry for entry in _traced(trace) if "method" in entry or "result" in entry]
 
 
-async def _run(tmp_path: Path, scenario: str = "success", *, launch: Launch | None = None, command_only: bool = False):
+async def _run(tmp_path: Path, scenario: str = "success", *, launch: Launch | None = None, read_only: bool = False):
     launch = launch or _launch()
     executable, trace = _executable(tmp_path, scenario)
     contract = tmp_path / ".local" / "prompts" / "abc.md"
@@ -105,6 +106,9 @@ async def _run(tmp_path: Path, scenario: str = "success", *, launch: Launch | No
     process = await proc_tree.spawn(*command, cwd=tmp_path, env=launch.environment(), stdin=asyncio.subprocess.PIPE,
                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     channel = AGY.run_channel(process, launch=launch, cwd=tmp_path, prompt_file=contract)
+    if read_only:
+        # The adapter refuses read-only launches, so the channel's own gate is driven directly.
+        channel = AgyChannel(process, cwd=str(tmp_path), prompt_file=contract, model=MODEL, read_only=True)
     try:
         await channel.start("do the task")
         async with asyncio.timeout(10):
@@ -147,16 +151,16 @@ def test_the_switch_leaves_every_other_adapter_as_it_was(monkeypatch):
 
 
 def test_declarations_claim_only_what_was_measured():
-    assert AGY.type == "agy" and AGY.roles == {"worker", "reviewer", "explorer"}
+    assert AGY.type == "agy" and not hasattr(AGY, "roles")
     assert AGY.capabilities == {Capability.RUN, Capability.MCP, Capability.ADD_DIRS}
     for missing in (Capability.STEER, Capability.RESIDENT_SESSION, Capability.RESUME, Capability.MID_TURN_INPUT,
                     Capability.NO_TOOLS, Capability.READ_TOOLS, Capability.STRUCTURED_OUTPUT, Capability.COST_REPORT,
                     Capability.CLAUDE_PLUGINS, Capability.COMPACTION_EVENTS):
         assert missing not in AGY.capabilities
     assert AGY.launch_modes == {LaunchMode.FULL}
-    assert AGY.read_only is ReadOnly.PERMISSIONS and not AGY.loads_operator_config
+    assert AGY.read_only is ReadOnly.CHECK and not AGY.loads_operator_config
     assert AGY.auth_kinds == {AuthKind.OAUTH} and AGY.effort_levels == ()
-    for role in ("worker", "reviewer", "explorer"):
+    for role in ("worker", "reviewer"):
         assert ROLE_CAPABILITIES[role] <= AGY.capabilities
     assert os.path.isabs(AGY.default_executable) and AGY.default_executable.endswith("/.local/bin/agy")
 
@@ -230,6 +234,7 @@ def test_idle_run_homes_are_removed_and_others_kept(tmp_path):
 def test_environment_has_no_vault_no_key_variables_and_keeps_the_operators_home(monkeypatch, tmp_path):
     for name in (*CREDENTIAL_VARS, "OBS_URL", "OBS_KEY", "CODEX_HOME", "XAI_API_KEY", "ANTHROPIC_API_KEY"):
         monkeypatch.setenv(name, "synthetic")
+    monkeypatch.setattr(child_env, "_allowed", set(child_env._allowed))
     child_env.allow(*CREDENTIAL_VARS, "OBS_URL")  # even a server that passes them on must not reach agy
     launch = _launch(env=(("GEMINI_API_KEY", "from-settings"), ("OBS_TOKEN", "from-settings"), ("KEEP_ME", "1")))
     env = AGY.environment(launch)
@@ -257,6 +262,7 @@ def test_the_operators_mcp_servers_are_absent_under_loopers_gemini_dir_and_prese
 
 def test_no_vault_variable_reaches_the_process(tmp_path, user_home, monkeypatch):
     monkeypatch.setenv("OBS_URL", "https://vault.invalid")
+    monkeypatch.setattr(child_env, "_allowed", set(child_env._allowed))
     child_env.allow("OBS_URL")
     launch = _launch(env=(("OBS_API_KEY", "synthetic"),))
     _, _, trace = run(tmp_path, launch=launch)
@@ -355,11 +361,43 @@ def test_stopping_a_run_sends_session_cancel_once(tmp_path):
     assert [r["method"] for r in _requests(trace) if r.get("method") == "session/cancel"] == ["session/cancel"]
 
 
+# --- Read-only and explore launches are refused ---
+
+
+def test_an_explorer_launch_is_refused_with_a_typed_reason():
+    with pytest.raises(RuntimeUnsupported, match="cannot launch a read-only explorer"):
+        _launch(role=AgentType.EXPLORER)
+    with pytest.raises(RuntimeUnsupported, match="cannot launch a read-only explorer"):
+        _launch(access=Access.EXPLORE)
+
+
+@pytest.mark.parametrize("access", [Access.READ_ONLY, Access.CONSULT])
+def test_other_read_only_launches_are_refused_before_anything_is_written(tmp_path, access):
+    launch = _launch(access=access)
+    assert launch.read_only
+    prompt = tmp_path / ".local" / "prompts" / "x.md"
+    prompt.parent.mkdir(parents=True)
+    prompt.write_text("p")
+    for call in (lambda: AGY.launch_args(launch),
+                 lambda: AGY.run_command("/bin/agy", cwd=tmp_path, prompt_file=prompt, launch=launch)):
+        with pytest.raises(RuntimeUnsupported, match="read-only"):
+            call()
+    assert not (tmp_path / ".local" / "agy").exists()
+
+
+@pytest.mark.parametrize("role", [AgentType.WORKER, AgentType.REVIEWER])
+def test_worker_and_reviewer_launches_still_run(tmp_path, role):
+    launch = _launch(role=role)
+    assert not launch.read_only
+    _, events, _ = run(tmp_path, launch=launch)
+    assert events[-1]["type"] == "result" and not events[-1]["is_error"]
+
+
 # --- Permissions ---
 
 
-def _decision(tmp_path, kind, *, launch=None):
-    _, events, trace = run(tmp_path, f"perm:{kind}", launch=launch)
+def _decision(tmp_path, kind, *, launch=None, read_only=False):
+    _, events, trace = run(tmp_path, f"perm:{kind}", launch=launch, read_only=read_only)
     reply = next(r for r in _traced(trace) if r.get("id") == "perm-1")
     return reply["result"]["outcome"], events[-1]
 
@@ -379,16 +417,14 @@ def test_a_full_run_refuses_unknown_kinds_and_reports_them(tmp_path, kind):
 
 @pytest.mark.parametrize("kind", sorted(FULL_KINDS - READ_ONLY_KINDS))
 def test_a_read_only_run_refuses_everything_that_is_not_read_or_search(tmp_path, kind):
-    launch = _launch(role=AgentType.EXPLORER)
-    assert launch.read_only
-    outcome, result = _decision(tmp_path, kind, launch=launch)
+    outcome, result = _decision(tmp_path, kind, read_only=True)
     assert outcome == {"outcome": "selected", "optionId": "no"}
     assert AGY.permission_denials(result)[0]["tool"] == kind
 
 
 @pytest.mark.parametrize("kind", sorted(READ_ONLY_KINDS))
 def test_a_read_only_run_allows_read_and_search(tmp_path, kind):
-    outcome, _ = _decision(tmp_path, kind, launch=_launch(role=AgentType.EXPLORER))
+    outcome, _ = _decision(tmp_path, kind, read_only=True)
     assert outcome["optionId"] == "yes"
 
 
@@ -399,6 +435,14 @@ def test_a_request_without_a_kind_or_for_another_session_is_refused(tmp_path):
         _, events, trace = run(folder, scenario)
         reply = next(r for r in _traced(trace) if r.get("id") == "perm-1")
         assert reply["result"]["outcome"] == {"outcome": "selected", "optionId": "no"}
+
+
+def test_a_permission_request_before_the_session_exists_is_refused(tmp_path):
+    # Both the channel's session (None) and the request's sessionId (absent) are None: not a match.
+    _, events, trace = run(tmp_path, "perm_before_session")
+    reply = next(r for r in _traced(trace) if r.get("id") == "perm-1")
+    assert reply["result"]["outcome"] == {"outcome": "selected", "optionId": "no"}
+    assert AGY.permission_denials(events[-1])[0]["tool"] == "read" and not events[-1]["is_error"]
 
 
 def test_client_file_and_terminal_requests_are_refused_with_an_error(tmp_path):
@@ -453,3 +497,60 @@ def test_instruction_file_is_the_work_directorys_agents_md(tmp_path):
     (tmp_path / "AGENTS.md").write_text("x")
     (tmp_path / "CLAUDE.md").write_text("y")
     assert [file.path for file in AGY.instruction_files(tmp_path)] == [tmp_path / "AGENTS.md"]
+
+
+# --- Start-up deadlines ---
+
+
+async def _stalled(tmp_path: Path, scenario: str):
+    executable, trace = _executable(tmp_path, scenario)
+    contract = tmp_path / ".local" / "prompts" / "t.md"
+    contract.parent.mkdir(parents=True, exist_ok=True)
+    contract.write_text("c")
+    launch = _launch()
+    command = AGY.run_command(executable, cwd=tmp_path, prompt_file=contract, launch=launch)
+    process = await proc_tree.spawn(*command, cwd=tmp_path, env=launch.environment(), stdin=asyncio.subprocess.PIPE,
+                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    channel = AGY.run_channel(process, launch=launch, cwd=tmp_path, prompt_file=contract)
+    try:
+        await channel.start("go")
+        async with asyncio.timeout(10):
+            events = [event async for event in channel.events()]
+    finally:
+        await proc_tree.end(process, label="fake agy")
+    return events, process, trace
+
+
+@pytest.mark.parametrize(("scenario", "constant", "where"), [
+    ("init_timeout", "INIT_TIMEOUT_SEC", "initialize"), ("session_timeout", "SESSION_TIMEOUT_SEC", "session/new")])
+def test_a_child_that_never_answers_setup_ends_the_run_and_the_process_is_gone(tmp_path, monkeypatch, scenario, constant, where):
+    monkeypatch.setattr(agy_channel, constant, 0.5)
+    events, process, _ = asyncio.run(_stalled(tmp_path, scenario))
+    assert events[-1]["is_error"] and f"agy {where} timed out" in events[-1]["errors"][0]
+    assert process.returncode is not None  # proc_tree.end reaped the process group
+
+
+def test_a_child_that_stops_after_its_first_text_is_ended_by_the_owner(tmp_path):
+    # The running phase has no channel deadline (the run's timeout_seconds bounds it); the owner's end reaps it.
+    async def go():
+        executable, _ = _executable(tmp_path, "hang_after_text")
+        contract = tmp_path / ".local" / "prompts" / "h.md"
+        contract.parent.mkdir(parents=True, exist_ok=True)
+        contract.write_text("c")
+        launch = _launch()
+        command = AGY.run_command(executable, cwd=tmp_path, prompt_file=contract, launch=launch)
+        process = await proc_tree.spawn(*command, cwd=tmp_path, env=launch.environment(), stdin=asyncio.subprocess.PIPE,
+                                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        channel = AGY.run_channel(process, launch=launch, cwd=tmp_path, prompt_file=contract)
+        try:
+            await channel.start("go")
+            async with asyncio.timeout(10):
+                async for event in channel.events():
+                    if event["type"] == "assistant":
+                        channel.end_input()
+            return process
+        finally:
+            await proc_tree.end(process, label="fake agy")
+
+    process = asyncio.run(go())
+    assert process.returncode is not None

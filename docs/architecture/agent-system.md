@@ -3280,9 +3280,11 @@ Manager tools.
   the `agy` CLI, verified against 1.5.22) is off unless the server's
   environment sets `LOOPER_AGY_RUNTIME`: without it the type is not in
   `ADAPTERS`, so no runtime row is registered, probed or listed. It serves
-  Worker, Reviewer and Explorer runs only (`run`, `mcp`, `add_dirs`; no
-  steering, resident session, resume, mid-turn input, no-tool launch, plugin
-  or cost report). A run is one `agy acp --gemini-dir <private>
+  Worker and Reviewer runs only (`run`, `mcp`, `add_dirs`); read-only and
+  explore launches are refused with a typed reason (`read_only` is `check`:
+  the web tools cannot be turned off and workspace hooks run commands without
+  a permission request). No steering, resident session, resume, mid-turn input, no-tool launch, plugin
+  or cost report. A run is one `agy acp --gemini-dir <private>
   --disable-telemetry` process, ACP v1 on stdio, one session and one prompt:
   Looper's prompt file and the task as two text parts, the model by
   `session/set_model`, the run's MCP servers and extra directories in
@@ -3304,7 +3306,8 @@ Manager tools.
   copies or passes the token. The login probe, the sign-in notice, the
   limit signals and the sandbox deny list for the keychain item come with the
   next change. **Permissions:** every permission request is answered by the
-  run's access: a read-only run is allowed `read` and `search` only, a full
+  run's access (a read-only gate of `read` and `search` stays in the channel as
+  a second line, though no read-only launch reaches it): a full
   run `read`, `search`, `edit`, `delete`, `move`, `execute`, `fetch`
   (agy's web tools cannot be turned off, and a Profile's `web_search: false` is Grok only) and `other` (its MCP tools); an unknown kind, a missing
   kind, another session's request and every client file or terminal request

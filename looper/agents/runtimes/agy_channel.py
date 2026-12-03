@@ -135,7 +135,9 @@ class AgyChannel:
         options = params.get("options")
         options = options if isinstance(options, list) else []
         kind = tool.get("kind")
-        allowed = params.get("sessionId") == self._session and isinstance(kind, str) and kind in self._allowed
+        # A request that arrives before the session exists (None == None) belongs to no session: refused.
+        allowed = (self._session is not None and params.get("sessionId") == self._session
+                   and isinstance(kind, str) and kind in self._allowed)
         wanted = "allow_once" if allowed else "reject_once"
         chosen = next((option["optionId"] for option in options if isinstance(option, Mapping)
                        and option.get("kind") == wanted and isinstance(option.get("optionId"), str)), None)
