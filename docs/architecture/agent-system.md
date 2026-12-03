@@ -11277,6 +11277,43 @@ goes through the API and `loopercli`. `looper config export` / `import` have bee
 `loopercli config export` / `import` replacements require the running service. The dashboard, Telegram and Lark
 keep their existing entry points and share the same configuration core.
 
+## Running review tests on the runner pool
+
+A reviewer who owes a test run, or a mutation check, can run it on the self-hosted runner pool instead of a laptop
+with the manually dispatched `Review tests` workflow (`.github/workflows/review-tests.yml`). It is dispatch-only (no
+pull request, push or schedule trigger), has a read-only token and no secrets, and only checks out an existing
+branch of this repository. Its inputs reach the shell through environment variables after a regex check, never
+through script text.
+
+### How a reviewer uses it
+
+Dispatch it for the branch under review. `gh workflow run` prints the URL of the run it created; follow and
+download exactly that run. Do not look the run up with `gh run list --limit 1`: another dispatch, yours or another
+reviewer's, can be listed first, and the result you record would belong to a different run.
+
+```bash
+gh workflow run review-tests.yml --ref main -f ref=<branch> -f pytest_args="tests/test_x.py -k name" -f expect=pass
+# prints: https://github.com/<owner>/<repo>/actions/runs/<run-id>
+gh run watch <run-id> --exit-status
+gh run download <run-id> -n review-tests
+```
+
+The step summary of the run lists the branch, the checked-out commit SHA, `pytest_args` and `expect`. Compare the
+SHA with the head of the pull request (or with the single mutation commit's parent) before you record a verdict.
+
+For a mutation check, a reviewer never pushes to the implementer's branch. Push a throwaway branch
+`review/<pr>-<mutation>` that holds only the mutation commit on top of the PR head and dispatch with `expect=fail`.
+The job succeeds only when the selected tests fail: pytest exits non-zero and the junit file shows at least one
+failure and no errors. A collection error or a missing junit file is not a caught mutation and fails the job.
+`expect=fail` is accepted only for refs under the fixed prefix `review/`; any other branch with `expect=fail` is
+refused before checkout. A `review/<pr>-<mutation>` branch holds only the mutation commit, is deleted right after the
+run (`git push origin --delete review/<pr>-<mutation>`), and never gets a pull request: a pull request would run
+regular CI on mutated code and could be merged by mistake.
+With `expect=pass` (the default) the job succeeds only when pytest exits 0.
+
+The run uses the same PostgreSQL service and Python version as the CI shards. `pytest_args` accepts only plain
+characters (letters, digits and `_ . / : = , @ [ ] - ` and space).
+
 ## Configuration
 
 Agent behavior is configured via the `role_configs` table (Settings → Roles); the harness, Agent Profile
