@@ -449,7 +449,7 @@ def test_threads_return_to_the_baseline_after_many_short_spawns() -> None:
     async def run() -> int:
         for _ in range(25):
             process = await thread_spawn.start(
-                "/bin/true", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL)
+                "/bin/sh", "-c", "exit 0", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL)
             await asyncio.wait_for(process.wait(), 10)
         for _ in range(250):
             if spawners() == 0:
