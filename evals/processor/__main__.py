@@ -958,6 +958,10 @@ async def evaluate(args: argparse.Namespace, database_url: str, root: Path) -> l
     await connection.init_pool(database_url, min_size=1, max_size=4)
     try:
         await connection.ensure_schema()
+        if getattr(args, "register_agent", None):
+            from looper.agents.profile_registry import register_found_runtimes
+
+            await register_found_runtimes()  # the CLIs on PATH, as the server does at startup: a spec names one
         if getattr(args, "untrusted_fence", False):
             from looper.agents import untrusted
             from looper.db import system_settings
