@@ -1384,7 +1384,7 @@ def test_a_reaped_agents_record_is_removed(
         recorded = record.exists()
         await process.wait()
         assert process.returncode == 0
-        await asyncio.sleep(0.05)  # the record is removed once the process is reaped
+        await asyncio.gather(*proc_tree._forgetting)  # the record is removed once the process is reaped
         return recorded, record.exists()
 
     assert asyncio.run(_run()) == (recordable, False)
