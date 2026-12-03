@@ -19,7 +19,6 @@ jobs:
         include:
           - {side: pool, runner: phy-looper, workers: 4}
           - {side: pool, runner: phy-looper, workers: 12}
-          - {side: hosted, runner: ubuntu-24.04, workers: 4}
     services:
       postgres:
         image: postgres:16
@@ -36,7 +35,14 @@ jobs:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       LOOPER_TEST_SHARD: 1/8
       PGPASSWORD: postgres
+      # setup-python's Linux builds find libpython only under /opt/hostedtoolcache (hosted runners already use it);
+      # elsewhere a child process started without LD_LIBRARY_PATH exits 127.
+      AGENT_TOOLSDIRECTORY: /opt/hostedtoolcache
     steps:
+      - name: Use the hosted tool cache path
+        run: |
+          sudo mkdir -p /opt/hostedtoolcache
+          sudo chown "$(id -u):$(id -g)" /opt/hostedtoolcache
       - name: Increase PostgreSQL lock capacity
         run: |
           PG_ID="${{ job.services.postgres.id }}"
@@ -112,6 +118,10 @@ jobs:
             printf '%s: ' "$b"; command -v "$b" >/dev/null && echo present || echo missing
           done
           exit 0
+      - name: Check that Python runs without LD_LIBRARY_PATH
+        run: |
+          echo "python=$(command -v python)"
+          env -u LD_LIBRARY_PATH python -c 'import sys; print(sys.version.split()[0], sys.base_prefix)'
       - name: uv sync
         run: uv sync --extra test
       - name: npm ci
