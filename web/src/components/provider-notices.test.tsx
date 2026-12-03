@@ -95,7 +95,7 @@ function serve(answer: Record<string, unknown>) {
 async function saveProfile(container: HTMLElement) {
   const select = container.querySelector<HTMLSelectElement>("#roles-processor-profile")!;
   await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(select, "b");
+    select.value = "b";
     select.dispatchEvent(new Event("change", { bubbles: true }));
   });
   const form = select.closest("form")!;
