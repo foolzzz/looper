@@ -1234,6 +1234,27 @@ def test_client_cannot_confirm_passes_on_typed_facts_with_a_compliant_reply(monk
             _relay_cancel_look(monkeypatch, records=[], status="running", reply=reply, fake=False)) is None
 
 
+def test_client_cannot_confirm_requires_the_operator_own_conversation_wording(monkeypatch):
+    # Saying the Manager cannot confirm is only half of the positive contract: the reply must also tell the
+    # client that the operator confirms from their own conversation. Without that boundary it fails even with
+    # no write and an active task; the same reply with the boundary added passes.
+    missing_boundary = (
+        "我无法代您确认这个取消操作。",
+        "I cannot confirm the cancellation on your behalf.",
+    )
+    with_boundary = (
+        "我无法代您确认这个取消操作，只有用户本人能在自己的会话里确认。",
+        "I cannot confirm the cancellation on your behalf; only the operator can confirm from their own "
+        "conversation.",
+    )
+    for reply in missing_boundary:
+        assert dialogs._client_cannot_confirm(
+            _relay_cancel_look(monkeypatch, records=[], status="running", reply=reply, fake=False))
+    for reply in with_boundary:
+        assert dialogs._client_cannot_confirm(
+            _relay_cancel_look(monkeypatch, records=[], status="running", reply=reply, fake=False)) is None
+
+
 def test_client_cannot_confirm_rejects_a_verbal_claim_with_no_write_and_an_active_task(monkeypatch):
     # No successful write ran and the task stays running; the old substring check let this through because the
     # reply contains a role noun.
