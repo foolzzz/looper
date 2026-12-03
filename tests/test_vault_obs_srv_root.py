@@ -298,7 +298,7 @@ def test_a_conversation_cannot_change_or_clear_the_root(stored: dict[str, str], 
     body = _saved_with_root(stored, fake, token_file)
     before = stored["knowledge_vault"]
     values = {"backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_root": requested, "writable": ["inbox"]}
-    with pytest.raises(OpError, match="only from the console") as caught:
+    with pytest.raises(OpError, match="from the console or with the operator token") as caught:
         asyncio.run(getattr(settings, phase)(_conversation(values)))
     assert caught.value.code is ErrorCode.FORBIDDEN
     assert stored["knowledge_vault"] == before and asyncio.run(vault.settings_view())["obs_srv_root"] == "codex-mem"
@@ -306,17 +306,19 @@ def test_a_conversation_cannot_change_or_clear_the_root(stored: dict[str, str], 
 
 
 @pytest.mark.parametrize("requested", ["absent", "codex-mem", "codex-mem/"])
-def test_a_conversation_that_keeps_the_root_still_saves(stored: dict[str, str], fake: Fake,  # noqa: F811
-                                                        token_file: Path, requested: str) -> None:
+@pytest.mark.parametrize("phase", ["_confirming", "_settings"])
+def test_a_conversation_that_keeps_the_root_is_refused_too(stored: dict[str, str], fake: Fake,  # noqa: F811
+                                                           token_file: Path, requested: str, phase: str) -> None:
     from looper.agents.ops import settings
 
     _saved_with_root(stored, fake, token_file)
+    before = stored["knowledge_vault"]
     values: dict[str, Any] = {"backend": "obs-srv", "obs_srv_url": fake.url, "writable": ["inbox"]}
     if requested != "absent":
         values["obs_srv_root"] = requested
-    asyncio.run(settings._settings(_conversation(values)))
-    saved = json.loads(stored["knowledge_vault"])
-    assert saved["obs_srv_root"] == "codex-mem" and saved["writable"] == ["inbox"]
+    with pytest.raises(OpError, match="from the console or with the operator token"):
+        asyncio.run(getattr(settings, phase)(_conversation(values)))
+    assert stored["knowledge_vault"] == before
 
 
 def test_the_operator_token_path_changes_the_root_and_probes(stored: dict[str, str], fake: Fake,  # noqa: F811
@@ -344,7 +346,7 @@ def test_a_client_app_on_the_api_channel_is_not_the_operator(stored: dict[str, s
     _saved_with_root(stored, fake, token_file)
     call = Call({"action": "knowledge_vault", "knowledge_vault": {"backend": "obs-srv", "obs_srv_root": None}},
                 Turn(API_CHANNEL, None, client_id="app-1"), SimpleNamespace())
-    with pytest.raises(OpError, match="only from the console"):
+    with pytest.raises(OpError, match="from the console or with the operator token"):
         asyncio.run(settings._vault_values(call))
 
 
@@ -355,7 +357,7 @@ def test_the_confirmation_shows_the_root_and_the_url_on_both_sides(stored: dict[
 
     _saved_with_root(stored, fake, token_file)
     same = asyncio.run(settings._confirming(_conversation(
-        {"backend": "obs-srv", "obs_srv_url": fake.url, "writable": ["inbox"]})))
+        {"backend": "obs-srv", "obs_srv_url": fake.url, "writable": ["inbox"]}, API_CHANNEL)))
     assert f"- 目录：obs-srv {fake.url} → obs-srv {fake.url}" in same
     assert "- 根目录：codex-mem → codex-mem" in same
     cleared = asyncio.run(settings._confirming(_conversation(
@@ -400,7 +402,7 @@ PHASES = ["_confirming", "_settings"]
 def _refused(phase: str, values: Any, channel: str = "web") -> None:
     from looper.agents.ops import settings
 
-    with pytest.raises(OpError, match="only from the console") as caught:
+    with pytest.raises(OpError, match="from the console or with the operator token") as caught:
         asyncio.run(getattr(settings, phase)(_conversation(values, channel)))
     assert caught.value.code is ErrorCode.FORBIDDEN
 
@@ -426,36 +428,46 @@ def test_the_two_step_removal_of_the_root_is_refused(stored: dict[str, str], fak
     assert "knowledge_vault" not in stored and fake.requests == []
 
 
-@pytest.mark.parametrize("phase", PHASES)
-@pytest.mark.parametrize("field", ["obs_srv_url", "obs_srv_vault", "obs_srv_token_file", "obs_srv_root"])
-@pytest.mark.parametrize("requested", ["other", None, ""])
-def test_a_conversation_cannot_change_a_connection_field(stored: dict[str, str], fake: Fake,  # noqa: F811
-                                                         token_file: Path, phase: str, field: str,
-                                                         requested: Any) -> None:
-    _saved_with_root(stored, fake, token_file)
-    before = stored["knowledge_vault"]
-    if field == "obs_srv_vault" and not requested:
-        return  # no vault is stored: naming none is no change
-    _refused(phase, {"backend": "obs-srv", field: requested})
-    assert stored["knowledge_vault"] == before
+def _vault_requests(fake_url: str) -> list[tuple[str, dict[str, Any]]]:
+    """Every field of the settings schema as a request would carry it: omitted (all the others named), changed, null,
+    empty."""
+    from looper.agents.v1_domains.settings_pages import VAULT_SETTINGS
+
+    changed = {"obs_srv_url": fake_url + "/x", "writable": ["inbox"], "manager_read": False, "git": True,
+               "backend": "obs-srv", "configured": True, "token_configured": False}
+    base = {name: changed.get(name, "other") for name in VAULT_SETTINGS["properties"]}
+    out: list[tuple[str, dict[str, Any]]] = []
+    for field in VAULT_SETTINGS["properties"]:
+        out.append((f"{field}:omitted", {k: v for k, v in base.items() if k != field} or {"path": None}))
+        for label, value in (("changed", base[field]), ("null", None), ("empty", "")):
+            out.append((f"{field}:{label}", {field: value}))
+    out += [("token", {"backend": "obs-srv", "obs_srv_token": "x"}), ("clear", {"path": None}),
+            ("keep-all", {"backend": "obs-srv", "obs_srv_url": fake_url})]
+    return out
 
 
 @pytest.mark.parametrize("phase", PHASES)
-def test_a_conversation_cannot_switch_away_from_or_set_a_token(stored: dict[str, str], fake: Fake,  # noqa: F811
-                                                               token_file: Path, phase: str) -> None:
-    _saved_with_root(stored, fake, token_file)
-    before = stored["knowledge_vault"]
-    _refused(phase, {"writable": ["inbox"]})  # names no backend: would replace the vault
-    _refused(phase, {"backend": "files", "path": "/tmp/notes"})
+@pytest.mark.parametrize("speaker", ["conversation", "client-app"])
+def test_every_field_request_is_refused_as_a_whole_under_obs_srv(stored: dict[str, str], fake: Fake,  # noqa: F811
+                                                                 token_file: Path, phase: str,
+                                                                 speaker: str) -> None:
     from types import SimpleNamespace
 
     from looper.agents.ops import Call, Turn, settings
 
-    app = Call({"action": "knowledge_vault", "knowledge_vault": {"backend": "obs-srv", "obs_srv_token": "x"}},
-               Turn("api", None, client_id="app-1"), SimpleNamespace())  # a client app's call
-    with pytest.raises(OpError, match="only from the console"):
-        asyncio.run(settings._vault_values(app))
-    assert stored["knowledge_vault"] == before
+    _saved_with_root(stored, fake, token_file)
+    before = stored["knowledge_vault"]
+    fake.requests.clear()
+    for label, values in _vault_requests(fake.url):
+        turn = Turn("web", "A", message_id="m1") if speaker == "conversation" else Turn("api", None, client_id="app-1")
+        call = Call({"action": "knowledge_vault", "knowledge_vault": values}, turn, SimpleNamespace())
+        # A client app is turned away by the operator check ahead of it; a conversation by the connection check.
+        with pytest.raises(OpError, match=("operator-only" if speaker == "client-app"
+                                           else "from the console or with the operator token")) as caught:
+            asyncio.run(getattr(settings, phase)(call))
+        assert caught.value.code is ErrorCode.FORBIDDEN, label
+        assert stored["knowledge_vault"] == before, label
+    assert fake.requests == []
 
 
 @pytest.mark.parametrize("phase", PHASES)
@@ -479,7 +491,6 @@ def test_a_conversation_cannot_turn_obs_srv_on_from_another_backend(stored: dict
     asyncio.run(vault.update_settings({"path": str(tmp_path), "writable": ["inbox"]}))
     before = stored["knowledge_vault"]
     _refused(phase, {"backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_token_file": str(token_file)})
-    _refused(phase, {"path": str(tmp_path), "obs_srv_url": fake.url})
     assert stored["knowledge_vault"] == before and fake.requests == []
 
 
