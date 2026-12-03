@@ -4524,6 +4524,11 @@ def run_dialog(api: Api, dialog: Dialog, *, database_url: str, project_id: str, 
             _enable_ledger(database_url)
         if dialog.id in ATTENTION_SEEDS:
             attention_dialogs.seed(database_url, project_id, **ATTENTION_SEEDS[dialog.id])
+            # A fully equipped installation's chat settings: reply stopping, direct-chat completion turns, the
+            # research order and the ledger, so the Manager's tool list and prompt are the longest ones.
+            api.post("/api/v1/chat_settings/update", {"stop_enabled": True, "completion_turns": "dm_only",
+                                                       "research_order": True})
+            _enable_ledger(database_url)
         if dialog.id == "reminder_tools":
             _seed_reminders(database_url)
         if dialog.id in {"intents_recognize_once", "intents_recognize_range_cap"}:
