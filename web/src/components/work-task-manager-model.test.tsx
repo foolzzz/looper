@@ -524,7 +524,7 @@ describe("Work panel mount", () => {
     vi.useRealTimers();
 
     vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
-      matches: String(query).includes("1280"),
+      matches: String(query).includes("1100") || String(query).includes("800"),
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
     })));
