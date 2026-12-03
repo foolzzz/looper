@@ -15,10 +15,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        trial: [T]
+        trial: [U]
         total: [8]
         runner: [phy-looper]
-        workers: [12]
+        workers: [6]
         pgdata: [tmpfs]
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     services:
@@ -39,6 +39,7 @@ jobs:
       LOOPER_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.total }}
       PGPASSWORD: postgres
       AGENT_TOOLSDIRECTORY: /opt/hostedtoolcache
+      LANG: C.UTF-8
     steps:
       - name: Use the hosted tool cache path on the self-hosted pool
         if: matrix.runner == 'phy-looper'
