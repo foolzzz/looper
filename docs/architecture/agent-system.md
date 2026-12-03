@@ -2960,8 +2960,10 @@ Manager tools.
   runner path's read-only denial and refuses to start with an allowlist that names a writer or the shell. Every tool
   but the shell runs under the deadline of `tool-deadlines.json` (the file the runner path reads; the shell keeps its
   own). A message sent while the turn runs is queued in a per-session mailbox and delivered by a Looper-shipped steer
-  plugin, loaded only when the API server listens on loopback: the plugin holds a token that can fetch that session's
-  messages and hand ids back, and nothing else (no route takes text, so a leaked token cannot enqueue). The plugin
+  plugin, loaded only when the API server listens on loopback (a wider bind starts no steering): the plugin's token sits in
+  the session's 0600 patch file, which the model's shell can read as the operator, and it can fetch that session's
+  messages and hand ids back, and nothing else (no route takes text, so a leaked token cannot enqueue; it can delay or
+  swallow this session's own steer messages, and reaches no other session). The plugin
   calls `agent.steer` only while the agent is running a turn; a message it finds with no turn running is handed back
   and reported as `steer_dropped` (kept for the Planner's decision) instead of opening a turn. A message counts as
   delivered (`steer_applied`) only when Looper sees it as a `user/message` event with the `looper-steer` source, and is

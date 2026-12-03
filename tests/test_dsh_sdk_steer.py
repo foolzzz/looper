@@ -140,3 +140,27 @@ def test_the_service_is_absent_until_enabled():
                                            ("0.0.0.0", False), ("", False), ("::", False), ("192.0.2.7", False)])
 def test_steering_is_only_offered_on_a_loopback_bind(host, expected):
     assert steer.loopback_bind(host) is expected
+
+
+@pytest.mark.parametrize("host,expected", [("127.0.0.1", True), ("localhost", True), ("::1", True),
+                                           ("0.0.0.0", False), ("::", False), ("", False), ("192.0.2.7", False)])
+def test_the_server_starts_steering_only_on_a_loopback_bind(host, expected):
+    # serve.py hands over its own local address, which is loopback even for a wildcard bind, so the bind check alone
+    # keeps a wider listener from carrying the token endpoint.
+    from looper.agents.serve import _local_url
+    service = steer.enable()
+    try:
+        assert steer.listen_for_bind(host, _local_url(host, 8765)) is expected
+        assert service.ready is expected
+    finally:
+        steer.disable()
+
+
+def test_no_steering_starts_while_the_service_is_absent():
+    assert steer.current() is None and steer.listen_for_bind("127.0.0.1", "http://127.0.0.1:8765") is False
+
+
+def test_the_server_calls_the_loopback_gate():
+    import inspect
+    from looper.agents import serve
+    assert "sdk_steer.listen_for_bind(host," in inspect.getsource(serve._run_agent_system_watched)

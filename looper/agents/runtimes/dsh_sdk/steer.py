@@ -1,10 +1,12 @@
 """Steering a running turn on the DSH ``sdk`` path: a mailbox per session behind a pull-only loopback endpoint.
 
-The model's process holds one token per session. With it the Looper-shipped steer plugin can do exactly two things:
-fetch the messages Looper queued for that one session, and name message ids it could not apply and hands back. It
-cannot enqueue: ``SteerMailbox.offer`` is called only by the run's own host object (``SdkRun.send``), which the
-operator or Worker path reaches, and the endpoint has no route that takes text. A token that leaks (the model's shell
-can read the process table) can therefore at most make a message wait for its resend.
+The model's process holds one token per session. It sits in the session's 0600 patch file under the session root,
+which the model's shell can read (it runs as the operator). With it the Looper-shipped steer plugin can do exactly
+two things: fetch the messages Looper queued for that one session, and name message ids it could not apply and hands
+back. It cannot enqueue: ``SteerMailbox.offer`` is called only by the run's own host object (``SdkRun.send``), which
+the operator or Worker path reaches, and the endpoint has no route that takes text. A leaked token therefore reaches
+only this session's pull and return: it can delay or swallow this session's own steer messages (a returned message
+is kept for the Planner), never enqueue and never touch another session.
 
 Delivery is confirmed by Looper alone, when it sees the message it queued as a ``user/message`` session event with the
 ``looper-steer`` source; until then it is offered again after ``RESEND_AFTER_S`` (the plugin skips ids it applied).
@@ -200,6 +202,13 @@ def loopback_bind(host: str) -> bool:
     off: the token endpoint would be reachable from other machines, and the token is only as private as the model's
     process."""
     return host in LOOPBACK_HOSTS
+
+
+def listen_for_bind(host: str, url: str) -> bool:
+    """Start the process's steer service on ``url`` when it exists and the server's bind ``host`` is loopback only.
+    Returns whether it is listening; on any wider bind nothing is started and steering stays off."""
+    service = current()
+    return service is not None and loopback_bind(host) and service.listen(url)
 
 
 def _bearer(authorization: str | None) -> str:
