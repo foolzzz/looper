@@ -20,6 +20,8 @@ from looper.agents.model_uses import _role_reasons
 from looper.agents.profile_registry import RegistryError, check_roles, servable_roles
 
 OPENED_ON_DSH = {"outbound_check", "memory_draft", "memory_retro", "processor", "leads_check"}
+# The second exception: DSH no longer serves the task Manager (it needs a Claude Code sandbox).
+CLOSED_ON_DSH = {"task_manager"}
 # The two roles whose result is read as extracted items (the processor's four uses and the leads check).
 EXTRACTION_ROLES = {"processor", "leads_check"}
 
@@ -214,11 +216,16 @@ def test_the_table_has_a_row_for_every_runtime_and_a_cell_for_every_role():
 def test_every_cell_is_what_it_was_except_the_five_roles_dsh_now_serves(runtime_type, role):
     message, reasons = BEFORE[runtime_type][role]
     opened = runtime_type == "dsh" and role in OPENED_ON_DSH
+    closed = runtime_type == "dsh" and role in CLOSED_ON_DSH
     now_reasons = [reason.value for reason in _role_reasons(_profile(runtime_type), AgentType(role))]
     now_message = _check(runtime_type, role)
     if opened:
         assert message is not None and "runtime_excludes_role" in reasons  # it was refused for being excluded
         assert now_message is None and now_reasons == []
+    elif closed:
+        assert message is None  # it was accepted
+        assert "runtime_excludes_role" in now_reasons and now_message is not None
+        assert "task_manager" not in now_message.split("runs only the ", 1)[1]
     else:
         assert now_reasons == reasons
         mask = lambda text: _LIST.sub("runs only the <roles>", text) if text else text
