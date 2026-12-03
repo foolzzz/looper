@@ -5371,6 +5371,8 @@ export interface ResidentProfileSettings {
   /** Group turns run outside the main session: the profile is on, or main's session still holds it. */
   group_turns_isolated: boolean;
   group_isolation_reason: "routing" | "profile_on" | "main_holds_profile" | null;
+  /** Present only while the stored switch is on: enabled bots with no operator id. */
+  missing_operator_ids?: MissingOperatorBot[];
 }
 
 export async function fetchResidentProfileSettings(): Promise<ResidentProfileSettings> {
