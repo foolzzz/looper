@@ -10553,6 +10553,22 @@ upgrade refuses. With keeper mode off, previews and full-drain reports retain
 their existing behavior. The upgrade refuses unless it runs with the service's
 own `looper` and checkout.
 
+Before anything is read from the service, drained, stopped or installed (and
+also in `--dry-run`), the upgrade checks the service's ops file with the
+target's own reader. It exports the target's `looper/**/*.py` from the Git ref
+or wheel into a temporary directory, imports that copy's `looper.ops_config` in
+a child interpreter started with `-I`, and calls its `read_file` on the ops
+file named by the unit's `--config`. A section or key the target does not know
+(for example a rollback to a version older than a `[manager]` section) raises
+the target's own `OpsConfigError`; the upgrade then fails with a
+`TargetOpsFileError` that names the target version, quotes that message and
+says what to remove, and nothing on the host changes. A target that has no
+`read_file`, no `ops_config.py`, or does not load is refused the same way,
+unless `--skip-ops-check` (default off) is given. A unit without `--config` has
+no ops file and skips the check. The check runs in the upgrade code of the
+installed version, so it protects rollbacks that start from a version that
+contains it; it cannot protect a rollback started from an older one.
+
 For source checkouts, an upgrade that changes the dashboard exports the target
 commit's web sources and fingerprint hook into a temporary directory, installs
 the npm dependencies and builds the dashboard before draining or stopping the
