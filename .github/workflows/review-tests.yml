@@ -51,7 +51,15 @@ jobs:
       REVIEW_REF: ${{ inputs.ref }}
       REVIEW_PYTEST_ARGS: ${{ inputs.pytest_args }}
       REVIEW_EXPECT: ${{ inputs.expect }}
+      # setup-python's Linux builds find libpython only under /opt/hostedtoolcache, the hosted runners' own tool cache.
+      # Under any other path a child process started without LD_LIBRARY_PATH (the judge script, keepers) exits 127.
+      AGENT_TOOLSDIRECTORY: /opt/hostedtoolcache
     steps:
+      - name: Use the hosted tool cache path on the self-hosted pool
+        run: |
+          sudo mkdir -p /opt/hostedtoolcache
+          sudo chown "$(id -u):$(id -g)" /opt/hostedtoolcache
+
       - name: Validate the inputs
         # Inputs reach the shell only through the environment above, never through script text.
         run: |
@@ -105,6 +113,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+
+      - name: Check that Python starts without LD_LIBRARY_PATH
+        run: env -u LD_LIBRARY_PATH python -c 'import sys; print(sys.version)'
 
       - uses: actions/setup-node@v7
         with:
