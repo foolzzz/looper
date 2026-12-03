@@ -42,7 +42,7 @@ def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> vault.VaultConfig
     (root / "codex-mem/AGENTS.md").write_text("Keep one topic per note.")
     git(root, "add", "--", "codex-mem/AGENTS.md")
     git(root, "-c", "commit.gpgsign=false", "commit", "-qm", "initial rules")
-    return vault.check_config({"path": str(root), "writable": ["codex-mem/"],
+    return vault.check_config({"path": str(root), "writable": ["codex-mem/"], "generated_folders": ["codex-mem/"],
                                "rules_file": "codex-mem/AGENTS.md"})
 
 
@@ -166,7 +166,7 @@ def test_search_stops_at_file_cap(config: vault.VaultConfig, monkeypatch: pytest
 
 def write(config: vault.VaultConfig, path: str = "codex-mem/new.md", content: str = "new note",
           expected: str | None = None, reason: str = "why") -> dict:
-    return asyncio.run(vault.write(config, path, content, expected, reason, task_id="task-1", who="planner"))
+    return asyncio.run(vault.write(config, path, content, expected, reason, task_id="task-1", who="planner", attended=True))
 
 
 def test_write_commits_only_the_note_and_keeps_other_staged_changes(config: vault.VaultConfig) -> None:
@@ -228,7 +228,7 @@ def test_concurrent_writes_with_one_sha_make_exactly_one_commit(config: vault.Va
 
     async def race() -> list:
         tasks = [asyncio.create_task(vault.write(config, "codex-mem/new.md", text, first["sha256"], "why",
-                                                 task_id="task-1", who="planner")) for text in ["one", "two"]]
+                                                 task_id="task-1", who="planner", attended=True)) for text in ["one", "two"]]
         try:
             assert await asyncio.to_thread(entered.wait, 5)
             await asyncio.sleep(0.05)
@@ -356,12 +356,12 @@ def test_cancelled_write_keeps_the_lock_until_the_file_thread_finishes(config: v
 
     async def race() -> None:
         first = asyncio.create_task(vault.write(config, "codex-mem/race.md", "first", None, "why",
-                                                task_id="task-1", who="planner"))
+                                                task_id="task-1", who="planner", attended=True))
         try:
             assert await asyncio.to_thread(entered.wait, 5)
             first.cancel()
             second = asyncio.create_task(vault.write(config, "codex-mem/race.md", "second", None, "why",
-                                                     task_id="task-1", who="planner"))
+                                                     task_id="task-1", who="planner", attended=True))
             # A task scheduled after both writers proves that the second had a chance to take the lock.
             await asyncio.sleep(0.05)
             assert replacements == ["first"]

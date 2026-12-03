@@ -74,7 +74,8 @@ def token_file(tmp_path: Path) -> Path:
 @pytest.fixture
 def config(fake: Fake, token_file: Path) -> vault.VaultConfig:
     return vault.check_config({"backend": "obs-srv", "obs_srv_url": fake.url + "/", "obs_srv_token_file": str(token_file),
-                               "writable": ["codex-mem/"], "rules_file": "codex-mem/AGENTS.md"})
+                               "writable": ["codex-mem/"], "generated_folders": ["codex-mem/"],
+                               "rules_file": "codex-mem/AGENTS.md"})
 
 
 def error(status: int, code: str, message: str = "nope") -> tuple[int, dict]:
@@ -154,7 +155,7 @@ def test_read_small_note_and_invalid_path(config: vault.VaultConfig, fake: Fake)
 
 def write(config: vault.VaultConfig, path: str = "codex-mem/new.md", content: str = "new note",
           expected: str | None = None, reason: str = "add a note") -> dict:
-    return asyncio.run(vault.write(config, path, content, expected, reason, task_id="t1", who="planner"))
+    return asyncio.run(vault.write(config, path, content, expected, reason, task_id="t1", who="planner", attended=True))
 
 
 def test_write_creates_with_an_empty_expected_hash(config: vault.VaultConfig, fake: Fake) -> None:
@@ -163,7 +164,7 @@ def test_write_creates_with_an_empty_expected_hash(config: vault.VaultConfig, fa
     result = write(config)
     assert fake.requests == [{"route": "/v1/apply", "auth": f"Bearer {TOKEN}", "body": {
         "ops": [{"op": "write", "path": "codex-mem/new.md", "content": "new note", "sha256": ""}],
-        "reason": "add a note"}}]
+        "reason": "looper: t1 planner: add a note"}}]
     assert result == {"path": "codex-mem/new.md", "sha256": "9" * 64, "bytes": 8, "commit": "c0ffee"}
 
 
@@ -394,7 +395,7 @@ def test_no_vault_header_unless_a_vault_is_set(config: vault.VaultConfig, fake: 
     asyncio.run(vault.read(named, "a.md"))
     write_ok = {"commit": None, "results": [{"op": "write", "path": "codex-mem/n.md", "sha256": "8" * 64}]}
     fake.respond = lambda route, body: (200, write_ok)
-    asyncio.run(vault.write(named, "codex-mem/n.md", "t", None, "why", task_id="t1", who="planner"))
+    asyncio.run(vault.write(named, "codex-mem/n.md", "t", None, "why", task_id="t1", who="planner", attended=True))
     assert fake.vault_headers[1:] == ["work", "work", "work"]
 
 
