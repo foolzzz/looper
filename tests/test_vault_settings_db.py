@@ -53,7 +53,7 @@ def test_saved_vault_becomes_unconfigured_when_its_folder_vanishes(
 
 
 _OBS = {"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:18080", "obs_srv_token": "synthetic-token-0123456789",
-        "writable": ["codex-mem"], "rules_file": None}
+        "obs_srv_root": "codex-mem", "writable": ["codex-mem"], "rules_file": None}
 _ADMIN = "http://127.0.0.1:19090"
 
 
@@ -74,6 +74,7 @@ def test_a_save_that_leaves_out_the_admin_address_keeps_it(monkeypatch: pytest.M
         await vault.update_settings({**_OBS, "obs_srv_token": "another-synthetic-token-0123"})
         assert (await vault.sandbox_denials()).admin_url == _ADMIN
 
+    monkeypatch.setattr(vault.vault_obs_srv, "probe", AsyncMock())  # the save's one reachability probe
     run_db(test, monkeypatch)
 
 
@@ -85,6 +86,7 @@ def test_naming_the_admin_address_as_empty_clears_it(monkeypatch: pytest.MonkeyP
         assert view["obs_srv_admin_url"] is None
         assert (await vault.sandbox_denials()).admin_url is None
 
+    monkeypatch.setattr(vault.vault_obs_srv, "probe", AsyncMock())  # the save's one reachability probe
     run_db(test, monkeypatch)
 
 
@@ -99,4 +101,5 @@ def test_naming_another_admin_address_replaces_it_and_a_bad_one_is_refused(monke
             await vault.update_settings({**_OBS, "obs_srv_admin_url": "nope"})
         assert (await vault.sandbox_denials()).admin_url == "http://127.0.0.1:19091"
 
+    monkeypatch.setattr(vault.vault_obs_srv, "probe", AsyncMock())  # the save's one reachability probe
     run_db(test, monkeypatch)

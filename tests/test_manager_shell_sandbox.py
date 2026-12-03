@@ -1005,7 +1005,8 @@ def test_an_unreadable_vault_setting_is_an_error_not_no_denial(monkeypatch, stor
 
 
 def test_the_admin_address_is_a_checked_setting(monkeypatch):
-    base = {"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:18080", "obs_srv_token": "tok"}
+    base = {"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:18080", "obs_srv_token": "tok",
+            "obs_srv_scope": "whole_vault"}
     assert vault.check_config({**base, "obs_srv_admin_url": "http://127.0.0.1:19090/"}).admin_url == "http://127.0.0.1:19090"
     assert vault.check_config({**base, "obs_srv_admin_url": ""}).admin_url is None
     with pytest.raises(ValueError, match="obs_srv_admin_url"):
