@@ -117,7 +117,9 @@ async def _run(args: argparse.Namespace, database_url: str) -> dict[str, Any]:
         if args.register_agent:
             from evals.processor.__main__ import _InProcessApi
             from looper.agents import agent_settings
+            from looper.agents.profile_registry import register_found_runtimes
 
+            await register_found_runtimes()  # the CLIs on PATH, as the server does at startup: a spec names one
             spec = json.loads(Path(args.register_agent).read_text(encoding="utf-8"))
             profile_id = (await asyncio.to_thread(runner.register_agent, _InProcessApi(asyncio.get_running_loop()),
                                                   spec))["profile_id"]
