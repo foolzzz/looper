@@ -1,4 +1,5 @@
-"""The status card's own operator settings. They are not chat settings, and the card stays off until turned on."""
+"""The status card's own operator settings. They are not chat settings, and the card is on by default unless an
+explicit stored row turns it off (the old default-off path)."""
 
 from __future__ import annotations
 
@@ -58,21 +59,24 @@ def settings(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, str], list[dict
     return stored, writes
 
 
-def test_setting_is_default_off_persisted_loaded_and_reset(settings) -> None:
+def test_setting_is_on_by_default_persisted_loaded_and_reset(settings) -> None:
     stored, writes = settings
 
     async def check() -> None:
         await chat_settings.load()
-        assert status_card.enabled() is False and status_card.view() == {"enabled": False}
+        assert status_card.enabled() is True and status_card.view() == {"enabled": True}
+        assert await status_card.update(False) == {"enabled": False}
+        assert stored[status_card.ENABLED_KEY] == "false" and status_card.enabled() is False
+        # An explicit off is the old default-off path, byte for byte, and survives a restart.
+        await chat_settings.load()
+        assert status_card.enabled() is False
         assert await status_card.update(True) == {"enabled": True}
-        assert stored[status_card.ENABLED_KEY] == "true" and status_card.enabled() is True
+        assert stored[status_card.ENABLED_KEY] == "true"
         status_card.set_enabled(False)
         await chat_settings.load()
         assert status_card.enabled() is True
-        assert await status_card.update(False) == {"enabled": False}
-        assert stored[status_card.ENABLED_KEY] == "false"
-        assert await status_card.update(None) == {"enabled": False}
-        assert status_card.ENABLED_KEY not in stored and status_card.enabled() is False
+        assert await status_card.update(None) == {"enabled": True}
+        assert status_card.ENABLED_KEY not in stored and status_card.enabled() is True
         stored[status_card.ENABLED_KEY] = "garbage"
         await chat_settings.load()
         assert status_card.enabled() is False
@@ -133,7 +137,7 @@ def test_operations_are_inside_and_operator_only(operation_id: str, risk: str, c
 
 
 @pytest.mark.parametrize("value,enabled,default", [(True, "true", ""), (False, "false", ""),
-                                                   (None, "false", " (built-in default)")])
+                                                   (None, "true", " (built-in default)")])
 def test_update_declares_high_risk_confirmation(settings, value, enabled: str, default: str) -> None:
     operation = api_v1.find("POST", "/api/v1/status_card_settings/update")
 
@@ -173,12 +177,12 @@ def test_operator_reads_and_updates_through_v1(tmp_path, monkeypatch, settings) 
         await chat_settings.load()
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            for action, body, expected in (("get", {}, False), ("update", {"enabled": True}, True),
-                                           ("get", {}, True), ("update", {"enabled": None}, False)):
+            for action, body, expected in (("get", {}, True), ("update", {"enabled": False}, False),
+                                           ("get", {}, False), ("update", {"enabled": None}, True)):
                 status, _, answer = await _send(server, f"POST /api/v1/status_card_settings/{action}",
                                                 _bearer(TOKEN), json.dumps(body))
                 assert status == 200 and answer["result"] == {"enabled": expected}, answer
-            assert status_card.enabled() is False
+            assert status_card.enabled() is True
 
     asyncio.run(check())
 
@@ -208,10 +212,23 @@ def test_get_conflicts_while_off_and_returns_the_snapshot_while_on(tmp_path, mon
 
     monkeypatch.setattr(manager_actions, "record", AsyncMock(return_value=1))
 
+    from looper.agents import attention, reminders
+
+    async def attention_off() -> bool:
+        return False
+
+    # This test pins the card itself; the attention and reminders sections belong to their own default-on switches.
+    monkeypatch.setattr(attention, "enabled", attention_off)
+    monkeypatch.setattr(reminders, "enabled", attention_off)
+
     async def check() -> None:
         await chat_settings.load()
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
+            # An explicit off is the old default-off path: the snapshot keeps answering conflict, byte for byte.
+            status, _, answer = await _send(server, "POST /api/v1/status_card_settings/update", _bearer(TOKEN),
+                                            json.dumps({"enabled": False}))
+            assert status == 200 and answer["result"] == {"enabled": False}
             status, _, answer = await _send(server, "POST /api/v1/status_card/get", _bearer(TOKEN), "{}")
             assert status == 409 and answer["error"]["code"] == "conflict"
             status, _, answer = await _send(server, "POST /api/v1/status_card_settings/update", _bearer(TOKEN),

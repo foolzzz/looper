@@ -13,7 +13,7 @@ import pytest
 from looper.agents.ops.service import MANAGER_TOOLS
 from looper.agents.tiers.manager import ManagerAgent
 from tests.chat_scope_freeze import SCOPE_SIGNATURE_NODE
-from tests.db_support import DSN, run_db
+from tests.db_support import DSN, explicit_proactive_switches_off, run_db
 from tests.test_manager_tools_db import _converse
 
 
@@ -41,6 +41,8 @@ def test_an_unscoped_turn_signature_has_no_scope_part(monkeypatch: pytest.Monkey
     monkeypatch.setattr(ManagerAgent, "_prepare_turn", keep)
 
     async def test(pool: Any) -> None:
+        # Freeze the pre-default-on launch: an explicit stored false keeps the old signature.
+        await explicit_proactive_switches_off(pool)
         await _converse(tmp_path, [[("looper_overview", {})]], ["hi"])
         (turn,) = prepared
         workflows = any(tool.name == "looper_task_create" and "workflow" in tool.schema.get("properties", {})

@@ -1,5 +1,5 @@
-"""The morning brief's switch (``morning_brief.enabled``, ``morning_brief.time``) stays operator-only, off by
-default, and leaves the chat settings clients see unchanged."""
+"""The morning brief's switch (``morning_brief.enabled``, ``morning_brief.time``) stays operator-only, on by
+default, and leaves the chat settings clients see unchanged. An explicit stored off keeps the old quiet path."""
 
 import asyncio
 import json
@@ -43,14 +43,18 @@ def settings(monkeypatch):
     return stored, writes
 
 
-def test_the_switch_is_off_at_09_15_by_default_stored_loaded_and_reset(settings):
+def test_the_switch_is_on_at_09_15_by_default_stored_loaded_and_reset(settings):
     stored, writes = settings
 
     async def check():
         await chat_settings.load()
-        assert chat_settings.morning_brief_view() == {"enabled": False, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived"}
+        assert chat_settings.morning_brief_view() == {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived"}
+        assert await chat_settings.update_morning_brief({"enabled": False}) == {"enabled": False, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived"}
+        assert stored["morning_brief.enabled"] == "false"
+        # An explicit off is the old default-off path, byte for byte, and survives a restart.
+        await chat_settings.load()
+        assert chat_settings.morning_brief_enabled() is False
         assert await chat_settings.update_morning_brief({"enabled": True}) == {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived"}
-        assert stored["morning_brief.enabled"] == "true"
         chat_settings.set_morning_brief_enabled(False)  # a restart
         chat_settings.set_morning_brief_time("09:15")
         await chat_settings.load()
@@ -59,13 +63,13 @@ def test_the_switch_is_off_at_09_15_by_default_stored_loaded_and_reset(settings)
         assert stored["morning_brief.time"] == "15:00"
         await chat_settings.update_morning_brief({"enabled": None, "time": None, "cutoff": None})
         assert "morning_brief.enabled" not in stored and "morning_brief.time" not in stored
-        assert chat_settings.morning_brief_view() == {"enabled": False, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived"}
+        assert chat_settings.morning_brief_view() == {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived"}
         stored["morning_brief.enabled"] = "garbage"
         stored["morning_brief.time"] = "noon"
         stored["morning_brief.cutoff"] = "noon"
         await chat_settings.load()
         assert chat_settings.morning_brief_view() == {"enabled": False, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived"}
-        assert len(writes) == 3
+        assert len(writes) == 4
 
     asyncio.run(check())
 
@@ -77,7 +81,7 @@ def test_a_bad_value_writes_nothing(settings, body):
         with pytest.raises(ValueError):
             await chat_settings.update_morning_brief(body)
         assert settings == ({}, [])
-        assert chat_settings.morning_brief_view() == {"enabled": False, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived"}
+        assert chat_settings.morning_brief_view() == {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived"}
     asyncio.run(check())
 
 
@@ -125,14 +129,15 @@ def test_the_operator_reads_and_changes_it_through_v1(tmp_path, monkeypatch, set
         await chat_settings.load()
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            steps = (("get", {}, {"enabled": False, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived"}),
+            steps = (("get", {}, {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived"}),
+                     ("update", {"enabled": False}, {"enabled": False, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived"}),
                      ("update", {"enabled": True}, {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived"}),
                      ("update", {"time": "15:00", "cutoff": "16:00"}, {"enabled": True, "time": "15:00", "cutoff": "16:00", "cutoff_source": "stored"}),
                      ("update", {"cutoff": None}, {"enabled": True, "time": "15:00", "cutoff": "18:00", "cutoff_source": "derived"}),
                      ("get", {}, {"enabled": True, "time": "15:00", "cutoff": "18:00", "cutoff_source": "derived"}),
                      ("update", {"time": "23:59"}, {"enabled": True, "time": "23:59", "cutoff": {"kind": "end_of_day"}, "cutoff_source": "derived"}),
                      ("get", {}, {"enabled": True, "time": "23:59", "cutoff": {"kind": "end_of_day"}, "cutoff_source": "derived"}),
-                     ("update", {"enabled": None, "time": None, "cutoff": None}, {"enabled": False, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived"}))
+                     ("update", {"enabled": None, "time": None, "cutoff": None}, {"enabled": True, "time": "09:15", "cutoff": "12:00", "cutoff_source": "derived"}))
             for action, body, expected in steps:
                 status, _, answer = await _send(server, f"POST /api/v1/morning_brief/{action}",
                                                 _bearer(TOKEN), json.dumps(body))
@@ -148,9 +153,9 @@ def test_the_operator_reads_and_changes_it_through_v1(tmp_path, monkeypatch, set
 @pytest.mark.parametrize(("body", "enabled", "when"), [
     ({"enabled": True}, "true", "09:15"),
     ({"enabled": False}, "false", "09:15"),
-    ({"enabled": None}, "false", "09:15"),
-    ({"time": "15:00"}, "false", "15:00"),
-    ({"time": None}, "false", "09:15"),
+    ({"enabled": None}, "true", "09:15"),
+    ({"time": "15:00"}, "true", "15:00"),
+    ({"time": None}, "true", "09:15"),
 ])
 def test_turning_it_on_or_off_asks_first(settings, body, enabled, when):
     operation = api_v1.find("POST", "/api/v1/morning_brief/update")
@@ -203,7 +208,7 @@ def test_missing_cutoff_is_derived_on_load_and_update(settings, when, cutoff):
         settings[0]["morning_brief.time"] = when
         await chat_settings.load()
         assert chat_settings.morning_brief_view() == {
-            "enabled": False, "time": when, "cutoff": cutoff, "cutoff_source": "derived"}
+            "enabled": True, "time": when, "cutoff": cutoff, "cutoff_source": "derived"}
         assert "morning_brief.cutoff" not in settings[0]
         await chat_settings.update_morning_brief({"time": "09:15"})
         assert chat_settings.morning_brief_view()["cutoff"] == "12:00"
@@ -219,7 +224,7 @@ def test_legacy_cutoff_not_later_than_send_is_ignored_with_one_warning(settings,
         await chat_settings.load()
         for _ in range(7):
             assert chat_settings.morning_brief_view() == {
-                "enabled": False, "time": "15:00", "cutoff": "18:00", "cutoff_source": "derived"}
+                "enabled": True, "time": "15:00", "cutoff": "18:00", "cutoff_source": "derived"}
         warnings = [record for record in caplog.records if record.name == "looper.agents.chat_settings"]
         assert len(warnings) == 1 and "cutoff" in warnings[0].message
         assert settings[1] == []

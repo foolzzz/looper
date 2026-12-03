@@ -129,14 +129,16 @@ def _prepared(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     return prepared
 
 
-def test_off_the_manager_is_launched_as_before_and_on_only_its_tool_listing_changes(
+def test_explicit_off_keeps_the_launch_byte_identical_and_a_missing_row_adds_only_the_tools(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     async def test(pool: Any) -> None:
         prepared = _prepared(monkeypatch)
-        assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key LIKE 'reminders.%'") == 0
+        # The code default flipped on: an explicit stored false freezes the old default-off launch.
+        await _switch(pool, on=False)
         off = await _converse(tmp_path / "off", [[("looper_overview", {})]], ["hi"])
-        await _switch(pool)
+        # A missing row is the new built-in default: the reminder tools appear without any other change.
+        await pool.execute("DELETE FROM system_settings WHERE key = 'reminders.enabled'")
         on = await _converse(tmp_path / "on", [[("looper_overview", {})]], ["hi"])
         before, after = prepared
 
@@ -168,8 +170,10 @@ def test_only_the_default_manager_has_them_only_while_on_and_only_in_the_users_o
     async def test(pool: Any) -> None:
         await _operator(pool)
         ops = _ops()
+        # Explicit off freezes the old listing; deleting the row restores the new on-by-default state.
+        await _switch(pool, on=False)
         assert not set(NAMES) & set(_names(await ops.current_listing(_web())))
-        await _switch(pool)
+        await pool.execute("DELETE FROM system_settings WHERE key = 'reminders.enabled'")
         assert _names(await ops.current_listing(_web()))[-3:] == NAMES
         assert _names(await ops.current_listing(_dm()))[-3:] == NAMES
         for turn in (_dm(group=True), _dm(sender="ou_someoneelse"), _web(client_id="client-1")):
@@ -718,8 +722,8 @@ def test_nothing_is_sent_while_reminders_are_off_or_the_server_drains(monkeypatc
         now = datetime(2026, 11, 20, 23, 0, tzinfo=UTC)
         await _stored("看 PR", now)
         channel = _Channel()
-        await reminders.ReminderService(channel, clock=_Clock(now)).run_once()  # no switch row: off
-        await _switch(pool, on=False)
+        await _switch(pool, on=False)  # the old no-row off path is now an explicit stored false
+        await reminders.ReminderService(channel, clock=_Clock(now)).run_once()
         await reminders.ReminderService(channel, clock=_Clock(now)).run_once()
         await _switch(pool)
         await reminders.ReminderService(channel, clock=_Clock(now), drain=SimpleNamespace(draining=True)).run_once()
@@ -841,7 +845,7 @@ def test_user_reminder_delivery_is_urgent_at_night_and_over_cap(monkeypatch, hou
 
 
 @pytest.mark.parametrize("mode,channel_id,chat", [
-    ("default", "channel-lark", OP), ("false", "channel-telegram", "123450001"),
+    ("stored_false", "channel-lark", OP), ("in_memory_false", "channel-telegram", "123450001"),
     ("restored", "channel-lark-2", OP),
 ])
 def test_delivery_off_freezes_reminder_post_bytes_and_records(monkeypatch, mode, channel_id, chat):
@@ -853,9 +857,15 @@ def test_delivery_off_freezes_reminder_post_bytes_and_records(monkeypatch, mode,
                                "VALUES ($1, 'lark', true, $2)", channel_id,
                                json.dumps({"operator_sender_id": chat, "allowed_open_ids": [chat]}))
         await _switch(pool)
-        if mode == "restored":
+        if mode == "stored_false":
+            # The code default flipped on: only an explicit stored false keeps the delivery layer frozen.
+            await pool.execute("INSERT INTO system_settings (key, value) VALUES ('delivery.enabled', 'false') "
+                               "ON CONFLICT (key) DO UPDATE SET value = 'false'")
+            await chat_settings.load()
+        elif mode == "restored":
             chat_settings.set_delivery_enabled(True)
-        if mode != "default":
+            chat_settings.set_delivery_enabled(False)
+        else:
             chat_settings.set_delivery_enabled(False)
         calls = []
 

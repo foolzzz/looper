@@ -23,6 +23,28 @@ DSN = os.environ.get("LOOPER_TEST_DATABASE_URL")
 # migration that stalls under load is not reported as a slow test, and a slow test still fails at its own deadline.
 SCHEMA_PHASE_TIMEOUT = 30.0
 
+PROACTIVE_SWITCHES_DEFAULT_ON = (
+    "delivery.enabled",
+    "morning_brief.enabled",
+    "reminders.enabled",
+    "status_card.enabled",
+    "attention.enabled",
+)
+
+
+async def explicit_proactive_switches_off(pool: Any) -> None:
+    """Store ``false`` for the proactive-message switches that are on when the row is absent.
+
+    Tests that freeze the Manager's tool list or prompts against the pre-default-on shape call this so their
+    expectations keep matching an installation that explicitly opted out.
+    """
+    await pool.execute(
+        "INSERT INTO system_settings (key, value) VALUES "
+        "('delivery.enabled', 'false'), ('morning_brief.enabled', 'false'), "
+        "('reminders.enabled', 'false'), ('status_card.enabled', 'false'), "
+        "('attention.enabled', 'false') "
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
+
 
 @contextmanager
 def fresh_database_without_recording(admin_url: str) -> Iterator[tuple[str, float]]:

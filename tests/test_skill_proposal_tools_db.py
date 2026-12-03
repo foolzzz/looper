@@ -13,7 +13,7 @@ from looper.agents.ops import Audience, OpError, Risk, Turn, check_arguments
 from looper.agents.ops import skill_proposals as tools
 from looper.agents.ops.service import DEFAULT_SCOPE, ManagerOps, Platform
 from looper.agents.tiers.manager import TOOLS_CONTRACT
-from tests.db_support import run_db
+from tests.db_support import explicit_proactive_switches_off, run_db
 
 BASELINE = Path(__file__).parent / "fixtures" / "skill_proposals_manager_off.json"
 ITEM = {"action": "create", "name": "release-check", "description": "Use before a release.",
@@ -61,6 +61,8 @@ async def _call(ops: ManagerOps, turn: Turn, item: dict[str, Any] | None = None)
 
 def test_off_listing_and_contract_match_the_fixed_main_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
     async def check(pool: Any) -> None:
+        # Pin the proactive-message switches off: the fixture freezes the pre-default-on listing.
+        await explicit_proactive_switches_off(pool)
         await _seed(pool, mode=None)
         ops, turn = _ops(), Turn("web", "synthetic-chat", message_id="m1")
         baseline = json.loads(BASELINE.read_text())

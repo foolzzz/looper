@@ -20,7 +20,7 @@ from looper.agents.ops import Risk, Tool, Turn, TurnOrigin
 from looper.agents.ops.service import ManagerOps, Platform
 from looper.agents.tiers.manager import ManagerAgent
 from looper.agents.turn_context import SpeakerKind, TURN_CONTEXT_CONTRACT
-from tests.db_support import DSN, run_db
+from tests.db_support import DSN, explicit_proactive_switches_off, run_db
 from tests.lark_cli_stand_in import OPEN_ID, OTHER
 from tests.manager_surface_support import assert_main_surfaces
 from tests.test_manager_session_routing_db import _Rig
@@ -43,6 +43,8 @@ def message(channel="lark", sender=OTHER, *, group=True, **fields):
 
 
 async def seed(pool, *, enabled=True, operator=True):
+    # These checks freeze main's launch bytes; keep the now default-on proactive-message switches explicitly off.
+    await explicit_proactive_switches_off(pool)
     await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, $2), ($3, 'Asia/Shanghai')",
                        chat_settings.TURN_CONTEXT_KEY, "true" if enabled else "false", chat_settings.TIMEZONE_KEY)
     for channel, ids in (("lark", [OPEN_ID, OTHER]), ("lark_bot", [OPEN_ID, OTHER]), ("telegram", ["42", "43"])):

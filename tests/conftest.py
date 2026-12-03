@@ -445,6 +445,15 @@ _DEFAULT_MANAGER = {
 }
 
 # Reads the agents make, answered as a database that holds no projects and no settings yet.
+# The five proactive-message switches are stored false here: on a real install a missing row now turns them on,
+# and the database tests cover that. Unit tests keep the Manager and the replies they measured before that flip.
+_UNIT_PROACTIVE_SWITCHES_OFF = {
+    "delivery.enabled": "false",
+    "morning_brief.enabled": "false",
+    "reminders.enabled": "false",
+    "status_card.enabled": "false",
+    "attention.enabled": "false",
+}
 _AGENT_DB_READS = (
     ("llm_records", "process_record_runs", []),
     ("managers", "get_manager", _DEFAULT_MANAGER),
@@ -463,7 +472,7 @@ _AGENT_DB_READS = (
     ("task_worktrees", "get", None),
     ("tasks", "others_active_in", False),
     ("activity", "list_activity", []),
-    ("system_settings", "get_settings", {}),
+    ("system_settings", "get_settings", _UNIT_PROACTIVE_SWITCHES_OFF),
     ("agent_setting_layers", "list_layers", []),
     # No stored built-in binding: the settings fall to the code's own built-in profile.
     ("profile_registry", "get_profile", None),
@@ -876,8 +885,8 @@ def _own_task_manager_pool(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every test starts with the chat's settings at their defaults (``chat_settings``: stopping a reply, completion
-    turns, the delivery layer and the morning brief off), whatever an earlier one set."""
+    """Every test starts with the chat's settings at their built-in defaults (``chat_settings``: stopping a reply
+    and completion turns off; the delivery layer and the morning brief on), whatever an earlier one set."""
     from looper.agents import chat_settings, persona, session_routing
 
     monkeypatch.setattr(session_routing, "_scenario_routing", {})

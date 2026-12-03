@@ -2,6 +2,8 @@
 and ``status_card.get`` while the switch is off and on.
 
 Each test uses its own schema. The card stays off unless a test turns it on, and the header clock is Shanghai.
+The attention and reminders sections follow their own default-on switches; tests that pin the old card shape store
+an explicit false for them.
 """
 
 from __future__ import annotations
@@ -55,7 +57,7 @@ async def _schedule(pool: Any, project_id: str, name: str) -> str:
 
 def test_an_empty_database_reads_as_empty_and_writes_no_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     from looper.db import projects as db_projects
-    from looper.db import tasks as db_tasks
+    from looper.db import system_settings, tasks as db_tasks
 
     async def test(pool: Any) -> None:
         name_reads: list[Any] = []
@@ -67,6 +69,17 @@ def test_an_empty_database_reads_as_empty_and_writes_no_switch(monkeypatch: pyte
         db_tasks.names_and_projects_of = unread
         db_projects.names_of = unread
         try:
+            # Explicit off freezes the old default-off card: no waiting and no reminders section at all.
+            await system_settings.put_settings(
+                {"attention.enabled": "false", "reminders.enabled": "false"}, pool=pool)
+            frozen = await status_card.snapshot(
+                fleet=_Fleet(), task_router=SimpleNamespace(running_planners=lambda: []), worker_pool=None, now=NOW)
+            assert "等你" not in frozen["text"] and "提醒" not in frozen["text"]
+            assert not [section for section in frozen["sections"]
+                        if section["name"] in ("waiting", "reminders")]
+            # No rows restore the built-in defaults: the same empty install now renders the two zero sections.
+            await system_settings.put_settings(
+                {"attention.enabled": None, "reminders.enabled": None}, pool=pool)
             card = await status_card.snapshot(
                 fleet=_Fleet(), task_router=SimpleNamespace(running_planners=lambda: []), worker_pool=None, now=NOW)
         finally:
@@ -77,9 +90,11 @@ def test_an_empty_database_reads_as_empty_and_writes_no_switch(monkeypatch: pyte
         assert "管家：空闲；排队 0 条" in text
         assert "任务：没有在跑的" in text
         assert "定时任务：没有待发的" in text
-        assert "等你" not in text and "提醒" not in text
+        assert "等你：没有" in text and "提醒：没有待发的" in text
         assert "recent" not in card and "lanes" not in card
         assert _section(card, "tasks")["count"] == 0
+        assert _section(card, "waiting")["state"] == "ok"
+        assert _section(card, "reminders")["next"] is None
         assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key = $1",
                                    status_card.ENABLED_KEY) == 0
 
@@ -149,6 +164,11 @@ def test_a_failed_read_discards_the_half_that_succeeded(monkeypatch: pytest.Monk
     from looper.db import tasks as db_tasks
 
     async def test(pool: Any) -> None:
+        from looper.db import system_settings
+
+        # Pin the old card shape: the waiting/reminders sections belong to their own default-on switches.
+        await system_settings.put_settings(
+            {"attention.enabled": "false", "reminders.enabled": "false"}, pool=pool)
         web = await projects.create_project(name="web", pool=pool)
         await tasks_create(pool, web["id"])
         daily = await _schedule(pool, web["id"], "日报")
@@ -193,6 +213,8 @@ def test_get_conflicts_while_off_and_returns_the_card_once_on(monkeypatch: pytes
     async def test(pool: Any) -> None:
         operation = SimpleNamespace(operation_id="status_card.get")
         server = SimpleNamespace(_managers=None, _task_router=None, _worker_pool=None)
+        # An explicit off keeps the old default-off conflict answer, byte for byte.
+        assert await status_card.update(False) == {"enabled": False}
         with pytest.raises(OpError) as caught:
             await domain.run(server, operation, {}, None, {})
         assert caught.value.code == ErrorCode.CONFLICT
