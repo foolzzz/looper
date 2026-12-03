@@ -3,6 +3,7 @@ import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatPage } from "@/pages/chat";
+import { V1Error } from "@/lib/v1";
 
 let navigate: (query: string) => void;
 
@@ -67,9 +68,9 @@ describe("chat composer flow", () => {
       setter.call(input(), text);
       input().dispatchEvent(new Event("input", { bubbles: true }));
     });
-  const key = (k: string) =>
+  const key = (k: string, extra: Record<string, unknown> = {}) =>
     act(() => {
-      input().dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+      input().dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true, ...extra }));
     });
   const say = async (text: string) => {
     type(text);
@@ -547,5 +548,277 @@ describe("chat composer flow", () => {
     await flush();
     key("Escape");
     expect(input().value).toBe("");
+  });
+
+  describe("per-message steer (default Manager only)", () => {
+    const steerButton = () =>
+      [...container.querySelectorAll("button")].find((b) => b.textContent === "Merge now") as HTMLButtonElement | undefined;
+
+    it("steers staged + draft on a separate stream without cancelling A, keeps Stop targeting A, and updates bubble states", async () => {
+      const closeA = vi.fn();
+      const closeS = vi.fn();
+      const handlers: { emit: Handler; done?: () => void }[] = [];
+      api.streamChatReply.mockImplementation((_id: string, onEvent: Handler, onDone?: () => void) => {
+        handlers.push({ emit: onEvent, done: onDone });
+        return handlers.length === 1 ? closeA : closeS;
+      });
+      api.fetchChatTurn.mockImplementation(async () => {
+        const first = api.sendChat.mock.calls[0];
+        return first
+          ? { message_id: `env-${first[2]}`, client_message_id: first[2], channel: "web", started_at: "",
+              state: "running", method: null, stopping: false, can_interrupt: true, can_steer: true }
+          : null;
+      });
+      api.sendChat
+        .mockResolvedValueOnce({ correlation_id: "corr-A" })
+        .mockResolvedValueOnce({ correlation_id: "corr-S" });
+
+      await mount();
+      await say("turn A");
+      const idA = api.sendChat.mock.calls[0][2];
+      expect(input().placeholder).toMatch(/Enter queues · (Ctrl|⌘)\+Enter merges now, Esc stops/);
+      expect(steerButton()).toBeTruthy();
+
+      await say("staged 1");
+      type("draft 2");
+      key("Enter", { ctrlKey: true });
+      await flush();
+
+      // A's stream stays open; S uses its own sendChat + streamChatReply with delivery="steer".
+      expect(closeA).not.toHaveBeenCalled();
+      expect(api.sendChat).toHaveBeenCalledTimes(2);
+      expect(api.sendChat.mock.calls[1][0]).toBe("staged 1\n\ndraft 2");
+      expect(api.sendChat.mock.calls[1][4]).toMatchObject({ delivery: "steer" });
+      expect(input().value).toBe("");
+      expect(sessionStorage.getItem(`looper-chat-staged-${SID}`)).toBeNull();
+
+      const idS = api.sendChat.mock.calls[1][2];
+      const bubbleS = () => container.querySelector(`[data-message-id="${idS}"]`);
+      expect(bubbleS()?.getAttribute("data-steer-state")).toBe("merging");
+      expect(bubbleS()?.textContent).toContain("Merging…");
+
+      // Stop still targets A, not S.
+      key("Escape");
+      await flush();
+      expect(api.stopChatReply).toHaveBeenCalledWith(idA);
+
+      // Server confirms S merged into A.
+      act(() => handlers[1].emit({ kind: "agent.phase", payload: { label: "已并入当前回复", steer: "merged" } }));
+      await flush();
+      expect(bubbleS()?.getAttribute("data-steer-state")).toBe("merged");
+      expect(bubbleS()?.textContent).toContain("Merged into this turn");
+
+      // A delivers the combined answer; S receives its final merged marker.
+      act(() => {
+        handlers[0].emit({ kind: "answer.final", payload: { text: "Combined answer for A and S", outcome: "answered" } });
+        handlers[1].emit({ kind: "answer.final", payload: { text: "（已并入上一条的回复）", outcome: "answered" } });
+        handlers[1].done?.();
+      });
+      await flush();
+      expect(container.textContent).toContain("Combined answer for A and S");
+      expect(bubbleS()?.getAttribute("data-steer-state")).toBe("merged");
+    });
+
+    it("shows queued state and renders S's own answer when steer falls back to the queue", async () => {
+      const handlers: { emit: Handler; done?: () => void }[] = [];
+      api.streamChatReply.mockImplementation((_id: string, onEvent: Handler, onDone?: () => void) => {
+        handlers.push({ emit: onEvent, done: onDone });
+        return () => {};
+      });
+      api.fetchChatTurn.mockImplementation(async () => {
+        const first = api.sendChat.mock.calls[0];
+        return first
+          ? { message_id: `env-${first[2]}`, client_message_id: first[2], channel: "web", started_at: "",
+              state: "running", method: null, stopping: false, can_interrupt: true, can_steer: true }
+          : null;
+      });
+
+      await mount();
+      await say("turn A");
+      type("follow up");
+      act(() => steerButton()!.click());
+      await flush();
+
+      const idS = api.sendChat.mock.calls[1][2];
+      const bubbleS = () => container.querySelector(`[data-message-id="${idS}"]`);
+      act(() => handlers[1].emit({ kind: "agent.phase", payload: { label: "已回到队列", steer: "queued" } }));
+      await flush();
+      expect(bubbleS()?.getAttribute("data-steer-state")).toBe("queued");
+      expect(bubbleS()?.textContent).toContain("Queued");
+
+      act(() => handlers[0].emit({ kind: "answer.final", payload: { text: "Answer A", outcome: "answered" } }));
+      act(() => handlers[1].emit({ kind: "answer.delta", payload: { text: "Answer S" } }));
+      act(() => handlers[1].emit({ kind: "answer.final", payload: { text: "Answer S", outcome: "answered" } }));
+      act(() => handlers[1].done?.());
+      await flush();
+      expect(container.textContent).toContain("Answer S");
+      expect(bubbleS()?.getAttribute("data-steer-state")).toBeNull();
+    });
+
+    it("shows the unconfirmed-disconnect state when S's stream ends without a final (restart case)", async () => {
+      const handlers: { emit: Handler; done?: () => void }[] = [];
+      api.streamChatReply.mockImplementation((_id: string, onEvent: Handler, onDone?: () => void) => {
+        handlers.push({ emit: onEvent, done: onDone });
+        return () => {};
+      });
+      api.fetchChatTurn.mockImplementation(async () => {
+        const first = api.sendChat.mock.calls[0];
+        return first
+          ? { message_id: `env-${first[2]}`, client_message_id: first[2], channel: "web", started_at: "",
+              state: "running", method: null, stopping: false, can_interrupt: true, can_steer: true }
+          : null;
+      });
+
+      await mount();
+      await say("turn A");
+      type("steer before restart");
+      key("Enter", { metaKey: true });
+      await flush();
+
+      const idS = api.sendChat.mock.calls[1][2];
+      act(() => handlers[1].emit({ kind: "agent.phase", payload: { label: "已并入当前回复", steer: "merged" } }));
+      act(() => handlers[1].done?.());
+      await flush();
+      const bubbleS = container.querySelector(`[data-message-id="${idS}"]`);
+      expect(bubbleS?.getAttribute("data-steer-state")).toBe("disconnected");
+      expect(bubbleS?.textContent).toContain("Connection lost");
+    });
+
+    it("hides hint and button when can_steer is false, and Ctrl+Enter keeps the draft with an OFF notice", async () => {
+      api.fetchChatTurn.mockImplementation(async () => {
+        const first = api.sendChat.mock.calls[0];
+        return first
+          ? { message_id: `env-${first[2]}`, client_message_id: first[2], channel: "web", started_at: "",
+              state: "running", method: null, stopping: false, can_interrupt: true, can_steer: false }
+          : null;
+      });
+      await mount();
+      await say("turn A");
+      expect(input().placeholder).toBe("Replying… Enter queues, Esc stops");
+      expect(steerButton()).toBeUndefined();
+
+      type("keep this draft");
+      key("Enter", { ctrlKey: true });
+      await flush();
+      expect(api.sendChat).toHaveBeenCalledTimes(1);
+      expect(input().value).toBe("keep this draft");
+      expect(container.textContent).toContain("Mid-turn merge is off.");
+    });
+
+    it("restores draft and staged and shows OFF notice on a 409 mid_turn_input_off refusal", async () => {
+      api.fetchChatTurn.mockImplementation(async () => {
+        const first = api.sendChat.mock.calls[0];
+        return first
+          ? { message_id: `env-${first[2]}`, client_message_id: first[2], channel: "web", started_at: "",
+              state: "running", method: null, stopping: false, can_interrupt: true, can_steer: true }
+          : null;
+      });
+      api.sendChat
+        .mockResolvedValueOnce({ correlation_id: "corr-A" })
+        .mockRejectedValueOnce(new V1Error(409, "mid_turn_input_off", "Mid-turn input is off."));
+
+      await mount();
+      await say("turn A");
+      await say("staged 1");
+      type("draft 2");
+      key("Enter", { ctrlKey: true });
+      await flush();
+
+      expect(input().value).toBe("draft 2");
+      expect(container.textContent).toContain("staged 1");
+      expect(container.textContent).toContain("Mid-turn merge is off.");
+      expect(steerButton()).toBeUndefined();
+    });
+
+    it("refuses steer on a non-default Manager and leaves Planner Ctrl+Enter untouched", async () => {
+      api.fetchChatTargets.mockResolvedValue([MANAGER, otherManager, PLANNER]);
+      api.fetchChatTurn.mockImplementation(async () => {
+        const last = api.sendChat.mock.calls.at(-1);
+        return last
+          ? { message_id: `env-${last[2]}`, client_message_id: last[2], channel: "web", started_at: "",
+              state: "running", method: null, stopping: false, can_interrupt: true, can_steer: true }
+          : null;
+      });
+      await mount();
+
+      // Non-default Manager: no hint, no button, Ctrl+Enter keeps draft + explains why.
+      await go("target=manager-other");
+      await say("turn on other");
+      expect(steerButton()).toBeUndefined();
+      expect(input().placeholder).not.toContain("merges now");
+      type("keep on other");
+      key("Enter", { ctrlKey: true });
+      await flush();
+      expect(api.sendChat).toHaveBeenCalledTimes(1);
+      expect(input().value).toBe("keep on other");
+      expect(container.textContent).toContain("default Manager");
+
+      // Planner: no hint, no button, Ctrl+Enter is not prevented and shows no notice.
+      await go("target=planner-t1");
+      await say("turn on planner");
+      expect(steerButton()).toBeUndefined();
+      expect(input().placeholder).toBe("Replying… Enter queues");
+      type("keep on planner");
+      const ev = new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true });
+      act(() => { input().dispatchEvent(ev); });
+      await flush();
+      expect(ev.defaultPrevented).toBe(false);
+      expect(api.sendChat).toHaveBeenCalledTimes(2);
+      expect(input().value).toBe("keep on planner");
+    });
+
+    it("aborts an in-flight steer stream on thread switch without stopping the server", async () => {
+      const closeS = vi.fn();
+      let calls = 0;
+      api.streamChatReply.mockImplementation(() => (++calls === 1 ? () => {} : closeS));
+      api.fetchChatTurn.mockImplementation(async () => {
+        const first = api.sendChat.mock.calls[0];
+        return first
+          ? { message_id: `env-${first[2]}`, client_message_id: first[2], channel: "web", started_at: "",
+              state: "running", method: null, stopping: false, can_interrupt: true, can_steer: true }
+          : null;
+      });
+      api.fetchChatSession.mockImplementation(async (id: string) => ({ session_id: id, channel: "web" }));
+
+      await mount();
+      await say("turn A");
+      type("steer msg");
+      key("Enter", { ctrlKey: true });
+      await flush();
+      await go("conversation=session-b");
+      expect(closeS).toHaveBeenCalledOnce();
+      expect(api.stopChatReply).not.toHaveBeenCalled();
+    });
+
+    it("clears the merging label if S answers as its own turn without a steer phase event", async () => {
+      const handlers: { emit: Handler; done?: () => void }[] = [];
+      api.streamChatReply.mockImplementation((_id: string, onEvent: Handler, onDone?: () => void) => {
+        handlers.push({ emit: onEvent, done: onDone });
+        return () => {};
+      });
+      api.fetchChatTurn.mockImplementation(async () => {
+        const first = api.sendChat.mock.calls[0];
+        return first
+          ? { message_id: `env-${first[2]}`, client_message_id: first[2], channel: "web", started_at: "",
+              state: "running", method: null, stopping: false, can_interrupt: true, can_steer: true }
+          : null;
+      });
+      await mount();
+      await say("turn A");
+      type("late steer");
+      key("Enter", { ctrlKey: true });
+      await flush();
+      const idS = api.sendChat.mock.calls[1][2];
+      expect(container.querySelector(`[data-message-id="${idS}"]`)?.getAttribute("data-steer-state")).toBe("merging");
+
+      act(() => {
+        handlers[1].emit({ kind: "answer.delta", payload: { text: "Direct answer" } });
+        handlers[1].emit({ kind: "answer.final", payload: { text: "Direct answer", outcome: "answered" } });
+        handlers[1].done?.();
+      });
+      await flush();
+      expect(container.textContent).toContain("Direct answer");
+      expect(container.querySelector(`[data-message-id="${idS}"]`)?.getAttribute("data-steer-state")).toBeNull();
+    });
   });
 });
