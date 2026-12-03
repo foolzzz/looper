@@ -2047,3 +2047,95 @@ def test_sweep_leaves_unrecorded_process_in_its_own_session(tmp_path: Path) -> N
     finally:
         process.kill()
         process.wait(timeout=2)
+
+
+# --- Records are replaced atomically ---
+
+
+def test_a_record_is_never_seen_empty_or_partial_while_it_is_rewritten(tmp_path: Path) -> None:
+    directory = tmp_path / "records"
+    directory.mkdir()
+    tree = {1000 + i: f"started {i}" for i in range(200)}  # big enough that a plain write is not one chunk
+    stop = threading.Event()
+    failures: list[str] = []
+
+    def _writer() -> None:
+        while not stop.is_set():
+            proc_tree._write_record(directory, 4242, "s", (1, "x"), tree=tree)
+
+    def _reader(path: Path) -> None:
+        while not stop.is_set():
+            try:
+                text = path.read_text()
+            except FileNotFoundError:
+                continue
+            try:
+                assert len(json.loads(text)["tree"]) == len(tree)
+            except Exception as error:  # noqa: BLE001 - collected, asserted in the test body
+                failures.append(f"{type(error).__name__}: {text[:40]!r}")
+                return
+
+    path = proc_tree._write_record(directory, 4242, "s", (1, "x"), tree=tree)
+    threads = [threading.Thread(target=_writer), threading.Thread(target=_reader, args=(path,))]
+    for thread in threads:
+        thread.start()
+    time.sleep(1.0)
+    stop.set()
+    for thread in threads:
+        thread.join()
+    assert failures == []
+    assert [p.name for p in directory.iterdir()] == ["4242.json"]  # no temp file is left
+
+
+def test_a_failed_record_write_leaves_no_temp_file_and_keeps_the_old_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = proc_tree._write_record(tmp_path, 7, "s", (1, "x"))
+    before = path.read_text()
+
+    def _boom(src: Any, dst: Any) -> None:
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(proc_tree.os, "replace", _boom)
+    with pytest.raises(OSError):
+        proc_tree._write_record(tmp_path, 7, "s2", (1, "x"))
+    assert path.read_text() == before
+    assert [p.name for p in tmp_path.iterdir()] == ["7.json"]
+
+
+def test_the_sweep_keeps_a_record_that_is_being_rewritten(
+    runtime_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(proc_tree, "_REREAD_DELAY_SEC", 0.5)
+    other_server = subprocess.Popen(["/bin/sleep", "30"])  # another server on this runtime root, still running
+    try:
+        started = proc_tree._start_time(other_server.pid)
+        assert started is not None
+        pid, agent_started = _exited()
+        path = _record(runtime_root, pid, agent_started, (other_server.pid, started))
+        complete = path.read_text()
+        path.write_text("")  # a writer has truncated it and not yet written
+
+        def _finish() -> None:
+            time.sleep(0.1)
+            path.write_text(complete)
+
+        writer = threading.Thread(target=_finish)
+        writer.start()
+        try:
+            asyncio.run(proc_tree.sweep(runtime_root))
+        finally:
+            writer.join()
+        assert path.read_text() == complete  # its server runs, so the record is left alone, not deleted
+    finally:
+        other_server.kill()
+        other_server.wait()
+
+
+def test_the_sweep_still_removes_a_record_that_stays_corrupt(runtime_root: Path) -> None:
+    directory = runtime_root / proc_tree.RECORDS_DIR
+    directory.mkdir(parents=True)
+    corrupt = directory / "99.json"
+    corrupt.write_text("{not json")
+    asyncio.run(proc_tree.sweep(runtime_root))
+    assert not corrupt.exists()
