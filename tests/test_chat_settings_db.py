@@ -41,12 +41,14 @@ def test_the_completion_turns_setting_is_stored_alone_and_loaded(monkeypatch: py
         async with _api(tmp_path, pool, None) as (call, _):
             await chat_settings.load()
             assert chat_settings.completion_turns() is chat_settings.CompletionTurns.DM_ONLY  # no row: the default
+            assert not chat_settings.completion_turns_for_schedules()  # the default does not cover scheduled runs
             await call("chat_settings.update", {"stop_enabled": True})
             status, answer = await call("chat_settings.update", {"completion_turns": "dm_only", "research_order": False, "ledger_enabled": False})
             assert status == 200 and answer["result"] == {"stop_enabled": True, "completion_turns": "dm_only", "research_order": False, "ledger_enabled": False}
             chat_settings.set_completion_turns(chat_settings.CompletionTurns.OFF)  # a restart
             await chat_settings.load()
             assert chat_settings.completion_turns() is chat_settings.CompletionTurns.DM_ONLY
+            assert chat_settings.completion_turns_for_schedules()  # a stored dm_only keeps covering them
             status, answer = await call("chat_settings.update", {"completion_turns": "off"})
             assert status == 200 and answer["result"]["completion_turns"] == "off"
             chat_settings.set_completion_turns(chat_settings.CompletionTurns.DM_ONLY)  # a restart: an explicit off stays off
@@ -60,6 +62,7 @@ def test_the_completion_turns_setting_is_stored_alone_and_loaded(monkeypatch: py
             assert chat_settings.completion_turns() is chat_settings.CompletionTurns.DM_ONLY
             status, answer = await call("chat_settings.update", {"completion_turns": None})
             assert answer["result"]["completion_turns"] == "dm_only"  # null: the built-in default
+            assert not chat_settings.completion_turns_for_schedules()
             assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key = $1",
                                        chat_settings.COMPLETION_TURNS_KEY) == 0
             await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, 'garbage')",

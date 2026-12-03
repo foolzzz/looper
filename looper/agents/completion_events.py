@@ -234,6 +234,9 @@ async def _schedule_state(manager_id: str, target: str, channel_id: str, chat: s
     direct chat while the turn would run in the operator's main session."""
     if chat_settings.completion_turns() is chat_settings.CompletionTurns.OFF:
         return "skipped", "off"
+    if not chat_settings.completion_turns_for_schedules():
+        # The built-in default covers only runs a person started; an unattended firing keeps its code notice.
+        return "skipped", "off"
     if target != "dm":
         return "skipped", "group_chat"
     # A schedule's direct chat is never main's when sessions are routed (``dispatch_completion``).

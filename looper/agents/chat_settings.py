@@ -138,6 +138,8 @@ DEFAULT_COMPLETION_TURNS = CompletionTurns.DM_ONLY
 
 _stop_enabled = DEFAULT_STOP_ENABLED
 _completion_turns = DEFAULT_COMPLETION_TURNS
+# Whether the operator stored a value: the built-in default covers runs a person started, not scheduled ones.
+_completion_turns_explicit = False
 _research_order = DEFAULT_RESEARCH_ORDER
 _metrics_enabled = DEFAULT_METRICS_ENABLED
 _outbound_enabled = DEFAULT_OUTBOUND_ENABLED
@@ -167,10 +169,17 @@ def completion_turns() -> CompletionTurns:
     return _completion_turns
 
 
-def set_completion_turns(value: CompletionTurns) -> None:
+def completion_turns_for_schedules() -> bool:
+    """Whether a schedule run's end may wait for a completion turn: the operator stored ``dm_only``. The built-in
+    default does not cover them (each firing would pay for a turn)."""
+    return _completion_turns is CompletionTurns.DM_ONLY and _completion_turns_explicit
+
+
+def set_completion_turns(value: CompletionTurns, *, explicit: bool = True) -> None:
     """Apply a value in memory only (``load`` and ``update`` store it; tests use this directly)."""
-    global _completion_turns
+    global _completion_turns, _completion_turns_explicit
     _completion_turns = CompletionTurns(value)
+    _completion_turns_explicit = explicit
 
 
 def research_order() -> bool:
@@ -547,7 +556,7 @@ async def load() -> bool:
         # A damaged stored value must not read as "on": it falls back to off, not to the default.
         logger.warning("Ignoring an invalid %s; completion turns stay off", COMPLETION_TURNS_KEY)
         turns = CompletionTurns.OFF
-    set_completion_turns(turns)
+    set_completion_turns(turns, explicit=COMPLETION_TURNS_KEY in stored)
     status_card.apply_stored(stored.get(status_card.ENABLED_KEY))
     receipts_settings.apply_stored(stored.get(receipts_settings.ENABLED_KEY))
     browser_settings.apply_stored(stored)

@@ -886,6 +886,7 @@ def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     # Pinned to the earlier behaviour (off): the suite's notice paths assume it; the real default is pinned in
     # tests/test_chat_settings_db.py and tests/test_completion_default_on_db.py.
     monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.OFF)
+    monkeypatch.setattr(chat_settings, "_completion_turns_explicit", False)
     monkeypatch.setattr(chat_settings, "_metrics_enabled", chat_settings.DEFAULT_METRICS_ENABLED)
     monkeypatch.setattr(chat_settings, "_delivery_enabled", chat_settings.DEFAULT_DELIVERY_ENABLED)
     monkeypatch.setattr(chat_settings, "_morning_brief_enabled", chat_settings.DEFAULT_MORNING_BRIEF_ENABLED)
