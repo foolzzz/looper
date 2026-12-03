@@ -237,7 +237,7 @@ def test_a_message_a_turn_failed_on_waits_for_the_user_and_reminders_come_again(
     run_db(test, monkeypatch)
 
 
-def test_reminders_come_at_the_projects_interval_while_the_gate_waits_for_the_user(
+def test_the_first_reminder_comes_at_the_projects_interval_while_the_gate_waits_for_the_user(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def test(pool: Any) -> None:
@@ -260,16 +260,14 @@ def test_reminders_come_at_the_projects_interval_while_the_gate_waits_for_the_us
         assert thread[0]["text"].startswith("Still waiting for you (25 h): storage")
         activity = await pool.fetch("SELECT summary FROM activity WHERE task_id = 'task-a'")
         assert [r["summary"] for r in activity] == ["Gate g1 still waits for the user (waited 25 h); reminder noted"]
-        # Just reminded: not again until the interval passes once more.
+        # Just reminded: the next backoff point (two intervals since it opened) has not passed.
         assert await reminders.run_once() == 0
 
-        await pool.execute("UPDATE task_user_gates SET last_reminded_at = $1", long_ago)
         # A message of the user's waits for the Planner, not for the user: no reminder.
         await _user("task-a", "PostgreSQL")
         await pool.execute("UPDATE task_user_gate_messages SET created_at = $1", long_ago)
         assert await user_gates.due_reminders(pool=pool) == []
         await pool.execute("UPDATE task_user_gates SET delivered_through = (SELECT max(id) FROM task_user_gate_messages)")
-        assert len(await user_gates.due_reminders(pool=pool)) == 1
         # A project that reminds every 48 hours, or never, and a stopped task get none.
         await pool.execute("UPDATE projects SET gate_reminder_hours = 48")
         assert await user_gates.due_reminders(pool=pool) == []
@@ -277,6 +275,43 @@ def test_reminders_come_at_the_projects_interval_while_the_gate_waits_for_the_us
         assert await user_gates.due_reminders(pool=pool) == []
         await pool.execute("UPDATE projects SET gate_reminder_hours = NULL; UPDATE tasks SET status = 'stopped'")
         assert await user_gates.due_reminders(pool=pool) == []
+
+    run_db(test, monkeypatch)
+
+
+def test_reminders_back_off_one_two_four_intervals_then_stop_anchored_to_the_open_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def test(pool: Any) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        from looper.agents.gate_service import GateReminders
+        from looper.db import user_gates
+
+        project = await _project(pool)
+        await _task(pool, "task-a", "waiting_user", project)
+        now = datetime.now(timezone.utc)
+        await _plan_with_gate(pool, state="open", opened_at=now - timedelta(hours=25))
+        reminders = GateReminders()
+
+        # First reminder after one interval (24h) since the gate opened.
+        assert await reminders.run_once() == 1
+        # The schedule is anchored to the open time: moving last_reminded_at cannot hurry or delay the next one.
+        await pool.execute("UPDATE task_user_gates SET last_reminded_at = now() - interval '100 hours'")
+        assert await user_gates.due_reminders(pool=pool) == []  # two intervals (48h) since open have not passed
+        await pool.execute("UPDATE task_user_gates SET opened_at = now() - interval '49 hours'")
+        assert await reminders.run_once() == 1  # second reminder, at 2x the interval
+        assert await reminders.run_once() == 0  # four intervals (96h) since open have not passed
+        await pool.execute("UPDATE task_user_gates SET opened_at = now() - interval '100 hours'")
+        assert await reminders.run_once() == 1  # third reminder, at 4x the interval
+
+        # Three reminders over the first week, then no more however long the gate keeps waiting: it stays in
+        # Needs you and the morning brief until it is answered.
+        (row,) = await user_gates.list_for_task("task-a", pool=pool)
+        assert row["reminders"] == 3
+        await pool.execute("UPDATE task_user_gates SET opened_at = now() - interval '365 days'")
+        assert await user_gates.due_reminders(pool=pool) == []
+        assert await reminders.run_once() == 0
 
     run_db(test, monkeypatch)
 

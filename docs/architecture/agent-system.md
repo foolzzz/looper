@@ -5646,6 +5646,16 @@ evaluation is required before the original schedule requirement is complete.
   the busy skips it causes; the alert starts only while `last_ok_at` is still
   the one its deadline came from, so a run that goes well while the pass looks
   raises none), recovered the same way.
+  A chat receives at most one alert of one kind for one schedule per 24 hours.
+  Later episodes of that kind, and the recovery of each of those episodes, are
+  recorded on the dashboard only. The next alert of that kind that does reach
+  the chat begins `24 小时内第 N 次告警：`, where N is how many episodes of it
+  the closed window held. While a failures alert is open, a stale alert is not
+  sent: it and its recovery stay on the dashboard. A failed run's own message
+  follows the same 24-hour limit per schedule. The limit is a row of
+  `schedule_notice_pacing` (when that kind last reached the chat, and how many
+  episodes were kept off it since), not text parsed from a message. A schedule
+  with no chat target is not limited.
   `notify_format` selects the run message independently of `notify`:
   - `report` keeps the operator's status line, summary, cost and dashboard
     link on success and failure. The summary preserves line breaks, drops
@@ -5674,8 +5684,9 @@ evaluation is required before the original schedule requirement is complete.
   `lark-cli im +messages-send --as bot --user-id`), to a chat the channel's
   sender allowlist allows. Every message is recorded in
   `schedule_notifications`: `sent`, `failed` with the reason (such as a channel
-  that is not running), or `dashboard` (no chat, an alert under `never`, or
-  an alert/recovery for a `deliverable` schedule, a removed target, or no sender).
+  that is not running), or `dashboard` (no chat, an alert under `never`, an
+  alert/recovery for a `deliverable` schedule, a removed target, no sender, or
+  a repeat the 24-hour limit or an open failures alert kept off the chat).
   Pre-send refusals retain their reason in `error`; only messages handed to
   the sender are recorded as `sent` or `failed`.
   An alert and its recovery are one episode of one alert kind of one schedule.
@@ -5689,8 +5700,11 @@ evaluation is required before the original schedule requirement is complete.
   the notice written afterwards carries the number the flip answered. A row
   has no due time, and is not sent, until that text is written. A notice that
   does not go to a chat (no target, `notify=never`, a `deliverable` schedule,
-  an unconfirmed subscription target, a removed target, no sender) settles its
-  row as `dashboard`. A recovery of an alert that started before the episodes
+  an unconfirmed subscription target, a removed target, no sender, a repeat the
+  24-hour limit kept off the chat, a stale alert while a failures alert is
+  open, or the recovery of such an alert) settles its
+  row as `dashboard`. `suppressed` on that row marks the last three, so the
+  recovery follows the alert onto the dashboard. A recovery of an alert that started before the episodes
   were recorded takes a new number with no alert row, and is sent as a plain
   recovery. Completion notices are not rows of these tables. A failed
   completion send, whether the sender raised or returned `(False, error)`, is
@@ -9137,12 +9151,17 @@ and `gate_timeout_seconds`, which check a schedule before a run starts.
   `delivered` `kept`); starting over drops the gates and their discussions,
   and keeps the conclusions already written, like every supplement.
 - **Reminders.** Every 5 minutes `GateReminders` notes each gate that has
-  waited for the user for its project's `gate_reminder_hours` since its
-  opening, the last message the user or the Planner wrote in it and its last
-  reminder: a `reminder` note in its discussion, which the courier posts to
-  the gate's chat, and a line in the task's activity. With `delivery.enabled`
-  on, the courier first takes the delivery layer's decision on it (see
-  "Proactive messages: the delivery layer"): blocking, so always sent.
+  waited for the user and whose next point since it opened has passed: one,
+  two and four times the project's `gate_reminder_hours`, then no further
+  reminder (the gate stays in Needs you and the morning brief until it is
+  answered). The points are measured from when the gate opened, so a late
+  pass does not move the later ones. Each note is a `reminder` in its
+  discussion, which the courier posts to the gate's chat, and a line in the
+  task's activity. With `delivery.enabled` on, the courier first takes the
+  delivery layer's decision (see "Proactive messages: the delivery layer"):
+  the gate's opening notice and its first reminder are blocking, so always
+  sent; from the second reminder on the message is ordinary proactive traffic
+  and respects quiet hours and the daily cap.
 - **The chat.** A gate's messages also go to a chat (`gate_service.gate_chat`):
   the Lark direct message or group (the requester @-mentioned) or the
   Telegram chat its task came from, else, for a task asked for on the
@@ -10119,7 +10138,8 @@ PostgreSQL is a hard startup dependency. All data paths:
 | `schedule_runs` | Each firing of a schedule: `scheduled_for`, `fired_at`, `trigger` (`scheduled`, `catch_up`, `manual`), `missed`, `status` (`queued`, `gating`, `running`, then once `completed`, `failed`, `stopped`, `cancelled`, `timed_out`, `gate_failed`, or `skipped_overlap`, `skipped_missed`, `skipped_gate`, `skipped_budget`, `skipped_busy`), `task_id` (null when skipped, or once the task is deleted), `summary`, `cost_usd`, `error`, `gate_output`, `run_timeout_seconds` (the timeout it started with; null: none), `carried_from` (the latest run whose unfinished input it was given), `carried_on` (its own unfinished input was handed on to a later run), `finished_at`, `firings` (how many firings it stands for: a repeated skip is counted on one run, from `scheduled_for` to `finished_at`); going with its schedule |
 | `schedule_notifications` | Every message about a schedule: `run_id`, `kind` (`run`, and an `_alert` and a `_recovered` for each of `failures`, `stale`, `deadline`, `overlap`, `check`, `skip`), `channel`, `chat`, `text`, `status` (`sent`, `failed`, `dashboard`), `error`, `manager_event_id` (the completion event that told a run's message: the Manager's reply or its fallback; NULL otherwise; a partial index, built online on an existing database); going with its schedule |
 | `schedule_notice_episodes` | The latest episode of one alert kind of one schedule: `schedule_id`, `kind`, `episode`, `is_open`; goes with its schedule |
-| `schedule_notice_retries` | One episode of one alert kind of one schedule: `schedule_id`, `kind` (`failures`, `stale`, `deadline`, `overlap`, `check`, `skip`; a completion notice is not a row), `episode` (increases when that kind's failure period opens and is not reused), `role` (`alert` or `recovery`), `run_id` (null when the notice has no run), `state` (`pending`, claim `sending`, then `sent`, `uncertain`, `gave_up`, `superseded` or `dashboard`), `retries` (at most 3, backoff 1 then 5 then 15 minutes), `next_attempt_at`, `error`, `failures` (the streak on a failure alert), `text` (the plain body; a recovery's supplement is chosen when the row is claimed), `channel`, `chat` (the target when the text was written, then the target of the latest claimed send), `created_at` (the scheduler clock); unique on `(schedule_id, kind, episode, role)`; goes with its schedule. Terminal rows stay until prune. A restart leaves `pending` and settles `sending` to `uncertain`, which is not sent again. A notice still `sending` is described as maybe not delivered. Each send of a row uses the idempotency key `looper-notice-<id>` (one derived key per part when the text is split). An unknown during a failed-delivery streak is sent again within one hour of `created_at`; otherwise it is not. A resend already queued that way is not superseded when its episode closes: it keeps that backoff inside the hour and ends `gave_up` when the hour ends or the retries are used, and the chat is told `补发失败，未送达：原定 <local time> 发出` |
+| `schedule_notice_retries` | One episode of one alert kind of one schedule: `schedule_id`, `kind` (`failures`, `stale`, `deadline`, `overlap`, `check`, `skip`; a completion notice is not a row), `episode` (increases when that kind's failure period opens and is not reused), `role` (`alert` or `recovery`), `run_id` (null when the notice has no run), `state` (`pending`, claim `sending`, then `sent`, `uncertain`, `gave_up`, `superseded` or `dashboard`), `retries` (at most 3, backoff 1 then 5 then 15 minutes), `next_attempt_at`, `error`, `failures` (the streak on a failure alert), `text` (the plain body; a recovery's supplement is chosen when the row is claimed), `channel`, `chat` (the target when the text was written, then the target of the latest claimed send), `suppressed` (a product rule kept this notice off the chat: the 24-hour repeat limit, a stale alert while a failures alert is open, or the recovery of such an alert), `created_at` (the scheduler clock); unique on `(schedule_id, kind, episode, role)`; goes with its schedule. Terminal rows stay until prune. A restart leaves `pending` and settles `sending` to `uncertain`, which is not sent again. A notice still `sending` is described as maybe not delivered. Each send of a row uses the idempotency key `looper-notice-<id>` (one derived key per part when the text is split). An unknown during a failed-delivery streak is sent again within one hour of `created_at`; otherwise it is not. A resend already queued that way is not superseded when its episode closes: it keeps that backoff inside the hour and ends `gave_up` when the hour ends or the retries are used, and the chat is told `补发失败，未送达：原定 <local time> 发出` |
+| `schedule_notice_pacing` | One row per schedule and notice kind (`run`, or an alert family): `last_chat_at` (when a message of that kind last reached the chat) and `suppressed_episodes` (alert episodes kept off the chat since); the 24-hour repeat limit reads and writes this row. Goes with its schedule |
 | `system_settings` | Settings shared by the whole system, one value per key (no row = the built-in default), such as the last library import's report and the scheduler's `scheduler.min_interval_seconds` and `scheduler.run_timeout_seconds` |
 | `library_items` | The capability catalog: kind, name, `origin` (`machine`, `upload`, `git`, `ui` or `project`), `modified`, `owner_project_id` (a project-authored item; goes with its project), `description`, source label, declared version, `sha256` of the files, size, file count, `imported_at`, `skill_version` (the current project-skill version; null when the item has none) |
 | `library_files` | Each catalog item's files: relative path, UTF-8 content, sha256, executable bit |

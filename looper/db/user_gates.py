@@ -259,34 +259,46 @@ async def add_user_message(
         return await get(task_id, label, pool=conn), dict(added)
 
 
+# The reminder backoff after a gate opens, as multiples of the project's ``gate_reminder_hours``: the first reminder
+# after one interval, the second after two, the third after four, then no more. Each is anchored to the gate's open
+# time, so the send times do not drift, and the gate stays in Needs you and the morning brief until it is answered.
+REMINDER_BACKOFF_FACTORS = (1, 2, 4)
+MAX_REMINDERS = len(REMINDER_BACKOFF_FACTORS)
+
+
 async def due_reminders(*, pool: asyncpg.Pool | None = None) -> list[dict[str, Any]]:
     """The gates that wait for the user (none of the user's messages waits for the Planner, but those a turn failed
-    on), in a running task, whose project reminds (``gate_reminder_hours``, NULL 24, not 0), for longer than that
-    since the latest of their opening, the last message the user or the Planner wrote in them and their last
-    reminder."""
+    on), in a running task, whose project reminds (``gate_reminder_hours``, NULL 24, not 0), and whose next backoff
+    point since the gate opened has passed: one interval, then two, then four, at most ``MAX_REMINDERS`` reminders."""
     pool = pool or get_pool()
     rows = await pool.fetch(
         """
         SELECT g.*, s.step_key, t.project_id, COALESCE(p.gate_reminder_hours, 24) AS reminder_hours,
-               GREATEST(g.opened_at, g.last_reminded_at,
-                        (SELECT max(m.created_at) FROM task_user_gate_messages m
-                         WHERE m.step_id = g.step_id AND m.role IN ('user', 'planner'))) AS quiet_since
+               g.opened_at AS quiet_since
         FROM task_user_gates g
         JOIN task_steps s ON s.id = g.step_id
         JOIN tasks t ON t.id = g.task_id
         LEFT JOIN projects p ON p.id = t.project_id
         WHERE g.state = ANY($1::text[]) AND t.status = ANY($2::text[]) AND t.completed_at IS NULL
           AND COALESCE(p.gate_reminder_hours, 24) > 0
+          AND g.reminders < $3
           AND NOT EXISTS (SELECT 1 FROM task_user_gate_messages m WHERE m.step_id = g.step_id AND m.role = 'user'
                           AND m.id > GREATEST(g.delivered_through, g.failed_through))
-          AND GREATEST(g.opened_at, g.last_reminded_at,
-                       (SELECT max(m.created_at) FROM task_user_gate_messages m
-                        WHERE m.step_id = g.step_id AND m.role IN ('user', 'planner')))
-              + make_interval(hours => COALESCE(p.gate_reminder_hours, 24)) <= now()
+          AND g.opened_at + make_interval(
+                  hours => COALESCE(p.gate_reminder_hours, 24)
+                  * CASE g.reminders WHEN 0 THEN 1 WHEN 1 THEN 2 ELSE 4 END) <= now()
         ORDER BY g.opened_at
         """,
-        list(WAITING), list(ACTIVE_STATUSES))
+        list(WAITING), list(ACTIVE_STATUSES), MAX_REMINDERS)
     return [_gate(row) for row in rows]
+
+
+async def last_user_message_at(step_id: str, *, pool: asyncpg.Pool | None = None) -> datetime | None:
+    """When the user last wrote in the gate on ``step_id``; None when they never did. The delivery layer's
+    recent-reply rule reads it for a reminder that is no longer blocking."""
+    pool = pool or get_pool()
+    return await pool.fetchval(
+        "SELECT max(created_at) FROM task_user_gate_messages WHERE step_id = $1 AND role = 'user'", step_id)
 
 
 async def record_reminder(step_id: str, task_id: str, text: str, *, pool: asyncpg.Pool | None = None) -> None:
@@ -305,7 +317,10 @@ async def record_reminder(step_id: str, task_id: str, text: str, *, pool: asyncp
 # the gate's chat is (the task's origin and recorded target), and what the message's text is made of.
 _UNPOSTED = """
 SELECT m.*, g.state, g.topic, g.agenda, g.findings, g.summary, g.resolution, g.plan_change, g.opened_at,
-       g.failures, s.step_key, t.status AS task_status, t.title, t.goal_id, t.requirement, t.origin_channel_id,
+       g.failures,
+       (SELECT count(*) FROM task_user_gate_messages r WHERE r.step_id = m.step_id AND r.kind = 'reminder'
+        AND r.id <= m.id) AS reminder_ordinal,
+       s.step_key, t.status AS task_status, t.title, t.goal_id, t.requirement, t.origin_channel_id,
        t.chat_id AS task_chat_id, t.chat_kind, t.chat_mention, t.chat_group, t.schedule_id,
        sc.notify_channel AS schedule_notify_channel, sc.notify_chat AS schedule_notify_chat
 FROM task_user_gate_messages m

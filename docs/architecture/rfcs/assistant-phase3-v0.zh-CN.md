@@ -47,7 +47,7 @@
 | 送达层 | 纯函数 `deliver()` 和落库的 `decide()`；开关 `delivery.enabled`，只由 `proactive_delivery.get/update` 读写；现在只有关卡提醒调用 `decide()`；进摘要的消息要等晨报能读出才能打开（送达层 RFC 第 3 节的顺序约束） | `looper/agents/proactive_delivery.py`；`looper/agents/gate_courier.py` |
 | 主动消息的来源 | `ProactiveSource` 11 个值；`proactive_deliveries.source` 有同样的 CHECK | `looper/agents/turn_metrics.py` `ProactiveSource`；`looper/db/schema.sql` `proactive_deliveries` |
 | 需要你处理 | `attention.collect()` 读 7 个分区（`gates`、`confirmations`、`schedules`、`logins`、`intents`、`ledger`、`deliveries`），每条有 `key`、`since`、`facts`；分区状态是 `ok`、`error`、`unknown`；开关 `attention.enabled` | `looper/agents/attention.py` `collect`、`_item`、各分区读取 |
-| 关卡提醒 | 关卡有自己的「还在等你」提醒，按项目的 `gate_reminder_hours`（默认 24 小时） | `looper/db/user_gates.py` `due_reminders`；`GateCourier` |
+| 关卡提醒 | 关卡有自己的「还在等你」提醒：从打开起按项目的 `gate_reminder_hours`（默认 24 小时）的 1 倍、2 倍、4 倍各一条，然后停止；只有第一条忽略免打扰 | `looper/db/user_gates.py` `due_reminders`；`GateCourier` |
 | 后台服务的写法 | 提醒服务：定时 tick、会话级 advisory lock（两个服务只有一个在发）、排空时不发、停服有宽限 | `looper/agents/reminders.py` `ReminderService` |
 | 发给你的私聊 | 在控制台设的提醒发到默认管家的、第一个启用且填了「我的 ID」的机器人（内置的在前）的私聊 | `looper/agents/ops/reminders.py` `_target` |
 | 写操作的记录 | `manager_actions` 一次调用一行：工具、参数（遮住密钥）、`risk`、`status`、写操作的结果；没有动作类别 | `looper/db/schema.sql` `manager_actions`；`ManagerOps._record` |

@@ -42,7 +42,8 @@ from typing import Any
 import asyncpg
 
 from ..db import (connection as db_connection, managers as db_managers, projects as db_projects,
-                  schedule_notice_retries as db_notice, schedules as db_schedules, tasks as db_tasks)
+                  schedule_notice_pacing as db_pacing, schedule_notice_retries as db_notice,
+                  schedules as db_schedules, tasks as db_tasks)
 from . import turn_metrics
 from . import completion_events, cron, scheduler_settings
 from .links import run_link, schedule_link, task_link
@@ -75,6 +76,11 @@ LARK_IDEMPOTENCY_WINDOW = timedelta(hours=1)
 SEND_TIMEOUT_SECONDS = 30
 SEND_TIMEOUT_ERROR = "the send timed out"
 STOPPED_ERROR = "the server stopped while the notice was sending"
+# Dashboard reasons for notices a product rule keeps off the chat; a recovery follows them onto the dashboard.
+REPEAT_LIMIT_REASON = "another alert of this kind reached the chat within 24 hours"
+FAILURES_OPEN_REASON = "a failures alert is already open for this schedule"
+SUPPRESSED_RECOVERY_REASON = "the alert of this episode was kept off the chat"
+RUN_REPEAT_REASON = "a run message of this schedule reached the chat within 24 hours"
 
 # The final statuses of a run that ran something (a task, or a gate that failed).
 RAN = ("completed", "failed", "stopped", "cancelled", "timed_out", "gate_failed", "succeeded", "interrupted")
@@ -428,6 +434,12 @@ def recovered_text(schedule: Mapping[str, Any], project_name: str, run: Mapping[
             f"{schedule_link(base, schedule)}")
 
 
+def with_repeat_note(text: str, episode_number: int) -> str:
+    """Name the rank, inside the 24-hour repeat window, of the first alert that reaches the chat again after earlier
+    episodes were kept on the dashboard."""
+    return f"24 小时内第 {episode_number} 次告警：\n{text}"
+
+
 class Notifier:
     """Sends a schedule's messages through ``sender`` (the server's channels; None: record them only), their links
     starting with ``dashboard_url`` (``links``; empty: relative)."""
@@ -456,11 +468,19 @@ class Notifier:
                 schedule["kind"] == "subscription" and status in db_schedules.SUCCESS):
             text = run_text(schedule, project_name, run, base=self._base)
             recorded = await self._record_end(schedule, run, text)
-            if completion_events.waits_for_turn(recorded):
+            if status in db_schedules.FAILURES and await self._run_repeat_within_window(schedule):
+                # The 24-hour repeat limit: this failed run's message stays on the dashboard only. The completion
+                # event, if one was recorded, is marked so the Manager's turn does not post it either.
+                await self._record_outbox(schedule, Kind.RUN.value, text, run_id, schedule.get("notify_channel"),
+                                          schedule.get("notify_chat"), "dashboard", RUN_REPEAT_REASON)
+                await completion_events.mark_sent(recorded)
+            elif completion_events.waits_for_turn(recorded):
                 completion_events.poke()  # the default Manager's completion turn tells it, or its fallback does
             elif recorded is None or recorded.send_fallback:
                 if await self._deliver(schedule, Kind.RUN, text, run_id=run_id) != "failed":
                     await completion_events.mark_sent(recorded)
+                    if status in db_schedules.FAILURES:
+                        await db_pacing.record_push(db_connection.get_pool(), schedule["id"], "run", self._clock())
         now = self._clock()
         if status in db_schedules.FAILURES and schedule["consecutive_failures"] >= alert_policy(schedule).failures_after:
             if episode := await self._switch(schedule["id"], "failures_alert_at", now):
@@ -611,6 +631,9 @@ class Notifier:
         await self._record_once(schedule, run_id, channel, chat, text,
                                 "sent" if outcome is PostOutcome.SENT else "failed",
                                 None if outcome is PostOutcome.SENT else error, manager_event_id)
+        if outcome is PostOutcome.SENT and run["status"] in db_schedules.FAILURES:
+            # A failed run's message reached the chat through its completion event: its run window restarts.
+            await db_pacing.record_push(db_connection.get_pool(), schedule["id"], "run", self._clock())
         return outcome, error
 
     @staticmethod
@@ -906,7 +929,12 @@ class Notifier:
     async def _enqueue_notice(self, schedule: Mapping[str, Any], kind: Kind, text: str, *,
                               run_id: str | None, episode: int | None) -> str:
         """Write this alert or recovery onto its episode's row: due now when it goes to a chat, otherwise settled
-        and recorded on the dashboard."""
+        and recorded on the dashboard.
+
+        A product rule can keep a chat-targeted notice on the dashboard: one alert kind reaches the chat at most
+        once per 24 hours (the later episodes and their recoveries stay here), and a stale alert does not go out
+        while the schedule's failures alert is open. Such a row is marked ``suppressed`` so its recovery is kept on
+        the dashboard with it."""
         from .schedules import notify_targets
 
         channel, chat = schedule.get("notify_channel"), schedule.get("notify_chat")
@@ -926,13 +954,25 @@ class Notifier:
                                channel)
         if to_chat and episode is None:
             raise ValueError(f"a chat {kind.value} needs the episode its alert switch answered")
+        suppressed = False
+        repeat_count = 0
         if episode is not None:
             family, role = _family_role(kind)
+            now = self._clock()
+            if to_chat:
+                to_chat, suppressed, error, repeat_count = await self._apply_chat_rules(
+                    schedule, family, role, episode, now)
+                if not to_chat:
+                    logger.info("schedule %s: its %s message stays on the dashboard (%s)", schedule["id"], kind.value,
+                                error)
+            if repeat_count:
+                text = with_repeat_note(text, repeat_count)
             try:
                 state = await db_notice.fill(
                     db_connection.get_pool(), schedule_id=schedule["id"], kind=family, episode=episode, role=role,
-                    run_id=run_id, text=text, channel=channel, chat=chat, now=self._clock(),
-                    refusal=None if to_chat else error or "the notice stays on the dashboard")
+                    run_id=run_id, text=text, channel=channel, chat=chat, now=now,
+                    refusal=None if to_chat else error or "the notice stays on the dashboard",
+                    suppressed=suppressed)
             except asyncpg.ForeignKeyViolationError:
                 state = None
             if state is None:
@@ -945,6 +985,39 @@ class Notifier:
                 return state
         await self._record_outbox(schedule, kind.value, text, run_id, channel, chat, "dashboard", error)
         return "dashboard"
+
+    async def _run_repeat_within_window(self, schedule: Mapping[str, Any]) -> bool:
+        """Whether a failed run's completion notice stays on the dashboard: this schedule's run messages already
+        reached its chat within the last 24 hours. A schedule that cannot reach a chat (no target, or ``never``)
+        keeps the old behavior and is not throttled."""
+        if not (schedule.get("notify_channel") and schedule.get("notify_chat") and schedule["notify"] != "never"):
+            return False
+        pacing = await db_pacing.get(db_connection.get_pool(), schedule["id"], "run")
+        return db_pacing.within_window(pacing, self._clock())
+
+    async def _apply_chat_rules(self, schedule: Mapping[str, Any], family: str, role: str, episode: int,
+                                now: datetime) -> tuple[bool, bool, str | None, int]:
+        """The product rules that can keep a chat-targeted notice on the dashboard.
+
+        Answers ``(to_chat, suppressed, reason, repeat_count)``: ``suppressed`` marks a row a rule (not a delivery
+        problem) kept off the chat, ``repeat_count`` the rank (``24 小时内第 N 次``) to name on the first alert that
+        goes out again after suppressed episodes. A recovery goes only where its own episode's alert went."""
+        pool = db_connection.get_pool()
+        if role == "recovery":
+            alert_suppressed = await pool.fetchval(
+                "SELECT suppressed FROM schedule_notice_retries WHERE schedule_id = $1 AND kind = $2 "
+                "AND episode = $3 AND role = 'alert'", schedule["id"], family, episode)
+            if alert_suppressed:
+                return False, True, SUPPRESSED_RECOVERY_REASON, 0
+            return True, False, None, 0
+        if family == "stale" and schedule.get("failures_alert_at") is not None:
+            return False, True, FAILURES_OPEN_REASON, 0
+        pacing = await db_pacing.get(pool, schedule["id"], family)
+        if db_pacing.within_window(pacing, now):
+            await db_pacing.record_suppression(pool, schedule["id"], family)
+            return False, True, REPEAT_LIMIT_REASON, 0
+        repeat_count = (pacing["suppressed_episodes"] + 1) if pacing is not None and pacing["suppressed_episodes"] else 0
+        return True, False, None, repeat_count
 
     async def _should_resend_unknown(self, row: Mapping[str, Any], now: datetime) -> bool:
         """An unknown send goes out again only inside Lark's hour, and only when delivery was already failing
@@ -1010,6 +1083,9 @@ class Notifier:
         status = "sent" if outcome is PostOutcome.SENT else "failed"
         await self._record_outbox(schedule, kind, text, row["run_id"], channel, chat, status,
                                   None if outcome is PostOutcome.SENT else error)
+        if outcome is PostOutcome.SENT and row["role"] == "alert":
+            # The alert reached the chat: its kind's 24-hour window restarts and the suppressed count clears.
+            await db_pacing.record_push(db_connection.get_pool(), schedule["id"], row["kind"], now)
         if outcome is PostOutcome.UNKNOWN and settled == "pending":
             logger.warning("schedule %s: the %s message to %s timed out during a channel outage; it will be sent again",
                            schedule["id"], kind, channel)

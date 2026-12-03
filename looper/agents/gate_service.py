@@ -455,9 +455,9 @@ def _hours(since: datetime | None) -> int:
 
 
 class GateReminders:
-    """Every ``interval`` seconds, note each gate that has waited for the user for its project's
-    ``gate_reminder_hours`` since it was last quiet: a reminder in its discussion and a line in its task's
-    activity."""
+    """Every ``interval`` seconds, note each gate whose next backoff point since it opened has passed: one reminder
+    in its discussion and a line in its task's activity, at one, two and four times the project's
+    ``gate_reminder_hours``, then no more (the gate stays in Needs you and the morning brief until answered)."""
 
     def __init__(self, *, interval: float = REMINDER_CHECK_SEC) -> None:
         self._interval = interval
