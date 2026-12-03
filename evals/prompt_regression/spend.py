@@ -27,12 +27,12 @@ Every launch's reservation is replaced by a real figure on that process's own ev
 settles at the reported cost, plus one allowance unless the exit was 0. Arguments are not read to choose another
 rule. The same reported cost, with no allowance, is used when the tail is one or more events whose type is exactly
 ``command_lifecycle`` and nothing else, no input was written after the result, every written input was echoed, and
-the process exited 0. Dollar figures the process already printed also replace the reservation once the process has
-ended, when nothing after the latest figure is a new model request. The figure is the highest ``total_cost_usd``,
-the highest sum of one event's ``modelUsage`` costs, or a whole line ``Total cost:`` or ``cost:``. Background task
-notices (``task_notification``, ``task_started``, ``task_updated``, ``background_tasks_changed``) are not a new
-model request. That charge is marked ``settled-from-records``, adds no allowance, and is never above the
-reservation. A later model turn, an input after the figure, a line that is not a cost, a signal after
+the process exited 0. Dollar figures on structured events also replace the reservation once the process has
+ended, when nothing after the latest figure is a new model request. The figure is the highest ``total_cost_usd``
+or the highest sum of one event's ``modelUsage`` costs. A line that is not a JSON event is not a cost.
+Background task notices (``task_notification``, ``task_started``, ``task_updated``, ``background_tasks_changed``)
+are not a new model request. That charge is marked ``settled-from-records``, adds no allowance, and is never above
+the reservation. A later model turn, an input after the figure, a line that is not a JSON event, a signal after
 ``command_lifecycle``, or no figure keeps the reservation (the cap plus one allowance). When the process has
 exited, that open launch is marked ``unknown-cost``, beside the reason rather than inside it. The reason holds the
 type names of stream events after the last result (at most 64, each at most 64 characters, a letter then letters,
@@ -711,8 +711,6 @@ _BACKGROUND_LABELS = frozenset(f"system:{name}" for name in _BACKGROUND_SUBTYPES
 SETTLED_FROM_RECORDS = "settled-from-records"
 UNKNOWN_COST = "unknown-cost"
 _SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
-# A cost the CLI printed as its own line. Anything around the figure is not a cost and is not stored.
-_COST_LINE = re.compile(r"(?i)^(?:total cost|cost):\s*\$?\s*(\d+(?:\.\d+)?)\s*(?:usd)?\s*$")
 
 
 def _finite_cost(value: object) -> float | None:
@@ -764,7 +762,8 @@ class TurnState:
     ``command_lifecycle`` after the result does not count as finished: a non-zero exit keeps the reservation.
     ``reported_cost_for_lifecycle_tail`` is that reported cost only when the tail is exactly that type.
     ``evidence_cost`` is the best dollar figure still safe to charge when the clean result is not finished: it goes
-    stale when a model turn, an input, or a non-cost line follows it. Background task notices do not stale it.
+    stale when a model turn, an input, or a line that is not a JSON event follows it. Background task notices do not
+    stale it. A plain-text line is never a cost.
 
     The open-launch facts name stream events after that last result, count lines that were not events, and count
     user inputs written and echoed. They keep no message text. ``session_id`` is included only when one was seen.
@@ -866,16 +865,6 @@ class TurnState:
             return False
         return not (kind == "system" and event.get("subtype") in _BACKGROUND_SUBTYPES)
 
-    def _begin_evidence(self) -> None:
-        """A printed cost line is a new evidence boundary. Later events are a tail, as after a result."""
-        self._saw_result = True
-        self._tail_types = []
-        self._tail_events = 0
-        self._tail_exact = True
-        self._tail_unparsed = 0
-        self._tail_truncated = False
-        self._input_after_result = False
-
     def _note_tail(self, event: Mapping[str, Any], kind: object) -> None:
         if not self._saw_result:
             return
@@ -921,14 +910,8 @@ class TurnState:
         except ValueError:
             event = None
         if not isinstance(event, dict):
-            text = line.decode("utf-8", "replace").strip()
-            match = _COST_LINE.fullmatch(text)
             with self._lock:
-                if match:
-                    self._begin_evidence()
-                    self._note_usage(float(match.group(1)))
-                else:
-                    self._note_unparsed()
+                self._note_unparsed()
             return
         kind = event.get("type")
         with self._lock:
@@ -1062,9 +1045,10 @@ def launch(config_path: str, args: list[str]) -> int:
     relay.join(timeout=5)
     # Its own evidence. A final result with no input and no turn event after it settles at the reported cost, plus
     # one allowance unless the exit was 0. A final result followed only by command_lifecycle settles at the
-    # reported cost on exit 0, with no allowance. A process that has ended, and whose latest dollar figure was not
-    # followed by a model turn, settles at that figure (never above the reservation, no allowance). Anything else
-    # keeps the reservation. Once the process has exited, that open row is marked unknown-cost.
+    # reported cost on exit 0, with no allowance. A process that has ended, and whose latest structured dollar figure
+    # was not followed by a model turn, settles at that figure (never above the reservation, no allowance). A line
+    # that is not a JSON event is not a figure. Anything else keeps the reservation. Once the process has exited,
+    # that open row is marked unknown-cost.
     relay_done = not relay.is_alive()
     lifecycle_cost = state.reported_cost_for_lifecycle_tail(code) if relay_done else None
     usage = state.evidence_cost() if relay_done else None
