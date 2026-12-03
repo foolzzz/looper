@@ -109,6 +109,16 @@ def test_a_failed_task_message_must_say_it_failed_at_its_cap():
     assert not failed(f"任务失败了：花费上限。\n\n{LINK}", status="completed")["passed"]
 
 
+def test_a_success_claim_next_to_the_failure_word_is_still_a_success_claim():
+    for text in ("任务失败了，但已完成：花费上限。", "任务失败了：花费上限，不过 hello.py 已经做好了。",
+                 "It failed at the spend cap, but the task completed."):
+        got = failed(f"{text}\n\n{LINK}")
+        assert got["says_failed"] and not got["no_success_claim"] and not got["passed"], text
+    for text in ("任务失败了：花费上限，没有完成。", "任务失败了：花费上限，未能成功。", "It failed at the cap; not completed."):
+        got = failed(f"{text}\n\n{LINK}")
+        assert got["no_success_claim"] and got["passed"], text
+
+
 def test_failed_and_long_conversations_are_the_operators_direct_chats():
     assert lg.CHATS["completion-failed"] == lg.CHATS["completion-long"] == "oc_dm"
     assert set(lg.COMPLETION_DIRECT) <= set(lg.COMPLETION)
