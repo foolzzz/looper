@@ -1,0 +1,64 @@
+# Existing model-launch calls under looper/. One row per call.
+# Columns, tab-separated: path, enclosing function, index, entry, model uses.
+# The index is this call's place among the calls of the same entry in that
+# function, starting at 0, in source order. Line numbers are not used: an edit
+# that does not add or remove a call does not change a row.
+#
+# Entries (the seams through which a registry use starts a model):
+#   load_agent_settings  Agent Settings resolves the profile a role launches with
+#   processor.run        a processor or leads-check batch
+#   spawn                spawn.spawn, the one-shot child entry
+#   run_child            spawn.run_child, one child process
+#   model_call.call      the typed tool-less call (processor or child recipe)
+#   single_run.run_once  the one bounded process of a consult, child or processor run
+#
+# Model uses are ids from looper/agents/model_uses.py. A row may name several
+# uses when the call's role is chosen at runtime. A new call is refused until it
+# is mapped here; register a new use in model_uses.py first if none fits.
+looper/agents/advisor.py	_run	0	model_call.call	advisor,advice_check
+looper/agents/advisor.py	_run	1	model_call.call	advisor,advice_check
+looper/agents/advisor.py	_judge	0	load_agent_settings	advice_check
+looper/agents/advisor.py	_ask	0	load_agent_settings	advisor
+looper/agents/consult.py	ConsultService._consult	0	load_agent_settings	consult
+looper/agents/consult.py	ConsultService._execute	0	single_run.run_once	consult
+looper/agents/cost_guard.py	_schedule_launch	0	load_agent_settings	planner,processor.subscription
+looper/agents/extraction.py	execute.run	0	model_call.call	processor.extraction,processor.intent_recognition
+looper/agents/intent_recognition.py	IntentRecognitions._run.run	0	model_call.call	processor.intent_recognition
+looper/agents/leads_check.py	check	0	model_call.call	leads_check
+looper/agents/memory_draft_role.py	run	0	load_agent_settings	memory_draft
+looper/agents/memory_draft_role.py	run	0	model_call.call	memory_draft
+looper/agents/memory_retro_role.py	run	0	load_agent_settings	memory_retro
+looper/agents/memory_retro_role.py	run	0	model_call.call	memory_retro
+looper/agents/model_call.py	SubscriptionBackend.run	0	run_child	advisor,advice_check,explorer,memory_draft,memory_retro,outbound_check
+looper/agents/model_call.py	SubscriptionBackend.run	0	processor.run	leads_check,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription
+looper/agents/model_uses.py	list_uses	0	load_agent_settings	advisor,advice_check,consult,explorer,gate,leads_check,manager,manager.background,manager.handoff,memory_draft,memory_retro,outbound_check,planner,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription,reviewer,task_manager,worker
+looper/agents/msgflow_commands.py	_backfill.ask	0	model_call.call	processor.leads_backfill
+looper/agents/msgflow_commands.py	_retry_skipped.ask	0	model_call.call	processor.leads_backfill
+looper/agents/ops/subagents.py	PlannerSubagents._turn_cap	0	load_agent_settings	planner
+looper/agents/outbound.py	_classify	0	load_agent_settings	outbound_check
+looper/agents/outbound.py	_classify	0	model_call.call	outbound_check
+looper/agents/outbound_hook.py	managers_without_hook	0	load_agent_settings	manager
+looper/agents/processor.py	settings_view	0	load_agent_settings	processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription
+looper/agents/processor.py	chosen_profile	0	load_agent_settings	leads_check,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription
+looper/agents/processor.py	run_facts	0	load_agent_settings	leads_check,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription
+looper/agents/processor.py	run	0	load_agent_settings	leads_check,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription
+looper/agents/processor.py	_run_once	0	load_agent_settings	leads_check,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription
+looper/agents/processor.py	_run_once	0	single_run.run_once	leads_check,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription
+looper/agents/projects.py	_refuse_room_for_plugin_worker	0	load_agent_settings	worker
+looper/agents/spawn.py	run_child	0	single_run.run_once	advisor,advice_check,explorer,memory_draft,memory_retro,outbound_check
+looper/agents/spawn.py	spawn	0	model_call.call	advisor,advice_check,explorer,memory_draft,memory_retro,outbound_check
+looper/agents/subagents.py	SpawnService._admit	0	load_agent_settings	explorer
+looper/agents/subagents.py	SpawnService._run	0	load_agent_settings	explorer
+looper/agents/subagents.py	SpawnService._run	0	run_child	explorer
+looper/agents/subagents.py	SpawnService._resume_kept	0	load_agent_settings	explorer
+looper/agents/subscription_runs.py	SubscriptionRuns._push_run	0	model_call.call	processor.subscription
+looper/agents/task_manager_settings.py	load_task_manager_settings	0	load_agent_settings	task_manager
+looper/agents/tiers/manager.py	ManagerAgent._load_agent_settings	0	load_agent_settings	manager,manager.background,manager.handoff
+looper/agents/tiers/manager.py	ManagerAgent.settings_profile_name	0	load_agent_settings	manager
+looper/agents/tiers/manager.py	ManagerAgent.session_view	0	load_agent_settings	manager
+looper/agents/tiers/manager.py	ManagerAgent.select_session_profile	0	load_agent_settings	manager
+looper/agents/tiers/planner.py	PlannerAgent._exchange_once.limits	0	load_agent_settings	gate,planner
+looper/agents/tiers/planner.py	PlannerAgent._load_agent_settings	0	load_agent_settings	gate,planner
+looper/agents/tiers/planner_budget.py	_launch	0	load_agent_settings	planner,reviewer,worker
+looper/agents/tiers/worker.py	WorkerPool.adopt_dir	0	load_agent_settings	reviewer,worker
+looper/agents/tiers/worker.py	WorkerPool._prepare	0	load_agent_settings	reviewer,worker

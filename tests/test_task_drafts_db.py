@@ -333,6 +333,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
     old = set(frozen["operation_ids"])
     assert ids - old == {
         "model_uses.list",  # read-only registry of where a model is called
+        "model_uses.set", "model_uses.clear",  # write the global profile of one use (the role layer's own write)
         "mid_turn_steer.get", "mid_turn_steer.update",  # operator-only, no Manager tool
         "tasks.create_draft", "task_conversations.get", "task_conversations.update", "tasks.done",
         "tasks.task_manager_profile_get", "tasks.task_manager_profile_set",
