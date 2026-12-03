@@ -45,7 +45,7 @@ stops the command with a message that names the key and never shows the value. N
 no ``~``, no include.
 
 Environment and ``.env`` settings remain readable until the ops file names them. Only deployment settings are
-read from ``.env``; its contents are never added to the process environment. ``runtimes.pi`` and ``runtimes.dsh`` are file-only and default to ``runner`` (``cli`` is the opt-out). ``runtimes.dsh`` also accepts ``sdk``: one stdio process per session for a plain prompt, which does not run profiles on the runner or the CLI. ``agent_host.keeper`` is file-only and defaults to ``off``. The ``probe`` settings are file-only too.
+read from ``.env``; its contents are never added to the process environment. ``runtimes.pi`` and ``runtimes.dsh`` are file-only and default to ``runner`` (``cli`` is the opt-out). ``runtimes.dsh`` also accepts ``sdk``: one stdio process per session for a plain prompt, which does not run profiles on the runner or the CLI. ``runtimes.dsh_sdk_worker`` (experimental, file-only, default ``off``) matters only with ``dsh = "sdk"``: when ``on``, the Worker role runs on the sdk entry and every other role stays on the runner. ``agent_host.keeper`` is file-only and defaults to ``off``. The ``probe`` settings are file-only too.
 """
 
 from __future__ import annotations
@@ -132,6 +132,7 @@ class OpsConfig:
     projects_root: str = ""
     pi_runtime: str = "runner"
     dsh_runtime: str = "runner"
+    dsh_sdk_worker: str = "off"  # "on": with dsh = "sdk", Worker steps run on the sdk entry (experimental)
     keeper_mode: KeeperMode = KeeperMode.OFF
     probe_notify_channel: str = ""
     probe_notify_chat: str = ""
@@ -197,6 +198,12 @@ def _dsh_runtime_choice(value: Any, where: str) -> str:
     """``runner`` (default), ``cli``, or ``sdk``. ``sdk`` is the stdio transport and is off unless set."""
     if value not in ("cli", "runner", "sdk"):
         raise OpsConfigError(f"{where} must be cli, runner or sdk")
+    return value
+
+
+def _off_or_on(value: Any, where: str) -> str:
+    if value not in ("off", "on"):
+        raise OpsConfigError(f"{where} must be off or on")
     return value
 
 
@@ -284,6 +291,7 @@ class _Setting:
 SETTINGS = (
     _Setting("pi_runtime", "runtimes", "pi", _runtime_choice),
     _Setting("dsh_runtime", "runtimes", "dsh", _dsh_runtime_choice),
+    _Setting("dsh_sdk_worker", "runtimes", "dsh_sdk_worker", _off_or_on),
     _Setting("keeper_mode", "agent_host", "keeper", _keeper_mode),
     _Setting("projects_root", "projects", "root", _absolute_path),
     _Setting("probe_notify_channel", "probe", "notify_channel", _probe_channel),
@@ -526,6 +534,7 @@ def render(config: OpsConfig) -> str:
         'pi = "cli"' if config.pi_runtime == "cli" else '# pi = "runner"',
         ('dsh = "sdk"' if config.dsh_runtime == "sdk"
          else 'dsh = "cli"' if config.dsh_runtime == "cli" else '# dsh = "runner"'),
+        *(['dsh_sdk_worker = "on"'] if config.dsh_sdk_worker == "on" else []),  # off: the file stays as before
         *(["", "[agent_host]", 'keeper = "on"'] if config.keeper_mode is KeeperMode.ON else []),
         "",
         "[backup]",

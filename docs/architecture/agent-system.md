@@ -2928,6 +2928,23 @@ Manager tools.
   started per session, with its own working directory and home, and answers a
   plain prompt over newline-delimited JSON-RPC. Manager, Planner, Worker,
   Reviewer and consult are refused until the composition capability flag is set.
+  The experimental `[runtimes] dsh_sdk_worker = "on"` (file-only, default `off`, only with
+  `dsh = "sdk"`) opens the Worker alone: its tool-using runs go to one `dsh --profile sdk`
+  process each, built from the launch composition, while every other role stays on the runner
+  pool with unchanged arguments. Before the first prompt the host checks that every entry
+  activated; if not, the process group is ended, no prompt is sent and the step fails with a
+  typed reason. The run's identity marker (`LOOPER_AGENT_RUN`, taken from `Launch.environment()`)
+  is set on the process and passed to the model's shell through the composition's one identity
+  entry, so the in-run refusals of `looper` commands apply as on the runner path. A lost
+  control-plane lease refuses new sdk sessions, also when it is lost after the first check and
+  before the process is recorded (the process is then ended before any prompt). A run or task
+  budget cap cannot be checked before each model request here, so such a launch is refused before
+  any process starts (`budget_cap_unsupported`); the request-count limit is counted by the guard
+  plugin inside the process and refuses request N + 1 before it leaves, so the endpoint never
+  receives it (every model call counts, including the session's own helper calls). Until the admission gateway ships, a plugin can still read this
+  Profile's model API key, and so can the model's shell through the process table. The step's
+  output, usage and session id are recorded as on the runner path. Platform tools, per-request admission,
+  steering, agent rooms, read-only runs and Agent Profile plugins are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
   `cost` is the largest measured RSS of a running session's process tree, or the

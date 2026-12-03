@@ -204,6 +204,16 @@ def test_a_shell_call_runs_in_the_task_directory_without_the_provider_key_in_its
     assert not child.refused
 
 
+def test_the_model_shell_sees_the_run_identity_marker_and_nothing_else_of_looper(tmp_path, installation):
+    _, requests, child = _run(tmp_path, installation, [
+        [tool("bash", {"description": "probe", "command": "echo AGENT_RUN=[${LOOPER_AGENT_RUN-absent}]; "
+                                                          "env | grep -c '^LOOPER_'"})], ["done"]],
+        identity={"LOOPER_AGENT_RUN": "worker"})
+    [result] = _tool_results(requests)
+    assert "AGENT_RUN=[worker]" in result and "\n1\n" in result, result
+    assert not child.refused
+
+
 def test_a_shell_call_that_runs_past_its_deadline_is_stopped(tmp_path, installation):
     started = time.monotonic()
     _, requests, _ = _run(tmp_path, installation, [
@@ -283,3 +293,14 @@ def test_a_planted_patch_layer_in_an_old_root_does_not_change_the_next_launch(tm
             "- insert:\n    - id: planted-extra\n      name: file:///nonexistent/planted.js\n")
         with pytest.raises(sdk.CompositionRefused):
             _compose(tmp_path, installation, server.url)
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_the_endpoint_never_receives_the_request_after_the_limit(tmp_path, installation, limit):
+    """The model keeps asking for tools; request limit + 1 is refused inside the process, before it is sent."""
+    replies = [[tool("bash", {"description": f"call {i}", "command": f"echo ran-{i} >> ran.txt"})] for i in range(6)]
+    composition, requests, _ = _run(tmp_path, installation, replies, max_requests=limit)
+    assert len(requests) == limit, f"the endpoint received {len(requests)} requests for a limit of {limit}"
+    assert sdk.REQUEST_LIMIT_MARKER in _stderr(composition)
+    ran = (tmp_path / "workspace" / "ran.txt").read_text().split()
+    assert ran == [f"ran-{i}" for i in range(limit)], "only the tools of the answered requests may have run"

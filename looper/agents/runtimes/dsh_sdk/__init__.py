@@ -7,6 +7,7 @@ dsh = "sdk"`` selects it. ``"runner"`` (the default) and ``"cli"`` are unchanged
 from __future__ import annotations
 
 from .errors import (
+    LeaseLost,
     NodeLaunchRefused,
     NotSupportedYet,
     ProcessFailed,
@@ -32,6 +33,7 @@ from .process import (
 from .runtime import RoleRefused, SdkCapability, capability, set_capability
 
 __all__ = [
+    "LeaseLost",
     "NodeLaunchRefused",
     "NotSupportedYet",
     "ProcessFailed",
