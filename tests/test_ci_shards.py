@@ -36,13 +36,16 @@ def collection(tmp_path: Path):
         encoding="utf-8",
     )
 
-    def collect(shard: str | None, *paths: str) -> list[str]:
+    def collect(shard: str | None, *paths: str, shard_by: str | None = None) -> list[str]:
         env = os.environ.copy()
         # Collection needs no database, even when this test runs inside a CI worker.
-        for key in ("LOOPER_TEST_DATABASE_URL", "LOOPER_TEST_SHARD", "PYTEST_ADDOPTS"):
+        for key in ("LOOPER_TEST_DATABASE_URL", "LOOPER_TEST_SHARD", "LOOPER_TEST_SHARD_BY",
+                    "PYTEST_ADDOPTS"):
             env.pop(key, None)
         if shard is not None:
             env["LOOPER_TEST_SHARD"] = shard
+        if shard_by is not None:
+            env["LOOPER_TEST_SHARD_BY"] = shard_by
         output = tmp_path / "nodeids.json"
         output.unlink(missing_ok=True)
         env["COLLECTION_IDS"] = str(output)
@@ -102,6 +105,96 @@ def test_shards_partition_pr_collection(collection, total: int) -> None:
         counts.append(len(nodes))
     assert combined == set(baseline)
     print(f"PR collection: {len(baseline)} tests; shard counts: {counts}")
+
+
+@pytest.mark.parametrize("shard_by", [conftest.SHARD_BY_COUNT, conftest.SHARD_BY_DURATIONS])
+def test_shard_by_strategies_partition_the_pr_collection(collection, shard_by: str) -> None:
+    # Both opt-in whole-file strategies must keep every test in exactly one of the eight shards.
+    baseline = collection(None)
+    baseline_set = set(baseline)
+    node_shard: dict[str, int] = {}
+    combined: set[str] = set()
+    counts = []
+    for shard in range(1, 9):
+        nodes = collection(f"{shard}/8", shard_by=shard_by)
+        assert nodes, f"shard {shard} is empty under {shard_by}"
+        assert combined.isdisjoint(nodes), f"shard {shard} overlaps another under {shard_by}"
+        combined.update(nodes)
+        counts.append(len(nodes))
+        for node in nodes:
+            node_shard[node] = shard
+    assert combined == baseline_set
+    assert len(node_shard) == len(baseline)  # No node landed in two shards and none was dropped.
+    # Whole-file guarantee: the strategy assigns files, so a file's tests share one shard.
+    file_owners: dict[str, set[int]] = {}
+    for node, shard in node_shard.items():
+        path = node.split("::", 1)[0]
+        file_owners.setdefault(path, set()).add(shard)
+    assert all(len(owners) == 1 for owners in file_owners.values())
+    print(f"{shard_by}: {len(baseline)} tests; shard counts: {counts}")
+
+
+def test_count_assignment_balances_counts_deterministically() -> None:
+    total = 4
+    # No file exceeds a fair share (20 items / 4 shards), so LPT reaches an even 5/5/5/5 split.
+    counts = {"tests/test_a.py": 4, "tests/test_b.py": 4, "tests/test_c.py": 3,
+              "tests/test_d.py": 3, "tests/test_e.py": 2, "tests/test_f.py": 2,
+              "tests/test_g.py": 1, "tests/test_h.py": 1}
+    assigned = conftest._assign_test_shards_by_count(counts, total)
+    assert set(assigned) == set(counts)
+    assert set(assigned.values()) <= set(range(1, total + 1))
+    # Reversed input must not move any file: the tie break is fully deterministic.
+    reversed_assigned = conftest._assign_test_shards_by_count(dict(reversed(list(counts.items()))), total)
+    assert reversed_assigned == assigned
+    loads = [sum(count for path, count in counts.items() if assigned[path] == shard)
+             for shard in range(1, total + 1)]
+    assert max(loads) - min(loads) == 0
+
+
+def test_count_assignment_keeps_a_dominant_file_whole_and_balances_the_rest() -> None:
+    # A file larger than a fair share cannot be split in whole-file mode: it owns one shard and
+    # the smaller files are spread as evenly as possible across the remaining shards.
+    total = 4
+    counts = {"tests/test_big.py": 10, **{f"tests/test_{letter}.py": 1 for letter in "bcdefgh"}}
+    assigned = conftest._assign_test_shards_by_count(counts, total)
+    big_shard = assigned["tests/test_big.py"]
+    assert [path for path, owner in assigned.items() if owner == big_shard] == ["tests/test_big.py"]
+    other_loads = [
+        sum(count for path, count in counts.items() if assigned[path] == shard)
+        for shard in range(1, total + 1) if shard != big_shard]
+    assert sum(other_loads) == 7
+    assert max(other_loads) - min(other_loads) <= 1
+
+
+def test_count_assignment_breaks_ties_by_path_then_shard() -> None:
+    counts = {f"tests/test_{letter}.py": 1 for letter in "dcba"}
+    assert conftest._assign_test_shards_by_count(counts, 2) == {
+        "tests/test_a.py": 1, "tests/test_b.py": 2,
+        "tests/test_c.py": 1, "tests/test_d.py": 2,
+    }
+
+
+def test_whole_file_durations_keep_a_heavy_file_in_one_shard() -> None:
+    # The opt-in durations strategy assigns whole files; the default weighted path splits this file.
+    threshold = conftest.HEAVY_FILE_SPLIT_SECONDS
+    counts = {"tests/test_heavy.py": 12, "tests/test_light.py": 4}
+    durations = {"tests/test_heavy.py": threshold * 3, "tests/test_light.py": 8.0}
+    whole = conftest._assign_test_shards(counts, durations, 4)
+    assert set(whole) == set(counts)
+    assert set(whole.values()) <= set(range(1, 5))  # Each file keeps a single shard owner.
+    split = conftest._assign_shard_units(counts, durations, 4)
+    assert len({shard for (path, _index), shard in split.items()
+                if path == "tests/test_heavy.py"}) > 1
+
+
+def test_invalid_shard_by_fails_at_configuration() -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "tests/test_ci_shards.py"],
+        cwd=ROOT, env={**os.environ, "LOOPER_TEST_SHARD": "1/8", "LOOPER_TEST_SHARD_BY": "bogus"},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR
+    assert "LOOPER_TEST_SHARD_BY must be one of" in result.stderr
 
 
 def test_single_shard_preserves_unsharded_collection(collection) -> None:
