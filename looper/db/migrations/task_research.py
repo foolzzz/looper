@@ -9,8 +9,8 @@ A trigger refuses every later change of the column, so no update, restart, move 
 """
 
 name = "task_research"
-order = 2280
-pending_order = 2280
+order = 2300
+pending_order = 2300
 _STATEMENTS = (
     "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS research JSONB CHECK (jsonb_typeof(research) = 'object')",
     """CREATE OR REPLACE FUNCTION tasks_research_immutable() RETURNS trigger
