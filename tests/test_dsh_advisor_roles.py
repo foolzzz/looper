@@ -1,7 +1,7 @@
 """The roles a DSH profile serves, and what its tool-less launch does around them.
 
-DSH serves the advisor and its judge (``advice_check``) in a launch with no tool, and nothing else of the
-tool-less roles: the processor, the leads check, the outbound check and the memory roles are refused where a
+DSH serves the advisor and its judge (``advice_check``), the outbound check and the two memory roles in a launch
+with no tool, and nothing else of the tool-less roles: the processor and the leads check are refused where a
 profile is chosen for them and again where they launch. A launch with tools keeps appending to DSH's own system
 prompt; only a launch without tools replaces it.
 """
@@ -23,14 +23,15 @@ from looper.agents.agent_settings import NO_HARNESS_ROLES, Access, AgentSettings
 from looper.agents.library import EMPTY_LIBRARY
 from looper.agents.system_prompt import SystemPrompt
 from looper.agents.profile_registry import RegistryError, check_roles, servable_roles, type_view
+from looper.agents import runtimes
 from looper.agents.runtimes import Capability, adapter, can_replace_for, dsh
 from tests.test_dsh_no_tools import AUDIT, STEP, _result, _tool_less
 from tests.test_dsh_runtime import PROVIDER, _run_launch
 
 DSH = adapter("dsh")
-# What a DSH profile served before its tool-less launch, and the two roles opened with it.
+# What a DSH profile served before its tool-less launch, and the roles opened with it, in two stages.
 SERVED_BEFORE = {"manager", "planner", "worker", "explorer", "reviewer"}
-OPENED = {"advisor", "advice_check"}
+OPENED = {"advisor", "advice_check", "outbound_check", "memory_draft", "memory_retro"}
 REFUSED = [role.value for role in NO_HARNESS_ROLES if role.value not in OPENED]
 
 
@@ -41,35 +42,42 @@ def _profile(tmp_path):
 # --- Which roles ---------------------------------------------------------------------------------------------
 
 
-def test_the_roles_a_dsh_runtime_serves_are_the_old_ones_and_exactly_the_advisor_and_its_judge():
+def test_the_roles_a_dsh_runtime_serves_are_the_old_ones_and_exactly_the_opened_tool_less_ones():
     old = set(servable_roles(DSH.capabilities - {Capability.NO_TOOLS}, "dsh"))
     assert old == SERVED_BEFORE
     assert set(servable_roles(DSH.capabilities, "dsh")) == SERVED_BEFORE | OPENED
     assert set(type_view(DSH)["roles"]) == SERVED_BEFORE | OPENED
-    # The task Manager is matched by its own name: the allowlist must keep it.
-    assert "task_manager" in DSH.roles
+    # The task Manager needs a Claude Code sandbox: DSH does not serve it.
+    assert not runtimes.serves_role(DSH, "task_manager")
 
 
-def test_refused_roles_are_the_ones_that_read_other_peoples_messages_and_notes():
-    assert set(REFUSED) == {"processor", "leads_check", "outbound_check", "memory_draft", "memory_retro"}
+def test_refused_roles_are_the_two_that_read_other_peoples_messages_as_extracted_items():
+    assert set(REFUSED) == {"processor", "leads_check"}
 
 
-@pytest.mark.parametrize("role", sorted(OPENED | SERVED_BEFORE | {"task_manager"}))
+@pytest.mark.parametrize("role", sorted(OPENED | SERVED_BEFORE))
 def test_a_dsh_profile_can_be_chosen_for_the_roles_it_serves(tmp_path, role):
     check_roles(_profile(tmp_path), [role])
 
 
 @pytest.mark.parametrize("role", REFUSED)
-def test_a_dsh_profile_is_refused_when_chosen_for_any_other_tool_less_role(tmp_path, role):
+def test_a_dsh_profile_is_refused_when_chosen_for_the_processor_or_the_leads_check(tmp_path, role):
     with pytest.raises(RegistryError, match="runs only the"):
         check_roles(_profile(tmp_path), [role])
 
 
-def test_a_stored_dsh_runtime_without_the_capability_is_refused_for_the_advisor(tmp_path):
+def test_a_dsh_profile_is_refused_when_chosen_for_the_task_manager_and_the_refusal_does_not_name_it(tmp_path):
+    with pytest.raises(RegistryError, match="runs only the") as caught:
+        check_roles(_profile(tmp_path), ["task_manager"])
+    assert "task_manager" not in str(caught.value).split("runs only the ", 1)[1]
+
+
+@pytest.mark.parametrize("role", sorted(OPENED))
+def test_a_stored_dsh_runtime_without_the_capability_is_refused_for_every_opened_role(tmp_path, role):
     profile = _profile(tmp_path)
     old = replace(profile, runtime=replace(profile.runtime, capabilities=DSH.capabilities - {Capability.NO_TOOLS}))
     with pytest.raises(RegistryError, match="lacks no_tools"):
-        check_roles(old, ["advisor"])
+        check_roles(old, [role])
 
 
 def _settings(tmp_path) -> AgentSettings:
@@ -77,15 +85,16 @@ def _settings(tmp_path) -> AgentSettings:
 
 
 @pytest.mark.parametrize("role", sorted(OPENED))
-def test_a_spawned_run_launches_for_the_advisor_and_its_judge(tmp_path, role):
+def test_a_spawned_run_launches_for_every_opened_role(tmp_path, role):
     settings = _settings(tmp_path)
     launch = Launch(settings, role=AgentType(role), access=Access.ADVISOR)
     assert spawn._problem(settings, launch, role) is None
     assert processor._problem(settings, AgentType(role)) is None
+    assert launch.no_tools and can_replace_for(DSH, launch)
 
 
 @pytest.mark.parametrize("role", REFUSED)
-def test_a_spawned_run_is_refused_at_launch_for_every_other_tool_less_role(tmp_path, role):
+def test_a_spawned_run_is_refused_at_launch_for_the_processor_and_the_leads_check(tmp_path, role):
     settings = _settings(tmp_path)
     launch = Launch(settings, role=AgentType(role), access=None if role == "processor" else Access.ADVISOR)
     assert "runs only the" in spawn._problem(settings, launch, role)
@@ -96,7 +105,7 @@ def test_the_roles_check_does_not_change_a_runtime_that_has_no_allowlist(tmp_pat
     from tests.runtime_model_helpers import builtin_launch
 
     launch = builtin_launch(role=AgentType.ADVISOR, access=Access.ADVISOR)
-    assert launch.runtime.roles is None
+    assert launch.runtime.result_shapes is None
     assert spawn._problem(launch.settings, launch, "advisor") is None
     assert processor._problem(launch.settings, AgentType.PROCESSOR) is None
 
@@ -126,9 +135,9 @@ def test_a_dsh_launch_with_tools_still_appends_whatever_its_role_asks_for(tmp_pa
     assert not can_replace_for(DSH, launch)
 
 
-@pytest.mark.parametrize("role, access", [(AgentType.ADVISOR, Access.ADVISOR), (AgentType.ADVICE_CHECK, Access.ADVISOR)])
-def test_a_dsh_launch_without_tools_replaces(tmp_path, role, access):
-    launch = _tool_less(tmp_path, role, access)
+@pytest.mark.parametrize("role", [AgentType(name) for name in sorted(OPENED)], ids=lambda role: role.value)
+def test_a_dsh_launch_without_tools_replaces(tmp_path, role):
+    launch = _tool_less(tmp_path, role, Access.ADVISOR)
     assert can_replace_for(DSH, launch) and launch.system_prompt_mode is SystemPromptMode.REPLACE
 
 

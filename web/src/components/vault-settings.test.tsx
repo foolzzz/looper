@@ -194,6 +194,13 @@ describe("Knowledge vault settings", () => {
     expect(JSON.parse(String(sent().body))).toMatchObject({ obs_srv_root: null, obs_srv_scope: "whole_vault" });
   });
 
+  it("does not send the admin address, so the server keeps the stored one", async () => {
+    settings = { ...OBS, obs_srv_admin_url: "http://127.0.0.1:19090" };
+    await render();
+    await submit();
+    expect(JSON.parse(String(sent().body))).not.toHaveProperty("obs_srv_admin_url");
+  });
+
   it("sends the token file when that is what is filled in", async () => {
     settings = { ...OBS, obs_srv_token_file: "/etc/obs/token" };
     await render();

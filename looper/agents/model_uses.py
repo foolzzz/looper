@@ -266,14 +266,14 @@ def _dedupe(reasons: Iterable[Incompatibility]) -> tuple[Incompatibility, ...]:
 
 def _role_reasons(profile: AgentProfile, role: AgentType) -> tuple[Incompatibility, ...]:
     """The same capability checks as ``check_roles``, as codes instead of ``RegistryError`` text."""
-    from .runtimes import ADAPTERS, ROLE_CAPABILITIES, Capability, ReadOnly
+    from .runtimes import ADAPTERS, ROLE_CAPABILITIES, Capability, ReadOnly, serves_role
 
     reasons: list[Incompatibility] = []
     adapter = ADAPTERS.get(profile.runtime.type)
     if adapter is None:
         reasons.append(Incompatibility.RUNTIME_UNKNOWN)
         return tuple(reasons)
-    if adapter.roles is not None and role.value not in adapter.roles:
+    if not serves_role(adapter, role.value):
         reasons.append(Incompatibility.RUNTIME_EXCLUDES_ROLE)
     key = "manager" if role is AgentType.TASK_MANAGER else role.value
     needs = ROLE_CAPABILITIES.get(key)

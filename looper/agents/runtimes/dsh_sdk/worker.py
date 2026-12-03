@@ -559,6 +559,8 @@ class SdkWorkerRuntime(dsh_runner.DshRunnerRuntime):
                 # The plan is made when the run launches: it reads the operator's switch and starts the engine once.
                 return SdkRun(composition=None, planner=self._planner(launch, arguments), **run)
             composition = compose(role="worker", **arguments)
+            # The gateway admits exactly the tool list this launch declares, platform tools included.
+            grant.tools = frozenset(composition.tools)
         except CompositionRefused as exc:
             self.manager.gateway.revoke(session_id)
             raise RuntimeUnsupported(f"{TYPED_REFUSAL}: {exc}") from None
