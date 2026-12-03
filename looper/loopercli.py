@@ -350,6 +350,12 @@ def _ok_blocks(answer: Mapping[str, Any]) -> list[str]:
                 continue
             table = _table(value) if isinstance(value, list) and value and all(
                 isinstance(item, dict) for item in value) else []
+            if key == "save_warnings":
+                # Typed save warnings: name the reason and the affected use ids instead of hiding the list column.
+                for item in value:
+                    uses = ", ".join(item.get("use_ids", [])) or "no use"
+                    lines.append(f"warning: {item.get('reason')} affects {uses}")
+                continue
             if table:
                 lines += [f"{key}:", *table]
                 if key == "runs":

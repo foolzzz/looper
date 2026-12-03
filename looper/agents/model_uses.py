@@ -361,6 +361,38 @@ def incompatibilities(use: ModelUse, profile: AgentProfile, *,
     return _dedupe((*role_reasons, *_requirement_reasons(profile, use.requires), *disabled, *extra))
 
 
+# Every use whose launch refuses an unpriced model under a spend cap.
+PRICE_CHECKED_USE_IDS: tuple[str, ...] = tuple(use.id for use in REGISTRY if _price_checked(use))
+
+
+def role_price_checked_uses(role: AgentType) -> tuple[str, ...]:
+    """The settable uses on ``role``'s own layer whose launch is price-checked (a processor's four purposes)."""
+    return tuple(use.id for use in REGISTRY
+                 if use.follows is None and use.role is role and _price_checked(use))
+
+
+def price_cap_warning(profile: AgentProfile, use_ids: Sequence[str]) -> list[dict[str, Any]]:
+    """The typed save warning for a binding whose model has no full price.
+
+    A save is allowed (the profile still runs uncapped work), but every price-checked use in ``use_ids`` would be
+    refused at launch under a spend cap. An empty list means the model is priced (or explicitly declared free), or
+    the saved layer has no price-checked use, so the save answers without a warning. The predicate is the launch's
+    own ``price_blocks_cap``.
+    """
+    from .llmrec.gateway import price_blocks_cap
+    from .profile_registry import RegistryError
+
+    if not use_ids:
+        return []
+    try:
+        blocked = price_blocks_cap(profile)
+    except (RegistryError, AttributeError, TypeError, ValueError):
+        blocked = False
+    if not blocked:
+        return []
+    return [{"reason": Incompatibility.PRICE_BLOCKS_CAP.value, "use_ids": sorted(use_ids)}]
+
+
 _UNREADABLE_ENGINE_OPTIONS = "the stored engine options cannot be read"
 
 

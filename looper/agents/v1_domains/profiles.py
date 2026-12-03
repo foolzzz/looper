@@ -5,7 +5,7 @@ from ..acp_guards import refuse_client_selection
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _BOOL, _OBJ
 from ..ops.config import answered, profile_deletion_impact
 from .global_settings import ROLE
-from .registry import AGENT_PROFILE, ENGINE_OPTIONS_VIEW, PROFILE_MODEL, PROFILE_PROVIDER, RUNTIME_TYPE
+from .registry import AGENT_PROFILE, ENGINE_OPTIONS_VIEW, PROFILE_MODEL, PROFILE_PROVIDER, RUNTIME_TYPE, SAVE_WARNINGS
 
 # The plugins a profile loads: written by the operator only (``env_guard.profile_data``).
 PLUGIN_ENTRY = _object({"id": _STR, "name": _STR, "version": _STR, "fingerprint": _STR, "config": _OBJ},
@@ -16,7 +16,9 @@ _FIELDS = {"name": _STR, "runtime_id": _STR, "model_id": _STR, "effort": _NULL_S
            "engine_options": ENGINE_OPTIONS}
 PROFILE_PATCH = {**_object(_FIELDS, [], closed=True), "minProperties": 1,
                  "anyOf": [{"required": [name]} for name in _FIELDS]}
-PROFILE_RESULT = _object({"profile": AGENT_PROFILE, "warnings": _array(_STR)}, closed=True)
+PROFILE_RESULT = _object({"profile": AGENT_PROFILE, "warnings": _array(_STR),
+                          "save_warnings": SAVE_WARNINGS},
+                         ["profile", "warnings"], closed=True)
 COMPACT_PROFILE = _object({
     "profile_id": _STR, "name": _STR, "runtime": _STR, "provider": PROFILE_PROVIDER,
     "model_id": _STR, "model": PROFILE_MODEL, "effort": _NULL_STR, "agent_teams": _BOOL, "web_search": _BOOL,
@@ -37,7 +39,9 @@ PROMPT_PREVIEW = _object({
 }, closed=True)
 SCHEMAS = {"EngineOptions": ENGINE_OPTIONS, "ProfilePatch": PROFILE_PATCH, "CompactProfile": COMPACT_PROFILE,
            "PromptPreview": PROMPT_PREVIEW, "PromptBlock": PROMPT_BLOCK}
-_COMPACT_RESULT = _object({"profile": COMPACT_PROFILE, "warnings": _array(_STR)}, closed=True)
+_COMPACT_RESULT = _object({"profile": COMPACT_PROFILE, "warnings": _array(_STR),
+                           "save_warnings": SAVE_WARNINGS},
+                          ["profile", "warnings"], closed=True)
 RESULTS = {
     "agent_profiles.list": _object({
         "profiles": _array(COMPACT_PROFILE),

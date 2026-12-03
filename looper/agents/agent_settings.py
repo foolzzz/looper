@@ -1492,6 +1492,23 @@ async def _check_system_uses(values: Mapping[str, Any]) -> None:
             details={"reason": "default_cannot_run_uses", "affected_uses": list(affected), "reasons": codes})
 
 
+async def _role_save_warnings(agent: AgentType, profile_id: str | None) -> list[dict[str, Any]]:
+    """The typed save warning for a role layer whose chosen profile runs an unpriced model.
+
+    Only a write that names ``profile_id`` can produce it; the launch's own ``price_blocks_cap`` decides.
+    """
+    if not profile_id:
+        return []
+    from ..db import profile_registry as db
+    from .model_uses import _parse_profile, price_cap_warning, role_price_checked_uses
+
+    row = await db.get_profile(profile_id)
+    profile = _parse_profile(row) if row else None
+    if profile is None:
+        return []
+    return price_cap_warning(profile, role_price_checked_uses(agent))
+
+
 async def update_role(role: str, data: Any, *,
                       expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
     from ..db import agent_setting_layers
@@ -1500,7 +1517,11 @@ async def update_role(role: str, data: Any, *,
     values = layer_update(data, Layer.ROLE, agent)
     await _check_profile(values, [agent])
     await agent_setting_layers.put_layer(Layer.ROLE.value, agent.value, None, values, expected_env=expected_env)
-    return await settings_view()
+    view = await settings_view()
+    warnings = await _role_save_warnings(agent, values.get("profile_id"))
+    if warnings:
+        view["save_warnings"] = warnings
+    return view
 
 
 async def update_project(project_id: str, data: Any, role: str | None = None, *,

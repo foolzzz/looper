@@ -24,6 +24,13 @@ PRICE_FIELD = {"type": "string", "enum": list(profile_registry.PRICE_FIELDS)}
 PRICE = _object({**dict.fromkeys(profile_registry.PRICE_FIELDS, _NULL_NUMBER),
                  "cache_write_1h_usd_per_mtok": _NULL_NUMBER}, profile_registry.PRICE_FIELDS, closed=True)
 PROVIDER_ENV_ENTRY = _object({"key": _STR, "value": _STR}, closed=True)
+# A typed, machine-readable warning a save answers with (the save still succeeds). price_blocks_cap names the
+# price-checked uses whose capped launch would refuse the saved binding's unpriced model.
+SAVE_WARNING = _object({
+    "reason": {"type": "string", "enum": ["price_blocks_cap"]},
+    "use_ids": _array(_STR),
+}, closed=True)
+SAVE_WARNINGS = _array(SAVE_WARNING)
 PROVIDER_LOGIN = _object({"state": {"type": "string", "enum": [
     "chatgpt", "logged_in", "other_method", "not_logged_in", "checking", "unknown", "unavailable"]},
     "detail": _STR, "refreshing": _BOOL}, ["state", "detail"], closed=True)
@@ -60,7 +67,7 @@ PROVIDER = _object({
     "model_count": _INT, "profile_count": _INT, "created_at": _STR, "updated_at": _STR,
 }, closed=True)
 MODEL_PRICE = _object({"override": _NULL_NUMBER, "effective": _NULL_NUMBER,
-    "source": {"type": "string", "enum": ["override", "builtin", "unknown"]}}, closed=True)
+    "source": {"type": "string", "enum": ["override", "builtin", "unknown", "declared_free"]}}, closed=True)
 MODEL = _object({
     "model_id": _STR, "provider_id": _STR, "provider_name": _STR, "name": MODEL_NAME_SCHEMA,
     "provider_enabled": _BOOL,
@@ -68,6 +75,7 @@ MODEL = _object({
     **dict.fromkeys(profile_registry.PRICE_FIELDS, _NULL_NUMBER),
     "efforts": _NULL_STRINGS, "background_model": _NULL_STR,
     "chat_dialect": _NULL_STR, "effective_chat_dialect": _NULL_STR,
+    "declared_free": _BOOL,
     "catalog_order": _INT, "builtin": _BOOL, "profile_count": _INT,
     "endpoint": PROVIDER_ENDPOINT,
     "prices": _object(dict.fromkeys(profile_registry.PRICE_FIELDS, MODEL_PRICE), closed=True),

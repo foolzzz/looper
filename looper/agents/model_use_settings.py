@@ -19,6 +19,7 @@ from . import agent_settings
 from .agent_settings import EMPTY_LAYER, AgentType, Layer, index_layers, resolve
 from .model_uses import (
     REGISTRY, Incompatibility, ModelUse, SideEffect, _parse_profile, incompatibilities, list_uses,
+    price_cap_warning, role_price_checked_uses,
 )
 from .ops import ErrorCode, OpError
 
@@ -79,7 +80,10 @@ async def _check_compatible(use: ModelUse, profile_id: str) -> Any:
     reasons: dict[Incompatibility, None] = {}
     for item in _role_uses(use):
         for reason in incompatibilities(item, profile, present=present):
-            reasons[reason] = None
+            # An unpriced model does not block the save: it comes back as a typed save warning, and only a
+            # capped launch refuses it (the same launch-only treatment the shared-default check gives it).
+            if reason is not Incompatibility.PRICE_BLOCKS_CAP:
+                reasons[reason] = None
     if reasons:
         codes = [reason.value for reason in reasons]
         raise OpError(
@@ -124,9 +128,14 @@ async def affected_subscriptions(role: AgentType, new: Any | None) -> int:
     return count
 
 
-async def _result(use: ModelUse, status: str, count: int) -> dict[str, Any]:
+async def _result(use: ModelUse, status: str, count: int,
+                  save_warnings: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     row = next(item for item in (await list_uses())["uses"] if item["id"] == use.id)
-    return {"use_id": use.id, "status": status, "affected_subscriptions": count, "use": row}
+    result = {"use_id": use.id, "status": status, "affected_subscriptions": count, "use": row}
+    # Only an applied save carries the warning; a needs_acknowledgement answer has written nothing.
+    if save_warnings:
+        result["save_warnings"] = save_warnings
+    return result
 
 
 async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal: str) -> dict[str, Any]:
@@ -142,7 +151,9 @@ async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal
         raise OpError(ErrorCode.INVALID, str(exc), details={"reason": "incompatible_profile"}) from None
     logger.info("model use %s: role profile %s -> %s, %d subscription confirmations invalidated, by %s",
                 use.id, before, new.id if new is not None else None, count, principal)
-    return await _result(use, APPLIED, count)
+    warnings = (price_cap_warning(new, role_price_checked_uses(use.role))
+                if new is not None else [])
+    return await _result(use, APPLIED, count, warnings)
 
 
 async def set_use(use_id: str, profile_id: str, *, acknowledge: bool = False, principal: str = "operator",
