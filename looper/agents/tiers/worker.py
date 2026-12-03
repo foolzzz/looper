@@ -673,7 +673,7 @@ class ProcessRun:
                 command = self._acp_policy.wrap()
                 environment = self._acp_policy.environment(inherited)
             except PolicyError as exc:
-                self.launch_record = {"acp_write_policy": exc.record}
+                self.launch_record = {"acp_write_policy": {**exc.record, **vault.local_protection_note(vault_config)}}
                 raise
             except (ValueError, RuntimeUnsupported) as exc:
                 self.launch_record = {"acp_write_policy": {"reason": "settings_refused", "detail": str(exc)}}

@@ -281,6 +281,16 @@ def test_an_obs_srv_vault_names_no_directory_for_the_confinement_record_and_says
     assert "no directory on this machine" in vault.NO_LOCAL_DIRECTORY
 
 
+def test_a_mixed_stored_setting_under_obs_srv_still_names_no_directory(monkeypatch, tmp_path):
+    from looper.db import system_settings
+
+    stored = {"backend": "obs-srv", "obs_srv_url": "https://obs.example.test", "obs_srv_token": "t" * 8,
+              "path": str(tmp_path), "worktree_root": str(tmp_path / "wt")}
+    monkeypatch.setattr(system_settings, "get_settings",
+                        AsyncMock(return_value={vault.SETTING_KEY: json.dumps(stored)}))
+    assert asyncio.run(vault.configured_paths()) == ()
+
+
 def test_the_files_backend_adds_no_protection_note(tmp_path):
     assert vault.local_protection_note(vault.check_config({"path": str(tmp_path), "writable": []})) == {}
     assert vault.local_protection_note(None) == {}

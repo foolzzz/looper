@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -117,11 +118,44 @@ def test_unreadable_preserved_branch_is_an_attention_error(blocked, monkeypatch)
     async def check(pool):
         await vault_commit_attention.record(result, repo=repo)
         assert len(await vault_commit_attention.pending()) == 1
-        # A repository that becomes unavailable is not evidence that someone handled its commit.
-        repo.rename(repo.with_name("unavailable"))
+        # A repository that becomes unreadable is not evidence that someone handled its commit.
+        shutil.rmtree(repo / ".git")
         summary = await attention.collect()
         section = next(item for item in summary["sections"] if item["kind"] == "vault_commits")
         assert section["state"] == "error"
         assert "知识库提交受阻：没能读取" in attention.summary_text(summary)
+
+    run_db(check, monkeypatch, timeout=30)
+
+
+def test_a_missing_vault_directory_is_a_typed_notice_not_an_attention_error(blocked, monkeypatch):
+    repo, result = blocked
+
+    async def check(pool):
+        await vault_commit_attention.record(result, repo=repo)
+        repo.rename(repo.with_name("gone"))
+        [row] = await vault_commit_attention.pending()
+        assert row["state"] == "no_local_repository"
+        assert vault_commit_attention.NO_LOCAL_REPOSITORY in row["reason"]
+        summary = await attention.collect()
+        section = next(item for item in summary["sections"] if item["kind"] == "vault_commits")
+        assert section["state"] != "error"
+
+    run_db(check, monkeypatch, timeout=30)
+
+
+def test_an_obs_srv_vault_never_runs_git_on_the_recorded_repository(blocked, monkeypatch):
+    from looper.agents import vault
+
+    repo, result = blocked
+
+    async def check(pool):
+        await vault_commit_attention.record(result, repo=repo)
+        config = vault.check_config({"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:8080",
+                                     "obs_srv_token": "t" * 8})
+        monkeypatch.setattr(vault, "load_any", AsyncMock(return_value=(config, None)))
+        monkeypatch.setattr(vault, "_git", lambda *a, **k: pytest.fail("git must not run"))
+        [row] = await vault_commit_attention.pending()
+        assert row["state"] == "no_local_repository"
 
     run_db(check, monkeypatch, timeout=30)

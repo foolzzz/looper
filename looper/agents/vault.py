@@ -303,6 +303,8 @@ async def configured_paths() -> tuple[Path, ...]:
     stored = await system_settings.get_settings([SETTING_KEY])
     try:
         raw = json.loads(stored.get(SETTING_KEY) or "{}")
+        if raw.get("backend") == OBS_SRV:
+            return ()
         return tuple(Path(value) for value in (raw.get("path"), raw.get("worktree_root"))
                      if isinstance(value, str) and os.path.isabs(value))
     except (ValueError, AttributeError):
