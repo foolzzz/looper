@@ -246,7 +246,7 @@ async def _record_tree(pid: int, tree: Tree) -> None:
         logger.warning("cannot read start times for agent pid %s; keeping its recorded tree", pid)
         return
     assert _server is not None
-    _write_record(path.parent, pid, started, _server, tree=starts, run_dir=_owner_run_dir)
+    await asyncio.to_thread(_write_record, path.parent, pid, started, _server, tree=starts, run_dir=_owner_run_dir)
 
 
 async def end(process: asyncio.subprocess.Process, *, label: str, known: Tree | None = None) -> None:
@@ -374,11 +374,7 @@ async def _end(process: _Agent, *, label: str, known: Tree, exclude: frozenset[i
                     label, process.pid, len(seen), len(seen) - len(alive), len(alive))
         _ending.discard(process.pid)
         if recorded is not None and process.returncode is not None and not (snapshot_failed and not seen):
-            try:
-                if json.loads(path.read_text(encoding="utf-8")).get("started") == started:
-                    path.unlink()
-            except (OSError, ValueError):
-                pass
+            await asyncio.to_thread(_drop_record, path, started)
             _recorded.pop(process.pid, None)
 
 
@@ -550,6 +546,15 @@ def _write_record(
     return path
 
 
+def _drop_record(path: Path, started: str | None) -> None:
+    """Remove the record at ``path`` unless it now names another agent (a reused pid); runs off the loop."""
+    try:
+        if json.loads(path.read_text(encoding="utf-8")).get("started") == started:  # not a later agent's pid
+            path.unlink()
+    except (OSError, ValueError):
+        pass
+
+
 async def spawn(*argv: str, env: Mapping[str, str] | None = None, **kwargs: Any) -> asyncio.subprocess.Process:
     """Start an agent process in a session of its own, so its children share its process group, and record it
     until it is reaped (once ``sweep`` has run). Without ``env``, start with ``child_env.inherited()``."""
@@ -564,7 +569,7 @@ async def spawn(*argv: str, env: Mapping[str, str] | None = None, **kwargs: Any)
         process = await asyncio.create_subprocess_exec(
             *argv, env=child_env.inherited() if env is None else env, start_new_session=True, **kwargs)
         _owned.add(process)
-        path, started = None, None
+        path, started, writing = None, None, None
         try:
             if _records is not None and _server is not None:
                 if (started := await asyncio.to_thread(_start_time, process.pid)) is None:
@@ -572,7 +577,11 @@ async def spawn(*argv: str, env: Mapping[str, str] | None = None, **kwargs: Any)
                                    process.pid)
                 else:
                     try:
-                        path = _write_record(_records, process.pid, started, _server, run_dir=_owner_run_dir)
+                        # Off the loop, but spawn returns only once the record exists. Shielded, so a cancel that
+                        # arrives mid-write still finds out below whether the file landed.
+                        writing = asyncio.ensure_future(asyncio.to_thread(
+                            _write_record, _records, process.pid, started, _server, run_dir=_owner_run_dir))
+                        path = await asyncio.shield(writing)
                     except OSError as exc:
                         logger.warning("cannot record agent pid %s for the next sweep: %s", process.pid, exc)
                     else:
@@ -580,6 +589,10 @@ async def spawn(*argv: str, env: Mapping[str, str] | None = None, **kwargs: Any)
         except asyncio.CancelledError:
             # The caller has not received the handle yet and cannot clean it up.
             await end(process, label="cancelled agent spawn")
+            if writing is not None:  # the record of a process that was just ended must not outlive it
+                landed, = await asyncio.gather(writing, return_exceptions=True)
+                if isinstance(landed, Path):
+                    await asyncio.shield(asyncio.to_thread(_drop_record, landed, started))
             raise
         finally:
             forget = loop.create_task(_forget(process, path, started))
@@ -598,11 +611,7 @@ async def _forget(process: asyncio.subprocess.Process, path: Path | None, starte
         return
     if process.pid in _ending:
         return
-    try:
-        if json.loads(path.read_text(encoding="utf-8")).get("started") == started:  # not a later agent's pid
-            path.unlink()
-    except (OSError, ValueError):
-        pass
+    await asyncio.to_thread(_drop_record, path, started)
     _recorded.pop(process.pid, None)
 
 
