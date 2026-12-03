@@ -3,6 +3,7 @@
 from .. import operator_profile
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _BOOL, _INT, _NULL_STR, _STR, _array, _object
+from ..model_uses import Incompatibility
 from ..ops import ErrorCode, OpError
 
 _ITEM = {"type": "object", "properties": {
@@ -21,7 +22,12 @@ PROFILE = _object({
 }, closed=True)
 SOURCE = _object({"source": _NULL_STR}, closed=True)
 RESULTS: dict = {}
-VIEW = _object({"enabled": _BOOL, "group_turns_isolated": _BOOL, "group_isolation_reason": _NULL_STR}, closed=True)
+VIEW = _object({"enabled": _BOOL, "group_turns_isolated": _BOOL, "group_isolation_reason": _NULL_STR,
+                "warnings": _array(_object({
+                    "reason": {"type": "string",
+                               "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value]},
+                    "message": _STR, "fixes": _array(_STR)}, closed=True))},
+               ["enabled", "group_turns_isolated", "group_isolation_reason"], closed=True)
 HOLD_RULE_EN = ("Once the profile has been on, group turns return to main only when the profile is off AND main has "
                 "started a new session.")
 HOLD_RULE_ZH = "资料开启过之后，只有「资料关闭」且「主会话已开启新会话」，群聊回合才会回到主会话。"
