@@ -278,8 +278,9 @@ def test_file_over_the_size_cap_is_served_but_not_cached(
                 assert b"200 OK" in head
             head, body = _split(await _raw_get(server._port, "/big.js"))
             assert len(body) == cap + 1
-            # The over-cap file is re-read every time (3 requests); the small one is cached (1 read).
-            assert reads.count == 4
+            # The over-cap file is re-read on each of its 4 requests (3 in the loop plus the final
+            # one); the small file is read once and then served from the cache: 4 + 1 reads.
+            assert reads.count == 5
             assert len(server._static_cache) == 1
             assert all(key[0].name != "big.js" for key in server._static_cache)
 

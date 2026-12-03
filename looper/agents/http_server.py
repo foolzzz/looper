@@ -171,7 +171,7 @@ V1_HEADERS = {"Cache-Control": "no-store"}
 # The per-file cap bounds the worst case at _STATIC_CACHE_MAX_ENTRIES * _STATIC_CACHE_MAX_FILE_BYTES;
 # a larger asset is still served, just read from disk on every request.
 _STATIC_CACHE_MAX_ENTRIES = 128
-_STATIC_CACHE_MAX_FILE_BYTES = 2 * 1024 * 1024
+_STATIC_CACHE_MAX_FILE_BYTES = 512 * 1024
 
 
 def _stat_or_read_static(
