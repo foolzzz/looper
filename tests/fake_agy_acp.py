@@ -70,6 +70,8 @@ def main() -> None:
         trace(message)
         method = message.get("method")
         if method == "initialize":
+            if scenario == "init_timeout":
+                continue
             if scenario == "auth_error":
                 output(id=message["id"], error={"code": -32000, "message": "Authentication failed: please sign in again"})
                 continue
@@ -85,6 +87,11 @@ def main() -> None:
             output(id=message["id"], result={"protocolVersion": 2 if scenario == "v2" else 1,
                                             "agentCapabilities": {"loadSession": True, "sessionCapabilities": sessions}})
         elif method == "session/new":
+            if scenario == "perm_before_session":
+                # A request that names no session, sent before the session exists.
+                output(id="perm-1", method="session/request_permission", params={
+                    "toolCall": {"toolCallId": "t0", "kind": "read"},
+                    "options": [{"kind": "allow_once", "optionId": "yes"}, {"kind": "reject_once", "optionId": "no"}]})
             if scenario != "session_timeout":
                 output(id=message["id"], result={"sessionId": "agy-session"})
         elif method == "session/set_model":
@@ -128,7 +135,7 @@ def main() -> None:
                 output(id=prompt_id, result={"stopReason": "cancelled"})
                 time.sleep(0.2)
                 return
-        elif message.get("id") in ("perm-1", "fs-1"):
+        elif message.get("id") in ("perm-1", "fs-1") and scenario != "perm_before_session":
             finish()
 
 

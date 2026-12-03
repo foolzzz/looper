@@ -21,8 +21,10 @@ listing, signature or record changes. Verified against agy 1.5.22 by reading its
   (``CREDENTIAL_VARS``) are removed from the environment, whichever layer set them. The login probe, the
   "sign in again" notice and the sandbox deny list for the keychain item are the next change.
 - **Tools.** agy cannot be started without tools and has no allow-list of them, so the roles with no tool are not
-  served. Every tool call that needs permission asks the client first (``agy_channel``): a read-only run is allowed
-  ``read`` and ``search`` only, a full run the kinds in ``FULL_KINDS``; anything else is refused and reported.
+  served. Read-only and explore launches are refused too (``read_only`` is ``ReadOnly.CHECK`` and ``launch_args``
+  raises): agy's web tools cannot be switched off and hooks run commands without a request. Every tool call that
+  needs permission asks the client first (``agy_channel``): a full run is allowed the kinds in ``FULL_KINDS``;
+  anything else is refused and reported. The channel keeps its read-only gate (``READ_ONLY_KINDS``) as a second line.
 - **MCP servers** of the run go to ``session/new`` (never to a file); the operator's own never load.
 """
 
@@ -195,7 +197,6 @@ class AgyRuntime(RuntimeAdapter):
     # claimed: steering, resident sessions and resume, mid-turn input, no-tool launches, structured output, plugins,
     # compaction events and the runtime's own cost: none was measured or can be had.
     capabilities = frozenset({Capability.RUN, Capability.MCP, Capability.ADD_DIRS})
-    roles = frozenset({"worker", "reviewer", "explorer"})
     # Looper's own platform tools are not passed through its MCP entry in a verified way yet: the full set only.
     launch_modes = frozenset({LaunchMode.FULL})
     # Pairing only, as for Cursor and Grok: the CLI owns its model transport.
@@ -205,8 +206,11 @@ class AgyRuntime(RuntimeAdapter):
     # Only the model id selects the model and the reasoning level (it is part of the id).
     effort_levels: ClassVar[tuple[str, ...] | None] = ()
     provider_env_owned = frozenset(CREDENTIAL_VARS)
-    # ACP refuses (and reports) the edit, execute and MCP requests of a read-only run.
-    read_only = ReadOnly.PERMISSIONS
+    # No read-only mode is claimed: agy's web tools cannot be switched off, whether its read, search and web tools ask
+    # for permission was not measured per tool, and a workspace hooks file runs commands without any request. A
+    # read-only launch (an Explorer, a Consult) is therefore refused (``launch_args``), not served with a weaker
+    # promise; it is claimed again once the hooks check and the per-tool measurement exist.
+    read_only = ReadOnly.CHECK
     # The tokens come with the end of the prompt only; agy reports no money, so a price must be set for a cost.
     streams_usage = False
     runtime_cost_capped = False
@@ -258,6 +262,10 @@ class AgyRuntime(RuntimeAdapter):
         return ProviderBinding(unset=CREDENTIAL_VARS)
 
     def launch_args(self, launch: Launch) -> list[str]:
+        if launch.read_only:
+            raise RuntimeUnsupported("Agy cannot keep a run read-only (its web tools cannot be turned off and workspace "
+                                     "hooks run commands without a permission request); use another runtime for "
+                                     "read-only and explore launches")
         self.bind_provider(launch.profile.provider, launch.model, launch.effort)
         return ["acp", *ARGV_TAIL]
 
