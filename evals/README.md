@@ -418,13 +418,13 @@ last has a default in `run`, `dialogs`, `resident-profile` and the operator-logi
 - **Only a process's own evidence releases its reservation.** A final `result` with `total_cost_usd`, no input written
   after it and no turn event after it, settles at that cost (plus one allowance when the exit is not 0). The same
   reported cost, with no allowance, settles when the only later events are `command_lifecycle` and the process exits 0.
-  Dollar figures the process already printed also settle the launch once it has ended, when nothing after the latest
-  figure is a new model request: the highest `total_cost_usd`, the highest sum of one event's `modelUsage` costs, or a
-  whole line `Total cost:` / `cost:`. Background task notices (`task_notification`, `task_started`, `task_updated`,
-  `background_tasks_changed`) are not a new model request. That charge is marked `settled-from-records`, adds no
-  allowance, and is never above the reservation (`cap + allowance`). A later model turn, an input after the figure, a
-  line that is not a cost, or no figure keeps the reservation. When the process has exited, the open launch is marked
-  `unknown-cost`. After the server stops, and before its database is dropped, recorded costs for that launch's session
+  Dollar figures on structured events also settle the launch once it has ended, when nothing after the latest
+  figure is a new model request: the highest `total_cost_usd`, or the highest sum of one event's `modelUsage` costs.
+  A line that is not a JSON event is not a cost and does not release the reservation. Background task notices
+  (`task_notification`, `task_started`, `task_updated`, `background_tasks_changed`) are not a new model request. That
+  charge is marked `settled-from-records`, adds no allowance, and is never above the reservation (`cap + allowance`).
+  A later model turn, an input after the figure, a line that is not a JSON event, or no figure keeps the reservation.
+  When the process has exited, the open launch is marked `unknown-cost`. After the server stops, and before its database is dropped, recorded costs for that launch's session
   can replace the reservation under the same ceiling, and only when every matched row has a finite cost and the tail is
   not a model turn. A process that is still running, or whose wrapper died while the child may still be running, is not
   released. The record of an open launch has no message text. A case's verdict never releases a reservation on its own:
