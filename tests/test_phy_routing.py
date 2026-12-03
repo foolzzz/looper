@@ -71,9 +71,13 @@ def _route_job(status: str, finished_minutes_ago: float | None = None) -> dict:
             "started_at": _iso(11), "completed_at": _iso(finished_minutes_ago) if finished_minutes_ago else None}
 
 
-def _shard(status: str, runner: str = PHY, conclusion: str | None = None, minutes_ago: float = 3) -> dict:
-    return {"name": f"{route.SHARD_JOB_PREFIX} (shard 1/8)", "status": status, "conclusion": conclusion,
-            "labels": [runner], "created_at": _iso(minutes_ago), "started_at": _iso(minutes_ago - 0.1)}
+def _shard(status: str, runner: str = PHY, conclusion: str | None = None, minutes_ago: float = 3,
+           ran_minutes: float | None = None) -> dict:
+    job = {"name": f"{route.SHARD_JOB_PREFIX} (shard 1/8)", "status": status, "conclusion": conclusion,
+           "labels": [runner], "created_at": _iso(minutes_ago), "started_at": _iso(minutes_ago - 0.1)}
+    if ran_minutes is not None:  # finished after running this long
+        job["completed_at"] = _iso(minutes_ago - 0.1 - ran_minutes)
+    return job
 
 
 def test_fork_pull_request_is_hosted_and_never_queries_the_pool() -> None:
@@ -157,6 +161,13 @@ def test_the_pool_never_gets_more_than_the_cap_across_back_to_back_routes() -> N
 def test_a_pool_shard_that_timed_out_recently_marks_the_pool_unhealthy() -> None:
     matrix, reason = _decide(fetch=Pool([], runs={1: [_shard("completed", conclusion="timed_out", minutes_ago=20)]}))
     assert set(_runners(matrix)) == {HOSTED} and "timed out" in reason
+    # GitHub reports a job that exceeded timeout-minutes as "cancelled": it counts when it ran for the whole timeout.
+    ran = route.SHARD_TIMEOUT_MIN
+    hit = {1: [_shard("completed", conclusion="cancelled", minutes_ago=ran + 2, ran_minutes=ran)]}
+    assert set(_runners(_decide(fetch=Pool([], runs=hit))[0])) == {HOSTED}
+    # control: a shard cancelled early (superseded by a newer push) is not a signal
+    early = {1: [_shard("completed", conclusion="cancelled", minutes_ago=20, ran_minutes=4)]}
+    assert _runners(_decide(fetch=Pool([], runs=early))[0]).count(PHY) == route.QUOTA
     ok = {1: [_shard("completed", conclusion="success", minutes_ago=20)]}  # control: a finished shard is fine
     assert _runners(_decide(fetch=Pool([], runs=ok))[0]).count(PHY) == route.QUOTA
     old = {1: [_shard("completed", conclusion="timed_out", minutes_ago=route.LOOKBACK_MIN + 5)]}

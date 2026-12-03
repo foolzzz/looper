@@ -40,7 +40,10 @@ LOOKBACK_MIN = 30
 RESERVE_MIN = 10
 ROUTE_JOB = "Pick shard runners"  # the route job's name in python-tests.yml
 SHARD_JOB_PREFIX = "Agent system tests"
-UNHEALTHY_CONCLUSIONS = {"timed_out"}  # a pool shard that hit its timeout: the pool is over-committed or stuck
+# A pool shard that hit its timeout means the pool is over-committed or stuck. GitHub reports a job that exceeded
+# `timeout-minutes` as "cancelled", so a cancelled job counts only when it ran for nearly the whole timeout; a shard
+# cancelled early by a newer push is not a signal.
+SHARD_TIMEOUT_MIN = 30  # timeout-minutes of the agent-system job
 POOL_FALLBACK_WORKERS = 4  # the worker count on the pool when the cgroup limit cannot be read (hosted runners: 4)
 MAX_RUNS = 60  # bound on API fan-out; more active runs than this means the pool is busy anyway
 
@@ -53,6 +56,15 @@ def hosted_matrix() -> dict:
 
 def _parse(ts: str | None) -> dt.datetime | None:
     return dt.datetime.fromisoformat(ts.replace("Z", "+00:00")) if ts else None
+
+
+def _hit_timeout(job: dict, started: dt.datetime | None) -> bool:
+    conclusion = job.get("conclusion")
+    if conclusion == "timed_out":
+        return True
+    done = _parse(job.get("completed_at"))
+    return (conclusion == "cancelled" and started is not None and done is not None
+            and (done - started).total_seconds() >= (SHARD_TIMEOUT_MIN - 1) * 60)
 
 
 def int_setting(raw: str | None, default: int, name: str, warnings: list[str]) -> int:
@@ -98,7 +110,7 @@ def pool_state(fetch: Fetch, repo: str, now: dt.datetime, own_run: str = "",
                 in_flight += 1
             if created is None or created < window:
                 continue
-            if job.get("conclusion") in UNHEALTHY_CONCLUSIONS:
+            if _hit_timeout(job, started):
                 timed_out += 1
             end = started or now
             longest = max(longest, (end - created).total_seconds() / 60)

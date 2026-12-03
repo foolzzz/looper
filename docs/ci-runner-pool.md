@@ -29,8 +29,9 @@ not an access boundary (see "Who can run code on the pool").
   runs wait for the route job, the older waiting ones are cancelled and those runs' shards use the default hosted
   matrix, which is the safe outcome.
 - The pool counts as unhealthy, and every shard goes hosted, when a `phy-looper` job created in the last 30 minutes
-  waited more than 5 minutes to start or ended in a timeout, or when the count query fails. Shards cancelled by a newer
-  push are deliberately not a signal, since that happens on every superseded run.
+  waited more than 5 minutes to start or hit its 30-minute timeout, or when the count query fails. GitHub reports a
+  timed-out job as `cancelled`, so a cancelled pool job counts only when it ran for nearly the whole timeout; a shard
+  cancelled early by a newer push is not a signal.
 
 ### Changing the limits (no code change)
 
