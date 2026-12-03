@@ -1891,7 +1891,10 @@ class ManagerAgent:
                 reason_details = ({"reason": exc.reason.value}
                                   if isinstance(exc, ProfileUnavailable) and exc.reason is not None else None)
                 if await failures.typing_mode() is failures.FailureTyping.ACT:
-                    found = (failures.Failure(failures.FailureCause.PROFILE) if isinstance(exc, ProfileUnavailable)
+                    # A ProfileUnavailable with a typed restriction reason already names the cause and the fix;
+                    # the generic environment reply would discard that text, so let it take the normal reply path.
+                    found = (None if isinstance(exc, ProfileUnavailable) and exc.reason is not None
+                             else failures.Failure(failures.FailureCause.PROFILE) if isinstance(exc, ProfileUnavailable)
                              else failures.start_failure(exc) if isinstance(exc, OSError) else None)
                     if found is not None and (typed_reply := _typed_failure_reply(found)) is not None:
                         await self._send_reply(envelope, _with_blocks(typed_reply, turn.blocks),

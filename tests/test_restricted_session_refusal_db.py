@@ -241,6 +241,36 @@ def _client_message(text: str, client_id: str, thread: str) -> MessageEnvelope:
 
 
 @pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
+def test_act_failure_typing_keeps_the_real_cause_text(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # With failure typing in ACT mode, a typed restriction refusal must not be replaced by the generic
+    # "environment problem (profile)" reply: the real cause and the fix stay visible, details.reason with them.
+    from unittest.mock import AsyncMock
+
+    from looper.agents import failures
+
+    monkeypatch.setattr(failures, "typing_mode", AsyncMock(return_value=failures.FailureTyping.ACT))
+    monkeypatch.setattr(session_routing, "_routing_enabled", False)
+    monkeypatch.setattr(session_routing, "_profile_isolation", True)
+    _full_only_runtime(monkeypatch)
+    _operator(monkeypatch, None)
+
+    async def body(pool: Any) -> None:
+        rig = _Rig(tmp_path)
+        await rig.start()
+        try:
+            message = await _published(rig, _lark("hello", GROUP_A, OTHER, group=True))
+            reply = await rig.reply(message)
+            envelope = _refusal_envelope(rig, message)
+            assert "操作者档案" in reply and "My ID" in reply and "设置 → 渠道" in reply
+            assert "遇到环境问题" not in reply
+            assert envelope.payload["details"] == {"reason": RestrictionReason.OPERATOR_PROFILE.value}
+        finally:
+            await rig.close()
+
+    run_db(body, monkeypatch, timeout=90)
+
+
+@pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 def test_api_client_refusal_names_the_client_session_and_never_routing(monkeypatch: pytest.MonkeyPatch,
                                                                        tmp_path: Path) -> None:
     from looper.db import chat as db_chat
