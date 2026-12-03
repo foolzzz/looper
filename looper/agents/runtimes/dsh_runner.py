@@ -1,7 +1,7 @@
 """Every DSH role uses the SDK runner pool unless the ops file sets cli."""
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 import functools
 import hashlib
 import json
@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from ... import child_env
 from ..agent_settings import AgentType
+from ..chat_scopes import LaunchMode
 from ..library import ItemKind
 from ..profile_registry import RegistryError
 from . import ADAPTERS, ApiProtocol, PromptBlock, RoomPush, RuntimeUnsupported, instructions, runtime_prompt_text
@@ -56,8 +57,9 @@ _DSH_VERSION = "0.2.2-rc.5"
 
 
 def _prompt_text(looper_prompt: str, launch: Launch, *, cwd: str | Path | None = None) -> str:
+    # A routed session reads no file of the machine: no project instruction file reaches its prompt.
     project = (instructions.injected_section(launch.runtime.instruction_files(cwd), launch.runtime.label, cwd)
-               if cwd is not None else "")
+               if cwd is not None and not launch.platform_tools_only else "")
     notes = dsh.runtime_notes()
     if not launch.consult:
         notes += "\n- Looper's platform tools are named looper_* (for example looper_tasks)."
@@ -68,6 +70,8 @@ class DshRunnerRuntime(DshRuntime):
     room_push = RoomPush.RUNNER
     hosts_runs = platform_tools_in_process = can_interrupt = True
     isolation_id = "dsh-runner/v1"
+    # A routed Manager session (``Access.PLATFORM_TOOLS``) runs with no built-in tool: see ``_descriptor``.
+    launch_modes = frozenset({LaunchMode.PLATFORM_TOOLS, LaunchMode.FULL})
 
     def __init__(self, supervisor: RunnerSupervisor | None, *, dsh: Path | None,
                  unavailable: str | None = None):
@@ -115,13 +119,21 @@ class DshRunnerRuntime(DshRuntime):
     def _descriptor(self, launch: Launch, prompt_path: Path, **fields) -> Descriptor:
         provider = launch.profile.provider
         policy = dsh.validate_provider(provider, launch.model, launch.effort)
+        if launch.platform_tools_only:
+            # Only Looper's platform tools: no built-in tool (the runner's session then registers none, and its
+            # guard refuses any other name) and no directory to read. Only the Manager has such a session.
+            if launch.role is not AgentType.MANAGER:
+                raise RuntimeUnsupported("DSH restricts only a Manager session to platform tools")
+            builtin, add_dirs = (), ()
+        else:
+            builtin = READ_ONLY_TOOLS if launch.read_only else RUN_TOOLS
+            add_dirs = (*launch.knowledge.add_dirs, *launch.read_dirs)
         return Descriptor(
             kind="dsh", role=launch.role.value, provider_id=provider.id, protocol=ApiProtocol.ANTHROPIC_MESSAGES,
             base_url=policy.base_url, model=launch.model, effort=policy.effort,
             context_window=launch.settings.resolved_model.model.context_window, system_prompt_file=str(prompt_path),
             reasoning=True, system_prompt_mode="append",
-            builtin=READ_ONLY_TOOLS if launch.read_only else RUN_TOOLS,
-            add_dirs=(*launch.knowledge.add_dirs, *launch.read_dirs), read_only=launch.read_only, **fields,
+            builtin=builtin, add_dirs=add_dirs, read_only=launch.read_only, **fields,
         )
 
     def resident_command(self, executable: str, *, cwd: str | Path, prompt_file: Path, launch: Launch,
@@ -181,6 +193,15 @@ class DshRunnerRuntime(DshRuntime):
 
     def resume_args(self, session_id: str) -> list[str]:
         return ["--session", session_id]
+
+    def given_instructions(self, cwd: str | Path, command: Sequence[str]) -> list[dict[str, Any]]:
+        # A session with no built-in tool is given no project instruction file (``_prompt_text``).
+        try:
+            if Descriptor.parse(list(command)).builtin == ():
+                return []
+        except ValueError:
+            pass
+        return super().given_instructions(cwd, command)
 
     def failure_detail(self, result_event: dict[str, Any] | None, *, launch: Launch,
                        command: list[str], pid: int | None = None) -> str | None:
