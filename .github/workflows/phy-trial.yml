@@ -1,0 +1,92 @@
+name: phy trial
+# Temporary debugging workflow for the self-hosted pool; removed before the PR is ready.
+on:
+  push:
+    branches: [codex/phy-ci-routing]
+permissions:
+  contents: read
+jobs:
+  trial:
+    name: trial (-n ${{ matrix.workers }})
+    runs-on: phy-looper
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        workers: [4, 12]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      LOOPER_TEST_SHARD: 1/8
+    steps:
+      - name: Increase PostgreSQL lock capacity
+                run: |
+          # Concurrent schema creation/drop locks every table and index until commit.
+          docker exec "${{ job.services.postgres.id }}" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_locks_per_transaction = 1024"
+          docker restart "${{ job.services.postgres.id }}"
+          for attempt in {1..30}; do
+            if docker exec "${{ job.services.postgres.id }}" pg_isready -U postgres -d postgres; then
+              break
+            fi
+            sleep 1
+          done
+          test "$(docker exec "${{ job.services.postgres.id }}" psql -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
+
+      -         uses: actions/checkout@v7
+        with:
+          # Bridge tests execute the pinned release from source history.
+          fetch-depth: 0
+
+      - name: Fetch the required database bridge source
+                run: |
+          git fetch --no-tags origin refs/tags/v2.13.165:refs/tags/v2.13.165
+          test "$(git rev-parse v2.13.165^{commit})" = f2935092d44c4707d92d4b60c32a334a934d4db9
+          git cat-file -e f2935092d44c4707d92d4b60c32a334a934d4db9:looper/db/schema.sql
+
+      - uses: actions/setup-python@v6
+                with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v7
+                with:
+          node-version: "24"
+
+      - name: Install uv
+                run: python -m pip install uv
+
+      - name: Install PostgreSQL clients matching the service
+                # Newer pg_restore can emit settings unsupported by the PostgreSQL 16 server.
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-client-16
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          /usr/lib/postgresql/16/bin/pg_dump --version
+          /usr/lib/postgresql/16/bin/pg_restore --version
+
+      # Browser and serve tests require real staged assets, even on backend-only PRs.
+      - name: Build the dashboard
+                run: scripts/stage-dashboard.sh
+
+      - name: Verify the staged dashboard exists
+                run: test -f looper/web/dashboard/index.html
+
+      - name: Allow unprivileged user namespaces
+                run: |
+          # Ubuntu 24.04's AppArmor sysctl hides these namespaces. Other images have no such key.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || test ! -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+
+      - name: Run the tests
+                # Let idle workers take queued slow cases instead of leaving one worker with a long tail.
+        run: uv run --extra test python -m pytest -q -n ${{ matrix.workers }} --maxfail=40 --tb=short --dist worksteal -rf --durations=10 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -m "not installed and not provenance"
+
