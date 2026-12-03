@@ -7,6 +7,7 @@ export interface V1ErrorDetails {
   state?: string;
   phase?: string | null;
   method?: string | null;
+  reason?: string;
 }
 
 export class V1Error extends Error {

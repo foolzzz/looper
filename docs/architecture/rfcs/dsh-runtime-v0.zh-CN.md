@@ -234,7 +234,10 @@ DSH 插件是引擎属性，不进能力目录。本节只描述登记：把操�
 - **冒烟**：用本地假端点启动一次 `dsh --profile` 副本，stdout 出现非协议行则以 `stdout_polluted` 拒绝登记；工具集与不带插件的基线启动做差得到该插件注册的工具；插件工具与内置工具同名（定义不同，或同名出现两次）时记录并以 `tool_name_collision` 拒绝，不会被集合差悄悄吃掉（定义逐字节相同的同名工具无法区分，属已知限制）。冒烟没有沙箱，环境从空构造（私有 HOME 与 DSH home，无操作者令牌与数据库地址，本地假模型端点）。
 - **版本**：同名重登是新的不可变版本并成为默认选择，旧版本保留给运行中的会话；回滚是 `select` 旧版本；被 Profile 引用的插件不能卸载，错误里点名这些 Profile（引用查询随 Profile 字段落地，当前没有 Profile 字段，返回空）。
 - **可选内置插件**：显式白名单（代码常量，逐个评审），排除 hooks 桥和 MCP 客户端；config 键必须已知，路径型取值必须是绝对路径并通过与源目录相同的检查，config 进指纹，导出时凡键名含 key/token/secret/pass/pwd/jwt/private/auth/credential/cookie/session 的字符串、对象和数组整体掩码，形如 `Bearer …` 的取值掩码，URL 里的用户名密码和查询串/片段里名字像秘密的参数值替换，形如 JWT、常见令牌前缀、长令牌样 blob 或自带 token/secret 字样的无空白取值整体掩码，名字像秘密的键下的数字掩码（`max`、`limit`、`timeout` 这类计数键除外），路径值只留哈希。
-- **未包含**：dashboard 页面、网关与平台工具；使用见第 11 节。
+- **控制台界面（实验）**：
+  - Settings → Agent Runtimes 展示 **DSH 本地插件** 卡片（带 Experimental / 实验标记）：读取并经确认切换实验开关（`dsh_plugins.switch_get` / `switch_update`），展示 `loopercli dsh-plugins register` 与 `loopercli confirm` 登记命令（登记保留在 CLI，因为需要核对服务端暂存的文件清单与指纹），列出已登记插件的名称、版本、短指纹、工具和当前选用版本，支持切换选用版本（`dsh_plugins.select`）与卸载（`dsh_plugins.unregister` 经确认执行，被 Profile 引用时行内展示服务端拒绝原因）。
+  - Settings → Agent Profiles 编辑 DSH 运行时的 Profile 时，展示带 Experimental / 实验标记的已登记插件勾选列表（显示版本与短指纹），旁边给出沙箱约束与模型 API key 两条警示原文，保存写入 `engine_options.dsh_plugins`（未改动勾选时省略该字段以保留既有配置），服务端返回的类型化拒绝原因（非 Worker 角色、agent room 开启、开关关闭等）在勾选区行内展示。
+- **未包含**：网关与平台工具，以及网页端直接登记插件；sdk 入口使用见第 11 节。
 
 
 ## 11. Profile 使用本地插件（实验，默认关闭）
