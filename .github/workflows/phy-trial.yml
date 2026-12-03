@@ -1,5 +1,8 @@
 name: phy trial
-# Temporary debugging workflow for the self-hosted pool; removed before the PR is ready.
+# Temporary diagnosis workflow for the self-hosted pool; removed before the PR is ready.
+# One shard (1/8) on the pool with the hosted worker count (-n 4) and with the pod's CPU count (-n 12), and the same
+# shard on a hosted runner, each with the same probes: cgroup CPU/memory, PostgreSQL, disk and a sampler while the
+# tests run. It prints no environment, host names or addresses.
 on:
   push:
     branches: [codex/phy-ci-routing]
@@ -7,13 +10,16 @@ permissions:
   contents: read
 jobs:
   trial:
-    name: trial (-n ${{ matrix.workers }})
-    runs-on: phy-looper
-    timeout-minutes: 25
+    name: trial ${{ matrix.side }} (-n ${{ matrix.workers }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
-        workers: [4, 12]
+        include:
+          - {side: pool, runner: phy-looper, workers: 4}
+          - {side: pool, runner: phy-looper, workers: 12}
+          - {side: hosted, runner: ubuntu-24.04, workers: 4}
     services:
       postgres:
         image: postgres:16
@@ -29,13 +35,16 @@ jobs:
     env:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       LOOPER_TEST_SHARD: 1/8
+      PGPASSWORD: postgres
     steps:
       - name: Increase PostgreSQL lock capacity
         run: |
-          docker exec "${{ job.services.postgres.id }}" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_locks_per_transaction = 1024"
-          docker restart "${{ job.services.postgres.id }}"
+          PG_ID="${{ job.services.postgres.id }}"
+          echo "PG_ID=$PG_ID" >> "$GITHUB_ENV"
+          docker exec "$PG_ID" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_locks_per_transaction = 1024"
+          docker restart "$PG_ID"
           for attempt in {1..30}; do
-            if docker exec "${{ job.services.postgres.id }}" pg_isready -U postgres -d postgres; then
+            if docker exec "$PG_ID" pg_isready -U postgres -d postgres; then
               break
             fi
             sleep 1
@@ -44,8 +53,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Fetch the required database bridge source
-        run: |
-          git fetch --no-tags origin refs/tags/v2.13.165:refs/tags/v2.13.165
+        run: git fetch --no-tags origin refs/tags/v2.13.165:refs/tags/v2.13.165
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
@@ -59,7 +67,153 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes postgresql-client-16
           echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
-      - name: Build the dashboard
-        run: scripts/stage-dashboard.sh
+      - name: Probe the job container and the database service (before)
+        run: |
+          set +e
+          cg=/sys/fs/cgroup
+          echo "nproc=$(nproc) online=$(getconf _NPROCESSORS_ONLN)"
+          for f in cpu.max cpu.weight cpu.max.burst memory.max memory.high memory.current memory.peak memory.swap.max pids.max; do
+            echo "$f=$(cat "$cg/$f" 2>/dev/null || echo n/a)"
+          done
+          echo "--- cpu.stat"; cat "$cg/cpu.stat" 2>/dev/null
+          echo "--- memory.events"; cat "$cg/memory.events" 2>/dev/null
+          for p in cpu memory io; do echo "--- $p.pressure"; cat "$cg/$p.pressure" 2>/dev/null; done
+          echo "loadavg=$(cut -d' ' -f1-3 /proc/loadavg)"
+          free -m
+          echo "--- filesystems (work dir, /tmp)"
+          df -hT "$GITHUB_WORKSPACE" /tmp | awk '{print $2, $3, $5, $7}'
+          findmnt -n -T "$GITHUB_WORKSPACE" -o FSTYPE
+          echo "--- fsync probe, work dir (8k x 2000, dsync)"
+          dd if=/dev/zero of="$GITHUB_WORKSPACE/ddprobe" bs=8k count=2000 oflag=dsync 2>&1 | tail -1
+          rm -f "$GITHUB_WORKSPACE/ddprobe"
+          echo "--- database service container"
+          docker exec "$PG_ID" sh -c 'for f in cpu.max memory.max; do echo "$f=$(cat /sys/fs/cgroup/$f 2>/dev/null || echo n/a)"; done; df -hT /var/lib/postgresql/data | awk "{print \$2, \$3, \$5}"'
+          echo "--- fsync probe, database data dir (8k x 2000, dsync)"
+          docker exec "$PG_ID" sh -c 'dd if=/dev/zero of=/var/lib/postgresql/data/ddprobe bs=8k count=2000 oflag=dsync 2>&1 | tail -1; rm -f /var/lib/postgresql/data/ddprobe'
+          echo "--- pg_test_fsync (1 s per method)"
+          docker exec "$PG_ID" sh -c 'pg_test_fsync -s 1 -f /var/lib/postgresql/data/pgtf 2>&1 | grep -E "ops/sec" | head -8; rm -f /var/lib/postgresql/data/pgtf'
+          echo "--- database settings"
+          psql -h localhost -U postgres -Atc "SELECT name || '=' || setting FROM pg_settings WHERE name IN ('max_connections','shared_buffers','fsync','synchronous_commit','max_locks_per_transaction','work_mem','max_wal_size')"
+          echo "--- name resolution timings (seconds; names not printed)"
+          python3 - <<'EOF'
+          import socket, time
+          for label, fn in [("gethostname", socket.gethostname), ("getfqdn", socket.getfqdn),
+                            ("resolve own name", lambda: socket.gethostbyname(socket.gethostname())),
+                            ("resolve localhost", lambda: socket.getaddrinfo("localhost", 5432))]:
+              t = time.monotonic()
+              try:
+                  fn(); ok = "ok"
+              except Exception as error:
+                  ok = type(error).__name__
+              print(f"{label}: {time.monotonic() - t:.3f}s {ok}")
+          EOF
+          echo "TZ=$(date +%Z) $(cat /etc/timezone 2>/dev/null)"
+          for b in git bwrap unshare sandbox-exec docker node npm psql claude codex pi; do
+            printf '%s: ' "$b"; command -v "$b" >/dev/null && echo present || echo missing
+          done
+          exit 0
+      - name: uv sync
+        run: uv sync --extra test
+      - name: npm ci
+        run: npm ci --prefix web
+      - name: Build the dashboard (vite only; npm ci ran above)
+        run: |
+          cd web
+          npx vite build --outDir ../looper/web/dashboard --emptyOutDir
+          test -f ../looper/web/dashboard/index.html
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || test ! -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+      - name: Probe connection and schema setup times
+        run: |
+          uv run --extra test python - <<'EOF'
+          import asyncio, time, uuid
+          import asyncpg
+          from looper.db.connection import ensure_schema
+          DSN = "postgresql://postgres:postgres@localhost:5432/postgres"
+          async def main():
+              t = time.monotonic()
+              for _ in range(20):
+                  c = await asyncpg.connect(DSN); await c.close()
+              print(f"connect+close x20: {time.monotonic() - t:.3f}s")
+              c = await asyncpg.connect(DSN)
+              t = time.monotonic()
+              for _ in range(1000):
+                  await c.fetchval("SELECT 1")
+              print(f"SELECT 1 x1000: {time.monotonic() - t:.3f}s")
+              t = time.monotonic()
+              for i in range(200):
+                  await c.execute("CREATE TEMP TABLE IF NOT EXISTS probe(x int)")
+                  await c.execute("INSERT INTO probe VALUES ($1)", i)
+              print(f"200 autocommit inserts: {time.monotonic() - t:.3f}s")
+              for n in range(3):
+                  schema = f"probe_{uuid.uuid4().hex[:8]}"
+                  t = time.monotonic()
+                  await c.execute(f'CREATE SCHEMA "{schema}"')
+                  await c.execute(f'SET search_path TO "{schema}"')
+                  await ensure_schema(c)
+                  built = time.monotonic() - t
+                  t = time.monotonic()
+                  await c.execute("SET search_path TO public")
+                  await c.execute(f'DROP SCHEMA "{schema}" CASCADE')
+                  print(f"schema {n}: create+ensure_schema {built:.3f}s, drop {time.monotonic() - t:.3f}s")
+              await c.close()
+          asyncio.run(main())
+          EOF
+      - name: Start the sampler
+        run: |
+          cat > "$RUNNER_TEMP/sample.sh" <<'EOF'
+          cg=/sys/fs/cgroup
+          while true; do
+            thr=$(awk '/^(usage_usec|nr_periods|nr_throttled|throttled_usec) /{printf "%s=%s ", $1, $2}' "$cg/cpu.stat" 2>/dev/null)
+            psi=$(awk '/^some/{print $2}' "$cg/cpu.pressure" 2>/dev/null)
+            conns=$(psql -h localhost -U postgres -Atc "SELECT count(*) FROM pg_stat_activity" 2>/dev/null)
+            procs=$(ps -e --no-headers | wc -l)
+            pg=$(docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}}' "$PG_ID" 2>/dev/null)
+            echo "$(date -u +%T) load=$(cut -d' ' -f1-3 /proc/loadavg | tr ' ' ,) mem=$(( $(cat $cg/memory.current) / 1048576 ))M $thr cpu_psi=$psi pg_conns=$conns procs=$procs pg=[$pg]"
+            sleep 15
+          done
+          EOF
+          nohup bash "$RUNNER_TEMP/sample.sh" > "$RUNNER_TEMP/sampler.log" 2>&1 &
       - name: Run the tests
-        run: uv run --extra test python -m pytest -q -n ${{ matrix.workers }} --maxfail=40 --tb=short --dist worksteal -rf --durations=10 -m "not installed and not provenance"
+        timeout-minutes: 42
+        run: |
+          set +e
+          uv run --extra test python -m pytest -q -n ${{ matrix.workers }} --dist worksteal -rfE --tb=line --durations=30 \
+            --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total \
+            -m "not installed and not provenance" 2>&1 | tee "$RUNNER_TEMP/pytest.log"
+          code=${PIPESTATUS[0]}
+          echo "pytest exit=$code"
+          exit "$code"
+      - name: Probe the job container and the database service (after)
+        if: always()
+        run: |
+          set +e
+          cg=/sys/fs/cgroup
+          for f in memory.max memory.current memory.peak; do echo "$f=$(cat "$cg/$f" 2>/dev/null || echo n/a)"; done
+          echo "--- cpu.stat"; cat "$cg/cpu.stat" 2>/dev/null
+          echo "--- memory.events"; cat "$cg/memory.events" 2>/dev/null
+          for p in cpu memory io; do echo "--- $p.pressure"; cat "$cg/$p.pressure" 2>/dev/null; done
+          echo "--- worker crashes"
+          grep -E "crashed|replacing|node down|Killed" "$RUNNER_TEMP/pytest.log" | head -20
+          echo "--- kernel OOM lines (count, then last 3 with digits masked)"
+          sudo dmesg 2>/dev/null | grep -c -i -E "out of memory|oom-kill|killed process"
+          sudo dmesg 2>/dev/null | grep -i -E "out of memory|oom-kill|killed process" | tail -3 | sed -E 's/[0-9]+/N/g'
+          echo "--- database errors (counts)"
+          docker logs "$PG_ID" > "$RUNNER_TEMP/pg.log" 2>&1
+          for p in "too many clients" "remaining connection slots" "lock timeout" "deadlock detected" "could not resize shared memory" "No space left" "terminating connection"; do
+            echo "$p: $(grep -c "$p" "$RUNNER_TEMP/pg.log")"
+          done
+          echo "--- sampler"
+          cat "$RUNNER_TEMP/sampler.log"
+          cp "$RUNNER_TEMP/sampler.log" "$RUNNER_TEMP/pytest.log" . 2>/dev/null
+          exit 0
+      - name: Upload the trial results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phy-trial-${{ matrix.side }}-n${{ matrix.workers }}
+          path: |
+            agent-shard-junit.xml
+            pytest.log
+            sampler.log
+          retention-days: 3
