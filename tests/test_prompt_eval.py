@@ -931,7 +931,7 @@ def test_one_eval_vault_is_configured_before_the_suite_and_shared_by_its_cases(
         if with_vault:
             assert initialized == [root / "vault"]
             assert configured == [{"path": str(root / "vault"), "writable": ["codex-mem"],
-                                   "rules_file": "codex-mem/AGENTS.md"}]
+                                   "rules_file": "codex-mem/AGENTS.md", "generated_folders": ["codex-mem"]}]
             assert vault_dir is not None
             assert {p.relative_to(vault_dir).as_posix(): p.read_text() for p in vault_dir.rglob("*.md")} == \
                 task_list.EVAL_VAULT

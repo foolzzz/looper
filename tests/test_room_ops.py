@@ -97,7 +97,7 @@ def test_the_room_mcp_entry_sets_reconnect_only_when_requested(tmp_path, reconne
 def test_a_grant_is_pending_until_its_run_is_adopted(tmp_path, kind):
     seat = Seat("worker@s1", "worker", kind, "step-1", "s1", "worker-1", str(tmp_path))
     original = room_ops.RoomOps(Mock(), url="http://localhost:1234")
-    token = original.issue("task-1", seat, vault=VaultConfig(tmp_path, ("notes",), None))
+    token = original.issue("task-1", seat, vault=VaultConfig(tmp_path, ("notes",), None, generated=("notes",)))
     header = "Bearer " + token
     mcp_file = tmp_path / "mcp.json"
     mcp_file.write_text(token)

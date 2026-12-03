@@ -48,7 +48,8 @@ async def surfaces(project_mode=None):
         "planner:PLAN": agent._plan_message(plan),
         "planner:RESUME": agent._resume_brief(plan),
         "planner:LESSONS": agent._lessons_message(plan),
-        "planner:VAULT": agent._vault_message(plan, "completed", VaultConfig(Path("notes"), ("knowledge",), None), None),
+        "planner:VAULT": agent._vault_message(plan, "completed",
+                                                 VaultConfig(Path("notes"), ("knowledge",), None, generated=("knowledge",)), None),
         "project:execution": ProjectExecution().view(),
         "project:manager": _model_project({"id": "project-synthetic", "name": "Synthetic",
                                             **ProjectExecution().view()}),
@@ -154,7 +155,7 @@ def test_disabled_retro_keeps_independent_vault_closeout(monkeypatch, tmp_path):
     async def check():
         forbidden = AsyncMock(side_effect=AssertionError("vault closeout started a retrospective"))
         monkeypatch.setattr(spawn, "run_child", forbidden)
-        monkeypatch.setattr(vault, "active", AsyncMock(return_value=vault.VaultConfig(Path("notes"), ("knowledge",), None)))
+        monkeypatch.setattr(vault, "active", AsyncMock(return_value=vault.VaultConfig(Path("notes"), ("knowledge",), None, generated=("knowledge",))))
         monkeypatch.setattr(vault, "rules_text", AsyncMock(return_value=(None, None)))
         monkeypatch.setattr(untrusted, "enabled", AsyncMock(return_value=False))
         agent = PlannerAgent(task_id="task-synthetic", runtime_root=tmp_path, ops=object())

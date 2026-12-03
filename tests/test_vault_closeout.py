@@ -21,8 +21,8 @@ def _agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     agent._read_execution = AsyncMock(return_value=SimpleNamespace(vault_on=True))
     agent._activity = AsyncMock()
     agent._ask = AsyncMock(return_value="kept the build quirk")
-    config = SimpleNamespace(writable=("codex-mem",), rules_file="codex-mem/AGENTS.md",
-                             folders=lambda: "codex-mem/")
+    config = SimpleNamespace(writable=("codex-mem",), generated=("codex-mem",), rules_file="codex-mem/AGENTS.md",
+                             folders=lambda: "codex-mem/", generated_text=lambda: "codex-mem/")
     monkeypatch.setattr(planner.vault, "active", AsyncMock(return_value=config))
     monkeypatch.setattr(planner.vault, "rules_text", AsyncMock(return_value=("Keep one topic per note.", None)))
     agent._cap_reached = AsyncMock(return_value=None)
@@ -150,7 +150,7 @@ def test_vault_closeout_skips_without_write_access(tmp_path: Path, monkeypatch: 
     elif skip == "not_configured":
         planner.vault.active.return_value = None
     else:
-        config.writable = ()
+        config.writable = config.generated = ()
     asyncio.run(agent._vault_closeout(plan, "completed"))
     agent._ask.assert_not_awaited()
     agent._activity.assert_not_awaited()

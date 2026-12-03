@@ -49,12 +49,12 @@ def test_reads_are_joined_to_the_root_and_come_back_without_it(config: vault.Vau
 
 def test_writes_are_joined_to_the_root_after_the_writable_check(config: vault.VaultConfig, fake: Fake) -> None:  # noqa: F811
     fake.respond = lambda route, body: (200, {"commit": "c0ffee", "results": [{"op": "write", "sha256": "9" * 64}]})
-    result = asyncio.run(vault.write(config, "inbox/n.md", "text", None, "why", task_id="t", who="planner"))
+    result = asyncio.run(vault.write(config, "inbox/n.md", "text", None, "why", task_id="t", who="planner", attended=True))
     assert fake.requests[0]["body"]["ops"][0]["path"] == "codex-mem/inbox/n.md"
     assert result["path"] == "inbox/n.md"
     # The writable folders are relative to the root: a root-prefixed path is not in one.
     with pytest.raises(OpError) as caught:
-        asyncio.run(vault.write(config, "codex-mem/inbox/n.md", "text", None, "why", task_id="t", who="planner"))
+        asyncio.run(vault.write(config, "codex-mem/inbox/n.md", "text", None, "why", task_id="t", who="planner", attended=True))
     assert caught.value.code is ErrorCode.FORBIDDEN and len(fake.requests) == 1
 
 
@@ -71,7 +71,7 @@ def test_every_traversal_form_is_refused_before_any_request(config: vault.VaultC
     assert caught.value.code in (ErrorCode.INVALID, ErrorCode.FORBIDDEN)
     with pytest.raises(OpError) as caught:
         asyncio.run(vault.write(config, "inbox/" + path if path and not path.startswith(("/", "\\")) else path, "x",
-                                None, "why", task_id="t", who="planner"))
+                                None, "why", task_id="t", who="planner", attended=True))
     assert caught.value.code in (ErrorCode.INVALID, ErrorCode.FORBIDDEN)
     assert fake.requests == []
 

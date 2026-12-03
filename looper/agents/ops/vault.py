@@ -67,7 +67,7 @@ TOOL_NAMES = frozenset(tool.name for tool in TOOLS)
 
 
 def tools_for(config: VaultConfig) -> tuple[Tool, ...]:
-    return TOOLS if config.writable else TOOLS[:2]
+    return TOOLS if config.generated else TOOLS[:2]
 
 
 @dataclass
@@ -97,7 +97,8 @@ async def run_tool(config: VaultConfig, name: str, arguments: Mapping[str, Any],
             raise OpError(ErrorCode.RATE_LIMITED, f"this run has written {usage.written_bytes // 1024} KiB to the vault; "
                                                 "at most 256 KiB per run")
         result = await vault.write(config, arguments["path"], content, arguments.get("expected_sha256"),
-                                   arguments["reason"], task_id=task_id, who=who)
+                                   arguments["reason"], task_id=task_id, who=who,
+                                   attended=False)  # a role's call: Looper sent the turn, no operator in it
         if result.get("state") == "blocked":
             await _activity(task_id, worker, f"Vault: {who}'s commit of {result['path']} blocked: {result['reason']}")
         elif not result.get("unchanged"):
@@ -146,18 +147,18 @@ async def note_refusal(task_id: str, worker: str, who: str, name: str, exc: OpEr
 
 
 def planner_guide(config: VaultConfig) -> str:
-    if config.writable:
+    if config.generated:
         return "Knowledge vault: looper_vault_search and looper_vault_read read the operator's notes; " \
-            f"looper_vault_write writes notes under {config.folders()} only. Read them when earlier notes may help; " \
+            f"looper_vault_write writes notes under {config.generated_text()} only. Read them when earlier notes may help; " \
             "when the task ends, Looper asks you what to keep.\n"
     return "Knowledge vault: looper_vault_search and looper_vault_read read the operator's notes (read only). " \
         "Read them when earlier notes may help.\n"
 
 
 def run_section(config: VaultConfig) -> str:
-    if config.writable:
+    if config.generated:
         return "## Knowledge vault\nlooper_vault_search and looper_vault_read read the operator's notes; " \
-            f"looper_vault_write writes notes under {config.folders()} only. Read them when earlier notes may help. " \
+            f"looper_vault_write writes notes under {config.generated_text()} only. Read them when earlier notes may help. " \
             "Most steps write nothing: the Planner keeps what lasts when the task ends."
     return "## Knowledge vault\nlooper_vault_search and looper_vault_read read the operator's notes (read only). " \
         "Read them when earlier notes may help."

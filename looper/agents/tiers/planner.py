@@ -6717,7 +6717,7 @@ class PlannerAgent:
             if self._ops is None or self._token is None or not (await self._read_execution()).vault_on:
                 return
             config = await vault.active()
-            if config is None or not config.writable:
+            if config is None or not config.generated:
                 return
             if not plan.journal:
                 await self._activity("phase", "No vault closeout: the task journal is empty", category=db_activity.ActivityCategory.PROGRESS)
@@ -6753,7 +6753,7 @@ class PlannerAgent:
         return "\n".join([
             f"[VAULT] The task {ended}. Keep what later work should know in the operator's knowledge vault, "
             "following its rules below: search before you add, read a note before you change it (pass its "
-            f"sha256; null for a new note), and write only under {config.folders()} with looper_vault_write. "
+            f"sha256; null for a new note), and write only under {config.generated_text()} with looper_vault_write. "
             "Paths are relative to the vault; Looper commits each write. Write nothing when nothing will "
             "still hold. Do not change any other files.",
             "",

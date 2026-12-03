@@ -16,7 +16,7 @@ def test_planner_vault_dispatch_checks_turn_and_live_access(monkeypatch: pytest.
     from looper.agents.ops import planner
 
     async def run() -> None:
-        config = vault.VaultConfig(tmp_path, ("codex-mem",), None)
+        config = vault.VaultConfig(tmp_path, ("codex-mem",), None, generated=("codex-mem",))
         access = AsyncMock(return_value=(config, ""))
         monkeypatch.setattr(vault, "for_task", access)
         monkeypatch.setattr(planner, "_roles_on", AsyncMock(return_value=False))
@@ -52,7 +52,7 @@ def test_run_vault_dispatch_uses_issued_tools_and_live_config(monkeypatch: pytes
     from looper.agents.room import MemberKind, Seat
 
     async def run() -> None:
-        config = vault.VaultConfig(tmp_path, ("codex-mem",), None)
+        config = vault.VaultConfig(tmp_path, ("codex-mem",), None, generated=("codex-mem",))
         access = AsyncMock(return_value=(config, ""))
         monkeypatch.setattr(vault, "for_task", access)
         perform, refusal = AsyncMock(return_value={"bytes": 1}), AsyncMock()
@@ -96,7 +96,7 @@ def test_concurrent_writes_of_one_token_cannot_exceed_its_byte_cap(
 
         monkeypatch.setattr(vault, "write", write)
         monkeypatch.setattr(tools, "_activity", AsyncMock())
-        config = vault.VaultConfig(tmp_path, ("codex-mem",), None)
+        config = vault.VaultConfig(tmp_path, ("codex-mem",), None, generated=("codex-mem",))
         usage = tools.VaultUsage(written_bytes=192 * 1024)
 
         async def call(path: str):
@@ -151,7 +151,7 @@ def test_unchanged_note_neither_uses_the_tokens_budget_nor_records_a_write(
         activity = AsyncMock()
         monkeypatch.setattr(tools, "_activity", activity)
         usage = tools.VaultUsage(written_bytes=1024)
-        returned = await tools.run_tool(vault.VaultConfig(tmp_path, ("codex-mem",), None), tools.WRITE,
+        returned = await tools.run_tool(vault.VaultConfig(tmp_path, ("codex-mem",), None, generated=("codex-mem",)), tools.WRITE,
                                         {"path": result["path"], "content": "note", "reason": "keep note"},
                                         task_id="task-1", who="planner", worker="planner-task-1", usage=usage)
         assert returned == result
@@ -175,7 +175,7 @@ def test_activity_failure_does_not_undo_a_real_write_or_its_budget(
         monkeypatch.setattr(activity, "insert_activity", record)
         usage = tools.VaultUsage()
         content = "Build with make gen."
-        result = await tools.run_tool(vault.VaultConfig(tmp_path, ("codex-mem",), None), tools.WRITE,
+        result = await tools.run_tool(vault.VaultConfig(tmp_path, ("codex-mem",), None, generated=("codex-mem",)), tools.WRITE,
                                       {"path": "codex-mem/build.md", "content": content, "reason": "keep note"},
                                       task_id="task-1", who="planner", worker="planner-task-1", usage=usage)
         assert (tmp_path / "codex-mem/build.md").read_text() == content
@@ -209,7 +209,7 @@ def test_cancelling_a_write_waits_for_its_budget_and_activity_before_returning(
         monkeypatch.setattr(tools, "_activity", activity)
         usage = tools.VaultUsage()
         pending = asyncio.create_task(tools.run_tool(
-            vault.VaultConfig(tmp_path, ("codex-mem",), None), tools.WRITE,
+            vault.VaultConfig(tmp_path, ("codex-mem",), None, generated=("codex-mem",)), tools.WRITE,
             {"path": "codex-mem/build.md", "content": "note", "reason": "keep note"},
             task_id="task-1", who="planner", worker="planner-task-1", usage=usage))
         await asyncio.wait_for(entered.wait(), timeout=2)
@@ -252,7 +252,7 @@ def test_git_hook_output_stays_out_of_task_activity(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(activity, "insert_activity", record)
     usage = tools.VaultUsage()
     result = asyncio.run(tools.run_tool(
-        vault.check_config({"path": str(root), "writable": ["codex-mem"]}), tools.WRITE,
+        vault.check_config({"path": str(root), "writable": ["codex-mem"], "generated_folders": ["codex-mem"]}), tools.WRITE,
         {"path": "codex-mem/build.md", "content": "synthetic note", "reason": "keep note"},
         task_id="task-1", who="planner", worker="planner-task-1", usage=usage))
     assert result["commit"] is None and result["reason"] == "hook_rejected"
@@ -283,7 +283,7 @@ def test_uncommitted_activity_uses_fixed_state_only(
     record = AsyncMock()
     monkeypatch.setattr(activity, "insert_activity", record)
     asyncio.run(tools.run_tool(
-        vault.VaultConfig(tmp_path, ("codex-mem",), None), tools.WRITE,
+        vault.VaultConfig(tmp_path, ("codex-mem",), None, generated=("codex-mem",)), tools.WRITE,
         {"path": "codex-mem/build.md", "content": "note", "reason": "keep note"},
         task_id="task-1", who="planner", worker="planner-task-1", usage=tools.VaultUsage()))
     assert record.await_args.kwargs["summary"] == (
@@ -321,7 +321,7 @@ def test_git_timeout_leaves_main_unchanged_and_records_only_blocked_state(
     record = AsyncMock()
     monkeypatch.setattr(activity, "insert_activity", record)
     result = asyncio.run(tools.run_tool(
-        vault.VaultConfig(tmp_path, ("notes",), None), tools.WRITE,
+        vault.VaultConfig(tmp_path, ("notes",), None, generated=("notes",)), tools.WRITE,
         {"path": "notes/build.md", "content": "note", "reason": "keep note"},
         task_id="task-1", who="planner", worker="planner-task-1", usage=tools.VaultUsage()))
     assert not (tmp_path / "notes/build.md").exists()
