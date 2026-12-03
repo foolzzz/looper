@@ -247,9 +247,9 @@ class Turn:
             except TimeoutError:
                 pass
 
-    async def finish(self, params):
+    async def finish(self, params, timeout=None):
         from types import SimpleNamespace
-        await self.drain_tools()
+        await self.drain_tools(timeout)
         self.finishes += 1
         return SimpleNamespace(outcome=params["outcome"], usage=Usage(), totals=Usage(),
                                model_usage={}, cap_reason=None, usage_complete=False)

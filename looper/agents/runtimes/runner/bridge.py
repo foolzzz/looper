@@ -758,7 +758,9 @@ class RunnerBridge:
             settled = {**settled, "usage_complete": False, "requests": entry.requests_ended,
                        "outcome": "lost" if settled["outcome"] == "lost" else "failed",
                        "error": {"kind": "INVALID_REQUEST", "message": "runner usage lacks matching authorization"}}
-        summary = await _value(entry.turn.finish(settled))
+        # A service stop sets a shorter bound for joining tool calls; otherwise the turn's own default applies.
+        summary = await _value(entry.turn.finish(settled) if self.tool_join_seconds is None
+                               else entry.turn.finish(settled, self.tool_join_seconds))
         entry.summary = summary
         outcome = summary.outcome
         event = {"type": "result", "subtype": "success", "is_error": False, "result": settled["final_text"]}

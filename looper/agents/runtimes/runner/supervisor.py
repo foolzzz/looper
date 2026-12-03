@@ -708,6 +708,11 @@ class RunnerSupervisor:
     async def stop(self) -> None:
         self._stopped = True
         self._shutdown.set()
+        # Every wait on in-flight tool calls from here on adds to the downtime of this stop.
+        for state in self._kinds.values():
+            for generation in state.members:
+                if generation.bridge is not None:
+                    generation.bridge.tool_join_seconds = turn_module.SHUTDOWN_TOOL_JOIN_SECONDS
         if self._stop_task is None:
             self._stop_task = asyncio.create_task(self._stop())
         await _joined(self._stop_task)
