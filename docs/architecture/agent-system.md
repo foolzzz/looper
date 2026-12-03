@@ -4220,14 +4220,48 @@ The tools are Looper's MCP tools, the same on every runtime.
     which works for a key bound to one vault. When obs-srv answers
     `vault_required` (a key bound to several vaults and none named), the tool
     error lists the candidate vaults and names `obs_srv_vault` as the setting
-    to fill.
+    to fill;
+  - `obs_srv_root` (required unless `obs_srv_scope` is `whole_vault`; a vault-relative folder such as `codex-mem`, no
+    leading `/`, no `..`, no parts starting with `.`, no encoded dots or
+    separators, no control or Unicode-folded separator characters). It is the
+    backend's root, the counterpart of the `files` backend's `path`: nothing
+    outside it is searched, read or written. Saving with neither a root nor
+    `obs_srv_scope: "whole_vault"` is refused. Reading the whole vault is an
+    explicit choice (`obs_srv_scope: "whole_vault"`, no root), whose
+    confirmation says Looper will be able to read the whole vault, including
+    personal areas; the settings page and every read-back show the scope
+    (`obs_srv_scope`: `root`, `whole_vault`, or null for not configured). A
+    stored obs-srv row with neither is "scope not configured": every consumer
+    (vault tools, the Manager's reads, the memory MCP and the SessionStart
+    hook) refuses to use it and none treats it as the whole vault. With a root set, `search` asks obs-srv for the root's
+    top-level folder (its space) and drops any hit that is not strictly
+    inside the root; `read` and `write` send `<root>/<path>`, and a read whose
+    answer resolves to a note outside the root (obs-srv resolves bare names
+    across the vault) is refused `forbidden` without its content; a path that
+    would leave the root is refused before any request. Every path the model
+    sees, and `profile_source`, `rules_file` and `writable`, are relative to
+    the root, so they read the same as on the `files` backend. A root deeper
+    than one folder fetches 30 hits and keeps those inside, so a rare match
+    can be missed;
 
   To get a key: `obs-cli admin key add --user looper --name looper --vault
   default` prints the token once; paste it into the dashboard's token field.
 
   `path` and `worktree_root` are not accepted; `writable`, `rules_file`,
   `manager_read` and `profile_source` keep their meaning, and `writable` is
-  Looper's own policy on top of obs-srv's spaces. Search maps to `/v1/search` (same `limit` 1 to 30; `words` is obs-srv's
+  Looper's own policy on top of obs-srv's spaces. Saving the settings makes
+  one probe: obs-srv must answer, accept the token and, when a root is set,
+  list it as a folder; otherwise the save is refused (400, nothing stored, no
+  fallback to the `files` backend), and a settings update that does not name
+  `obs_srv_root` and `obs_srv_scope` keeps the stored scope (clearing the root
+  needs `obs_srv_scope: "whole_vault"` with it). Like the token, the whole obs-srv
+  connection (address, vault, token file, root, scope) is operator-only: a conversation (the Manager's settings tool, any
+  client-app call) can only keep what is stored. It cannot switch the vault backend to or from obs-srv, change or
+  clear any of those fields, or clear or replace the vault while obs-srv is stored; all of that is refused (FORBIDDEN).
+  Only the console or the operator token changes it (the save-time probe still runs). Changes that stay on the
+  files backend are as before. With a root set, a
+  read error returns only the status and error code (the server's text can name an outside note), and with
+  `obs_srv_vault` set, hits from other vaults are dropped. Search maps to `/v1/search` (same `limit` 1 to 30; `words` is obs-srv's
   matched terms, `matches` its total, `truncated` when there are more), read to
   `/v1/read` (first 64 KiB, `sha256` of the whole file as obs-srv reports it) and
   write to one `/v1/apply` `write` op (`expected_sha256` null is obs-srv's
@@ -4246,7 +4280,8 @@ The tools are Looper's MCP tools, the same on every runtime.
   The dashboard form (Settings, Knowledge vault) has a Backend choice: Local
   folder, or obs-srv server with URL, a password-type token field (shows only
   whether one is configured; typing a new one replaces it), token file and
-  vault.
+  vault. The root is set through the API or the Manager's settings action (the
+  form keeps the stored one when it saves).
 - **Who gets the tools.** A task's Planner, Workers and Reviewers, when the
   task's project has `vault` on and the setting holds. The default Manager gets
   `looper_vault_search` and `looper_vault_read`, never a write, when the
