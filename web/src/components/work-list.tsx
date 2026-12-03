@@ -1,18 +1,22 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { LABEL } from "@/components/registry-ui";
 import { useProjects } from "@/lib/use-projects";
-import { isPlainClick, WorkScheduleRow, WorkTaskLink } from "@/components/work-row";
+import { isPlainClick, WorkTaskLink } from "@/components/work-row";
 import {
   createDraft,
   DRAFTS_UNAVAILABLE,
   FIND_UNAVAILABLE,
-  groupByProject,
   isMissingOperation,
+  needsYouHeading,
   operationExists,
+  scheduleSummary,
   unavailableCopy,
   useWorkSection,
+  waitingHeading,
+  waitingTotal,
+  workAttention,
   workStorage,
   type WorkSchedule,
   type WorkTask,
@@ -54,11 +58,10 @@ export function WorkList({
   const { projects } = useProjects();
   const open = useWorkSection<WorkTask>("open", true);
   const schedules = useWorkSection<WorkSchedule>("schedules", true);
-  const [endedOpen, setEndedOpen] = useState(() => workStorage.endedOpen());
   const [projectFilter, setProjectFilter] = useState(() => workStorage.filters().project);
   const [statusFilter, setStatusFilter] = useState(() => workStorage.filters().status);
-  const ended = useWorkSection<WorkTask>("ended", endedOpen, projectFilter, statusFilter);
-  const [collapsed, setCollapsed] = useState<string[]>(() => workStorage.collapsed());
+  const ended = useWorkSection<WorkTask>("ended", true, projectFilter, statusFilter);
+  const [waitingOpen, setWaitingOpen] = useState(false);
   const [drafts, setDrafts] = useState<boolean | null>(null);
   const [finder, setFinder] = useState<boolean | null>(null);
   const [draftError, setDraftError] = useState("");
@@ -67,10 +70,6 @@ export function WorkList({
   const newButton = useRef<HTMLButtonElement>(null);
   const restored = useRef(false);
   const scrollTarget = useRef(workStorage.scroll());
-  const [restoredSchedules, setRestoredSchedules] = useState<string[]>([]);
-  const scheduleRestored = useCallback((id: string) => {
-    setRestoredSchedules(ids => ids.includes(id) ? ids : [...ids, id]);
-  }, []);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -94,8 +93,7 @@ export function WorkList({
 
   useLayoutEffect(() => {
     const el = scroller.current;
-    if (!el || restored.current || !open.ready || !schedules.ready || (endedOpen && !ended.ready)) return;
-    if (schedules.items.some(schedule => workStorage.expanded().includes(schedule.schedule_id) && !restoredSchedules.includes(schedule.schedule_id))) return;
+    if (!el || restored.current || !open.ready || !schedules.ready || !ended.ready) return;
     const restore = () => {
       // A selected task hides the list on narrow screens. Wait for Back to give it layout.
       if (restored.current || el.clientHeight === 0) return;
@@ -106,7 +104,7 @@ export function WorkList({
     const observer = new ResizeObserver(restore);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [open.ready, schedules.ready, schedules.items, endedOpen, ended.ready, restoredSchedules]);
+  }, [open.ready, schedules.ready, ended.ready]);
 
   const saveScroll = () => {
     if (scroller.current && scroller.current.clientHeight > 0 && restored.current) workStorage.setScroll(scroller.current.scrollTop);
@@ -149,16 +147,6 @@ export function WorkList({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const toggleGroup = (id: string) => {
-    const next = collapsed.includes(id) ? collapsed.filter((item) => item !== id) : [...collapsed, id];
-    setCollapsed(next);
-    workStorage.setCollapsed(next);
-  };
-  const toggleEnded = () => {
-    const next = !endedOpen;
-    setEndedOpen(next);
-    workStorage.setEndedOpen(next);
-  };
   const openTask = (task: WorkTask) => {
     saveScroll();
     if (task.project_id) workStorage.setLastProject(task.project_id);
@@ -202,63 +190,120 @@ export function WorkList({
       </div>
       <div ref={scroller} aria-label="工作台任务" onScroll={saveScroll} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <section aria-label="进行中任务" aria-busy={open.loading} className="border-b border-border pb-2">
-          <h2 className="px-3 pt-3 text-xs font-medium text-muted-foreground">进行中</h2>
           <SectionState section="open" state={open} empty="暂无进行中任务" />
-          {groupByProject(open.items).map((group) => {
-            const shut = collapsed.includes(group.id);
-            return (
-              <div key={group.id || "none"}>
-                <button type="button" aria-expanded={!shut} onClick={() => toggleGroup(group.id)}
-                  className={`flex w-full items-center gap-2 px-3 py-2 text-sm pointer-coarse:min-h-11 ${FOCUS}`}>
-                  <span className="min-w-0 flex-1 truncate text-left font-medium">{group.name}</span>
-                  <span className="tabular-nums text-muted-foreground">{group.tasks.length}</span>
-                </button>
-                {!shut && group.tasks.map((task) => (
-                  <WorkTaskLink key={task.task_id} task={task} current={selection.kind === "task" && selection.taskId === task.task_id} onActivate={() => openTask(task)} />
-                ))}
-              </div>
-            );
-          })}
+          <AttentionGroups
+            tasks={open.items}
+            paging={Boolean(open.next)}
+            counts={open.counts}
+            needsYouTotal={open.needsYouTotal}
+            selection={selection}
+            waitingOpen={waitingOpen}
+            onToggleWaiting={() => setWaitingOpen((openNow) => !openNow)}
+            onOpenTask={openTask}
+          />
           {open.next && <More loading={open.loading} onClick={open.loadMore} />}
         </section>
         <section aria-label="定时任务" aria-busy={schedules.loading} className="border-b border-border pb-2">
-          <h2 className="px-3 pt-3 text-xs font-medium text-muted-foreground">定时任务</h2>
           <SectionState section="schedules" state={schedules} empty="暂无定时任务" />
-          {schedules.items.map((schedule) => (
-            <WorkScheduleRow key={schedule.schedule_id} schedule={schedule} onRestored={scheduleRestored} onOpenTask={(id) => { saveScroll(); onOpenTask(id); }} />
-          ))}
-          {schedules.next && <More loading={schedules.loading} onClick={schedules.loadMore} />}
-        </section>
-        <section aria-label="已结束" aria-busy={ended.loading} className="pb-3">
-          <button type="button" aria-expanded={endedOpen} onClick={toggleEnded}
-            className={`flex w-full items-center px-3 py-2 text-sm font-medium pointer-coarse:min-h-11 ${FOCUS}`}>
-            已结束
-          </button>
-          {endedOpen && (
-            <>
-              <div className="grid grid-cols-2 gap-2 px-3 pb-2">
-                <label className={LABEL}>项目
-                  <select aria-label="已结束任务的项目" className={FILTER} value={projectFilter} onChange={(event) => setProjectFilter(event.target.value)}>
-                    <option value="">全部项目</option>
-                    {(projects ?? []).map((project) => <option key={project.project_id} value={project.project_id}>{project.name}</option>)}
-                  </select>
-                </label>
-                <label className={LABEL}>状态
-                  <select aria-label="已结束任务的状态" className={FILTER} value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
-                    {STATUSES.map(([value, label]) => <option key={value || "all"} value={value}>{label}</option>)}
-                  </select>
-                </label>
-              </div>
-              <SectionState section="ended" state={ended} empty="暂无已结束任务" />
-              {ended.items.map((task) => (
-                <WorkTaskLink key={task.task_id} task={task} current={selection.kind === "task" && selection.taskId === task.task_id} onActivate={() => openTask(task)} />
-              ))}
-              {ended.next && <More loading={ended.loading} onClick={ended.loadMore} />}
-            </>
+          {schedules.items.length > 0 && (
+            <a
+              href="#schedules"
+              data-schedules-entry=""
+              className={`my-1 flex w-full items-center rounded-md px-3 py-2 text-sm pointer-coarse:min-h-11 ${FOCUS} hover:bg-accent`}
+            >
+              {scheduleSummary(schedules.failingTotal, schedules.items, Boolean(schedules.next))}
+            </a>
           )}
+        </section>
+        <section aria-label="最近完成" aria-busy={ended.loading} className="pb-3">
+          <h2 className="px-3 pt-3 text-xs font-medium text-muted-foreground">最近完成</h2>
+          <div className="grid grid-cols-2 gap-2 px-3 pb-2">
+            <label className={LABEL}>项目
+              <select aria-label="最近完成任务的项目" className={FILTER} value={projectFilter} onChange={(event) => setProjectFilter(event.target.value)}>
+                <option value="">全部项目</option>
+                {(projects ?? []).map((project) => <option key={project.project_id} value={project.project_id}>{project.name}</option>)}
+              </select>
+            </label>
+            <label className={LABEL}>状态
+              <select aria-label="最近完成任务的状态" className={FILTER} value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
+                {STATUSES.map(([value, label]) => <option key={value || "all"} value={value}>{label}</option>)}
+              </select>
+            </label>
+          </div>
+          <SectionState section="ended" state={ended} empty="暂无最近完成的任务" />
+          {ended.items.map((task) => (
+            <WorkTaskLink key={task.task_id} task={task} current={selection.kind === "task" && selection.taskId === task.task_id} onActivate={() => openTask(task)} />
+          ))}
+          {ended.next && <More loading={ended.loading} onClick={ended.loadMore} />}
         </section>
       </div>
     </div>
+  );
+}
+
+function AttentionGroups({
+  tasks,
+  paging,
+  counts,
+  needsYouTotal,
+  selection,
+  waitingOpen,
+  onToggleWaiting,
+  onOpenTask,
+}: {
+  tasks: WorkTask[];
+  paging: boolean;
+  counts: Record<string, number> | null;
+  needsYouTotal: number | null;
+  selection: { kind: "manager" } | { kind: "task"; taskId: string };
+  waitingOpen: boolean;
+  onToggleWaiting: () => void;
+  onOpenTask: (task: WorkTask) => void;
+}) {
+  const needsYou = tasks.filter((task) => workAttention(task) === "needs_you");
+  const active = tasks.filter((task) => workAttention(task) === "active");
+  const waiting = tasks.filter((task) => workAttention(task) === "waiting");
+  const selectedId = selection.kind === "task" ? selection.taskId : "";
+  const selectedInWaiting = waiting.some((task) => task.task_id === selectedId);
+  const waitingExpanded = waitingOpen || selectedInWaiting;
+  const total = waitingTotal(counts);
+  const showWaiting = waiting.length > 0 || (total !== null && total > 0);
+  const showNeedsYou = needsYou.length > 0 || (typeof needsYouTotal === "number" && needsYouTotal > 0);
+  const current = (task: WorkTask) => task.task_id === selectedId;
+  return (
+    <>
+      {showNeedsYou && (
+        <div data-work-group="needs_you">
+          <h2 className="px-3 pt-3 text-xs font-medium text-muted-foreground">{needsYouHeading(needsYouTotal, needsYou.length, paging)}</h2>
+          {needsYou.map((task) => (
+            <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} />
+          ))}
+        </div>
+      )}
+      {active.length > 0 && (
+        <div data-work-group="active">
+          <h2 className="px-3 pt-3 text-xs font-medium text-muted-foreground">进行中</h2>
+          {active.map((task) => (
+            <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} />
+          ))}
+        </div>
+      )}
+      {showWaiting && (
+        <div data-work-group="waiting">
+          <button
+            type="button"
+            aria-expanded={waitingExpanded}
+            onClick={() => { if (!selectedInWaiting) onToggleWaiting(); }}
+            className={`flex w-full items-center px-3 py-2 text-left text-sm font-medium pointer-coarse:min-h-11 ${FOCUS}`}
+          >
+            {waitingHeading(total, waiting.length, paging)}
+          </button>
+          {waitingExpanded && waiting.map((task) => (
+            <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} />
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 
