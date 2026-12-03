@@ -8,6 +8,7 @@ calls to ``/v1/search``, ``/v1/read`` and ``/v1/apply``. Writes are never retrie
 from __future__ import annotations
 
 import re
+import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
@@ -141,13 +142,23 @@ def _vault_required(response: httpx.Response) -> OpError | None:
                    + "; set obs_srv_vault in the knowledge vault setting to one of them")
 
 
-def _refusal(response: httpx.Response, what: str) -> OpError:
+def _refusal(response: httpx.Response, what: str, *, confined: bool = False) -> OpError:
     if (needed := _vault_required(response)) is not None:
         return needed
     try:
         message = str(response.json()["error"]["message"])[:300]
     except (ValueError, KeyError, TypeError):
         message = ""
+    # The writable spaces are read from the server's own text before any reduction below, and only plain space
+    # names survive (a key's write scope is not a note path).
+    spaces = _writable_spaces(message) if response.status_code == 403 else ()
+    if confined:
+        # Under a root the server's text can name a note outside it: only the status and error code are passed on.
+        try:
+            code = str(response.json()["error"]["code"])
+        except (ValueError, KeyError, TypeError):
+            code = ""
+        message = code[:40] if re.fullmatch(r"[a-z0-9_]{1,40}", code) else ""
     detail = f"obs-srv {what}: {message}" if message else f"obs-srv {what} (HTTP {response.status_code})"
     status = response.status_code
     code = {400: ErrorCode.INVALID, 403: ErrorCode.FORBIDDEN, 404: ErrorCode.NOT_FOUND,
@@ -156,25 +167,81 @@ def _refusal(response: httpx.Response, what: str) -> OpError:
         return TokenRejected(f"obs-srv rejected the token: {detail}")
     if status == 429:
         return Transient(ErrorCode.RATE_LIMITED, detail)
-    if status == 403 and (spaces := _writable_spaces(message)):
+    if status == 403 and spaces:
         return WriteScopeRefused(detail, spaces)
     if status >= 500 and what == "write":
         return Undecided(detail)
     return OpError(code or ErrorCode.UNAVAILABLE, detail)
 
 
+class ScopeRefused(OpError):
+    """A request refused before it was sent: its path leaves the vault root, or the scope is not configured."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.FORBIDDEN, message)
+
+
+def _inside(config: Any, raw: Any) -> str:
+    """A vault-relative path as obs-srv sees it (the root's prefix joined). ``ScopeRefused`` unless it is a plain
+    relative path that stays inside the root."""
+    if not isinstance(raw, str) or not raw or "\0" in raw or raw.startswith("/") or unsafe_problem(raw):
+        raise ScopeRefused("the path is not a plain vault-relative path")
+    rel = PurePosixPath(raw)
+    if any(part in ("", ".", "..") for part in rel.parts):
+        raise ScopeRefused("the path leaves the vault root")
+    try:
+        return scoped(config, rel).as_posix()
+    except OpError:
+        raise ScopeRefused("the path leaves the vault root") from None
+
+
+def _confine(config: Any, route: str, body: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The request body obs-srv gets, built from a body whose paths are relative to the vault root. This is the one
+    place paths are joined to the root: a route not listed here is not sent, a path outside the root or a scope
+    that is not configured is refused before any request."""
+    if not config.root and not config.whole_vault:
+        raise ScopeRefused("the obs-srv scope is not configured")
+    if route == "/v1/status":
+        return None
+    if body is None:
+        raise ScopeRefused(f"obs-srv route {route} needs a request body")
+    out = {key: value for key, value in body.items() if key != "under"}
+    if route == "/v1/search":
+        folders = [_inside(config, folder) for folder in body.get("under") or []]
+        spaces = {PurePosixPath(folder).parts[0] for folder in folders} or (
+            {root_parts(config)[0]} if config.root else set())
+        if spaces:
+            out["spaces"] = sorted(spaces)
+    elif route == "/v1/folders":
+        if not config.root:
+            raise ScopeRefused("the folder check needs a vault root")
+        out = {"prefix": config.root}
+    elif route == "/v1/read":
+        out["paths"] = [_inside(config, path) for path in body.get("paths") or []]
+    elif route == "/v1/apply":
+        out["ops"] = [{**op, "path": _inside(config, op.get("path"))} for op in body.get("ops") or []]
+    elif route in ("/v1/history", "/v1/history/read"):
+        out["path"] = _inside(config, body.get("path"))
+    else:
+        raise ScopeRefused(f"obs-srv route {route} is not one Looper sends")
+    return out
+
+
 async def call(config: Any, route: str, body: dict[str, Any] | None, what: str) -> dict[str, Any]:
-    """One request: a POST with ``body``, or a GET when ``body`` is None (obs-srv's status route)."""
+    """The only egress to obs-srv: every request of every module is sent here. ``body`` holds paths relative to
+    the vault root (a search names its folders in ``under``); they are joined to the root and refused outside it
+    before anything is sent. A POST with ``body``, or a GET for obs-srv's status route."""
+    sent = _confine(config, route, body)
     headers = {"Authorization": f"Bearer {read_token(config.token, config.token_file)}"}
     if config.vault_name:
         headers["Obs-Vault"] = config.vault_name
     writing = route == "/v1/apply"
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, follow_redirects=False) as client:
-            if body is None:
+            if sent is None:
                 response = await client.get(f"{config.obs_url}{route}", headers=headers)
             else:
-                response = await client.post(f"{config.obs_url}{route}", json=body, headers=headers)
+                response = await client.post(f"{config.obs_url}{route}", json=sent, headers=headers)
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         # The request was never sent: nothing was written.
         raise Transient(ErrorCode.UNAVAILABLE, f"obs-srv is unreachable for {what}: {type(exc).__name__}") from None
@@ -190,7 +257,7 @@ async def call(config: Any, route: str, body: dict[str, Any] | None, what: str) 
             raise Undecided(message) from None  # the connection may have dropped after the request was sent
         raise OpError(ErrorCode.UNAVAILABLE, message) from None
     if response.status_code != 200:
-        raise _refusal(response, what)
+        raise _refusal(response, what, confined=bool(config.root))
     try:
         data = response.json()
     except ValueError:
@@ -201,17 +268,81 @@ async def call(config: Any, route: str, body: dict[str, Any] | None, what: str) 
     return data
 
 
+_ENCODED_SEPARATOR = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
+NESTED_ROOT_FETCH = 30  # a root below a top-level folder cannot be asked of obs-srv: fetch wide, keep what is inside
+
+
+def unsafe_problem(raw: str) -> str | None:
+    """Why a vault-relative path is refused beyond the plain path rules (it must be checked before it is scoped
+    to the root): an encoded dot or separator, a control character, or a Unicode form that folds into a
+    separator or ``..``."""
+    if _ENCODED_SEPARATOR.search(raw):
+        return "must not contain an encoded dot or separator"
+    if any(ord(c) < 32 or c == "\x7f" for c in raw):
+        return "must not contain control characters"
+    folded = unicodedata.normalize("NFKC", raw)
+    if folded != raw and ("\\" in folded or folded.count("/") != raw.count("/")
+                          or any(part in ("", ".", "..") for part in folded.split("/"))):
+        return "must not fold into a separator or .. parts"
+    return None
+
+
+def root_parts(config: Any) -> tuple[str, ...]:
+    return PurePosixPath(config.root).parts if config.root else ()
+
+
+def scoped(config: Any, rel: PurePosixPath) -> PurePosixPath:
+    """The path obs-srv sees: the root's prefix plus ``rel``. ``OpError`` unless the result is inside the root."""
+    if not config.root:
+        return rel
+    full = PurePosixPath(config.root) / rel
+    parts = root_parts(config)
+    if full.parts[:len(parts)] != parts or any(part in ("", ".", "..") for part in rel.parts) or rel.is_absolute():
+        raise OpError(ErrorCode.FORBIDDEN, f"{rel} leaves the vault root")
+    return full
+
+
+def unscoped(config: Any, path: Any) -> str | None:
+    """A path obs-srv returned, without the root's prefix; None when it is not strictly inside the root."""
+    if not config.root:
+        return path if isinstance(path, str) else None
+    if not isinstance(path, str) or "\0" in path:
+        return None
+    parts = root_parts(config)
+    given = PurePosixPath(path)
+    if given.is_absolute() or ".." in given.parts or given.parts[:len(parts)] != parts or len(given.parts) <= len(parts):
+        return None
+    return PurePosixPath(*given.parts[len(parts):]).as_posix()
+
+
+async def probe(config: Any) -> None:
+    """One check when the setting is saved: obs-srv answers, the token is accepted and the root folder exists.
+    ``OpError`` otherwise (no fallback to another backend)."""
+    if not config.root:
+        await call(config, "/v1/search", {"query": "probe", "limit": 1}, "probe")
+        return
+    data = await call(config, "/v1/folders", {}, "probe")
+    folders = data.get("folders")
+    if not isinstance(folders, list) or not any(isinstance(f, dict) and f.get("path") == config.root
+                                                for f in folders):
+        raise OpError(ErrorCode.NOT_FOUND, f"the vault root {config.root} does not exist in obs-srv")
+
+
 SEARCH_MAX_HITS = 200  # obs-srv's own maximum number of hits per search
 
 
 async def search(config: Any, words: list[str], query: str, limit: int, *, snippet_chars: int,
                  under: tuple[str, ...] | None = None) -> dict[str, Any]:
-    """Search the vault. ``under`` names folders: obs-srv narrows the search to their top-level spaces, and the
-    deeper folder filter is applied here to every hit it returns (it has no folder filter below a space), so the
-    hits are asked for up to its maximum and ``truncated`` says when more existed than were returned."""
+    """Search the vault. ``under`` names folders (relative to the root): obs-srv narrows the search to their
+    top-level spaces, and the deeper folder filter is applied here to every hit it returns (it has no folder filter
+    below a space), so the hits are asked for up to its maximum and ``truncated`` says when more existed than were
+    returned."""
+    parts = root_parts(config)
     body: dict[str, Any] = {"query": query, "limit": SEARCH_MAX_HITS if under else limit}
     if under:
-        body["spaces"] = sorted({PurePosixPath(folder).parts[0] for folder in under})
+        body["under"] = list(under)
+    elif parts and len(parts) > 1:
+        body["limit"] = max(limit, NESTED_ROOT_FETCH)
     try:
         data = await call(config, "/v1/search", body, "search")
     except OpError as error:
@@ -220,6 +351,18 @@ async def search(config: Any, words: list[str], query: str, limit: int, *, snipp
         raise
     hits = data.get("hits") or []
     sent = len(hits)
+    dropped = 0
+    if parts:
+        kept = []
+        for hit in hits:
+            inside = unscoped(config, hit.get("path")) if isinstance(hit, dict) else None
+            # A key bound to several vaults can fan a search out: only the named vault's hits stay.
+            if inside is not None and config.vault_name and hit.get("vault") not in (None, config.vault_name):
+                inside = None
+            if inside is not None:
+                kept.append({**hit, "path": inside})
+        dropped = len(hits) - len(kept)
+        hits = kept
     if under:
         hits = [hit for hit in hits if any(PurePosixPath(str(hit.get("path", ""))).is_relative_to(folder)
                                            for folder in under)]
@@ -235,14 +378,25 @@ async def search(config: Any, words: list[str], query: str, limit: int, *, snipp
         more = sent >= SEARCH_MAX_HITS and int(data.get("total", sent)) > sent
         return {"results": results, "matches": total, "scanned": sent, "truncated": total > len(results) or more}
     total = int(data.get("total", len(results)))
+    if parts:
+        # Only what is inside the root counts. obs-srv's total is trusted only when it filtered by the root's own
+        # space and nothing came back from elsewhere; otherwise only the fetched, filtered hits are known.
+        total = total if len(parts) == 1 and dropped == 0 else len(hits)
     return {"results": results, "matches": total, "scanned": total, "truncated": total > len(results)}
 
 
 async def read(config: Any, rel: PurePosixPath, *, max_bytes: int) -> dict[str, Any]:
+    asked = scoped(config, rel)  # for the answer check below; the egress joins the root again from ``rel``
     data = await call(config, "/v1/read", {"paths": [rel.as_posix()]}, "read")
     found = (data.get("results") or [None])[0]
     if not isinstance(found, dict) or not isinstance(found.get("content"), str) or not found.get("sha256"):
         raise OpError(ErrorCode.UNAVAILABLE, "obs-srv answered the read with no note")
+    if config.root:
+        # obs-srv may resolve a name to a note elsewhere in the vault: nothing outside the root is handed on.
+        inside = unscoped(config, found.get("path") or asked.as_posix())
+        if inside is None:
+            raise OpError(ErrorCode.FORBIDDEN, f"{rel} resolves outside the vault root")
+        found = {**found, "path": inside}
     raw = found["content"].encode("utf-8")
     size = int(found.get("size") or len(raw))
     result = {"path": found.get("path") or rel.as_posix(), "sha256": found["sha256"], "bytes": size,

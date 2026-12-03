@@ -73,7 +73,7 @@ def token_file(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def config(fake: Fake, token_file: Path) -> vault.VaultConfig:
-    return vault.check_config({"backend": "obs-srv", "obs_srv_url": fake.url + "/", "obs_srv_token_file": str(token_file),
+    return vault.check_config({"backend": "obs-srv", "obs_srv_scope": "whole_vault", "obs_srv_url": fake.url + "/", "obs_srv_token_file": str(token_file),
                                "writable": ["codex-mem/"], "rules_file": "codex-mem/AGENTS.md"})
 
 
@@ -93,7 +93,7 @@ def test_config_is_obs_srv_without_a_local_directory(config: vault.VaultConfig, 
 ])
 def test_config_refuses_bad_obs_srv_settings(config: vault.VaultConfig, fake: Fake, token_file: Path,
                                              change: dict) -> None:
-    raw = {"backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_token_file": str(token_file), **change}
+    raw = {"backend": "obs-srv", "obs_srv_scope": "whole_vault", "obs_srv_url": fake.url, "obs_srv_token_file": str(token_file), **change}
     with pytest.raises(ValueError):
         vault.check_config(raw)
 
@@ -102,7 +102,7 @@ def test_empty_token_file_is_refused(tmp_path: Path, fake: Fake) -> None:
     empty = tmp_path / "empty"
     empty.write_text("\n")
     with pytest.raises(ValueError, match="empty"):
-        vault.check_config({"backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_token_file": str(empty)})
+        vault.check_config({"backend": "obs-srv", "obs_srv_scope": "whole_vault", "obs_srv_url": fake.url, "obs_srv_token_file": str(empty)})
 
 
 def test_search_maps_hits_to_the_tool_shape(config: vault.VaultConfig, fake: Fake) -> None:
@@ -224,7 +224,7 @@ def test_network_errors_and_timeouts_are_clear_tool_errors(config: vault.VaultCo
     try:
         slow.delay = 1.0
         monkeypatch.setattr(vault_obs_srv, "TIMEOUT_SECONDS", 0.2)
-        slow_config = vault.check_config({"backend": "obs-srv", "obs_srv_url": slow.url,
+        slow_config = vault.check_config({"backend": "obs-srv", "obs_srv_scope": "whole_vault", "obs_srv_url": slow.url,
                                           "obs_srv_token_file": str(config.token_file),
                                           "writable": ["codex-mem"]})
         with pytest.raises(OpError, match="may or may not have happened"):
@@ -273,7 +273,7 @@ def test_tools_run_through_the_same_dispatch_and_skip_local_git(config: vault.Va
     assert notes == ["Vault: planner wrote codex-mem/n.md (commit abcdef012345): why"]
     assert [tool.name for tool in vault_ops.tools_for(config)] == [vault_ops.SEARCH, vault_ops.READ, vault_ops.WRITE]
     assert [t.name for t in vault_ops.tools_for(vault.check_config({
-        "backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_token_file": str(config.token_file)}))] \
+        "backend": "obs-srv", "obs_srv_scope": "whole_vault", "obs_srv_url": fake.url, "obs_srv_token_file": str(config.token_file)}))] \
         == [vault_ops.SEARCH, vault_ops.READ]
 
 
@@ -304,7 +304,7 @@ def test_the_default_backend_is_files_and_unset_stays_unset(stored: dict[str, st
 
 
 def test_the_token_is_never_stored_or_shown(stored: dict[str, str], fake: Fake, token_file: Path) -> None:
-    view = asyncio.run(vault.update_settings({"backend": "obs-srv", "obs_srv_url": fake.url,
+    view = asyncio.run(vault.update_settings({"backend": "obs-srv", "obs_srv_scope": "whole_vault", "obs_srv_url": fake.url,
                                               "obs_srv_token_file": str(token_file), "writable": ["codex-mem"]}))
     assert view["backend"] == "obs-srv" and view["token_configured"] is True and view["configured"] is True
     assert view["obs_srv_url"] == fake.url and view["path"] is None and view["git"] is False
@@ -322,7 +322,7 @@ def test_the_token_is_never_stored_or_shown(stored: dict[str, str], fake: Fake, 
 
 
 def test_a_stale_obs_srv_setting_is_a_problem_in_the_view(stored: dict[str, str], fake: Fake, token_file: Path) -> None:
-    asyncio.run(vault.update_settings({"backend": "obs-srv", "obs_srv_url": fake.url,
+    asyncio.run(vault.update_settings({"backend": "obs-srv", "obs_srv_scope": "whole_vault", "obs_srv_url": fake.url,
                                        "obs_srv_token_file": str(token_file)}))
     token_file.unlink()
     view = asyncio.run(vault.settings_view())
@@ -330,7 +330,7 @@ def test_a_stale_obs_srv_setting_is_a_problem_in_the_view(stored: dict[str, str]
     assert TOKEN not in json.dumps(view)
 
 
-OBS = {"backend": "obs-srv", "writable": ["codex-mem"]}
+OBS = {"backend": "obs-srv", "obs_srv_scope": "whole_vault", "writable": ["codex-mem"]}
 
 
 def test_the_token_can_live_in_the_setting_and_is_write_only(stored: dict[str, str], fake: Fake) -> None:
@@ -386,7 +386,7 @@ def test_a_stored_token_update_is_refused_in_the_api_when_both_are_given(stored:
 def test_no_vault_header_unless_a_vault_is_set(config: vault.VaultConfig, fake: Fake, token_file: Path) -> None:
     asyncio.run(vault.search(config, "x"))
     assert fake.vault_headers == [None]
-    named = vault.check_config({"backend": "obs-srv", "obs_srv_url": fake.url, "obs_srv_token_file": str(token_file),
+    named = vault.check_config({"backend": "obs-srv", "obs_srv_scope": "whole_vault", "obs_srv_url": fake.url, "obs_srv_token_file": str(token_file),
                                 "obs_srv_vault": "work", "writable": ["codex-mem"]})
     assert named.vault_name == "work"
     asyncio.run(vault.search(named, "x"))
@@ -497,11 +497,11 @@ def test_a_conversation_cannot_carry_the_token_but_the_api_can(stored: dict[str,
 
     body = {**OBS, "obs_srv_url": fake.url, "obs_srv_token": TOKEN}
     chat = Call({"action": "knowledge_vault", "knowledge_vault": body}, Turn(channel="lark", chat="c"), None)
-    with pytest.raises(OpError, match="cannot be set from a conversation") as caught:
-        ops_settings._vault_values(chat)
+    with pytest.raises(OpError, match="from the console or with the operator token") as caught:
+        asyncio.run(ops_settings._vault_values(chat))
     assert TOKEN not in str(caught.value)
     api = Call({"action": "knowledge_vault", "knowledge_vault": body}, Turn(channel=API_CHANNEL, chat=None), None)
-    assert ops_settings._vault_values(api)["obs_srv_token"] == TOKEN
+    assert asyncio.run(ops_settings._vault_values(api))["obs_srv_token"] == TOKEN
 
 
 def test_search_under_narrows_by_space_on_the_server_and_by_folder_here(config: vault.VaultConfig, fake: Fake) -> None:
