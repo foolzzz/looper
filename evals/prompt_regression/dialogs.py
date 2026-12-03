@@ -4742,6 +4742,7 @@ def run(
     leads_fulltext: bool = False,
     delivery_guard: bool = False,
     untrusted_fence: bool = False,
+    manager_work_dir: bool = False,
     claude_bin: str | None = None,
     ledger: SpendLedger | None = None,
 ) -> tuple[dict[str, Any], Path]:
@@ -4758,7 +4759,8 @@ def run(
     With ``leads_fulltext`` it has ``leads.search_mode``
     ``fulltext``. ``delivery_guard`` enables the operator-only recovery setting in each disposable server and
     reports how many hidden follow-ups ran. With ``untrusted_fence`` every dialog's database has
-    ``untrusted_fence.enabled`` on."""
+    ``untrusted_fence.enabled`` on. With ``manager_work_dir`` each server's ops file sets ``[manager] work_dir`` to a
+    directory of the case, so every Manager works outside the checkout and its prompt names the source."""
     if manager_agent is not None and mode != "real":
         raise EvalError("--manager-agent needs --mode real; the api runtime's fake runs are its own tests")
     if reps < 1:
@@ -4813,6 +4815,7 @@ def run(
             projects_root = case / "projects" if dialog.projects_root else None
             if projects_root is not None:
                 projects_root.mkdir()
+            manager_work_base = case / "manager-dirs" if manager_work_dir else None
             with fresh_database(admin_url) as (database_url, _), _clean_command_runners(case / "runtime"):
                 if dialog.session:
                     if dialog.routing:
@@ -4833,7 +4836,7 @@ def run(
                               **({"TZ": REMINDER_ZONE} if reminder_now is not None else {})}
                 with running_server(database_url=database_url, runtime_root=case / "runtime", bin_dir=case / "bin",
                                     log_path=logs / f"{dialog.id}-{rep}.log", home=home,
-                                    projects_root=projects_root,
+                                    projects_root=projects_root, manager_work_dir=manager_work_base,
                                     pi_runtime=pi_runtime, dsh_runtime=dsh_runtime,
                                     reminder_now=reminder_now,
                                     env=server_env,
@@ -4918,6 +4921,7 @@ def run(
             "untrusted_fence": untrusted_fence, "stopped_by_cap": stopped,
             "aborted": aborted,
             **({"delivery_guard": True} if delivery_guard else {}),
+            **({"manager_work_dir": True} if manager_work_dir else {}),
             "total_cost_usd": round(sum(float(r.get("cost_usd") or 0.0) for r in results), 6), "dialogs": results,
         }, path, roots=(root, raw_root), rows="dialogs")
         if aborted:
@@ -4933,7 +4937,8 @@ def markdown(result: dict[str, Any]) -> str:
              f"{', manager.stable_context on' if result.get('stable_context') else ''}"
              f"{', leads.search_mode fulltext' if result.get('leads_fulltext') else ''}"
              f"{', delivery guard on' if result.get('delivery_guard') else ''}"
-             f"{', untrusted_fence on' if result.get('untrusted_fence') else ''}",
+             f"{', untrusted_fence on' if result.get('untrusted_fence') else ''}"
+             f"{', manager.work_dir set' if result.get('manager_work_dir') else ''}",
              "", "| dialog | rep | outcome | turns | tool calls | cost (USD) |", "|---|---|---|---|---|---|"]
     for dialog in result["dialogs"]:
         rep = dialog.get("rep", 1)
