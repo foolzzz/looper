@@ -35,19 +35,18 @@ class FakeObs:
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
-                fake.requests.append((self.path, body, dict(self.headers)))
-                delay = 0.0
+            def do_GET(self) -> None:  # like obs-srv: /v1/status is a GET and the other routes are POST only
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                fake.requests.append((self.path, {}, dict(self.headers)))
                 if fake.token_rejected or self.headers.get("Authorization") != f"Bearer {TOKEN}":
                     status, payload = 401, {"error": {"code": "unauthorized", "message": "missing or invalid bearer token"}}
+                elif self.path == "/v1/status":
+                    status, payload = fake.handle(self.path, {})
                 else:
-                    if self.path == "/v1/apply" and fake.hold_apply:
-                        hold, fake.hold_apply = fake.hold_apply, 0.0
-                        threading.Event().wait(hold)
-                    status, payload = fake.handle(self.path, body)
-                    if self.path == "/v1/apply" and fake.timeout_next_apply and status == 200:
-                        delay, fake.timeout_next_apply = fake.timeout_next_apply, 0.0
+                    status, payload = 400, {"error": {"code": "bad_request", "message": "method GET not allowed"}}
+                self.reply(status, payload)
+
+            def reply(self, status: int, payload: dict, delay: float = 0.0) -> None:
                 if delay:
                     threading.Event().wait(delay)
                 data = json.dumps(payload).encode()
@@ -59,6 +58,23 @@ class FakeObs:
                     self.wfile.write(data)
                 except OSError:
                     pass
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+                fake.requests.append((self.path, body, dict(self.headers)))
+                delay = 0.0
+                if fake.token_rejected or self.headers.get("Authorization") != f"Bearer {TOKEN}":
+                    status, payload = 401, {"error": {"code": "unauthorized", "message": "missing or invalid bearer token"}}
+                elif self.path == "/v1/status":
+                    status, payload = 400, {"error": {"code": "bad_request", "message": "method POST not allowed"}}
+                else:
+                    if self.path == "/v1/apply" and fake.hold_apply:
+                        hold, fake.hold_apply = fake.hold_apply, 0.0
+                        threading.Event().wait(hold)
+                    status, payload = fake.handle(self.path, body)
+                    if self.path == "/v1/apply" and fake.timeout_next_apply and status == 200:
+                        delay, fake.timeout_next_apply = fake.timeout_next_apply, 0.0
+                self.reply(status, payload, delay)
 
             def log_message(self, *args: object) -> None:
                 pass
@@ -80,7 +96,8 @@ class FakeObs:
     # -- routes --
     def handle(self, route: str, body: dict) -> tuple[int, dict]:
         if route == "/v1/status":
-            return 200, {"version": "fake", "notes": len(self.notes)}
+            return 200, {"version": "fake", "notes": len(self.notes), "files": len(self.notes), "read_only": False,
+                         "caller": "looper", "key": "looper", "vault": "default"}
         if route == "/v1/read":
             path = body["paths"][0]
             if path not in self.notes:
@@ -127,6 +144,7 @@ class FakeObs:
         self.notes = staged
         commit = "" if self.no_commit else hashlib.sha256(f"{len(self.commits)}{body['reason']}".encode()).hexdigest()[:40]
         if commit:
-            self.commits.append({"hash": commit, "subject": body["reason"], "before": before,
+            space = body["ops"][0]["path"].split("/", 1)[0]  # obs-srv prefixes the subject with the space
+            self.commits.append({"hash": commit, "subject": f"{space}: {body['reason']}", "before": before,
                                  "files": {op["path"]: staged[op["path"]] for op in body["ops"]}})
         return 200, {"commit": commit, "results": results}

@@ -18,7 +18,6 @@ pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not
 
 INDEX_TEXT = "## Index\n"
 NOTES = {"mem/prefs/_index.md": INDEX_TEXT, "mem/AGENTS.md": "Synthetic rules\n", "mine/notes.md": "personal\n"}
-STATUS = "/v1/status"
 
 
 @pytest.fixture

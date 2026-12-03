@@ -526,3 +526,11 @@ def test_search_under_says_when_the_server_cut_its_hits_short(config: vault.Vaul
         {"path": f"mine/{n}.md", "matched_terms": 1, "snippet": ""} for n in range(200)]})
     found = asyncio.run(vault.search(config, "x", 5, under=["codex-mem/a"]))
     assert found["results"] == [] and found["truncated"]  # the folder's notes may be among the 700 not returned
+
+
+def test_search_under_a_folder_in_no_space_finds_nothing(config: vault.VaultConfig, fake: Fake) -> None:
+    fake.respond = lambda route, body: (400, {"error": {"code": "bad_request", "message": 'unknown space "mem"'}})
+    found = asyncio.run(vault.search(config, "x", 5, under=["mem/prefs"]))
+    assert found["results"] == [] and not found["truncated"]
+    with pytest.raises(OpError):  # without a folder filter the same refusal is an error
+        asyncio.run(vault.search(config, "x", 5))

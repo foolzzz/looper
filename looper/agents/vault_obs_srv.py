@@ -141,14 +141,18 @@ def _refusal(response: httpx.Response, what: str) -> OpError:
     return OpError(code or ErrorCode.UNAVAILABLE, detail)
 
 
-async def call(config: Any, route: str, body: dict[str, Any], what: str) -> dict[str, Any]:
+async def call(config: Any, route: str, body: dict[str, Any] | None, what: str) -> dict[str, Any]:
+    """One request: a POST with ``body``, or a GET when ``body`` is None (obs-srv's status route)."""
     headers = {"Authorization": f"Bearer {read_token(config.token, config.token_file)}"}
     if config.vault_name:
         headers["Obs-Vault"] = config.vault_name
     writing = route == "/v1/apply"
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, follow_redirects=False) as client:
-            response = await client.post(f"{config.obs_url}{route}", json=body, headers=headers)
+            if body is None:
+                response = await client.get(f"{config.obs_url}{route}", headers=headers)
+            else:
+                response = await client.post(f"{config.obs_url}{route}", json=body, headers=headers)
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         # The request was never sent: nothing was written.
         raise Transient(ErrorCode.UNAVAILABLE, f"obs-srv is unreachable for {what}: {type(exc).__name__}") from None
@@ -186,7 +190,12 @@ async def search(config: Any, words: list[str], query: str, limit: int, *, snipp
     body: dict[str, Any] = {"query": query, "limit": SEARCH_MAX_HITS if under else limit}
     if under:
         body["spaces"] = sorted({PurePosixPath(folder).parts[0] for folder in under})
-    data = await call(config, "/v1/search", body, "search")
+    try:
+        data = await call(config, "/v1/search", body, "search")
+    except OpError as error:
+        if under and error.code is ErrorCode.INVALID and "unknown space" in str(error):
+            return {"results": [], "matches": 0, "scanned": 0, "truncated": False}  # no such space: no notes there
+        raise
     hits = data.get("hits") or []
     sent = len(hits)
     if under:
@@ -287,4 +296,4 @@ async def history_read(config: Any, path: str, commit: str) -> Note:
 
 async def status(config: Any) -> dict[str, Any]:
     """obs-srv's answer about the configured vault (it needs the token and, when set, the vault name)."""
-    return await call(config, "/v1/status", {}, "status")
+    return await call(config, "/v1/status", None, "status")
