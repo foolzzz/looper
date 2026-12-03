@@ -171,12 +171,12 @@ it("sends declared_free on a new model only after the operator toggles it", asyn
   await open(); await add();
   expect(freeSwitch().getAttribute("aria-checked")).toBe("false");
   await submit();
-  expect(writes[0].body.models[0]).not.toHaveProperty("declared_free");
+  expect((writes[0].body.models as Record<string, unknown>[])[0]).not.toHaveProperty("declared_free");
   await add();
   await act(async () => freeSwitch().click());
   expect(freeSwitch().getAttribute("aria-checked")).toBe("true");
   await submit();
-  expect(writes[1].body.models[0].declared_free).toBe(true);
+  expect((writes[1].body.models as Record<string, unknown>[])[0].declared_free).toBe(true);
 });
 
 it("round trips a declared_free edit, labels the row and keeps an untouched edit byte-identical", async () => {
