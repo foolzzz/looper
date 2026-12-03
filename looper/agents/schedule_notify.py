@@ -456,7 +456,7 @@ class Notifier:
                 schedule["kind"] == "subscription" and status in db_schedules.SUCCESS):
             text = run_text(schedule, project_name, run, base=self._base)
             if status in db_schedules.FAILURES and await attention_acks.schedule_covers(
-                    schedule["id"], Kind.RUN.value, self._clock()):
+                    schedule["id"], Kind.RUN.value, self._clock(), attention_acks.current_alerts(schedule)):
                 # The operator acknowledged this schedule: its failure message stays on the dashboard.
                 await self._record_outbox(schedule, Kind.RUN.value, text, run_id, schedule.get("notify_channel"),
                                           schedule.get("notify_chat"), "dashboard", "the schedule is acknowledged")
@@ -919,7 +919,7 @@ class Notifier:
         to_chat, error = False, None
         dashboard_alert = schedule.get("notify_format") == "deliverable"
         unconfirmed = await _held_back(schedule, run_id) or await attention_acks.schedule_covers(
-            schedule["id"], kind.value, self._clock())
+            schedule["id"], kind.value, self._clock(), attention_acks.current_alerts(schedule))
         if channel and chat and schedule["notify"] != "never" and not dashboard_alert and not unconfirmed:
             if not any((t["channel"], t["chat"]) == (channel, chat) for t in await notify_targets()):
                 error = ("the notification target is unavailable: "

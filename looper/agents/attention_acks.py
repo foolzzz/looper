@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -147,7 +147,7 @@ def _validate(keys: Any, filter: Any, expect_count: Any, via: str) -> None:
     if set(filter) - {"kinds", "older_than_days"} or (older is not None and (
             not isinstance(older, int) or isinstance(older, bool) or older < 1)):
         raise OpError(ErrorCode.INVALID, "filter takes kinds and an optional older_than_days (a whole number of days)")
-    if via != "todo" and (not isinstance(expect_count, int) or isinstance(expect_count, bool) or expect_count < 0):
+    if (not isinstance(expect_count, int) or isinstance(expect_count, bool) or expect_count < 0):
         raise OpError(ErrorCode.INVALID, "a filter needs expect_count: how many items the operator saw")
 
 
@@ -258,7 +258,18 @@ async def undo(*, keys: list[str] | None = None, batch_id: str | None = None, no
                                              for row in undone[:RESULT_SHOWN]]}
 
 
-async def schedule_covers(schedule_id: str, kind: str, now: datetime) -> bool:
+def current_alerts(schedule: Mapping[str, Any]) -> list[str]:
+    """The alert kinds a schedule row carries now, as the Needs-you list names them."""
+    from . import attention
+    from .unanswered_pushes import PauseReason
+
+    alerts = [name for name, column in attention._SCHEDULE_ALERTS if schedule.get(column) is not None]
+    if schedule.get("pause_reason") == PauseReason.UNANSWERED:
+        alerts.append(PauseReason.UNANSWERED.value)
+    return alerts
+
+
+async def schedule_covers(schedule_id: str, kind: str, now: datetime, current_alerts: Collection[str] | None = None) -> bool:
     """Whether a notice of ``kind`` (a ``schedule_notify.Kind`` value) of this schedule stays on the console: it is
     acknowledged, not undone, within ``COVER`` of it, and the notice is a failure message or an alert kind the
     acknowledgement already named. Any other notice (a new kind of alert) is sent: the item shows again too."""
@@ -270,6 +281,8 @@ async def schedule_covers(schedule_id: str, kind: str, now: datetime) -> bool:
         return False
     if ack is None or now - ack["acked_at"] >= COVER:
         return False
+    if current_alerts is not None and set(current_alerts) - set(ack["fingerprint"].get("alerts") or ()):
+        return False  # a new kind of alert: the item is pending again (``reappears``), so its messages go out too
     return kind == "run" or _ALERT_OF_KIND.get(kind) in (ack["fingerprint"].get("alerts") or ())
 
 
