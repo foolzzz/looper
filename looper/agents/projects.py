@@ -294,7 +294,7 @@ async def _validate_knowledge_dir(fields: dict[str, Any]) -> None:
         return
     from . import knowledge_directory, vault
 
-    config, problem = await vault.load()
+    config, problem = await vault.load_any()
     if config is None:
         raise RequestError(HTTP_400, problem or "the knowledge vault is not configured")
     try:

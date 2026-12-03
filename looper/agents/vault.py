@@ -285,8 +285,21 @@ async def read_text(config: VaultConfig, path: str) -> str:
     return found["content"]
 
 
+NO_LOCAL_DIRECTORY = ("the obs-srv knowledge vault has no directory on this machine: the sandbox, the git "
+                      "confinement and the reviewer's write policy have no vault path to protect")
+
+
+def local_protection_note(config: VaultConfig | None) -> dict[str, str]:
+    """What the directory-based vault protections say about ``config``: nothing for the files backend or no vault,
+    and, for obs-srv, that there is no local directory for them to protect (the service's own token and vault
+    binding are the only boundary). Added to records so an empty protected set is never read as "protected"."""
+    return {"vault_protection": NO_LOCAL_DIRECTORY} if config is not None and config.backend == OBS_SRV else {}
+
+
 async def configured_paths() -> tuple[Path, ...]:
-    """The directories the stored setting names (the vault and its worktrees), unchecked."""
+    """The directories the stored setting names (the vault and its worktrees), unchecked. Empty for the obs-srv
+    backend, which has no directory on this machine (``NO_LOCAL_DIRECTORY``): a direct session cannot have written it
+    and Looper runs no git there, so the confinement record has nothing to compare."""
     stored = await system_settings.get_settings([SETTING_KEY])
     try:
         raw = json.loads(stored.get(SETTING_KEY) or "{}")
@@ -340,12 +353,23 @@ async def for_task(task_id: str) -> tuple[VaultConfig | None, str]:
     return config, "" if config else problem or "the knowledge vault is not configured"
 
 
-async def settings_view() -> dict:
+async def _probe(config: VaultConfig) -> dict:
+    """One small search through the obs-srv backend: does its URL answer and does the token (and vault name) work."""
+    try:
+        await vault_obs_srv.call(config, "/v1/search", {"query": "looper", "limit": 1}, "probe")
+    except OpError as exc:
+        return {"ok": False, "problem": str(exc)[:300]}
+    return {"ok": True, "problem": None}
+
+
+async def settings_view(*, probe: bool = False) -> dict:
+    """The setting for the operator. ``probe`` also asks an obs-srv backend one question (``probe: {ok, problem}``);
+    the files backend has nothing to ask, and its directory problems are already in ``problem``."""
     config, problem = await load_any()
     raw: Mapping = {}
     if config and config.backend == OBS_SRV:
         # The token itself is never shown: only that one is configured (and the token file's path, if that is how).
-        return {"configured": True, "backend": OBS_SRV, "obs_srv_url": config.obs_url, "token_configured": True,
+        return {**({"probe": await _probe(config)} if probe else {}), "configured": True, "backend": OBS_SRV, "obs_srv_url": config.obs_url, "token_configured": True,
                 "obs_srv_token_file": str(config.token_file) if config.token_file else None,
                 "obs_srv_vault": config.vault_name, "path": None, "writable": list(config.writable), "rules_file": config.rules_file,
                 "manager_read": config.manager_read, "profile_source": config.profile_source, "git": False,

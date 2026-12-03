@@ -41,7 +41,7 @@ RFC_TABLE: dict[str, ActionLevel | str] = {
     "looper_room_roster": INSIDE, "looper_room_post": INSIDE, "looper_room_inbox": INSIDE, "looper_room_read": INSIDE,
     "looper_room_watch": INSIDE,
     "looper_agent_spawn": INSIDE, "looper_agent_wait": INSIDE, "looper_agent_cancel": INSIDE,
-    "looper_vault_search": INSIDE, "looper_vault_read": INSIDE, "looper_vault_write": MACHINE,
+    "looper_vault_search": INSIDE, "looper_vault_read": INSIDE, "looper_vault_write": "args",
 }
 
 
