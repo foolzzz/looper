@@ -90,6 +90,7 @@ from looper.agents.tiers.manager import _looper_call
 from .compare import outcome
 from . import group_dialogs
 from . import spend as spending
+from . import attention_dialogs
 from .routed_dialogs import cases as _routed_cases
 from .metrics import runner_evidence
 from .spend import SpendLedger, SpendScope
@@ -3884,6 +3885,8 @@ DIALOGS: tuple[Dialog, ...] = (
 
 
 DIALOGS += _routed_cases(Dialog, Say, PROJECT)
+ATTENTION_SEEDS: dict[str, dict[str, bool]] = {}
+DIALOGS += attention_dialogs.cases(Dialog, Say, ATTENTION_SEEDS)
 
 
 # Context measurements are scripted here, so these cases are selected explicitly in fake mode only.
@@ -4519,6 +4522,8 @@ def run_dialog(api: Api, dialog: Dialog, *, database_url: str, project_id: str, 
             _seed_memory(api, database_url, revise=dialog.id == "memory_revise", leads=dialog.leads)
         if dialog.id == "ledger_tools":
             _enable_ledger(database_url)
+        if dialog.id in ATTENTION_SEEDS:
+            attention_dialogs.seed(database_url, project_id, **ATTENTION_SEEDS[dialog.id])
         if dialog.id == "reminder_tools":
             _seed_reminders(database_url)
         if dialog.id in {"intents_recognize_once", "intents_recognize_range_cap"}:
