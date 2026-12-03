@@ -635,21 +635,41 @@ async def failure_handling_checks(*, pool=None) -> list[Check]:
 
 
 async def provider_limit_checks(*, pool=None) -> list[Check]:
-    """One advisory line per enabled account, only while signal collection is enabled. Never calls a model."""
+    """One advisory line per enabled account whose runtime can emit a quota signal.
+
+    Only while collection is enabled. Other account types are omitted. A signal
+    account with no run in the last seven days is ok and is not logged. Never calls a model.
+    """
     from datetime import datetime, timedelta, timezone
-    from ..db import provider_limits, system_settings
+    from ..db import provider_limits
     from ..db.connection import get_pool
+    from . import limit_signals
 
     pool = pool or get_pool()
-    setting = await system_settings.get_settings(["engine.limit_signals.enabled"], pool=pool)
-    if setting.get("engine.limit_signals.enabled") != "true":
+    if not await limit_signals.enabled(pool=pool):
         return []
     rows = await provider_limits.windows(pool=pool)
-    accounts = await pool.fetch("SELECT id,name FROM llm_providers WHERE enabled ORDER BY id")
+    accounts = await pool.fetch(
+        "SELECT id, name, vendor_type FROM llm_providers WHERE enabled ORDER BY id")
     now = datetime.now(timezone.utc)
+    # Seek idx_llm_records_provider_day: the provider expression is the index's first column.
+    signal = [account for account in accounts if account["vendor_type"] in limit_signals.SIGNAL_VENDORS]
+    missing = [account["id"] for account in signal
+               if not any(row["provider_id"] == account["id"] for row in rows)]
+    ran: set[str] = set()
+    if missing:
+        found = await pool.fetch(
+            "SELECT DISTINCT metadata->'profile'->'provider'->>'id' AS provider_id FROM llm_records "
+            "WHERE created_at >= $1 AND metadata->'profile'->'provider'->>'id' = ANY($2::text[])",
+            now - timedelta(days=7), missing)
+        ran = {row["provider_id"] for row in found if row["provider_id"]}
     result = []
-    for account in accounts:
+    for account in signal:
         windows = [row for row in rows if row["provider_id"] == account["id"]]
+        if not windows and account["id"] not in ran:
+            result.append(Check("provider_limits:" + account["id"], account["name"] + " quota",
+                                OK, "No runs yet; quota is read from the first run"))
+            continue
         detail, warning = [], not windows
         for row in windows:
             value = row["utilization"]

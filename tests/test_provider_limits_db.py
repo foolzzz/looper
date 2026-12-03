@@ -97,7 +97,12 @@ def test_self_check_is_absent_when_disabled_and_warns_for_high_or_unknown_usage(
     async def check(pool):
         assert await self_check.provider_limit_checks(pool=pool) == []
         await pool.execute("INSERT INTO system_settings(key,value) VALUES ('engine.limit_signals.enabled','true')")
-        assert all(row.status == self_check.WARN for row in await self_check.provider_limit_checks(pool=pool))
+        checks = {row.id: row for row in await self_check.provider_limit_checks(pool=pool)}
+        for quiet in ("prov-grok-login", "prov-cursor-login", "prov-coco-login"):
+            assert "provider_limits:" + quiet not in checks
+        for provider in ("prov-claude-subscription", "prov-codex-login"):
+            assert checks["provider_limits:" + provider].status == self_check.OK
+            assert checks["provider_limits:" + provider].detail == "No runs yet; quota is read from the first run"
         await provider_limits.upsert(PROVIDER, "seven_day", dict(status="allowed", utilization=.9,
             resets_at=NOW+timedelta(days=1), source="claude_stream", observed_at=NOW), pool=pool)
         checks = await self_check.provider_limit_checks(pool=pool)
@@ -132,6 +137,39 @@ def test_self_check_warns_on_stale_and_expired_observations(age,reset):
             source='claude_stream',observed_at=NOW-age,resets_at=NOW+reset),pool=pool)
         checks = await self_check.provider_limit_checks(pool=pool)
         assert next(row for row in checks if row.id == 'provider_limits:'+PROVIDER).status == self_check.WARN
+    run_db(check)
+
+
+def test_self_check_warns_only_a_signal_account_that_ran_without_a_window():
+    async def check(pool):
+        await pool.execute("INSERT INTO system_settings(key,value) VALUES ('engine.limit_signals.enabled','true')")
+        await pool.execute("INSERT INTO llm_providers(id,name,vendor_type,auth) "
+                           "VALUES ('prov-api-key','API key','custom','api_key')")
+        await pool.execute("""INSERT INTO llm_records(agent_id,created_at,metadata) VALUES
+            ('synthetic', now(), '{"profile":{"provider":{"id":"prov-claude-subscription"}}}'),
+            ('synthetic', now(), '{"profile":{"provider":{"id":"prov-api-key"}}}'),
+            ('synthetic', now() - interval '8 days', '{"profile":{"provider":{"id":"prov-codex-login"}}}')""")
+        checks = {row.id: row for row in await self_check.provider_limit_checks(pool=pool)}
+        assert "provider_limits:prov-api-key" not in checks
+        assert "provider_limits:prov-grok-login" not in checks
+        warned = checks["provider_limits:prov-claude-subscription"]
+        assert warned.status == self_check.WARN and warned.detail == "No quota signal observed"
+        quiet = checks["provider_limits:prov-codex-login"]
+        assert quiet.status == self_check.OK
+        assert quiet.detail == "No runs yet; quota is read from the first run"
+        await pool.execute("UPDATE llm_providers SET enabled = false WHERE id = 'prov-claude-subscription'")
+        checks = {row.id: row for row in await self_check.provider_limit_checks(pool=pool)}
+        assert "provider_limits:prov-claude-subscription" not in checks
+    run_db(check)
+
+
+def test_missing_or_explicit_off_emits_no_quota_self_check():
+    async def check(pool):
+        await pool.execute("""INSERT INTO llm_records(agent_id,metadata) VALUES
+            ('synthetic', '{"profile":{"provider":{"id":"prov-claude-subscription"}}}')""")
+        assert await self_check.provider_limit_checks(pool=pool) == []
+        await pool.execute("INSERT INTO system_settings(key,value) VALUES ('engine.limit_signals.enabled','false')")
+        assert await self_check.provider_limit_checks(pool=pool) == []
     run_db(check)
 
 
