@@ -504,11 +504,25 @@ def test_a_conversation_cannot_carry_the_token_but_the_api_can(stored: dict[str,
     assert ops_settings._vault_values(api)["obs_srv_token"] == TOKEN
 
 
-def test_search_under_keeps_only_notes_in_those_folders(config: vault.VaultConfig, fake: Fake) -> None:
-    fake.respond = lambda route, body: (200, {"total": 3, "hits": [
-        {"path": "codex-mem/a.md", "matched_terms": 1, "snippet": "a"},
-        {"path": "codex-mem-other/b.md", "matched_terms": 1, "snippet": "b"},
-        {"path": "mine/c.md", "matched_terms": 1, "snippet": "c"}]})
-    found = asyncio.run(vault.search(config, "x", 5, under=["codex-mem/"]))
-    assert [r["path"] for r in found["results"]] == ["codex-mem/a.md"]
-    assert fake.requests[0]["body"]["limit"] == 200
+def test_search_under_narrows_by_space_on_the_server_and_by_folder_here(config: vault.VaultConfig, fake: Fake) -> None:
+    fake.respond = lambda route, body: (200, {"total": 4, "hits": [
+        {"path": "codex-mem/a/x.md", "matched_terms": 1, "snippet": "a"},
+        {"path": "codex-mem/ab/y.md", "matched_terms": 1, "snippet": "b"},
+        {"path": "codex-mem/c.md", "matched_terms": 1, "snippet": "c"},
+        {"path": "codex-mem-other/d.md", "matched_terms": 1, "snippet": "d"}]})
+    found = asyncio.run(vault.search(config, "x", 5, under=["codex-mem/a", "codex-mem/c.md"]))
+    assert [r["path"] for r in found["results"]] == ["codex-mem/a/x.md", "codex-mem/c.md"]
+    assert not found["truncated"] and found["matches"] == 2
+    body = fake.requests[0]["body"]
+    assert body["limit"] == 200 and body["spaces"] == ["codex-mem"]
+
+
+def test_search_under_says_when_the_server_cut_its_hits_short(config: vault.VaultConfig, fake: Fake) -> None:
+    fake.respond = lambda route, body: (200, {"total": 900, "hits": [
+        {"path": f"codex-mem/a/{n}.md", "matched_terms": 1, "snippet": ""} for n in range(200)]})
+    found = asyncio.run(vault.search(config, "x", 5, under=["codex-mem/a"]))
+    assert len(found["results"]) == 5 and found["truncated"]
+    fake.respond = lambda route, body: (200, {"total": 900, "hits": [
+        {"path": f"mine/{n}.md", "matched_terms": 1, "snippet": ""} for n in range(200)]})
+    found = asyncio.run(vault.search(config, "x", 5, under=["codex-mem/a"]))
+    assert found["results"] == [] and found["truncated"]  # the folder's notes may be among the 700 not returned

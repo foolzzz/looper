@@ -88,6 +88,26 @@ def check_token_file(raw: Any) -> Path:
     return path
 
 
+class Undecided(OpError):
+    """A write whose outcome is not known: the request may have reached obs-srv (a timeout, a connection lost
+    after sending, a 5xx or an answer that is not JSON). Look at its history before trying again."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.UNAVAILABLE, message)
+
+
+class Transient(OpError):
+    """A refusal that is certain not to have written anything and may pass: the connection was never made, or
+    obs-srv said to slow down (429). The same write can be tried again later."""
+
+
+class TokenRejected(OpError):
+    """obs-srv answered 401: the token is wrong. A definite failure, nothing was written."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.UNAVAILABLE, message)
+
+
 def _vault_required(response: httpx.Response) -> OpError | None:
     try:
         error = response.json()["error"]
@@ -113,7 +133,11 @@ def _refusal(response: httpx.Response, what: str) -> OpError:
     code = {400: ErrorCode.INVALID, 403: ErrorCode.FORBIDDEN, 404: ErrorCode.NOT_FOUND,
             409: ErrorCode.CONFLICT, 429: ErrorCode.RATE_LIMITED}.get(status)
     if status == 401:
-        return OpError(ErrorCode.UNAVAILABLE, f"obs-srv rejected the token: {detail}")
+        return TokenRejected(f"obs-srv rejected the token: {detail}")
+    if status == 429:
+        return Transient(ErrorCode.RATE_LIMITED, detail)
+    if status >= 500 and what == "write":
+        return Undecided(detail)
     return OpError(code or ErrorCode.UNAVAILABLE, detail)
 
 
@@ -121,15 +145,24 @@ async def call(config: Any, route: str, body: dict[str, Any], what: str) -> dict
     headers = {"Authorization": f"Bearer {read_token(config.token, config.token_file)}"}
     if config.vault_name:
         headers["Obs-Vault"] = config.vault_name
+    writing = route == "/v1/apply"
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, follow_redirects=False) as client:
             response = await client.post(f"{config.obs_url}{route}", json=body, headers=headers)
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        # The request was never sent: nothing was written.
+        raise Transient(ErrorCode.UNAVAILABLE, f"obs-srv is unreachable for {what}: {type(exc).__name__}") from None
     except httpx.TimeoutException:
-        raise OpError(ErrorCode.UNAVAILABLE, f"obs-srv did not answer {what} within {int(TIMEOUT_SECONDS)} s"
-                      + ("; the write may or may not have happened: read the note before trying again"
-                         if route == "/v1/apply" else "")) from None
+        message = f"obs-srv did not answer {what} within {int(TIMEOUT_SECONDS)} s"
+        if writing:
+            raise Undecided(message + "; the write may or may not have happened: read the note before trying "
+                                      "again") from None
+        raise OpError(ErrorCode.UNAVAILABLE, message) from None
     except httpx.HTTPError as exc:
-        raise OpError(ErrorCode.UNAVAILABLE, f"obs-srv is unreachable for {what}: {type(exc).__name__}") from None
+        message = f"obs-srv is unreachable for {what}: {type(exc).__name__}"
+        if writing:
+            raise Undecided(message) from None  # the connection may have dropped after the request was sent
+        raise OpError(ErrorCode.UNAVAILABLE, message) from None
     if response.status_code != 200:
         raise _refusal(response, what)
     try:
@@ -137,20 +170,27 @@ async def call(config: Any, route: str, body: dict[str, Any], what: str) -> dict
     except ValueError:
         data = None
     if not isinstance(data, dict):
-        raise OpError(ErrorCode.UNAVAILABLE, f"obs-srv answered {what} with something that is not a JSON object")
+        message = f"obs-srv answered {what} with something that is not a JSON object"
+        raise (Undecided(message) if writing else OpError(ErrorCode.UNAVAILABLE, message))
     return data
 
 
-SEARCH_UNDER_LIMIT = 200  # obs-srv's own maximum: a folder filter is applied here, so ask for more hits first
+SEARCH_MAX_HITS = 200  # obs-srv's own maximum number of hits per search
 
 
 async def search(config: Any, words: list[str], query: str, limit: int, *, snippet_chars: int,
                  under: tuple[str, ...] | None = None) -> dict[str, Any]:
-    data = await call(config, "/v1/search", {"query": query, "limit": SEARCH_UNDER_LIMIT if under else limit},
-                      "search")
-    hits = data.get("hits") or []
+    """Search the vault. ``under`` names folders: obs-srv narrows the search to their top-level spaces, and the
+    deeper folder filter is applied here to every hit it returns (it has no folder filter below a space), so the
+    hits are asked for up to its maximum and ``truncated`` says when more existed than were returned."""
+    body: dict[str, Any] = {"query": query, "limit": SEARCH_MAX_HITS if under else limit}
     if under:
-        hits = [hit for hit in hits if any(str(hit.get("path", "")).startswith(folder.rstrip("/") + "/")
+        body["spaces"] = sorted({PurePosixPath(folder).parts[0] for folder in under})
+    data = await call(config, "/v1/search", body, "search")
+    hits = data.get("hits") or []
+    sent = len(hits)
+    if under:
+        hits = [hit for hit in hits if any(PurePosixPath(str(hit.get("path", ""))).is_relative_to(folder)
                                            for folder in under)]
     results = []
     for hit in hits[:limit]:
@@ -159,6 +199,10 @@ async def search(config: Any, words: list[str], query: str, limit: int, *, snipp
         if hit.get("untrusted"):
             item["untrusted"] = True
         results.append(item)
+    if under:
+        total = len(hits)
+        more = sent >= SEARCH_MAX_HITS and int(data.get("total", sent)) > sent
+        return {"results": results, "matches": total, "scanned": sent, "truncated": total > len(results) or more}
     total = int(data.get("total", len(results)))
     return {"results": results, "matches": total, "scanned": total, "truncated": total > len(results)}
 
@@ -183,8 +227,7 @@ async def write(config: Any, rel: PurePosixPath, content: str, expected_sha256: 
                                                       "sha256": expected_sha256 or ""}], "reason": reason}, "write")
     done = (data.get("results") or [None])[0]
     if not isinstance(done, dict) or not done.get("sha256"):
-        raise OpError(ErrorCode.UNAVAILABLE, "obs-srv answered the write with no result: read the note before "
-                                             "trying again")
+        raise Undecided("obs-srv answered the write with no result: read the note before trying again")
     return {"sha256": done["sha256"], "commit": data.get("commit") or None}
 
 
@@ -222,8 +265,7 @@ async def apply_writes(config: Any, files: list[tuple[str, str, str | None]], re
     data = await call(config, "/v1/apply", {"ops": ops, "reason": reason}, "write")
     results = data.get("results")
     if not isinstance(results, list) or len(results) != len(ops):
-        raise OpError(ErrorCode.UNAVAILABLE, "obs-srv answered the write with no result: read the notes before "
-                                             "trying again")
+        raise Undecided("obs-srv answered the write with no result: read the notes before trying again")
     return data.get("commit") or None
 
 

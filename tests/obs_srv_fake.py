@@ -27,6 +27,11 @@ class FakeObs:
         self.timeout_next_apply = 0.0  # seconds to hold the answer to the next apply (after applying it)
         self.refuse_apply: tuple[int, str, str] | None = None  # status, code, message (nothing is applied)
         self.no_commit = False
+        self.hold_apply = 0.0  # seconds to wait before applying the next apply (the write lands late)
+        self.history_status: int | None = None  # answer every /v1/history* with this status while set
+        self.history_requests = 0
+        self.token_rejected = False  # answer 401 whatever the token
+        self._closed = False
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -34,9 +39,12 @@ class FakeObs:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
                 fake.requests.append((self.path, body, dict(self.headers)))
                 delay = 0.0
-                if self.headers.get("Authorization") != f"Bearer {TOKEN}":
+                if fake.token_rejected or self.headers.get("Authorization") != f"Bearer {TOKEN}":
                     status, payload = 401, {"error": {"code": "unauthorized", "message": "missing or invalid bearer token"}}
                 else:
+                    if self.path == "/v1/apply" and fake.hold_apply:
+                        hold, fake.hold_apply = fake.hold_apply, 0.0
+                        threading.Event().wait(hold)
                     status, payload = fake.handle(self.path, body)
                     if self.path == "/v1/apply" and fake.timeout_next_apply and status == 200:
                         delay, fake.timeout_next_apply = fake.timeout_next_apply, 0.0
@@ -60,6 +68,9 @@ class FakeObs:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         self.server.shutdown()
         self.server.server_close()
 
@@ -78,6 +89,10 @@ class FakeObs:
             return 200, {"results": [{"path": path, "content": text, "sha256": sha(text), "size": len(text.encode())}]}
         if route == "/v1/search":
             return 200, {"total": 0, "hits": []}
+        if route.startswith("/v1/history"):
+            self.history_requests += 1
+            if self.history_status:
+                return self.history_status, {"error": {"code": "unavailable", "message": "history is not available"}}
         if route == "/v1/history":
             entries = [{"hash": c["hash"], "subject": c["subject"], "change": "A" if c["before"].get(body["path"]) is None else "M"}
                        for c in reversed(self.commits) if body["path"] in c["files"]]
