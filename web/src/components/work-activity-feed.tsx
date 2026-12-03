@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { Markdown } from "@/components/markdown";
 import { Button } from "@/components/ui/button";
 import { fetchTaskActivityWindow, isActiveTask, streamTaskActivity, type ActivityEvent, type TaskDetail, type UserGate } from "@/lib/api";
-import { formatWhen } from "@/lib/work";
+import { formatWhen, noteWorkActivity } from "@/lib/work";
 import { gateAnchor, isGateShown } from "@/lib/gates";
 import { cn } from "@/lib/utils";
 import type { SteerState } from "@/lib/composer";
@@ -264,6 +264,7 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
         const cursor = Math.max(0, ...events.map(event => event.seq));
         stop = streamTaskActivity(taskId, cursor, event => {
           if (!valid() || event.task_id !== taskId) return;
+          noteWorkActivity(taskId, event.seq);
           setState(value => ({ ...value, events: bySeq([...value.events, event]) }));
         }, () => {
           if (valid()) setState(value => ({ ...value, error: "live" }));

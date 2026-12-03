@@ -126,7 +126,7 @@ def test_turn_reports_running_turn_only_for_its_session() -> None:
     assert status == 200
     assert body == {"turn": {"message_id": "m1", "client_message_id": None, "channel": "web",
                              "started_at": "2026-01-02T03:04:05+00:00", "state": "received", "method": None,
-                             "stopping": True, "can_interrupt": True}}
+                             "stopping": True, "can_interrupt": True, "can_steer": False}}
     assert _call(manager, "POST", "/api/v1/operator_chat/turn", query={"session_id": "other"}) == (200, {"turn": None})
     assert _call(_Manager(), "POST", "/api/v1/operator_chat/turn", query={"session_id": "s1"}) == (200, {"turn": None})
 
