@@ -19,7 +19,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # The runner input is part of the group so a hosted and a pool dispatch of one branch can run side by side.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.runner }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
