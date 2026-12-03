@@ -2,7 +2,7 @@
 ledger RFC, C1 and C2).
 
 An end that has a chat to tell is written to ``manager_events`` with the code notice it would send (``fallback``).
-With ``manager.completion_turns`` off (the default) every event is ``skipped`` (``off``): the notice goes out as it
+With ``manager.completion_turns`` off (the behaviour before ``dm_only`` became the default) every event is ``skipped`` (``off``): the notice goes out as it
 always did, and the row only counts it. With it ``dm_only``, the end of a task asked for in a direct chat or the
 dashboard chat, whose own Manager handles the report, is ``pending``: the Manager is woken (``COMPLETION_DUE``),
 claims the chat's pending events and runs a read-only ``[COMPLETION]`` turn; its reply, with each task's link added

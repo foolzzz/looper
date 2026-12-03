@@ -4,7 +4,7 @@
 ``POST /api/chat/stop``, ``/stop`` on Telegram and Lark). Experimental, and off by default until the criteria of chat-stop-v2 section 10 are met.
 
 ``manager.completion_turns``: whether a task's end in a direct chat or the dashboard chat is told by the Manager
-in a read-only turn of its own (``dm_only``) instead of the code notice (``off``, the default; manager completion
+in a read-only turn of its own (``dm_only``) instead of the code notice (``dm_only`` is the default, ``off`` the earlier behaviour; manager completion
 ledger RFC section 3.7).
 
 ``manager.research_order``: whether the default Manager's contract says where to look things up, and in what order,
@@ -134,7 +134,7 @@ class CompletionTurns(str, Enum):
     DM_ONLY = "dm_only"  # direct chats and the dashboard chat; a group chat always gets the code notice
 
 
-DEFAULT_COMPLETION_TURNS = CompletionTurns.OFF
+DEFAULT_COMPLETION_TURNS = CompletionTurns.DM_ONLY
 
 _stop_enabled = DEFAULT_STOP_ENABLED
 _completion_turns = DEFAULT_COMPLETION_TURNS
@@ -544,7 +544,9 @@ async def load() -> bool:
     try:
         turns = CompletionTurns(stored.get(COMPLETION_TURNS_KEY, DEFAULT_COMPLETION_TURNS.value))
     except ValueError:
-        turns = DEFAULT_COMPLETION_TURNS
+        # A damaged stored value must not read as "on": it falls back to off, not to the default.
+        logger.warning("Ignoring an invalid %s; completion turns stay off", COMPLETION_TURNS_KEY)
+        turns = CompletionTurns.OFF
     set_completion_turns(turns)
     status_card.apply_stored(stored.get(status_card.ENABLED_KEY))
     receipts_settings.apply_stored(stored.get(receipts_settings.ENABLED_KEY))
