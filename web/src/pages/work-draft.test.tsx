@@ -288,7 +288,7 @@ it.each([false, true])("restores composer focus after saving unless the user mov
 
 
 it("shows a neutral changes placeholder for a draft without reading its workspace", async () => {
-  vi.stubGlobal("matchMedia", vi.fn((query: string) => ({ matches: query.includes("1280"), addEventListener: vi.fn(), removeEventListener: vi.fn() })));
+  vi.stubGlobal("matchMedia", vi.fn((query: string) => ({ matches: query.includes("1100") || query.includes("800"), addEventListener: vi.fn(), removeEventListener: vi.fn() })));
   await show();
   const changes = host.querySelector('[aria-label="改动文件"]')!;
   expect(changes.textContent).toContain("任务开始后显示改动");
