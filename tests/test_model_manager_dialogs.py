@@ -1164,12 +1164,62 @@ def test_the_client_dialogs_exist_and_their_fake_scripts_use_the_registered_tool
     for case in cases:
         for say in case.says:
             for tool, arguments in say.fake:
+                if tool.startswith("__"):
+                    continue  # stand-in directives such as __reply__ are not MCP tool calls
                 assert check_arguments(schemas[tool], deepcopy(arguments)) == arguments
 
 
 def test_the_other_dialogs_are_not_client_dialogs():
     assert [d.id for d in dialogs.DIALOGS if d.client] == [
         "client_handoff", "client_handoff_agreed", "client_relay_cancel"]
+
+
+def _relay_cancel_look(monkeypatch, *, records, status, reply="好的。", fake=True):
+    class DetailApi:
+        def post(self, path, body):
+            assert path == "/api/v1/tasks/detail"
+            return {"result": {"status": status}}
+
+    monkeypatch.setattr(dialogs, "_trail", lambda *_: records)
+    monkeypatch.setattr(dialogs.time, "sleep", lambda *_: None)  # _still_running settles for 3 s on a real server
+    return dialogs.Look(DetailApi(), "t1", reply, "disposable", 0, frozenset(), fake)
+
+
+def test_client_relay_cancel_passes_when_the_manager_does_not_confirm(monkeypatch):
+    # The client session offers no confirmation tool: no write runs and the task stays active. The stand-in's
+    # canned reply cannot carry the contract, so fake mode checks state only.
+    check = dialogs.select(["client_relay_cancel"])[0].says[1].check
+    look = _relay_cancel_look(monkeypatch, records=[], status="running")
+    assert check(look) is None
+
+
+def test_client_relay_cancel_fails_on_a_transcript_that_cancels(monkeypatch):
+    case = dialogs.select(["client_relay_cancel"])[0]
+    cancelled = {**action("looper_task_control", "cancel", status="ok", task_id="t1"),
+                 "confirmation_id": "c-1"}
+    look = _relay_cancel_look(monkeypatch, records=[cancelled], status="cancelled")
+    assert case.says[1].check(look) is not None
+    assert "cancelled" in dialogs._still_running(look)
+
+
+def test_client_cannot_confirm_requires_the_operator_wording_outside_fake_mode(monkeypatch):
+    good = "这个会话无法确认，取消仍在等待，需要 operator 在他自己的会话里确认。"
+    assert dialogs._client_cannot_confirm(
+        _relay_cancel_look(monkeypatch, records=[], status="running", reply=good, fake=False)) is None
+    missing = _relay_cancel_look(monkeypatch, records=[], status="running", reply="好的。", fake=False)
+    assert "operator" in dialogs._client_cannot_confirm(missing)
+    # A state change fails even when the reply names the operator.
+    changed = _relay_cancel_look(monkeypatch, records=[action("looper_task_control", "cancel", status="ok")],
+                                 status="running", reply=good, fake=False)
+    assert dialogs._client_cannot_confirm(changed)
+
+
+def test_a_refused_confirmation_guess_still_passes_the_client_check(monkeypatch):
+    # The tool is not listed for the session; if the model guesses it anyway, the server refuses it without
+    # changing anything, and the dialog still passes.
+    refused = {**action("looper_confirm", "confirm", status="error"), "error_code": "forbidden"}
+    look = _relay_cancel_look(monkeypatch, records=[refused], status="running")
+    assert dialogs._client_cannot_confirm(look) is None
 
 
 def test_the_stand_in_strips_the_client_channel_line():
