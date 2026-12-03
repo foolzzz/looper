@@ -47,7 +47,7 @@ from . import db_backup, git_confinement
 from .log_redaction import redact_diagnostic
 
 if TYPE_CHECKING:
-    from .runtimes import coco_login, cursor_login, grok_login
+    from .runtimes import agy_login, coco_login, cursor_login, grok_login
     from .runtimes.codex_login import LoginStatus
 
 logger = logging.getLogger(__name__)
@@ -72,6 +72,8 @@ DATABASE_FIX = (
 LARK_CLI_FIX = "install lark-cli and sign in, or turn the Lark channel off on the Settings page"
 CODEX_LOGIN_FIX = "run `codex login` and sign in with ChatGPT, or give the Agent Profiles an API key provider"
 CURSOR_LOGIN_FIX = "run `cursor-agent login` on this machine"
+AGY_LOGIN_FIX = "agy 登录失效，请在终端运行 agy 重新登录"  # the notice of ``agy_login.SIGNED_OUT_NOTICE``
+AGY_LOGIN_CHECK_FIX = "run `agy models` on this machine"
 CURSOR_MCP_FIX = "remove the servers from ~/.cursor/mcp.json, or give the Agent Profiles another runtime"
 GROK_LOGIN_FIX = "run `grok login` on this machine, or give the Agent Profiles another runtime"
 GIT_FIX = "install git 2.40 or later: https://git-scm.com/downloads"
@@ -377,6 +379,43 @@ async def cursor_login_check() -> Check:
     return check_cursor_login(profiles, cursor_login.cached_status, cursor_login.user_mcp_refusal())
 
 
+def check_agy_login(profiles: int | None, status: agy_login.LoginStatus | None) -> Check:
+    """Check agy's existing login only when an Agent Profile uses it (``agy_login``: ``agy models``, no model call).
+    Signed out is a failure (Needs you, ``logins``); a timeout or an unreadable answer is a warning, never "signed
+    out"."""
+    from .runtimes.agy_login import LoginState
+
+    if profiles is None:
+        return Check("agy_login", "Agy login", SKIP,
+                     "not checked: the Agent Profiles are stored in PostgreSQL, which is unreachable")
+    if not profiles:
+        return Check("agy_login", "Agy login", SKIP, "not checked: no Agent Profile uses the agy login")
+    if status is None:
+        return Check("agy_login", "Agy login", PENDING, "checking")
+    if status.state is LoginState.LOGGED_IN:
+        return Check("agy_login", "Agy login", OK, status.detail)
+    if status.state in (LoginState.UNKNOWN, LoginState.TIMED_OUT):
+        return Check("agy_login", "Agy login", WARN, f"not checked: {status.detail}", AGY_LOGIN_CHECK_FIX)
+    return Check("agy_login", "Agy login", FAIL, status.detail, AGY_LOGIN_FIX)
+
+
+async def agy_login_check() -> Check:
+    """``check_agy_login`` with the server's pool and the default agy, read now."""
+    from ..db import profile_registry
+    from .runtimes import agy_login
+    from .runtimes.agy import DEFAULT_EXECUTABLE
+
+    try:
+        profiles = await profile_registry.login_profile_count("agy")
+    except Exception:
+        logger.warning("cannot read whether an Agent Profile uses the agy login", exc_info=True)
+        profiles = None
+    if not profiles:
+        return check_agy_login(profiles, None)
+    # The probe waits on a subprocess: off the loop, and shared by the cache with the launch check.
+    return check_agy_login(profiles, await asyncio.to_thread(agy_login.cached_probe, DEFAULT_EXECUTABLE))
+
+
 async def _ttadk_runtime_rows(*, pool: Any = None) -> list[dict[str, Any]]:
     from ..db import profile_registry
 
@@ -573,7 +612,7 @@ async def gateway_check(*, runtime_root: Path | None = None, database_url: str =
 
 # The checks of the runtimes' own logins, by id: what reads each now (``/api/v1/system/status`` reads them on every poll).
 LOGIN_CHECKS = {"codex_login": codex_login_check, "grok_login": grok_login_check,
-                "cursor_login": cursor_login_check, "coco_login": coco_login_check, "ttadk": ttadk_check,
+                "cursor_login": cursor_login_check, "agy_login": agy_login_check, "coco_login": coco_login_check, "ttadk": ttadk_check,
                 "llmrec": llmrec_check, "gateway": gateway_check}
 
 
