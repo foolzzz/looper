@@ -1,4 +1,4 @@
-name: phy scan E2
+name: phy scan D2
 # Temporary capacity sweep for the self-hosted pool; removed before the branch is done.
 # The shards of python-tests.yml with one trial's pod count and worker count, plus a sampler of the node's load
 # and the database container's CPU. It prints no environment, host names or addresses.
@@ -8,14 +8,7 @@ on:
 permissions:
   contents: read
 jobs:
-  route:
-    name: E2 prelude (hosted)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - run: echo "stands in for the changes and route jobs"
   shard:
-    needs: route
     name: ${{ matrix.trial }} shard ${{ matrix.shard }}/${{ matrix.total }} ${{ matrix.runner }} -n ${{ matrix.workers }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -23,14 +16,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {trial: E2, total: 8, shard: 1, runner: phy-looper, workers: 6, pgdata: tmpfs}
-          - {trial: E2, total: 8, shard: 2, runner: phy-looper, workers: 6, pgdata: tmpfs}
-          - {trial: E2, total: 8, shard: 3, runner: phy-looper, workers: 6, pgdata: tmpfs}
-          - {trial: E2, total: 8, shard: 4, runner: phy-looper, workers: 6, pgdata: tmpfs}
-          - {trial: E2, total: 8, shard: 5, runner: phy-looper, workers: 6, pgdata: tmpfs}
-          - {trial: E2, total: 8, shard: 6, runner: phy-looper, workers: 6, pgdata: tmpfs}
-          - {trial: E2, total: 8, shard: 7, runner: phy-looper, workers: 6, pgdata: tmpfs}
-          - {trial: E2, total: 8, shard: 8, runner: phy-looper, workers: 6, pgdata: tmpfs}
+          - {trial: D2, total: 4, shard: 1, runner: phy-looper, workers: 12, pgdata: tmpfs}
+          - {trial: D2, total: 4, shard: 2, runner: phy-looper, workers: 12, pgdata: tmpfs}
+          - {trial: D2, total: 4, shard: 3, runner: phy-looper, workers: 12, pgdata: tmpfs}
+          - {trial: D2, total: 4, shard: 4, runner: phy-looper, workers: 12, pgdata: tmpfs}
     services:
       postgres:
         image: postgres:16
@@ -194,7 +183,7 @@ jobs:
             node.txt
           retention-days: 3
   result:
-    name: E2 result (hosted)
+    name: D2 result (hosted)
     needs: shard
     if: always()
     runs-on: ubuntu-24.04
