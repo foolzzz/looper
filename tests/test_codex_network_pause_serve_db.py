@@ -52,9 +52,14 @@ for line in sys.stdin:
         answer({'steps': [{'id': 'work', 'instruction': 'Complete the synthetic work.',
                            'acceptance_criteria': ['A result is available.'], 'depends_on': [], 'review': False}]})
     elif text.startswith('[DECISION]'):
-        answer({'decision': 'accept', 'reason': 'Synthetic work succeeded.', 'summary': 'Completed.',
-                'final': {'delivered': 'Synthetic result.', 'how_to_use': 'Read the result.',
-                          'verification': 'Fixture checks passed.', 'open_issues': 'None.'}})
+        if 'status: failed' in text:
+            # A worker run that failed without a network pause reaches one decision; fail the task deterministically
+            # instead of retrying, so the negative cases end on the single failed dispatch.
+            answer({'decision': 'fail', 'reason': 'The Worker run failed and the failure was not a network pause.'})
+        else:
+            answer({'decision': 'accept', 'reason': 'Synthetic work succeeded.', 'summary': 'Completed.',
+                    'final': {'delivered': 'Synthetic result.', 'how_to_use': 'Read the result.',
+                              'verification': 'Fixture checks passed.', 'open_issues': 'None.'}})
     else:
         answer({'action': 'none', 'reply': 'Fixture reply.'})
 '''
