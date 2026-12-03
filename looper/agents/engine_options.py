@@ -42,7 +42,7 @@ STRIPPED_ROLES = frozenset({"explorer"})
 # Ids the launch patch already uses for Looper's own configuration and plugins: a user plugin may not take one.
 RESERVED_IDS = frozenset({
     "agent-default-model", "llm-deepseek", "sandbox-policy", "approval", "compaction-basic",
-    "system-prompt", "looper-dsh-guard", "looper-dsh-bash", "looper-registered-plugin",
+    "system-prompt", "looper-dsh-guard", "looper-dsh-bash", "looper-dsh-gateway", "looper-registered-plugin",
 })
 MASK = "***"
 
