@@ -35,10 +35,16 @@ async def windows(provider_id: str | None = None, *, pool=None) -> list[dict[str
 
 
 async def usage(provider_id: str | None = None, *, pool=None) -> list[dict[str, Any]]:
-    """Runs started during the last seven UTC calendar days. An absent failure classifier is unknown, not zero."""
+    """Runs started during the last seven UTC calendar days.
+
+    Quota counts stay unknown when ``failure_class`` is absent, the setting is an explicit off, or the stored
+    value is unknown. No row uses the built-in record.
+    """
     pool = pool or get_pool()
+    from looper.agents.failures import FailureTyping, effective_mode
+
     mode = (await system_settings.get_settings(["engine.failure_typing"], pool=pool)).get("engine.failure_typing")
-    classified = mode in ("record", "act") and await pool.fetchval(
+    classified = effective_mode(mode) in (FailureTyping.RECORD, FailureTyping.ACT) and await pool.fetchval(
         "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='llm_records'::regclass "
         "AND attname='failure_class' AND NOT attisdropped)")
     quota = "count(*) FILTER (WHERE failure_class='quota')" if classified else "NULL::bigint"

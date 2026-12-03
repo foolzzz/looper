@@ -229,6 +229,19 @@ def test_start_failures():
     assert raised(RunStartError("keeper launch refused: control plane is fenced")).cause is FailureCause.UNKNOWN
 
 
+def test_builtin_record_is_what_a_missing_row_and_the_recovery_marker_use():
+    import inspect
+
+    from looper.db.step_failures import _sync_recovery_marker
+
+    assert failures.BUILTIN_MODE is failures.FailureTyping.RECORD
+    assert failures.effective_mode(None) is failures.FailureTyping.RECORD
+    assert failures.effective_mode("off") is failures.FailureTyping.OFF
+    assert failures.effective_mode("nope") is failures.FailureTyping.OFF
+    source = inspect.getsource(_sync_recovery_marker)
+    assert f"'{failures.BUILTIN_MODE.value}'" in source
+
+
 def test_every_cause_has_one_class_and_the_schema_check_lists_them():
     from looper.db import connection
 
@@ -246,7 +259,8 @@ def test_failure_metadata():
 
 
 @pytest.mark.parametrize("stored,mode", [
-    ({}, failures.FailureTyping.OFF), ({"engine.failure_typing": "record"}, failures.FailureTyping.RECORD),
+    ({}, failures.FailureTyping.RECORD), ({"engine.failure_typing": "record"}, failures.FailureTyping.RECORD),
+    ({"engine.failure_typing": "act"}, failures.FailureTyping.ACT),
     ({"engine.failure_typing": "off"}, failures.FailureTyping.OFF),
     ({"engine.failure_typing": "everything"}, failures.FailureTyping.OFF), (RuntimeError("down"), failures.FailureTyping.OFF),
 ])

@@ -592,13 +592,15 @@ async def admission_checks(*, pool=None) -> list[Check]:
     from ..db import system_settings
     from ..db.connection import get_pool
     from . import admission
+    from .failures import FailureTyping, effective_mode
 
     values = await system_settings.get_settings(
         ["engine.admission.enabled", "engine.failure_typing"], pool=pool or get_pool())
     if values.get("engine.admission.enabled") != "true":
         return []
     over = admission.daily_overadmissions()
-    typing_off = values.get("engine.failure_typing", "off") not in ("record", "act")
+    # No row is the built-in record. An explicit off, or a value this version does not know, is off.
+    typing_off = effective_mode(values.get("engine.failure_typing")) is FailureTyping.OFF
     detail = ("Failure typing is off; quota failures cannot freeze accounts." if typing_off else
               f"Account slots, lanes and quota freezes enabled; {over} interactive over-admissions today. "
               "Planner and Manager turns are not admitted yet.")

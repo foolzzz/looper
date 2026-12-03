@@ -91,15 +91,18 @@ def test_engine_settings_switch_failure_typing(tmp_path, monkeypatch):
             async with v1_api(tmp_path, pool) as call:
                 status, answer = await call("engine_settings.get")
                 assert status == 200 and answer["result"] == {"failure_typing": {
-                    "value": "off", "source": "built-in", "built_in": "off"}}
+                    "value": "record", "source": "built-in", "built_in": "record"}}
                 status, answer = await call("engine_settings.get", client=True)
                 assert status == 403
-                for mode in ("record", "act", None):
+                for mode in ("record", "act", "off", None):
                     status, answer = await call("engine_settings.update", {"failure_typing": mode})
                     assert status == 202
                     status, answer = await call("confirm", {"confirmation_id": answer["confirmation_id"]})
-                    assert status == 200 and answer["result"]["failure_typing"]["value"] == (mode or "off")
-                    assert service.mode.value == (mode or "off")
+                    assert status == 200 and answer["result"]["failure_typing"]["value"] == (mode or "record")
+                    assert answer["result"]["failure_typing"]["built_in"] == "record"
+                    assert service.mode.value == (mode or "record")
+                    if mode == "off":
+                        assert answer["result"]["failure_typing"]["source"] == "setting"
                 assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key = 'engine.failure_typing'") == 0
                 status, answer = await call("engine_settings.update", {"failure_typing": "sometimes"})
                 assert status == 400
@@ -126,7 +129,7 @@ def test_failure_counts_and_run_reads(tmp_path, monkeypatch, fixed_clock):
             status, answer = await call("runs.failures")
             assert status == 200, answer
             stats = answer["result"]
-            assert stats["failure_typing"] == "off"
+            assert stats["failure_typing"] == "record"
             assert stats["runs"] == 4
             assert stats["by_class"] == {"quota": 2, "transient": 1, "environment": 0, "judgment": 1}
             # The Workers' and Reviewers' failures go to their Planner: two of their three were not a judgment.

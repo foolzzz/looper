@@ -91,8 +91,14 @@ def capture(monkeypatch, agent_db, root, *, mode="off"):
     legacy = turn_capture(monkeypatch)
     legacy_starts = copy.deepcopy(llm_records.start_record.await_args_list)
     legacy_finishes = copy.deepcopy(llm_records.finish_record.await_args_list)
-    monkeypatch.setattr(system_settings, "get_settings", AsyncMock(return_value=(
-        {failures.SETTING_KEY: "record"} if mode == "record" else {})))
+    # "off" is an explicit row. "default" is no row, which is the built-in record.
+    # Other keys stay absent, matching a database that stores only this setting.
+    async def get_settings(keys, *, pool=None):
+        if mode == "default" or failures.SETTING_KEY not in keys:
+            return {}
+        return {failures.SETTING_KEY: mode}
+
+    monkeypatch.setattr(system_settings, "get_settings", get_settings)
 
     async def run():
         agent = planner.PlannerAgent(task_id="synthetic-task", runtime_root=root / "runtime")
@@ -299,7 +305,7 @@ def capture(monkeypatch, agent_db, root, *, mode="off"):
     return _normalize(output, root)
 
 
-def test_off_matches_each_frozen_item(monkeypatch, agent_db, tmp_path):
+def test_explicit_off_matches_each_frozen_item(monkeypatch, agent_db, tmp_path):
     from looper.agents import failure_handling
     from looper.db import step_failures
 
@@ -344,6 +350,14 @@ def test_record_keeps_existing_control_flow(monkeypatch, agent_db, tmp_path):
         for field in item:
             assert json.loads(json.dumps(item[field], default=str)) == json.loads(json.dumps(off[name][field], default=str)), (name, field)
     assert set(classes) == {"transient", "quota"}
+
+
+def test_unset_matches_explicit_record(monkeypatch, agent_db, tmp_path):
+    with monkeypatch.context() as patch:
+        recorded = capture(patch, agent_db, tmp_path, mode="record")
+    with monkeypatch.context() as patch:
+        unset = capture(patch, agent_db, tmp_path, mode="default")
+    assert unset == recorded
 
 
 @pytest.mark.provenance

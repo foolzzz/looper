@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Any
 
-from .failures import Failure, FailureClass, FailureTyping, SETTING_KEY
+from .failures import BUILTIN_MODE, Failure, FailureClass, FailureTyping, SETTING_KEY
 from ..db import step_failures as store, system_settings
 from ..db.connection import get_pool
 from .supervisor import cancel_tasks
@@ -61,7 +61,7 @@ def configure(service: FailureHandlingService | None) -> None:
 
 
 class FailureHandlingService:
-    def __init__(self, *, pool=None, publish=None, clock=None, jitter=None, mode=FailureTyping.OFF):
+    def __init__(self, *, pool=None, publish=None, clock=None, jitter=None, mode=BUILTIN_MODE):
         self.pool = pool
         self.publish = publish
         self.clock = clock or (lambda: datetime.now(timezone.utc))
@@ -425,7 +425,7 @@ class FailureHandlingService:
         return await store.clear_task_holds(task_id, reason=reason, step_ids=step_ids, pool=self.pool)
 
     async def set_mode(self, mode):
-        selected = FailureTyping.OFF if mode is None else FailureTyping(mode)
+        selected = BUILTIN_MODE if mode is None else FailureTyping(mode)
         async with self._mode_lock:
             previous = self.mode
             values = {SETTING_KEY: None if mode is None else selected.value}

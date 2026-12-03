@@ -73,20 +73,21 @@ def test_usage_groups_accounts_and_utc_days_without_inventing_missing_quota_coun
         rows = await provider_limits.usage(PROVIDER, pool=pool)
         assert len(rows) == 1
         row = rows[0]
+        # No failure_typing row is record, and a fresh schema has the column, so the count is zero.
         assert (row["runs"], row["input_tokens"], row["output_tokens"], row["cache_read_input_tokens"],
-                row["cache_creation_input_tokens"], row["cost_usd"], row["quota_failures"]) == (2,10,3,5,2,.25,None)
+                row["cache_creation_input_tokens"], row["cost_usd"], row["quota_failures"]) == (2,10,3,5,2,.25,0)
         assert len(await provider_limits.usage(pool=pool)) == 2
         await pool.execute("ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS failure_class TEXT, "
                            "ADD COLUMN IF NOT EXISTS failure_cause TEXT")
         await pool.execute("UPDATE llm_records SET failure_class='quota', failure_cause='usage_limit' "
                            "WHERE input_tokens=10")
-        for mode, expected in ((None, None), ("off", None), ("invalid", None), ("record", 1), ("act", 1)):
+        for mode, expected in ((None, 1), ("off", None), ("invalid", None), ("record", 1), ("act", 1)):
             await pool.execute("DELETE FROM system_settings WHERE key='engine.failure_typing'")
             if mode is not None:
                 await pool.execute("INSERT INTO system_settings(key,value) VALUES ('engine.failure_typing',$1)", mode)
             assert (await provider_limits.usage(PROVIDER, pool=pool))[0]["quota_failures"] == expected
             assert (await provider_limits.usage("prov-codex-login", pool=pool))[0]["quota_failures"] == (
-                0 if mode in ("record", "act") else None)
+                0 if mode in ("record", "act") or mode is None else None)
         await pool.execute("ALTER TABLE llm_records DROP COLUMN failure_class CASCADE")
         assert (await provider_limits.usage(PROVIDER, pool=pool))[0]["quota_failures"] is None
     run_db(check)
