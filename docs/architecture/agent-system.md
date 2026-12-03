@@ -3081,7 +3081,9 @@ Manager tools.
   --disable-auto-update --model <model>` with the prompt written to stdin,
   then stdin closed; there is no positional prompt or effort setting.
 
-  On macOS a Cursor run gets a private `HOME` (`<run>/home`) that links only
+  On macOS a Cursor run gets a private `HOME` (`<run>/home`, a TTADK run's
+  own `<run>/home-ttadk`, so a run directory shared by both never mixes their
+  links) that links only
   the login keychain (`Library/Keychains`; through TTADK also
   `.ttadk/auth.json` and `.ttadk/setting.json`). Measured with Cursor CLI
   2026.12.02: the login is looked up in `HOME`'s login keychain, an empty
@@ -3097,7 +3099,19 @@ Manager tools.
   `personal_config: ["cursor", "claude-code"]`, and a launch refuses
   (`RuntimeUnsupported`) while `~/.cursor/mcp.json` configures any server.
   The login probe (Agent Profiles, Needs-you `logins`) asks with the same
-  private `HOME`.
+  private `HOME`. Where the refusal applies, the runtime's probe returns it as
+  its error (the runtime list shows Cursor Agent unavailable) and the
+  `cursor_login` check fails with it (a Needs-you `logins` item) while an
+  Agent Profile uses Cursor, so the operator sees it without starting a task.
+  The private `HOME` is also what Cursor gives the processes it starts. Looper
+  puts the operator's `HOME` back into the environment of every stdio MCP
+  server it passes (unless the server sets `HOME` itself). Measured with the
+  real CLI: the agent's shell commands run with the private `HOME` and the CLI
+  has no flag or variable that changes that, so on macOS tools that read
+  `~/.gitconfig`, `~/.ssh` or a `gh` login see an empty home in a Cursor run;
+  the runtime notes tell the agent so. After a TTADK run its `auth.json` link
+  is inspected (`linked_login.inspect_homes`): a copy in its place is removed,
+  the link put back and the run records a note.
 
   Looper writes its own state in
   `<runtime_root>/.local/cursor-agent/runs/<sha256>/`, named by the instructions

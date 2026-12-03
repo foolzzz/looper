@@ -338,7 +338,7 @@ def test_the_task_managers_direct_session_loads_only_the_allowed_names(tmp_path:
 
 
 def _real_cursor_file(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cursor_agent, "USER_MCP_FILE", ".cursor/mcp.json")
+    monkeypatch.setattr(cursor_agent.cursor_login, "USER_MCP_FILE", ".cursor/mcp.json")
 
 
 def test_cursor_refuses_while_the_operators_cursor_configures_a_server(tmp_path: Path,
@@ -485,6 +485,136 @@ def test_cursor_status_probe_asks_with_the_private_home(private_cursor_home: Pat
 def test_cursor_login_links_skip_what_the_operator_does_not_have(tmp_path: Path) -> None:
     home = cursor_agent.cursor_login.link_login(tmp_path / "home", ttadk=True, source=tmp_path / "nobody")
     assert home.is_dir() and _visible_from(home) == []
+
+
+# --- Cursor Agent: the private HOME stays out of what Cursor starts for the agent ---
+
+
+def _stdio_config(tmp_path: Path) -> AgentLibrary:
+    config = tmp_path / "mcp.json"
+    config.write_text(json.dumps({"mcpServers": {
+        "looper": {"command": "python", "args": ["-m", "looper_mcp"]},
+        "own-home": {"command": "tool", "env": {"HOME": "/set/by/the/server", "KEEP": "1"}},
+        "remote": {"type": "http", "url": "https://mcp.invalid"}}}))
+    return AgentLibrary(mcp_config=str(config))
+
+
+def test_cursor_stdio_servers_get_the_operators_home_back(private_cursor_home: Path, tmp_path: Path) -> None:
+    """Cursor starts a stdio server with its own environment, whose HOME is the run's private one: the server
+    must see the operator's (its configuration, credentials), unless it sets HOME itself."""
+    servers, _ = cursor_agent.mcp_servers(_stdio_config(tmp_path))
+    assert servers["looper"]["env"]["HOME"] == str(private_cursor_home)
+    assert servers["own-home"]["env"] == {"HOME": "/set/by/the/server", "KEEP": "1"}
+    assert "env" not in servers["remote"]
+    # What the run's plugin file carries is what Cursor starts.
+    launch = dataclasses.replace(_cursor(), library=_stdio_config(tmp_path))
+    command = ADAPTERS["cursor-agent"].run_command("cursor-agent", cwd=tmp_path,
+                                                   prompt_file=_prompt(tmp_path / "runtime"), launch=launch)
+    plugin = json.loads((_cursor_run_home(command, private_cursor_home).parent / cursor_agent.PLUGIN_DIR
+                         / ".mcp.json").read_text())
+    assert plugin["mcpServers"]["looper"]["env"]["HOME"] == str(private_cursor_home)
+
+
+def test_cursor_stdio_servers_are_unchanged_where_the_home_is_the_operators(tmp_path: Path,
+                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cursor_agent.cursor_login, "isolates_home", lambda: False)
+    servers, _ = cursor_agent.mcp_servers(_stdio_config(tmp_path))
+    assert "env" not in servers["looper"] or "HOME" not in servers["looper"]["env"]
+
+
+def test_cursor_runtime_notes_say_the_shell_has_a_private_home(private_cursor_home: Path,
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """Measured with the real CLI: the agent's shell commands run with the run's private HOME, and no flag or
+    variable gives the real one back."""
+    assert "private HOME" in cursor_agent.runtime_notes([]) and "~/.gitconfig" in cursor_agent.runtime_notes([])
+    monkeypatch.setattr(cursor_agent.cursor_login, "isolates_home", lambda: False)
+    assert "private HOME" not in cursor_agent.runtime_notes([])
+
+
+@pytest.mark.parametrize("first", ["native", "ttadk"])
+def test_a_run_directory_shared_by_ttadk_and_native_keeps_each_homes_own_links(
+    first: str, private_cursor_home: Path, tmp_path: Path,
+) -> None:
+    from test_ttadk_cursor_agent import _launch as ttadk_launch
+
+    adapter = ADAPTERS["cursor-agent"]
+    homes: dict[str, Path] = {}
+    for kind in (first, "ttadk" if first == "native" else "native"):
+        launch = ttadk_launch() if kind == "ttadk" else _cursor()
+        command = adapter.run_command("ttadk" if kind == "ttadk" else "cursor-agent", cwd=tmp_path,
+                                      prompt_file=_prompt(tmp_path / "runtime"), launch=launch)
+        homes[kind] = _cursor_run_home(command, private_cursor_home)
+    assert _visible_from(homes["native"]) == ["Library/Keychains"]
+    assert _visible_from(homes["ttadk"]) == [".ttadk/auth.json", ".ttadk/setting.json", "Library/Keychains"]
+    assert homes["native"] != homes["ttadk"]
+
+
+def test_a_ttadk_copy_of_the_sign_in_is_replaced_by_the_link_and_reported(private_cursor_home: Path,
+                                                                         tmp_path: Path) -> None:
+    import asyncio
+
+    from test_ttadk_cursor_agent import _launch as ttadk_launch
+
+    adapter = ADAPTERS["cursor-agent"]
+    launch = ttadk_launch()
+    command = adapter.run_command("ttadk", cwd=tmp_path, prompt_file=_prompt(tmp_path / "runtime"), launch=launch)
+    home = _cursor_run_home(command, private_cursor_home)
+    assert asyncio.run(adapter.after_run(launch, command)) == []  # intact: nothing to say
+    link = home / ".ttadk" / "auth.json"
+    link.unlink()
+    link.write_text("a copy of the tokens")  # what an atomic save that did not follow the link leaves
+    notes = asyncio.run(adapter.after_run(launch, command))
+    assert len(notes) == 1 and "copy" in notes[0] and "TTADK" in notes[0]
+    assert link.is_symlink() and link.resolve() == (private_cursor_home / ".ttadk" / "auth.json").resolve()
+    assert asyncio.run(adapter.after_run(launch, command)) == []  # reported once
+
+
+def test_a_native_run_is_not_inspected_for_the_ttadk_sign_in(private_cursor_home: Path, tmp_path: Path) -> None:
+    import asyncio
+
+    adapter = ADAPTERS["cursor-agent"]
+    launch = _cursor()
+    command = adapter.run_command("cursor-agent", cwd=tmp_path, prompt_file=_prompt(tmp_path / "runtime"),
+                                  launch=launch)
+    assert asyncio.run(adapter.after_run(launch, command)) == []
+
+
+# --- Cursor Agent: where the operator's HOME is kept, the refusal shows before a task starts ---
+
+
+@pytest.fixture
+def kept_home_with_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    _real_cursor_file(monkeypatch)
+    operator = _operator_home(tmp_path, monkeypatch)
+    monkeypatch.setattr(cursor_agent.cursor_login, "isolates_home", lambda: False)
+    return operator
+
+
+def test_cursor_runtime_probe_reports_the_refusal(kept_home_with_server: Path, tmp_path: Path,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    executable = tmp_path / "cursor-agent"
+    executable.write_text("#!/bin/sh\necho 2026.12.02-test\n")
+    executable.chmod(0o700)
+    probe = ADAPTERS["cursor-agent"].probe(str(executable))
+    assert probe.version == "2026.12.02-test"
+    assert probe.error and ".cursor/mcp.json: obs" in probe.error and "another runtime" in probe.error
+    monkeypatch.setattr(cursor_agent.cursor_login, "isolates_home", lambda: True)
+    assert ADAPTERS["cursor-agent"].probe(str(executable)).error is None  # the control
+
+
+def test_cursor_login_check_fails_with_a_typed_reason_for_the_refusal(kept_home_with_server: Path) -> None:
+    from looper.agents import attention, self_check
+
+    refusal = cursor_agent.cursor_login.user_mcp_refusal()
+    assert refusal
+    probe = lambda: cursor_agent.cursor_login.LoginStatus(cursor_agent.cursor_login.LoginState.LOGGED_IN, "signed in")  # noqa: E731
+    check = self_check.check_cursor_login(1, probe, refusal)
+    assert check.id in attention.LOGIN_CHECKS and check.status == self_check.FAIL
+    assert "Cursor Agent unavailable" in check.detail and ".cursor/mcp.json" in check.detail
+    assert "~/.cursor/mcp.json" in check.fix
+    # Controls: no refusal -> the login's own state; no profile uses it -> not checked.
+    assert self_check.check_cursor_login(1, probe, None).status == self_check.OK
+    assert self_check.check_cursor_login(0, probe, refusal).status == self_check.SKIP
 
 
 # --- ACP ---

@@ -925,11 +925,11 @@ def _no_operator_grok_login(tmp_path_factory: pytest.TempPathFactory) -> Any:
 @pytest.fixture(autouse=True)
 def _no_operator_cursor_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
     """A Cursor Agent launch refuses while the operator's own ``~/.cursor/mcp.json`` configures a server
-    (``cursor_agent.refuse_user_mcp``); no test reads the machine's file. A test of the refusal puts the real
+    (``cursor_login.user_mcp_refusal``); no test reads the machine's file. A test of the refusal puts the real
     file name back and sets HOME itself."""
     from looper.agents.runtimes import cursor_agent
 
-    monkeypatch.setattr(cursor_agent, "USER_MCP_FILE", "/dev/null/mcp.json")
+    monkeypatch.setattr(cursor_agent.cursor_login, "USER_MCP_FILE", "/dev/null/mcp.json")
     # Tests see the layout where a run keeps the operator's HOME, whatever system they run on; a test of the
     # private HOME turns it on (``cursor_login.isolates_home``).
     monkeypatch.setattr(cursor_agent.cursor_login, "isolates_home", lambda: False)
