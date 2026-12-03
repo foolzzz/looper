@@ -2,7 +2,8 @@
 
 Import this module from a test file; do not copy these into it, or import them from another test file. A test
 module imports it after ``conftest`` has pointed ``LOOPER_TEST_DATABASE_URL`` at the xdist worker's database, so
-``DSN`` is the worker's.
+``DSN`` is the worker's. ``run_db`` gives a test a copy of a schema the migrations built once per worker
+(``tests/schema_template.py``); a test about the migration itself passes ``migrate=True``.
 """
 
 from __future__ import annotations
