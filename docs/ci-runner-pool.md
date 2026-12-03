@@ -105,6 +105,8 @@ Measured on this branch's head, four shards of a 4-way split at `-n 12` (one run
 | job (pod) cgroup, memory peak | 11.9 GB | 11.1 GB | 11.0 GB |
 | job cgroup limit / OOM kills | 16 GiB / 0 | 16 GiB / 0 | 16 GiB / 0 |
 
+- A second run (12 GB cap) read, per shard: tmpfs peak 6.3 to 6.7 GB, database container peak 7.9 to 8.4 GB, job peak
+  10.7 to 12.3 GB, no OOM kills, node available memory 111 to 134 GB at the end of the shards.
 - A first run with a 6 GB cap hit the cap (out-of-space errors in the database, then crash recovery and hundreds of
   failures in the shards that were read): the database's peak is well above the 2 to 4 GB seen at the end of
   earlier runs, which were end-of-run readings. Why the peak is that high was not investigated. Size by the peak,
