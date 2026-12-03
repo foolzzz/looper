@@ -172,3 +172,88 @@ def test_provider_limit_doctor_probe_tolerates_invalid_password(monkeypatch):
 
     monkeypatch.setattr(asyncpg, "connect", AsyncMock(side_effect=asyncpg.InvalidPasswordError("private")))
     assert asyncio.run(self_check.provider_limit_checks_for_database("postgresql://unused")) == []
+
+
+# Account types whose runtimes do not emit a quota event. A missing window is not a warning.
+_QUIET_VENDORS = (
+    "glm-bigmodel", "glm-zai", "deepseek", "kimi-moonshot-cn", "kimi-moonshot", "cpa", "opencode",
+    "sub2api", "grok-login", "cursor-login", "coco-login", "acp-command", "custom",
+)
+
+
+def test_signal_vendors_are_only_the_runtimes_that_emit_quota_events():
+    assert limit_signals.SIGNAL_VENDORS == frozenset({"claude-subscription", "codex-login"})
+    assert not limit_signals.SIGNAL_VENDORS & set(_QUIET_VENDORS)
+
+
+@pytest.mark.parametrize("stored", [{}, {limit_signals.KEY: "false"}, {limit_signals.KEY: "yes"}])
+def test_missing_or_explicit_off_keeps_collection_off(monkeypatch, stored):
+    monkeypatch.setattr(system_settings, "get_settings", AsyncMock(return_value=stored))
+    assert asyncio.run(limit_signals.enabled()) is False
+
+
+def test_explicit_true_keeps_collection_on(monkeypatch):
+    monkeypatch.setattr(system_settings, "get_settings", AsyncMock(return_value={limit_signals.KEY: "true"}))
+    assert asyncio.run(limit_signals.enabled()) is True
+
+
+class _Accounts:
+    def __init__(self, accounts, ran):
+        self.accounts = accounts
+        self.ran = set(ran)
+
+    async def fetch(self, query, *args):
+        if "llm_providers" in query:
+            return self.accounts
+        assert "llm_records" in query
+        ids = set(args[1])
+        return [{"provider_id": provider_id} for provider_id in self.ran if provider_id in ids]
+
+
+def _quota_checks(monkeypatch, accounts, ran, windows=()):
+    from looper.agents import self_check
+
+    monkeypatch.setattr(limit_signals, "enabled", AsyncMock(return_value=True))
+    monkeypatch.setattr("looper.db.provider_limits.windows", AsyncMock(return_value=list(windows)))
+    return asyncio.run(self_check.provider_limit_checks(pool=_Accounts(accounts, ran)))
+
+
+def test_quiet_self_check_omits_accounts_that_cannot_emit_a_signal(monkeypatch):
+    accounts = [{"id": "acct-" + vendor, "name": vendor, "vendor_type": vendor} for vendor in _QUIET_VENDORS]
+    accounts.extend((
+        {"id": "acct-claude", "name": "Claude", "vendor_type": "claude-subscription"},
+        {"id": "acct-codex", "name": "Codex", "vendor_type": "codex-login"},
+    ))
+    ran = ["acct-" + vendor for vendor in _QUIET_VENDORS] + ["acct-claude"]
+    checks = {row.id: row for row in _quota_checks(monkeypatch, accounts, ran)}
+    assert set(checks) == {"provider_limits:acct-claude", "provider_limits:acct-codex"}
+    assert checks["provider_limits:acct-claude"].status == "warn"
+    assert checks["provider_limits:acct-claude"].detail == "No quota signal observed"
+    assert checks["provider_limits:acct-codex"].status == "ok"
+    assert checks["provider_limits:acct-codex"].detail == "No runs yet; quota is read from the first run"
+
+
+def test_no_run_quota_check_is_not_logged(caplog):
+    import logging
+    from looper.agents import self_check
+
+    check = self_check.Check("provider_limits:acct-codex", "Codex quota", self_check.OK,
+                             "No runs yet; quota is read from the first run")
+    with caplog.at_level(logging.WARNING, logger="looper.agents.self_check"):
+        self_check.log_problems([check])
+    assert caplog.records == []
+
+
+def test_self_check_keeps_a_full_or_expired_window_warning(monkeypatch):
+    from looper.agents import self_check
+
+    now = datetime.now(timezone.utc)
+    account = {"id": "acct-claude", "name": "Claude", "vendor_type": "claude-subscription"}
+    full = {"provider_id": "acct-claude", "window_name": "seven_day", "utilization": .95,
+            "observed_at": now, "resets_at": now + timedelta(days=1), "status": "allowed"}
+    checks = _quota_checks(monkeypatch, [account], [], windows=[full])
+    assert len(checks) == 1 and checks[0].status == self_check.WARN
+    assert "seven_day: 95% used" in checks[0].detail
+    expired = {**full, "utilization": .2, "resets_at": now - timedelta(seconds=1)}
+    checks = _quota_checks(monkeypatch, [account], [], windows=[expired])
+    assert checks[0].status == self_check.WARN and checks[0].detail.endswith("; expired")
