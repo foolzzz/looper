@@ -13,7 +13,7 @@ when it cannot start a run). Text is matched only where a runtime has no such fi
 exec); such a failure says ``signal: text``. What cannot be told is ``unknown``, a judgment: what happens today.
 
 ``ClaudeRunRecorder`` gathers each run's ``Evidence`` from every event it accounts, before the record's own keep
-filter, and on close asks ``recorded``: nothing while ``engine.failure_typing`` is ``off`` (the default), else the
+filter, and on close asks ``recorded``: nothing while ``engine.failure_typing`` is ``off``, else the
 run's ``Failure``, written to ``llm_records.failure_class`` and ``failure_cause`` and ``metadata.failure``. A run that
 Looper stopped (``interrupted``) has none. Recording never fails a run.
 """
@@ -41,9 +41,23 @@ SETTING_KEY = "engine.failure_typing"
 class FailureTyping(StrEnum):
     """What ``engine.failure_typing`` asks for."""
 
-    OFF = "off"  # nothing is classified (no row: the default)
-    RECORD = "record"  # failed runs are classified and recorded; nothing else changes
+    OFF = "off"  # explicit: nothing is classified
+    RECORD = "record"  # no row: the built-in; failed runs are classified and recorded; nothing else changes
     ACT = "act"  # record and handle failures with bounded recovery and operator-controlled holds
+
+
+# A missing row. An explicit off, an unknown stored value, and a failed read stay off.
+BUILTIN_MODE = FailureTyping.RECORD
+
+
+def effective_mode(stored: str | None) -> FailureTyping:
+    """The mode a stored value means. ``None`` is the built-in record; a value this version does not know is off."""
+    if stored is None:
+        return BUILTIN_MODE
+    try:
+        return FailureTyping(stored)
+    except ValueError:
+        return FailureTyping.OFF
 
 
 class FailureClass(StrEnum):
@@ -397,8 +411,11 @@ def network_unavailable(runtime: RuntimeAdapter | None, result: Mapping[str, Any
 
 
 async def typing_mode(*, pool: asyncpg.Pool | None = None) -> FailureTyping:
-    """What ``engine.failure_typing`` is set to; ``off`` without a row, with a value it does not know (logged), or
-    when it cannot be read."""
+    """What ``engine.failure_typing`` is set to.
+
+    No row is the built-in record. An unknown value is off (logged). A read that fails is off (logged):
+    classification does not start when the stored choice cannot be read.
+    """
     from ..db import system_settings
 
     try:
@@ -406,13 +423,12 @@ async def typing_mode(*, pool: asyncpg.Pool | None = None) -> FailureTyping:
     except Exception:
         logger.warning("could not read %s; failures are not classified", SETTING_KEY, exc_info=True)
         return FailureTyping.OFF
-    if stored is None:
-        return FailureTyping.OFF
-    try:
-        return FailureTyping(stored)
-    except ValueError:
-        logger.warning("%s has an unknown value %r; failures are not classified", SETTING_KEY, stored)
-        return FailureTyping.OFF
+    if stored is not None:
+        try:
+            FailureTyping(stored)
+        except ValueError:
+            logger.warning("%s has an unknown value %r; failures are not classified", SETTING_KEY, stored)
+    return effective_mode(stored)
 
 
 async def recorded(runtime: RuntimeAdapter | None, result: Mapping[str, Any] | None, evidence: Evidence, *,

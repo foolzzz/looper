@@ -30,7 +30,7 @@
 - 账号层面有并发上限和优先级，你在等的回合先跑；
 - 用量和限流信号按账号汇总，Dashboard 和接口能看到「这个账号本周用了多少、什么时候重置」；
 - 备用 Profile 的触发条件类型化，换模型不悄悄发生；
-- 每项各有开关，默认关闭；关闭时提示词、工具列表、命令行和行为逐字节不变。
+- 每项各有开关。`engine.failure_typing` 无行即 `record`（只分类和记录）；`act` 和其余开关默认关闭。显式关闭时提示词、工具列表、命令行和行为逐字节不变。
 
 **不在目标内：**
 
@@ -450,15 +450,15 @@ ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS fallback_on TEXT[] NOT NULL 
 
 | 设置 | 默认 | 取值 | 管什么 | PR |
 |---|---|---|---|---|
-| `engine.failure_typing` | `off` | `off`、`record`、`act` | `record`：只分类和记录；`act`：按第 4 节处理 | PR1（`record`）、PR4（`act`） |
+| `engine.failure_typing` | `record` | `off`、`record`、`act` | 无行即 `record`：只分类和记录；显式 `off` 不分类；`act`：按第 4 节处理 | PR1（`record`）、PR4（`act`） |
 | `engine.limit_signals.enabled` | `false` | 布尔 | 解析和保存限流窗口，展示用量 | PR2 |
 | `engine.admission.enabled` | `false` | 布尔 | 执行账号槽位、车道和冻结 | PR3 |
 | `llm_providers.max_concurrency` | NULL（已有） | 1 及以上 | 账号的槽位上限，准入打开时才生效 | PR3 |
 | `agent_profiles.fallback_on` | `{launch_failure}` | 见第 7 节 | 备用 Profile 的触发条件 | PR5 |
 
-- 前三个是独立的操作者系统设置（`system_settings`）。失败处理在 Settings → LLM Providers 和 `engine_settings.get/update` 配置，写入须确认，null 回 built-in off。Manager 的 `looper_settings` 仅 act 打开后动态扩展 engine 读写，首次打开走 API/UI/CLI；off 的旧工具定义不变。后两个是账号和 Profile 上的字段，在相应 Settings 页配置，随配置导出导入。
+- 前三个是独立的操作者系统设置（`system_settings`）。失败处理在 Settings → LLM Providers 和 `engine_settings.get/update` 配置，写入须确认，null 回 built-in record。Manager 的 `looper_settings` 仅 act 打开后动态扩展 engine 读写，首次打开走 API/UI/CLI；非 act 的旧工具定义不变。后两个是账号和 Profile 上的字段，在相应 Settings 页配置，随配置导出导入。
 - 阈值第一期是常量，不做设置：熔断 3、退避 2/10 分钟、冻结余量 60 秒、无重置时间时的退避 5→60 分钟、提前间隔 5 分钟、`INTERACTIVE` 保护 2 分钟、后台最长等待 6 小时（定时任务建出的任务取它和一个周期中小的）、后台收紧 `utilization ≥ 0.95`、供应商故障 5 次/3 个运行/10 分钟。
-- **关闭时：** 提示词、工具列表、命令行、运行记录的内容和任务行为逐字节不变；新列为 NULL，新表为空。每个 PR 有测试证明。
+- **显式关闭时：** 提示词、工具列表、命令行、运行记录的内容和任务行为与这项改默认之前逐字节不变；新列为 NULL，新表为空。无 `engine.failure_typing` 行时失败运行写入分类，控制流不变。每个 PR 有测试证明。
 - **运行中关掉：** 准入关掉时立即放行所有等待者；失败处理从 `act` 改回别的值时，已有的挂起立即解除并按今天的路径交给 Planner（不会有步骤永远挂着）。
 
 ## 10. 失败语义（这一层自己出问题时）

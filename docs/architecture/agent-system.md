@@ -6539,7 +6539,8 @@ project `ask` action. Backup-profile fallback and unanswered-push pauses follow 
 
 ### Why a run failed (failure classes)
 
-While the system setting `engine.failure_typing` is `record` or `act` (`off` by default; [engine reliability
+While the system setting `engine.failure_typing` is `record` or `act` (`record` when unset; an explicit `off`
+classifies nothing; [engine reliability
 RFC](rfcs/engine-reliability-v0.zh-CN.md), section 4), the close of a failed run records why it failed as a type
 (`looper/agents/failures.py`): `llm_records.failure_class` (`quota`, `transient`, `environment` or `judgment`),
 `failure_cause` (each cause has one class, and a check constraint holds the pair: `usage_limit`, `rate_limit`;
@@ -6566,7 +6567,7 @@ used-up window). `record` leaves the task's existing control flow unchanged; `ac
   - The API runtime: its loop's error kind, which a failed result now carries (`error_kind`, `error_status`).
   - Other runtimes give no signal yet: their failures are `unknown`.
 - **Settings.** `engine_settings.get` and `engine_settings.update` (`{"failure_typing": "off" | "record" | "act" | null}`,
-  null for the built-in `off`; operator only, changes require confirmation), the generated
+  null for the built-in `record`; operator only, changes require confirmation), the generated
   `loopercli engine-settings` commands, and Settings → LLM Providers. The Manager's `looper_settings` gains engine
   read/write actions only while act is active. Initial activation uses the API, CLI or dashboard.
 - **Counts.** `runs.failures` (`{"days"}`, 1 to 90, 7 when omitted): the classified runs by UTC day, run kind,
@@ -6574,7 +6575,8 @@ used-up window). `record` leaves the task's existing control flow unchanged; `ac
   many were not a judgment (the failures that reach a Planner without needing one).
 - **Dashboard.** A run card shows its class and cause beside its status, and in its body what the class means, when
   the used-up window resets and whether the runtime's error text told it.
-- **Off.** No class and no `metadata.failure`: a record's close writes exactly what it wrote before. The migration
+- **Off.** An explicit `off` writes no class and no `metadata.failure`: a record's close writes exactly what it wrote
+  before. The migration
   `failure_typing` adds the two columns without a rewrite; its check is validated and its index
   (`idx_llm_records_failures`) built online.
 

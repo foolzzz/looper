@@ -56,17 +56,7 @@ def typing(agent_db: Any):
     return set_mode
 
 
-@pytest.mark.parametrize("mode", [None, "off"])
-def test_off_records_exactly_what_it_did_before(agent_db, typing, mode):
-    typing(mode)
-    _run("claude_usage_limit.jsonl")
-    off = _closed(agent_db)
-    assert "failure_class" not in off and "failure_cause" not in off
-    assert "failure" not in (off.get("metadata") or {})
-
-    typing("record")
-    _run("claude_usage_limit.jsonl")
-    on = _closed(agent_db)
+def _same_close_apart_from_the_class(off: dict[str, Any], on: dict[str, Any]) -> None:
     added = {"failure_class": "quota", "failure_cause": "usage_limit"}
     assert {key: on[key] for key in added} == added
     assert on["metadata"].pop("failure") == {"signal": "typed", "resets_at": "2027-01-15T08:00:00+00:00"}
@@ -74,6 +64,41 @@ def test_off_records_exactly_what_it_did_before(agent_db, typing, mode):
     assert {k: v for k, v in on.items() if k not in (*added, "duration_ms", "metadata")} == \
         {k: v for k, v in off.items() if k not in ("duration_ms", "metadata")}
     assert (on.get("metadata") or None) == (off.get("metadata") or None)
+
+
+def test_explicit_off_records_exactly_what_it_did_before(agent_db, typing):
+    """An explicit off is byte-identical to the close from when the built-in was off."""
+    typing("off")
+    _run("claude_usage_limit.jsonl")
+    off = _closed(agent_db)
+    assert "failure_class" not in off and "failure_cause" not in off
+    assert "failure" not in (off.get("metadata") or {})
+
+    typing("record")
+    _run("claude_usage_limit.jsonl")
+    _same_close_apart_from_the_class(off, _closed(agent_db))
+
+
+def test_missing_setting_records_the_same_class_as_explicit_record(agent_db, typing):
+    typing(None)
+    _run("claude_usage_limit.jsonl")
+    builtin = _closed(agent_db)
+    typing("record")
+    _run("claude_usage_limit.jsonl")
+    explicit = _closed(agent_db)
+    assert builtin["failure_class"] == explicit["failure_class"] == "quota"
+    assert builtin["failure_cause"] == explicit["failure_cause"] == "usage_limit"
+    assert builtin["metadata"]["failure"] == explicit["metadata"]["failure"]
+
+
+def test_missing_setting_stays_quiet_when_the_run_succeeds(agent_db, typing, caplog):
+    typing(None)
+    success = [{"type": "result", "subtype": "success", "is_error": False, "result": "{}", "num_turns": 1}]
+    _run(success, outcome="completed", error=None)
+    closed = _closed(agent_db)
+    assert "failure_class" not in closed and "failure_cause" not in closed
+    assert "failure" not in (closed.get("metadata") or {})
+    assert not [record for record in caplog.records if "classif" in record.getMessage()]
 
 
 def test_record_classifies_a_failed_run_and_keeps_looper_s_own_reason(agent_db, typing):

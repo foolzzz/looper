@@ -1,6 +1,7 @@
 """Operator-only switches of the task engine's reliability layer (the engine reliability RFC, section 9).
 
-``off`` is the default; ``record`` classifies only; ``act`` enables bounded recovery and operator holds.
+No row is ``record`` (classify only). An explicit ``off`` classifies nothing. ``act`` enables bounded
+recovery and operator holds, and stays off until set.
 """
 
 from looper.db import system_settings
@@ -13,11 +14,11 @@ from ..ops.service import _plain
 _MODE = {"type": "string", "enum": [mode.value for mode in failures.FailureTyping]}
 SETTINGS = _object({"failure_typing": _object({
     "value": _MODE, "source": {"type": "string", "enum": ["setting", "built-in"]},
-    "built_in": {"type": "string", "enum": [failures.FailureTyping.OFF.value]}}, closed=True)}, closed=True)
+    "built_in": {"type": "string", "enum": [failures.BUILTIN_MODE.value]}}, closed=True)}, closed=True)
 SCHEMAS = {"EngineSettings": SETTINGS}
 RESULTS = {}
 _UPDATE = _object({"failure_typing": {"type": ["string", "null"], "enum": [*_MODE["enum"], None],
-                                      "description": "off, record, or act; null restores the built-in off"}},
+                                      "description": "off, record, or act; null restores the built-in record"}},
                   closed=True)
 
 
@@ -37,13 +38,13 @@ async def settings():
     stored = (await system_settings.get_settings([failures.SETTING_KEY])).get(failures.SETTING_KEY)
     return {"failure_typing": {"value": (await failures.typing_mode()).value,
                                "source": "built-in" if stored is None else "setting",
-                               "built_in": failures.FailureTyping.OFF.value}}
+                               "built_in": failures.BUILTIN_MODE.value}}
 
 
 async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "engine_settings.update":
         if "failure_typing" not in arguments:
-            raise OpError(ErrorCode.INVALID, "provide failure_typing (off, record, act, or null for the built-in off)")
+            raise OpError(ErrorCode.INVALID, "provide failure_typing (off, record, act, or null for the built-in record)")
         value = arguments["failure_typing"]
         service = failure_handling.get_service()
         if service is None:
@@ -62,7 +63,8 @@ async def run(server, operation, arguments, principal, headers):
 
 async def impact(server, operation, arguments, principal, headers):
     before = (await settings())["failure_typing"]["value"]
-    after = arguments.get("failure_typing") or "off"
+    chosen = arguments.get("failure_typing")
+    after = failures.BUILTIN_MODE.value if chosen is None else chosen
     return (f"Change engine failure handling from {before} to {after}? "
             "Act enables automatic bounded retries and operator holds. Leaving act releases existing "
             "failure waits to their original Planner failure path; failure history is retained.")

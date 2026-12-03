@@ -977,5 +977,5 @@ def engine_tool() -> Tool:
         "type": "object", "additionalProperties": False, "required": ["failure_typing"],
         "properties": {"failure_typing": {"type": ["string", "null"], "enum": ["off", "record", "act", None]}}}
     return replace(original, description=original.description +
-        " engine: operator-only failure_typing (off, record, act, or null for built-in off); view includes engine. "
+        " engine: operator-only failure_typing (off, record, act, or null for built-in record); view includes engine. "
         "Every engine change requires confirmation and leaving act drains failure waits to the Planner.", schema=schema)

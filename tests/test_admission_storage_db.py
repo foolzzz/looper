@@ -123,6 +123,12 @@ def test_settings_refuse_typing_off_and_operator_clear_and_limits_read_back(
         async with v1_api(tmp_path, pool) as call:
             status, answer = await call("admission_settings.get")
             assert status == 200 and answer["result"] == {"enabled": False}
+            # No failure-typing row is record, so admission may turn on. An explicit off still refuses.
+            status, answer = await call("admission_settings.update", {"enabled": True})
+            assert status == 200 and answer["result"] == {"enabled": True}
+            status, answer = await call("admission_settings.update", {"enabled": False})
+            assert status == 200 and answer["result"] == {"enabled": False}
+            await system_settings.put_settings({"engine.failure_typing": "off"})
             status, answer = await call("admission_settings.update", {"enabled": True})
             assert status == 409 and answer["error"]["code"] == "conflict"
             assert not admission.enabled()
@@ -207,9 +213,16 @@ def test_self_check_absent_when_off_and_warns_for_typing_or_overadmissions(monke
         await system_settings.put_settings(
             {"engine.admission.enabled": "true"}, pool=pool
         )
-        assert (await self_check.admission_checks(pool=pool))[
-            0
-        ].status == self_check.WARN
+        # No failure-typing row is the built-in record, so admission does not warn.
+        builtin = (await self_check.admission_checks(pool=pool))[0]
+        assert builtin.status == self_check.OK
+        assert "Failure typing is off" not in builtin.detail
+        await system_settings.put_settings(
+            {"engine.failure_typing": "off"}, pool=pool
+        )
+        explicit_off = (await self_check.admission_checks(pool=pool))[0]
+        assert explicit_off.status == self_check.WARN
+        assert "Failure typing is off" in explicit_off.detail
         await system_settings.put_settings(
             {"engine.failure_typing": "record"}, pool=pool
         )

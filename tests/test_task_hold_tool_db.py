@@ -67,7 +67,8 @@ def test_act_settings_confirm_and_drain_without_deleting_history(tmp_path, monke
                 assert status == 202
                 status, saved = await call('confirm', {'confirmation_id': result['confirmation_id']})
                 assert status == 200 and saved['result']['failure_typing']['source'] == 'built-in'
-                assert service.mode is FailureTyping.OFF
+                assert saved['result']['failure_typing']['value'] == 'record'
+                assert service.mode is FailureTyping.RECORD
         finally:
             await service.close()
     run_db(body, monkeypatch, timeout=45)

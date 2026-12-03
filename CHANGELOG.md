@@ -18,6 +18,10 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+### Changed
+
+- **Failure typing records by default** ([#2037](https://github.com/foolzzz/looper/pull/2037)). With no `engine.failure_typing` row, failed runs are classified and stored (`record`). An explicit `off` still writes a record's close exactly as before. `act` stays off until set. An unknown stored value, or a read that fails, still counts as `off`.
+
 ## [2.15.53] - 2026-12-03
 
 Frozen at `caaa0efc5` (the merge of [#2005](https://github.com/foolzzz/looper/pull/2005)): everything merged to main after tag `v2.15.51`, up to that commit; it includes v2.15.52's frontend changes. The release body is [docs/releases/v2.15.53.md](docs/releases/v2.15.53.md). Two additive database migrations (2260 `activity_category`, 2270 `profile_engine_options`) and no dependency change. Read Before you upgrade in the release body first.
