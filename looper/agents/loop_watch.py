@@ -57,7 +57,7 @@ class LoopWatchConfig:
 class LoopWatch:
     """A heartbeat task and a daemon observer; start and stop on the loop thread."""
 
-    _INTERVAL = 0.25
+    _INTERVAL = 0.25  # observer tick ceiling; the tick is shorter when the count threshold is small
 
     def __init__(self, config: LoopWatchConfig = LoopWatchConfig(), *, clock: Callable[[], float] = time.monotonic,
                  frames: Callable[[], Mapping[int, FrameType]] = sys._current_frames,
@@ -66,6 +66,10 @@ class LoopWatch:
         self._stack_at = (config.stack_seconds, 5.0, 15.0)
         # The heartbeat must wake several times within the count threshold to see a block that long.
         self._beat_interval = min(self._INTERVAL, max(0.02, config.count_seconds / 5))
+        # The observer ticks at half the count threshold so it can take a frame sample while a block is under way.
+        self._watch_interval = min(self._INTERVAL, config.count_seconds / 2)
+        # An observer wake later than this means the whole process was not scheduled (or held the GIL throughout).
+        self._pause_seconds = config.count_seconds / 2
         self._summary_seconds = summary_seconds
         self._clock, self._frames, self._log = clock, frames, log
         self._stalls: deque[tuple[float, float]] = deque(maxlen=128)
@@ -116,8 +120,10 @@ class LoopWatch:
                 self._stalls.append((previous, now))
         self._beat = now
         gap = now - previous
-        # A gap that overlaps a time the whole process was not scheduled is not a loop block.
-        if gap >= self._config.count_seconds and self._process_resumed <= previous:
+        # A gap that overlaps a time the whole process was not scheduled is not a loop block: either the observer
+        # already noticed its own late wake, or it is still late now (this beat can run before the observer does).
+        observer_late = now - self._last_wake - self._watch_interval > self._pause_seconds
+        if gap >= self._config.count_seconds and self._process_resumed <= previous and not observer_late:
             sample = self._sample
             category = sample[1] if sample is not None and sample[0] == previous else "unknown"
             with self._lock:
@@ -139,15 +145,18 @@ class LoopWatch:
         self._log("loop blocks window=%ds count=%d max_ms=%d top=%s", round(window), count, longest, top)
 
     def _watch(self) -> None:
-        while not self._stop.wait(self._INTERVAL):
+        while not self._stop.wait(self._watch_interval):
             self._check()
 
     def _check(self) -> None:
         now = self._clock()
         if now - self._summary_at >= self._summary_seconds:
             self._flush_blocks(now)
-        oversleep = now - self._last_wake - self._INTERVAL
+        oversleep = now - self._last_wake - self._watch_interval
         self._last_wake = now
+        if self._pause_seconds < oversleep <= 1.0:
+            # A short pause is not logged, but the gaps it overlaps are not loop blocks.
+            self._process_resumed = now
         beat = self._beat
         if oversleep > 1.0:
             with self._lock:
@@ -172,7 +181,9 @@ class LoopWatch:
 
         began = max(beat, self._process_resumed)
         duration = now - began
-        if duration >= self._config.count_seconds and (self._sample is None or self._sample[0] != beat):
+        # Sample as soon as a block is under way (half the count threshold, longer than any idle gap between beats),
+        # so the frame is still the blocking one when a 0.25-0.5 s block ends.
+        if duration >= self._config.count_seconds / 2 and (self._sample is None or self._sample[0] != beat):
             self._sample = (beat, self._innermost_category())
         if duration <= self._config.stack_seconds:
             return
