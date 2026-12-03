@@ -14,7 +14,7 @@ from looper.agents import extraction, msgflow_commands, processor, subscriptions
 from looper.agents.serve import seed_role_configs
 from looper.db import connection, subscriptions as db_subs
 from tests.db_support import DSN, run_db
-from tests.model_call_support import assert_golden, golden_cli, read_launches, table_rows
+from tests.model_call_support import assert_golden, pin_failure_typing_off, golden_cli, read_launches, table_rows
 from tests.subscription_support import DM, SOURCE, add, source
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -45,6 +45,7 @@ def test_backfill_preserves_launch_records_progress_and_failure_mapping(
                                    "sources": ["m1"]}], "instructions_seen": []})
     runs = ([{"reply": "Unreadable."}, {"reply": reply if case == "reformat" else "Unreadable again."}]
             if case in {"reformat", "invalid"} else [{"mode": case, "reply": reply}])
+    pin_failure_typing_off(monkeypatch)
     executable = golden_cli(monkeypatch, tmp_path, runs=runs)
     monkeypatch.setattr(extraction, "time_", type("Clock", (), {"monotonic": staticmethod(lambda: 10.0)}))
 
