@@ -3,7 +3,7 @@
 A dsh process that holds the provider key in its environment lets the model's own shell read it from the process
 table. On this path the process holds nothing but a per-session token (handed over an inherited pipe to an in-memory
 credential, see ``dsh_plugins/gateway``), and its model adapter points at this loopback server. Each request is
-admitted here, one at a time:
+admitted here, each by itself:
 
 * the path names the session and the token must be that session's own (another session's token is refused);
 * the session must have a turn that Looper opened and that is still running (``turn_open``): a request outside a
@@ -14,6 +14,15 @@ An admitted request is forwarded to the provider's endpoint with the real key, a
 session from the response. A refusal is a typed error with a status DSH does not retry (401, 402, 403, 404), so the
 turn ends with the reason instead of repeating the request. The gateway is a pass-through: it translates and records
 nothing (the llmrec proxy's translate and record routes serve other runtimes and are unchanged).
+
+Limits of the admission, stated plainly:
+
+* a request counts toward the session's request limit when it is admitted, whatever the provider answers (a 429 or
+  5xx included, and a retry DSH makes after one): the cap bounds what the session can ask the provider for;
+* admission is decided once, at the start of a request. A request already forwarded when the grant is revoked or the
+  turn closes is still answered and metered; only ending the process cuts it, and no new request follows;
+* the per-session meter (``Grant.meter``, ``SdkGateway.usage``) is read by ``SdkRun.gateway_usage``; booking it into
+  the usage record the runner path writes is not wired yet, so the gateway's counts are an audit trail only.
 
 The server runs on its own thread and event loop so that the synchronous session manager can start it, register a
 session and revoke it without an event loop of its own.

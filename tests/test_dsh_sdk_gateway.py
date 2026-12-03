@@ -211,6 +211,15 @@ def test_a_provider_error_passes_through_and_is_counted(gateway):
     assert response.status_code == 429 and gateway.usage("s1")["upstream_errors"] == 1
 
 
+def test_a_provider_error_and_a_retry_after_it_both_count_toward_the_request_limit(gateway):
+    with MessagesServer([Reply([], status=429), Reply([], status=503), ["fine"]]) as upstream:
+        grant = _register(gateway, upstream, max_requests=2)
+        assert [_post(grant).status_code for _ in range(2)] == [429, 503]
+        refused = _post(grant)
+    assert refused.status_code == 402 and _reason(refused) == "request_limit"
+    assert len(upstream.requests) == 2 and gateway.usage("s1")["requests"] == 2
+
+
 def test_an_unreachable_provider_is_a_bad_gateway_and_never_a_direct_connection(gateway):
     grant = gateway.register("s1", upstream="http://127.0.0.1:9", api_key=REAL_KEY, model=MODEL, tools=TOOLS,
                              turn_open=lambda: True)

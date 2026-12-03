@@ -2961,7 +2961,11 @@ Manager tools.
   opened and that is still running, the token is that session's own, the session's request limit
   holds, and the request's path, model and tool list are the session's; any other request gets a
   typed refusal with a status DSH does not retry (401, 402, 403, 404), and the session is revoked
-  before its process is ended. Token usage is metered per session from the response. Known limits:
+  before its process is ended. Token usage is metered per session from the response (kept as the
+  gateway's own counts; it is not yet booked into the run's usage record). Every admitted request
+  counts toward the request limit, a provider 429 or 5xx and DSH's retry after it included. Known limits:
+  admission is decided when a request starts, so one already forwarded when the session is revoked
+  is still answered and metered (ending the process cuts it);
   the gateway constrains the model's requests, not the code of a plugin (which runs in the process
   as the operator and can read the token from its own memory); the token only works against this
   gateway, for that session, during a turn; a same-user process that can attach to the dsh process

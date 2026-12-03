@@ -132,7 +132,7 @@ bootstrap 替换 **required 的 `headless-runner` entry**，保留原 runner 的
 - **反向请求**：进程发给宿主的请求一律回 `-32601` 并记日志；格式不合法的请求（method 不是文本、id 类型不对、帧不是对象）回 `-32600` 并记日志；通知和响应不应答；宿主不注册任何处理器。
 - 一次性的无工具启动（advisor、judge）不使用这份组合，补丁字节不变。
 
-- **已知限制**：shell 的环境里没有模型 key，但 shell 仍可通过进程表（`ps -E`）读到 dsh 进程的环境，包括 key；把 key 移出进程环境属于后续的准入网关切片（P2a）。shell 不是沙箱，命令以操作者身份运行。
+- **已知限制**：shell 的环境里没有模型 key，但 sdk 路径上 key 也不在 dsh 进程的环境里（进程表读不到）：模型请求走 Looper 的回环准入网关，凭会话令牌逐请求准入（见 agent-system.md）；runner 路径仍把 key 放在进程环境，shell 可通过进程表（`ps -E`）读到。shell 不是沙箱，命令以操作者身份运行。
 
 目前只有 Worker 有组合，其他角色请求时拒绝。传输层默认关闭（`[runtimes] dsh = "sdk"`）。实验开关 `[runtimes] dsh_sdk_worker = "on"`（仅文件、默认 `off`，只在 `dsh = "sdk"` 时有意义）把这份组合接到传输上：Worker 的有工具运行（不含 consult、explorer、无工具运行）每步一个 `dsh --profile sdk` 进程，进程的 patch、环境全部来自组合，Looper 的指令作为系统提示的末尾追加，任务正文是第一条提示；其他角色仍在 runner 池上，参数与原来逐字节相同。`composition_ready` 只为 Worker 组合打开（`real_role_allowed(role)` 还要求该角色有组合）。
 

@@ -31,6 +31,17 @@ PROBE = (f"{PS} | grep -c -e 'synthetic-offline-ke[y]'; {PS} | grep -c -e 'sdkgw
          f"{PS} | grep -c -e 'LOOPER_GATEWAY_F[D]=' ; true")
 
 
+@pytest.fixture(autouse=True)
+def _one_real_dsh_at_a_time():
+    """The probes scan the user's whole process table, so two of these tests (or two workers) must not overlap."""
+    import fcntl
+    import tempfile
+
+    with open(Path(tempfile.gettempdir()) / "looper-dsh-gateway-installed.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 @pytest.fixture
 def installation():
     executable, node = shutil.which("dsh"), shutil.which("node")
