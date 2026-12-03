@@ -83,7 +83,7 @@ def test_failed_persistence_does_not_enable_merging(monkeypatch, settings):
 def test_chat_controls_and_manager_tools_do_not_expose_the_setting(settings):
     async def check():
         await chat_settings.load()
-        expected = {"stop_enabled": False, "completion_turns": "off", "research_order": False,
+        expected = {"stop_enabled": False, "completion_turns": "dm_only", "research_order": False,
                     "ledger_enabled": False}
         assert await chat_settings.settings_view() == expected
         assert await chat_settings.update({"research_order": False}) == expected
