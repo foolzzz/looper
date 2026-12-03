@@ -384,9 +384,9 @@ def test_only_pool_shards_put_the_database_on_tmpfs_with_its_settings_in_an_init
     script = next(step for step in job["steps"] if step.get("name") == "Increase PostgreSQL lock capacity")["run"]
     guard = script.index('if [ "$RUNNER_LABEL" = phy-looper ]; then')
     other = script.index("\nelse\n", guard)
-    for setting in ("fsync = off", "synchronous_commit = off", "full_page_writes = off", "max_wal_size = '1GB'",
-                    "max_locks_per_transaction = 1024"):
+    for setting in ("fsync = off", "synchronous_commit = off", "full_page_writes = off", "max_wal_size = '1GB'"):
         assert script.count(setting) == 1 and guard < script.index(setting) < other, setting
+    assert guard < script.index('"max_locks_per_transaction = 1024"') < other  # in the init script, not only ALTER SYSTEM
     assert "docker-entrypoint-initdb.d" in script[guard:other] and "ALTER SYSTEM" not in script[guard:other]
     assert script.count("ALTER SYSTEM") == 1 and other < script.index("ALTER SYSTEM")  # hosted keeps the old way
     # The restart empties the tmpfs, so the wait is over TCP for the final server, then the setting is asserted.
