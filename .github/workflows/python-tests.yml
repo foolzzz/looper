@@ -124,7 +124,7 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-          ${{ matrix.runner == 'phy-looper' && '--tmpfs /var/lib/postgresql/data:size=16g' || '' }}
+          ${{ matrix.runner == 'phy-looper' && '--tmpfs /var/lib/postgresql/data:size=12g' || '' }}
     env:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       LOOPER_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.total }}
