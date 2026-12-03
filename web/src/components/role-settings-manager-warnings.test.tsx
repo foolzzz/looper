@@ -32,7 +32,7 @@ let fetcher: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   warnOnSave = true;
-  fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  fetcher = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.endsWith("/registry/view")) {
       return Response.json({ status: "ok", result: { providers: [], profiles: [profile] } });

@@ -32,6 +32,7 @@ looper/agents/memory_retro_role.py	run	0	model_call.call	memory_retro
 looper/agents/model_call.py	SubscriptionBackend.run	0	run_child	advisor,advice_check,explorer,memory_draft,memory_retro,outbound_check
 looper/agents/model_call.py	SubscriptionBackend.run	0	processor.run	leads_check,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription
 looper/agents/model_uses.py	list_uses	0	load_agent_settings	advisor,advice_check,consult,explorer,gate,leads_check,manager,manager.background,manager.handoff,memory_draft,memory_retro,outbound_check,planner,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription,reviewer,task_manager,worker
+looper/agents/model_uses.py	manager_restricted_session_warning	0	load_agent_settings	manager
 looper/agents/msgflow_commands.py	_backfill.ask	0	model_call.call	processor.leads_backfill
 looper/agents/msgflow_commands.py	_retry_skipped.ask	0	model_call.call	processor.leads_backfill
 looper/agents/ops/subagents.py	PlannerSubagents._turn_cap	0	load_agent_settings	planner
