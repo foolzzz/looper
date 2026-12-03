@@ -61,7 +61,9 @@ class Setup:
         self.exe = str(exe.resolve())
         self.prompt_log = tmp_path / "prompts.log"
         self.argv = [sys.executable, str(FAKE), "--mode", mode, "--prompt-log", str(self.prompt_log), *extra]
-        monkeypatch.setattr(sdk_manager, "sdk_command", lambda executable, patch_file: list(self.argv))
+        self.profiles: list[str] = []
+        monkeypatch.setattr(sdk_manager, "sdk_command",
+                            lambda executable, patch_file, profile="sdk": (self.profiles.append(profile), list(self.argv))[1])
         self.manager = SessionManager(tmp_path / "runtime", ceiling=2)
         base = dsh_runner.DshRunnerRuntime(None, dsh=Path(self.exe))
         self.base = base
