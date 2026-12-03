@@ -40,6 +40,7 @@ STATUS: dict[ErrorCode, str] = {
     ErrorCode.CONFLICT: "409 Conflict",
     ErrorCode.REQUIREMENT_CHANGED: "409 Conflict",
     ErrorCode.TASK_MANAGER_OFF: "409 Conflict",
+    ErrorCode.MID_TURN_INPUT_OFF: "409 Conflict",
     ErrorCode.TASK_MANAGER_BUSY: "409 Conflict",
     ErrorCode.TASK_MANAGER_RUNTIME_UNSUPPORTED: "400 Bad Request",
     ErrorCode.NETWORK_POLICY_INVALID: "400 Bad Request",
