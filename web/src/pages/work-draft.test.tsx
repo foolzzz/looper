@@ -295,3 +295,19 @@ it("shows a neutral changes placeholder for a draft without reading its workspac
   expect(changes.querySelector('[role="alert"]')).toBeNull();
   expect(host.querySelector('[aria-label="任务管家模型"]')).toBeNull();
 });
+
+it("keeps WorkDraft untouched on Ctrl/Cmd+Enter with no steer hint or button", async () => {
+  await show();
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input(), "draft text");
+    input().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(input().placeholder).toBe("输入消息…（Shift+Enter 换行）");
+  expect([...host.querySelectorAll("button")].find(item => item.textContent === "立即并入")).toBeUndefined();
+  const ev = new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true });
+  act(() => { input().dispatchEvent(ev); });
+  await settle();
+  expect(ev.defaultPrevented).toBe(false);
+  expect(writes).toHaveLength(0);
+  expect(input().value).toBe("draft text");
+});
