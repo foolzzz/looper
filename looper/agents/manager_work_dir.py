@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from pathlib import Path
 
 from . import manager_shell_sandbox
@@ -54,15 +55,30 @@ def validate(base: Path, runtime_root: Path) -> Path:
     return Path(real)
 
 
-def manager_dir(base: Path, manager_id: str) -> Path:
-    """``<base>/<manager id>``, created 0700 when missing."""
+def manager_dir(base: Path, manager_id: str, runtime_root: Path) -> Path:
+    """``<base>/<manager id>``, created 0700 when missing. An existing child is looked at without following links: a
+    symlink or a non-directory is refused, its real path must stay inside the base, and it passes the same isolation
+    checks as the base. A refused path is never returned, so no session starts in it."""
     if not _ID.fullmatch(manager_id):
         raise ManagerWorkDirError(f"Manager id {manager_id!r} cannot name a work directory")
     path = base / manager_id
     try:
         path.mkdir(mode=DIR_MODE, exist_ok=True)
+        info = os.lstat(path)
     except OSError as exc:
         raise ManagerWorkDirError(f"the work directory of Manager {manager_id} cannot be created: {exc}") from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ManagerWorkDirError(f"the work directory of Manager {manager_id} is a link or not a directory: {path}")
+    real = os.path.realpath(path)
+    if os.path.dirname(real) != os.path.realpath(base):
+        raise ManagerWorkDirError(f"the work directory of Manager {manager_id} resolves outside {base}")
+    problem = manager_shell_sandbox.isolation_problem(Path(real), runtime_root)
+    if problem is not None:
+        raise ManagerWorkDirError(f"the work directory of Manager {manager_id} is not usable: {problem[1]}")
+    for area in _home_areas():
+        if manager_shell_sandbox._related(real, area):
+            raise ManagerWorkDirError(f"the work directory of Manager {manager_id} overlaps the client settings "
+                                      f"directory {area}")
     return path
 
 

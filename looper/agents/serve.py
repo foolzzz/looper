@@ -1057,7 +1057,7 @@ async def _run_agent_system_watched(
         with startup.measure("agent_tiers"):
             default_work_dir = work_dir
             if manager_work_base is not None:
-                default_work_dir = manager_work_dir.manager_dir(manager_work_base, DEFAULT_MANAGER_ID)
+                default_work_dir = manager_work_dir.manager_dir(manager_work_base, DEFAULT_MANAGER_ID, runtime_root)
             manager_shell_sandbox.configure(default_work_dir, runtime_root)
             manager_config = ManagerConfig(
                 claude_bin=claude_bin,

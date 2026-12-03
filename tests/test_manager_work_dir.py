@@ -135,17 +135,65 @@ def test_a_link_into_the_checkout_is_refused(tmp_path: Path, runtime: Path) -> N
 
 
 def test_each_manager_gets_its_own_private_directory(tmp_path: Path) -> None:
-    first = manager_work_dir.manager_dir(tmp_path, "manager")
-    second = manager_work_dir.manager_dir(tmp_path, "manager-review")
+    first = manager_work_dir.manager_dir(tmp_path, "manager", tmp_path / "rt")
+    second = manager_work_dir.manager_dir(tmp_path, "manager-review", tmp_path / "rt")
     assert first != second and first.parent == second.parent == tmp_path
     assert (_mode(first), _mode(second)) == (0o700, 0o700)
-    assert manager_work_dir.manager_dir(tmp_path, "manager") == first
+    assert manager_work_dir.manager_dir(tmp_path, "manager", tmp_path / "rt") == first
 
 
 @pytest.mark.parametrize("bad", ["", "..", "a/b", ".hidden", "manager review"])
 def test_an_id_that_is_not_a_name_is_refused(tmp_path: Path, bad: str) -> None:
     with pytest.raises(ManagerWorkDirError, match="cannot name"):
-        manager_work_dir.manager_dir(tmp_path, bad)
+        manager_work_dir.manager_dir(tmp_path, bad, tmp_path / "rt")
+
+
+def _child_refused(base: Path, runtime: Path, match: str) -> None:
+    with pytest.raises(ManagerWorkDirError, match=match):
+        manager_work_dir.manager_dir(base, "manager-x", runtime)
+
+
+def test_a_child_that_is_a_link_is_refused(tmp_path: Path, runtime: Path) -> None:
+    base = tmp_path / "managers"
+    base.mkdir()
+    (base / "manager-x").symlink_to(manager_work_dir.source_dir())
+    _child_refused(base, runtime, "link")
+
+
+def test_a_child_that_is_a_link_to_another_directory_inside_the_base_is_refused(tmp_path: Path, runtime: Path) -> None:
+    base = tmp_path / "managers"
+    (base / "other").mkdir(parents=True)
+    (base / "manager-x").symlink_to(base / "other")
+    _child_refused(base, runtime, "link")
+
+
+def test_a_child_that_is_a_file_is_refused(tmp_path: Path, runtime: Path) -> None:
+    base = tmp_path / "managers"
+    base.mkdir()
+    (base / "manager-x").write_text("x")
+    _child_refused(base, runtime, "work directory of Manager manager-x")
+
+
+@pytest.mark.parametrize("name", [".git", ".venv"])
+def test_a_child_with_a_repository_or_environment_is_refused(tmp_path: Path, runtime: Path, name: str) -> None:
+    base = tmp_path / "managers"
+    (base / "manager-x" / name).mkdir(parents=True)
+    _child_refused(base, runtime, name)
+
+
+def test_a_child_that_holds_the_runtime_root_is_refused(tmp_path: Path) -> None:
+    base = tmp_path / "managers"
+    runtime = base / "manager-x" / "rt"
+    runtime.mkdir(parents=True)
+    _child_refused(base, runtime, "runtime root")
+
+
+def test_a_child_inside_the_client_directories_is_refused(tmp_path: Path, runtime: Path,
+                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    base = tmp_path / "managers"
+    (base / "manager-x").mkdir(parents=True)
+    monkeypatch.setattr(manager_work_dir, "_home_areas", lambda: (str(base / "manager-x"),))
+    _child_refused(base, runtime, "settings directory")
 
 
 # --- the Manager -------------------------------------------------------------------------------------------------

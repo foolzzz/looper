@@ -1055,7 +1055,7 @@ class ManagerAgent:
         the shared ``work_dir``."""
         if self._config.work_dir_base is None:
             return self._config.work_dir
-        return manager_work_dir.manager_dir(self._config.work_dir_base, self.agent_id)
+        return manager_work_dir.manager_dir(self._config.work_dir_base, self.agent_id, self._runtime_root)
 
     def _session_work_dir(self) -> Path:
         session = self._session_now()
