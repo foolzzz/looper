@@ -4,7 +4,7 @@ The summary is read-only and the operator's alone: it lists intents and the Mana
 client does not see. The operator can change its default-off switch through ``attention.settings_update``.
 """
 
-from .. import attention
+from .. import attention, attention_acks
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _OBJ, _BOOL
 from ..ops import ErrorCode, OpError
@@ -12,9 +12,23 @@ from ..ops.service import _plain
 
 _ITEM = _object({"key": _STR, "title": _STR, "context": _STR, "since": _NULL_STR, "href": _NULL_STR,
                  "ref": _NULL_STR, "facts": _OBJ}, closed=True)
+_ACKED_ITEM = _object({**_ITEM["properties"], "acknowledged_at": _STR, "via": _STR}, closed=True)
 _SECTION = _object({"kind": {"type": "string", "enum": list(attention.KINDS)},
                     "state": {"type": "string", "enum": ["ok", "error", "unknown"]}, "count": _INT,
-                    "items": _array(_ITEM), "error": _NULL_STR}, closed=True)
+                    "items": _array(_ITEM), "error": _NULL_STR, "acknowledged_count": _INT,
+                    "acknowledged": _array(_ACKED_ITEM)}, closed=True)
+_FILTER = _object({"kinds": {"type": "array", "items": {"type": "string", "enum": list(attention_acks.ACKABLE)},
+                             "minItems": 1, "uniqueItems": True},
+                   "older_than_days": {"type": "integer", "minimum": 1}}, required=["kinds"], closed=True)
+_KEYS = {"type": "array", "items": _STR, "minItems": 1, "maxItems": attention_acks.KEYS_MAX, "uniqueItems": True}
+_EXPECT = {"type": "integer", "minimum": 0}
+_LISTED = _array(_object({"key": _STR, "kind": _STR, "title": _STR}, closed=True))
+ACK_RESULT = _object({"batch_id": _NULL_STR, "count": _INT, "acknowledged": _LISTED,
+                      "not_ackable": _array(_object({"key": _STR, "kind": _STR, "use": _STR}, closed=True)),
+                      "not_found": _array(_STR)}, closed=True)
+UNDO_RESULT = _object({"count": _INT, "undone": _LISTED}, closed=True)
+REJECT_RESULT = _object({"count": _INT, "rejected": _array(_object({"key": _STR, "title": _STR}, closed=True)),
+                         "skipped": _array(_object({"key": _STR, "state": _STR}, closed=True))}, closed=True)
 SUMMARY = _object({"read_at": _STR, "total": _INT, "sections": _array(_SECTION)}, closed=True)
 
 RESULTS = {}
@@ -40,6 +54,36 @@ OPERATIONS = (
               "section out. Read-only: nothing is stored and no model runs. Answers conflict while "
               "attention.enabled is off.",
               _object({}, closed=True), SUMMARY, risk="read", operator_only=True),
+    Operation("attention.ack", "POST", "/api/v1/attention/ack",
+              "Acknowledge items on the needs-you list (知道了).",
+              "Acknowledge items on the needs-you list (知道了). Give keys (up to 20 item keys from the summary) or a "
+              "filter {kinds, older_than_days} with expect_count, the number of items the operator saw: a different "
+              "count now answers conflict and writes nothing. Acknowledged items leave the pending list, the badge, "
+              "/todo, the morning brief and a schedule's chat notices, and show again by the rule of their kind (a "
+              "new kind of alert, a changed reason, an urgent priority, a day later when still failing). It changes "
+              "nothing in the item's source. Gates, confirmations, spend holds, failure holds and task Manager "
+              "reports answer not_ackable with the operation that answers them. Operator only. Answers conflict "
+              "while attention.enabled is off.",
+              _object({"keys": _KEYS, "filter": _FILTER, "expect_count": _EXPECT}, required=[], closed=True),
+              ACK_RESULT, risk="write", operator_only=True,
+              level=ActionLevel.INSIDE),  # a row in Looper's own reminder table; no source changes
+    Operation("attention.undo", "POST", "/api/v1/attention/undo",
+              "Show acknowledged needs-you items again.",
+              "Show acknowledged needs-you items again. Give keys (up to 20) or the batch_id an acknowledgement "
+              "answered. The row is kept, marked undone, for 30 days. Operator only. Answers not_found when nothing "
+              "active matches.",
+              _object({"keys": _KEYS, "batch_id": _STR}, required=[], closed=True), UNDO_RESULT, risk="write",
+              operator_only=True, level=ActionLevel.INSIDE),  # clears a mark in Looper's own reminder table
+    Operation("attention.intents_reject", "POST", "/api/v1/attention/intents_reject",
+              "Reject the pending intents a needs-you filter selects.",
+              "Reject the pending intents a needs-you filter selects. The filter is {kinds: [intents], "
+              "older_than_days} and expect_count is the number the operator saw: a different count answers conflict "
+              "and rejects nothing. Each intent is rejected through intents.reject, so the 30-day rule that merges the "
+              "same request into a rejected one applies; acknowledged intents are left alone. Operator only.",
+              _object({"filter": _FILTER, "expect_count": _EXPECT, "reason": {"type": "string", "maxLength": 200}},
+                      required=["filter", "expect_count"], closed=True),
+              REJECT_RESULT, risk="write", operator_only=True,
+              level=ActionLevel.INSIDE),  # the intents' own state in Looper's database
 )
 
 
@@ -59,4 +103,15 @@ async def run(server, operation, arguments, principal, headers):
         return await attention.update(arguments["enabled"])
     if not await attention.enabled():
         raise OpError(ErrorCode.CONFLICT, "the needs-you summary is not enabled (system setting attention.enabled)")
-    return _plain(await attention.collect(managers=getattr(server, "_managers", None)))
+    managers = getattr(server, "_managers", None)
+    if operation.operation_id == "attention.ack":
+        return _plain(await attention_acks.acknowledge(
+            keys=arguments.get("keys"), filter=arguments.get("filter"), expect_count=arguments.get("expect_count"),
+            via="web", operator="operator", managers=managers))
+    if operation.operation_id == "attention.undo":
+        return _plain(await attention_acks.undo(keys=arguments.get("keys"), batch_id=arguments.get("batch_id")))
+    if operation.operation_id == "attention.intents_reject":
+        return _plain(await attention_acks.reject_intents(
+            filter=arguments["filter"], expect_count=arguments["expect_count"], reason=arguments.get("reason"),
+            managers=managers))
+    return _plain(await attention.collect(managers=managers))

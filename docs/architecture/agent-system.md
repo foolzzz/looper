@@ -4762,6 +4762,34 @@ Verified with Claude Code 2.1.285 under the isolation flags and
 - no `~/.claude/plugins/data/project-inline/` directory was created for a
   plugin with only skills.
 
+### Manager work directories
+
+Unset, every Manager's main session (and its full-scope sessions) works in the
+server process's current directory, as before. With the ops file's
+`[manager] work_dir = "/absolute/path"` (file only, unset by default) that path
+is a base and each Manager works in `<base>/<Manager id>`, created with mode
+0700 when the server starts or the Manager is built. A Manager then no longer starts inside the
+service's checkout, and no two Managers share a directory whose instruction
+files (`CLAUDE.md`, `AGENTS.md`) Claude Code loads as project memory. Routed
+chat sessions keep their own directories under the runtime root.
+
+The server checks the base at start (`looper/agents/manager_work_dir.py`) and
+refuses to start, naming the key, when it is not absolute or not a directory;
+is inside or holds the service's own tree (checkout, package, environment,
+static files) or the runtime root; is inside or holds `~/.looper` or
+`~/.config/looper`; or has a `.git` or `.venv` of its own. A refused path is
+not created. The same checks decide the default Manager's isolation precondition for the
+optional shell sandbox, now on its own directory.
+
+Because the Manager no longer reads the checkout's development rules from its
+directory, its prompt gains one sentence (contract name `SOURCE_LOCATION`) that
+says its directory is scratch space and gives the absolute path of the Looper
+source and docs to read, never to write. Without the key the prompt is
+unchanged. A session saved in the old directory resumes by its id from the
+new one: Claude Code finds a session by id and keeps writing to its original
+transcript (measured across directories on the installed CLI; this is the CLI's
+behaviour, not a documented promise).
+
 ### Project directories
 
 The ops file's optional `[projects] root = "/absolute/path/to/projects"`
@@ -8861,6 +8889,43 @@ A quiet brief waits for an eligible tick before its catch-up cutoff; otherwise i
 unconsumed digest stays for the next workday. The brief has its own switch and
 still calls `deliver` while the delivery switch is off.
 
+### Needs you: acknowledging items
+
+An acknowledgement ("知道了") is reminder-layer state in `attention_acks` (migration order 2280): one row per
+item key with the item's title, the operator, the channel it came through (`web` or `todo`), a batch id, the filter
+that selected it and a fingerprint of the facts that decide when it shows again. It never stores a source status and
+never changes a source: an intent is built or rejected through `intents.build` / `intents.reject`, a ledger item
+closed through the ledger, a schedule turned off through the schedule update, all as before. Rejecting an intent
+persists a `rejected` state that the recognizer reads for 30 days (`extraction.REJECTED_WITHIN`: the same request is
+merged into the rejected intent instead of raised again); acknowledging persists only its own row, the intent stays
+pending and expires after 24 hours.
+
+`attention.collect()` and `attention.earliest()` read each section, split it into pending and acknowledged items and
+count the pending ones (the source's count less the acknowledged items it read), so the badge, `/todo`, the morning
+brief, the status card and idle checks all follow. A kind with acknowledgements is read up to 500 items before the
+split; a kind without any is read as before. Each section also carries `acknowledged_count` and up to 20
+`acknowledged` items (additive). An acknowledged item shows again as pending by its kind's rule: a schedule for a new
+alert kind at once, and after 24 hours when it failed since; a login for a different failure, or still failing after
+24 hours; an intent when it becomes urgent; a ledger item when it becomes overdue or its due time moves; a single
+delivery when its reason changes; a catch-up gap or message-stream alert when its detail changes or after 24 hours; a
+reminder when its state changes; a vault commit when the commit or reason changes. Gates, confirmations, spend holds,
+failure holds and task Manager reports cannot be acknowledged: `attention.ack` answers `not_ackable` with the
+operation that answers them.
+
+Operations (operator only, level inside): `attention.ack` takes `keys` (1 to 20 item keys) or `filter`
+`{kinds, older_than_days}` with `expect_count`, the number of pending items the operator saw: a different count
+answers conflict and writes nothing; `attention.undo` takes `keys` or a `batch_id`; `attention.intents_reject`
+rejects the pending intents of the same filter shape through `intents.reject`. There is no clear-all: a filter always
+names its kinds. In a chat only the operator's own turn can use `/todo 知道了 <分类>` (a category key or its title in
+the list) and `/todo 撤销` (the newest batch); a group, another sender and an API client are refused as for `/todo`.
+With nothing acknowledged the `/todo` and morning-brief text is unchanged; with acknowledgements one line is added
+at the end (「另有 N 项已确认（在 Needs you 页或用 /todo 撤销 可撤回）」).
+
+An acknowledged schedule's failure messages and alerts go to the dashboard only while the acknowledgement is
+less than 24 hours old and the alert kind is one it already named; a new kind of alert, an undone acknowledgement and
+a lapsed one send as before. Housekeeping notes items their source no longer lists (`missing_since`, cleared if they
+return) and deletes rows undone, or missing, for 30 days; a source that cannot be read is left alone.
+
 ### Morning brief
 
 On a workday (Monday to Friday; a weekday holiday still sends), at
@@ -10299,7 +10364,9 @@ in), `verify_command` (an argv array that lists the dump read on stdin like
 `"daily"` dumps `source_events` once a day into the same backups directory and
 keeps 7 copies; file only), `[operator_notes] root` (an absolute path),
 `[projects] root` (an absolute parent directory for new projects; file only,
-unset by default), and
+unset by default), `[manager] work_dir` (an absolute base directory for the
+Managers' own work directories; file only, unset by default; see
+[Manager work directories](#manager-work-directories)), and
 `[runtimes] pi` and `dsh` (`"runner"` by default, or explicit `"cli"` opt-outs; file only), and
 `[agent_host] keeper` (`"off"` by default, or `"on"`; file only). Nothing is expanded: no
 variable, no `~`, no include. An unknown key, a wrong type or a bad value
