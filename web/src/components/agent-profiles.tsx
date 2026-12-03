@@ -34,7 +34,7 @@ import {
   type SelfCheck,
 } from "@/lib/api";
 import { DshProfilePluginsChecklist } from "@/components/dsh-plugins";
-import { fetchDshPlugins, pluginEntryId, type DshPlugin } from "@/lib/api-dsh-plugins";
+import { fetchDshPlugins, hasCustomPluginConfig, pluginEntryId, type DshPlugin } from "@/lib/api-dsh-plugins";
 import { LOGIN_HELP, PLANNED_RUNTIMES, RUNTIME_TYPES, loginUsable, roleLabel } from "@/lib/runtime-catalog";
 import { AGENT_PROFILE, settingsHref } from "@/lib/settings-pages";
 import { useSettingsTarget } from "@/lib/settings-target";
@@ -152,6 +152,16 @@ function isEngineOptionsRefusal(error: unknown): error is V1Error {
   );
 }
 
+function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size !== setB.size) return false;
+  for (const item of setA) {
+    if (!setB.has(item)) return false;
+  }
+  return true;
+}
+
 // --- The form ---
 
 /**
@@ -196,7 +206,6 @@ export function AgentProfileForm({
   const [selectedPlugins, setSelectedPlugins] = useState<string[]>(
     () => profile?.engine_options?.dsh_plugins.map((item) => item.name) ?? [],
   );
-  const [pluginsTouched, setPluginsTouched] = useState(false);
   const [registeredPlugins, setRegisteredPlugins] = useState<DshPlugin[] | null>(null);
   const [pluginsLoadError, setPluginsLoadError] = useState("");
   const [warnings, setWarnings] = useState<string[]>([]);
@@ -208,6 +217,9 @@ export function AgentProfileForm({
   const runtime = registry.runtimes.find((r) => r.runtime_id === draft.runtime_id);
   const type = runtimeType(registry, runtime);
   const isDsh = type?.type === "dsh";
+  const savedPlugins = profile?.engine_options?.dsh_plugins ?? [];
+  const savedPluginNames = savedPlugins.map((item) => item.name);
+  const unreadableEngineOptions = profile?.engine_options?.unreadable;
   const pluginsLoading = isDsh && registeredPlugins === null && !pluginsLoadError;
 
   useEffect(() => {
@@ -228,7 +240,6 @@ export function AgentProfileForm({
 
   const togglePlugin = (name: string) => {
     setPluginsError("");
-    setPluginsTouched(true);
     setSelectedPlugins((prev) => (prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]));
   };
   const usable = registry.models.filter((m) => m.provider_enabled || m.model_id === profile?.model_id);
@@ -307,33 +318,48 @@ export function AgentProfileForm({
       agent_teams: teams && draft.agent_teams,
       web_search: type?.type === "grok" ? draft.web_search : true,
     };
-    if (isDsh && (pluginsTouched || Boolean(profile?.engine_options?.unreadable) || (!profile && selectedPlugins.length > 0))) {
-      const existingByName = new Map((profile?.engine_options?.dsh_plugins ?? []).map((item) => [item.name, item]));
-      const registeredByName = new Map((registeredPlugins ?? []).map((item) => [item.name, item]));
-      const usedIds = new Set<string>();
-      const entries: ProfileDshPluginInput[] = [];
-      for (const name of selectedPlugins) {
-        const existing = existingByName.get(name);
-        const registered = registeredByName.get(name);
-        const version =
-          (existing && registered?.versions.find((v) => v.fingerprint.startsWith(existing.fingerprint))) ??
-          (registered?.selected ? registered.versions.find((v) => v.fingerprint === registered.selected) : undefined);
-        if (!version) {
-          setPluginsError(`插件 ${name} 没有可用的已登记版本，请取消勾选或在 Agent Runtimes 中选用版本后再保存。`);
+    if (isDsh) {
+      const pluginsChanged = !sameStringSet(selectedPlugins, savedPluginNames);
+      if (pluginsChanged || Boolean(unreadableEngineOptions)) {
+        const existingByName = new Map(savedPlugins.map((item) => [item.name, item]));
+        const customConfigRetained = selectedPlugins.filter((name) => {
+          const existing = existingByName.get(name);
+          return Boolean(existing && hasCustomPluginConfig(existing.config_sha256));
+        });
+        if (customConfigRetained.length > 0) {
+          setPluginsError(
+            `插件 ${customConfigRetained.join("、")} 通过 CLI 配置了非空 config，网页端无法保留其配置；请改用 CLI（loopercli）修改该 Profile 的插件，或恢复原有插件选择。`,
+          );
           return;
         }
-        const entryId = existing?.id && !usedIds.has(existing.id)
-          ? (usedIds.add(existing.id), existing.id)
-          : pluginEntryId(name, usedIds);
-        entries.push({
-          id: entryId,
-          name,
-          version: version.version,
-          fingerprint: version.fingerprint,
-          config: {},
-        });
+        const registeredByName = new Map((registeredPlugins ?? []).map((item) => [item.name, item]));
+        const usedIds = new Set<string>();
+        const entries: ProfileDshPluginInput[] = [];
+        for (const name of selectedPlugins) {
+          const existing = existingByName.get(name);
+          const registered = registeredByName.get(name);
+          const version =
+            (existing && registered?.versions.find((v) => v.fingerprint.startsWith(existing.fingerprint))) ??
+            (registered?.selected ? registered.versions.find((v) => v.fingerprint === registered.selected) : undefined);
+          if (!version) {
+            setPluginsError(`插件 ${name} 没有可用的已登记版本，请取消勾选或在 Agent Runtimes 中选用版本后再保存。`);
+            return;
+          }
+          const entryId = existing?.id && !usedIds.has(existing.id)
+            ? (usedIds.add(existing.id), existing.id)
+            : pluginEntryId(name, usedIds);
+          entries.push({
+            id: entryId,
+            name,
+            version: version.version,
+            fingerprint: version.fingerprint,
+            config: {},
+          });
+        }
+        body.engine_options = { dsh_plugins: entries };
       }
-      body.engine_options = { dsh_plugins: entries };
+    } else if (savedPlugins.length > 0 || Boolean(unreadableEngineOptions)) {
+      body.engine_options = { dsh_plugins: [] };
     }
     let answer: { profile: AgentProfile; warnings: string[] } | null = null;
     const done = await action.run(async () => {
@@ -478,17 +504,44 @@ export function AgentProfileForm({
             plugins={registeredPlugins}
             loading={pluginsLoading}
             loadError={pluginsLoadError}
-            savedPlugins={profile?.engine_options?.dsh_plugins ?? []}
-            unreadable={profile?.engine_options?.unreadable}
+            savedPlugins={savedPlugins}
+            unreadable={unreadableEngineOptions}
             selectedNames={selectedPlugins}
             error={pluginsError}
             onToggle={togglePlugin}
           />
-        ) : pluginsError ? (
-          <p id={`${id}-plugins-error`} role="alert" className="break-words text-xs text-destructive sm:col-span-2">
-            {pluginsError}
-          </p>
-        ) : null}
+        ) : (
+          <>
+            {savedPlugins.length > 0 && (
+              <div
+                role="status"
+                className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning sm:col-span-2"
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <p className="break-words">
+                  非 DSH 运行时不支持 DSH 插件；保存切换运行时将清除已绑定的插件：
+                  <span className="font-mono">{savedPlugins.map((item) => item.name).join("、")}</span>。
+                </p>
+              </div>
+            )}
+            {unreadableEngineOptions && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-xs text-destructive sm:col-span-2"
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <p className="break-words">
+                  {unreadableEngineOptions}（保存此 Profile 将清除无法读取的 engine_options。）
+                </p>
+              </div>
+            )}
+            {pluginsError && (
+              <p id={`${id}-plugins-error`} role="alert" className="break-words text-xs text-destructive sm:col-span-2">
+                {pluginsError}
+              </p>
+            )}
+          </>
+        )}
         <div className="space-y-1 sm:col-span-2">
           <label htmlFor={`${id}-custom-prompt`} className={LABEL}>Custom prompt</label>
           <textarea

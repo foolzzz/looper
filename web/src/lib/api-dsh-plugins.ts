@@ -37,6 +37,16 @@ export const DSH_PLUGIN_CONFIRM_CLI = "loopercli confirm <confirmation_id> --ope
 
 export const SHORT_FINGERPRINT_LEN = 12;
 
+/** Short and full SHA-256 of the empty plugin config `{}` (matches `dsh_plugins.config_digest({})`). */
+export const EMPTY_PLUGIN_CONFIG_SHA256 = "44136fa355b3";
+const EMPTY_PLUGIN_CONFIG_SHA256_FULL =
+  "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+
+/** True when a saved plugin carries a non-empty (or unknown) CLI-configured config that the dashboard cannot preserve. */
+export function hasCustomPluginConfig(configSha256?: string | null): boolean {
+  return configSha256 !== EMPTY_PLUGIN_CONFIG_SHA256 && configSha256 !== EMPTY_PLUGIN_CONFIG_SHA256_FULL;
+}
+
 /** Reserved launch-patch ids (matches `looper/agents/engine_options.py::RESERVED_IDS`). */
 const RESERVED_IDS = new Set([
   "agent-default-model",

@@ -6,6 +6,8 @@ import { AgentProfileForm, AgentProfilesSection } from "@/components/agent-profi
 import {
   DSH_PLUGIN_KEY_WARNING,
   DSH_PLUGIN_SANDBOX_WARNING,
+  EMPTY_PLUGIN_CONFIG_SHA256,
+  hasCustomPluginConfig,
   pluginEntryId,
   type DshPlugin,
 } from "@/lib/api-dsh-plugins";
@@ -140,6 +142,7 @@ describe("DSH plugins on Agent Profile editor", () => {
   let availablePlugins: DshPlugin[];
   let requests: { url: string; body: Record<string, unknown> }[];
   let saveError: { status: number; code: string; message: string; field?: string; details?: Record<string, unknown> } | null;
+  let pluginsListError: { status: number; code: string; message: string } | null;
 
   beforeEach(() => {
     resetSessionGuard();
@@ -147,6 +150,7 @@ describe("DSH plugins on Agent Profile editor", () => {
     availablePlugins = structuredClone(PLUGINS);
     requests = [];
     saveError = null;
+    pluginsListError = null;
 
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -156,6 +160,12 @@ describe("DSH plugins on Agent Profile editor", () => {
       if (url === "/api/v1/system/status") return Response.json({ status: "ok", result: { checks: [] } });
       if (url === "/api/v1/registry/view") return Response.json({ status: "ok", result: registry });
       if (url === "/api/v1/dsh_plugins/list") {
+        if (pluginsListError) {
+          return Response.json(
+            { status: "error", error: { code: pluginsListError.code, message: pluginsListError.message } },
+            { status: pluginsListError.status },
+          );
+        }
         return Response.json({ status: "ok", result: { plugins: structuredClone(availablePlugins), builtin_allowlist: [] } });
       }
       if (url === "/api/v1/profiles/create" || url === "/api/v1/profiles/update") {
@@ -412,5 +422,233 @@ describe("DSH plugins on Agent Profile editor", () => {
     expect(pluginEntryId("@synthetic/ro", used)).toBe("synthetic-ro-2");
     expect(pluginEntryId("looper-dsh-guard", used)).toBe("p-looper-dsh-guard");
     expect(pluginEntryId("approval", used)).toBe("p-approval");
+  });
+
+  it("recognizes empty vs non-empty plugin config digests fail-closed", () => {
+    expect(hasCustomPluginConfig(EMPTY_PLUGIN_CONFIG_SHA256)).toBe(false);
+    expect(hasCustomPluginConfig("44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a")).toBe(false);
+    expect(hasCustomPluginConfig("abc123456789")).toBe(true);
+    expect(hasCustomPluginConfig("")).toBe(true);
+    expect(hasCustomPluginConfig(undefined)).toBe(true);
+    expect(hasCustomPluginConfig(null)).toBe(true);
+  });
+
+  it("refuses inline and points to CLI when adding a plugin would overwrite a retained plugin's non-empty CLI config", async () => {
+    const withCustomConfig: AgentProfile = {
+      ...DSH_PROFILE,
+      engine_options: {
+        dsh_plugins: [{
+          id: "alpha",
+          name: "@synthetic/alpha",
+          version: "1.2.0",
+          fingerprint: FP_ALPHA.slice(0, 12),
+          config_sha256: "abc123456789",
+        }],
+      },
+    };
+    await show(withCustomConfig);
+    await act(async () => { checkbox("@synthetic/beta").click(); });
+    await submit();
+
+    expect(requests.some((r) => r.url === "/api/v1/profiles/update")).toBe(false);
+    const section = container.querySelector('[data-testid="dsh-plugins-editor"]')!;
+    const alert = section.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("@synthetic/alpha");
+    expect(alert?.textContent).toContain("CLI");
+  });
+
+  it("refuses inline when removing another plugin would overwrite a retained plugin's non-empty CLI config", async () => {
+    const withTwo: AgentProfile = {
+      ...DSH_PROFILE,
+      engine_options: {
+        dsh_plugins: [
+          {
+            id: "alpha",
+            name: "@synthetic/alpha",
+            version: "1.2.0",
+            fingerprint: FP_ALPHA.slice(0, 12),
+            config_sha256: "abc123456789",
+          },
+          {
+            id: "beta",
+            name: "@synthetic/beta",
+            version: "2.0.1",
+            fingerprint: FP_BETA.slice(0, 12),
+            config_sha256: "44136fa355b3",
+          },
+        ],
+      },
+    };
+    await show(withTwo);
+    await act(async () => { checkbox("@synthetic/beta").click(); });
+    await submit();
+
+    expect(requests.some((r) => r.url === "/api/v1/profiles/update")).toBe(false);
+    const section = container.querySelector('[data-testid="dsh-plugins-editor"]')!;
+    const alert = section.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("@synthetic/alpha");
+    expect(alert?.textContent).toContain("CLI");
+  });
+
+  it("omits engine_options when unticking and re-ticking returns to the initial plugin set (preserves non-empty CLI config)", async () => {
+    const withCustomConfig: AgentProfile = {
+      ...DSH_PROFILE,
+      engine_options: {
+        dsh_plugins: [{
+          id: "alpha",
+          name: "@synthetic/alpha",
+          version: "1.2.0",
+          fingerprint: FP_ALPHA.slice(0, 12),
+          config_sha256: "abc123456789",
+        }],
+      },
+    };
+    await show(withCustomConfig);
+    await act(async () => { checkbox("@synthetic/alpha").click(); });
+    await act(async () => { checkbox("@synthetic/alpha").click(); });
+    await submit();
+
+    const updateCall = requests.find((r) => r.url === "/api/v1/profiles/update")!;
+    expect(updateCall).toBeTruthy();
+    expect(updateCall.body.fields).not.toHaveProperty("engine_options");
+  });
+
+  it("allows explicitly removing a plugin that has a non-empty CLI config", async () => {
+    const withCustomConfig: AgentProfile = {
+      ...DSH_PROFILE,
+      engine_options: {
+        dsh_plugins: [{
+          id: "alpha",
+          name: "@synthetic/alpha",
+          version: "1.2.0",
+          fingerprint: FP_ALPHA.slice(0, 12),
+          config_sha256: "abc123456789",
+        }],
+      },
+    };
+    await show(withCustomConfig);
+    await act(async () => { checkbox("@synthetic/alpha").click(); });
+    await submit();
+
+    const updateCall = requests.find((r) => r.url === "/api/v1/profiles/update")!;
+    expect(updateCall).toBeTruthy();
+    expect((updateCall.body.fields as Record<string, unknown>).engine_options).toEqual({ dsh_plugins: [] });
+  });
+
+  it("sends empty dsh_plugins when unticking all plugins and switching from DSH to a non-DSH runtime", async () => {
+    const withAlpha: AgentProfile = {
+      ...DSH_PROFILE,
+      engine_options: {
+        dsh_plugins: [{
+          id: "alpha",
+          name: "@synthetic/alpha",
+          version: "1.2.0",
+          fingerprint: FP_ALPHA.slice(0, 12),
+          config_sha256: "44136fa355b3",
+        }],
+      },
+    };
+    await show(withAlpha);
+    await act(async () => { checkbox("@synthetic/alpha").click(); });
+    const runtimeLabel = [...container.querySelectorAll("label")].find((item) => item.textContent === "Runtime")!;
+    const runtimeSelect = document.getElementById(runtimeLabel.htmlFor) as HTMLSelectElement;
+    await act(async () => {
+      runtimeSelect.value = "rt-claude-code";
+      runtimeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await submit();
+
+    const updateCall = requests.find((r) => r.url === "/api/v1/profiles/update")!;
+    expect(updateCall).toBeTruthy();
+    expect((updateCall.body.fields as Record<string, unknown>).engine_options).toEqual({ dsh_plugins: [] });
+  });
+
+  it("warns inline and clears dsh_plugins when switching a DSH Profile with plugins directly to a non-DSH runtime", async () => {
+    const withAlpha: AgentProfile = {
+      ...DSH_PROFILE,
+      engine_options: {
+        dsh_plugins: [{
+          id: "alpha",
+          name: "@synthetic/alpha",
+          version: "1.2.0",
+          fingerprint: FP_ALPHA.slice(0, 12),
+          config_sha256: "44136fa355b3",
+        }],
+      },
+    };
+    await show(withAlpha);
+    const runtimeLabel = [...container.querySelectorAll("label")].find((item) => item.textContent === "Runtime")!;
+    const runtimeSelect = document.getElementById(runtimeLabel.htmlFor) as HTMLSelectElement;
+    await act(async () => {
+      runtimeSelect.value = "rt-claude-code";
+      runtimeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    expect(container.textContent).toContain("@synthetic/alpha");
+    await submit();
+
+    const updateCall = requests.find((r) => r.url === "/api/v1/profiles/update")!;
+    expect(updateCall).toBeTruthy();
+    expect((updateCall.body.fields as Record<string, unknown>).engine_options).toEqual({ dsh_plugins: [] });
+  });
+
+  it("shows unreadable engine_options inline on a non-DSH Profile and clears them on save", async () => {
+    const damagedClaude: AgentProfile = {
+      ...DSH_PROFILE,
+      runtime_id: "rt-claude-code",
+      runtime_type: "claude-code",
+      runtime_name: "Claude Code",
+      agent_teams: true,
+      engine_options: { dsh_plugins: [], unreadable: "the stored engine options are not valid JSON" },
+    };
+    await show(damagedClaude);
+    const alerts = [...container.querySelectorAll('[role="alert"]')];
+    expect(alerts.some((el) => el.textContent?.includes("the stored engine options are not valid JSON"))).toBe(true);
+    await submit();
+
+    const updateCall = requests.find((r) => r.url === "/api/v1/profiles/update")!;
+    expect(updateCall).toBeTruthy();
+    expect((updateCall.body.fields as Record<string, unknown>).engine_options).toEqual({ dsh_plugins: [] });
+  });
+
+  it("routes typed refusals by details.reason even when field is omitted", async () => {
+    saveError = {
+      status: 400,
+      code: "invalid",
+      details: { reason: "room" },
+      message: "Agent Profile cannot load plugins while agent room is on",
+    };
+    await show(DSH_PROFILE);
+    await act(async () => { checkbox("@synthetic/alpha").click(); });
+    await submit();
+
+    const section = container.querySelector('[data-testid="dsh-plugins-editor"]')!;
+    expect(section.querySelector('[role="alert"]')?.textContent).toContain(
+      "Agent Profile cannot load plugins while agent room is on",
+    );
+  });
+
+  it("keeps non-engine_options errors (e.g. 409 duplicate name) out of the plugin checklist alert", async () => {
+    saveError = {
+      status: 409,
+      code: "conflict",
+      message: "an Agent Profile named 'dsh-worker' already exists",
+    };
+    await show(DSH_PROFILE);
+    await act(async () => { checkbox("@synthetic/alpha").click(); });
+    await submit();
+
+    const section = container.querySelector('[data-testid="dsh-plugins-editor"]')!;
+    expect(section.querySelector('[role="alert"]')).toBeNull();
+    const formAlerts = [...container.querySelectorAll('[role="alert"]')];
+    expect(formAlerts.some((el) => el.textContent?.includes("already exists"))).toBe(true);
+  });
+
+  it("shows an inline alert in the checklist when dsh_plugins.list fails", async () => {
+    pluginsListError = { status: 503, code: "unavailable", message: "plugin registry unreadable" };
+    await show(DSH_PROFILE);
+
+    const section = container.querySelector('[data-testid="dsh-plugins-editor"]')!;
+    expect(section.querySelector('[role="alert"]')?.textContent).toContain("plugin registry unreadable");
   });
 });

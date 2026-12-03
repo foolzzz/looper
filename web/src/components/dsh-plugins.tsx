@@ -12,6 +12,7 @@ import {
   DSH_PLUGIN_SANDBOX_WARNING,
   fetchDshPlugins,
   fetchDshPluginsSwitch,
+  hasCustomPluginConfig,
   isPendingConfirmation,
   selectDshPluginVersion,
   shortFingerprint,
@@ -42,9 +43,18 @@ export function DshPluginsSection() {
   const [switchBusy, setSwitchBusy] = useState(false);
   const [pendingSwitch, setPendingSwitch] = useState<{ target: boolean; pending: V1PendingConfirmation } | null>(null);
 
-  const [busyPlugin, setBusyPlugin] = useState<string | null>(null);
+  const [busyPlugins, setBusyPlugins] = useState<Record<string, boolean>>({});
   const [pluginErrors, setPluginErrors] = useState<Record<string, string>>({});
   const [pendingUnregister, setPendingUnregister] = useState<{ name: string; pending: V1PendingConfirmation } | null>(null);
+  const setPluginBusy = (name: string, busy: boolean) => {
+    setBusyPlugins((prev) => {
+      if (busy) return { ...prev, [name]: true };
+      const next = { ...prev };
+      delete next[name];
+      return next;
+    });
+  };
+  const anyPluginBusy = Object.keys(busyPlugins).length > 0;
 
   const fetchAll = useCallback(async (signal?: AbortSignal) => {
     const [listResult, switchResult] = await Promise.allSettled([
@@ -94,7 +104,7 @@ export function DshPluginsSection() {
   };
 
   const handleSelect = async (name: string, fingerprint: string) => {
-    setBusyPlugin(name);
+    setPluginBusy(name, true);
     setPluginError(name, "");
     try {
       const updated = await selectDshPluginVersion(name, fingerprint);
@@ -104,12 +114,12 @@ export function DshPluginsSection() {
     } catch (err) {
       setPluginError(name, errorText(err));
     } finally {
-      setBusyPlugin(null);
+      setPluginBusy(name, false);
     }
   };
 
   const handleUnregister = async (name: string) => {
-    setBusyPlugin(name);
+    setPluginBusy(name, true);
     setPluginError(name, "");
     try {
       const answer = await unregisterDshPlugin(name);
@@ -121,14 +131,14 @@ export function DshPluginsSection() {
     } catch (err) {
       setPluginError(name, errorText(err));
     } finally {
-      setBusyPlugin(null);
+      setPluginBusy(name, false);
     }
   };
 
   const confirmUnregister = async () => {
     if (!pendingUnregister) return;
     const { name, pending } = pendingUnregister;
-    setBusyPlugin(name);
+    setPluginBusy(name, true);
     setPluginError(name, "");
     try {
       const answer = await unregisterDshPlugin(name, pending);
@@ -142,11 +152,12 @@ export function DshPluginsSection() {
       setPendingUnregister(null);
       setPluginError(name, errorText(err));
     } finally {
-      setBusyPlugin(null);
+      setPluginBusy(name, false);
     }
   };
 
   const handleSwitchToggle = async (nextEnabled: boolean) => {
+    if (switchBusy || pendingSwitch !== null) return;
     setSwitchBusy(true);
     setSwitchError("");
     try {
@@ -196,7 +207,7 @@ export function DshPluginsSection() {
               size="sm"
               variant="outline"
               onClick={() => void load()}
-              disabled={loading || busyPlugin !== null || switchBusy}
+              disabled={loading || anyPluginBusy || switchBusy}
               aria-label="刷新 DSH 插件列表"
               className="pointer-coarse:min-h-11"
             >
@@ -231,7 +242,7 @@ export function DshPluginsSection() {
                 <Switch
                   label="启用 Agent Profile 的 DSH 插件"
                   checked={switchEnabled}
-                  disabled={switchBusy || loading}
+                  disabled={switchBusy || loading || pendingSwitch !== null}
                   onChange={(next) => void handleSwitchToggle(next)}
                 />
               )}
@@ -274,7 +285,7 @@ export function DshPluginsSection() {
               <ul className="space-y-3" aria-label="已登记的 DSH 插件">
                 {(plugins ?? []).map((plugin) => {
                   const active = selectedVersionOf(plugin);
-                  const isBusy = busyPlugin === plugin.name;
+                  const isBusy = Boolean(busyPlugins[plugin.name]) || pendingUnregister?.name === plugin.name;
                   const error = pluginErrors[plugin.name];
                   return (
                     <li key={plugin.name} className="min-w-0 space-y-3 rounded-lg border border-border bg-card p-4">
@@ -380,34 +391,37 @@ export function DshPluginsSection() {
           </>
         )}
 
-        {pendingUnregister && (
-          <ConfirmDialog
-            title={`卸载插件 ${pendingUnregister.name}`}
-            onClose={() => { if (busyPlugin === null) setPendingUnregister(null); }}
-          >
-            <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">
-              {pendingUnregister.pending.impact}
-            </p>
-            <div className="flex flex-wrap justify-end gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                disabled={busyPlugin !== null}
-                onClick={() => setPendingUnregister(null)}
-              >
-                取消
-              </Button>
-              <Button
-                type="button"
-                variant="destructive"
-                disabled={busyPlugin !== null}
-                onClick={() => void confirmUnregister()}
-              >
-                {busyPlugin !== null ? "卸载中…" : "确认卸载"}
-              </Button>
-            </div>
-          </ConfirmDialog>
-        )}
+        {pendingUnregister && (() => {
+          const unregisterBusy = Boolean(busyPlugins[pendingUnregister.name]);
+          return (
+            <ConfirmDialog
+              title={`卸载插件 ${pendingUnregister.name}`}
+              onClose={() => { if (!unregisterBusy) setPendingUnregister(null); }}
+            >
+              <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">
+                {pendingUnregister.pending.impact}
+              </p>
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={unregisterBusy}
+                  onClick={() => setPendingUnregister(null)}
+                >
+                  取消
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  disabled={unregisterBusy}
+                  onClick={() => void confirmUnregister()}
+                >
+                  {unregisterBusy ? "卸载中…" : "确认卸载"}
+                </Button>
+              </div>
+            </ConfirmDialog>
+          );
+        })()}
 
         {pendingSwitch && (
           <ConfirmDialog
@@ -564,6 +578,11 @@ export function DshProfilePluginsChecklist({
                         未选用版本 — 请先在 Agent Runtimes 中选用版本
                       </span>
                     )}
+                    {saved && hasCustomPluginConfig(saved.config_sha256) && (
+                      <span className="block text-[11px] text-warning">
+                        含 CLI 自定义 config（修改其他插件请改用 CLI 以保留配置）
+                      </span>
+                    )}
                   </span>
                 </label>
               </li>
@@ -590,6 +609,11 @@ export function DshProfilePluginsChecklist({
                     <span className="block text-[11px] text-warning">
                       未在本地注册表中找到此插件（取消勾选后可移除）
                     </span>
+                    {hasCustomPluginConfig(saved.config_sha256) && (
+                      <span className="block text-[11px] text-warning">
+                        含 CLI 自定义 config（修改其他插件请改用 CLI 以保留配置）
+                      </span>
+                    )}
                   </span>
                 </label>
               </li>

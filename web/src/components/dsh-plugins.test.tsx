@@ -54,6 +54,9 @@ describe("DSH Plugins section on Agent Runtimes", () => {
   let confirmUnregisterRefusal: { status: number; message: string; reason?: string } | null;
   let selectError: string | null;
   let listError: { status: number; code: string; message: string } | null;
+  let switchUpdateError: { status: number; code: string; message: string } | null;
+  let switchConfirmError: { status: number; code: string; message: string } | null;
+  let selectResolvers: Record<string, () => void>;
   let pendingSessions: Record<string, { action: string; payload: Record<string, unknown>; session: string | null }>;
 
   beforeEach(() => {
@@ -65,6 +68,9 @@ describe("DSH Plugins section on Agent Runtimes", () => {
     confirmUnregisterRefusal = null;
     selectError = null;
     listError = null;
+    switchUpdateError = null;
+    switchConfirmError = null;
+    selectResolvers = {};
     pendingSessions = {};
 
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -81,6 +87,12 @@ describe("DSH Plugins section on Agent Runtimes", () => {
         return Response.json({ status: "ok", result: { enabled: switchEnabled } });
       }
       if (url === "/api/v1/dsh_plugins/switch_update") {
+        if (switchUpdateError) {
+          return Response.json(
+            { status: "error", error: { code: switchUpdateError.code, message: switchUpdateError.message } },
+            { status: switchUpdateError.status },
+          );
+        }
         const id = "confirm-switch-1";
         pendingSessions[id] = { action: "switch", payload: body, session };
         return Response.json({
@@ -103,6 +115,11 @@ describe("DSH Plugins section on Agent Runtimes", () => {
         });
       }
       if (url === "/api/v1/dsh_plugins/select") {
+        if (body.name in selectResolvers) {
+          await new Promise<void>((resolve) => {
+            selectResolvers[String(body.name)] = resolve;
+          });
+        }
         if (selectError) {
           return Response.json(
             { status: "error", error: { code: "not_found", message: selectError, details: { reason: "not_found" } } },
@@ -144,6 +161,12 @@ describe("DSH Plugins section on Agent Runtimes", () => {
         }
         delete pendingSessions[body.confirmation_id];
         if (pending.action === "switch") {
+          if (switchConfirmError) {
+            return Response.json(
+              { status: "error", error: { code: switchConfirmError.code, message: switchConfirmError.message } },
+              { status: switchConfirmError.status },
+            );
+          }
           switchEnabled = Boolean(pending.payload.enabled);
           return Response.json({ status: "ok", result: { enabled: switchEnabled } });
         }
@@ -313,5 +336,119 @@ describe("DSH Plugins section on Agent Runtimes", () => {
     listError = { status: 403, code: "forbidden", message: "operator identity is required" };
     await renderSection();
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("仅操作者");
+  });
+
+  it("disables the switch while confirmation is open and leaves it unchanged on Cancel or Escape without calling confirm", async () => {
+    await renderSection();
+    const toggle = container.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(toggle.disabled).toBe(false);
+
+    // Open confirmation dialog and cancel via button
+    await act(async () => toggle.click());
+    expect(container.querySelector('[role="dialog"]')).toBeTruthy();
+    expect(toggle.disabled).toBe(true);
+    const cancelBtn = [...container.querySelector('[role="dialog"]')!.querySelectorAll("button")]
+      .find((b) => b.textContent === "取消")!;
+    await act(async () => cancelBtn.click());
+
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(toggle.disabled).toBe(false);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(calls.some((c) => c.url === "/api/v1/confirm")).toBe(false);
+
+    // Open confirmation dialog and cancel via Escape
+    await act(async () => toggle.click());
+    expect(container.querySelector('[role="dialog"]')).toBeTruthy();
+    expect(toggle.disabled).toBe(true);
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(toggle.disabled).toBe(false);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(calls.some((c) => c.url === "/api/v1/confirm")).toBe(false);
+  });
+
+  it("shows an inline alert when switch_update fails and leaves the switch unchanged", async () => {
+    switchUpdateError = { status: 500, code: "unavailable", message: "switch store unavailable" };
+    await renderSection();
+    const toggle = container.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    await act(async () => toggle.click());
+
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("switch store unavailable");
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("shows an inline alert when confirming the switch fails and leaves the switch unchanged", async () => {
+    switchConfirmError = { status: 404, code: "not_found", message: "confirmation expired" };
+    await renderSection();
+    const toggle = container.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    await act(async () => toggle.click());
+    const confirmBtn = [...container.querySelector('[role="dialog"]')!.querySelectorAll("button")]
+      .find((b) => b.textContent === "确认更改")!;
+    await act(async () => confirmBtn.click());
+
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("confirmation expired");
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("tracks busy state per plugin so finishing one plugin action does not unlock another in-flight plugin", async () => {
+    const FP_OTHER_V1 = "d".repeat(64);
+    plugins = [
+      samplePlugin(),
+      samplePlugin({
+        name: "@synthetic/other",
+        selected: FP_OTHER,
+        versions: [
+          {
+            fingerprint: FP_OTHER_V1,
+            version: "0.9.0",
+            tools: ["other_old"],
+            config_keys: [],
+            engines_dsh: "^0.2.2-rc.5",
+            files: 2,
+            registered_at: 1700000000,
+          },
+          {
+            fingerprint: FP_OTHER,
+            version: "1.0.0",
+            tools: ["other_new"],
+            config_keys: [],
+            engines_dsh: "^0.2.2-rc.5",
+            files: 2,
+            registered_at: 1700001000,
+          },
+        ],
+      }),
+    ];
+    selectResolvers = { "@synthetic/ro": () => {}, "@synthetic/other": () => {} };
+    await renderSection();
+
+    const roCard = [...container.querySelectorAll('ul[aria-label="已登记的 DSH 插件"] > li')]
+      .find((li) => li.textContent?.includes("@synthetic/ro"))!;
+    const otherCard = [...container.querySelectorAll('ul[aria-label="已登记的 DSH 插件"] > li')]
+      .find((li) => li.textContent?.includes("@synthetic/other"))!;
+    const roSelectBtn = [...roCard.querySelectorAll("button")].find((b) => b.textContent?.includes("选用此版本"))!;
+    const otherSelectBtn = [...otherCard.querySelectorAll("button")].find((b) => b.textContent?.includes("选用此版本"))!;
+    const roUnregBtn = roCard.querySelector<HTMLButtonElement>('button[aria-label="卸载 @synthetic/ro"]')!;
+    const otherUnregBtn = otherCard.querySelector<HTMLButtonElement>('button[aria-label="卸载 @synthetic/other"]')!;
+
+    await act(async () => { roSelectBtn.click(); });
+    await act(async () => { otherSelectBtn.click(); });
+
+    expect(roUnregBtn.disabled).toBe(true);
+    expect(otherUnregBtn.disabled).toBe(true);
+
+    // Finish @synthetic/other first: @synthetic/ro must remain disabled while still in flight
+    await act(async () => { selectResolvers["@synthetic/other"](); });
+    expect(otherUnregBtn.disabled).toBe(false);
+    expect(roUnregBtn.disabled).toBe(true);
+
+    await act(async () => { selectResolvers["@synthetic/ro"](); });
+    expect(roUnregBtn.disabled).toBe(false);
   });
 });
