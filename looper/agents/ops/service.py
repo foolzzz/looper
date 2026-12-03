@@ -480,6 +480,8 @@ class ManagerOps:
 
             return [tool.listing() for tool in SESSION_TOOLS if tool.name in policy.tools]
         tools = list((await self.current_scope()).tools.values())
+        if denied := session_visibility.denied_tools(key, manager_id=self._scope.manager_id):
+            tools = [tool for tool in tools if tool.name not in denied]
         if policy is not None:  # an API client's session: the Manager's tools its allowlist names, nothing else
             tools = [tool for tool in tools if tool.name in policy.tools]
         if any(_audience(tool) is Audience.OPERATOR for tool in tools) and not (
@@ -589,6 +591,8 @@ class ManagerOps:
                     return await self._out_of_scope(name, raw, bound or self._session_turns.get(key), key)
             return await self._call_session(name, raw, binding=binding, call_id=call_id, session_key=key,
                                             policy=policy)
+        if name in session_visibility.denied_tools(key, manager_id=self._scope.manager_id):
+            return await self._out_of_scope(name, raw, bound or self._session_turns.get(key), key)
         tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
         if tool is None:
             from .planner import TOOLS as PLANNER_TOOLS
@@ -649,7 +653,7 @@ class ManagerOps:
                 return blocked
             outside = (await self._outside_content(turn)
                        if risk is not Risk.READ and tool.name in PROMPT_TEXT_TOOLS else ())
-            call = Call(arguments, turn, self._platform, scope=scope, outside=outside)
+            call = Call(arguments, turn, self._platform, scope=scope, outside=outside, mark_task=self._mark_task)
             impact = await receipts.escalate(tool, call, watch)
             _check_answering(turn)  # stopped while escalate read: nothing runs and the user is asked nothing
             if impact is not None:
@@ -737,7 +741,7 @@ class ManagerOps:
                 if await self._outbound_check(tool, arguments, turn, risk):
                     raise OpError(ErrorCode.BLOCKED, session_tools.SESSION_ERRORS[ErrorCode.BLOCKED])
             call = Call(arguments, turn, self._platform, scope=self._scope,
-                        confirmation={"session_key": session_key})
+                        confirmation={"session_key": session_key}, mark_task=self._mark_task)
             if tool.escalate is not None and await tool.escalate(call) is not None:
                 risk = Risk.HIGH
                 raise OpError(ErrorCode.FORBIDDEN, session_tools.HIGH_REFUSAL)
@@ -813,7 +817,8 @@ class ManagerOps:
                 raise OpError(ErrorCode.FORBIDDEN, "the operation was not run: this Manager may no longer do "
                                                    "it") from None
             result = _plain(await self._run_tool(tool, Call(pending.arguments, turn, self._platform, scope=scope,
-                                                          confirmation=pending.confirmation), watch))
+                                                          confirmation=pending.confirmation,
+                                                          mark_task=self._mark_task), watch))
         except Exception as exc:
             if isinstance(exc, OpError):
                 error = exc

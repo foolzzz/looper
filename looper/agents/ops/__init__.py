@@ -224,6 +224,9 @@ class Call:
     # The marks of outside content the turn holds (``ManagerOps._outside_content``), set for the tools that write
     # prompt texts (``prompt_fields``); empty for none.
     outside: tuple[str, ...] = ()
+    # Marks a task as having taken leads (``ManagerOps._mark_task``); a task started as it is created needs the mark
+    # written before the start. None where there is nothing to mark (a Planner's tool, a test).
+    mark_task: Callable[[str | None], Awaitable[None]] | None = None
 
     def __post_init__(self) -> None:
         if self.scope is None:

@@ -58,6 +58,8 @@ from urllib.parse import parse_qsl, urlsplit
 
 from . import runtimes
 from .model_names import parse_model_name
+from . import engine_options
+from .engine_options import NONE as NO_ENGINE_OPTIONS, EngineOptions, PluginRefusal
 from .runtimes import (ApiFamily, ApiProtocol, AuthKind, Capability, Launcher, ModelPath, RuntimeUnsupported,
                        VendorType, model_path)
 
@@ -79,9 +81,10 @@ SECRET_MASK = "***"
 class RegistryError(ValueError):
     """A request the registry refuses (answered with 400)."""
 
-    def __init__(self, message: str, *, field: str | None = None) -> None:
+    def __init__(self, message: str, *, field: str | None = None, code: str | None = None) -> None:
         super().__init__(message)
         self.field = field
+        self.code = code  # a typed refusal's reason (``engine_options.PluginRefusal``), else None
 
 
 class RegistryNotFound(LookupError):
@@ -169,6 +172,7 @@ class LegacyAgentProfile:
     effort: str | None = None  # its default effort
     agent_teams: bool = False  # Claude Code's agent teams in its runs (runtimes.claude_code)
     custom_prompt: str = ""
+    engine_options: EngineOptions = field(default=NO_ENGINE_OPTIONS, kw_only=True)  # a built-in has none
 
     def record(self) -> dict[str, Any]:
         """Its entry in a run's record: what it is made of, by id and name."""
@@ -430,6 +434,7 @@ class AgentProfile:
     custom_prompt: str = ""
     fallback_profile_id: str | None = None
     web_search: bool = field(default=True, kw_only=True)
+    engine_options: EngineOptions = field(default=NO_ENGINE_OPTIONS, kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", entry_name(self.name, "Agent Profile"))
@@ -457,7 +462,9 @@ class AgentProfile:
                               Launcher(row.get("runtime_launcher") or "native"), row.get("runtime_version"))
         return cls(row["id"], row["name"], runtime, row.get("model_id"), row.get("effort"),
                    row.get("agent_teams", False), row.get("custom_prompt", ""), row.get("fallback_profile_id"),
-                   web_search=row.get("web_search", True))
+                   web_search=row.get("web_search", True),
+                   # A row without the field (an old one) has no options; a damaged one reads as unreadable.
+                   engine_options=EngineOptions.stored(row.get("engine_options")))
 
     def record(self) -> dict[str, Any]:
         return {"id": self.id, "name": self.name, "model_id": self.model_id, "custom_prompt": self.custom_prompt,
@@ -484,7 +491,7 @@ class ResolvedAgentProfile(AgentProfile):
         resolved = ResolvedModel(model, provider_spec(row["provider"]), Endpoint.from_entry(row["endpoint"]))
         return cls(profile.id, profile.name, profile.runtime, profile.model_id, profile.effort,
                    profile.agent_teams, profile.custom_prompt, profile.fallback_profile_id,
-                   web_search=profile.web_search, resolved_model=resolved)
+                   web_search=profile.web_search, engine_options=profile.engine_options, resolved_model=resolved)
 
     @property
     def model(self) -> str:
@@ -837,10 +844,33 @@ def _custom_prompt(raw: Any) -> str:
     return text
 
 
+def _plugin_refusal(exc: PluginRefusal) -> RegistryError:
+    return RegistryError(str(exc), field="engine_options", code=exc.code)
+
+
+def check_engine_options(profile: AgentProfile | LegacyAgentProfile) -> None:
+    """Refuse engine options the profile's runtime does not take (DSH plugins on any other runtime)."""
+    options = getattr(profile, "engine_options", NO_ENGINE_OPTIONS)
+    try:
+        engine_options.check_runtime(options, profile.runtime.type, profile.runtime.name)
+    except PluginRefusal as exc:
+        raise _plugin_refusal(exc) from None
+
+
 def check_roles(profile: AgentProfile | LegacyAgentProfile, roles: Iterable[str]) -> None:
-    """Refuse ``profile`` for a role its runtime lacks capabilities for or explicitly excludes."""
+    """Refuse ``profile`` for a role its runtime lacks capabilities for or explicitly excludes, and, for a profile
+    that loads DSH plugins, any role but the Worker (the explorer's launch drops the plugins instead)."""
     adapter = runtimes.ADAPTERS.get(profile.runtime.type)
+    options = getattr(profile, "engine_options", NO_ENGINE_OPTIONS)
+    roles = list(roles)
+    if options.unreadable is not None and roles:
+        raise RegistryError(f"Agent Profile {profile.name!r} cannot run: {options.unreadable}; save its engine "
+                            "options again", field="engine_options", code="unreadable")
     for role in roles:
+        try:
+            engine_options.check_role(options, profile.name, role)
+        except PluginRefusal as exc:
+            raise _plugin_refusal(exc) from None
         # The task Manager is selected separately, never part of shared defaults or role discovery.
         needs = runtimes.ROLE_CAPABILITIES["manager" if role == "task_manager" else role]
         missing = needs - profile.runtime.capabilities
@@ -880,9 +910,28 @@ async def check_selection(profile_id: str, roles: Iterable[str], *, pool: Any = 
     return profile
 
 
-async def _selected_roles(profile_id: str, conn: Any = None) -> list[str]:
-    """Every role ``profile_id`` is selected for, by a layer or a task."""
-    from ..db import agent_sessions, agent_setting_layers, managers as db_managers
+async def check_plugin_room(profile_id: str | None, room_on: bool, *, pool: Any = None) -> None:
+    """Refuse ``profile_id`` as the Worker of a scope whose agent room is on when it loads DSH plugins: the sdk entry
+    they run on has no room (``RegistryError``, code ``room``). Nothing is refused when the room is off or the
+    profile has no plugins."""
+    if profile_id is None or not room_on:
+        return
+    from ..db import profile_registry as db
+
+    row = await db.get_profile(profile_id, pool=pool)
+    if row is None:
+        return
+    try:
+        engine_options.check_room(EngineOptions.stored(row.get("engine_options")), str(row["name"]), True)
+    except PluginRefusal as exc:
+        raise _plugin_refusal(exc) from None
+
+
+async def _selected_roles(profile_id: str, conn: Any = None, *, role_definitions: bool = False) -> list[str]:
+    """Every role ``profile_id`` is selected for, by a layer or a task; with ``role_definitions``, also by a task
+    role or a project role template (asked for a profile that loads plugins, so an ordinary profile's checks stay
+    as they were)."""
+    from ..db import agent_sessions, agent_setting_layers, managers as db_managers, profile_registry as db
 
     roles: set[str] = set()
     for scope, role in await agent_setting_layers.selected_roles(profile_id, pool=conn):
@@ -890,6 +939,9 @@ async def _selected_roles(profile_id: str, conn: Any = None) -> list[str]:
     if await agent_sessions.manager_sessions_selecting(profile_id, pool=conn):
         roles.add("manager")
     roles |= await db_managers.template_profile_roles(profile_id, pool=conn)
+    if role_definitions:
+        # A role a task's Planner defined, or a project's role template, runs as the Worker or the Reviewer.
+        roles |= await db.role_definition_agents(profile_id, pool=conn)
     return [role for role in (*runtimes.ROLE_CAPABILITIES, "task_manager") if role in roles]
 
 
@@ -1208,7 +1260,7 @@ def profile_view(row: Mapping[str, Any], used_by: Mapping[str, Any] = NOT_USED,
                      "vendor_type": provider["vendor_type"], "auth": provider["auth"],
                      "enabled": provider.get("enabled", True)},
         "agent_teams": spec.agent_teams, "web_search": spec.web_search, "custom_prompt": spec.custom_prompt,
-        "fallback_profile_id": spec.fallback_profile_id,
+        "fallback_profile_id": spec.fallback_profile_id, "engine_options": spec.engine_options.view(),
         "roles": servable_roles(spec.runtime.capabilities, spec.runtime.type), "used_by": dict(used_by),
         "cost": cost_basis(cost_profile), "warnings": profile_warnings(cost_profile),
     }
@@ -1881,7 +1933,7 @@ async def update_model(model_id: str, data: Any) -> dict[str, Any]:
             try:
                 profile = AgentProfile.from_row(profile_row)
                 await resolved.check_available_runtime(profile.runtime, profile.effort)
-                check_roles(profile, await _selected_roles(profile.id, conn))
+                check_roles(profile, await _selected_roles(profile.id, conn, role_definitions=bool(profile.engine_options)))
             except RegistryError as exc:
                 raise RegistryError(f"Agent Profile {profile_row['name']!r} uses this model: {exc}") from None
         answer = model_view(await _existing_model(model_id, conn))
@@ -1908,7 +1960,8 @@ async def delete_model(model_id: str) -> dict[str, Any]:
 
 # --- Agent Profiles ---
 
-_PROFILE_FIELDS = ("name", "runtime_id", "model_id", "effort", "agent_teams", "web_search", "custom_prompt", "fallback_profile_id")
+_PROFILE_FIELDS = ("name", "runtime_id", "model_id", "effort", "agent_teams", "web_search", "custom_prompt",
+                   "fallback_profile_id", "engine_options")
 
 
 async def _existing_profile(profile_id: str, conn: Any = None) -> dict[str, Any]:
@@ -1918,6 +1971,16 @@ async def _existing_profile(profile_id: str, conn: Any = None) -> dict[str, Any]
     if row is None:
         raise RegistryNotFound(f"no Agent Profile {profile_id!r}")
     return row
+
+
+async def profile_result(profile_id: str) -> dict[str, Any]:
+    """The profile and its warnings, as a create or an update answers."""
+    return await _profile_answer(profile_id)
+
+
+async def profile_row(profile_id: str) -> dict[str, Any]:
+    """The stored Agent Profile ``profile_id``; ``RegistryNotFound`` when there is none."""
+    return await _existing_profile(profile_id)
 
 
 async def _parts(runtime_id: Any, model_id: Any, conn: Any) -> tuple[RuntimeSpec, ResolvedModel]:
@@ -1967,6 +2030,23 @@ async def _check_fallbacks(conn: Any, candidate: AgentProfile) -> None:
             current = target
 
 
+def _engine_options(raw: Any) -> EngineOptions:
+    try:
+        return EngineOptions.parse(raw)
+    except PluginRefusal as exc:
+        raise _plugin_refusal(exc) from None
+
+
+async def _require_plugin_switch(options: EngineOptions) -> None:
+    """New plugins are saved only while the experimental switch is on (``dsh_plugin_switch``)."""
+    if options.dsh_plugins:
+        from . import dsh_plugin_switch
+
+        if not await dsh_plugin_switch.enabled():
+            raise RegistryError("DSH plugins on an Agent Profile are experimental and off: an operator turns them on "
+                                "with the dsh_plugins switch first", field="engine_options", code="switch_off")
+
+
 async def create_profile(data: Any, *, manager_id: str | None = None) -> dict[str, Any]:
     """Register a profile (agent teams on for Claude Code); refuse settings
     its runtime cannot run. ``manager_id``: the answer's usage as ``registry_view``'s."""
@@ -1982,6 +2062,9 @@ async def create_profile(data: Any, *, manager_id: str | None = None) -> dict[st
               "web_search": data.get("web_search", True),
               "custom_prompt": _custom_prompt(data.get("custom_prompt", "")),
               "fallback_profile_id": data.get("fallback_profile_id")}
+    options = _engine_options(data.get("engine_options"))
+    fields["engine_options"] = options.to_dict()
+    await _require_plugin_switch(options)
     try:
         async with transaction() as conn:
             await conn.execute("SELECT pg_advisory_xact_lock(hashtext('looper.profile_fallbacks'))")
@@ -1992,7 +2075,8 @@ async def create_profile(data: Any, *, manager_id: str | None = None) -> dict[st
             await model.check_available_runtime(runtime, fields["effort"])
             checked = AgentProfile("draft", fields["name"], runtime, model.model.id, fields["effort"],
                                    fields["agent_teams"], fields["custom_prompt"], fields["fallback_profile_id"],
-                                   web_search=fields["web_search"])
+                                   web_search=fields["web_search"], engine_options=options)
+            check_engine_options(checked)
             await _check_fallbacks(conn, checked)
             profile_id = await db.insert_profile(fields, pool=conn)
     except asyncpg.UniqueViolationError:
@@ -2043,6 +2127,13 @@ async def update_profile(profile_id: str, data: Any, *, manager_id: str | None =
         fields["web_search"] = data["web_search"]
     if "custom_prompt" in data:
         fields["custom_prompt"] = _custom_prompt(data["custom_prompt"])
+    stored_options = EngineOptions.stored(row.get("engine_options"))
+    options = stored_options
+    if "engine_options" in data:
+        options = _engine_options(data["engine_options"])
+        fields["engine_options"] = options.to_dict()
+        if options.dsh_plugins != stored_options.dsh_plugins:
+            await _require_plugin_switch(options)
     for name in ("runtime_id", "model_id", "fallback_profile_id"):
         if name in data:
             fields[name] = data[name]
@@ -2065,9 +2156,13 @@ async def update_profile(profile_id: str, data: Any, *, manager_id: str | None =
                                    fields.get("agent_teams", current["agent_teams"]),
                                    fields.get("custom_prompt", current["custom_prompt"]),
                                    fields.get("fallback_profile_id", current.get("fallback_profile_id")),
-                                   web_search=fields.get("web_search", current.get("web_search", True)))
+                                   web_search=fields.get("web_search", current.get("web_search", True)),
+                                   engine_options=(options if "engine_options" in fields
+                                                   else EngineOptions.stored(current.get("engine_options"))))
+            if "engine_options" in fields or "runtime_id" in fields:
+                check_engine_options(checked)
             await _check_fallbacks(conn, checked)
-            check_roles(checked, await _selected_roles(profile_id, conn))
+            check_roles(checked, await _selected_roles(profile_id, conn, role_definitions=bool(checked.engine_options)))
             await db.update_profile(profile_id, fields, pool=conn)
     except asyncpg.UniqueViolationError:
         raise RegistryConflict(f"an Agent Profile named {fields['name']!r} already exists") from None

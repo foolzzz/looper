@@ -583,7 +583,13 @@ Pi 1.3.0 配 loopback provider 的定向测试已覆盖每会话 ModelRuntime/ke
 - **引导进入模型的信号：** `steer_applied` 对应含 steer 消息的模型 HTTP 请求实际发送，留在原 trace；尚未发送就结束的消息标为 dropped，fork seed 不继承它。
 - **仍开放：** 完整 composition 的长期内存与容量数字、进程级 exit hook 的长期影响、RC 后接口变化。版本门禁保持精确匹配，短时专项通过不代替这些结论。
 
-全角色默认走 SDK runner，显式 `[runtimes] dsh = "cli"` 是退路，启动读取一次。runner 池每成员 32 会话、按需最多 4 个成员（128 个槽位），满池后 `CAPACITY`。首个或后续池成员起不来（Node 不受支持，须 22.19+；`@deepseek-ai/dsh` 不是 0.2.1-rc.2；可执行文件缺失），包括服务启动后依赖发生变化时，启动失败信息写明具体原因，并说明安装支持的版本，或在 ops 文件设置 `[runtimes] dsh = "cli"` 后重启。维护者已用真实 DeepSeek 验收：对照都在门禁内，当前 main 上真实 smoke 5/5。本卡未重跑真实模型；合并前 lead 对无 flag 的 runner 再跑一次真实 smoke。⑤（按 provider binding 分运行器）和 ⑦（删除 CLI 路径）未完成。对照命令见 [evals/README.md](../../../evals/README.md#dsh-validation)。
+全角色默认走 SDK runner，显式 `[runtimes] dsh = "cli"` 是退路，启动读取一次。`[runtimes] dsh = "sdk"` 是第三个显式值，默认关闭，不改变 runner 和 CLI 的行为，也不把 Profile 挪到那条路径（见第 10.7 节）。runner 池每成员 32 会话、按需最多 4 个成员（128 个槽位），满池后 `CAPACITY`。首个或后续池成员起不来（Node 不受支持，须 22.19+；`@deepseek-ai/dsh` 不是 0.2.1-rc.2；可执行文件缺失），包括服务启动后依赖发生变化时，启动失败信息写明具体原因，并说明安装支持的版本，或在 ops 文件设置 `[runtimes] dsh = "cli"` 后重启。维护者已用真实 DeepSeek 验收：对照都在门禁内，当前 main 上真实 smoke 5/5。本卡未重跑真实模型；合并前 lead 对无 flag 的 runner 再跑一次真实 smoke。⑤（按 provider binding 分运行器）和 ⑦（删除 CLI 路径）未完成。对照命令见 [evals/README.md](../../../evals/README.md#dsh-validation)。
+
+### 10.7 官方 stdio 传输（默认关闭）
+
+第 10.1 节的 Node runner 仍然不用 DSH 的 SDK stdio wire。`[runtimes] dsh = "sdk"` 是旁边的另一条路径：文件没写成这个值时，启动参数、提示和工具列表与原来逐字节相同。写成这个值时，每个会话启动一个 `dsh --profile sdk` 进程（带上 Looper 已经生成的 `--patch`），用换行分隔的 JSON-RPC 做一次 `initialize` 并回答一条普通提示。它不在 runner 上跑 Profile，也不退回 CLI。
+
+Manager、Planner、Worker、Reviewer 和咨询在组合能力标志打开前会被拒绝，不会启动。常驻会话和 worker 会话各自的并发上限默认是 `min(8, 可用内存 / cost)`，读不到可用内存时用 8。`cost` 是正在运行的会话进程树里实测 RSS 的最大值；还没有实测时，用写在该进程 node 命令行上的 256 MiB `--max-old-space-size` 堆上限，不放进进程环境。macOS 上的可用内存是 vm_stat 的 Pages free + Pages inactive + Pages speculative，乘以 `hw.pagesize`，再减去 256 MiB 预留。Linux 上是 `MemAvailable` 减去同一预留。已结束或失败的进程不占名额。再放一个进程就放不下时也返回 `CAPACITY`。常驻类已满，或一个新的常驻进程放不下时，先停掉这一类里没有活动回合、也没有在等其他工作的常驻进程，仍然满才返回 `CAPACITY`。worker 启动不会停掉常驻进程。标准输出上任何不是 JSON-RPC 帧的一行都以 `protocol_violation` 结束该进程。客户端不注册 host handler，服务端发来的请求一律回答 JSON-RPC `-32601`（Method not found）并记一条日志。关闭顺序是 `shutdown`、关闭标准输入、对进程树 SIGTERM，三秒后仍在的才 SIGKILL。启动时按 runtime root 中记录的 pid 和启动时间回收上一进程留下的进程树，pid 已被复用的不碰。回合进行中再发的 `session/prompt` 留给下一回合，不是插话。取消、平台工具、准入、只读保护和插件在这条路径上还没有行为。
 
 ## 11. Norma 运行器（Go）
 

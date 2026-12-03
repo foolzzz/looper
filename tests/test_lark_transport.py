@@ -549,6 +549,36 @@ def test_schedule_notification_uses_the_native_destination(tmp_path, target, fie
     asyncio.run(main())
 
 
+def test_a_keyed_notice_uses_one_stable_key_per_part(tmp_path: Path) -> None:
+    from looper.agents.channels.base import PostOutcome
+    from looper.agents.channels.outbound import derived_key
+
+    long_text = "a" * 2000 + "\n" + "b" * 2000
+
+    async def main() -> None:
+        transport = StubTransport()
+        adapter = _adapter(tmp_path, transport)
+        try:
+            assert (await adapter.notify(OPEN_ID, "scheduled work", idempotency_key="looper-notice-4")).success
+            assert transport.calls[-1] == ("send", {"user_id": OPEN_ID, "text": "scheduled work",
+                                                    "idempotency_key": "looper-notice-4"})
+            await adapter.notify("oc_team", long_text, idempotency_key="looper-notice-4")
+            await adapter.notify("oc_team", long_text, idempotency_key="looper-notice-4")
+            expect = [derived_key(adapter.channel_id, "looper-notice-4", part) for part in (0, 1)]
+            parts = [call[1]["idempotency_key"] for call in transport.calls if call[1].get("chat_id") == "oc_team"]
+            assert parts == expect + expect
+            transport.error = LarkCliError("name not resolved", error_type="network", not_sent=True)
+            refused = await adapter.notify(OPEN_ID, "告警", idempotency_key="looper-notice-4")
+            assert refused.outcome is PostOutcome.REJECTED
+            transport.error = LarkCliError("connection failed", error_type="network", not_sent=False)
+            unknown = await adapter.notify(OPEN_ID, "告警", idempotency_key="looper-notice-4")
+            assert unknown.outcome is PostOutcome.UNKNOWN
+        finally:
+            await adapter.stop()
+
+    asyncio.run(main())
+
+
 def test_schedule_notification_refuses_unknown_id_prefix(tmp_path):
     async def main():
         transport = StubTransport()

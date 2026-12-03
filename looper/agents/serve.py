@@ -41,6 +41,7 @@ from .. import ops_config
 from ..ops_config import KeeperMode, OpsConfig
 from ..db import connection
 from .control_plane import ControlPlaneLease, EXIT_LOCK_LOST, LockHeld
+from . import manager_shell_sandbox
 from .broadcast import Broadcaster
 from .bus import MessageBus
 from .channels.allowlist import SenderAllowlist, allowlist_from_config, start_problem
@@ -721,29 +722,42 @@ async def _run_agent_system(
     kwargs = dict(ops=ops, runtime_root=runtime_root, work_dir=work_dir,
                   claude_bin=claude_bin, skip_backup=skip_backup)
     supervisors = [runner_supervisor] if runner_supervisor is not None else []
-    if runner_supervisor is None:
-        from .runtimes import pi_runner, dsh_runner
+    sdk_manager = None
+    try:
+        if runner_supervisor is None:
+            from .runtimes import pi_runner, dsh_runner
 
-        if ops.pi_runtime == "runner":
-            try:
-                pi_executable = await pi_runner.configured_executable(ops.database_url)
-            except pi_runner.PiRuntimeConflict as exc:
-                raise StartupCheckFailed(str(exc)) from exc
-            if supervisor := pi_runner.enable(runtime_root, pi_executable):
-                supervisors.append(supervisor)
-        if ops.dsh_runtime == "runner":
-            if supervisor := dsh_runner.enable(runtime_root):
-                supervisors.append(supervisor)
-    if not supervisors:
-        await _run_agent_system_owned(**kwargs)
-        return
-    from ..db import close_pool
-    async with contextlib.AsyncExitStack() as ownership:
-        ownership.push_async_callback(close_pool)
-        for supervisor in supervisors:
-            ownership.push_async_callback(supervisor.stop)
-        await _run_agent_system_owned(**kwargs, runner_supervisors=tuple(supervisors), ownership=ownership)
-        ownership.pop_all()  # The normal shutdown already stopped these owners and closed the database.
+            if ops.pi_runtime == "runner":
+                try:
+                    pi_executable = await pi_runner.configured_executable(ops.database_url)
+                except pi_runner.PiRuntimeConflict as exc:
+                    raise StartupCheckFailed(str(exc)) from exc
+                if supervisor := pi_runner.enable(runtime_root, pi_executable):
+                    supervisors.append(supervisor)
+            if ops.dsh_runtime == "runner":
+                if supervisor := dsh_runner.enable(runtime_root):
+                    supervisors.append(supervisor)
+            elif ops.dsh_runtime == "sdk":
+                from .runtimes.dsh_sdk import enable as enable_dsh_sdk
+                worker = ops.dsh_sdk_worker == "on"
+                if worker:
+                    # Every other role stays on the runner pool; only the Worker's runs take the sdk entry.
+                    if supervisor := dsh_runner.enable(runtime_root):
+                        supervisors.append(supervisor)
+                sdk_manager = enable_dsh_sdk(runtime_root, worker=worker)
+        if not supervisors:
+            await _run_agent_system_owned(**kwargs)
+            return
+        from ..db import close_pool
+        async with contextlib.AsyncExitStack() as ownership:
+            ownership.push_async_callback(close_pool)
+            for supervisor in supervisors:
+                ownership.push_async_callback(supervisor.stop)
+            await _run_agent_system_owned(**kwargs, runner_supervisors=tuple(supervisors), ownership=ownership)
+            ownership.pop_all()  # The normal shutdown already stopped these owners and closed the database.
+    finally:
+        if sdk_manager is not None:
+            await sdk_manager.stop()
 
 
 async def _run_agent_system_owned(
@@ -1034,9 +1048,11 @@ async def _run_agent_system_watched(
         # --- Agent Tiers ---
 
         with startup.measure("agent_tiers"):
+            manager_shell_sandbox.configure(work_dir, runtime_root)
             manager_config = ManagerConfig(
                 claude_bin=claude_bin,
                 work_dir=work_dir,
+                ops_file=ops.path,
                 http_ready=asyncio.Event(),
                 dashboard_url=dashboard_url,
             )

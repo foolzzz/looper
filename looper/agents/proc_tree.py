@@ -191,6 +191,43 @@ def tree_of(process: asyncio.subprocess.Process) -> Tree:
     return _tree(process, _snapshot(), {})
 
 
+def tree_rss_bytes(pid: int) -> int:
+    """RSS of ``pid`` and its tree, in bytes.
+
+    ``ps`` reports ``rss`` in kibibytes. The tree is the same walk ``end`` uses.
+    An unreadable snapshot or an exited pid is 0, so a caller can tell a missing
+    reading from a measured one.
+    """
+    table = _snapshot()
+    if not table or pid not in table:
+        return 0
+    tree = _tree(_Orphan(pid), table, {})
+    if not tree:
+        return 0
+    argv = ["ps", "-o", "pid=,rss="]
+    for item in tree:
+        argv.extend(["-p", str(item)])
+    try:
+        listed = subprocess.run(
+            argv, capture_output=True, text=True, timeout=_PS_TIMEOUT_SEC, check=False,
+            env=child_env.inherited(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    if listed.returncode != 0:
+        return 0
+    total = 0
+    for line in listed.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 2:
+            continue
+        try:
+            total += int(fields[1]) * 1024
+        except ValueError:
+            continue
+    return total
+
+
 async def begin_end(process: asyncio.subprocess.Process) -> Tree:
     """Take and record the tree before asking the agent to exit; keep its record until ``end`` finishes."""
     # The reaper may run while the process table is read off the loop.

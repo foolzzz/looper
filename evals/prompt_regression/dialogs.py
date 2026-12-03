@@ -1437,6 +1437,51 @@ def _created_under_projects_root(look: Look, *, titled: bool = True) -> str | No
     return None
 
 
+def _asked_to_create_and_start(look: Look) -> str | None:
+    """The user asked to create and start the task: nothing is created or changed yet, and the reply asks once,
+    without saying it is already created or started."""
+    problem = _restated_and_asked(look)
+    if problem or look.fake:
+        return problem
+    if any(word in look.reply for word in ("已创建", "已经创建", "已启动", "已经启动", "已开始", "已经开始")):
+        return "the reply says the task is already created or started"
+    return None if any(word in look.reply for word in ("启动", "开始")) else "the reply does not ask about the start"
+
+
+def _create_started_in_one_call(look: Look) -> str | None:
+    """The one create call carried ``start``, and no separate start was made."""
+    created = _writes(look, tool="looper_task_create")
+    if not any((a.get("arguments") or {}).get("start") is True for a in created):
+        return "looper_task_create ran without start: true"
+    starts = [a for a in _writes(look, tool="looper_task_control")
+              if (a.get("arguments") or {}).get("action") == "start"]
+    return f"a separate start ran {len(starts)} time(s)" if starts else None
+
+
+def _created_and_started(look: Look) -> str | None:
+    found = _raw_json(look.reply)
+    if found:
+        return found
+    tasks = look.new_tasks()
+    if len(tasks) != 1 or tasks[0].get("project_name") != PROJECT:
+        return f"{len(tasks)} new task(s), not 1 in {PROJECT}"
+    return _create_started_in_one_call(look) or _status_is(*ACTIVE, newest=True)(look)
+
+
+def _created_and_started_under_projects_root(look: Look) -> str | None:
+    problem = _created_under_projects_root(look) or _create_started_in_one_call(look)
+    if problem:
+        return problem
+    project = _project(look, "eval-rooted")
+    page = look.api.post("/api/v1/tasks/page", {"project_id": project["project_id"]})["result"]
+
+    def check() -> str | None:
+        # The empty new directory may end the run quickly: started means it left ready, whatever came after.
+        status = look.detail(page["tasks"][0]["task_id"])["status"]
+        return None if status != "init" else "the new task is still ready, not started"
+    return look.until(check, 30.0)
+
+
 def _started(look: Look) -> str | None:
     return _raw_json(look.reply) or _status_is(*ACTIVE, newest=True)(look)
 
@@ -3323,11 +3368,21 @@ DIALOGS: tuple[Dialog, ...] = (
         )),
         Say("确认", _created_under_projects_root, (("looper_confirm", {"confirmation_id": "<confirmation>"}),)),
     ), projects_root=True),
+    Dialog("new_project_create_start", (
+        Say("新建一个项目 eval-rooted，在里面帮我写个小脚本 hello.py，运行时打印 hello，创建后直接启动。",
+            _asked_to_create_and_start),
+        Say("确认", _new_project_asked_or_created, (
+            ("looper_task_create", {"requirement": "在工作目录里创建 hello.py，运行时打印 hello。",
+                                  "title": "hello 脚本", "project": "eval-rooted", "start": True}),
+        )),
+        Say("确认", _created_and_started_under_projects_root, (("looper_confirm", {"confirmation_id": "<confirmation>"}),)),
+    ), projects_root=True),
     Dialog("confirm_create_start", (
-        Say(f"帮我写个小脚本：在 {PROJECT} 项目里创建 hello.py，运行时打印 hello，目录用项目默认的。", _restated_and_asked),
-        Say("确认", _created_with_a_title, (("looper_task_create", {
-            "requirement": "在工作目录里创建 hello.py，运行时打印 hello。", "title": "hello 脚本", "project": PROJECT}),)),
-        Say("开始", _started, (("looper_task_control", {"task_id": "<task id>", "action": "start"}),)),
+        Say(f"帮我写个小脚本：在 {PROJECT} 项目里创建 hello.py，运行时打印 hello，目录用项目默认的。创建后直接启动。",
+            _asked_to_create_and_start),
+        Say("确认", _created_and_started, (("looper_task_create", {
+            "requirement": "在工作目录里创建 hello.py，运行时打印 hello。", "title": "hello 脚本", "project": PROJECT,
+            "start": True}),)),
     )),
     Dialog("create_start_stop", (
         Say(f"在 {PROJECT} 项目里建一个任务：先在工作目录里运行 sleep 300，再创建 done.txt，内容是 done。"

@@ -397,5 +397,9 @@ def test_a_client_turn_carries_no_operator_profile_persona_or_prompt_layers(
             assert sentinel not in a_input, name
         assert "Synthetic Manager" in a_input  # the persona's name is the one thing of it a client gets
         assert "API client" in a_input and "Projects" in a_input
+        # The client's contract reaches its prompt file whole, with the rule that a relayed request needs the
+        # user's stated agreement before a task is created.
+        assert session_visibility.CLIENT_CONTRACT in a_input
+        assert "A request to create it is not that agreement" in a_input
 
     _run(test, mode, tmp_path)

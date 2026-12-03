@@ -1,0 +1,1 @@
+{"name":"@synthetic/ro","version":"0.0.1","type":"module","main":"index.js","exports":{".":"./index.js","./package.json":"./package.json"},"engines":{"dsh":"0.2.2-rc.5"}}

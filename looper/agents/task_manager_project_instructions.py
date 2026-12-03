@@ -155,10 +155,10 @@ def record(loaded: Sequence[Loaded]) -> list[dict[str, Any]]:
             for item in _given(loaded)]
 
 
-def section(loaded: Sequence[Loaded]) -> str:
-    """The model-visible block that follows the brief: ``LEAD``, each non-empty file in its own fence, ``END``; empty
+def section(loaded: Sequence[Loaded], lead: str = LEAD) -> str:
+    """The model-visible block that follows the brief: ``lead``, each non-empty file in its own fence, ``END``; empty
     when no file has text."""
     fenced = [fence(item.text, source=Source.PROJECT_INSTRUCTIONS, mentions=False,
                     provenance={"file": item.name, **({"aliases": ", ".join(item.aliases)} if item.aliases else {})})
               for item in _given(loaded)]
-    return "\n\n".join([LEAD, *fenced, END]) if fenced else ""
+    return "\n\n".join([lead, *fenced, END]) if fenced else ""

@@ -109,6 +109,7 @@ from .manager_session import MAIN_SESSION, ManagerSession, _Process, session_fie
 from . import background_turn, idle_check_turn, manager_budget, triage_background
 from .background_turn import completion_context as _completion_context  # noqa: F401 (router compatibility)
 from .. import lanes, lanes_settings
+from .. import manager_shell_sandbox
 from .manager_routing import RouteOutcome, SessionRouter
 from . import group_session
 from .. import session_routing, cost_guard, cost_hold_routing, cost_manager
@@ -417,7 +418,7 @@ PREPARATION_STEPS: tuple[str, ...] = (
     "classify_speaker",  # reads the bot's operator and allowlist; before ``begin_turn``, which reads the speaker
     "persist_user_message", "attention_enabled", "route_to_gate", "route_ledger", "route_memory", "route_intent", "read_quote", "resident_settlement", "status_thinking", "tools_probe", "turn_lock", "load_db_config",
     "load_session_state", "group_activity", "agent_settings", "templates", "library", "library_server", "outbound_review", "llmrec_attach",
-    "build_user_message", "session_budget",
+    "shell_sandbox", "build_user_message", "session_budget",
     "claude_command", "tool_listing", "switch_session", "claude_stop", "resident_admission", "resume_brief", "recorder_start", "claude_start", "recorder_finish",
     "recorder_annotate",
 )
@@ -858,6 +859,7 @@ def stopped_reply(partial: str, blocks: list[str]) -> str:
 class ManagerConfig:
     claude_bin: str = "claude"
     work_dir: Path = field(default_factory=lambda: Path.cwd())
+    ops_file: Path | None = None  # Looper's ops file, which the optional shell sandbox keeps unreadable
     max_context_tokens: int = 100_000
     http_ready: asyncio.Event | None = None
     dashboard_url: str = ""  # the dashboard's address, for the task links after a completion turn's reply
@@ -1162,6 +1164,8 @@ class ManagerAgent:
             route = session.route
             scope = session.scope
             policy = session_visibility.for_session(session.key, manager_id=self.agent_id)
+            if scope is not None and scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
+                policy = session_visibility.inputs_for(scope)  # the operator group session's input allowlist
             await db_manager_sessions.save({
                 "manager_id": self.agent_id, "session_key": session.key, "kind": route.kind.value,
                 "channel_id": route.channel_id, "chat": route.chat, "session_id": session.session_id,
@@ -1315,14 +1319,16 @@ class ManagerAgent:
             origin = _message_origin(envelope)
             channel, chat = origin["channel"], origin["chat"]
             exclude_operator_sessions = False
-            if session_routing.scoped(self.agent_id) and origin["group"]:
-                from ..operator_identity import operator_sender_id
+            if (session_routing.scoped(self.agent_id)
+                    or session_routing.operator_group_sessions(self.agent_id)) and origin["group"]:
+                from ..operator_identity import GroupSender, group_sender, operator_sender_id
 
                 exclude_operator_sessions = True
                 try:
                     operator = await operator_sender_id(origin["channel_id"])
-                    exclude_operator_sessions = not (operator and operator == origin["sender"]
-                                                       and _sender_kind(envelope) is PrincipalKind.PERSON)
+                    exclude_operator_sessions = group_sender(
+                        channel=channel, sender=origin["sender"], operator_id=operator,
+                        person=_sender_kind(envelope) is PrincipalKind.PERSON) is not GroupSender.OPERATOR
                 except Exception:
                     logger.warning("%s: could not resolve /stop sender; protecting operator turns", self._log,
                                    exc_info=True)
@@ -1579,12 +1585,20 @@ class ManagerAgent:
                 self._last_activity = self._clock()
             try:
                 token.advance(TurnPhase.PREPARING)
-                await self._answer_user_message(envelope, token)
             except TurnStopped as stopped:
-                if token.ops_turn is None:  # stopped before the model's turn took over (that one answers itself)
-                    await self._answer_stopped_early(envelope, token, stopped)
-                else:
-                    raise
+                # Stopped while it waited for its turn (a follow-up the resident already took as native input is
+                # waiting behind an earlier turn): no model turn started to answer it, so the reply says so.
+                logger.info("%s: %s was stopped before its turn began (%s)", self._log, envelope.message_id,
+                            type(stopped).__name__)
+                await self._answer_stopped_early(envelope, token, stopped)
+            else:
+                try:
+                    await self._answer_user_message(envelope, token)
+                except TurnStopped as stopped:
+                    if token.ops_turn is None:  # stopped before the model's turn took over (that one answers itself)
+                        await self._answer_stopped_early(envelope, token, stopped)
+                    else:
+                        raise
         finally:
             self._persisted.discard(envelope.message_id)
             try:
@@ -2069,6 +2083,17 @@ class ManagerAgent:
                                                                    launch.library, session_key=self._session_now().key))
         launch = await token.step("llmrec_attach", llmrec.attach(
             launch, agent_id=self.agent_id, task_id=None, reuse=True, cwd=self._session_work_dir()))
+        if manager_shell_sandbox.applies(self.agent_id, main_session=self._session_now().key == MAIN_SESSION):
+            if problem := manager_shell_sandbox.unsupported(launch):
+                refusal = manager_shell_sandbox.SandboxRefused(
+                    manager_shell_sandbox.RefusalReason.RUNTIME_UNSUPPORTED, problem)
+                raise TurnFailed(refusal.reply, refusal.error)
+            try:
+                launch = await token.step("shell_sandbox", manager_shell_sandbox.attach(
+                    launch, runtime_root=self._runtime_root, work_dir=self._session_work_dir(),
+                    config_file=self._config.ops_file))
+            except manager_shell_sandbox.SandboxRefused as exc:
+                raise TurnFailed(exc.reply, exc.error) from None
         if ask.turn is not None:
             ask.turn.runtime = launch.runtime.type  # named in what the turn binding logs
         # The turn's own tools: a change of them between turns (a group turn after the user's own) restarts the process.
@@ -2077,6 +2102,9 @@ class ManagerAgent:
         self._memory_contract = ops_memory.contract_for(tools)
         self._research = self._research_sources(tools, launch)
         system_prompt = self._composed_prompt(agent_settings)
+        if launch.shell_sandbox is not None:
+            system_prompt = await token.step("shell_sandbox", asyncio.to_thread(
+                manager_shell_sandbox.with_instructions, system_prompt, self._session_work_dir()))
         try:
             prompt_file = system_prompt.write_file(self._session_root())
         except OSError as exc:
@@ -2189,7 +2217,8 @@ class ManagerAgent:
                 await token.step("resident_admission", self._router.admit(session, envelope))
                 await token.keep("claude_start", self._claude.start(
                     command, cwd=str(self._session_work_dir()), signature=signature, env=self._session_environment(launch),
-                    totals=self._session_totals, price=launch.price), seconds,
+                    totals=self._session_totals, price=launch.price,
+                    **manager_shell_sandbox.start_options(launch)), seconds,
                     undo=lambda: self._claude.stop(kill=True))
             finally:
                 await self._router.release(session)
@@ -2282,6 +2311,9 @@ class ManagerAgent:
                              HANDOFF_TIMEOUT_SEC + 30)
         # A process without the outbound review's hook, replaced by one with it, ends with its whole tree.
         unhooked = launch.tool_hook is not None and (self._process is None or self._process.launch.tool_hook is None)
+        # So does an unsandboxed process replaced by a sandboxed one: what it left running has no sandbox.
+        unhooked = unhooked or launch.shell_sandbox is not None and (
+            self._process is None or self._process.launch.shell_sandbox is None)
         if launch.runtime is not self._claude_runtime:
             # Each runtime type keeps its resident sessions its own way (after the old one's handoff).
             await token.keep("claude_stop", self._stop_replaced_session(whole_tree=unhooked), 30)
@@ -2292,8 +2324,9 @@ class ManagerAgent:
         elif not self._claude.started:
             # An idle library refresh may already have closed the resident before reaching this point.
             self._log_signature_change(prepared)
-        if not self._claude.started and (session_routing.routes(self.agent_id)
-                                         or session_routing.always_routed(session.route)):
+        if not self._claude.started and (
+                session_routing.group_isolation(self.agent_id) is session_routing.GroupIsolation.ISOLATED
+                or session_routing.always_routed(session.route)):
             # Room under the resident cap, or a wait for it (``SessionRouter.admit``).
             await token.step("resident_admission", self._router.admit(session, envelope))
         command = self._claude.command if self._claude.started else await token.step("claude_command", asyncio.to_thread(
@@ -2355,7 +2388,9 @@ class ManagerAgent:
                             command, cwd=str(self._session_work_dir()), signature=signature, env=self._session_environment(launch),
                             totals=self._session_totals if run.resuming else None,
                             autonomous=self._autonomous_turns(command, prepared.system_prompt, launch),
-                            price=launch.price), seconds, undo=lambda: self._claude.stop(kill=True))
+                            price=launch.price,
+                            **manager_shell_sandbox.start_options(launch)),
+                            seconds, undo=lambda: self._claude.stop(kill=True))
                 except TurnStopped:
                     self._process = _Process(self._claude.command or command, signature, prepared.system_prompt, launch,
                                              prepared.signature_components)
@@ -2669,7 +2704,7 @@ class ManagerAgent:
             return
         await triage_background.dispatch(self, envelope, target)  # its own batch, claimed apart from task ends
         off = chat_settings.completion_turns() is chat_settings.CompletionTurns.OFF
-        routed = session_routing.routes(self.agent_id)
+        routed = session_routing.group_isolation(self.agent_id) is session_routing.GroupIsolation.ISOLATED
         try:
             if off or not self._takes_completion_turns:
                 await completion_events.fall_back(self._bus, self.agent_address, target=target,
@@ -3150,6 +3185,7 @@ class ManagerAgent:
                 await recorder.end_left_open(cancelled, output_text="".join(text_parts) or token.partial or None)
                 raise
             error = (str(exc) if isinstance(exc, TurnBlocked) else
+                     exc.error if isinstance(exc, manager_shell_sandbox.SandboxRefused) else
                      f"Manager stopped reading Claude: {type(exc).__name__}: {exc}")
             await recorder.finish(
                 output_text="".join(text_parts) or None, result_event=None,
@@ -3164,6 +3200,8 @@ class ManagerAgent:
                 except Exception:
                     logger.debug("failed to record manager activity", exc_info=True)
             await self._link_turn_task(recorder, ops_turn)
+            if isinstance(exc, manager_shell_sandbox.SandboxRefused):  # told as it is: why the turn did not run
+                raise TurnFailed(exc.reply, exc.error) from None
             if await failures.typing_mode() is failures.FailureTyping.ACT:
                 found = recorder.failure_signal()
                 if reply := _typed_failure_reply(found):
@@ -3351,6 +3389,12 @@ class ManagerAgent:
             return previous[0], exc
         self._pending_switch = self._pending_handoff = None
         self._stopped_notes = []
+        if main and self.agent_id == DEFAULT_MANAGER_ID:
+            try:  # a clean new session holds no profile; a failed write keeps the group turns out of main
+                await operator_profile.clear_main_holds()
+            except Exception:
+                logger.warning("%s: could not clear the profile flag of main; group turns stay isolated", self._log,
+                               exc_info=True)
         if main:  # another session's /new leaves main's confirmations and remembered leads alone
             if self.ops is not None:
                 self.ops.forget_confirmations()
@@ -3555,6 +3599,7 @@ class ManagerAgent:
         # A process without the outbound review's hook writes no handoff while the review is on.
         if self._claude.started and process is not None and not self._claude.stale(process.signature) \
                 and not (outbound_hook.known_enabled() and process.launch.tool_hook is None) \
+                and not manager_shell_sandbox.stale_process(self, process.launch, session) \
                 and (session.session_runtime != "api" or api_history):
             # The handoff's prompt is not the user's message: it gets a cancel of its own, requested with the turn's, so
             # that writing it does not make the turn "running" or its message "seen".
@@ -3988,6 +4033,13 @@ class ManagerAgent:
         if (self._profile_enabled and self.agent_id == DEFAULT_MANAGER_ID
                 and persona_scope is manager_persona_context.Scope.FULL):
             profile = await operator_profile.resident_text()
+            if profile and self._session_now().key == MAIN_SESSION:
+                try:  # the flag first: if it cannot be stored, the profile does not go in
+                    await operator_profile.mark_main_holds()
+                except Exception:
+                    logger.warning("%s: could not record that main holds the profile; omitting it", self._log,
+                                   exc_info=True)
+                    profile = ""
             if profile:
                 parts += [operator_profile.HEADING, *profile.split("\n"), ""]
         parts += await self._projects_section()

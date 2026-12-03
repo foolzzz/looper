@@ -93,7 +93,7 @@ class _Held:
         self.flights: list[_Flight] = []
 
     async def __call__(self, channel: str, chat: str, text: str, *, proactive: Any = None,
-                       group: bool = False) -> NotifyAnswer:
+                       group: bool = False, idempotency_key: str | None = None) -> NotifyAnswer:
         owner = _CURRENT.get()
         flight = _Flight(text, self.ledger.next(), owner)
         self.flights.append(flight)

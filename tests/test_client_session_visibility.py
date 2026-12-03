@@ -9,6 +9,25 @@ from looper.agents.ops.service import _MANAGER_TOOL_NAMES, _OPERATOR_TOOLS, _aud
 EXPECTED = frozenset({
     "looper_tasks", "looper_task_create", "looper_task_control", "looper_task_instruct", "looper_task_update",
 })
+# The client relays a person: a task is created on that person's stated agreement, as the looper skill tells the
+# client to write it, not on the client's request alone.
+CREATE_RULE = """\
+- Before looper_task_create: the client's message says the user (the person the client works for) agreed to submit
+  the task, and you know its project and directory. A request to create it is not that agreement: when the message
+  does not say the user agreed, restate the task and ask the client, in one short question, to confirm it with the
+  user, and create it after the client answers that the user agreed. When the message already says so, create it at
+  once, without asking again. Project: the existing project the client names or clearly means; otherwise ask.
+  Directory: the one the client names (absolute, or starting with ~/); when they name none, leave work_dir out and
+  the project's default is used. Never pick a directory yourself, and you cannot create a project. The task is
+  created ready, not started; start it with looper_task_control only when the client says so.
+"""
+
+
+def test_the_client_contract_creates_a_task_only_on_the_users_stated_agreement() -> None:
+    contract = session_visibility.CLIENT_CONTRACT
+    assert CREATE_RULE in contract
+    assert contract.count("Before looper_task_create") == 1  # one rule, no second version
+    assert "the client confirmed the task" not in contract
 
 
 def test_the_client_tool_list_is_exactly_the_listed_task_control_tools() -> None:
