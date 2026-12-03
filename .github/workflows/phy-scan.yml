@@ -15,11 +15,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        trial: [C]
+        trial: [T]
         total: [8]
         runner: [phy-looper]
         workers: [12]
-        shard: [1, 2, 3, 4]
+        pgdata: [tmpfs]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     services:
       postgres:
         image: postgres:16
@@ -32,6 +33,7 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+          ${{ matrix.pgdata == 'tmpfs' && '--tmpfs /var/lib/postgresql/data' || '' }}
     env:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       LOOPER_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.total }}
@@ -47,20 +49,34 @@ jobs:
         run: |
           PG_ID="${{ job.services.postgres.id }}"
           echo "PG_ID=$PG_ID" >> "$GITHUB_ENV"
-          docker exec "$PG_ID" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_locks_per_transaction = 1024"
-          if [ "${{ matrix.runner }}" = phy-looper ]; then
-            for setting in "fsync = off" "synchronous_commit = off" "full_page_writes = off" "max_wal_size = '8GB'" "shared_buffers = '512MB'"; do
-              docker exec "$PG_ID" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET $setting"
-            done
+          if [ "${{ matrix.pgdata }}" = tmpfs ]; then
+            # The data directory is a tmpfs, so the restart below starts an empty cluster. The settings go into an
+            # init script instead: it lives in the container's own filesystem, survives the restart and appends them
+            # to postgresql.conf when the entrypoint initializes the new cluster.
+            printf '%s\n' '#!/bin/sh' 'cat >> "$PGDATA/postgresql.conf" <<CONF' "max_locks_per_transaction = 1024" \
+              "fsync = off" "synchronous_commit = off" "full_page_writes = off" "max_wal_size = '1GB'" \
+              "shared_buffers = '512MB'" 'CONF' > "$RUNNER_TEMP/zz-tune.sh"
+            chmod 755 "$RUNNER_TEMP/zz-tune.sh"
+            docker cp "$RUNNER_TEMP/zz-tune.sh" "$PG_ID:/docker-entrypoint-initdb.d/zz-tune.sh"
+          else
+            docker exec "$PG_ID" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_locks_per_transaction = 1024"
+            if [ "${{ matrix.runner }}" = phy-looper ]; then
+              for setting in "fsync = off" "synchronous_commit = off" "full_page_writes = off" "max_wal_size = '8GB'" "shared_buffers = '512MB'"; do
+                docker exec "$PG_ID" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET $setting"
+              done
+            fi
           fi
           docker restart "$PG_ID"
-          for attempt in {1..30}; do
-            if docker exec "$PG_ID" pg_isready -U postgres -d postgres; then
+          # Wait for the final server on TCP: during a fresh initialization a temporary server answers on the socket only.
+          for attempt in {1..60}; do
+            if [ "$(docker exec -e PGPASSWORD=postgres "$PG_ID" psql -h 127.0.0.1 -U postgres -Atc 'SHOW max_locks_per_transaction' 2>/dev/null)" = 1024 ]; then
               break
             fi
             sleep 1
           done
-          test "$(docker exec "$PG_ID" psql -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
+          test "$(docker exec -e PGPASSWORD=postgres "$PG_ID" psql -h 127.0.0.1 -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
+          docker exec -e PGPASSWORD=postgres "$PG_ID" psql -h 127.0.0.1 -U postgres -Atc "SELECT name || '=' || setting FROM pg_settings WHERE name IN ('fsync','synchronous_commit','full_page_writes','max_wal_size','shared_buffers')"
+          docker exec "$PG_ID" df -hT /var/lib/postgresql/data | awk 'NR==2{print "pgdata fs=" $2 " size=" $3}'
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -121,8 +137,9 @@ jobs:
             psi_io=$(awk '/^full/{split($2, a, "="); print a[2]}' /proc/pressure/io 2>/dev/null)
             dirty=$(awk '/^(Dirty|Writeback):/{s += $2} END {print int(s / 1024)}' /proc/meminfo)
             avail=$(awk '/^MemAvailable:/{print int($2 / 1048576)}' /proc/meminfo)
-            pg=$(docker stats --no-stream --format '{{.CPUPerc}}' "$PG_ID" 2>/dev/null)
-            echo "$(date -u +%T) load=$(cut -d' ' -f1-3 /proc/loadavg | tr ' ' ,) node_busy=${node_busy}% iowait=${iowait}% disk_w=${wmb}MB/s disk_util=${util}% inflight=$q psi_cpu=$psi_cpu psi_io_full=$psi_io dirty=${dirty}M avail=${avail}G usage_usec=$use throttled_usec=$thr mem=$((mem / 1048576))M pg_cpu=$pg"
+            read -r pg pgmem _ < <(docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}}' "$PG_ID" 2>/dev/null)
+            pgdata=$(docker exec "$PG_ID" df -m /var/lib/postgresql/data 2>/dev/null | awk 'NR==2{print $3}')
+            echo "$(date -u +%T) load=$(cut -d' ' -f1-3 /proc/loadavg | tr ' ' ,) node_busy=${node_busy}% iowait=${iowait}% disk_w=${wmb}MB/s disk_util=${util}% inflight=$q psi_cpu=$psi_cpu psi_io_full=$psi_io dirty=${dirty}M avail=${avail}G usage_usec=$use throttled_usec=$thr mem=$((mem / 1048576))M pg_cpu=$pg pg_mem=$pgmem pgdata_mb=$pgdata"
           done
           EOF
           nohup bash "$RUNNER_TEMP/sample.sh" > "$RUNNER_TEMP/sampler.log" 2>&1 &
@@ -148,7 +165,7 @@ jobs:
           echo "--- memory.events"; cat "$cg/memory.events" 2>/dev/null
           echo "--- worker crashes"; grep -E "crashed|replacing|node down|Killed" "$RUNNER_TEMP/pytest.log" | head -20
           echo "--- median / p90 / max over the run"
-          for key in load node_busy iowait disk_w disk_util inflight psi_cpu psi_io_full dirty pg_cpu; do
+          for key in load node_busy iowait disk_w disk_util inflight psi_cpu psi_io_full dirty avail pg_cpu pgdata_mb; do
             grep -o -E "(^| )$key=[0-9.]+" "$RUNNER_TEMP/sampler.log" | sed -E 's/.*=//' | sort -n | awk -v k="$key" '{a[NR]=$1} END{if (NR) print k, a[int((NR+1)/2)], a[int(NR*0.9)>0?int(NR*0.9):1], a[NR], "n=" NR}'
           done
           echo "--- sampler"; cat "$RUNNER_TEMP/sampler.log"
