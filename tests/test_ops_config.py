@@ -552,10 +552,12 @@ def test_manager_model_update_keeps_catalog_metadata(monkeypatch, action):
                                             if action == "create" else {"model": "model-test"})}
     answer = asyncio.run(tool.run(Call(check_arguments(tool.schema, arguments), Turn(None, None), None)))
     assert answer == {"model": model, "warnings": []}
+    # A non-console turn (channel None) is not the operator's console transport, so the registry gets operator=False.
     if action == "create":
-        create.assert_awaited_once_with({**fields, "provider_id": "prov-test", "name": "second", "protocol": "openai-chat"})
+        create.assert_awaited_once_with({**fields, "provider_id": "prov-test", "name": "second",
+                                         "protocol": "openai-chat"}, operator=False)
     else:
-        create.assert_awaited_once_with("model-test", fields)
+        create.assert_awaited_once_with("model-test", fields, operator=False)
 
 
 @pytest.mark.parametrize("action", ["create", "update"])

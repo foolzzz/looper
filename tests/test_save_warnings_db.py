@@ -8,6 +8,7 @@ explicit operator choice at every write entry point.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 
 import pytest
@@ -31,6 +32,12 @@ _NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 _PROCESSOR_USES = sorted([
     "processor.extraction", "processor.intent_recognition",
     "processor.leads_backfill", "processor.subscription"])
+
+
+def _wire(value):
+    """The payload as it crosses the HTTP boundary: JSON encoding turns in-process enums (e.g. ModelPath) into the
+    plain strings the transport schema validates, so domain DTOs are checked in their serialized form."""
+    return json.loads(json.dumps(value))
 
 
 async def _provider(pool, *, name: str = "unpriced account", key: str | None = "stored-key") -> str:
@@ -132,14 +139,14 @@ def test_profile_create_and_update_answer_with_the_typed_warning(monkeypatch) ->
         expected = [{"reason": "price_blocks_cap", "use_ids": sorted(PRICE_CHECKED_USE_IDS)}]
         assert created["save_warnings"] == expected
         schema = _PROFILE_OP["profiles.create"].result
-        assert api_v1.validate_arguments(schema, created) == created
+        assert api_v1.validate_arguments(schema, _wire(created)) == _wire(created)
         updated = await profile_registry.update_profile(profile_id, {"name": "warned profile renamed"})
         assert updated["save_warnings"] == expected
         # A priced model leaves the answer without a warning (an empty list, still schema-valid).
         priced_model = await _model(pool, provider_id, name="claude-haiku-4-5-20251001")
         switched = await profile_registry.update_profile(profile_id, {"model_id": priced_model})
         assert switched["save_warnings"] == []
-        assert api_v1.validate_arguments(schema, switched) == switched
+        assert api_v1.validate_arguments(schema, _wire(switched)) == _wire(switched)
 
     run_db(check, monkeypatch)
 
