@@ -349,7 +349,7 @@ def _repo(root: Path) -> Path:
 
 def _prompt(tmp_path: Path) -> Path:
     prompt = tmp_path / "runtime" / ".local" / "prompts" / "x.md"
-    prompt.parent.mkdir(parents=True)
+    prompt.parent.mkdir(parents=True, exist_ok=True)
     prompt.write_text("p")
     return prompt
 
