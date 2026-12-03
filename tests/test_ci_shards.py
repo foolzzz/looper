@@ -134,8 +134,11 @@ def test_shard_by_strategies_partition_the_pr_collection(collection, shard_by: s
 
 
 def test_count_assignment_balances_counts_deterministically() -> None:
-    counts = {"tests/test_a.py": 10, **{f"tests/test_{letter}.py": 1 for letter in "bcdefgh"}}
     total = 4
+    # No file exceeds a fair share (20 items / 4 shards), so LPT reaches an even 5/5/5/5 split.
+    counts = {"tests/test_a.py": 4, "tests/test_b.py": 4, "tests/test_c.py": 3,
+              "tests/test_d.py": 3, "tests/test_e.py": 2, "tests/test_f.py": 2,
+              "tests/test_g.py": 1, "tests/test_h.py": 1}
     assigned = conftest._assign_test_shards_by_count(counts, total)
     assert set(assigned) == set(counts)
     assert set(assigned.values()) <= set(range(1, total + 1))
@@ -144,7 +147,22 @@ def test_count_assignment_balances_counts_deterministically() -> None:
     assert reversed_assigned == assigned
     loads = [sum(count for path, count in counts.items() if assigned[path] == shard)
              for shard in range(1, total + 1)]
-    assert max(loads) - min(loads) <= 1
+    assert max(loads) - min(loads) == 0
+
+
+def test_count_assignment_keeps_a_dominant_file_whole_and_balances_the_rest() -> None:
+    # A file larger than a fair share cannot be split in whole-file mode: it owns one shard and
+    # the smaller files are spread as evenly as possible across the remaining shards.
+    total = 4
+    counts = {"tests/test_big.py": 10, **{f"tests/test_{letter}.py": 1 for letter in "bcdefgh"}}
+    assigned = conftest._assign_test_shards_by_count(counts, total)
+    big_shard = assigned["tests/test_big.py"]
+    assert [path for path, owner in assigned.items() if owner == big_shard] == ["tests/test_big.py"]
+    other_loads = [
+        sum(count for path, count in counts.items() if assigned[path] == shard)
+        for shard in range(1, total + 1) if shard != big_shard]
+    assert sum(other_loads) == 7
+    assert max(other_loads) - min(other_loads) <= 1
 
 
 def test_count_assignment_breaks_ties_by_path_then_shard() -> None:
