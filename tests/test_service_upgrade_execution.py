@@ -2203,3 +2203,117 @@ def test_online_backup_waits_for_preflight_admission(deployment, monkeypatch, bl
     assert observed == ([] if blocked else [["preflight"]])
     if blocked:
         assert set(deployment.events) == {"preflight"} and deployment.state.running
+
+
+_LOCKED = {"anyio": "4.9.0", "httpx": "0.28.1", "typing-extensions": "4.15.0"}
+_PYPROJECT = '[project]\nname = "looper"\nversion = "{version}"\ndependencies = ["httpx"]\n' \
+             '[project.scripts]\nlooper = "looper.cli:main"\n'
+_LAYOUT = "looper/__init__.py\nlooper/agents/service.py\nlooper/skill/looper-skill/SKILL.md"
+
+
+def _populate(environment, packages):
+    site = Path(environment) / "lib/python3.11/site-packages"
+    site.mkdir(parents=True, exist_ok=True)
+    for name, version in packages.items():
+        (site / f"{name.replace('-', '_')}-{version}.dist-info").mkdir(exist_ok=True)
+
+
+@pytest.fixture
+def skip_sync(dependency_upgrade, tmp_path):
+    """A dependency-identical upgrade whose live environment already holds the target's package set."""
+    deployment = dependency_upgrade.deployment
+    case = SimpleNamespace(deployment=deployment, live=dict(_LOCKED, looper="1.0.0", pytest="9.0.0"),
+        target=dict(_LOCKED), running_pyproject=_PYPROJECT.format(version="1.0.0"),
+        target_pyproject=_PYPROJECT.format(version="1.0.1"), running_layout=_LAYOUT, target_layout=_LAYOUT,
+        syncs=[], refresh_fails=False, commands=dependency_upgrade.commands)
+    base = deployment.host.run
+
+    def execute(argv, **kwargs):
+        if argv[:2] == ["uv", "sync"]:
+            env, project = kwargs["env"], Path(argv[argv.index("--project") + 1])
+            if project != deployment.host.cwd:
+                _populate(env["UV_PROJECT_ENVIRONMENT"], {**case.target, "looper": "1.0.1"})
+            case.syncs.append(SimpleNamespace(stage=("prepare" if project != deployment.host.cwd else
+                "after_start" if "start" in deployment.events else "after_stop"), env=dict(env)))
+            if case.syncs[-1].stage == "after_start" and case.refresh_fails:
+                return subprocess.CompletedProcess(argv, 1, "", "refresh failed")
+        if "merge" in argv:
+            deployment.scenario.current = deployment.scenario.target  # the checkout now holds the target's code
+        if argv[:4] == ["git", "-C", str(deployment.host.cwd), "show"]:
+            running = argv[-1].startswith("HEAD:")
+            return subprocess.CompletedProcess(argv, 0, case.running_pyproject if running else case.target_pyproject, "")
+        if "ls-tree" in argv:
+            return subprocess.CompletedProcess(argv, 0, case.running_layout if "HEAD" in argv else case.target_layout, "")
+        return base(argv, **kwargs)
+
+    deployment.host.run = execute
+    _populate(tmp_path / ".venv", case.live)
+    return case
+
+
+def _stages(case):
+    return [sync.stage for sync in case.syncs]
+
+
+def test_identical_dependencies_skip_the_sync_inside_the_outage(skip_sync, capsys):
+    deployment = skip_sync.deployment
+    assert cli.main(["service", "upgrade"]) == 0
+    # The target is merged inside the outage; the editable refresh runs once the service listens again.
+    assert _stages(skip_sync) == ["prepare", "after_start"]
+    assert "merge" in [argv[3] for argv in skip_sync.commands if len(argv) > 3 and argv[:2] == ["git", "-C"]]
+    assert deployment.events.index("stop") < deployment.events.index("start")
+    refresh = skip_sync.syncs[1]
+    assert refresh.env["UV_OFFLINE"] == "1" and refresh.env["UV_PROJECT_ENVIRONMENT"] == str(deployment.host.cwd / ".venv")
+    data = report(deployment)
+    assert data["dependency_sync"].startswith("skipped") and data["editable_refresh"] == "ok"
+    assert "dependency sync skipped" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("change", [
+    "older_version", "missing_package", "target_newer", "pyproject_scripts", "new_directory", "unreadable_target",
+    "unreadable_live", "pyproject_unparsable"])
+def test_any_difference_keeps_the_full_sync_after_the_stop(skip_sync, tmp_path, capsys, change):
+    if change == "older_version":
+        skip_sync.live["httpx"] = "0.27.0"
+        _populate(tmp_path / ".venv", {"httpx": "0.27.0"})
+        for entry in (tmp_path / ".venv/lib/python3.11/site-packages").glob("httpx-0.28.1*"):
+            entry.rmdir()
+    elif change == "missing_package":
+        for entry in (tmp_path / ".venv/lib/python3.11/site-packages").glob("anyio*"):
+            entry.rmdir()
+    elif change == "target_newer":
+        skip_sync.target["anyio"] = "4.10.0"
+    elif change == "pyproject_scripts":
+        skip_sync.target_pyproject += 'loopercli = "looper.loopercli:main"\n'
+    elif change == "new_directory":
+        skip_sync.target_layout += "\nlooper/agents/new_resources/data.json"
+    elif change == "unreadable_target":
+        skip_sync.target = {}
+    elif change == "unreadable_live":
+        import shutil
+        shutil.rmtree(tmp_path / ".venv/lib")
+    elif change == "pyproject_unparsable":
+        skip_sync.target_pyproject = "[project\n"
+    assert cli.main(["service", "upgrade"]) == 0
+    assert _stages(skip_sync) == ["prepare", "after_stop"]
+    assert skip_sync.syncs[1].env["UV_OFFLINE"] == "1"
+    data = report(skip_sync.deployment)
+    assert data["dependency_sync"].startswith("full") and "editable_refresh" not in data
+    assert "dependency sync skipped" not in capsys.readouterr().err
+
+
+def test_a_failed_editable_refresh_after_the_start_warns_and_keeps_the_upgrade(skip_sync, capsys):
+    skip_sync.refresh_fails = True
+    assert cli.main(["service", "upgrade"]) == 0
+    data = report(skip_sync.deployment)
+    assert data["status"] == "ok" and data["editable_refresh"].startswith("failed")
+    assert "refresh failed" in capsys.readouterr().err
+
+
+def test_a_version_only_pyproject_change_is_not_a_dependency_change(skip_sync):
+    from looper.agents import service as module
+
+    assert module._pyproject_fingerprint(_PYPROJECT.format(version="1.0.0")) == \
+        module._pyproject_fingerprint(_PYPROJECT.format(version="9.9.9"))
+    assert module._pyproject_fingerprint(_PYPROJECT.format(version="1.0.0")) != \
+        module._pyproject_fingerprint(_PYPROJECT.format(version="1.0.0").replace("httpx", "httpx>=1"))
