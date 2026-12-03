@@ -157,6 +157,39 @@ async def _read(kinds: Sequence[str], managers: Any) -> dict[str, dict[str, Any]
     return {kind: await attention.read_section(kind, managers, wide=True) for kind in kinds}
 
 
+async def pending_items(kinds: Sequence[str], *, older_than_days: int | None = None, managers: Any = None,
+                        now: datetime | None = None) -> list[tuple[str, dict[str, Any]]]:
+    """The pending items of ``kinds`` (older than ``older_than_days`` when given) as a filter selects them, with the
+    refusals of ``acknowledge``: an unreadable kind is a conflict, more than ``READ_MAX`` matches must be narrowed.
+    Read-only: the Manager's preview and its confirmation page list exactly what an acknowledgement would cover."""
+    _validate(None, {"kinds": list(kinds), **({} if older_than_days is None else {"older_than_days": older_than_days})},
+              0, "manager")
+    sections = await _read(kinds, managers)
+    unreadable = [kind for kind, read in sections.items() if read["state"] != "ok"]
+    if unreadable:
+        raise OpError(ErrorCode.CONFLICT, f"cannot read: {', '.join(unreadable)}")
+    if any(read["truncated"] for read in sections.values()):
+        raise OpError(ErrorCode.INVALID, f"more than {READ_MAX} items match: narrow it with older_than_days")
+    cutoff = None if older_than_days is None else (now or datetime.now(timezone.utc)) - timedelta(days=older_than_days)
+    return [(kind, item) for kind, read in sections.items() for item in read["pending"]
+            if cutoff is None or (isinstance(item.get("since"), datetime) and item["since"] <= cutoff)]
+
+
+async def keyed_items(keys: Sequence[str], managers: Any = None) -> tuple[list[tuple[str, dict[str, Any]]],
+                                                                         list[dict[str, str]], list[str]]:
+    """What ``acknowledge(keys=...)`` would resolve: (the listed items, the keys that cannot be acknowledged with
+    the operation to use instead, the keys no section lists). Read-only."""
+    _validate(list(keys), None, None, "manager")
+    keys = list(dict.fromkeys(keys))
+    refused = [r for key in keys if (r := _refusal(key)) is not None]
+    wanted = {key for key in keys if _refusal(key) is None}
+    sections = await _read(ACKABLE, managers)
+    chosen = [(kind, item) for kind, read in sections.items() if read["state"] == "ok"
+              for item in (*read["pending"], *read["acknowledged"]) if item["key"] in wanted]
+    found = {item["key"] for _, item in chosen}
+    return chosen, refused, [key for key in keys if key in wanted and key not in found]
+
+
 async def acknowledge(*, keys: list[str] | None = None, filter: dict[str, Any] | None = None,
                       expect_count: int | None = None, via: str, operator: str, managers: Any = None,
                       now: datetime | None = None) -> dict[str, Any]:

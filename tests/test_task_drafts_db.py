@@ -333,6 +333,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
     old = set(frozen["operation_ids"])
     assert ids - old == {
         "attention.ack", "attention.undo", "attention.intents_reject",  # operator-only, no Manager tool
+        "attention.manager_ack_get", "attention.manager_ack_update",  # operator-only switch of the Manager's tools
         "model_uses.list",  # read-only registry of where a model is called
         "model_uses.set", "model_uses.clear",  # write the global profile of one use (the role layer's own write)
         "mid_turn_steer.get", "mid_turn_steer.update",  # operator-only, no Manager tool
