@@ -1080,7 +1080,7 @@ reclaimed by the idle ticker or by closing the task). The tool tokens it holds
 (`ops/task_manager.py`) check both switches, so once it is off the running turn's
 further tool calls are refused with the token's usual rejection.
 The independent `task_manager` role defaults to Sonnet. Its global default is the role
-layer, set through Settings → Roles (`agent_settings.update_role`) and `model_uses.set`,
+layer, set through Settings → Roles, as a profile layer only (`agent_settings.update_role`) and `model_uses.set`,
 and read back from `agent_settings.get` and `model_uses.list`. A task profile override
 still takes precedence and does not rewrite that role layer. The role never inherits
 the owning Manager's profile or the shared default's profile. Saving a profile whose
@@ -1088,7 +1088,7 @@ runtime is not Claude Code is refused at save time: `agent_settings.update_role`
 answers `invalid` with `details.reason` `not_claude_code`; `model_uses.set` keeps
 `details.reason` `incompatible_profile` and lists `not_claude_code` in `details.reasons`.
 Other runtimes are refused rather than substituted. DSH does not name the task Manager
-among the roles it can run. The Manager settings tool's role list is unchanged.
+among the roles it can run. It has no role configuration row that its launch reads, so `roles.*` (Enabled, prompt, turns, timeout) does not take it. The Manager settings tool's role list is unchanged.
 
 Direct launches append the fixed task instructions and a bounded, fenced brief.
 They run inside Claude Code's Bash sandbox with the fixed configuration described below, keep the

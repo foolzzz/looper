@@ -37,6 +37,9 @@ const ROLES: readonly string[] = [
  *  their built-in one. */
 const SPAWNED: readonly string[] = ["advisor", "advice_check", "leads_check", "outbound_check", "memory_retro"];
 const showsLayer = (role: string) => ROLES.includes(role);
+/** The task Manager has a profile layer but no role configuration row that its launch reads (no Enabled switch,
+ *  prompt, turns or timeout), so its row is made from the settings, not from `roles.list`. */
+const LAYER_ONLY: readonly string[] = ["task_manager"];
 
 type RoleLayer = AgentSettings["roles"][AgentRole];
 
@@ -425,6 +428,9 @@ export function RolesSection({ sub }: { sub: string }) {
     );
   }
 
+  const layerOnlyRows: RoleConfig[] = settings
+    ? LAYER_ONLY.filter((role) => roleLayer(settings, role)).map((role) => ({ role, display_name: roleLabel(role) }) as RoleConfig)
+    : [];
   const nameOf = (config: RoleConfig) => (showsLayer(config.role) ? roleLabel(config.role) : config.display_name || config.role);
 
   return (
@@ -482,7 +488,8 @@ export function RolesSection({ sub }: { sub: string }) {
           </CollapsibleRow>
         )}
 
-        {configs.map((config) => {
+        {[...configs, ...layerOnlyRows].map((config) => {
+          const layerOnly = LAYER_ONLY.includes(config.role);
           const layer = settings && showsLayer(config.role) ? roleLayer(settings, config.role) : undefined;
           const name = nameOf(config);
           // History filters by the roles `runs.list` knows; the advisor's runs are under their task's Planner run.
@@ -504,7 +511,7 @@ export function RolesSection({ sub }: { sub: string }) {
               name={name}
               detail={config.display_name && config.display_name !== name ? config.display_name : undefined}
               summary={layer ? roleSummary(config.role, layer.effective, registry) : ""}
-              marks={!config.enabled && <Badge variant="outline" className="shrink-0">Disabled</Badge>}
+              marks={!layerOnly && !config.enabled && <Badge variant="outline" className="shrink-0">Disabled</Badge>}
             >
               {(marks) => (
                 <>
@@ -551,7 +558,7 @@ export function RolesSection({ sub }: { sub: string }) {
                     </section>
                   )}
 
-                  <section
+                  {!layerOnly && <section
                     aria-labelledby={`role-config-${config.role}`}
                     className={cn("space-y-3", layer && "border-t border-border pt-5")}
                   >
@@ -581,7 +588,7 @@ export function RolesSection({ sub }: { sub: string }) {
                         {toast.text}
                       </div>
                     )}
-                  </section>
+                  </section>}
                 </>
               )}
             </CollapsibleRow>

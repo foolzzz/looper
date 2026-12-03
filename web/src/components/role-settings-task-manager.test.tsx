@@ -15,9 +15,10 @@ const limits = {
   harness_max_chars: 20000, env_max_entries: 20, builtin_harness_prompt: "", builtin_boundaries: "",
   builtin_model: "m", builtin_profile: { profile_id: "shared", name: "Shared" }, budget_max_usd: 100, concurrency_max: 64,
 };
+// ``roles.list`` does not carry the task Manager: its launch reads none of a role configuration's fields.
 const config = {
-  role: "task_manager", display_name: "Task Manager", enabled: true, system_prompt: "Run the task.",
-  default_prompt: "Run the task.", timeout_seconds: 0, max_turns: 1,
+  role: "manager", display_name: "Manager", enabled: true, system_prompt: "Manage.",
+  default_prompt: "Manage.", timeout_seconds: 0, max_turns: 1,
 };
 const state = { values, effective };
 const settings = { limits, system: state, roles: { task_manager: state } };
@@ -73,4 +74,14 @@ it("saves a Claude Code profile and disables every other runtime", async () => {
   expect(JSON.parse(String(saved?.[1]?.body))).toEqual({
     role: "task_manager", values: { profile_id: "agent-claude-code-haiku-5-5" },
   });
+});
+
+it("offers the task Manager only its profile layer, with no role configuration controls", async () => {
+  await act(async () => root.render(<RolesSection sub="task_manager" />));
+  const panel = container.querySelector("#roles-task_manager-button")!.closest("div")!.parentElement!;
+  expect(container.querySelector("#role-task_manager-profile")).toBeTruthy();
+  expect(panel.textContent).not.toContain("Role prompt and limits");
+  expect(panel.textContent).not.toContain("Disabled");
+  expect(panel.querySelector("textarea")).toBeNull();
+  expect(fetcher.mock.calls.some(([path]) => String(path).includes("/roles/update"))).toBe(false);
 });
