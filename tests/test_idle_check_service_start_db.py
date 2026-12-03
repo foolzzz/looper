@@ -36,8 +36,8 @@ def test_enabling_idle_checks_reaches_the_next_tick_of_the_service_started_by_se
                            json.dumps({"operator_sender_id": "ou_idle_synthetic"}))
         await pool.execute("INSERT INTO projects (id, name) VALUES ('idle-project', 'Idle checks')")
         await pool.execute("INSERT INTO schedules (id, project_id, name, cron, timezone, requirement, "
-                           "consecutive_failures) VALUES ('idle-schedule', 'idle-project', 'Synthetic report', "
-                           "'0 9 * * *', 'UTC', 'Inspect report', 3)")
+                           "enabled, consecutive_failures) VALUES ('idle-schedule', 'idle-project', 'Synthetic report', "
+                           "'0 9 * * *', 'UTC', 'Inspect report', true, 3)")
         bus = MessageBus(runtime_root=tmp_path)
         wakes = []
         bus.subscribe_topic(MessageType.IDLE_CHECK_DUE, lambda envelope: wakes.append(envelope))
