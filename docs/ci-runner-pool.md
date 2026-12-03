@@ -91,7 +91,9 @@ run for more than 35 minutes (the shard timeout plus a 5 minute margin). It ends
 shard has finished, so slow hosted jobs neither hold it nor turn a healthy run red; it also ends if no pool shard job
 appears within 5 minutes. Its own limit is 50 minutes (15 + 30 + 5). Because the summary job leaves the pool after a
 failure, a lost pool no longer leaves the required check pending behind the pool's queue; the run is then re-run as
-described below. A watchdog that cannot read the API for ten polls in a row stops without failing the run.
+described below. One window remains: if the shards succeed and the pool is lost in the seconds before the summary
+job is assigned a pod, the summary waits in the pool's queue, and an ordinary cancel does not stop it; end that run
+with GitHub's force-cancel, then re-run with `runner=hosted`. A watchdog that cannot read the API for ten polls in a row stops without failing the run.
 
 If a run is stuck behind pool shards, "Re-run all jobs" runs the route job again, which now sees the long wait and
 sends everything to hosted runners. Do not use "Re-run failed jobs": it reuses the earlier route output, so the
@@ -145,6 +147,13 @@ Measured on this branch's head, four shards of a 4-way split at `-n 12` (one run
   read at the end of these runs, with 4 pods running, was 104 to 144 GB. Two runs of four pods (8 pods) were
   measured earlier with at least 54 GB available at the lowest point. Ten pods at once was **not** measured, so the
   default `PHY_POD_CAP` is 8, the size that was.
+- `review-tests` pods are counted in `PHY_POD_CAP` (they are `phy-looper` jobs), but a dispatch of that workflow is
+  never refused, so they can add pods on top of the cap. Measured on one run (185 tests from four files, 29 s): the job
+  cgroup peak was 4.6 GB and the database container's peak 1.5 GB (its database is on the disk, not a tmpfs, and it
+  has no memory limit), about 6 GB against about 21 GB for a pull-request shard. The figure depends on the selected
+  tests; a long DB-heavy selection was not measured. Two such pods next to eight shard pods stay inside the node
+  budget at the measured numbers (8 shard pods used at most 134 GB of the node's 188 GB; two review pods add about
+  12 GB); a larger number of concurrent review pods is not covered by any measurement.
 - If the **node** runs out of memory (other workloads share it) the kernel's OOM killer picks a process by its score;
   which one it would pick here (a database server, a test worker, or another pod's process) was not tested and is not
   stated. The two limits exist to make our own job fail first and clearly. What is verified is
