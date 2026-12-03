@@ -62,7 +62,7 @@ def system_responses(monkeypatch):
         _web_adapter=SimpleNamespace(healthcheck=lambda: {
             "channel": "web", "healthy": True, "active_sse_streams": 0}),
         _drain=DrainState(), _checks_now=AsyncMock(return_value=[]),
-        _has_session=lambda headers: False, _managers=None, _manager_ops=None,
+        _has_session=AsyncMock(return_value=False), _managers=None, _manager_ops=None,
         _started_at=datetime.now(timezone.utc), _scheduler=None, _worker_pool=None)
     # Use the handlers' result shapes: only health identifies the serving process.
     dashboard = asyncio.run(AgentHTTPServer._status_result(server, {}))
