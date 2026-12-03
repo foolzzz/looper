@@ -109,7 +109,7 @@ from .manager_session import MAIN_SESSION, ManagerSession, _Process, session_fie
 from . import background_turn, idle_check_turn, manager_budget, triage_background
 from .background_turn import completion_context as _completion_context  # noqa: F401 (router compatibility)
 from .. import lanes, lanes_settings
-from .. import manager_shell_sandbox
+from .. import manager_shell_sandbox, manager_work_dir
 from .manager_routing import RouteOutcome, SessionRouter
 from . import group_session
 from .. import session_routing, cost_guard, cost_hold_routing, cost_manager
@@ -859,6 +859,10 @@ def stopped_reply(partial: str, blocks: list[str]) -> str:
 class ManagerConfig:
     claude_bin: str = "claude"
     work_dir: Path = field(default_factory=lambda: Path.cwd())
+    # ``[manager] work_dir``: when set, each Manager's main session works in ``<work_dir_base>/<its id>`` instead of
+    # ``work_dir``, and its prompt names ``source_dir``, where the Looper source is. None: ``work_dir`` for all.
+    work_dir_base: Path | None = None
+    source_dir: Path | None = None
     ops_file: Path | None = None  # Looper's ops file, which the optional shell sandbox keeps unreadable
     max_context_tokens: int = 100_000
     http_ready: asyncio.Event | None = None
@@ -1046,10 +1050,17 @@ class ManagerAgent:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         return root
 
+    def _main_work_dir(self) -> Path:
+        """The directory of this Manager's main (and FULL-scope) session: its own under ``work_dir_base``, else
+        the shared ``work_dir``."""
+        if self._config.work_dir_base is None:
+            return self._config.work_dir
+        return manager_work_dir.manager_dir(self._config.work_dir_base, self.agent_id, self._runtime_root)
+
     def _session_work_dir(self) -> Path:
         session = self._session_now()
         if session.key == MAIN_SESSION or (session.scope is not None and session.scope.mode is LaunchMode.FULL):
-            return self._config.work_dir
+            return self._main_work_dir()
         path = self._session_root() / "work"
         path.mkdir(mode=0o700, exist_ok=True)
         return path
@@ -2912,6 +2923,11 @@ class ManagerAgent:
         if operator_inputs is None and chat_settings.turn_context_enabled():
             contract_name += "+TURN_CONTEXT_CONTRACT"
             contract += "\n" + TURN_CONTEXT_CONTRACT
+        if self._config.source_dir is not None and (
+                self._session_now().key == MAIN_SESSION
+                or (scope is not None and scope.mode is LaunchMode.FULL)):
+            contract_name += "+SOURCE_LOCATION"
+            contract += "\n" + manager_work_dir.source_note(self._config.source_dir)
         return build_system_prompt(
             harness=agent_settings.harness if allowed(SessionInput.HARNESS) else Harness("", Layer.BUILTIN),
             custom_prompt=agent_settings.profile.custom_prompt if allowed(SessionInput.PROFILE_PROMPT) else "",
@@ -3925,7 +3941,7 @@ class ManagerAgent:
         session = self._session_now()
         runtime = launch.runtime
         if session.key == MAIN_SESSION:
-            command = runtime.resident_command(launch.executable(self._config.claude_bin), cwd=self._config.work_dir,
+            command = runtime.resident_command(launch.executable(self._config.claude_bin), cwd=self._main_work_dir(),
                                                prompt_file=prompt_file, launch=launch)
         else:
             command = runtime.resident_command(launch.executable(self._config.claude_bin), cwd=self._session_work_dir(),
