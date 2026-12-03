@@ -229,6 +229,28 @@ def background(words: int) -> str:
     return "\n\n（以下是背景资料，仅供参考，不需要处理，也不要复述。）\n" + " ".join(out)
 
 
+BACKGROUND_PART_WORDS = 3500  # ~35 KB of text per message: far under lark-cli's 64 KiB line limit
+
+
+def background_parts(words: int) -> list[str]:
+    """``background(words)`` as messages of at most ``BACKGROUND_PART_WORDS`` words, each saying it needs no work."""
+    parts = []
+    for i, start in enumerate(range(0, words, BACKGROUND_PART_WORDS), 1):
+        chunk = background(min(BACKGROUND_PART_WORDS, words - start))
+        parts.append(f"背景资料第 {i} 段，只需回复“收到”，不要处理，也不要建任务。" + chunk)
+    return parts
+
+
+def unanswered_error(row: dict[str, Any], serve_log: Path, tail: int = 1500) -> str:
+    """Why a conversation's first message went unanswered, from what the run left: counts and the server log's end."""
+    try:
+        log = serve_log.read_text(encoding="utf-8", errors="replace")[-tail:].strip()
+    except OSError as exc:
+        log = f"(no server log: {exc})"
+    return (f"the first message got no answer in time (tasks={row['tasks']}, manager actions={row['actions']}, "
+            f"cost ${row['cost_usd']:.4f}); server log end: {log or '(empty)'}")
+
+
 def _event(stand_in: Any, conversation: str, message_id: str, text: str, *,
            sender: str | None = None, chat_id: str | None = None, group: bool | None = None) -> dict[str, Any]:
     group = conversation in GROUPS if group is None else group
@@ -404,12 +426,25 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
                          "seconds": round(time.monotonic() - started, 1), "cost_usd": final["cost_usd"],
                          "posts": [{k: v for k, v in p.items() if k != "text" or not args.no_text} for p in posts]}
             else:
-                ask = ASK + background(args.context_words) if conversation == "completion-long" else ASK
-                events = [_event(stand_in, conversation, "om_g1", SCHEDULE_ASK if schedule else ask)]
+                events = []
+                before = 0  # answers the background messages of completion-long have drawn
+                if conversation == "completion-long":
+                    # One long message cannot make a long session: lark-cli's event line is read with a 64 KiB
+                    # limit, so the background goes in as several messages, each answered before the next.
+                    for i, text in enumerate(background_parts(args.context_words), 1):
+                        events.append(_event(stand_in, conversation, f"om_bg{i}", text))
+                        world_file.write_text(json.dumps({**world, "events": events}), encoding="utf-8")
+                        before = i
+                        if not wait(lambda: sum(p["kind"] == "answer" for p in _posts(_calls(log))) >= i,
+                                    args.timeout / 3):
+                            break
+                        time.sleep(3)
+                events.append(_event(stand_in, conversation, "om_g1", SCHEDULE_ASK if schedule else ASK))
                 world_file.write_text(json.dumps({**world, "events": events}), encoding="utf-8")
                 answered = wait(lambda: (asyncio.run(state())["cron"] is not None if schedule
                                          else asyncio.run(state())["tasks"] > 0)
-                                and any(p["kind"] == "answer" for p in _posts(_calls(log))), args.timeout / 3)
+                                and sum(p["kind"] == "answer" for p in _posts(_calls(log))) > before,
+                                args.timeout / 3)
                 if answered and schedule:
                     time.sleep(3)
                     events.append(_event(stand_in, conversation, "om_g2", SCHEDULE_CHANGE))
@@ -420,7 +455,15 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
                     events.append(_event(stand_in, conversation, "om_g2", START))
                     world_file.write_text(json.dumps({**world, "events": events}), encoding="utf-8")
                     wait(finished, args.timeout + (EVENT_SECONDS if completion else 0))
+                if not answered:  # the first message got no answer: never a quiet row with zero everywhere
+                    final = asyncio.run(state())
+                    early = {"conversation": conversation, "passed": False, "unanswered": True,
+                             "tasks": final["tasks"], "seconds": round(time.monotonic() - started, 1),
+                             "cost_usd": final["cost_usd"], "posts": [], "actions": len(final["calls"])}
                 time.sleep(6 if completion else 3)
+        if early is not None and early.get("unanswered"):
+            early["error"] = unanswered_error(early, root / "serve.log")
+            print(f"ERROR {conversation}: {early['error']}", file=sys.stderr, flush=True)
         if early is not None:  # the server has stopped and the database is still up
             runner.settle_recorded_launches(held_scope, database_url)
             return early
@@ -484,8 +527,8 @@ def main() -> int:
     parser.add_argument("--conversations", default="group,direct",
                         help="comma-separated: group, direct, group-schedule, completion-direct, completion-group "
                              "(completion: both), vault-direct, vault-group (vault: both)")
-    parser.add_argument("--context-words", type=int, default=60000,
-                        help="completion-long: words of background text in the first message")
+    parser.add_argument("--context-words", type=int, default=10500,
+                        help="completion-long: words of background text, sent as messages of 3500 words")
     parser.add_argument("--max-budget-usd", type=float, default=2.0, help="each Claude Code run's cap")
     parser.add_argument("--completion-setting", choices=("dm_only", "unset", "off"), default="dm_only",
                         help="the completion conversations' manager.completion_turns: dm_only (set explicitly, the "

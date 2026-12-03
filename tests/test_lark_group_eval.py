@@ -118,3 +118,18 @@ def test_failed_and_long_conversations_are_the_operators_direct_chats():
 def test_the_background_text_is_long_and_deterministic():
     text = lg.background(1000)
     assert text == lg.background(1000) and len(text.split()) > 1000 and lg.background(0).count("alpha") == 0
+
+
+def test_an_unanswered_first_message_is_an_error_with_the_server_log_end(tmp_path):
+    log = tmp_path / "serve.log"
+    log.write_text("x" * 5000 + "\nmanager turn refused: prompt too long\n", encoding="utf-8")
+    row = {"tasks": 0, "actions": 0, "cost_usd": 0.0}
+    text = lg.unanswered_error(row, log)
+    assert "no answer" in text and "prompt too long" in text and len(text) < 1800
+    assert "no server log" in lg.unanswered_error(row, tmp_path / "missing.log")
+
+
+def test_the_background_goes_in_messages_far_under_the_event_line_limit():
+    parts = lg.background_parts(10500)
+    assert len(parts) == 3 and all(len(p.encode()) < 48_000 for p in parts)
+    assert lg.background_parts(0) == [] and len(lg.background_parts(3501)) == 2
