@@ -228,12 +228,15 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
     script.write_text(stand_in._STAND_IN.format(log=str(log), world=str(world_file), bot=stand_in.BOT_OPEN_ID))
     (bin_dir / "lark-cli").write_text(f"#!/bin/sh\nexec {shlex.join([sys.executable, str(script)])} \"$@\"\n")
     (bin_dir / "lark-cli").chmod(0o755)
+    held_scope = None
     if session is None:
         ledger = getattr(args, "spend_ledger", None)
+        held_scope = None if ledger is None else SpendScope.open(ledger, conversation, 1, args.model)
         runner.install_claude(bin_dir, mode="real", real_claude=args.claude, max_budget_usd=args.max_budget_usd,
-                              spend=None if ledger is None else SpendScope.open(ledger, conversation, 1, args.model))
+                              spend=held_scope)
     else:
         session.install(bin_dir, root)
+        held_scope = getattr(session, "scope", None)
     with runner.fresh_database(args.pg_url) as (database_url, _):
         async def seed() -> None:
             pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2)
@@ -327,11 +330,13 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
             **({"home": root / "home"} if session is not None and args.fake else {}),
             **({"env": extra_env} if extra_env else {}),
             **({"turn_wait": runner.TURN_SETTLE_SEC} if on_ledger else {}))
+        early: dict[str, Any] | None = None
         if session is not None:
             with server() as api:
                 row = session.run(api, database_url, world_file, log, world, work)
             if on_ledger:  # the server has stopped: every run it recorded is in
                 row["cost_usd"] = max(row["cost_usd"], runner.recorded_spend(database_url))
+            runner.settle_recorded_launches(held_scope, database_url)
             return row
         with server() as api:
             runner.select_agent(api, agent=None, model=args.model)
@@ -357,26 +362,31 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
                 time.sleep(3)  # the answer's last edit
                 final = asyncio.run(state())
                 posts = _posts(_calls(log))
-                return {"conversation": conversation, **score_vault(conversation, posts, final["calls"]),
-                        "seconds": round(time.monotonic() - started, 1), "cost_usd": final["cost_usd"],
-                        "posts": [{k: v for k, v in p.items() if k != "text" or not args.no_text} for p in posts]}
-            events = [_event(stand_in, conversation, "om_g1", SCHEDULE_ASK if schedule else ASK)]
-            world_file.write_text(json.dumps({**world, "events": events}), encoding="utf-8")
-            answered = wait(lambda: (asyncio.run(state())["cron"] is not None if schedule
-                                     else asyncio.run(state())["tasks"] > 0)
-                            and any(p["kind"] == "answer" for p in _posts(_calls(log))), args.timeout / 3)
-            if answered and schedule:
-                time.sleep(3)
-                events.append(_event(stand_in, conversation, "om_g2", SCHEDULE_CHANGE))
+                early = {"conversation": conversation, **score_vault(conversation, posts, final["calls"]),
+                         "seconds": round(time.monotonic() - started, 1), "cost_usd": final["cost_usd"],
+                         "posts": [{k: v for k, v in p.items() if k != "text" or not args.no_text} for p in posts]}
+            else:
+                events = [_event(stand_in, conversation, "om_g1", SCHEDULE_ASK if schedule else ASK)]
                 world_file.write_text(json.dumps({**world, "events": events}), encoding="utf-8")
-                wait(lambda: sum(p["kind"] == "answer" for p in _posts(_calls(log))) >= 2, args.timeout / 3)
-            elif answered:
-                time.sleep(3)  # the answer's last edit
-                events.append(_event(stand_in, conversation, "om_g2", START))
-                world_file.write_text(json.dumps({**world, "events": events}), encoding="utf-8")
-                wait(finished, args.timeout + (EVENT_SECONDS if completion else 0))
-            time.sleep(6 if completion else 3)
+                answered = wait(lambda: (asyncio.run(state())["cron"] is not None if schedule
+                                         else asyncio.run(state())["tasks"] > 0)
+                                and any(p["kind"] == "answer" for p in _posts(_calls(log))), args.timeout / 3)
+                if answered and schedule:
+                    time.sleep(3)
+                    events.append(_event(stand_in, conversation, "om_g2", SCHEDULE_CHANGE))
+                    world_file.write_text(json.dumps({**world, "events": events}), encoding="utf-8")
+                    wait(lambda: sum(p["kind"] == "answer" for p in _posts(_calls(log))) >= 2, args.timeout / 3)
+                elif answered:
+                    time.sleep(3)  # the answer's last edit
+                    events.append(_event(stand_in, conversation, "om_g2", START))
+                    world_file.write_text(json.dumps({**world, "events": events}), encoding="utf-8")
+                    wait(finished, args.timeout + (EVENT_SECONDS if completion else 0))
+                time.sleep(6 if completion else 3)
+        if early is not None:  # the server has stopped and the database is still up
+            runner.settle_recorded_launches(held_scope, database_url)
+            return early
         final = asyncio.run(state())
+        runner.settle_recorded_launches(held_scope, database_url)
     posts = _posts(_calls(log))
     task = final["task"] or {}
     if conversation == "group-schedule":
