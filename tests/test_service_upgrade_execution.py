@@ -187,7 +187,7 @@ def report(deployment):
 def test_service_deployment_uses_configured_ipv6_host(deployment, monkeypatch, capsys, mode):
     case = deployment
     mgr = service.manager(case.host, "test")
-    mgr.ops = lambda: SimpleNamespace(host="::")
+    mgr.ops = lambda: SimpleNamespace(host="::", path=None)
     operation = case.host.system_operation
     requests, connections = [], []
 
