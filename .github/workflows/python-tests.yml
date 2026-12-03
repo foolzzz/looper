@@ -116,7 +116,16 @@ jobs:
     env:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       LOOPER_TEST_SHARD: ${{ matrix.shard }}/8
+      # setup-python's Linux builds find libpython only under /opt/hostedtoolcache, the hosted runners' own tool cache.
+      # Under any other path a child process started without LD_LIBRARY_PATH (keepers, the MCP server) exits 127.
+      AGENT_TOOLSDIRECTORY: /opt/hostedtoolcache
     steps:
+      - name: Use the hosted tool cache path on the self-hosted pool
+        if: needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper'
+        run: |
+          sudo mkdir -p /opt/hostedtoolcache
+          sudo chown "$(id -u):$(id -g)" /opt/hostedtoolcache
+
       - name: Increase PostgreSQL lock capacity
         if: needs.changes.outputs.docs_only != 'true'
         run: |
@@ -148,6 +157,10 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         with:
           python-version: "3.11"
+
+      - name: Check that Python starts without LD_LIBRARY_PATH
+        if: needs.changes.outputs.docs_only != 'true'
+        run: env -u LD_LIBRARY_PATH python -c 'import sys; print(sys.version)'
 
       - uses: actions/setup-node@v7
         if: needs.changes.outputs.docs_only != 'true'
