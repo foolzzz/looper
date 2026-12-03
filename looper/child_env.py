@@ -61,7 +61,17 @@ AGENT_RUN_ENV = "LOOPER_AGENT_RUN"
 # Set only for a task's own Manager. Like AGENT_RUN_ENV it is never inherited, only added to that child's run.
 TASK_MANAGER_ENV = "LOOPER_TASK_MANAGER"
 
+# The knowledge vault's own variables (the vault client's profile, URL and key): an agent Looper launches never gets
+# one, whichever layer set it (the server's environment, the Agent settings, the provider). Vault writes go through
+# Looper's own tools, not through a client the agent configures for itself.
+VAULT_PREFIX = "OBS_"
+
 _allowed: set[str] = set(NAMES)
+
+
+def without_vault(env: Mapping[str, str]) -> dict[str, str]:
+    """``env`` less every vault variable (``VAULT_PREFIX``, whatever the case)."""
+    return {name: value for name, value in env.items() if not name.upper().startswith(VAULT_PREFIX)}
 
 
 def allow(*names: str) -> None:
