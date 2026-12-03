@@ -1,13 +1,13 @@
 # RFC：工作日晨报 v0（`morning_brief`）
 
-- **状态：** 草案，随本 PR 合入。默认关闭。
+- **状态：** 草案，随本 PR 合入。现已默认开启（没有设置行就是开；存了非 `true` 的值才关）。
 - **需求：** 工作日早上，在操作者的时区，把等他处理的（Needs you 汇总）、今天到期的提醒、昨夜被送达规则推迟的主动消息合成一条私聊；事件分流打开时追加进摘要的事件。所有节都空就不发。同一天只发一次，重启和两个进程都不会再发。
 - **相关：** [主动消息的送达层 RFC](proactive-delivery-v0.zh-CN.md)（`deliver()`、`digest_date`）；[需要你处理 RFC](assistant-needs-you-v0.zh-CN.md)（汇总）；[一次性提醒 RFC](reminders-v0.zh-CN.md)。
 - **不做：** 昨天完成的任务、异常和承诺；节假日；卡片按钮；由模型改写晨报；把被推迟消息的原文存进 `proactive_deliveries`（那张表没有正文，晨报只写出种类、原因、时间和关联 id）。
 
 ## 1. 什么时候发
 
-- 开关 `morning_brief.enabled`（默认 `false`）、时间 `morning_brief.time`（`HH:MM`，默认 `09:15`）和补发截止时间 `morning_brief.cutoff`。未存截止时间时，发送时间早于 12:00 则截止为 12:00，否则为发送时间加三小时、最晚本地日末 24:00（不含）；21:30 推导为 24:00，23:59 也有到午夜前的非空窗口。显式存储的截止时间仍用 `HH:MM`，必须晚于发送时间；存量截止时间不满足时忽略并告警一次，采用同一推导规则。只有操作者能读写，经 `morning_brief.get` 和 `morning_brief.update`（高风险，要确认）；读回给出有效 `cutoff` 和 `cutoff_source`（`stored` 或 `derived`），`cutoff` 为 `HH:MM` 字符串或类型化边界 `{"kind":"end_of_day"}`（24:00，不含），内部对应 `MorningBriefBoundary.END_OF_DAY`，不用特殊时间字符串。`cutoff: null` 恢复推导。不进客户端看得到的 `chat_settings`，Manager 的工具里也没有。
+- 开关 `morning_brief.enabled`（没有这一行时按内置默认开；存了值时只有 `true` 是开）、时间 `morning_brief.time`（`HH:MM`，默认 `09:15`）和补发截止时间 `morning_brief.cutoff`。未存截止时间时，发送时间早于 12:00 则截止为 12:00，否则为发送时间加三小时、最晚本地日末 24:00（不含）；21:30 推导为 24:00，23:59 也有到午夜前的非空窗口。显式存储的截止时间仍用 `HH:MM`，必须晚于发送时间；存量截止时间不满足时忽略并告警一次，采用同一推导规则。只有操作者能读写，经 `morning_brief.get` 和 `morning_brief.update`（高风险，要确认）；读回给出有效 `cutoff` 和 `cutoff_source`（`stored` 或 `derived`），`cutoff` 为 `HH:MM` 字符串或类型化边界 `{"kind":"end_of_day"}`（24:00，不含），内部对应 `MorningBriefBoundary.END_OF_DAY`，不用特殊时间字符串。`cutoff: null` 恢复推导。不进客户端看得到的 `chat_settings`，Manager 的工具里也没有。
 - 时区是 `user.timezone`，由每轮上下文保管（`turn_context.zone()`，和送达层同一个）；没有或不认识时用服务器时区。晨报不另存一份时区。
 - 工作日是周一到周五，没有节假日：周一到周五的假日照发。本地时间到达设定的时分后，只在截止时间之前补发（不含截止时间本身）。免打扰始终拦截晨报；结束时仍在窗口内才补发，否则未消费摘要留到下一工作日；即使截止为日末，跨午夜的免打扰也不会延长当天窗口。钟拨过那个分钟时，缺口后仍在窗口内的第一次检查补发；同一个本地日期重复的那一小时只发一次（行的键是本地日期）。
 - 周末不发，也不写行。

@@ -21,7 +21,7 @@ import pytest
 from looper.agents.managers_api import ManagerDefinition, ManagerTools
 from looper.agents.message import MessageType
 from looper.agents.ops.service import MANAGER_TOOLS, ManagerOps, Platform, scope_for
-from tests.db_support import DSN, run_db
+from tests.db_support import DSN, explicit_proactive_switches_off, run_db
 from tests.test_gate_channels_db import _gate, _gate_step
 from tests.test_managers_schema_db import _manager
 from tests.test_ops_tasks_db import _Chat, _error, _project
@@ -94,6 +94,9 @@ def _bump(pool: Any, **sets: str) -> Any:
 def test_a_managers_listing_is_its_scope_and_follows_the_database(monkeypatch: pytest.MonkeyPatch,
                                                                   tmp_path: Path) -> None:
     async def test(pool: Any) -> None:
+        # The proactive-message switches are on when their row is absent; pin them off so the frozen
+        # MANAGER_TOOLS listing keeps describing an installation that explicitly opted out.
+        await explicit_proactive_switches_off(pool)
         chat, _ = await _review(pool, tmp_path, tools="tasks")
         names = [tool["name"] for tool in chat.ops.listing()]
         assert names == list(chat.ops.scope.tools)
@@ -219,6 +222,7 @@ def test_projects_are_read_only_for_a_tasks_manager_and_the_refusal_is_audited(m
 
 def test_a_set_scope_swaps_everything_at_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     async def test(pool: Any) -> None:
+        await explicit_proactive_switches_off(pool)
         chat, _ = await _review(pool, tmp_path, tools="tasks")
         before = len(chat.ops.listing())
         (answer,) = await chat.say("x", ("looper_projects", {"action": "create", "name": "new"}))

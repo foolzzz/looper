@@ -33,6 +33,7 @@ from .task_notice import NotifyTarget, TargetKind
 logger = logging.getLogger(__name__)
 
 ENABLED_KEY = "reminders.enabled"
+DEFAULT_ENABLED = True
 TICK_SECONDS = 10.0
 GRACE = timedelta(minutes=2)  # due at most this long ago, a reminder is on time (12 ticks; a restart, a slow tick)
 CATCH_UP = timedelta(hours=36)  # of a chat's missed reminders, only the newest due within this is sent
@@ -46,9 +47,9 @@ _WEEKDAYS = "一二三四五六日"
 
 
 async def enabled(db: Any = None) -> bool:
-    """Whether reminders are on (``reminders.enabled`` is ``true``; no row is off)."""
-    stored = await system_settings.get_settings([ENABLED_KEY], pool=db)
-    return stored.get(ENABLED_KEY) == "true"
+    """Whether reminders are on: no row takes ``DEFAULT_ENABLED``, a row is on only when it is ``true``."""
+    value = (await system_settings.get_settings([ENABLED_KEY], pool=db)).get(ENABLED_KEY)
+    return DEFAULT_ENABLED if value is None else value == "true"
 
 
 async def reminders_on() -> bool:

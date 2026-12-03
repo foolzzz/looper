@@ -24,7 +24,7 @@ from looper.agents.ops import leads as ops_leads
 from looper.agents.ops import session_search
 from looper.agents.ops.service import MANAGER_TOOLS, ManagerOps, Platform, scope_for
 from looper.db import connection, managers, projects, tasks
-from tests.db_support import DSN, dropped_tables, run_with_channel_configs
+from tests.db_support import DSN, dropped_tables, explicit_proactive_switches_off, run_with_channel_configs
 from tests.test_leads_manager_default_off import _prepared
 from tests.test_manager_tools_db import _converse
 
@@ -120,6 +120,7 @@ def test_off_the_manager_is_launched_as_before_and_on_only_the_search_is_added(
 ) -> None:
     async def test(pool: Any) -> None:
         prepared = _prepared(monkeypatch)
+        await explicit_proactive_switches_off(pool)
         assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key LIKE 'manager.session%'") == 0
         off = await _converse(tmp_path / "off", [[("looper_overview", {})]], ["hi"])
         await _switch(pool)
@@ -153,6 +154,7 @@ def _refused_turns() -> list[Turn]:
 @pytest.mark.usefixtures("own_sessions")
 def test_only_the_users_own_turns_of_the_default_manager_have_it(monkeypatch: pytest.MonkeyPatch) -> None:
     async def test(pool: Any) -> None:
+        await explicit_proactive_switches_off(pool)
         await _operator(pool)
         await _say(pool, "chat-old", DECISION)
         ops = _ops()

@@ -22,7 +22,7 @@ from looper.agents.ops import leads as ops_leads
 from looper.agents.ops.service import ManagerOps, Platform, scope_for
 from tests import leads_support as sup
 from tests import subscription_support as stream
-from tests.db_support import DSN, run_with_channel_configs
+from tests.db_support import DSN, explicit_proactive_switches_off, run_with_channel_configs
 from tests.test_manager_tools_db import _converse
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -93,6 +93,7 @@ async def _trail(pool: Any) -> list[Any]:
 
 def test_only_the_default_manager_lists_it_and_only_while_leads_are_on(monkeypatch: pytest.MonkeyPatch) -> None:
     async def test(pool: Any) -> None:
+        await explicit_proactive_switches_off(pool)
         ops = _ops()
         assert TOOL not in _names(await ops.current_listing(_web()))
         await _seed(pool)
@@ -234,6 +235,7 @@ def test_the_manager_searches_over_mcp_and_its_reply_says_what_it_searched(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     async def test(pool: Any) -> None:
+        await explicit_proactive_switches_off(pool)
         await _seed(pool, count=2)
         chat = await _converse(tmp_path, [[(TOOL, {"query": "aurora"})]], ["Aurora 的上线时间定了吗？"], bound=True)
         assert chat.tools[-1] == TOOL

@@ -18,10 +18,11 @@ it, so "why didn't you tell me" has an answer. The rules, first match wins:
 
 The digest a deferred message goes into (``Decision.digest_date``) is named by the local date pushes resume on:
 the end of the next quiet hours (the next local day when there are none). With the system setting
-``delivery.enabled`` off (the default) a send point that switch controls does not call ``deliver``. The morning
-brief has its own switch: it calls ``deliver`` when it runs, and ``decide`` records the decision only while
-``delivery.enabled`` is on. On, a send point calls ``decide``, which reads the policy and the chat's count,
-decides and records the decision in ``proactive_deliveries`` once per message.
+``delivery.enabled`` explicitly off a send point that switch controls does not call ``deliver``; without a stored
+row the layer is on by default. The morning brief has its own switch: it calls ``deliver`` when it runs, and
+``decide`` records the decision only while ``delivery.enabled`` is on. On, a send point calls ``decide``, which
+reads the policy and the chat's count, decides and records the decision in ``proactive_deliveries`` once per
+message.
 """
 
 from __future__ import annotations

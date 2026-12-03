@@ -1,5 +1,5 @@
-"""The delivery layer's switch (``delivery.enabled``) stays operator-only, off by default, and leaves the chat settings
-clients see unchanged."""
+"""The delivery layer's switch (``delivery.enabled``) stays operator-only, on by default, and leaves the chat
+settings clients see unchanged. An explicit stored off keeps the old default-off path byte for byte."""
 
 import asyncio
 import json
@@ -42,25 +42,28 @@ def settings(monkeypatch):
     return stored, writes
 
 
-
-
-def test_the_switch_is_off_by_default_stored_loaded_and_reset(settings):
+def test_the_switch_is_on_by_default_stored_loaded_and_reset(settings):
     stored, writes = settings
 
     async def check():
         await chat_settings.load()
+        assert chat_settings.delivery_enabled() is True
+        assert await chat_settings.update_delivery(False) == {"enabled": False}
+        assert stored["delivery.enabled"] == "false"
+        # An explicit off is the old default-off path, byte for byte, and survives a restart.
+        await chat_settings.load()
         assert chat_settings.delivery_enabled() is False
+        await chat_settings.update_delivery(None)
+        assert "delivery.enabled" not in stored and chat_settings.delivery_enabled() is True
         assert await chat_settings.update_delivery(True) == {"enabled": True}
         assert stored["delivery.enabled"] == "true"
         chat_settings.set_delivery_enabled(False)  # a restart
         await chat_settings.load()
         assert chat_settings.delivery_enabled() is True
-        await chat_settings.update_delivery(None)
-        assert "delivery.enabled" not in stored and chat_settings.delivery_enabled() is False
         stored["delivery.enabled"] = "garbage"
         await chat_settings.load()
         assert chat_settings.delivery_enabled() is False
-        assert len(writes) == 2
+        assert len(writes) == 3
 
     asyncio.run(check())
 
@@ -114,8 +117,8 @@ def test_the_operator_reads_and_changes_it_through_v1(tmp_path, monkeypatch, set
         await chat_settings.load()
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            for action, body, expected in (("get", {}, False), ("update", {"enabled": True}, True),
-                                           ("get", {}, True), ("update", {"enabled": None}, False)):
+            for action, body, expected in (("get", {}, True), ("update", {"enabled": True}, True),
+                                           ("get", {}, True), ("update", {"enabled": None}, True)):
                 status, _, answer = await _send(server, f"POST /api/v1/proactive_delivery/{action}",
                                                 _bearer(TOKEN), json.dumps(body))
                 assert status == 200 and answer["result"] == {"enabled": expected}, answer
@@ -125,7 +128,7 @@ def test_the_operator_reads_and_changes_it_through_v1(tmp_path, monkeypatch, set
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("value,expected", [(True, "true"), (False, "false"), (None, "false")])
+@pytest.mark.parametrize("value,expected", [(True, "true"), (False, "false"), (None, "true")])
 def test_turning_it_on_or_off_asks_first(settings, value, expected):
     operation = api_v1.find("POST", "/api/v1/proactive_delivery/update")
     assert operation.risk == "high" and operation.confirms

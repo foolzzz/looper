@@ -11,8 +11,8 @@ from tests.db_support import run_db, v1_api
 
 # prefix, read action, write action, stored key, field, on, off, default
 SWITCHES = (
-    ("attention", "settings_get", "settings_update", "attention.enabled", "enabled", True, False, False),
-    ("reminders_settings", "get", "update", "reminders.enabled", "enabled", True, False, False),
+    ("attention", "settings_get", "settings_update", "attention.enabled", "enabled", True, False, True),
+    ("reminders_settings", "get", "update", "reminders.enabled", "enabled", True, False, True),
     ("stable_context_settings", "get", "update", "manager.stable_context", "enabled", True, False, False),
     ("decision_snapshots_settings", "get", "update", "decision_snapshots.enabled", "enabled", True, False, False),
     ("leads_search_settings", "get", "update", "leads.search_mode", "mode", "fulltext", "words", "words"),

@@ -18,6 +18,10 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+### Changed
+
+- **Proactive messages are on by default.** The `delivery.enabled`, `morning_brief.enabled`, `reminders.enabled`, `status_card.enabled` and `attention.enabled` switches now treat a missing `system_settings` row as on; a stored value other than `true` still turns each one off, and an explicit off keeps the previous path byte for byte. A morning brief is still sent only to a configured operator direct chat, and every class-b path stays quiet when its channel, operator or other precondition is missing. Reminders being on adds the three operator-only reminder tools to the default Manager; no tool text changes.
+
 ## [2.15.54] - 2026-12-03
 
 Frozen at `e698e4ab3` (the merge of [#2032](https://github.com/foolzzz/looper/pull/2032), the v2.15.53 release pull request): everything merged to main after the v2.15.53 scope freeze `caaa0efc5` that is not in the `v2.15.53` tag, seven pull requests. The release body is [docs/releases/v2.15.54.md](docs/releases/v2.15.54.md). No database migration and no dependency change.
