@@ -47,14 +47,14 @@ OPERATIONS = (
               level=ActionLevel.INSIDE),  # stores only Looper's own feature switch
     Operation("attention.manager_ack_get", "POST", "/api/v1/attention/manager_ack_get",
               "Read whether the Manager may acknowledge needs-you items.",
-              "Read whether the default Manager may acknowledge needs-you items for the operator. Disabled by "
-              "default; it takes effect only while attention.enabled is on.",
+              "Read whether the Manager may acknowledge needs-you items. It may for the operator's own turns only. "
+              "Disabled by default; it takes effect only while attention.enabled is on.",
               _object({}, closed=True), _object({"enabled": _BOOL, "in_effect": _BOOL}, closed=True),
               operator_only=True, level=ActionLevel.INSIDE),  # reads only Looper's own feature setting
     Operation("attention.manager_ack_update", "POST", "/api/v1/attention/manager_ack_update",
               "Let the Manager acknowledge needs-you items, or not.",
-              "Let the default Manager acknowledge or reject needs-you items when the operator asks in their own "
-              "chat. Null restores the default, off. Off, the Manager has no such tool and its prompt is unchanged. "
+              "Let the Manager acknowledge needs-you items, or not. When on, the default Manager acknowledges or "
+              "rejects items when the operator asks in their own chat. Null restores the default, off. Off, the Manager has no such tool and its prompt is unchanged. "
               "In a turn that holds outside content it asks the operator to confirm a list Looper generates.",
               _object({"enabled": {"type": ["boolean", "null"]}}, closed=True),
               _object({"enabled": _BOOL, "in_effect": _BOOL}, closed=True), risk="high", confirms=True,
