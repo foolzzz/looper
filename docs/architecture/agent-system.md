@@ -2849,17 +2849,20 @@ Manager tools.
 
   The adapter can also build a tool-less launch (`Launch.no_tools`), always on
   that CLI path (the runner mode delegates it) and only for the pinned version.
-  Five roles select it: the advisor and its judge (`advice_check`), the
-  outbound check and the two memory roles (`memory_draft`, `memory_retro`);
-  each runs as a spawned run through the one-shot CLI path and reads only its
-  final text reply. A runtime serves a role when its capabilities cover what
-  the role needs (`ROLE_CAPABILITIES`) and, when it declares
-  `RuntimeAdapter.result_shapes`, the role's `ROLE_RESULT_SHAPES` entry is among
-  them (`runtimes.serves_role`, checked by `check_roles`, `spawn` and the
-  processor). DSH declares every shape it served before and the spawned text
-  reply, not the extraction shape of the processor and the leads check: a DSH
-  profile is refused for those two, where it is chosen and again where the run
-  launches. The roles it served before keep working, the task Manager
+  Seven roles select it: the advisor and its judge (`advice_check`), the
+  outbound check, the two memory roles (`memory_draft`, `memory_retro`), the
+  processor (its four uses: subscription, extraction, intent recognition, leads
+  backfill) and the leads check. The first five run as spawned runs and read
+  only their final text reply; the processor and the leads check run through
+  `processor.run`, the same one-shot CLI path, and their code parses the reply
+  (a failed, empty or unreadable run behaves as on any runtime, and its cost is
+  checked by the processor's own path). A runtime serves a role when its
+  capabilities cover what the role needs (`ROLE_CAPABILITIES`) and, when it
+  declares `RuntimeAdapter.result_shapes`, the role's `ROLE_RESULT_SHAPES` entry
+  is among them (`runtimes.serves_role`, checked by `check_roles`, `spawn` and
+  the processor). DSH declares every shape, so every role whose launch has no
+  tool is served; a stored DSH runtime without `no_tools` is still refused. The
+  roles it served before keep working, the task Manager
   included. The outbound check's verdict gates a message the same way on DSH as
   elsewhere: a timeout, a crash, an empty or an unparseable reply blocks it. Only this launch replaces the system prompt
   (`replaces_prompt_without_tools`, read through `runtimes.can_replace_for`):

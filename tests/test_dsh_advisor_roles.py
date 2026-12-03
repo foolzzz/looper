@@ -1,8 +1,7 @@
 """The roles a DSH profile serves, and what its tool-less launch does around them.
 
-DSH serves the advisor and its judge (``advice_check``), the outbound check and the two memory roles in a launch
-with no tool, and nothing else of the tool-less roles: the processor and the leads check are refused where a
-profile is chosen for them and again where they launch. A launch with tools keeps appending to DSH's own system
+DSH serves the advisor and its judge (``advice_check``), the outbound check, the two memory roles, the processor
+and the leads check in a launch with no tool: every tool-less role. A launch with tools keeps appending to DSH's own system
 prompt; only a launch without tools replaces it.
 """
 
@@ -31,7 +30,7 @@ from tests.test_dsh_runtime import PROVIDER, _run_launch
 DSH = adapter("dsh")
 # What a DSH profile served before its tool-less launch, and the roles opened with it, in two stages.
 SERVED_BEFORE = {"manager", "planner", "worker", "explorer", "reviewer"}
-OPENED = {"advisor", "advice_check", "outbound_check", "memory_draft", "memory_retro"}
+OPENED = {"advisor", "advice_check", "outbound_check", "memory_draft", "memory_retro", "processor", "leads_check"}
 REFUSED = [role.value for role in NO_HARNESS_ROLES if role.value not in OPENED]
 
 
@@ -51,19 +50,13 @@ def test_the_roles_a_dsh_runtime_serves_are_the_old_ones_and_exactly_the_opened_
     assert runtimes.serves_role(DSH, "task_manager")
 
 
-def test_refused_roles_are_the_two_that_read_other_peoples_messages_as_extracted_items():
-    assert set(REFUSED) == {"processor", "leads_check"}
+def test_no_tool_less_role_is_refused_on_dsh():
+    assert REFUSED == []
 
 
 @pytest.mark.parametrize("role", sorted(OPENED | SERVED_BEFORE | {"task_manager"}))
 def test_a_dsh_profile_can_be_chosen_for_the_roles_it_serves(tmp_path, role):
     check_roles(_profile(tmp_path), [role])
-
-
-@pytest.mark.parametrize("role", REFUSED)
-def test_a_dsh_profile_is_refused_when_chosen_for_the_processor_or_the_leads_check(tmp_path, role):
-    with pytest.raises(RegistryError, match="runs only the"):
-        check_roles(_profile(tmp_path), [role])
 
 
 @pytest.mark.parametrize("role", sorted(OPENED))
@@ -81,18 +74,12 @@ def _settings(tmp_path) -> AgentSettings:
 @pytest.mark.parametrize("role", sorted(OPENED))
 def test_a_spawned_run_launches_for_every_opened_role(tmp_path, role):
     settings = _settings(tmp_path)
-    launch = Launch(settings, role=AgentType(role), access=Access.ADVISOR)
-    assert spawn._problem(settings, launch, role) is None
+    extraction = role in {"processor", "leads_check"}  # run by the processor module, not by a spawned child
+    launch = Launch(settings, role=AgentType(role), access=None if role == "processor" else Access.ADVISOR)
+    if not extraction:
+        assert spawn._problem(settings, launch, role) is None
     assert processor._problem(settings, AgentType(role)) is None
     assert launch.no_tools and can_replace_for(DSH, launch)
-
-
-@pytest.mark.parametrize("role", REFUSED)
-def test_a_spawned_run_is_refused_at_launch_for_the_processor_and_the_leads_check(tmp_path, role):
-    settings = _settings(tmp_path)
-    launch = Launch(settings, role=AgentType(role), access=None if role == "processor" else Access.ADVISOR)
-    assert "runs only the" in spawn._problem(settings, launch, role)
-    assert "runs only the" in processor._problem(settings, AgentType(role))
 
 
 def test_the_roles_check_does_not_change_a_runtime_that_has_no_allowlist(tmp_path):
