@@ -1,0 +1,326 @@
+"""The Looper-shipped platform tools plugin of the DSH sdk entry (dsh_plugins/platform) and its composition.
+
+The role's looper_* tools are registered in the sdk process and forward to the serve's agent API with the run's own
+token; the serve decides what the token may do. These tests pin: the composition's tool list gains exactly the role's
+platform tools (and the guard allows exactly those), the token never reaches the patch file or the model's shell, a
+call reaches the agent API with the run's token and DSH's call id, a tool outside the role is refused, a late call
+after the token's revocation is answered in words, the 100 KB bound equals the runner path's, and a launch without
+platform tools is unchanged.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from looper.agents.runtimes import dsh_sdk_composition as sdk
+from looper.agents.runtimes.api.tools import tool_outcome
+
+HARNESS = Path(__file__).with_name("dsh_plugin_harness.mjs")
+TOKEN = "synthetic-run-token"
+TOOLS = (
+    {"name": "looper_room_post", "description": "Post to the room.",
+     "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+    {"name": "looper_room_inbox", "description": "Read the inbox.", "inputSchema": {"type": "object", "properties": {}}},
+)
+needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+
+
+def _platform(**overrides):
+    values = dict(url="http://127.0.0.1:9", token=TOKEN, tools=TOOLS, turn="turn-1")
+    values.update(overrides)
+    return sdk.PlatformTools(**values)
+
+
+def _compose(tmp_path, **overrides):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+    arguments = dict(root=tmp_path / "process", role="worker", route="deepseek-official", model="deepseek-flash",
+                     base_url="http://127.0.0.1:9", workspace=workspace, inherited={"PATH": "/usr/bin", "LANG": "C"},
+                     binding={"DEEPSEEK_API_KEY": "synthetic-key"})
+    arguments.update(overrides)
+    return sdk.compose(**arguments)
+
+
+def _inserts(patch):
+    return {item["id"]: item for row in patch for item in row.get("insert", [])}
+
+
+# --- composition ---------------------------------------------------------------------------------------------------
+
+
+def test_the_composition_gains_exactly_the_platform_tools_and_the_guard_allows_exactly_them(tmp_path):
+    plain = _compose(tmp_path / "a")
+    composition = _compose(tmp_path / "b", platform=_platform())
+    assert composition.tools == (*plain.tools, "looper_room_inbox", "looper_room_post")
+    inserts = _inserts(composition.patch)
+    assert inserts["looper-dsh-guard"]["config"]["allow"] == [*sdk.WORKER_TOOLS, "looper_room_inbox", "looper_room_post"]
+    platform = inserts["looper-dsh-platform"]
+    assert platform["name"] == (sdk.PLUGIN_DIR / "platform" / "index.js").as_uri()
+    assert set(platform["config"]) == {"url", "tools", "turn"} and platform["config"]["turn"] == "turn-1"
+    assert [tool["name"] for tool in platform["config"]["tools"]] == ["looper_room_post", "looper_room_inbox"]
+    composition.require_active(stderr="", tool_names=list(composition.tools))
+    with pytest.raises(sdk.PluginInactive):
+        composition.require_active(stderr="", tool_names=list(plain.tools))
+    with pytest.raises(sdk.PluginInactive):
+        composition.require_active(stderr="LOOPER_PLATFORM_DENY_ALL: no run token in the environment")
+
+
+def test_without_platform_tools_the_patch_environment_and_tools_are_unchanged(tmp_path):
+    plain = _compose(tmp_path / "a")
+    for index, platform in enumerate((None, _platform(tools=()))):
+        other = _compose(tmp_path / f"b{index}", platform=platform)
+        assert other.tools == plain.tools
+        assert json.dumps(other.patch, sort_keys=True).replace(str(tmp_path / f"b{index}"), "") == json.dumps(
+            plain.patch, sort_keys=True).replace(str(tmp_path / "a"), "")
+        assert sdk.PLATFORM_TOKEN_ENV not in other.env
+        assert list(_inserts(other.patch)) == ["looper-dsh-guard", "looper-dsh-bash"]
+
+
+def test_the_token_is_in_the_process_environment_only(tmp_path):
+    composition = _compose(tmp_path, platform=_platform())
+    assert composition.env[sdk.PLATFORM_TOKEN_ENV] == TOKEN
+    assert TOKEN not in composition.patch_file.read_text() and TOKEN not in json.dumps(composition.patch)
+    assert TOKEN not in repr(composition) and TOKEN not in repr(_platform())
+    # The model's shell is the bash plugin's allowlist, built from the environment minus DSH_* and the key.
+    shell = _inserts(composition.patch)["looper-dsh-bash"]["config"]["envNames"]
+    assert sdk.PLATFORM_TOKEN_ENV not in shell and sdk.KEY_ENV not in shell
+    # Neither settings nor the service's own environment can set it.
+    with pytest.raises(sdk.CompositionRefused):
+        _compose(tmp_path / "s", settings={sdk.PLATFORM_TOKEN_ENV: "x"})
+    inherited = {"PATH": "/usr/bin", sdk.PLATFORM_TOKEN_ENV: "from-service"}
+    assert sdk.PLATFORM_TOKEN_ENV not in _compose(tmp_path / "i", inherited=inherited).env
+
+
+@pytest.mark.parametrize("bad", [
+    {"name": "bash", "description": "x", "inputSchema": {"type": "object"}},
+    {"name": "mcp__looper__x", "description": "x", "inputSchema": {"type": "object"}},
+    {"name": "looper_x", "description": "x", "inputSchema": {"type": "array"}},
+    {"name": "looper_x", "description": 3, "inputSchema": {"type": "object"}},
+    {"name": "looper_x", "description": "x", "inputSchema": {"type": "object"}, "extra": 1},
+    {"name": "looper_x", "description": "x"},
+])
+def test_a_malformed_or_foreign_tool_entry_is_refused(bad):
+    with pytest.raises(sdk.CompositionRefused):
+        _platform(tools=(bad,))
+
+
+def test_a_repeated_tool_a_bad_address_and_a_missing_token_are_refused():
+    with pytest.raises(sdk.CompositionRefused):
+        _platform(tools=(TOOLS[0], TOOLS[0]))
+    for url in ("", "file:///x", "ftp://h/", "http://user:pw@127.0.0.1:9", "http://"):
+        with pytest.raises(sdk.CompositionRefused):
+            _platform(url=url)
+    for token in ("", "has space", "line\nbreak"):
+        with pytest.raises(sdk.CompositionRefused):
+            _platform(token=token)
+
+
+def test_a_user_plugin_cannot_take_a_platform_tool_name_or_the_plugin_id(tmp_path):
+    user = [{"id": "ro", "name": "file:///x/index.js", "config": {}}]
+    with pytest.raises(sdk.CompositionRefused, match="platform tool"):
+        _compose(tmp_path / "a", platform=_platform(), plugins=user, plugin_tools=["looper_room_post"])
+    with pytest.raises(sdk.CompositionRefused):
+        _compose(tmp_path / "b", plugins=[{**user[0], "id": "looper-dsh-platform"}], plugin_tools=["ro_tool"])
+    assert "looper-dsh-platform" in sdk.RESERVED_IDS
+
+
+def test_a_read_only_composition_has_no_platform_tools(tmp_path):
+    with pytest.raises(sdk.CompositionRefused):
+        _compose(tmp_path, read_only=True, platform=_platform())
+
+
+def test_the_platform_plugin_comes_before_user_plugins_and_each_keeps_its_row(tmp_path):
+    user = [{"id": "ro", "name": "file:///x/index.js", "config": {"a": 1}}]
+    composition = _compose(tmp_path, platform=_platform(), plugins=user, plugin_tools=["ro_tool"])
+    assert list(_inserts(composition.patch)) == ["looper-dsh-guard", "looper-dsh-bash", "looper-dsh-platform", "ro"]
+    assert composition.tools[-3:] == ("ro_tool", "looper_room_inbox", "looper_room_post")
+
+
+# --- the plugin, run in node against a stand-in agent API ----------------------------------------------------------
+
+
+class _Api:
+    """A stand-in for the serve's agent API: records every request, answers from ``replies``."""
+
+    def __init__(self):
+        self.requests: list[dict] = []
+        self.replies: list[tuple[int, object]] = []
+        api = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                api.requests.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()},
+                                     "body": json.loads(body)})
+                status, payload = api.replies.pop(0) if api.replies else (200, {"status": "ok", "result": {}})
+                data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def api():
+    stand_in = _Api()
+    yield stand_in
+    stand_in.close()
+
+
+def _run(tmp_path, plugin, scenario, *, token=TOKEN):
+    path = tmp_path / "scenario.json"
+    path.write_text(json.dumps(scenario))
+    env = {"PATH": "/usr/bin:/bin", **({sdk.PLATFORM_TOKEN_ENV: token} if token else {})}
+    node = shutil.which("node")
+    done = subprocess.run([node, str(HARNESS), str(sdk.PLUGIN_DIR / plugin / "index.js"), str(path)], cwd=tmp_path,
+                          env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout), done.stderr
+
+
+def _config(api, **overrides):
+    return {"url": api.url, "tools": list(TOOLS), "turn": "turn-1", **overrides}
+
+
+@needs_node
+def test_the_plugin_registers_exactly_the_configured_tools_with_their_schemas(tmp_path, api):
+    out, _ = _run(tmp_path, "platform", {"config": _config(api)})
+    assert out["registered"] == ["looper_room_post", "looper_room_inbox"]
+    assert out["schemas"]["looper_room_post"] == {**TOOLS[0]["inputSchema"], "type": "object"}
+
+
+@needs_node
+def test_a_call_reaches_the_agent_api_with_the_runs_token_and_the_call_and_turn_ids(tmp_path, api):
+    api.replies = [(200, {"status": "ok", "result": {"posted": True}})]
+    out, _ = _run(tmp_path, "platform", {"config": _config(api), "calls": [
+        {"tool": "looper_room_post", "args": {"text": "héllo"}, "callId": "call-7"}]})
+    assert out["calls"] == [{"ok": True, "value": '{"status": "ok", "result": {"posted": true}}'}]
+    [request] = api.requests
+    assert request["path"] == "/api/agent/v1/ops/looper_room_post" and request["body"] == {"text": "héllo"}
+    assert request["headers"]["authorization"] == f"Bearer {TOKEN}"
+    assert request["headers"]["x-looper-call"] == "call-7" and request["headers"]["x-looper-turn"] == "turn-1"
+
+
+@needs_node
+def test_no_turn_header_without_a_configured_turn(tmp_path, api):
+    config = _config(api)
+    del config["turn"]
+    _run(tmp_path, "platform", {"config": config, "calls": [{"tool": "looper_room_inbox", "callId": "c"}]})
+    assert "x-looper-turn" not in api.requests[0]["headers"]
+
+
+@needs_node
+def test_an_error_answer_is_an_error_result_and_a_refused_tool_says_so(tmp_path, api):
+    refused = {"status": "error", "error": {"code": "forbidden", "message": "looper_x is not one of your tools"}}
+    api.replies = [(200, refused), (200, {"status": "needs_confirmation", "id": "c1"})]
+    out, _ = _run(tmp_path, "platform", {"config": _config(api), "calls": [
+        {"tool": "looper_room_post", "args": {"text": "a"}, "callId": "c1"},
+        {"tool": "looper_room_post", "args": {"text": "b"}, "callId": "c2"}]})
+    assert out["calls"][0] == {"ok": False, "error": json.dumps(refused)}
+    assert out["calls"][1]["ok"] is True and "needs_confirmation" in out["calls"][1]["value"]
+
+
+@needs_node
+def test_a_call_after_the_tokens_revocation_is_answered_in_words(tmp_path, api):
+    api.replies = [(401, {"error": "this run's token no longer works: its run ended"}), (503, b"not json")]
+    out, _ = _run(tmp_path, "platform", {"config": _config(api), "calls": [
+        {"tool": "looper_room_post", "args": {"text": "late"}, "callId": "c1"},
+        {"tool": "looper_room_inbox", "callId": "c2"}]})
+    assert out["calls"][0] == {"ok": False, "error": "Looper did not run the tool looper_room_post: HTTP 401: "
+                                                     "this run's token no longer works: its run ended"}
+    assert out["calls"][1] == {"ok": False, "error": "Looper did not run the tool looper_room_inbox: HTTP 503"}
+
+
+@needs_node
+def test_an_unreachable_serve_and_a_non_object_answer_are_error_results(tmp_path, api):
+    api.replies = [(200, b"[1]")]
+    out, _ = _run(tmp_path, "platform", {"config": _config(api), "calls": [
+        {"tool": "looper_room_inbox", "callId": "c1"}]})
+    assert out["calls"][0]["error"] == "Looper did not run the tool looper_room_inbox: its answer is not a JSON object"
+    api.close()
+    out, _ = _run(tmp_path, "platform", {"config": _config(api), "calls": [{"tool": "looper_room_inbox", "callId": "c"}]})
+    assert out["calls"][0] == {"ok": False, "error": "Looper did not run the tool looper_room_inbox: no answer from Looper"}
+
+
+@needs_node
+def test_a_stopped_turn_aborts_the_call(tmp_path, api):
+    # A server that never answers: the call ends when the turn is aborted, and says it may still have run.
+    import socket
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    try:
+        url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        out, _ = _run(tmp_path, "platform", {"config": _config(api, url=url), "calls": [
+            {"tool": "looper_room_inbox", "callId": "c", "abortAfterMs": 300}]})
+    finally:
+        sock.close()
+    assert out["calls"][0] == {"ok": False, "error": "Stopped before Looper answered the call to looper_room_inbox; "
+                                                     "it may still have run."}
+
+
+@needs_node
+def test_the_answer_is_bounded_exactly_like_the_runner_paths(tmp_path, api):
+    big = {"status": "ok", "result": {"rows": ["é" * 40 + str(i) for i in range(4000)], "n": 3, "f": None, "t": True}}
+    small = {"status": "ok", "result": {"a": [1, 2.5, "x\ny\"z"], "b": {"c": None}, "u": "日本語"}}
+    api.replies = [(200, big), (200, small)]
+    out, _ = _run(tmp_path, "platform", {"config": _config(api), "calls": [
+        {"tool": "looper_room_inbox", "callId": "1"}, {"tool": "looper_room_inbox", "callId": "2"}]})
+    expected_big, expected_small = tool_outcome(big).text, tool_outcome(small).text
+    assert len(expected_big.encode()) <= 102_400 and "cut from" in expected_big
+    assert out["calls"][0]["value"] == expected_big
+    assert out["calls"][1]["value"] == expected_small
+
+
+@needs_node
+def test_a_waiting_tool_gets_more_time_and_other_tools_the_default(tmp_path, api):
+    source = (sdk.PLUGIN_DIR / "platform" / "index.js").read_text()
+    # Same constants as the stdio forwarder (mcp_server.py): 120 s, +20 s margin, the three waiting tools.
+    from looper.agents import mcp_server
+    assert f"REQUEST_TIMEOUT_S = {int(mcp_server.REQUEST_TIMEOUT_SECONDS)}" in source
+    assert f"WAIT_MARGIN_S = {int(mcp_server.WAIT_MARGIN_SECONDS)}" in source
+    for name in mcp_server.WAITING_TOOLS:
+        assert f"'{name}'" in source
+
+
+@needs_node
+def test_an_unusable_config_registers_nothing_and_says_so_on_stderr(tmp_path, api):
+    cases = [(_config(api), None), (_config(api, url="file:///x"), TOKEN), (_config(api, tools=[]), TOKEN),
+             (_config(api, tools=[{**TOOLS[0], "name": "bash"}]), TOKEN),
+             (_config(api, tools=[TOOLS[0], TOOLS[0]]), TOKEN), (_config(api, turn=""), TOKEN)]
+    for config, token in cases:
+        out, stderr = _run(tmp_path, "platform", {"config": config}, token=token)
+        assert out["registered"] == [] and "LOOPER_PLATFORM_DENY_ALL" in stderr
+
+
+@needs_node
+def test_the_guard_allows_the_platform_tools_of_the_role_and_refuses_any_other(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    allow = [*sdk.WORKER_TOOLS, "looper_room_post"]
+    out, _ = _run(tmp_path, "guard", {"config": {"allow": allow, "roots": [str(workspace)], "cwd": str(workspace)},
+                                      "guard": [{"name": "looper_room_post", "arguments": {}},
+                                                {"name": "looper_room_inbox", "arguments": {}},
+                                                {"name": "looper_tasks", "arguments": {}}]})
+    assert out["guard"][0] is None
+    assert out["guard"][1] == "LOOPER_TOOL: looper_room_inbox is not enabled for this session"
+    assert out["guard"][2].startswith("LOOPER_TOOL: looper_tasks is not enabled")
