@@ -8,6 +8,8 @@ import json
 import logging
 import os
 import stat
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -18,6 +20,7 @@ from looper.agents.agent_settings import AgentType
 from looper.agents.failures import Failure, FailureCause, Signal
 from looper.agents.knowledge import AgentKnowledge
 from looper.agents.runtimes import agy_login, agy_usage
+from looper.agents.runtimes.base import RuntimeUnsupported
 from looper.agents.runtimes.agy import (
     AgyRuntime, WorkspaceHooksRefused, workspace_hooks_refusal,
 )
@@ -135,17 +138,121 @@ def test_the_adapters_login_problem_is_the_signed_out_notice(tmp_path):
 # --- A run's authentication error and the failure types ---
 
 
-def test_an_acp_authentication_error_in_a_run_reaches_the_login_state_and_a_success_clears_it(tmp_path):
-    inside, _ = _binary(tmp_path, "echo ok")
+def test_an_acp_authentication_error_in_a_run_shows_the_notice_and_the_next_launch_probes_again(tmp_path):
+    inside, counter = _binary(tmp_path, "echo ok")
     assert asyncio.run(agy_login.launch_problem(inside)) is None  # the probe says signed in
+    assert len(_calls(counter)) == 1
     _, events, _ = _run(tmp_path, "auth_error", "failing")
     result = events[-1]
     assert result["login_required"] is True and result["errors"][0].startswith(agy_login.SIGNED_OUT_NOTICE)
-    # Whatever the probe last said, the run's report stands: never a silent failure.
-    assert asyncio.run(agy_login.launch_problem(inside)) == agy_login.SIGNED_OUT_NOTICE
+    # Never a silent failure: the notice shows at once, from what a view knows without asking agy.
     assert agy_login.cached_status(inside).state is agy_login.LoginState.NOT_LOGGED_IN
-    _run(tmp_path, "success", "succeeding")
-    assert asyncio.run(agy_login.launch_problem(inside, wait=False)) is None
+    # The operator signed in again: the launch is not refused on the run's word, the fresh probe decides and starts.
+    assert asyncio.run(agy_login.launch_problem(inside)) is None
+    assert len(_calls(counter)) == 2
+    assert agy_login.cached_status(inside).state is agy_login.LoginState.LOGGED_IN
+
+
+def test_still_signed_out_after_an_in_run_failure_the_probe_gives_the_notice(tmp_path):
+    outside, counter = _binary(tmp_path, "echo 'Please sign in' >&2; exit 1")
+    _run(tmp_path, "auth_error", "failing")
+    assert asyncio.run(agy_login.launch_problem(outside)) == agy_login.SIGNED_OUT_NOTICE
+    assert len(_calls(counter)) == 1
+
+
+def test_a_probe_in_flight_when_a_run_reports_a_sign_out_does_not_publish_its_old_answer(tmp_path):
+    release = tmp_path / "release"
+    inside, counter = _binary(tmp_path, f'while [ ! -e "{release}" ]; do sleep 0.05; done; echo ok')
+    done = []
+    thread = threading.Thread(target=lambda: done.append(agy_login.cached_probe(inside)))
+    thread.start()
+    deadline = time.monotonic() + 5
+    while not _calls(counter) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    agy_login.note_run_signed_out()
+    release.write_text("go")
+    thread.join(10)
+    assert done and done[0].state is agy_login.LoginState.LOGGED_IN  # its caller gets the answer
+    assert agy_login._probed == {}  # but the cache does not keep it: the next launch asks again
+
+
+def test_an_unrelated_error_that_mentions_credentials_or_authorization_is_not_a_sign_out(tmp_path):
+    for scenario in ("mcp_authorization_error",):
+        _, events, _ = _run(tmp_path, scenario, scenario)
+        assert "login_required" not in events[-1]
+    assert agy_login.cached_status("x") is None
+
+
+def test_a_probe_that_takes_seconds_never_delays_the_event_loops_notes(tmp_path):
+    release = tmp_path / "release"
+    slow, counter = _binary(tmp_path, f'while [ ! -e "{release}" ]; do sleep 0.05; done; echo ok')
+    thread = threading.Thread(target=agy_login.cached_probe, args=(slow,))
+    thread.start()
+    deadline = time.monotonic() + 5
+    while not _calls(counter) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert _calls(counter), "the probe subprocess did not start"
+    try:
+        started = time.monotonic()
+        agy_login.note_run_succeeded()
+        agy_login.note_run_signed_out()
+        agy_login.note_run_succeeded()
+        assert time.monotonic() - started < 0.5  # the probe is still running (it waits for ``release``)
+        assert thread.is_alive()
+    finally:
+        release.write_text("go")
+        thread.join(10)
+
+
+def test_callers_during_a_probe_share_it(tmp_path):
+    release = tmp_path / "release"
+    slow, counter = _binary(tmp_path, f'while [ ! -e "{release}" ]; do sleep 0.05; done; echo ok')
+    answers = []
+    threads = [threading.Thread(target=lambda: answers.append(agy_login.cached_probe(slow))) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + 5
+    while not _calls(counter) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    time.sleep(0.2)
+    release.write_text("go")
+    for thread in threads:
+        thread.join(10)
+    assert len(_calls(counter)) == 1 and [a.state for a in answers] == [agy_login.LoginState.LOGGED_IN] * 4
+
+
+def test_a_run_success_keeps_a_signed_in_answer_and_drops_a_signed_out_one(tmp_path):
+    inside, counter = _binary(tmp_path, "echo ok")
+    asyncio.run(agy_login.launch_problem(inside))
+    agy_login.note_run_succeeded()
+    asyncio.run(agy_login.launch_problem(inside))
+    assert len(_calls(counter)) == 1  # successful runs do not multiply probes
+    outside, _ = _binary(tmp_path, "echo 'Please sign in'; exit 1", "agy2")
+    asyncio.run(agy_login.launch_problem(outside))
+    agy_login.note_run_succeeded()
+    assert agy_login.cached_status(outside) is None
+
+
+def test_the_probe_and_the_usage_poll_run_in_a_neutral_directory(tmp_path):
+    marker = tmp_path / "cwd.txt"
+    executable, _ = _binary(tmp_path, f'pwd -P >> "{marker}"; echo ok')
+    agy_login.probe_login(executable)
+    agy_usage.run_usage(executable)
+    here = {Path(line).resolve() for line in marker.read_text().splitlines()}
+    assert here == {Path(os.sep).resolve()}
+
+
+def test_a_relative_executable_is_refused_by_the_profile_check_and_never_probed(tmp_path, monkeypatch):
+    with pytest.raises(RuntimeUnsupported, match="absolute"):
+        AGY.check_pairing(_provider(), "gemini-4-neon-low", executable="agy")
+    AGY.check_pairing(_provider(), "gemini-4-neon-low", executable=str(tmp_path / "agy"))
+    AGY.check_pairing(_provider(), "gemini-4-neon-low", executable="")
+    shim, shim_calls = _binary(tmp_path, "echo ok", "agy")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    assert agy_login.probe_login("agy").state is agy_login.LoginState.UNKNOWN
+    assert agy_usage.run_usage("agy") is None
+    assert _calls(shim_calls) == []
 
 
 def test_other_run_failures_leave_the_login_state_alone(tmp_path):
