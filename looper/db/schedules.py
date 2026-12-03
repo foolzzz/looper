@@ -989,10 +989,17 @@ async def first_run_at(conn: Db, schedule_id: str) -> datetime | None:
 
 
 # The one definition of a failing schedule, used by the Schedules page and by the work list's total.
+# A schedule the operator turned off is not failing, even with counters or alerts still set: enabled is
+# false and pause_reason is empty (the dashboard writes no reason) or 'operator' (PauseReason.OPERATOR).
+# The pause Looper writes itself stays failing: 'unanswered' (PauseReason.UNANSWERED, written by
+# unanswered_pushes.claim_pause). 'budget' and 'quota' are not an operator turn-off, so a counter on them
+# still counts; no writer sets those two reasons on a schedule.
+_NOT_OPERATOR_OFF = "(s.enabled OR (s.pause_reason IS NOT NULL AND s.pause_reason <> 'operator'))"
 FAILING_PREDICATE = (
-    "(s.consecutive_failures > 0 OR s.failures_alert_at IS NOT NULL OR s.stale_alert_at IS NOT NULL "
+    f"({_NOT_OPERATOR_OFF} AND ("
+    "s.consecutive_failures > 0 OR s.failures_alert_at IS NOT NULL OR s.stale_alert_at IS NOT NULL "
     "OR s.deadline_alert_at IS NOT NULL OR s.overlap_alert_at IS NOT NULL "
-    "OR (NOT s.enabled AND s.pause_reason = 'unanswered'))")
+    "OR (NOT s.enabled AND s.pause_reason = 'unanswered')))")
 
 
 async def failing_count(*, project_id: str | None = None, db: Db | None = None) -> int:
@@ -1004,8 +1011,9 @@ async def failing_count(*, project_id: str | None = None, db: Db | None = None) 
 
 
 async def failing(*, db: Db | None = None) -> list[dict[str, Any]]:
-    """The failing schedules (failures in a row, or an alert active), those with an alert first, each with its
-    project and the status of its last finished run."""
+    """The failing schedules (failures in a row, an alert active, or paused as unanswered), those with an alert
+    first, each with its project and the status of its last finished run. A schedule the operator turned off is
+    not included."""
     db = db or get_pool()
     rows = await db.fetch(
         f"""
