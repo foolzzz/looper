@@ -9,7 +9,8 @@ values), tables, constraints, indexes, triggers and the rows the migrations and 
 printed with the template's schema on the search path, so the script holds no schema name and runs against whatever
 schema is on the connection's path. Extensions live in ``public`` and are not copied.
 
-A template is keyed by a fingerprint of the migration code (everything under ``looper/db`` plus the live registry),
+A template is keyed by a fingerprint of the migration code (the import closure of ``looper/db`` within the
+repository, plus the live registry),
 so a change to a migration, to the registry, or to the schema file builds another template. If the template holds
 an object kind the script cannot recreate, ``unsupported`` says so and ``run_db`` keeps the migration path; the
 structure test then fails until the script learns the kind.
@@ -17,6 +18,7 @@ structure test then fails until the script learns the kind.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 from pathlib import Path
 from typing import Any
@@ -32,18 +34,71 @@ def _q(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def _module_file(root: Path, name: str) -> Path | None:
+    base = root.joinpath(*name.split("."))
+    for candidate in (base.with_suffix(".py"), base / "__init__.py"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _imported_names(path: Path, root: Path) -> set[str]:
+    """Every ``looper`` module a file names in an import statement, wherever the statement sits."""
+    relative = path.relative_to(root).with_suffix("")
+    package = list(relative.parts if path.name == "__init__.py" else relative.parts[:-1])
+    if path.name == "__init__.py":
+        package = package[:-1]
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_bytes())):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                base = package[: len(package) - node.level + 1] if node.level > 1 else package
+                module = ".".join([*base, *([node.module] if node.module else [])])
+            else:
+                module = node.module or ""
+            names.add(module)
+            names.update(f"{module}.{alias.name}" for alias in node.names)  # a submodule imported by name
+    return {n for n in names if n == "looper" or n.startswith("looper.")}
+
+
+def source_closure(root: Path, start: Path) -> list[Path]:
+    """The repository files the schema build can import: ``start``'s ``.py`` files and, transitively, every
+    ``looper`` module they import (with the packages' ``__init__`` files, which run on import)."""
+    seen: dict[Path, None] = {}
+    pending = sorted(start.rglob("*.py"))
+    while pending:
+        path = pending.pop()
+        if path in seen:
+            continue
+        seen[path] = None
+        for name in _imported_names(path, root):
+            parts = name.split(".")
+            for end in range(1, len(parts) + 1):  # the module and every package above it
+                found = _module_file(root, ".".join(parts[:end]))
+                if found is not None and found not in seen:
+                    pending.append(found)
+    return sorted(seen)
+
+
+def source_digest(root: Path, start: Path) -> str:
+    digest = hashlib.sha256()
+    for path in source_closure(root, start):
+        digest.update(f"\0{path.relative_to(root)}\0".encode() + path.read_bytes())
+    for path in sorted(start.rglob("*.sql")):
+        digest.update(f"\0{path.relative_to(root)}\0".encode() + path.read_bytes())
+    return digest.hexdigest()
+
+
 def _source_digest() -> str:
-    """Every file under ``looper/db``, read once: the files do not change while a test run is going."""
+    """The import closure of ``looper/db``, read once: the files do not change while a test run is going."""
     global _sources
     if _sources is None:
         from looper.db import connection
 
-        root = Path(connection.__file__).resolve().parent
-        digest = hashlib.sha256()
-        for path in sorted(root.rglob("*")):
-            if path.suffix in (".py", ".sql"):
-                digest.update(f"\0{path.relative_to(root)}\0".encode() + path.read_bytes())
-        _sources = digest.hexdigest()
+        start = Path(connection.__file__).resolve().parent
+        _sources = source_digest(start.parent.parent, start)
     return _sources
 
 
