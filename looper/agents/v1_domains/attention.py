@@ -7,7 +7,7 @@ client does not see. The operator can change its default-off switch through ``at
 from .. import attention, attention_acks
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _OBJ, _BOOL
-from ..ops import ErrorCode, OpError
+from ..ops import ErrorCode, OpError, attention_ack
 from ..ops.service import _plain
 
 _ITEM = _object({"key": _STR, "title": _STR, "context": _STR, "since": _NULL_STR, "href": _NULL_STR,
@@ -45,6 +45,20 @@ OPERATIONS = (
               _object({"enabled": {"type": ["boolean", "null"]}}, closed=True),
               _object({"enabled": _BOOL}, closed=True), risk="high", confirms=True, operator_only=True,
               level=ActionLevel.INSIDE),  # stores only Looper's own feature switch
+    Operation("attention.manager_ack_get", "POST", "/api/v1/attention/manager_ack_get",
+              "Read whether the Manager may acknowledge needs-you items.",
+              "Read whether the default Manager may acknowledge needs-you items for the operator. Disabled by "
+              "default; it takes effect only while attention.enabled is on.",
+              _object({}, closed=True), _object({"enabled": _BOOL, "in_effect": _BOOL}, closed=True),
+              operator_only=True, level=ActionLevel.INSIDE),  # reads only Looper's own feature setting
+    Operation("attention.manager_ack_update", "POST", "/api/v1/attention/manager_ack_update",
+              "Let the Manager acknowledge needs-you items, or not.",
+              "Let the default Manager acknowledge or reject needs-you items when the operator asks in their own "
+              "chat. Null restores the default, off. Off, the Manager has no such tool and its prompt is unchanged. "
+              "In a turn that holds outside content it asks the operator to confirm a list Looper generates.",
+              _object({"enabled": {"type": ["boolean", "null"]}}, closed=True),
+              _object({"enabled": _BOOL, "in_effect": _BOOL}, closed=True), risk="high", confirms=True,
+              operator_only=True, level=ActionLevel.INSIDE),  # stores only Looper's own feature switch
     Operation("attention.summary", "POST", "/api/v1/attention/summary",
               "Read what needs the operator now.",
               "Read what needs the operator now. The sections: user gates waiting for an answer, a Manager's "
@@ -88,6 +102,12 @@ OPERATIONS = (
 
 
 async def impact(server, operation, arguments, principal, headers):
+    if operation.operation_id == "attention.manager_ack_update":
+        value = arguments["enabled"]
+        return (f"Set {attention_ack.SETTING_KEY} to {str(value is True).lower()}"
+                f"{' (built-in default)' if value is None else ''}? "
+                "On, the Manager can acknowledge or reject needs-you items when you ask in your own chat; in a turn "
+                "that read outside content it asks you to confirm the list first.")
     if operation.operation_id != "attention.settings_update":
         return None
     value = arguments["enabled"]
@@ -101,6 +121,10 @@ async def run(server, operation, arguments, principal, headers):
         return {"enabled": await attention.enabled()}
     if operation.operation_id == "attention.settings_update":
         return await attention.update(arguments["enabled"])
+    if operation.operation_id == "attention.manager_ack_get":
+        return await attention_ack.view()
+    if operation.operation_id == "attention.manager_ack_update":
+        return await attention_ack.update(arguments["enabled"])
     if not await attention.enabled():
         raise OpError(ErrorCode.CONFLICT, "the needs-you summary is not enabled (system setting attention.enabled)")
     managers = getattr(server, "_managers", None)

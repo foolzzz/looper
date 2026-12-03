@@ -117,7 +117,7 @@ from ..mid_turn_input import MidTurnInputs
 from ..ops import QuotingBlock, Turn, TurnOrigin, intents_recognize as ops_recognize, leads as ops_leads, manager_vault as ops_vault
 from ..ops.service import _operator_turn, tools_down_reply
 from ..ops import session_search as ops_sessions
-from ..ops import memory_propose as ops_memory
+from ..ops import attention_ack as ops_attention_ack, memory_propose as ops_memory
 from ..task_notice import Notice, ends_task, web_end_text
 from ..ops.reminders import TOOL_NAMES as REMINDER_TOOLS
 from .. import task_notice_delivery
@@ -2100,6 +2100,7 @@ class ManagerAgent:
         tools = await token.step("tool_listing", self.ops.current_listing(ask.turn)) if self.ops is not None else []
         self._recognize_on = any(t["name"] == ops_recognize.TOOL_NAME for t in tools)
         self._memory_contract = ops_memory.contract_for(tools)
+        self._attention_contract = ops_attention_ack.contract_for(tools)
         self._research = self._research_sources(tools, launch)
         system_prompt = self._composed_prompt(agent_settings)
         if launch.shell_sandbox is not None:
@@ -2130,7 +2131,8 @@ class ManagerAgent:
         has_reminders = any(t["name"] in REMINDER_TOOLS for t in tools)
         if (self._has_templates or has_workflows or has_leads or has_ledger or has_sessions or has_reminders
                 or self._recognize_on or any(t["name"] == "looper_skill_propose" for t in tools)
-                or self._memory_contract is not None or self.agent_id != DEFAULT_MANAGER_ID):
+                or self._memory_contract is not None or self._attention_contract is not None
+                or self.agent_id != DEFAULT_MANAGER_ID):
             # The MCP tool list is read when the process starts: a changed one restarts it.
             listing = json.dumps(tools, sort_keys=True) if self.ops is not None else ""
             signature += (hashlib.sha256(listing.encode("utf-8")).hexdigest(),)
@@ -2890,6 +2892,8 @@ class ManagerAgent:
                 contract_name, contract = contract_name + "+VAULT_CONTRACT", contract + "\n" + ops_vault.VAULT_CONTRACT
             if (memory := getattr(self, "_memory_contract", None)):
                 contract_name, contract = contract_name + "+MEMORY_CONTRACT", contract + "\n" + memory
+            if (attention := getattr(self, "_attention_contract", None)):
+                contract_name, contract = contract_name + "+ATTENTION_ACK_CONTRACT", contract + "\n" + attention
         if (research := getattr(self, "_research", None)) is not None:  # the turn's sources (``_prepare_turn``)
             contract_name += f"+{research_order.CONTRACT_NAME}"
             contract += "\n" + research_order.section(research)

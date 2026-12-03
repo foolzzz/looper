@@ -18,6 +18,8 @@
  "allowed_profiles.replace": "inside",
  "attention.ack": "inside",
  "attention.intents_reject": "inside",
+ "attention.manager_ack_get": "inside",
+ "attention.manager_ack_update": "inside",
  "attention.settings_get": "inside",
  "attention.settings_update": "inside",
  "attention.summary": "inside",

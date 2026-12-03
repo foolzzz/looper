@@ -72,7 +72,7 @@ from ..turn_context import SpeakerKind
 from . import (API_CHANNEL, Audience, Call, ErrorCode, OpError, QuotingBlock, RestrictedTool, Risk, Tool, Turn, TurnState,
                check_arguments)
 from .concurrency import TOOLS as CONCURRENCY_TOOLS
-from . import intents_recognize, prompt_fields
+from . import attention_ack as attention_ack_tools, intents_recognize, prompt_fields
 from . import ledger as ledger_tools
 from . import reminders as reminder_tools
 from . import skill_proposals as skill_proposal_tools
@@ -175,10 +175,11 @@ READ_ONLY_TASKS = frozenset({"looper_projects"})
 # (``ManagerOps._with_operator_tools``).
 _MANAGER_TOOL_NAMES = {tool.name: tool for tool in (*MANAGER_TOOLS, LEADS_SEARCH, *VAULT_READ_TOOLS, SESSION_SEARCH,
                                                     *reminder_tools.TOOLS, intents_recognize.TOOL,
-                                                    skill_proposal_tools.TOOL, memory_tools.TOOL, task_hold_tools.TOOL)}
+                                                    skill_proposal_tools.TOOL, memory_tools.TOOL, task_hold_tools.TOOL,
+                                                    *attention_ack_tools.TOOLS)}
 # The default Manager's tools that only the user's own turns run, each behind its own switch.
 _OPERATOR_TOOLS = {tool.name: tool for tool in (LEADS_SEARCH, *VAULT_READ_TOOLS, SESSION_SEARCH, *reminder_tools.TOOLS,
-                                              intents_recognize.TOOL, task_hold_tools.TOOL)}
+                                              intents_recognize.TOOL, task_hold_tools.TOOL, *attention_ack_tools.TOOLS)}
 _LEDGER_TOOLS = {tool.name: tool for tool in ledger_tools.TOOLS}
 
 
@@ -429,7 +430,8 @@ class ManagerOps:
                   *((SESSION_SEARCH,) if await session_search_on() else ()),
                   *(reminder_tools.TOOLS if await reminders_on() else ()),
                   *((intents_recognize.TOOL,) if await intents_recognize.enabled() else ()),
-                  *((task_hold_tools.TOOL,) if act and scope.tool_scope is ManagerTools.ALL else ())]
+                  *((task_hold_tools.TOOL,) if act and scope.tool_scope is ManagerTools.ALL else ()),
+                  *(attention_ack_tools.TOOLS if await attention_ack_tools.enabled() else ())]
         current = [tool for tool in scope.tools.values() if tool.name in _OPERATOR_TOOLS]
         if len(wanted) == len(current) and all(new is old for new, old in zip(wanted, current)):
             return scope
@@ -652,7 +654,8 @@ class ManagerOps:
             if risk is not Risk.READ and (blocked := await self._outbound_check(tool, arguments, turn, risk)):
                 return blocked
             outside = (await self._outside_content(turn)
-                       if risk is not Risk.READ and tool.name in PROMPT_TEXT_TOOLS else ())
+                       if risk is not Risk.READ and (tool.name in PROMPT_TEXT_TOOLS or tool.name == attention_ack_tools.ACK_TOOL)
+                       else ())
             call = Call(arguments, turn, self._platform, scope=scope, outside=outside, mark_task=self._mark_task)
             impact = await receipts.escalate(tool, call, watch)
             _check_answering(turn)  # stopped while escalate read: nothing runs and the user is asked nothing
