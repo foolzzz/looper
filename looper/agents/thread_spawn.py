@@ -1,0 +1,230 @@
+"""Start a child process without forking on the event-loop thread.
+
+``asyncio.create_subprocess_exec`` runs ``subprocess.Popen`` on the loop thread. Popen forks, execs and then reads
+the error pipe until the child has exec'd, which stalls the whole loop for as long as the machine takes to do that
+(seconds when it is busy). ``start`` runs Popen on a thread of its own and, back on the loop, wraps the child's
+pipes with the public ``loop.connect_read_pipe`` / ``connect_write_pipe`` into the same streams asyncio hands out.
+The returned ``ThreadedProcess`` has the interface of ``asyncio.subprocess.Process`` that callers use: ``pid``,
+``returncode``, ``stdin`` / ``stdout`` / ``stderr``, ``wait``, ``communicate``, ``kill``, ``terminate`` and
+``send_signal``. The same thread then blocks in ``Popen.wait`` (one thread per live child, like asyncio's own
+child watcher on this platform), so a child is always reaped, also when its starter was cancelled.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import signal
+import subprocess
+import threading
+from collections.abc import Callable
+from typing import Any
+
+_LIMIT = 2**16  # asyncio.subprocess's default stream limit
+
+
+def _publish(loop: asyncio.AbstractEventLoop, future: asyncio.Future[Any], value: Any = None,
+             error: BaseException | None = None) -> None:
+    """Complete ``future`` from a worker thread; a closed loop or a cancelled future is ignored."""
+    def complete() -> None:
+        if future.done():
+            return
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(value)
+
+    with contextlib.suppress(RuntimeError):  # the loop is closed: nobody is left to tell
+        loop.call_soon_threadsafe(complete)
+
+
+def _run(argv: tuple[str, ...], kwargs: dict[str, Any], loop: asyncio.AbstractEventLoop,
+         started: asyncio.Future[subprocess.Popen[bytes]], exited: asyncio.Future[int]) -> None:
+    """Thread body: fork/exec, hand the Popen to the loop, then reap it."""
+    try:
+        popen = subprocess.Popen(argv, **kwargs)
+    except BaseException as exc:  # noqa: BLE001 - every failure is the caller's, on the loop
+        _publish(loop, started, error=exc)
+        return
+    _publish(loop, started, popen)
+    _publish(loop, exited, popen.wait())
+
+
+def _discard_late(popen: subprocess.Popen[bytes]) -> None:
+    """End a child nobody will adopt (its starter was cancelled or could not finish wrapping it)."""
+    for stream in (popen.stdin, popen.stdout, popen.stderr):
+        if stream is not None:
+            with contextlib.suppress(Exception):
+                stream.close()
+    with contextlib.suppress(OSError):
+        os.killpg(popen.pid, signal.SIGKILL)  # a session leader: its group is its own
+    with contextlib.suppress(OSError):
+        popen.kill()  # the thread that started it is blocked in wait() and reaps it
+
+
+def _discard_when_started(started: asyncio.Future[subprocess.Popen[bytes]]) -> None:
+    def discard(done: asyncio.Future[subprocess.Popen[bytes]]) -> None:
+        if not done.cancelled() and done.exception() is None:
+            _discard_late(done.result())
+
+    if started.done():
+        discard(started)
+    else:
+        started.add_done_callback(discard)
+
+
+class _Pipe(asyncio.StreamReaderProtocol):
+    """The stream protocol of one pipe; tells the process when the pipe has disconnected."""
+
+    def __init__(self, reader: asyncio.StreamReader, lost: Callable[[], None],
+                 loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__(reader, loop=loop)
+        self._lost = lost
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        try:
+            super().connection_lost(exc)
+        finally:
+            self._lost()
+
+
+class _ExitProtocol:
+    """What ``Process._transport.get_protocol()`` hands out: callers that need the raw exit (before the pipes
+    disconnect) wrap ``process_exited``; it is called once, when the child has been reaped."""
+
+    def process_exited(self) -> None:
+        pass
+
+
+class _Transport:
+    """The two ``Process._transport`` methods that keeper and runner code use, over our pipe transports."""
+
+    def __init__(self) -> None:
+        self.protocol = _ExitProtocol()
+        self.pipes: dict[int, asyncio.BaseTransport] = {}
+
+    def get_protocol(self) -> _ExitProtocol:
+        return self.protocol
+
+    def get_pipe_transport(self, fd: int) -> asyncio.BaseTransport | None:
+        return self.pipes.get(fd)
+
+
+class ThreadedProcess(asyncio.subprocess.Process):
+    """A child started by ``start``. Subclasses ``asyncio.subprocess.Process`` only so that ``isinstance`` checks
+    keep holding; nothing of its transport-based implementation is used (``__init__`` does not call super)."""
+
+    def __init__(self, popen: subprocess.Popen[bytes], exited: asyncio.Future[int],
+                 loop: asyncio.AbstractEventLoop) -> None:
+        self._popen = popen
+        self._loop = loop
+        self._returncode: int | None = None
+        # The exit plus one per pipe: all counted before the first await, so an early exit cannot finish ``wait``.
+        self._pending = 1 + sum(pipe is not None for pipe in (popen.stdin, popen.stdout, popen.stderr))
+        self._done: asyncio.Future[int] = loop.create_future()
+        self._transport = _Transport()  # type: ignore[assignment]
+        self.stdin: asyncio.StreamWriter | None = None  # type: ignore[assignment]
+        self.stdout: asyncio.StreamReader | None = None  # type: ignore[assignment]
+        self.stderr: asyncio.StreamReader | None = None  # type: ignore[assignment]
+        exited.add_done_callback(self._on_exit)
+
+    @property
+    def pid(self) -> int:  # type: ignore[override]
+        return self._popen.pid
+
+    @property
+    def returncode(self) -> int | None:  # type: ignore[override]
+        return self._returncode
+
+    def _settled(self) -> None:
+        self._pending -= 1
+        if self._pending == 0 and not self._done.done():
+            self._done.set_result(self._returncode if self._returncode is not None else 0)
+
+    def _on_exit(self, exited: asyncio.Future[int]) -> None:
+        if exited.cancelled():
+            return
+        self._returncode = exited.result()
+        try:
+            self._transport.protocol.process_exited()  # type: ignore[attr-defined]
+        finally:
+            self._settled()
+
+    async def _attach(self, limit: int) -> None:
+        loop, popen = self._loop, self._popen
+        pipes = self._transport.pipes  # type: ignore[attr-defined]
+        for fd, name, pipe in ((1, "stdout", popen.stdout), (2, "stderr", popen.stderr)):
+            if pipe is None:
+                continue
+            reader = asyncio.StreamReader(limit=limit, loop=loop)
+            pipes[fd], _ = await loop.connect_read_pipe(lambda reader=reader: _Pipe(reader, self._settled, loop), pipe)
+            setattr(self, name, reader)
+        if popen.stdin is not None:
+            protocol = _Pipe(asyncio.StreamReader(limit=limit, loop=loop), self._settled, loop)
+            transport, _ = await loop.connect_write_pipe(lambda: protocol, popen.stdin)
+            pipes[0] = transport
+            self.stdin = asyncio.StreamWriter(transport, protocol, None, loop)
+
+    async def wait(self) -> int:
+        """Return once the child has exited and every pipe of ours has disconnected, like asyncio's."""
+        return await asyncio.shield(self._done)
+
+    def send_signal(self, sig: int) -> None:
+        if self._returncode is not None:
+            raise ProcessLookupError()
+        self._popen.send_signal(sig)
+
+    def terminate(self) -> None:
+        self.send_signal(signal.SIGTERM)
+
+    def kill(self) -> None:
+        self.send_signal(signal.SIGKILL)
+
+    async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:  # noqa: A002
+        async def feed() -> None:
+            writer = self.stdin
+            if writer is None:
+                return
+            try:
+                if input:
+                    writer.write(input)
+                    await writer.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    writer.close()
+
+        async def read(reader: asyncio.StreamReader | None) -> bytes:
+            return b"" if reader is None else await reader.read()
+
+        _, out, err = await asyncio.gather(feed(), read(self.stdout), read(self.stderr))
+        await self.wait()
+        return out, err
+
+
+async def start(*argv: str, limit: int = _LIMIT, **kwargs: Any) -> ThreadedProcess:
+    """``asyncio.create_subprocess_exec(*argv, **kwargs)`` with Popen run off the loop thread.
+
+    ``stdin`` / ``stdout`` / ``stderr`` take what asyncio takes (``PIPE``, ``DEVNULL``, ``STDOUT``, ``None``, a
+    descriptor or file); the other keyword arguments go to ``Popen`` unchanged. An ``OSError`` from the exec is
+    raised here. If the caller is cancelled, the child that was being started is killed and reaped.
+    """
+    loop = asyncio.get_running_loop()
+    kwargs.setdefault("bufsize", 0)  # raw pipe files: nothing may sit in a buffer the loop cannot see
+    started: asyncio.Future[subprocess.Popen[bytes]] = loop.create_future()
+    exited: asyncio.Future[int] = loop.create_future()
+    threading.Thread(target=_run, args=(argv, kwargs, loop, started, exited), name="proc-spawn", daemon=True).start()
+    try:
+        popen = await asyncio.shield(started)
+    except asyncio.CancelledError:
+        _discard_when_started(started)
+        raise
+    process = ThreadedProcess(popen, exited, loop)
+    try:
+        await process._attach(limit)
+    except BaseException:
+        _discard_late(popen)
+        raise
+    return process

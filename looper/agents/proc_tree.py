@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .. import child_env
+from . import thread_spawn
 
 logger = logging.getLogger(__name__)
 
@@ -555,6 +556,12 @@ def _drop_record(path: Path, started: str | None) -> None:
         pass
 
 
+async def _start_process(*argv: str, **kwargs: Any) -> asyncio.subprocess.Process:
+    """The one place an agent process is created: fork/exec runs on a worker thread, not on the loop thread.
+    Tests that stand in for the launch replace this."""
+    return await thread_spawn.start(*argv, **kwargs)
+
+
 async def spawn(*argv: str, env: Mapping[str, str] | None = None, **kwargs: Any) -> asyncio.subprocess.Process:
     """Start an agent process in a session of its own, so its children share its process group, and record it
     until it is reaped (once ``sweep`` has run). Without ``env``, start with ``child_env.inherited()``."""
@@ -566,7 +573,7 @@ async def spawn(*argv: str, env: Mapping[str, str] | None = None, **kwargs: Any)
     spawning = loop.create_future()
     _spawning.add(spawning)  # No await between the fence check and registering this spawn.
     try:
-        process = await asyncio.create_subprocess_exec(
+        process = await _start_process(
             *argv, env=child_env.inherited() if env is None else env, start_new_session=True, **kwargs)
         _owned.add(process)
         path, started, writing = None, None, None
