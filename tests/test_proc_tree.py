@@ -2147,6 +2147,52 @@ def test_a_rewrite_keeps_the_mode_of_the_existing_record(tmp_path: Path) -> None
     assert path.stat().st_mode & 0o7777 == 0o600
 
 
+def test_a_rewrite_keeps_the_owner_and_group_of_the_existing_record(tmp_path: Path) -> None:
+    path = proc_tree._write_record(tmp_path, 7, "s", (1, "x"))
+    before = path.stat()
+    proc_tree._write_record(tmp_path, 7, "s2", (1, "x"))
+    after = path.stat()
+    assert json.loads(path.read_text())["started"] == "s2"
+    assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid)
+
+
+def test_a_rewrite_sets_the_original_owner_when_the_temp_file_has_another_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = proc_tree._write_record(tmp_path, 7, "s", (1, "x"))
+    real_stat = os.stat
+    original = real_stat(path)
+    fake_original = SimpleNamespace(st_mode=original.st_mode, st_uid=original.st_uid + 1000, st_gid=original.st_gid + 1000)
+    chowned: list[tuple[int, int]] = []
+    monkeypatch.setattr(proc_tree.os, "stat", lambda p, *a, **k: fake_original if Path(p) == path else real_stat(p, *a, **k))
+    monkeypatch.setattr(proc_tree.os, "fchown", lambda fd, uid, gid: chowned.append((uid, gid)))
+    proc_tree._write_record(tmp_path, 7, "s2", (1, "x"))
+    assert chowned == [(fake_original.st_uid, fake_original.st_gid)]
+    assert json.loads(path.read_text())["started"] == "s2"
+
+
+def test_a_record_is_rewritten_in_place_when_its_owner_cannot_be_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    path = proc_tree._write_record(tmp_path, 7, "s", (1, "x"))
+    inode = path.stat().st_ino
+    real_stat = os.stat
+    original = real_stat(path)
+    fake_original = SimpleNamespace(st_mode=original.st_mode, st_uid=original.st_uid + 1000, st_gid=original.st_gid)
+
+    def _refuse(fd: int, uid: int, gid: int) -> None:
+        raise PermissionError("not permitted")
+
+    monkeypatch.setattr(proc_tree.os, "stat", lambda p, *a, **k: fake_original if Path(p) == path else real_stat(p, *a, **k))
+    monkeypatch.setattr(proc_tree.os, "fchown", _refuse)
+    with caplog.at_level(logging.WARNING, logger=proc_tree.logger.name):
+        proc_tree._write_record(tmp_path, 7, "s2", (1, "x"))
+    assert path.stat().st_ino == inode  # same inode: written in place, the owner stays
+    assert json.loads(path.read_text())["started"] == "s2"
+    assert [p.name for p in tmp_path.iterdir()] == ["7.json"]
+    assert [r for r in caplog.records if str(path) in r.getMessage()]
+
+
 def test_a_new_record_gets_the_mode_a_plain_write_would(tmp_path: Path) -> None:
     old_umask = os.umask(0o022)
     try:

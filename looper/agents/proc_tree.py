@@ -561,22 +561,37 @@ def _replace_atomically(path: Path, text: str) -> None:
     ``.json``, so a sweep never takes it for a record), then replaces the
     record. No fsync: a record only has to survive a process crash, not power
     loss; after power loss the agents it names are gone too. A failed write
-    leaves no temp file behind. An existing record keeps its permissions (the
-    same semantics as ``file_io._write_atomic`` with ``mode=None``, the function
-    this one is to be unified with).
+    leaves no temp file behind. An existing record keeps its permissions and
+    its owner and group; when the owner cannot be set, that record is rewritten
+    in place (the owner stays, atomicity is given up). The mode semantics match
+    ``file_io._write_atomic`` with ``mode=None``, the function this one is to be
+    unified with.
     """
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp")
     try:
         # 0o666 before the umask, as write_text creates the file.
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        in_place = False
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
             handle.flush()
-            try:  # the replacement is a new inode: carry the existing record's mode over
-                os.fchmod(handle.fileno(), os.stat(path).st_mode & 0o7777)
+            try:  # the replacement is a new inode: carry the existing record's mode and owner over
+                original = os.stat(path)
             except FileNotFoundError:
-                pass  # a new record keeps the mode a plain write gives it
-        os.replace(tmp, path)
+                original = None  # a new record keeps the mode and owner a plain write gives it
+            if original is not None:
+                os.fchmod(handle.fileno(), original.st_mode & 0o7777)
+                created = os.fstat(handle.fileno())
+                if (created.st_uid, created.st_gid) != (original.st_uid, original.st_gid):
+                    try:
+                        os.fchown(handle.fileno(), original.st_uid, original.st_gid)
+                    except PermissionError:
+                        in_place = True  # may not set the owner: keep the owner, give up atomicity
+        if in_place:
+            logger.warning("cannot keep the owner of agent record %s on an atomic replace; rewriting it in place", path)
+            path.write_text(text, encoding="utf-8")
+        else:
+            os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 
