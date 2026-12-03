@@ -1,4 +1,4 @@
-import { ArrowLeftRight, Bot, CalendarClock, Cloud, MessageSquare, Cpu, KeyRound, Library, MessageCircle, Puzzle, Shield, Users, UserCog, type LucideIcon } from "lucide-react";
+import { ArrowLeftRight, Bot, CalendarClock, Cloud, MessageSquare, Cpu, KeyRound, Layers, Library, MessageCircle, Puzzle, Shield, Users, UserCog, type LucideIcon } from "lucide-react";
 
 /**
  * An Agent Profile: a row of `agent_profiles` (the API's `/api/v1/profiles/*`), a runtime, an LLM provider and a
@@ -16,6 +16,7 @@ export const SETTINGS_PAGES = [
   { id: "providers", label: "LLM Providers", icon: Cloud },
   { id: "runtimes", label: "Agent Runtimes", icon: Cpu },
   { id: AGENT_PROFILE.slug, label: AGENT_PROFILE.plural, icon: Bot },
+  { id: "models", label: "模型使用", icon: Layers },
   { id: "roles", label: "Roles", icon: Users },
   { id: "workflows", label: "Workflows", icon: Users },
   { id: "managers", label: "Managers", icon: UserCog },
