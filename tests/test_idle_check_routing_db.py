@@ -144,8 +144,8 @@ def test_group_arrivals_do_not_reset_main_and_busy_group_does_not_block_its_chec
             await pool.execute("INSERT INTO system_settings (key, value) VALUES ($1, 'true')", key)
         await pool.execute("INSERT INTO projects (id, name) VALUES ('idle-project', 'Synthetic project')")
         await pool.execute("INSERT INTO schedules (id, project_id, name, cron, timezone, requirement, "
-                           "consecutive_failures) VALUES ('idle-schedule', 'idle-project', 'Synthetic schedule', "
-                           "'0 9 * * *', 'UTC', 'Check it', 2)")
+                           "enabled, consecutive_failures) VALUES ('idle-schedule', 'idle-project', 'Synthetic schedule', "
+                           "'0 9 * * *', 'UTC', 'Check it', true, 2)")
         scripts = [ResponseScript(events=text_events(reply, usage=USAGE)) for reply in ("hello", "NO_REPLY")]
         async with _manager(pool, tmp_path, monkeypatch, scripts) as chat:
             clock = [100.0]
