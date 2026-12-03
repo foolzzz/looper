@@ -64,10 +64,16 @@ jobs:
 
   route:
     # Always hosted: it must work when the self-hosted pool is down. Fork pull requests, and anything the pool
-    # cannot take right now, get hosted runners; see scripts/ci/phy_route.py.
+    # cannot take right now, get hosted runners; see scripts/ci/phy_route.py. The name is read by that script.
     name: Pick shard runners
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # One routing decision at a time across all runs, so each one sees the slots the previous one reserved. GitHub
+    # keeps only one waiting job per group: a newer waiting route job cancels an older waiting one, and that run's
+    # shards then take the hosted default matrix below.
+    concurrency:
+      group: phy-route
+      cancel-in-progress: false
     permissions:
       contents: read
       actions: read
@@ -85,6 +91,9 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           BASE_REPO: ${{ github.repository }}
           REQUESTED_RUNNER: ${{ inputs.runner }}
+          ACTOR: ${{ github.actor }}
+          PHY_SHARD_QUOTA: ${{ vars.PHY_SHARD_QUOTA }}
+          PHY_POOL_CAP: ${{ vars.PHY_POOL_CAP }}
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/ci/phy_route.py route
 
