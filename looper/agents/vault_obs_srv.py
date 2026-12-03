@@ -187,7 +187,7 @@ def _inside(config: Any, raw: Any) -> str:
     if not isinstance(raw, str) or not raw or "\0" in raw or raw.startswith("/") or unsafe_problem(raw):
         raise ScopeRefused("the path is not a plain vault-relative path")
     rel = PurePosixPath(raw)
-    if any(part in ("", ".", "..") for part in rel.parts):
+    if any(part in ("", ".", "..") for part in raw.split("/")):
         raise ScopeRefused("the path leaves the vault root")
     try:
         return scoped(config, rel).as_posix()
