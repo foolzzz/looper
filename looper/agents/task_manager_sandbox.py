@@ -290,6 +290,10 @@ def read_deny_entries(environment: Mapping[str, str], runtime_root: Path,
         *clients,
         home / ".config" / "looper",  # the default client directory, also when XDG_CONFIG_HOME moves it elsewhere
         home / ".config" / "obs-cli",  # likewise the vault client's default directory (its keys)
+        # The container engine's control sockets (a connection gives every container and volume; obs-srv may run in
+        # one). Unix-socket connections are already refused (``allowUnixSockets`` is pinned empty); denying the paths,
+        # real paths included, keeps that true if a runtime lets a connect through on a readable path.
+        home / ".docker" / "run" / "docker.sock", Path("/var/run/docker.sock"), Path("/run/docker.sock"),
         home / ".looper",  # the default runtime root, when the active one is elsewhere
         runtime_root,  # Looper's ops file, tokens, generated MCP configs and launch settings
         *([config_file] if config_file is not None else []),  # the ops file, when it lives elsewhere

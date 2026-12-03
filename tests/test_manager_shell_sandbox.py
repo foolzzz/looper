@@ -1024,6 +1024,18 @@ def test_the_admin_address_and_the_token_file_are_denied(tmp_path):
     assert os.path.realpath(token) not in plain.read_deny and not any(d.endswith(":19090") for d in plain.denied_domains)
 
 
+def test_the_container_engine_sockets_are_denied_and_unix_sockets_stay_unallowed(tmp_path):
+    home, real = tmp_path / "home", os.path.realpath
+    (home / ".docker" / "run").mkdir(parents=True)
+    (home / ".docker" / "run" / "docker.sock").write_text("")
+    box = _box(tmp_path)
+    for path in (home / ".docker" / "run" / "docker.sock", "/var/run/docker.sock", "/run/docker.sock"):
+        assert real(path) in box.read_deny
+        assert f"Read(/{real(path)})" in box.deny_rules
+    network = sandbox.settings_content(tmp_path / "work", write_deny=(), read_deny=box.read_deny)["sandbox"]["network"]
+    assert network["allowUnixSockets"] == [] and network["allowAllUnixSockets"] is False
+
+
 @pytest.mark.parametrize("name, variable, suffix", [
     (".cursor", "CURSOR_CONFIG_DIR", ""), (".gemini", "GEMINI_CLI_HOME", ".gemini"), (".omp", "PI_CODING_AGENT_DIR", "")])
 def test_other_agent_clis_homes_are_denied_for_reading(tmp_path, name, variable, suffix):
