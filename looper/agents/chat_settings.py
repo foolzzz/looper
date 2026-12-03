@@ -73,14 +73,14 @@ STOP_ENABLED_KEY = "chat.stop_enabled"
 DEFAULT_STOP_ENABLED = False
 COMPLETION_TURNS_KEY = "manager.completion_turns"
 RESEARCH_ORDER_KEY = "manager.research_order"
-DEFAULT_RESEARCH_ORDER = False
+DEFAULT_RESEARCH_ORDER = True
 METRICS_ENABLED_KEY = "manager.metrics.enabled"
-DEFAULT_METRICS_ENABLED = False
+DEFAULT_METRICS_ENABLED = True
 DELIVERY_GUARD_KEY = "manager.delivery_guard.enabled"
 SHELL_SANDBOX_KEY = "manager.shell_sandbox.enabled"
 SHELL_SANDBOX_DOMAINS_KEY = "manager.shell_sandbox.allowed_domains"
 DEFAULT_SHELL_SANDBOX_DOMAINS: tuple[str, ...] = ("*",)
-DEFAULT_DELIVERY_GUARD_ENABLED = False
+DEFAULT_DELIVERY_GUARD_ENABLED = True
 MID_TURN_INPUT_KEY = "manager.mid_turn_input.enabled"
 DEFAULT_MID_TURN_INPUT_ENABLED = False
 MID_TURN_ON_DEMAND_KEY = "manager.mid_turn_input.on_demand"
@@ -107,9 +107,16 @@ logger = logging.getLogger(__name__)
 TURN_CONTEXT_KEY = "manager.turn_context.enabled"
 TIMEZONE_KEY = "user.timezone"
 REPLY_LANGUAGE_KEY = "user.reply_language"
-_turn_context_enabled = False
+DEFAULT_TURN_CONTEXT_ENABLED = True
+_turn_context_enabled = DEFAULT_TURN_CONTEXT_ENABLED
 _timezone: str | None = None
 _reply_language = "zh-CN"
+
+
+def _stored_flag(stored: Mapping[str, Any], key: str, default: bool) -> bool:
+    """A stored switch: no row takes the default, an explicit row is on only when it is ``true``."""
+    value = stored.get(key)
+    return default if value is None else value == "true"
 
 
 def turn_context_enabled() -> bool:
@@ -502,15 +509,15 @@ async def load() -> bool:
         raise
     session_routing.apply_stored(stored)
     await operator_profile.backfill_held(stored)
-    _turn_context_enabled = stored.get(TURN_CONTEXT_KEY) == "true"
+    _turn_context_enabled = _stored_flag(stored, TURN_CONTEXT_KEY, DEFAULT_TURN_CONTEXT_ENABLED)
     _timezone = stored.get(TIMEZONE_KEY)
     _reply_language = stored.get(REPLY_LANGUAGE_KEY, "zh-CN")
     if _reply_language not in ("zh-CN", "en"):
         _reply_language = "zh-CN"
     set_stop_enabled(stored.get(STOP_ENABLED_KEY) == "true")
-    set_metrics_enabled(stored.get(METRICS_ENABLED_KEY) == "true")
-    set_research_order(stored.get(RESEARCH_ORDER_KEY) == "true")
-    set_delivery_guard_enabled(stored.get(DELIVERY_GUARD_KEY) == "true")
+    set_metrics_enabled(_stored_flag(stored, METRICS_ENABLED_KEY, DEFAULT_METRICS_ENABLED))
+    set_research_order(_stored_flag(stored, RESEARCH_ORDER_KEY, DEFAULT_RESEARCH_ORDER))
+    set_delivery_guard_enabled(_stored_flag(stored, DELIVERY_GUARD_KEY, DEFAULT_DELIVERY_GUARD_ENABLED))
     set_manager_shell_sandbox(stored.get(SHELL_SANDBOX_KEY) == "true",
                               _stored_shell_sandbox_domains(stored.get(SHELL_SANDBOX_DOMAINS_KEY)))
     set_mid_turn_input_enabled(stored.get(MID_TURN_INPUT_KEY) == "true")

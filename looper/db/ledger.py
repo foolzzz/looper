@@ -39,6 +39,7 @@ VIA = ("dashboard", "lark", "telegram", "cli", "api", "system")
 REF_KINDS = ("task", "gate", "ledger", "intent", "pr", "doc", "vault", "url")
 OWNER_KINDS = ("user", "manager", "task", "chat")
 ENABLED_KEY = "ledger.enabled"
+DEFAULT_ENABLED = True
 LIST_MAX = 50
 LIST_DEFAULT = 20
 PAGE_SECTIONS = ("attention", "work", "recent_decisions", "all")
@@ -152,9 +153,9 @@ def check_refs(refs: Any) -> list[dict[str, str]]:
 
 
 async def enabled(*, db: Db | None = None) -> bool:
-    """Whether the ledger is on (``ledger.enabled`` is ``true``); off without a row."""
+    """Whether the ledger is on: no ``ledger.enabled`` row takes ``DEFAULT_ENABLED``, a row is on only when ``true``."""
     value = await _db(db).fetchval("SELECT value FROM system_settings WHERE key = $1", ENABLED_KEY)
-    return value == "true"
+    return DEFAULT_ENABLED if value is None else value == "true"
 
 
 def _db(db: Db | None) -> Db:
