@@ -22,6 +22,8 @@ import {
   updateAgentProfile,
   type AgentProfile,
   type AgentRole,
+  type ProfileDshPluginInput,
+  type ProfileFields,
   type ProfileUsedBy,
   type PromptPreview,
   type Provider,
@@ -31,10 +33,12 @@ import {
   type Runtime,
   type SelfCheck,
 } from "@/lib/api";
+import { DshProfilePluginsChecklist } from "@/components/dsh-plugins";
+import { fetchDshPlugins, pluginEntryId, type DshPlugin } from "@/lib/api-dsh-plugins";
 import { LOGIN_HELP, PLANNED_RUNTIMES, RUNTIME_TYPES, loginUsable, roleLabel } from "@/lib/runtime-catalog";
 import { AGENT_PROFILE, settingsHref } from "@/lib/settings-pages";
 import { useSettingsTarget } from "@/lib/settings-target";
-import { useAction } from "@/lib/use-action";
+import { errorText, useAction } from "@/lib/use-action";
 import { V1Error } from "@/lib/v1";
 import { profileLabel, useRegistry } from "@/lib/use-registry";
 import { useStartupChecks } from "@/lib/use-startup-checks";
@@ -130,6 +134,24 @@ function LoginHint({ provider, typeLabel, claude }: { provider: Provider; typeLa
   );
 }
 
+const DSH_PLUGIN_REFUSAL_REASONS = new Set([
+  "role",
+  "room",
+  "switch_off",
+  "unsupported_runtime",
+  "invalid",
+  "reserved",
+  "unreadable",
+]);
+
+function isEngineOptionsRefusal(error: unknown): error is V1Error {
+  return (
+    error instanceof V1Error &&
+    (error.field === "engine_options" ||
+      (typeof error.details?.reason === "string" && DSH_PLUGIN_REFUSAL_REASONS.has(error.details.reason)))
+  );
+}
+
 // --- The form ---
 
 /**
@@ -170,6 +192,13 @@ export function AgentProfileForm({
   const action = useAction();
   const [runtimeNote, setRuntimeNote] = useState("");
   const [modelError, setModelError] = useState("");
+  const [pluginsError, setPluginsError] = useState("");
+  const [selectedPlugins, setSelectedPlugins] = useState<string[]>(
+    () => profile?.engine_options?.dsh_plugins.map((item) => item.name) ?? [],
+  );
+  const [pluginsTouched, setPluginsTouched] = useState(false);
+  const [registeredPlugins, setRegisteredPlugins] = useState<DshPlugin[] | null>(null);
+  const [pluginsLoadError, setPluginsLoadError] = useState("");
   const [warnings, setWarnings] = useState<string[]>([]);
   const [saved, setSaved] = useState<AgentProfile | null>(null);
   const set = (change: Partial<typeof draft>) => {
@@ -178,6 +207,30 @@ export function AgentProfileForm({
   };
   const runtime = registry.runtimes.find((r) => r.runtime_id === draft.runtime_id);
   const type = runtimeType(registry, runtime);
+  const isDsh = type?.type === "dsh";
+  const pluginsLoading = isDsh && registeredPlugins === null && !pluginsLoadError;
+
+  useEffect(() => {
+    if (!isDsh) return;
+    const controller = new AbortController();
+    void fetchDshPlugins(controller.signal)
+      .then((listing) => {
+        if (!controller.signal.aborted) {
+          setRegisteredPlugins(listing.plugins);
+          setPluginsLoadError("");
+        }
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) setPluginsLoadError(errorText(err));
+      });
+    return () => controller.abort();
+  }, [isDsh]);
+
+  const togglePlugin = (name: string) => {
+    setPluginsError("");
+    setPluginsTouched(true);
+    setSelectedPlugins((prev) => (prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]));
+  };
   const usable = registry.models.filter((m) => m.provider_enabled || m.model_id === profile?.model_id);
   const names = [...new Set(usable.map((m) => m.name))].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
   const protocolsFor = (name: string) => registry.limits.api_formats.flatMap((format) => format.protocols)
@@ -243,17 +296,52 @@ export function AgentProfileForm({
       return;
     }
     setModelError("");
-    const body = { name: draft.name.trim(), runtime_id: draft.runtime_id, model_id: model.model_id,
-                   custom_prompt: draft.custom_prompt, effort: draft.effort || null,
-                   fallback_profile_id: draft.fallback_profile_id || null,
-                   agent_teams: teams && draft.agent_teams,
-                   web_search: type?.type === "grok" ? draft.web_search : true };
+    setPluginsError("");
+    const body: ProfileFields = {
+      name: draft.name.trim(),
+      runtime_id: draft.runtime_id,
+      model_id: model.model_id,
+      custom_prompt: draft.custom_prompt,
+      effort: draft.effort || null,
+      fallback_profile_id: draft.fallback_profile_id || null,
+      agent_teams: teams && draft.agent_teams,
+      web_search: type?.type === "grok" ? draft.web_search : true,
+    };
+    if (isDsh && (pluginsTouched || Boolean(profile?.engine_options?.unreadable) || (!profile && selectedPlugins.length > 0))) {
+      const existingByName = new Map((profile?.engine_options?.dsh_plugins ?? []).map((item) => [item.name, item]));
+      const registeredByName = new Map((registeredPlugins ?? []).map((item) => [item.name, item]));
+      const usedIds = new Set<string>();
+      const entries: ProfileDshPluginInput[] = [];
+      for (const name of selectedPlugins) {
+        const existing = existingByName.get(name);
+        const registered = registeredByName.get(name);
+        const version =
+          (existing && registered?.versions.find((v) => v.fingerprint.startsWith(existing.fingerprint))) ??
+          (registered?.selected ? registered.versions.find((v) => v.fingerprint === registered.selected) : undefined);
+        if (!version) {
+          setPluginsError(`插件 ${name} 没有可用的已登记版本，请取消勾选或在 Agent Runtimes 中选用版本后再保存。`);
+          return;
+        }
+        const entryId = existing?.id && !usedIds.has(existing.id)
+          ? (usedIds.add(existing.id), existing.id)
+          : pluginEntryId(name, usedIds);
+        entries.push({
+          id: entryId,
+          name,
+          version: version.version,
+          fingerprint: version.fingerprint,
+          config: {},
+        });
+      }
+      body.engine_options = { dsh_plugins: entries };
+    }
     let answer: { profile: AgentProfile; warnings: string[] } | null = null;
     const done = await action.run(async () => {
       try {
         answer = await (profile ? updateAgentProfile(profile.profile_id, body) : createAgentProfile(body));
       } catch (error) {
         if (error instanceof V1Error && error.field === "model") setModelError(error.message);
+        else if (isEngineOptionsRefusal(error)) setPluginsError(error.message);
         else throw error;
       }
     });
@@ -311,6 +399,7 @@ export function AgentProfileForm({
             const next = selectable.find((r) => r.runtime_id === e.target.value);
             setRuntimeNote("");
             setModelError("");
+            setPluginsError("");
             if (next) applyRuntime(next);
           }} className={`${SELECT} min-w-0 truncate`}>
             {selectable.map((r) => {
@@ -384,6 +473,22 @@ export function AgentProfileForm({
             </p>
           </div>
         )}
+        {isDsh ? (
+          <DshProfilePluginsChecklist
+            plugins={registeredPlugins}
+            loading={pluginsLoading}
+            loadError={pluginsLoadError}
+            savedPlugins={profile?.engine_options?.dsh_plugins ?? []}
+            unreadable={profile?.engine_options?.unreadable}
+            selectedNames={selectedPlugins}
+            error={pluginsError}
+            onToggle={togglePlugin}
+          />
+        ) : pluginsError ? (
+          <p id={`${id}-plugins-error`} role="alert" className="break-words text-xs text-destructive sm:col-span-2">
+            {pluginsError}
+          </p>
+        ) : null}
         <div className="space-y-1 sm:col-span-2">
           <label htmlFor={`${id}-custom-prompt`} className={LABEL}>Custom prompt</label>
           <textarea
@@ -619,6 +724,21 @@ function AgentProfileRow({ profile, registry }: { profile: AgentProfile; registr
       {profile.fallback_profile_id && <p className="text-xs text-muted-foreground">
         Fallback to {registry.profiles.find((p) => p.profile_id === profile.fallback_profile_id)?.name ?? profile.fallback_profile_id}
       </p>}
+      {(profile.engine_options?.dsh_plugins.length ?? 0) > 0 && (
+        <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+          <span>DSH plugins</span>
+          <Badge variant="warning">Experimental</Badge>
+          <span className="break-all font-mono text-foreground">
+            {profile.engine_options!.dsh_plugins.map((item) => `${item.name}@${item.version} (${item.fingerprint})`).join(", ")}
+          </span>
+        </p>
+      )}
+      {profile.engine_options?.unreadable && (
+        <p role="alert" className="flex items-start gap-1 text-xs text-destructive">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>{profile.engine_options.unreadable}</span>
+        </p>
+      )}
       <UsedBy used={profile.used_by} />
       {profile.provider.enabled === false && (
         <p className="flex items-start gap-1 text-xs text-warning">
