@@ -8553,7 +8553,17 @@ here pushes: the intent push service polls `intents`.
 
 ### Intents
 
-Intent handling is on unless `intents.enabled` is stored as a value other than `true` (a missing row is on). Extraction subscriptions
+Intent handling is on unless `intents.enabled` is stored as a value other than `true` (a missing row is on).
+Each model-visible or paid part also needs its precondition, a typed state read again on every use
+(`agents/message_parts.py`: `Part`, `Reason`, `PartState`): the recognition contract and tool (`RECOGNITION`)
+need a message source that ingests, not a confirmed subscription, because the first subscription is proposed through
+recognition in the chat; extraction (`EXTRACTION`) needs a confirmed subscription, otherwise a run is `skipped_gate`;
+the leads contract and search tool (`LEADS`) need a message source and at least one stored lead, because a search
+that can only answer "nothing" teaches the model to look where nothing is. A part whose precondition is missing is
+absent: the default Manager's turn input has neither its contract nor its tool, byte-identical to switches stored
+off. `leads.settings_get` and `intents.settings_get` return `parts`, one `{part, present, reason}` per part
+(`reason` is `present`, `switch_off`, `no_message_source`, `no_confirmed_subscription`, `no_leads` or `unreadable`),
+so the settings show why a part is absent. Extraction subscriptions
 write typed suggestions; `IntentPushService` checks for deliveries every ten
 seconds and expiries every five minutes. It sends only to the configured bot's
 operator direct chat, only when that target is offered by the channel and the
