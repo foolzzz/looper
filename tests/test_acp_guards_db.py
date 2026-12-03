@@ -276,7 +276,7 @@ def test_launch_refusals_record_reason_and_never_spawn(monkeypatch, tmp_path, re
     current = replace(snapshot, enabled=False) if reason == "disabled" else replace(
         snapshot, model="different-model") if reason == "pairing" else snapshot
     monkeypatch.setattr(settings, "read", AsyncMock(return_value=current))
-    obs_config = (worker.vault.check_config({"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:8080",
+    obs_config = (worker.vault.check_config({"backend": "obs-srv", "obs_srv_root": "codex-mem", "obs_srv_url": "http://127.0.0.1:8080",
                                              "obs_srv_token": "t" * 8}) if reason == "overlap" else None)
     monkeypatch.setattr(worker.vault, "load_any", AsyncMock(return_value=(obs_config, None)))
     if reason == "unavailable":

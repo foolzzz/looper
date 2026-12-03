@@ -36,7 +36,8 @@ def fake():
 def _obs(url: str, tmp_path: Path, **extra: Any) -> vault.VaultConfig:
     token = tmp_path / "token"
     token.write_text(TOKEN)
-    return vault.check_config({"backend": "obs-srv", "obs_srv_url": url, "obs_srv_token_file": str(token), **extra})
+    return vault.check_config({"backend": "obs-srv", "obs_srv_root": "codex-mem", "obs_srv_url": url,
+                               "obs_srv_token_file": str(token), **extra})
 
 
 # ---- the URL's level -------------------------------------------------------------------------------------------
@@ -270,7 +271,8 @@ def test_status_of_a_files_vault_is_unchanged(monkeypatch, tmp_path):
 def test_an_obs_srv_vault_names_no_directory_for_the_confinement_record_and_says_so(monkeypatch, tmp_path):
     from looper.db import system_settings
 
-    stored = {"backend": "obs-srv", "obs_srv_url": "https://obs.example.test", "obs_srv_token": "t" * 8}
+    stored = {"backend": "obs-srv", "obs_srv_root": "codex-mem", "obs_srv_url": "https://obs.example.test",
+              "obs_srv_token": "t" * 8}
     monkeypatch.setattr(system_settings, "get_settings",
                         AsyncMock(return_value={vault.SETTING_KEY: json.dumps(stored)}))
     assert asyncio.run(vault.configured_paths()) == ()
@@ -284,7 +286,8 @@ def test_an_obs_srv_vault_names_no_directory_for_the_confinement_record_and_says
 def test_a_mixed_stored_setting_under_obs_srv_still_names_no_directory(monkeypatch, tmp_path):
     from looper.db import system_settings
 
-    stored = {"backend": "obs-srv", "obs_srv_url": "https://obs.example.test", "obs_srv_token": "t" * 8,
+    stored = {"backend": "obs-srv", "obs_srv_root": "codex-mem", "obs_srv_url": "https://obs.example.test",
+              "obs_srv_token": "t" * 8,
               "path": str(tmp_path), "worktree_root": str(tmp_path / "wt")}
     monkeypatch.setattr(system_settings, "get_settings",
                         AsyncMock(return_value={vault.SETTING_KEY: json.dumps(stored)}))

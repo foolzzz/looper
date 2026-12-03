@@ -151,7 +151,7 @@ def test_an_obs_srv_vault_never_runs_git_on_the_recorded_repository(blocked, mon
 
     async def check(pool):
         await vault_commit_attention.record(result, repo=repo)
-        config = vault.check_config({"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:8080",
+        config = vault.check_config({"backend": "obs-srv", "obs_srv_root": "codex-mem", "obs_srv_url": "http://127.0.0.1:8080",
                                      "obs_srv_token": "t" * 8})
         monkeypatch.setattr(vault, "load_any", AsyncMock(return_value=(config, None)))
         monkeypatch.setattr(vault, "_git", lambda *a, **k: pytest.fail("git must not run"))

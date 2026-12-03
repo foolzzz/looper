@@ -123,7 +123,7 @@ def test_an_obs_srv_vault_refuses_with_the_backend_not_a_path_message(tmp_path, 
         token = tmp_path / "token"
         token.write_text("synthetic-token")
         await pool.execute("INSERT INTO system_settings(key,value) VALUES('knowledge_vault',$1)", json.dumps({
-            "backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9", "obs_srv_token_file": str(token)}))
+            "backend": "obs-srv", "obs_srv_root": "codex-mem", "obs_srv_url": "http://127.0.0.1:9", "obs_srv_token_file": str(token)}))
         with pytest.raises(ValueError, match="needs the files knowledge vault backend; this vault uses obs-srv") as refused:
             await knowledge_migrate.migrate(pool, "Example", tmp_path / "runtime", execute=execute)
         assert "resolves elsewhere" not in str(refused.value)
