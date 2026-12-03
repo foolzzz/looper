@@ -11,6 +11,7 @@ from ..api_v1 import Operation, _BOOL, _INT, _NULL_STR, _STR, _array, _object
 from ..acp_guards import refuse_client_selection
 from ..model_use_settings import APPLIED, NEEDS_ACKNOWLEDGEMENT, clear_use, operator_only, set_use
 from ..model_uses import REGISTRY, Follows, Group, Incompatibility, Requirement, SideEffect, list_uses
+from .registry import ENGINE_OPTIONS_VIEW
 
 _SUMMARY = "List every place Looper calls a model, the Agent Profile that applies, and why."
 _DESCRIPTION = (
@@ -42,7 +43,8 @@ _LAYER = {"type": "string", "enum": sorted({layer.value for use in REGISTRY for 
 _GLOBAL_LAYER = {"type": ["string", "null"], "enum": [None, Layer.BUILTIN.value, Layer.SYSTEM.value, Layer.ROLE.value]}
 _PROFILE = _object({
     "profile_id": _STR, "name": _STR, "runtime": _STR, "model": _STR, "effort": _NULL_STR,
-}, closed=True)
+    "engine_options": ENGINE_OPTIONS_VIEW,
+}, ["profile_id", "name", "runtime", "model", "effort"], closed=True)
 _PROFILE_OR_NULL = {**_PROFILE, "type": ["object", "null"]}
 _REASON = {
     "type": "string",

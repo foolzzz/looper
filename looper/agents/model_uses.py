@@ -361,16 +361,34 @@ def incompatibilities(use: ModelUse, profile: AgentProfile, *,
     return _dedupe((*role_reasons, *_requirement_reasons(profile, use.requires), *disabled, *extra))
 
 
+_UNREADABLE_ENGINE_OPTIONS = "the stored engine options cannot be read"
+
+
+def _engine_options_view(profile: AgentProfile) -> dict[str, Any] | None:
+    """Read-only engine options when a profile carries DSH plugins or an unreadable stored value."""
+    options = getattr(profile, "engine_options", None)
+    if not options:
+        return None
+    if options.dsh_plugins:
+        return {"dsh_plugins": [ref.view() for ref in options.dsh_plugins]}
+    if options.unreadable is not None:
+        return {"dsh_plugins": [], "unreadable": _UNREADABLE_ENGINE_OPTIONS}
+    return None
+
+
 def _profile_view(settings: AgentSettings) -> dict[str, Any]:
     profile = settings.profile
     model = profile.model
-    return {
+    view: dict[str, Any] = {
         "profile_id": profile.id,
         "name": profile.name,
         "runtime": profile.runtime.name,
         "model": model if isinstance(model, str) else str(model),
         "effort": profile.effort,
     }
+    if (options := _engine_options_view(profile)) is not None:
+        view["engine_options"] = options
+    return view
 
 
 def _identity(settings: AgentSettings) -> tuple[Any, ...]:
