@@ -48,8 +48,11 @@ def command(
     report: Path | None = None,
     log: Path | None = None,
     marker: Path | None = None,
+    reverse_method: str | None = None,
 ) -> list[str]:
     argv = [sys.executable, str(FAKE), "--mode", mode]
+    if reverse_method is not None:
+        argv.extend(["--reverse-method", reverse_method])
     if report is not None:
         argv.extend(["--report", str(report)])
     if log is not None:
@@ -67,12 +70,13 @@ def start(owned: SessionManager, session_id: str, cwd: Path, mode: str, **extra)
     report = extra.pop("report", None)
     log = extra.pop("log", None)
     marker = extra.pop("marker", None)
+    reverse_method = extra.pop("reverse_method", None)
     return owned.start(
         session_id,
         cwd=cwd,
         provider="deepseek-official",
         model="deepseek-flash",
-        command=command(mode, report, log, marker),
+        command=command(mode, report, log, marker, reverse_method),
         patch=[{"id": "kept"}],
         **extra,
     )
@@ -292,12 +296,26 @@ def test_server_request_has_no_host_handler(tmp_path, caplog):
     try:
         start(owned, "rev", work, "reverse", log=log)
         reply = json.loads(log.read_text(encoding="utf-8").strip())
-        assert reply["error"] == {"code": -32601, "message": "Method not found"}
+        assert reply["error"]["code"] == -32601
         assert reply["id"] == "host-1"
-        assert any(
-            "no host handler" in record.message and "approval/request" in record.message
-            for record in caplog.records
-        )
+        assert any("request refused" in record.message and "approval/request" in record.message
+                   for record in caplog.records)
+    finally:
+        owned.close()
+
+
+def test_a_server_request_method_is_escaped_and_bounded_in_the_log(tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
+    owned = manager(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    log = tmp_path / "reverse.log"
+    hostile = "x\x1b[31m\nforged log line " + "y" * 500
+    try:
+        start(owned, "rev", work, "reverse", log=log, reverse_method=hostile)
+        assert json.loads(log.read_text(encoding="utf-8").strip())["error"]["code"] == -32601
+        logged = [record.message for record in caplog.records if "request refused" in record.message]
+        assert logged and all("\n" not in line and "\x1b" not in line and len(line) < 200 for line in logged)
     finally:
         owned.close()
 

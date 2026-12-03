@@ -213,6 +213,32 @@ def test_the_service_environment_is_filtered_to_the_allowlist(tmp_path):
     assert env["PATH"] == "/usr/bin" and env["HOME"] != "/home/other"
 
 
+def _sub(tmp_path, name):
+    (tmp_path / name).mkdir(exist_ok=True)
+    return tmp_path / name
+
+
+def test_the_runs_identity_reaches_the_process_and_the_shell_but_never_from_settings_or_the_service(tmp_path):
+    composition = _compose(tmp_path, identity={"LOOPER_AGENT_RUN": "worker"},
+                           inherited={"PATH": "/usr/bin", "LOOPER_AGENT_RUN": "inherited"})
+    assert composition.env["LOOPER_AGENT_RUN"] == "worker"
+    shell = next(item for row in composition.patch for item in row.get("insert", [])
+                 if item["id"] == "looper-dsh-bash")["config"]["envNames"]
+    assert "LOOPER_AGENT_RUN" in shell and not [n for n in shell if n.startswith("LOOPER_") and n != "LOOPER_AGENT_RUN"]
+    # Only the explicit identity entry carries it: not the service's environment, a setting or the key binding.
+    assert "LOOPER_AGENT_RUN" not in _compose(_sub(tmp_path, "a"), inherited={"LOOPER_AGENT_RUN": "x"}).env
+    with pytest.raises(sdk.CompositionRefused):
+        _compose(_sub(tmp_path, "b"), settings={"LOOPER_AGENT_RUN": "x"})
+    with pytest.raises(sdk.CompositionRefused):
+        _compose(_sub(tmp_path, "c"), binding={"LOOPER_AGENT_RUN": "x"})
+    # The identity list is one typed name; any other variable is refused, with nothing written.
+    with pytest.raises(sdk.CompositionRefused):
+        _compose(_sub(tmp_path, "d"), identity={"NODE_OPTIONS": "--import x"})
+    with pytest.raises(sdk.CompositionRefused):
+        _compose(_sub(tmp_path, "e"), identity={"LOOPER_AGENT_RUN": "worker", "LOOPER_TASK_MANAGER": "1"})
+    assert not (_sub(tmp_path, "d") / "process").exists()
+
+
 def test_path_comes_from_the_service_never_from_settings_and_has_a_safe_default(tmp_path):
     assert _compose(tmp_path, inherited={"LANG": "C"}).env["PATH"] == os.defpath
 
@@ -406,3 +432,33 @@ def test_the_method_text_in_the_log_is_bounded_and_escaped():
     seen: list[str] = []
     sdk.refuse_reverse_request({"id": 1, "method": "x\nINJECTED " + "y" * 500}, seen.append)
     assert len(seen) == 1 and "\n" not in seen[0] and len(seen[0]) < 140
+
+
+def _guard_config(patch):
+    return next(item for row in patch for item in row.get("insert", []) if item["id"] == "looper-dsh-guard")["config"]
+
+
+def test_the_request_limit_goes_to_the_guard_and_only_when_given(tmp_path):
+    assert "maxRequests" not in _guard_config(_patch(tmp_path))
+    assert _guard_config(_patch(tmp_path, root=tmp_path / "limited", max_requests=7))["maxRequests"] == 7
+    for index, bad in enumerate((0, -1, True, 1.5, "3")):
+        with pytest.raises(sdk.CompositionRefused, match="request limit"):
+            _compose(tmp_path, root=tmp_path / f"bad{index}", max_requests=bad)
+
+
+def test_the_guard_counts_model_requests_and_refuses_the_one_over_the_limit():
+    guard = (sdk.PLUGIN_DIR / "guard" / "index.js").read_text()
+    # Counted before next(), so the request is refused before it reaches the provider, and a bad value fails closed.
+    assert "ctx.on('llm/stream'" in guard and "++requests > limit" in guard
+    assert guard.index("++requests > limit") < guard.index("return next()")
+    assert "maxRequests must be a positive integer" in guard
+
+
+def test_a_plugin_cannot_take_an_id_the_patch_writes_itself(tmp_path):
+    patch = _patch(tmp_path, system_prompt="x", plugins=[], plugin_tools=[])
+    written = {row["id"] for row in patch if "id" in row} | {
+        item["id"] for row in patch for item in row.get("insert", [])}
+    assert written - {"looper-registered-plugin"} <= sdk.RESERVED_IDS | set(sdk.DISABLED)
+    assert "system-prompt" in sdk.RESERVED_IDS
+    with pytest.raises(sdk.CompositionRefused):
+        _compose(tmp_path, plugins=[{"id": "system-prompt", "name": "file:///x/index.js", "config": {}}])
