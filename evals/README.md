@@ -1555,6 +1555,9 @@ uv run --extra test python -m evals.lark_group --model sonnet --reps 2 \
   --pg-url postgresql://postgres:postgres@127.0.0.1:5432/postgres
 ```
 
+`--completion-setting` picks the completion conversations' `manager.completion_turns`: `dm_only` (set explicitly,
+the default of this suite), `unset` (the checkout's built-in default, which is `dm_only`) or `off` (set explicitly;
+the earlier behaviour, so `completion-direct` fails its event checks by design).
 `--claude PATH` names the Claude Code binary (default: `claude` on PATH), `--manager-model opus --manager-effort
 xhigh` puts the Manager alone on opus at xhigh, `--conversations group`
 runs one kind, and `--no-text` leaves what was posted out of the JSON. A checkout without this module is measured

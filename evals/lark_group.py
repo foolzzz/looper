@@ -344,9 +344,9 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
                 from evals.prompt_regression.dialogs import _manager_profile
                 _manager_profile(api, args.manager_model, args.manager_effort)
             api.post("/api/v1/project_admin/create", {"name": PROJECT, "work_dir": str(work)})
-            if completion:
+            if completion and getattr(args, "completion_setting", "dm_only") != "unset":
                 try:
-                    api.post("/api/v1/chat_settings/update", {"completion_turns": "dm_only"})
+                    api.post("/api/v1/chat_settings/update", {"completion_turns": getattr(args, "completion_setting", "dm_only")})
                 except Exception as exc:  # a checkout without the feature answers an error
                     setting = str(exc)[:300]
             schedule = conversation == "group-schedule"
@@ -398,7 +398,7 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
     else:
         checks = score(conversation, posts, str(work), task.get("status"))
     result = {"conversation": conversation, **checks,
-              **({"completion_setting": setting or "dm_only"} if completion else {}),
+              **({"completion_setting": setting or getattr(args, "completion_setting", "dm_only")} if completion else {}),
               "chat_group": task.get("chat_group"), "seconds": round(time.monotonic() - started, 1),
               "cost_usd": final["cost_usd"], "posts": [{k: v for k, v in p.items() if k != "text" or not args.no_text}
                                                        for p in posts]}
@@ -441,6 +441,9 @@ def main() -> int:
                         help="comma-separated: group, direct, group-schedule, completion-direct, completion-group "
                              "(completion: both), vault-direct, vault-group (vault: both)")
     parser.add_argument("--max-budget-usd", type=float, default=2.0, help="each Claude Code run's cap")
+    parser.add_argument("--completion-setting", choices=("dm_only", "unset", "off"), default="dm_only",
+                        help="the completion conversations' manager.completion_turns: dm_only (set explicitly, the "
+                             "default of this suite), unset (the checkout's built-in default) or off (set explicitly)")
     parser.add_argument("--claude", default=shutil.which("claude"), help="the Claude Code binary")
     parser.add_argument("--ledger", type=Path, help="real mode: required; the approval's one spend ledger")
     parser.add_argument("--total-cap-usd", type=float, help="real mode: required; the approved amount")
