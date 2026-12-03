@@ -29,7 +29,7 @@ def _files(tmp_path: Path, generated: list[str] | None) -> vault.VaultConfig:
 
 def _obs(tmp_path: Path, generated: list[str] | None) -> vault.VaultConfig:
     raw: dict = {"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9", "obs_srv_token": "tok-value-1",
-                 "writable": ["notes"]}
+                 "obs_srv_scope": "whole_vault", "writable": ["notes"]}
     if generated is not None:
         raw["generated_folders"] = generated
     return vault.check_config(raw)
@@ -140,7 +140,7 @@ def test_the_registry_must_lie_inside_the_writable_folders(tmp_path: Path, raw: 
         vault.check_config({"path": str(root), "writable": ["notes"], **raw})
     with pytest.raises(ValueError):
         vault.check_config({"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9", "obs_srv_token": "tok-value-1",
-                            "writable": ["notes"], **raw})
+                            "obs_srv_scope": "whole_vault", "writable": ["notes"], **raw})
 
 
 def test_a_save_that_omits_the_registry_keeps_it_inside_the_new_writable_folders(
@@ -156,13 +156,31 @@ def test_a_save_that_omits_the_registry_keeps_it_inside_the_new_writable_folders
 
     monkeypatch.setattr(vault.system_settings, "get_settings", get_settings)
     monkeypatch.setattr(vault.system_settings, "put_settings", put_settings)
+    monkeypatch.setattr(vault_obs_srv, "probe", AsyncMock(return_value=None))
     stored[vault.SETTING_KEY] = json.dumps({
         "backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9", "obs_srv_token": "tok-value-1",
-        "writable": ["notes", "other"], "generated_folders": ["notes/looper", "other/gen"]})
-    base = {"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9"}
+        "obs_srv_scope": "whole_vault", "writable": ["notes", "other"], "generated_folders": ["notes/looper", "other/gen"]})
+    base = {"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9", "obs_srv_scope": "whole_vault"}
     view = asyncio.run(vault.update_settings({**base, "writable": ["notes", "other"]}))
     assert view["generated_folders"] == ["notes/looper", "other/gen"]
     view = asyncio.run(vault.update_settings({**base, "writable": ["notes"]}))
     assert view["generated_folders"] == ["notes/looper"]
     view = asyncio.run(vault.update_settings({**base, "writable": ["notes"], "generated_folders": []}))
     assert "generated_folders" not in view and "generated_folders" not in json.loads(stored[vault.SETTING_KEY])
+
+
+def test_under_a_root_the_registry_is_root_relative_and_cannot_fold_out_of_it(tmp_path: Path,
+                                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    base = {"backend": "obs-srv", "obs_srv_url": "http://127.0.0.1:9", "obs_srv_token": "tok-value-1",
+            "obs_srv_root": "codex-mem", "writable": ["notes"]}
+    for bad in ("notes/a%2f..", "notes/a%2E%2e", "notes/\u2025/x", "notes/a\x00b"):
+        with pytest.raises(ValueError, match="generated folder"):
+            vault.check_config({**base, "generated_folders": [bad]})
+    config = vault.check_config({**base, "generated_folders": ["notes/looper"]})
+    sent = AsyncMock(return_value=NEW)
+    monkeypatch.setattr(vault_obs_srv, "write", sent)
+    _write(config, "notes/looper/x.md", attended=False)  # the root prefix is added by the backend, as for any write
+    assert sent.await_args.args[1].as_posix() == "notes/looper/x.md"
+    with pytest.raises(OpError) as caught:
+        _write(config, "codex-mem/notes/looper/x.md", attended=False)  # a root-prefixed path is in no folder
+    assert caught.value.code is ErrorCode.FORBIDDEN and sent.await_count == 1

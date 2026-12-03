@@ -80,21 +80,23 @@ def note(session_id: str, kind: str, data: dict, seq: list) -> None:
         "sessionId": session_id, "event": {"type": kind, "seq": seq[0], "time": 0, "data": data}}})
 
 
-def worker_turn(session_id: str, mode: str, tools: str) -> None:
+def worker_turn(session_id: str, mode: str, tools: str, call: str = "bash") -> None:
     """One recorded-shape turn of the Worker composition: a shell call, then the answer. ``worker_hold`` stops after
     the first step and keeps the turn open."""
     seq = [0]
     usage = {"inputTokens": 100, "outputTokens": 20, "cacheReadTokens": 5, "cacheWriteTokens": 0, "totalTokens": 125}
     header = {"header": {"tools": [{"name": name} for name in tools.split(",") if name]}}
+    # ``call`` is the tool the first step calls: the shell, or a plugin's tool.
+    arguments = json.dumps({"command": "echo hi"} if call == "bash" else {"query": "x"})
     send({"jsonrpc": "2.0", "method": "session.status", "params": {"sessionId": session_id, "status": "running"}})
     note(session_id, "turn/start", {"turn": 1}, seq)
     note(session_id, "step/start", {"turn": 1, "step": 1}, seq)
     note(session_id, "request/header", header, seq)
     note(session_id, "assistant/message", {"turn": 1, "step": 1, "usage": usage, "message": {
-        "role": "assistant", "content": [{"type": "tool-call", "id": "c1", "name": "bash",
-                                          "arguments": json.dumps({"command": "echo hi"})}]}}, seq)
-    note(session_id, "tool/call", {"turn": 1, "step": 1, "callId": "c1", "name": "bash",
-                                   "arguments": json.dumps({"command": "echo hi"})}, seq)
+        "role": "assistant", "content": [{"type": "tool-call", "id": "c1", "name": call,
+                                          "arguments": arguments}]}}, seq)
+    note(session_id, "tool/call", {"turn": 1, "step": 1, "callId": "c1", "name": call,
+                                   "arguments": arguments}, seq)
     note(session_id, "tool/result", {"turn": 1, "step": 1, "message": {
         "role": "tool", "toolCallId": "c1", "isError": False,
         "content": [{"type": "text", "text": "hi\n\nexit code 0"}]}}, seq)
@@ -114,6 +116,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", required=True)
     parser.add_argument("--tools", default=WORKER_TOOLS)
+    parser.add_argument("--call", default="bash")
     parser.add_argument("--stderr-line", default="")
     parser.add_argument("--prompt-log")
     parser.add_argument("--report")
@@ -187,7 +190,7 @@ def main() -> None:
                 log(args.prompt_log, json.dumps(frame["params"]["contentBlocks"]))
             result(frame, {"messageId": "m1"})
             if args.mode.startswith("worker"):
-                worker_turn(session_id, args.mode, args.tools)
+                worker_turn(session_id, args.mode, args.tools, args.call)
                 continue
             if args.mode == "busy":
                 hold()

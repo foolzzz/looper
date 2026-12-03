@@ -240,8 +240,10 @@ def patch_for_launch(launch: Any, cwd: str | Path) -> list[dict[str, Any]]:
     return _launch_patch(launch, cwd)
 
 
-def sdk_command(executable: str, patch_file: Path) -> list[str]:
-    """``node --max-old-space-size=256 <dsh entry> --profile sdk --patch <file>``.
+def sdk_command(executable: str, patch_file: Path, profile: str = "sdk") -> list[str]:
+    """``node --max-old-space-size=256 <dsh entry> --profile <profile> --patch <file>``.
+
+    ``profile`` is ``sdk`` except for a launch that loads Agent Profile plugins, which runs in its own fresh profile.
 
     ``node`` is resolved from the service PATH, the only PATH the sdk composition
     allows. The dsh entry is the real path of ``executable``. A dsh executable
@@ -253,7 +255,7 @@ def sdk_command(executable: str, patch_file: Path) -> list[str]:
         node_heap_option(),
         entry,
         "--profile",
-        "sdk",
+        profile,
         "--patch",
         str(patch_file),
     ]
@@ -360,6 +362,7 @@ class SessionManager:
         self._closed = False
         self._previous_adapter: Any = None
         self._previous_capability: Any = None
+        self._previous_entry: Any = None
         self._bound = False
         self.root = self.runtime_root / "dsh-sdk"
         self.session_dir = self.root / "sessions"
@@ -445,7 +448,9 @@ class SessionManager:
                 # The composition wrote its patch before anything started and fixed its environment.
                 patch_path = composition.patch_file
                 child_env_map = dict(composition.env)
+                profile = composition.profile
             else:
+                profile = "sdk"
                 rows = self.hooks.plugins.apply(list(patch or []))
                 rows = self.hooks.platform_tools.apply(rows)
                 rows = self.hooks.read_only.apply(rows)
@@ -455,7 +460,7 @@ class SessionManager:
             argv = (
                 list(command)
                 if command is not None
-                else sdk_command(executable or self.executable, patch_path)
+                else sdk_command(executable or self.executable, patch_path, profile)
             )
             process = SdkProcess(
                 session_id=session_id,
@@ -556,7 +561,7 @@ class SessionManager:
             return
         from .worker import install_worker
 
-        self._previous_adapter, self._previous_capability = install_worker(self)
+        self._previous_adapter, self._previous_capability, self._previous_entry = install_worker(self)
         self._bound = True
 
     async def stop(self) -> None:
@@ -582,6 +587,11 @@ class SessionManager:
             restore(self._previous_adapter)
             if self._previous_capability is not None:
                 set_capability(self._previous_capability)
+            if self._previous_entry is not None:
+                from ..dsh_sdk_launch import restore_entry
+
+                restore_entry(self._previous_entry)
+                self._previous_entry = None
             self._bound = False
         if _current is self:
             _current = None

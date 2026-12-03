@@ -19,6 +19,8 @@ export function VaultSettingsSection() {
   const [token, setToken] = useState("");
   const [tokenFile, setTokenFile] = useState("");
   const [obsVault, setObsVault] = useState("");
+  const [obsScope, setObsScope] = useState<"root" | "whole_vault">("root");
+  const [obsRoot, setObsRoot] = useState("");
   const [writable, setWritable] = useState("");
   const [rulesFile, setRulesFile] = useState("");
   const [profileSource, setProfileSource] = useState("关于我.md");
@@ -34,6 +36,8 @@ export function VaultSettingsSection() {
     setToken("");
     setTokenFile(value.obs_srv_token_file ?? "");
     setObsVault(value.obs_srv_vault ?? "");
+    setObsScope(value.obs_srv_scope === "whole_vault" ? "whole_vault" : "root");
+    setObsRoot(value.obs_srv_root ?? "");
     setWritable(value.writable.join(", "));
     setRulesFile(value.rules_file ?? "");
     setProfileSource(value.profile_source ?? "关于我.md");
@@ -97,6 +101,10 @@ export function VaultSettingsSection() {
               backend: "obs-srv" as const,
               obs_srv_url: obsUrl.trim(),
               obs_srv_vault: obsVault.trim() || null,
+              // The scope is always chosen: a folder, or the whole vault (never implied by an empty folder).
+              ...(obsScope === "whole_vault"
+                ? { obs_srv_root: null, obs_srv_scope: "whole_vault" as const }
+                : { obs_srv_root: obsRoot.trim() || null }),
               // The token is write-only: a typed one replaces the stored token or file; with neither typed the
               // server keeps what it has.
               ...(token.trim() ? { obs_srv_token: token.trim() }
@@ -116,6 +124,15 @@ export function VaultSettingsSection() {
             <Icon aria-hidden="true" className="h-4 w-4 shrink-0" />
             <span className="min-w-0">{status}</span>
           </p>
+          {settings.backend === "obs-srv" && (
+            <p className="break-words text-xs text-muted-foreground">
+              {settings.obs_srv_scope === "whole_vault"
+                ? "Scope: the whole vault, including personal areas."
+                : settings.obs_srv_scope === "root" && settings.obs_srv_root
+                  ? `Scope: the folder ${settings.obs_srv_root} only.`
+                  : "Scope: not configured. Choose a folder, or the whole vault, and save."}
+            </p>
+          )}
           <div className="space-y-1.5">
             <label htmlFor={`${id}-backend`} className="text-xs font-medium text-muted-foreground">Backend</label>
             <select id={`${id}-backend`} value={backend} disabled={saving}
@@ -165,6 +182,24 @@ export function VaultSettingsSection() {
               <p id={`${id}-obs-vault-help`} className="text-xs text-muted-foreground">
                 The vault to use when the key is bound to several. Optional for a key bound to one.
               </p>
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor={`${id}-obs-scope`} className="text-xs font-medium text-muted-foreground">obs-srv scope</label>
+              <select id={`${id}-obs-scope`} value={obsScope} disabled={saving}
+                      onChange={(event) => setObsScope(event.target.value as "root" | "whole_vault")}
+                      className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm">
+                <option value="root">One folder of the vault</option>
+                <option value="whole_vault">The whole vault, including personal areas</option>
+              </select>
+              {obsScope === "root" ? (<>
+                <label htmlFor={`${id}-obs-root`} className="text-xs font-medium text-muted-foreground">obs-srv root folder</label>
+                <Input id={`${id}-obs-root`} value={obsRoot} onChange={(event) => setObsRoot(event.target.value)}
+                       placeholder="codex-mem" disabled={saving} />
+              </>) : (
+                <p role="alert" className="text-xs text-destructive">
+                  Looper will be able to read the whole vault, including personal areas.
+                </p>
+              )}
             </div>
           </>)}
           <div className="space-y-1.5">

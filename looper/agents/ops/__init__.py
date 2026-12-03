@@ -72,6 +72,7 @@ class ErrorCode(str, Enum):
     CONFLICT = "conflict"  # the target's state does not allow it (an ended task, a task not started)
     REQUIREMENT_CHANGED = "requirement_changed"  # a conditional requirement edit has an obsolete version
     TASK_MANAGER_OFF = "task_manager_off"  # tasks.conversations.manager_answers is off: no message goes to a task Manager
+    MID_TURN_INPUT_OFF = "mid_turn_input_off"  # delivery=steer while mid-turn input is off: nothing was stored or sent
     TASK_MANAGER_BUSY = "task_manager_busy"  # stop the task Manager's active turn before changing its profile
     TASK_MANAGER_RUNTIME_UNSUPPORTED = "task_manager_runtime_unsupported"  # v0 requires Claude Code
     NETWORK_POLICY_INVALID = "network_policy_invalid"  # a task Manager sandbox allowlist entry validation refused
@@ -91,6 +92,9 @@ class ErrorDetails(TypedDict, total=False):
     method: str | None
     requested_runtime: str
     supported: str
+    reason: str  # a model_uses refusal's code (the use or profile cannot take this change)
+    reasons: list[str]  # the profile's typed incompatibilities for the use
+    affected_uses: list[str]  # the use points a refused shared default would break
 
 
 class OpError(Exception):

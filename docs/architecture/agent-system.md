@@ -610,6 +610,18 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   path. With routing off, merging also requires the same chat: a message from any other chat is not merged, it
   queues behind the running turn and gets its own reply. A merged message from the same chat is answered by
   the one combined reply. Earlier queued messages keep their order.
+  A separate operator-only key, `manager.mid_turn_input.on_demand` (default off; `mid_turn_steer.get/update`,
+  `on_demand`), gives a third mode. In code one `MidTurnMode` is read everywhere the switch matters (`enabled()`,
+  `open()`, the routing gate): `ALL` when `enabled` is on, else `ON_DEMAND` when `on_demand` is on, else `OFF`.
+  `operator_chat.send` takes `delivery: queue | steer`, carried to the message only when given (absent: the
+  message is byte-identical to before and follows the mode). The decision sits in `_merge`, after the settlement
+  chain, so order behind an unsettled steer holds: `queue` never merges; `steer` merges unless `OFF`; no field
+  merges only in `ALL`. A steer that is not merged returns to the queue behind earlier queued messages and
+  reports `steer=queued` on its status events; a merged one reports `steer=merged` and its run record's merged
+  entry carries `delivery`. `send` refuses synchronously, before storing or publishing, with `409
+  mid_turn_input_off` when `steer` meets `OFF`, and with `invalid` (field `delivery`) for `steer` to a non-default
+  Manager, a Planner or a task, or with attachments. `operator_chat.turn` reports `can_steer`. The text a
+  merged message adds to the turn is the same in both modes.
   A typed input phase closes admission when top-level model generation begins, an addition is folded,
   or a top-level tool result arrives, before event callbacks; the next assistant tool call reopens the
   tool-wait window. Subagent generation does not close that window.
@@ -2813,8 +2825,8 @@ Manager tools.
   (`loopercli dsh-plugins register`, operator-only, confirmed with the file list and fingerprint; see
   [the RFC](rfcs/dsh-runtime-v0.zh-CN.md), section 10). An Agent Profile may pin registered plugins in
   `engine_options.dsh_plugins` (experimental, off until an operator turns on the `dsh.plugins.enabled` switch; see
-  section 11 of the RFC). Only a Worker may run such a profile, and the DSH `sdk` entry that loads them is not yet
-  launchable, so a launch with plugins fails closed. The DSH effort accepts `off`, `low`, `high` and `max`; empty stays `high`.
+  section 11 of the RFC). Only a Worker may run such a profile, and only on the experimental DSH `sdk` Worker path
+  (`[runtimes] dsh = "sdk"` with `dsh_sdk_worker = "on"`); everywhere else a launch with plugins fails closed. The DSH effort accepts `off`, `low`, `high` and `max`; empty stays `high`.
   Any saved model of the provider is accepted and its id is sent unchanged,
   so a gateway's own model ids work; only the catalog aliases
   `deepseek-flash[1m]` and `deepseek-v4-pro[1m]` lose their `[1m]` suffix on
@@ -2943,8 +2955,14 @@ Manager tools.
   plugin inside the process and refuses request N + 1 before it leaves, so the endpoint never
   receives it (every model call counts, including the session's own helper calls). Until the admission gateway ships, a plugin can still read this
   Profile's model API key, and so can the model's shell through the process table. The step's
-  output, usage and session id are recorded as on the runner path. Platform tools, per-request admission,
-  steering, agent rooms, read-only runs and Agent Profile plugins are not on this path yet.
+  output, usage and session id are recorded as on the runner path. A Worker whose Agent Profile pins plugins
+  takes this path with a launch plan made when the run launches: the operator's switch is read then, every plugin
+  is verified against the store (a changed byte, a missing or unselected version refuses the launch before any
+  model process starts), the stored trees are referenced read-only from a fresh per-launch DSH home, the guard
+  allowlist is extended by exactly the tools recorded at registration, and the launch manifest (plugin names,
+  versions, fingerprints, config hashes, patch hash) is added to the step's run record. A refusal is a typed
+  step failure (`plugin_launch_refused`). Platform tools, per-request admission, steering, agent rooms and
+  read-only runs are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
   `cost` is the largest measured RSS of a running session's process tree, or the
@@ -4202,14 +4220,48 @@ The tools are Looper's MCP tools, the same on every runtime.
     which works for a key bound to one vault. When obs-srv answers
     `vault_required` (a key bound to several vaults and none named), the tool
     error lists the candidate vaults and names `obs_srv_vault` as the setting
-    to fill.
+    to fill;
+  - `obs_srv_root` (required unless `obs_srv_scope` is `whole_vault`; a vault-relative folder such as `codex-mem`, no
+    leading `/`, no `..`, no parts starting with `.`, no encoded dots or
+    separators, no control or Unicode-folded separator characters). It is the
+    backend's root, the counterpart of the `files` backend's `path`: nothing
+    outside it is searched, read or written. Saving with neither a root nor
+    `obs_srv_scope: "whole_vault"` is refused. Reading the whole vault is an
+    explicit choice (`obs_srv_scope: "whole_vault"`, no root), whose
+    confirmation says Looper will be able to read the whole vault, including
+    personal areas; the settings page and every read-back show the scope
+    (`obs_srv_scope`: `root`, `whole_vault`, or null for not configured). A
+    stored obs-srv row with neither is "scope not configured": every consumer
+    (vault tools, the Manager's reads, the memory MCP and the SessionStart
+    hook) refuses to use it and none treats it as the whole vault. With a root set, `search` asks obs-srv for the root's
+    top-level folder (its space) and drops any hit that is not strictly
+    inside the root; `read` and `write` send `<root>/<path>`, and a read whose
+    answer resolves to a note outside the root (obs-srv resolves bare names
+    across the vault) is refused `forbidden` without its content; a path that
+    would leave the root is refused before any request. Every path the model
+    sees, and `profile_source`, `rules_file` and `writable`, are relative to
+    the root, so they read the same as on the `files` backend. A root deeper
+    than one folder fetches 30 hits and keeps those inside, so a rare match
+    can be missed;
 
   To get a key: `obs-cli admin key add --user looper --name looper --vault
   default` prints the token once; paste it into the dashboard's token field.
 
   `path` and `worktree_root` are not accepted; `writable`, `rules_file`,
   `manager_read` and `profile_source` keep their meaning, and `writable` is
-  Looper's own policy on top of obs-srv's spaces. Search maps to `/v1/search` (same `limit` 1 to 30; `words` is obs-srv's
+  Looper's own policy on top of obs-srv's spaces. Saving the settings makes
+  one probe: obs-srv must answer, accept the token and, when a root is set,
+  list it as a folder; otherwise the save is refused (400, nothing stored, no
+  fallback to the `files` backend), and a settings update that does not name
+  `obs_srv_root` and `obs_srv_scope` keeps the stored scope (clearing the root
+  needs `obs_srv_scope: "whole_vault"` with it). Like the token, the whole obs-srv
+  connection (address, vault, token file, root, scope) is operator-only: a conversation (the Manager's settings tool, any
+  client-app call) can only keep what is stored. It cannot switch the vault backend to or from obs-srv, change or
+  clear any of those fields, or clear or replace the vault while obs-srv is stored; all of that is refused (FORBIDDEN).
+  Only the console or the operator token changes it (the save-time probe still runs). Changes that stay on the
+  files backend are as before. With a root set, a
+  read error returns only the status and error code (the server's text can name an outside note), and with
+  `obs_srv_vault` set, hits from other vaults are dropped. Search maps to `/v1/search` (same `limit` 1 to 30; `words` is obs-srv's
   matched terms, `matches` its total, `truncated` when there are more), read to
   `/v1/read` (first 64 KiB, `sha256` of the whole file as obs-srv reports it) and
   write to one `/v1/apply` `write` op (`expected_sha256` null is obs-srv's
@@ -4228,7 +4280,8 @@ The tools are Looper's MCP tools, the same on every runtime.
   The dashboard form (Settings, Knowledge vault) has a Backend choice: Local
   folder, or obs-srv server with URL, a password-type token field (shows only
   whether one is configured; typing a new one replaces it), token file and
-  vault.
+  vault. The root is set through the API or the Manager's settings action (the
+  form keeps the stored one when it saves).
 - **Who gets the tools.** A task's Planner, Workers and Reviewers, when the
   task's project has `vault` on and the setting holds. The default Manager gets
   `looper_vault_search` and `looper_vault_read`, never a write, when the
@@ -10721,8 +10774,10 @@ notify a channel, or call the task-end listener. A task the background is workin
 | `/api/v1/resident_limits/{get,update}` | POST | `resident_limits.{get,update}` |
 | `/api/v1/clients/{list,create,revoke}` | POST | `clients.{list,create,revoke}` |
 | `/api/v1/roles/{list,get,update,reset_prompt}` | POST | `roles.{list,get,update,reset_prompt}` |
-| `/api/v1/agent_settings/{get,update_system,update_role}` | POST | `agent_settings.{get,update_system,update_role}` |
+| `/api/v1/agent_settings/{get,update_system,update_role}` | POST | `agent_settings.{get,update_system,update_role}`. `update_system` refuses a shared default that a use inheriting it could not run (the processor's four uses, while the processor has no role-layer profile), answering `invalid` with `details.reason` `default_cannot_run_uses` and `details.affected_uses`; before this it saved and the processor's launch failed. |
 | `/api/v1/model_uses/list` | POST | `model_uses.list`. `problem` is null only when the evaluated checks pass: profile compatibility, whether an API-key provider has a stored key (the value is not read), and the unrecorded-run and price checks the launch itself calls, including explorer. Null does not mean a launch will succeed. Not evaluated: whether the runtime is signed in, whether the runtime is available on this machine, whether the role is turned off, and whether the runtime accepts consult. |
+| `/api/v1/model_uses/set` | POST | `model_uses.set`. Sets the global (role-layer) Agent Profile of one use through `agent_settings.update_role`, the same write Settings → Roles makes. Refusals are typed in `details.reason`: `unknown_use`, `follows_other_use` (manager.background, manager.handoff, consult and gate have no setting of their own), `unknown_profile`, `incompatible_profile` (with `details.reasons`). The processor's four uses share one role layer, so a profile has to run all four. `outbound_check` needs the operator. A change that would make confirmed subscriptions stale (processor, and the leads check for extractions that check items) answers `needs_acknowledgement` with `affected_subscriptions` and writes nothing until `acknowledge_invalidation` is true. `task_manager` takes Claude Code profiles only. Runs already started keep the profile they started with. |
+| `/api/v1/model_uses/clear` | POST | `model_uses.clear`. Removes the use's role-layer choice, with the same refusals, operator requirement and acknowledgement as `model_uses.set`. A use with no built-in profile (`memory_retro`) then shows its `problem` and does not run. |
 | `/api/v1/models/{get,add_many}` | POST | `models.{get,add_many}` |
 | `/api/v1/profiles/{create,update,delete,prompt_preview}` | POST | `profiles.{create,update,delete,prompt_preview}` |
 | `/api/v1/project_knowledge/{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` | POST | `project_knowledge.{list,add,get,update,delete,drafts,confirm_draft,discard_draft}` |
