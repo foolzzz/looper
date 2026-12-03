@@ -37,7 +37,7 @@ import {
 import { SaveWarningBanner } from "@/components/save-warnings";
 import { DshProfilePluginsChecklist } from "@/components/dsh-plugins";
 import { fetchDshPlugins, hasCustomPluginConfig, pluginEntryId, type DshPlugin } from "@/lib/api-dsh-plugins";
-import { LOGIN_HELP, PLANNED_RUNTIMES, RUNTIME_TYPES, loginUsable, roleLabel } from "@/lib/runtime-catalog";
+import { LOGIN_HELP, PLANNED_RUNTIMES, RUNTIME_TYPES, loginUsable, profileCannotRun, roleLabel } from "@/lib/runtime-catalog";
 import { AGENT_PROFILE, settingsHref } from "@/lib/settings-pages";
 import { useSettingsTarget } from "@/lib/settings-target";
 import { errorText, useAction } from "@/lib/use-action";
@@ -872,7 +872,7 @@ export function AgentProfileSelect({
   value: string;
   onChange: (profileId: string) => void;
   emptyLabel: string;
-  roles?: AgentRole[];
+  roles?: readonly string[];
   describedBy?: string;
   /** What to call a selected profile the registry does not list (yet). */
   unlistedName?: string;
@@ -895,7 +895,7 @@ export function AgentProfileSelect({
       >
         <option value="">{emptyLabel}</option>
         {profiles.map((profile) => {
-          const missing = roles.filter((role) => !profile.roles.includes(role));
+          const missing = roles.filter((role) => profileCannotRun(profile, role));
           return (
             <option key={profile.profile_id} value={profile.profile_id} disabled={missing.length > 0 && profile.profile_id !== value}>
               {profileLabel(profile)}

@@ -9,7 +9,7 @@ from looper.agents import chat_scopes, operator_profile, session_routing, sessio
 from looper.agents.chat_scopes import PrincipalKind, ScopeAudience
 from looper.agents.managers_api import DEFAULT_MANAGER_ID
 from looper.agents.operator_identity import GroupSender, group_sender, is_operator_sender
-from looper.agents.ops import leads, manager_vault, memory_propose, reminders, session_search
+from looper.agents.ops import attention_ack, leads, manager_vault, memory_propose, reminders, session_search
 
 
 @pytest.mark.parametrize("channel,sender,operator,person,expected", [
@@ -94,7 +94,7 @@ def test_the_stored_profile_switch_is_applied_at_load(monkeypatch: pytest.Monkey
 def test_denied_tools_are_the_stored_content_readers() -> None:
     assert session_visibility.OPERATOR_GROUP_DENIED_TOOLS == frozenset({
         session_search.TOOL_NAME, leads.LEADS_TOOL, *manager_vault.TOOL_NAMES, memory_propose.TOOL_NAME,
-        reminders.LIST, "looper_config_export"})
+        reminders.LIST, "looper_config_export", *attention_ack.TOOL_NAMES})
     key = f"group:channel-lark:oc_x~{'a' * 16}"
     assert session_visibility.denied_tools(key, manager_id=DEFAULT_MANAGER_ID) == session_visibility.OPERATOR_GROUP_DENIED_TOOLS
     for other in ("main", "group:channel-lark:oc_x", "client:api:c1", "dm:channel-lark:oc_x"):

@@ -6,7 +6,6 @@ import { HarnessField } from "@/components/harness-field";
 import { AgentProfileSelect } from "@/components/agent-profiles";
 import { SELECT } from "@/components/registry-ui";
 import type {
-  AgentRole,
   EffectiveProfile,
   EffectiveSettings,
   LayerUpdate,
@@ -191,7 +190,7 @@ export function LayerSettingsForm({
   onSave: (changes: LayerUpdate) => Promise<LayerSaveResult>;
   harnessHint?: React.ReactNode;
   /** The roles this layer selects an Agent Profile for; one that cannot run them all is disabled. */
-  roles: AgentRole[];
+  roles: readonly string[];
   submitLabel?: string;
   /** Told whether the form holds unsaved edits. */
   onDirtyChange?: (dirty: boolean) => void;
@@ -262,7 +261,7 @@ export function LayerSettingsForm({
         id={`${idPrefix}-profile`}
         value={draft.profile}
         onChange={(profile) => set({ profile })}
-        emptyLabel={only === "outbound_check" ? "使用本角色内置 Profile" : isSystem ? `Built-in: ${limits.builtin_profile.name}` : "Inherit"}
+        emptyLabel={only === "outbound_check" || only === "task_manager" ? "使用本角色内置 Profile" : isSystem ? `Built-in: ${limits.builtin_profile.name}` : "Inherit"}
         roles={roles}
         describedBy={`${idPrefix}-profile-now ${idPrefix}-profile-hint`}
         unlistedName={effective?.profile.value.profile_id === draft.profile ? profileName(effective.profile.value) : undefined}

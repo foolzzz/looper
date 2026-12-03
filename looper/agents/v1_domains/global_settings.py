@@ -11,7 +11,12 @@ from ..ops import ErrorCode, OpError
 from ..ops.config import answered
 from ..ops.settings import _Place, _checked, _layers, _raises_a_cap, _shown_value, LIMIT_NOTE
 
-ROLE = {"type": "string", "enum": [role.value for role in agent_settings.GLOBAL_ROLES]}
+# The shared role list: role configurations (prompt, turns, timeout, Enabled), profiles and the registry.
+ROLE = {"type": "string", "enum": [role.value for role in agent_settings.GLOBAL_ROLES
+                                   if role is not agent_settings.AgentType.TASK_MANAGER]}
+# The roles with a global settings layer. The task Manager is here only: it has no role configuration row that
+# its launch reads, so ``roles.*`` does not take it.
+GLOBAL_ROLE = {"type": "string", "enum": [role.value for role in agent_settings.GLOBAL_ROLES]}
 SETTING_LAYER = {"type": "string", "enum": ["builtin", "system", "role", "project", "role_project"]}
 SETTING_SOURCE = {"type": "string", "enum": [*SETTING_LAYER["enum"], "session", "profile", "task",
                                            "planner_task", "planner_step"]}
@@ -54,7 +59,7 @@ AGENT_SETTINGS = _object({
     "limits": SETTING_LIMITS,
     "system": _object({**LAYER_STATE["properties"], "boundaries": _object({
         "value": _STR, "source": {"enum": ["builtin", "system"]}}, closed=True)}, closed=True),
-    "roles": _object({role: LAYER_STATE for role in ROLE["enum"]}, closed=True),
+    "roles": _object({role: LAYER_STATE for role in GLOBAL_ROLE["enum"]}, closed=True),
     # Present only on an update_role answer whose saved profile runs an unpriced model; the save still succeeds.
     "save_warnings": {**_array(_object({
         "reason": {"type": "string", "enum": ["price_blocks_cap"]},
@@ -106,7 +111,7 @@ OPERATIONS = (
     _operation("agent_settings.update_system", "Update the shared defaults every role inherits.",
                _object({"values": LAYER_UPDATE}, closed=True), AGENT_SETTINGS, "high", True),
     _operation("agent_settings.update_role", "Update a global role's inherited settings.",
-               _object({"role": ROLE, "values": LAYER_UPDATE}, closed=True), AGENT_SETTINGS, "write", True),
+               _object({"role": GLOBAL_ROLE, "values": LAYER_UPDATE}, closed=True), AGENT_SETTINGS, "write", True),
 )
 
 
