@@ -4707,8 +4707,8 @@ export async function updateSystemSettings(fields: LayerUpdate): Promise<AgentSe
   return result;
 }
 
-/** A role's layer (Settings → Roles). */
-export async function updateRoleSettings(role: AgentRole, fields: LayerUpdate): Promise<AgentSettings> {
+/** A role's layer (Settings → Roles). ``role`` is the server's role id, including the task Manager. */
+export async function updateRoleSettings(role: string, fields: LayerUpdate): Promise<AgentSettings> {
   const result = await callV1<AgentSettings>("/api/v1/agent_settings/update_role", { role, values: fields });
   if ("status" in result) throw new V1Error(202, "unavailable", "Settings update needs explicit confirmation.");
   return result;
@@ -5334,6 +5334,8 @@ export interface VaultSettings {
   token_configured?: boolean;
   obs_srv_token_file?: string | null;
   obs_srv_vault?: string | null;
+  /** The vault server's admin address, when the setting names one (the settings page does not edit it). */
+  obs_srv_admin_url?: string | null;
   /** The folder the obs-srv backend is confined to, and the scope in force (null: not configured, refused for use). */
   obs_srv_root?: string | null;
   obs_srv_scope?: "root" | "whole_vault" | null;

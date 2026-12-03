@@ -875,9 +875,9 @@ def check_roles(profile: AgentProfile | LegacyAgentProfile, roles: Iterable[str]
         needs = runtimes.ROLE_CAPABILITIES["manager" if role == "task_manager" else role]
         missing = needs - profile.runtime.capabilities
         label = adapter.label if adapter else profile.runtime.type
-        if adapter is not None and adapter.roles is not None and role not in adapter.roles:
+        if adapter is not None and not runtimes.serves_role(adapter, role):
             raise RegistryError(f"Agent Profile {profile.name!r} cannot run the {role}: the {label} runtime "
-                                f"runs only the {', '.join(sorted(adapter.roles))}")
+                                f"runs only the {', '.join(sorted(runtimes.served_roles(adapter)))}")
         if missing:
             raise RegistryError(
                 f"Agent Profile {profile.name!r} cannot run the {role}: its runtime {profile.runtime.name!r} "
@@ -982,8 +982,8 @@ def servable_roles(capabilities: Iterable[Any], runtime_type: str | None = None)
     have = {getattr(c, "value", c) for c in capabilities}
     roles = [role for role, needs in runtimes.ROLE_CAPABILITIES.items() if {c.value for c in needs} <= have]
     adapter = runtimes.ADAPTERS.get(runtime_type)
-    if adapter is not None and adapter.roles is not None:
-        roles = [role for role in roles if role in adapter.roles]
+    if adapter is not None:
+        roles = [role for role in roles if runtimes.serves_role(adapter, role)]
     return roles
 
 
