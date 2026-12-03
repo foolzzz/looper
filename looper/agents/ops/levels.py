@@ -37,7 +37,7 @@ async def _settings(arguments: Mapping[str, Any], turn: Turn) -> ActionLevel:
         body = arguments.get("knowledge_vault")
         if isinstance(body, Mapping) and body.get("backend") == "obs-srv" and not vault_obs_srv.is_loopback_url(
                 body.get("obs_srv_url") if isinstance(body.get("obs_srv_url"), str) else None):
-            return MACHINE
+            return EXTERNAL
         return MACHINE
     return MACHINE if action == "gateway" else INSIDE
 
@@ -52,7 +52,7 @@ async def _vault_write(arguments: Mapping[str, Any], turn: Turn) -> ActionLevel:
     except Exception:
         return ActionLevel.UNKNOWN
     if config is not None and config.backend == vault.OBS_SRV and not vault_obs_srv.is_loopback_url(config.obs_url):
-        return MACHINE
+        return EXTERNAL
     return MACHINE
 
 
