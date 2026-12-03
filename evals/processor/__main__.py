@@ -844,6 +844,11 @@ async def _prepare(args: argparse.Namespace) -> None:
     from looper.db import profile_registry as db_profiles
 
     await seed_role_configs()
+    if args.register_agent or args.check_register_agent:
+        # The eval's server never starts, so register the runtimes found on PATH as startup does.
+        from looper.agents.profile_registry import register_found_runtimes
+
+        await register_found_runtimes()
     if args.register_agent:
         spec = json.loads(Path(args.register_agent).read_text(encoding="utf-8"))
         api = _InProcessApi(asyncio.get_running_loop())
