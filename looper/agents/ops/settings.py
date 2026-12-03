@@ -395,7 +395,7 @@ async def _confirming(call: Call) -> str | None:
         writable = before["writable"]
         before_folders = (", ".join(str(item) for item in writable) if isinstance(writable, (list, tuple))
                           else str(writable or "")) or "无"
-        after = {"path": (str(config.path) if config.path else f"obs-srv {config.obs_url}") if config else None,
+        after = {"path": (str(config.path) if config.path else f"obs-srv {config.obs_url}" + (f"（根目录 {config.root}）" if config.root else "")) if config else None,
                  "writable": list(config.writable) if config else [],
                  "rules_file": config.rules_file if config else None}
         manager_read = bool(config and config.manager_read)

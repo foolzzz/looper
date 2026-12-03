@@ -8,6 +8,7 @@ calls to ``/v1/search``, ``/v1/read`` and ``/v1/apply``. Writes are never retrie
 from __future__ import annotations
 
 import re
+import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
@@ -141,9 +142,85 @@ async def call(config: Any, route: str, body: dict[str, Any], what: str) -> dict
     return data
 
 
+_ENCODED_SEPARATOR = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
+NESTED_ROOT_FETCH = 30  # a root below a top-level folder cannot be asked of obs-srv: fetch wide, keep what is inside
+
+
+def unsafe_problem(raw: str) -> str | None:
+    """Why a vault-relative path is refused beyond the plain path rules (it must be checked before it is scoped
+    to the root): an encoded dot or separator, a control character, or a Unicode form that folds into a
+    separator or ``..``."""
+    if _ENCODED_SEPARATOR.search(raw):
+        return "must not contain an encoded dot or separator"
+    if any(ord(c) < 32 or c == "\x7f" for c in raw):
+        return "must not contain control characters"
+    folded = unicodedata.normalize("NFKC", raw)
+    if folded != raw and ("\\" in folded or folded.count("/") != raw.count("/")
+                          or any(part in ("", ".", "..") for part in folded.split("/"))):
+        return "must not fold into a separator or .. parts"
+    return None
+
+
+def root_parts(config: Any) -> tuple[str, ...]:
+    return PurePosixPath(config.root).parts if config.root else ()
+
+
+def scoped(config: Any, rel: PurePosixPath) -> PurePosixPath:
+    """The path obs-srv sees: the root's prefix plus ``rel``. ``OpError`` unless the result is inside the root."""
+    if not config.root:
+        return rel
+    full = PurePosixPath(config.root) / rel
+    parts = root_parts(config)
+    if full.parts[:len(parts)] != parts or any(part in ("", ".", "..") for part in rel.parts) or rel.is_absolute():
+        raise OpError(ErrorCode.FORBIDDEN, f"{rel} leaves the vault root")
+    return full
+
+
+def unscoped(config: Any, path: Any) -> str | None:
+    """A path obs-srv returned, without the root's prefix; None when it is not strictly inside the root."""
+    if not config.root:
+        return path if isinstance(path, str) else None
+    if not isinstance(path, str) or "\0" in path:
+        return None
+    parts = root_parts(config)
+    given = PurePosixPath(path)
+    if given.is_absolute() or ".." in given.parts or given.parts[:len(parts)] != parts or len(given.parts) <= len(parts):
+        return None
+    return PurePosixPath(*given.parts[len(parts):]).as_posix()
+
+
+async def probe(config: Any) -> None:
+    """One check when the setting is saved: obs-srv answers, the token is accepted and the root folder exists.
+    ``OpError`` otherwise (no fallback to another backend)."""
+    if not config.root:
+        await call(config, "/v1/search", {"query": "probe", "limit": 1}, "probe")
+        return
+    data = await call(config, "/v1/folders", {"prefix": config.root}, "probe")
+    folders = data.get("folders")
+    if not isinstance(folders, list) or not any(isinstance(f, dict) and f.get("path") == config.root
+                                                for f in folders):
+        raise OpError(ErrorCode.NOT_FOUND, f"the vault root {config.root} does not exist in obs-srv")
+
+
 async def search(config: Any, words: list[str], query: str, limit: int, *, snippet_chars: int) -> dict[str, Any]:
-    data = await call(config, "/v1/search", {"query": query, "limit": limit}, "search")
+    parts = root_parts(config)
+    body: dict[str, Any] = {"query": query, "limit": limit}
+    if parts:
+        # The top-level folder is a space for obs-srv; whatever it still returns is filtered below.
+        body["spaces"] = [parts[0]]
+        if len(parts) > 1:
+            body["limit"] = max(limit, NESTED_ROOT_FETCH)
+    data = await call(config, "/v1/search", body, "search")
     hits = data.get("hits") or []
+    dropped = 0
+    if parts:
+        kept = []
+        for hit in hits:
+            inside = unscoped(config, hit.get("path")) if isinstance(hit, dict) else None
+            if inside is not None:
+                kept.append({**hit, "path": inside})
+        dropped = len(hits) - len(kept)
+        hits = kept
     results = []
     for hit in hits[:limit]:
         item = {"path": hit["path"], "words": int(hit.get("matched_terms") or 0), "hits": int(hit.get("matched_terms") or 0),
@@ -152,14 +229,25 @@ async def search(config: Any, words: list[str], query: str, limit: int, *, snipp
             item["untrusted"] = True
         results.append(item)
     total = int(data.get("total", len(results)))
+    if parts:
+        # Only what is inside the root counts. obs-srv's total is trusted only when it filtered by the root's own
+        # space and nothing came back from elsewhere; otherwise only the fetched, filtered hits are known.
+        total = total if len(parts) == 1 and dropped == 0 else len(hits)
     return {"results": results, "matches": total, "scanned": total, "truncated": total > len(results)}
 
 
 async def read(config: Any, rel: PurePosixPath, *, max_bytes: int) -> dict[str, Any]:
-    data = await call(config, "/v1/read", {"paths": [rel.as_posix()]}, "read")
+    asked = scoped(config, rel)
+    data = await call(config, "/v1/read", {"paths": [asked.as_posix()]}, "read")
     found = (data.get("results") or [None])[0]
     if not isinstance(found, dict) or not isinstance(found.get("content"), str) or not found.get("sha256"):
         raise OpError(ErrorCode.UNAVAILABLE, "obs-srv answered the read with no note")
+    if config.root:
+        # obs-srv may resolve a name to a note elsewhere in the vault: nothing outside the root is handed on.
+        inside = unscoped(config, found.get("path") or asked.as_posix())
+        if inside is None:
+            raise OpError(ErrorCode.FORBIDDEN, f"{rel} resolves outside the vault root")
+        found = {**found, "path": inside}
     raw = found["content"].encode("utf-8")
     size = int(found.get("size") or len(raw))
     result = {"path": found.get("path") or rel.as_posix(), "sha256": found["sha256"], "bytes": size,
@@ -171,7 +259,7 @@ async def read(config: Any, rel: PurePosixPath, *, max_bytes: int) -> dict[str, 
 
 
 async def write(config: Any, rel: PurePosixPath, content: str, expected_sha256: str | None, reason: str) -> dict[str, Any]:
-    data = await call(config, "/v1/apply", {"ops": [{"op": "write", "path": rel.as_posix(), "content": content,
+    data = await call(config, "/v1/apply", {"ops": [{"op": "write", "path": scoped(config, rel).as_posix(), "content": content,
                                                       "sha256": expected_sha256 or ""}], "reason": reason}, "write")
     done = (data.get("results") or [None])[0]
     if not isinstance(done, dict) or not done.get("sha256"):
