@@ -166,6 +166,7 @@ describe("Knowledge vault settings", () => {
     expect(field("obs-srv URL").value).toBe("http://obs.local:9000");
     expect(field("obs-srv vault").value).toBe("work");
     await edit("obs-srv vault", "");
+    put = async () => Response.json({ status: "ok", result: { ...OBS, obs_srv_vault: null } });
     await submit();
     expect(JSON.parse(String(sent().body))).toEqual({
       backend: "obs-srv", obs_srv_url: "http://obs.local:9000", obs_srv_vault: null, obs_srv_root: "codex-mem",
