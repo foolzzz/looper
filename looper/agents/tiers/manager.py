@@ -4381,11 +4381,13 @@ class ManagerAgent:
         phase: bool = False,
         activity: str | None = None,
         tool: str | None = None,
+        steer: str | None = None,
     ) -> None:
         """A status of the turn answering ``original``: streamed text (``delta``), or a phase (``phase``) with what
-        it is (``activity``: ``thinking`` or ``tool``, with the ``tool``'s name)."""
+        it is (``activity``: ``thinking`` or ``tool``, with the ``tool``'s name). ``steer``: what became of a
+        per-message steer (``merged`` or ``queued``)."""
         assert self._bus is not None
-        extra = {key: value for key, value in (("activity", activity), ("tool", tool)) if value}
+        extra = {key: value for key, value in (("activity", activity), ("tool", tool), ("steer", steer)) if value}
         await self._bus.publish(MessageEnvelope.create(
             source=self.agent_address,
             target=original.source,

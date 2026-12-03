@@ -527,6 +527,16 @@ def _stripped_document():
         result["properties"].pop(key)
     result["required"] = ["messages"]
     result["additionalProperties"] = True
+    # The per-message steer additions are optional and off by default; the frozen surface is the one without them.
+    request_schema = send["requestBody"]["content"]["application/json"]["schema"]
+    request_schema["properties"].pop("delivery")
+    send["description"] = send["description"].replace(
+        "delivery=steer asks to join the default Manager's running reply now (queue, the default, waits for its own "
+        "turn); it conflicts with mid_turn_input_off when mid-turn input is off and is invalid with attachments or "
+        "for any other target. ", "")
+    schemas["OperatorChatAgentPhase"]["properties"].pop("steer")
+    schemas["ChatTurn"]["properties"].pop("can_steer")
+    schemas["ChatTurn"]["required"].remove("can_steer")
     codes = document["components"]["schemas"]["ErrorCode"]["enum"]
     for code in ("invalid_cursor", "cursor_session_mismatch"):
         assert code in codes

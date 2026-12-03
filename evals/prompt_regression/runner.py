@@ -582,10 +582,56 @@ def recorded_spend(database_url: str) -> float:
     return float(_query_value(database_url, "SELECT COALESCE(sum(cost_usd), 0) FROM llm_records"))
 
 
+def recorded_session_costs(database_url: str) -> list[dict[str, Any]]:
+    """Session ids and dollar costs on ``llm_records``, read once the server has stopped.
+
+    A cost that is not a finite number stays ``None``, so the ledger will not treat that row as evidence.
+    ``bool`` is not a number. A driver ``Decimal`` is converted here.
+    """
+    import asyncpg
+
+    async def read() -> list[dict[str, Any]]:
+        conn = await asyncpg.connect(database_url, timeout=10, command_timeout=30)
+        try:
+            rows = await conn.fetch(
+                "SELECT session_id, cost_usd FROM llm_records WHERE session_id IS NOT NULL")
+        finally:
+            await conn.close()
+        found: list[dict[str, Any]] = []
+        for row in rows:
+            cost = row["cost_usd"]
+            number: float | None
+            if isinstance(cost, bool) or cost is None:
+                number = None
+            else:
+                try:
+                    number = float(cost)
+                except (TypeError, ValueError):
+                    number = None
+                else:
+                    if not math.isfinite(number):
+                        number = None
+            found.append({"session_id": row["session_id"], "cost_usd": number})
+        return found
+
+    return asyncio.run(read())
+
+
+def settle_recorded_launches(scope: SpendScope | None, database_url: str) -> None:
+    """Settle exited launches that printed no safe cost, from ``llm_records``. A failed read releases nothing."""
+    if scope is None:
+        return
+    try:
+        scope.ledger.settle_open_from_records(scope.run, recorded_session_costs(database_url))
+    except Exception as exc:
+        print(f"could not settle open launches from records: {type(exc).__name__}", file=sys.stderr)
+
+
 @contextmanager
-def _read_spend_after(database_url: str, into: list[float]) -> Iterator[None]:
+def _read_spend_after(database_url: str, into: list[float], scope: SpendScope | None = None) -> Iterator[None]:
     """Entered around a server: once it has stopped, add what its runs recorded to ``into``. A read that fails leaves
-    the case's reservation to count what is unsettled."""
+    the case's reservation to count what is unsettled. Exited launches with no safe stdout cost are settled from
+    the same read, while the database is still up."""
     try:
         yield
     finally:
@@ -593,6 +639,7 @@ def _read_spend_after(database_url: str, into: list[float]) -> Iterator[None]:
             into.append(recorded_spend(database_url))
         except Exception as exc:
             print(f"could not read the recorded spend: {type(exc).__name__}", file=sys.stderr)
+        settle_recorded_launches(scope, database_url)
 
 
 # --- Working directories ------------------------------------------------------------------------------
@@ -1438,7 +1485,7 @@ def run(
                 path.write_text(content, encoding="utf-8")
             init_repository(vault_dir)
         with fresh_database(admin_url) as (database_url, clock_offset), (
-            _read_spend_after(database_url, recorded) if scope is not None else nullcontext()
+            _read_spend_after(database_url, recorded, scope) if scope is not None else nullcontext()
         ), running_server(
             database_url=database_url, runtime_root=root / "runtime", bin_dir=root / "bin", log_path=log_path,
             home=home, notes_root=notes_root, pi_runtime=pi_runtime, dsh_runtime=dsh_runtime,

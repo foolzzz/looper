@@ -96,7 +96,8 @@ from .spend import SpendLedger, SpendScope
 from .runner import (
     INTERRUPTED, Api, ErrorClass, EvalError, Outcome, _git, aborted_reason, check_case_budget, error_row,
     planned_runtime_types, require_claude,
-    TURN_SETTLE_SEC, _all_events, fresh_database, install_claude, model_name, register_agent, run_suite, running_server, select_agent, write_result,
+    TURN_SETTLE_SEC, _all_events, fresh_database, install_claude, model_name, register_agent, run_suite, running_server,
+    select_agent, settle_recorded_launches, write_result,
 )
 
 # v2: every row has rep, outcome (with error_class and error when it is an error) and models; the run has reps,
@@ -4878,6 +4879,8 @@ def run(
                     if mode == "real" and register is not None and register.get("runtime", {}).get("type") == "dsh":
                         row["runtime_evidence"] = runtime_evidence(api)
                 cost, models = _usage(database_url)
+                if scope is not None:  # the server has stopped and the database is still up
+                    settle_recorded_launches(scope, database_url)
                 if dialog.resident_profile is not None:
                     from .resident_profile import reported_models
                     row["resolved_models"] = reported_models(database_url)
