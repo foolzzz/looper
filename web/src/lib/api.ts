@@ -677,6 +677,13 @@ export interface ChatSettingsUpdate {
   ledger_enabled?: boolean | null;
 }
 
+/** A typed, non-blocking warning returned next to a successful settings save. */
+export interface SettingWarning {
+  reason: string;
+  message: string;
+  fixes: string[];
+}
+
 /** Operator-only session routing controls, independent of client chat settings. */
 export interface SessionRoutingSettings {
   /** Whether the default Manager gives each group and each other sender's direct chat a session of its own. Off by default. */
@@ -685,6 +692,8 @@ export interface SessionRoutingSettings {
   max_resident: number;
   /** Present when an update turns session routing on: bots with no operator id. Empty when every bot has one. */
   missing_operator_ids?: MissingOperatorBot[];
+  /** Present when an update enables a setting whose restricted sessions the current runtime cannot start. */
+  warnings?: SettingWarning[];
 }
 
 export interface SessionRoutingSettingsUpdate {
@@ -4680,6 +4689,8 @@ export interface AgentSettings {
   /** `boundaries`: what the runs of roles a task's Planner defines end with, and where it comes from. */
   system: LayerState & { boundaries: { value: string; source: "builtin" | "system" } };
   roles: Record<AgentRole, LayerState>;
+  /** Present when a role-layer save would start restricted sessions the chosen runtime cannot run. */
+  warnings?: SettingWarning[];
 }
 
 /** A project's layer and its roles' layers, with what applies to each role in the project. */
@@ -5371,6 +5382,8 @@ export interface ResidentProfileSettings {
   /** Group turns run outside the main session: the profile is on, or main's session still holds it. */
   group_turns_isolated: boolean;
   group_isolation_reason: "routing" | "profile_on" | "main_holds_profile" | null;
+  /** Present when turning the profile on would start restricted sessions the current runtime cannot run. */
+  warnings?: SettingWarning[];
 }
 
 export async function fetchResidentProfileSettings(): Promise<ResidentProfileSettings> {
