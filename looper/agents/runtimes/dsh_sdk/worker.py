@@ -257,7 +257,11 @@ class SdkRun:
             raise RuntimeUnsupported(f"{TYPED_REFUSAL}: plugin_launch_refused: "
                                      f"{type(exc).__name__}") from None
         self._composition = plan.composition
-        self.launch_record = {"dsh_plugin_launch": dict(plan.manifest)}
+        if self._grant is not None:
+            # The gateway admits exactly the tool set this launch declares (the Worker's fixed tools plus the plugin
+            # tools of THIS launch, the same list the in-process guard allows); the process has not started yet.
+            self._grant.tools = frozenset(plan.composition.tools)
+        self.launch_record ={"dsh_plugin_launch": dict(plan.manifest)}
 
     async def _plan_or_revoke(self) -> LaunchPlan:
         """A refused or failed plan ends the session's standing at the gateway before the refusal is raised."""
