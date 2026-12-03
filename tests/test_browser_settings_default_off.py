@@ -472,6 +472,7 @@ def test_browser_settings_are_not_chat_settings(
         assert await chat_settings.settings_view() == {
             "stop_enabled": False,
             "completion_turns": "dm_only",
+            "completion_turns_is_default": True,
             "research_order": False,
             "ledger_enabled": False,
         }

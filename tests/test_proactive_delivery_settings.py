@@ -79,7 +79,7 @@ def test_the_chat_settings_clients_see_are_unchanged(settings):
     async def check():
         await chat_settings.load()
         assert await chat_settings.settings_view() == {
-            "stop_enabled": False, "completion_turns": "dm_only", "research_order": False, "ledger_enabled": False}
+            "stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "ledger_enabled": False}
         with pytest.raises(ValueError, match="unknown setting"):
             chat_settings.checked({"delivery_enabled": True})
     asyncio.run(check())

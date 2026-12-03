@@ -15,7 +15,7 @@ from looper.agents.ops.clients import ClientOps
 from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clients  # noqa: F401
 from tests.test_operator_auth import TOKEN
 
-_VIEW = {"stop_enabled": False, "completion_turns": "dm_only", "research_order": False, "ledger_enabled": False}
+_VIEW = {"stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "ledger_enabled": False}
 _IMPACT = (
     "Turning it on makes /status a code snapshot for the operator only: Telegram stops asking the model, "
     "and Lark and console /status stop being ordinary messages. status_card.get starts working. "

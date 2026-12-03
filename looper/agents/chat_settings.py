@@ -566,6 +566,7 @@ async def load() -> bool:
 async def settings_view() -> dict[str, Any]:
     """The settings in effect. ``ledger_enabled`` is the stored row (``db.ledger.enabled``), not a copy in memory."""
     return {"stop_enabled": _stop_enabled, "completion_turns": _completion_turns.value,
+            "completion_turns_is_default": not _completion_turns_explicit,
             "research_order": _research_order, "ledger_enabled": await db_ledger.enabled()}
 
 

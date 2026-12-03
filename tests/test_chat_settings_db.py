@@ -23,13 +23,13 @@ def test_the_stop_setting_is_stored_and_loaded(monkeypatch: pytest.MonkeyPatch, 
     async def test(pool: Any) -> None:
         async with _api(tmp_path, pool, None) as (call, _):
             assert await chat_settings.load() is False
-            assert (await call("chat_settings.get"))[1]["result"] == {"stop_enabled": False, "completion_turns": "dm_only", "research_order": False, "ledger_enabled": False}
+            assert (await call("chat_settings.get"))[1]["result"] == {"stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "ledger_enabled": False}
             assert (await call("chat_settings.update", {"stop_enabled": True}))[1]["result"] == {
-                "stop_enabled": True, "completion_turns": "dm_only", "research_order": False, "ledger_enabled": False}
+                "stop_enabled": True, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "ledger_enabled": False}
             chat_settings.set_stop_enabled(False)  # a restart
             assert await chat_settings.load() is True
             assert (await call("chat_settings.update", {"stop_enabled": None}))[1]["result"] == {
-                "stop_enabled": False, "completion_turns": "dm_only", "research_order": False, "ledger_enabled": False}
+                "stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "ledger_enabled": False}
             assert await chat_settings.load() is False
 
     run_db(test, monkeypatch, timeout=30)
@@ -44,13 +44,14 @@ def test_the_completion_turns_setting_is_stored_alone_and_loaded(monkeypatch: py
             assert not chat_settings.completion_turns_for_schedules()  # the default does not cover scheduled runs
             await call("chat_settings.update", {"stop_enabled": True})
             status, answer = await call("chat_settings.update", {"completion_turns": "dm_only", "research_order": False, "ledger_enabled": False})
-            assert status == 200 and answer["result"] == {"stop_enabled": True, "completion_turns": "dm_only", "research_order": False, "ledger_enabled": False}
+            assert status == 200 and answer["result"] == {"stop_enabled": True, "completion_turns": "dm_only", "completion_turns_is_default": False, "research_order": False, "ledger_enabled": False}
             chat_settings.set_completion_turns(chat_settings.CompletionTurns.OFF)  # a restart
             await chat_settings.load()
             assert chat_settings.completion_turns() is chat_settings.CompletionTurns.DM_ONLY
             assert chat_settings.completion_turns_for_schedules()  # a stored dm_only keeps covering them
             status, answer = await call("chat_settings.update", {"completion_turns": "off"})
             assert status == 200 and answer["result"]["completion_turns"] == "off"
+            assert answer["result"]["completion_turns_is_default"] is False
             chat_settings.set_completion_turns(chat_settings.CompletionTurns.DM_ONLY)  # a restart: an explicit off stays off
             await chat_settings.load()
             assert chat_settings.completion_turns() is chat_settings.CompletionTurns.OFF
@@ -62,6 +63,7 @@ def test_the_completion_turns_setting_is_stored_alone_and_loaded(monkeypatch: py
             assert chat_settings.completion_turns() is chat_settings.CompletionTurns.DM_ONLY
             status, answer = await call("chat_settings.update", {"completion_turns": None})
             assert answer["result"]["completion_turns"] == "dm_only"  # null: the built-in default
+            assert answer["result"]["completion_turns_is_default"] is True  # clearing restores "default", not a stored dm_only
             assert not chat_settings.completion_turns_for_schedules()
             assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key = $1",
                                        chat_settings.COMPLETION_TURNS_KEY) == 0
