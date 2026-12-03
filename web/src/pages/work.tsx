@@ -483,11 +483,18 @@ function WorkPageContent({
       if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k" || event.repeat) return;
       if (!finder) return;
       event.preventDefault();
+      // Native fullscreen shows only the conversation column. The finder is a sibling
+      // outside that element, so opening it would leave Ctrl+K with nothing on screen.
+      if (full === "api") return;
       if (!switcher) openSwitcher();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [finder, switcher, openSwitcher]);
+  }, [finder, switcher, openSwitcher, full]);
+
+  useEffect(() => {
+    if (full === "api") setSwitcher(false);
+  }, [full]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -654,11 +661,7 @@ function WorkPageContent({
             </>
           )}
         </div>
-        {showAttention && (
-          <div hidden={isFull || undefined} inert={isFull || undefined} className={isFull ? "hidden" : "contents"}>
-            <WorkAttention />
-          </div>
-        )}
+        {showAttention && <WorkAttention hidden={isFull} />}
       </div>
       {threeColumns && selected && !rightCollapsed && !isFull && (
         <ColumnHandle label="调整右栏宽度" edge="right" value={fitted.rightRem} min={Math.min(WORK_RIGHT_COLUMN.min, rightMax)} max={rightMax} onChange={next => commitColumn("right", next)} />

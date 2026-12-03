@@ -256,6 +256,38 @@ describe("Work conversation full screen", () => {
     }
   });
 
+  it("does not open the task finder outside a native fullscreen element", async () => {
+    installFullscreenApi("grants");
+    await render(<WorkPage sub="task/t-1" onNavigate={vi.fn()} />);
+    await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="全屏显示对话"]')!.click(); });
+    await settle();
+    const fullCol = host.querySelector<HTMLElement>('[data-work-fullscreen="api"]')!;
+    expect(document.fullscreenElement).toBe(fullCol);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    await settle();
+    expect(host.querySelector('[aria-labelledby="work-find-title"]')).toBeNull();
+    expect(document.fullscreenElement).toBe(fullCol);
+  });
+
+  it("still opens the task finder from the overlay fallback", async () => {
+    installFullscreenApi("refuses");
+    await render(<WorkPage sub="task/t-1" onNavigate={vi.fn()} />);
+    await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="全屏显示对话"]')!.click(); });
+    await settle();
+    expect(host.querySelector('[data-work-fullscreen="overlay"]')).not.toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    await settle();
+    const finder = host.querySelector<HTMLElement>('[aria-labelledby="work-find-title"]');
+    expect(finder).not.toBeNull();
+    expect(host.querySelector('[data-work-fullscreen="overlay"]')!.contains(finder)).toBe(false);
+  });
+
   it("works for the Manager conversation and hides the right attention column", async () => {
     installFullscreenApi("grants");
     await render(<WorkPage sub="manager" onNavigate={vi.fn()} />);

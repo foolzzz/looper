@@ -473,12 +473,21 @@ describe("Sidebar wide-screen collapse", () => {
     expect(host.querySelector("aside")?.className).not.toContain("lg:w-16");
   });
 
-  it("still renders and toggles cleanly when localStorage throws", async () => {
-    const getSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("SecurityError"); });
-    const setSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("QuotaExceededError"); });
+  it("renders expanded and still toggles when reading the collapsed flag throws", async () => {
+    // Spy the storage object the sidebar reads. A prototype spy misses happy-dom's own getItem,
+    // so removing the read try/catch would stay green.
+    const getSpy = vi.spyOn(window.localStorage, "getItem").mockImplementation(() => {
+      throw new Error("SecurityError");
+    });
+    const setSpy = vi.spyOn(window.localStorage, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
     try {
       await render();
-      expect(host.querySelector("aside")?.getAttribute("data-collapsed")).toBeNull();
+      const aside = host.querySelector("aside");
+      expect(aside?.getAttribute("data-collapsed")).toBeNull();
+      expect(aside?.className).toContain("w-56");
+      expect(aside?.className).not.toContain("lg:w-16");
       await act(async () => { collapseButton()!.click(); });
       expect(host.querySelector("aside")?.getAttribute("data-collapsed")).toBe("true");
       await act(async () => { collapseButton()!.click(); });
