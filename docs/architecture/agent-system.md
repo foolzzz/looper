@@ -2201,7 +2201,8 @@ Tools still list when Looper is stopped; calls return the reason without retryin
 
 ### What an agent may do
 
-The Manager, the Workers and the Reviewers have every tool but the ones that
+The Manager, the Workers and the Reviewers (those of a research task excepted,
+below) have every tool but the ones that
 reach the operator's other Claude Code sessions (above) and run without
 permission prompts (RFC decision 8): `permission_args()` in
 `looper/agents/claude_cli.py` is `--dangerously-skip-permissions`, and
@@ -2285,6 +2286,36 @@ commit it started from, and git shows its committed changes.
 
 The Planner's recommended role prompt says it runs read-only and which
 commands it may run.
+
+**Research tasks.** A research task only reads and reports. It carries an
+immutable marker, `tasks.research` (`{source, budget_usd, created_via}`),
+written with the row by `db.tasks.create_task` (which takes the marker's cap as
+the task's own spend cap) and refused any later change by a trigger, so no
+update, restart, move or import can set or clear it. Nothing creates such a
+task yet; the entry points follow. `research.task_access(task, role)` is the one
+place that lowers a launch, and every launch of an agent of the task goes
+through it:
+
+| Launch | Access |
+|---|---|
+| Planner, including its handoff, lessons and closeout turns and a restarted or resumed one (`tiers/planner.py` `_run_turn`) | `Access.RESEARCH`: `read_only`, no web tool, and Looper's own MCP server only (no installed item) |
+| The task Manager (`tiers/task_manager.py` `configure`; never the direct session) | `Access.RESEARCH` |
+| Worker, Reviewer, a role the Planner defined (`tiers/worker.py` `_prepare`, twice) and a kept run taken over after a restart (`tiers/worker.py`, adoption) | `Access.EXPLORE`: the local reading tools, no shell, web, MCP or child agents |
+| Explorers and consults | already `EXPLORE` and `CONSULT` |
+
+`Launch` itself refuses a research launch whose library holds anything but
+Looper's own server, and a runtime that can only check afterwards
+(`ReadOnly.CHECK`) refuses to start one (the run fails with its profile cause).
+`Launch.no_web` drives the web switches of each runtime: Claude Code denies
+`WebFetch` and `WebSearch`, Codex and Grok turn web search off, DSH turns fetch
+and search off. The project's room, vault, advisor, explorers, lessons,
+operator notes, roles, wait commands and acceptance checks are off for the task
+(`ProjectExecution.researched`), the task runs in its directory without a
+worktree, and its result is the Planner's `final`, which Looper writes to
+`<runtime_root>/research/<task id>.md` (mode 0600). The Planner compares the
+work tree when it first starts and when the task completes and records an
+activity warning when it changed (a detection, not the guard: the guard is the
+access above), but only when no other task runs in the directory.
 
 Because the Manager can now run any command on this machine, Telegram and
 Lark pass on only the senders they list, and a channel without such a list
