@@ -240,7 +240,10 @@ async def begin_end(process: asyncio.subprocess.Process) -> Tree:
 
 
 async def _record_tree(pid: int, tree: Tree) -> None:
-    path, started = _recorded[pid]
+    entry = _recorded.get(pid)
+    if entry is None:  # forgotten meanwhile (reaped, or ended by another caller): its record is gone on purpose
+        return
+    path, started = entry
     starts = await asyncio.to_thread(_start_times, tree)
     if starts is None:
         logger.warning("cannot read start times for agent pid %s; keeping its recorded tree", pid)
@@ -374,8 +377,10 @@ async def _end(process: _Agent, *, label: str, known: Tree, exclude: frozenset[i
                     label, process.pid, len(seen), len(seen) - len(alive), len(alive))
         _ending.discard(process.pid)
         if recorded is not None and process.returncode is not None and not (snapshot_failed and not seen):
-            await asyncio.to_thread(_drop_record, path, started)
+            # Forget the pid before the threaded removal: nothing may read ``_recorded`` for it after an await
+            # that separates it from this decision.
             _recorded.pop(process.pid, None)
+            await asyncio.to_thread(_drop_record, path, started)
 
 
 def fence_spawns() -> None:
@@ -611,8 +616,10 @@ async def _forget(process: asyncio.subprocess.Process, path: Path | None, starte
         return
     if process.pid in _ending:
         return
-    await asyncio.to_thread(_drop_record, path, started)
+    # Forget the pid on the loop before the threaded removal yields it: an ``end`` that arrives meanwhile must
+    # find the agent unrecorded (the record is going away anyway) rather than read ``_recorded`` after the pop.
     _recorded.pop(process.pid, None)
+    await asyncio.to_thread(_drop_record, path, started)
 
 
 def own_records(runtime_root: Path, *, run_dir: Path | None = None) -> None:

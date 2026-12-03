@@ -180,3 +180,57 @@ def test_cancelling_a_spawn_during_the_record_write_leaves_no_record(
     process, directory = asyncio.run(asyncio.wait_for(run(), 30))
     assert process is not None and process.returncode is not None
     assert list(directory.glob("*.json")) == []
+
+
+def test_ending_an_agent_while_its_record_is_being_dropped(runtime_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reaper removes the record in a thread; an ``end`` that arrives meanwhile must not trip over it.
+
+    The removal is held open until ``end`` has started, and ``end``'s process-table read is held until the removal
+    finished, so ``end`` reaches its record update after the reaper's bookkeeping (a filesystem slower than ``ps``).
+    """
+    real_drop, real_snapshot = proc_tree._drop_record, proc_tree._snapshot
+    dropping, release, dropped = threading.Event(), threading.Event(), threading.Event()
+
+    def drop(*args: Any, **kwargs: Any) -> Any:
+        dropping.set()
+        assert release.wait(10)
+        try:
+            return real_drop(*args, **kwargs)
+        finally:
+            dropped.set()
+
+    def snapshot(*args: Any, **kwargs: Any) -> Any:
+        if dropping.is_set():
+            assert dropped.wait(10)
+        return real_snapshot(*args, **kwargs)
+
+    async def run() -> Path:
+        await proc_tree.sweep(runtime_root)
+        process = await proc_tree.spawn("/bin/sleep", "30")
+        record = runtime_root / proc_tree.RECORDS_DIR / f"{process.pid}.json"
+        monkeypatch.setattr(proc_tree, "_drop_record", drop)
+        monkeypatch.setattr(proc_tree, "_snapshot", snapshot)
+        process.kill()
+        await process.wait()
+        while not dropping.is_set():  # the reaper is now inside the threaded removal
+            await asyncio.sleep(0.001)
+        ending = asyncio.ensure_future(proc_tree.end(process, label="test"))
+        await asyncio.sleep(0.1)  # end is running and waits for the process table
+        release.set()
+        await ending  # must not raise KeyError
+        await asyncio.gather(*proc_tree._forgetting)
+        assert process.pid not in proc_tree._recorded
+        assert process.pid not in proc_tree._ending
+        return record
+
+    record = asyncio.run(asyncio.wait_for(run(), 20))
+    assert not record.exists()
+
+
+def test_recording_the_tree_of_a_forgotten_agent_writes_nothing(runtime_root: Path) -> None:
+    async def run() -> None:
+        await proc_tree.sweep(runtime_root)
+        await proc_tree._record_tree(2**22 + 1, {})  # not recorded: nothing to update, nothing raised
+
+    asyncio.run(asyncio.wait_for(run(), 20))
+    assert list((runtime_root / proc_tree.RECORDS_DIR).glob("*.json")) == []
