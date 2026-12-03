@@ -357,10 +357,12 @@ class DshRuntime(RuntimeAdapter):
     default_executable = "dsh"
     capabilities = frozenset({Capability.RUN, Capability.MCP, Capability.RESIDENT_SESSION, Capability.RESUME,
                               Capability.NO_TOOLS})
-    # The roles it serves: every one it served before its tool-less launch (the task Manager is named for
-    # ``check_roles``), then those opened one stage at a time. The other tool-less roles stay refused.
-    roles = frozenset({"manager", "task_manager", "planner", "worker", "explorer", "reviewer",
-                       "advisor", "advice_check"})
+    # The roles it serves: every one it served before its tool-less launch, then those opened one stage at a time.
+    # The task Manager used to be named so ``check_roles`` would accept it under the manager-capability proxy.
+    # That proxy ignores the Claude Code sandbox the role requires, so the name made "runs only the ..." claim a
+    # role this runtime cannot run. Leaving it out refuses a DSH profile for that role. The other tool-less roles
+    # stay refused.
+    roles = frozenset({"manager", "planner", "worker", "explorer", "reviewer", "advisor", "advice_check"})
     protocols = frozenset({ApiProtocol.ANTHROPIC_MESSAGES})
     auth_kinds = frozenset({AuthKind.API_KEY})
     effort_levels = EFFORT_LEVELS
