@@ -5301,6 +5301,9 @@ export interface VaultSettings {
   token_configured?: boolean;
   obs_srv_token_file?: string | null;
   obs_srv_vault?: string | null;
+  /** The folder the obs-srv backend is confined to, and the scope in force (null: not configured, refused for use). */
+  obs_srv_root?: string | null;
+  obs_srv_scope?: "root" | "whole_vault" | null;
 }
 
 export async function fetchVaultSettings(): Promise<VaultSettings> {
@@ -5317,6 +5320,8 @@ export async function updateVaultSettings(body: {
   obs_srv_token?: string;
   obs_srv_token_file?: string;
   obs_srv_vault?: string | null;
+  obs_srv_root?: string | null;
+  obs_srv_scope?: "whole_vault";
   writable?: string[];
   rules_file?: string | null;
   profile_source?: string;
