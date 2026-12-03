@@ -207,6 +207,107 @@ class TestResidentClaudeBaseline:
         assert totals == Usage(cost_usd=0.75)
 
 
+def _opus_price(model: str, usage: Usage) -> float:
+    """Per-million prices: 4 input, 20 output, 0.2 cache read, 5 five-minute and 8 one-hour cache write."""
+    one_hour = usage.cache_creation_1h_tokens or 0
+    return round(((usage.input_tokens or 0) * 4 + (usage.output_tokens or 0) * 20 + (usage.cache_read_tokens or 0) * 0.2
+                  + ((usage.cache_creation_tokens or 0) - one_hour) * 5 + one_hour * 8) / 1e6, 10)
+
+
+def _reset_result() -> dict[str, Any]:
+    """A resumed session reporting totals below the previous ones, with a one-request turn of its own."""
+    return {"type": "result", "session_id": "s",
+            "modelUsage": {"opus": {"inputTokens": 5000, "outputTokens": 126485, "cacheReadInputTokens": 17147769,
+                                    "cacheCreationInputTokens": 1878204}},
+            "usage": {"input_tokens": 2, "output_tokens": 1212, "cache_read_input_tokens": 10796,
+                      "cache_creation_input_tokens": 27727, "cache_creation": {"ephemeral_1h_input_tokens": 27727}}}
+
+
+class TestTotalsReset:
+    """A session reporting totals below the previous ones must not have its whole total taken as the turn's."""
+
+    def _turn(self, result: dict[str, Any], before: Usage | None) -> tuple[Usage, Usage]:
+        async def _run() -> tuple[Usage, Usage]:
+            claude = ResidentClaude(label="test")
+            await claude.start(_sleeper(), cwd=".", signature=1, totals=before, price=_opus_price)
+            try:
+                return claude.turn_usage(result), claude.totals
+            finally:
+                await claude.stop()
+
+        return asyncio.run(_run())
+
+    def _previous(self) -> Usage:
+        return Usage(cost_usd=38.291, input_tokens=9000, output_tokens=140000, cache_read_tokens=20_000_000,
+                     cache_creation_tokens=2_500_000)
+
+    def test_a_reset_turn_is_its_own_tokens_priced(self, caplog: pytest.LogCaptureFixture) -> None:
+        result = _reset_result()
+        with caplog.at_level("WARNING"):
+            own, totals = self._turn(result, self._previous())
+        assert own.cost_usd == pytest.approx(0.2482, abs=1e-4)
+        assert own.output_tokens == 1212
+        assert result["cost_reset"] == {"reported_total": reported_totals(result, _opus_price).cost_usd,
+                                        "previous_total": 38.291}
+        assert sum("totals fell" in r.getMessage() for r in caplog.records) == 1
+        # The totals still advance, so the next turn is an ordinary difference.
+        assert totals == reported_totals(result, _opus_price)
+
+    def test_the_turn_after_a_reset_is_an_ordinary_delta(self) -> None:
+        result = _reset_result()
+        _, totals = self._turn(result, self._previous())
+        following = {"type": "result", "modelUsage": {"opus": {
+            "inputTokens": 5010, "outputTokens": 127000, "cacheReadInputTokens": 17_150_000,
+            "cacheCreationInputTokens": 1_878_204}}}
+        own, _ = self._turn(following, totals)
+        assert own.output_tokens == 515 and "cost_reset" not in following
+
+    def test_a_fresh_sessions_first_turn_is_its_whole_total(self) -> None:
+        result = _reset_result()
+        own, _ = self._turn(result, None)
+        assert own.output_tokens == 126485
+        assert own.cost_usd == pytest.approx(reported_totals(result, _opus_price).cost_usd)
+        assert "cost_reset" not in result
+
+    def test_a_normal_growing_turn_is_the_difference(self) -> None:
+        before = Usage(cost_usd=1.0, input_tokens=10, output_tokens=1000, cache_read_tokens=100,
+                       cache_creation_tokens=100)
+        result = {"type": "result", "modelUsage": {"opus": {
+            "inputTokens": 12, "outputTokens": 2200, "cacheReadInputTokens": 5000, "cacheCreationInputTokens": 200}},
+            "usage": {"input_tokens": 2, "output_tokens": 1200, "cache_read_input_tokens": 4900,
+                      "cache_creation_input_tokens": 100}}
+        own, _ = self._turn(result, before)
+        assert (own.output_tokens, own.cache_read_tokens) == (1200, 4900)
+        assert "cost_reset" not in result
+
+    def test_a_small_dip_with_matching_output_keeps_the_old_reading(self) -> None:
+        """Totals slightly lower, but the reported output is about the turn's own: nothing to separate."""
+        before = Usage(cost_usd=1.0, input_tokens=100, output_tokens=1000)
+        result = {"type": "result", "modelUsage": {"opus": {"inputTokens": 50, "outputTokens": 1300}},
+                  "usage": {"input_tokens": 50, "output_tokens": 1300}}
+        own, _ = self._turn(result, before)
+        assert (own.input_tokens, own.output_tokens) == (50, 300) and "cost_reset" not in result  # as `since` reads it
+
+    def test_several_models_keep_the_old_reading(self) -> None:
+        result = _reset_result()
+        result["modelUsage"]["haiku"] = {"inputTokens": 1, "outputTokens": 10}
+        own, _ = self._turn(result, self._previous())
+        assert "cost_reset" not in result and own.output_tokens == 126495
+
+    def test_the_reset_note_reaches_the_record(self, agent_db: Any) -> None:
+        result = _reset_result()
+        self._turn(result, self._previous())
+
+        async def _run() -> None:
+            recorder = ClaudeRunRecorder(agent_id="manager", task_id=None, command=["claude"], cwd=".",
+                                         input_text="hi")
+            await recorder.start()
+            await recorder.finish(output_text="ok", result_event=result, usage=Usage(cost_usd=0.25))
+
+        asyncio.run(_run())
+        assert agent_db.finish_record.await_args.kwargs["metadata"]["cost_reset"]["previous_total"] == 38.291
+
+
 class TestRecorder:
     def test_translated_assistant_records_estimated_context_and_exact_billing(self, agent_db: Any) -> None:
         from looper.agents.llmrec.dialects import ChatDialect, DIALECTS
