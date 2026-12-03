@@ -3297,13 +3297,43 @@ Manager tools.
   No `OBS_*` variable and none of the key variables agy would take instead of
   its login (`CREDENTIAL_VARS`) reach it. The project's own `AGENTS.md`,
   `.agents/skills` and `.agents/hooks.json` do load from the work directory,
-  and the hooks run commands: a repository that carries hooks is a known
-  risk until the start-up check of the next change refuses it.
+  and the hooks run commands. agy has no switch that turns workspace hooks
+  off (`--sandbox` and `--disable-slash-commands` leave them running), so a
+  repository that carries them can run arbitrary commands with the operator's
+  rights. Looper therefore refuses to start a run when the work directory,
+  an added directory or any parent of them up to the repository root holds
+  `.agents/hooks.json` or `.agents/agents` (symlinks resolved, a dangling
+  link counts); the refusal names the file and the run fails as a refused
+  launch, so the Agent Profile has to use another runtime for that
+  repository or the file has to go. Without a repository the check stops
+  below the operator's `HOME`. `AGENTS.md` and `.agents/skills` still load.
   **Login:** agy keeps its login in the macOS login keychain, found through
   `HOME`, so a run keeps the operator's real `HOME`; Looper never reads,
-  copies or passes the token. The login probe, the sign-in notice, the
-  limit signals and the sandbox deny list for the keychain item come with the
-  next change. **Permissions:** every permission request is answered by the
+  copies or passes the token, and never opens a login page. **Login check:**
+  `agy models` (no model call), run with the Profile's absolute executable
+  and never through `PATH`, 10 s timeout, answer cached for 30 s, is the
+  runtime's `login_problem`. Exit 1 with "Please sign in" is signed out: the
+  launch is refused and the `agy_login` check fails, which Needs-you shows
+  under `logins` as "agy 登录失效，请在终端运行 agy 重新登录". A timeout or any
+  other answer is a separate, unknown state (a warning, never reported as
+  signed out). An authentication error during a run gives the same notice at
+  once (the run's error starts with it and the failure is typed `login`)
+  until a later run succeeds or ten minutes pass. The check runs only when
+  the runtime is switched on and an Agent Profile uses agy (the provider type
+  for it comes with the Profile form change). **Limits:** after a run,
+  `agy usage --json` is read at most once a minute per server process
+  (`agy_usage`), only while `engine.limit_signals.enabled` is on, and stores
+  the used share, reset time and window length of each quota group's
+  five-hour and weekly windows as `agy_<group>_5h` and `agy_<group>_weekly`.
+  The JSON shape is an assumption until it is confirmed against real output;
+  a different shape, a missing or out-of-range field stores nothing for that
+  window (and logs a debug line), never a made-up value. A 429 JSON-RPC
+  error (code or status) or an error message with rate-limit or quota words
+  fails the run as `rate_limit` (typed for the status, text for the words).
+  **Sandbox:** a task Manager's shell cannot read `~/.gemini` (sessions,
+  MCP configuration with its keys, hooks), `~/Library/Application
+  Support/antigravity` or `~/Library/Keychains` (the login item).
+  **Permissions:** every permission request is answered by the
   run's access: a read-only run is allowed `read` and `search` only, a full
   run `read`, `search`, `edit`, `delete`, `move`, `execute`, `fetch`
   (agy's web tools cannot be turned off, and a Profile's `web_search: false` is Grok only) and `other` (its MCP tools); an unknown kind, a missing
