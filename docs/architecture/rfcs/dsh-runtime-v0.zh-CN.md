@@ -136,7 +136,7 @@ bootstrap 替换 **required 的 `headless-runner` entry**，保留原 runner 的
 
 目前只有 Worker 有组合，其他角色请求时拒绝。传输层默认关闭（`[runtimes] dsh = "sdk"`）。实验开关 `[runtimes] dsh_sdk_worker = "on"`（仅文件、默认 `off`，只在 `dsh = "sdk"` 时有意义）把这份组合接到传输上：Worker 的有工具运行（不含 consult、explorer、无工具运行）每步一个 `dsh --profile sdk` 进程，进程的 patch、环境全部来自组合，Looper 的指令作为系统提示的末尾追加，任务正文是第一条提示；其他角色仍在 runner 池上，参数与原来逐字节相同。`composition_ready` 只为 Worker 组合打开（`real_role_allowed(role)` 还要求该角色有组合）。
 
-接线后的行为：`initialize` 之后、第一条提示之前，宿主用完整 stderr 调用 `require_active`；出现未激活条目、guard 的全部拒绝告警、出错或进程退出，就结束整个进程组、不发提示，步骤以带类型的原因（`sdk_worker_refused: plugin_inactive`）失败并写入步骤记录。第一个请求的工具名集合不等于角色白名单时同样停掉进程（事后兜底）。控制面租约丢失或不确定时拒绝新的 sdk 会话；租约丢失后的围栏结束已有进程，仅不确定时已在跑的会话继续。会话事件被投影成 headless 流同一组事件，交给与 runner 路径相同的解析器，所以步骤输出、用量、费用和会话 id 的记录方式与 runner 路径一致，Planner 照常读取。尚未支持：平台工具、逐请求准入、回合内插话、agent room、只读运行和 Agent Profile 插件；需要它们的启动在任何进程启动前以带类型的原因拒绝。
+接线后的行为：`initialize` 之后、第一条提示之前，宿主用完整 stderr 调用 `require_active`；出现未激活条目、guard 的全部拒绝告警、出错或进程退出，就结束整个进程组、不发提示，步骤以带类型的原因（`sdk_worker_refused: plugin_inactive`）失败并写入步骤记录。第一个请求的工具名集合不等于角色白名单时同样停掉进程（事后兜底）。控制面租约丢失或不确定时拒绝新的 sdk 会话；租约丢失后的围栏结束已有进程，仅不确定时已在跑的会话继续。会话事件被投影成 headless 流同一组事件，交给与 runner 路径相同的解析器，所以步骤输出、用量、费用和会话 id 的记录方式与 runner 路径一致，Planner 照常读取。提供方 key 不在进程里：模型适配器指向 serve 进程内的回环准入网关，key 是每个会话一枚令牌，由 Looper 写进继承的管道，Looper 自带插件读一次进内存后关闭（不是环境变量也不是文件）。网关只在「令牌属于该会话、该会话有 Looper 开着且仍在进行的回合、请求数未超限、路径/模型/工具名单是该会话的」时带真 key 转发，否则回 401/402/403/404 的类型化拒绝（DSH 不重试这些状态）；会话结束时先吊销再结束进程；用量按响应逐会话计量。网关只约束模型请求，约束不了插件代码。尚未支持：平台工具、回合内插话、agent room、只读运行和 Agent Profile 插件；需要它们的启动在任何进程启动前以带类型的原因拒绝。
 
 ## 6. 平台 MCP：保留现有桥
 

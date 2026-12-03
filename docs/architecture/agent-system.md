@@ -2941,9 +2941,20 @@ Manager tools.
   budget cap cannot be checked before each model request here, so such a launch is refused before
   any process starts (`budget_cap_unsupported`); the request-count limit is counted by the guard
   plugin inside the process and refuses request N + 1 before it leaves, so the endpoint never
-  receives it (every model call counts, including the session's own helper calls). Until the admission gateway ships, a plugin can still read this
-  Profile's model API key, and so can the model's shell through the process table. The step's
-  output, usage and session id are recorded as on the runner path. Platform tools, per-request admission,
+  receives it (every model call counts, including the session's own helper calls). The provider
+  key is not in the process: its model adapter points at a Looper loopback gateway (in the serve
+  process) and its key is a per-session token that Looper writes to an inherited pipe, which a
+  Looper-shipped plugin reads once into memory and closes (never an environment variable or a file).
+  The gateway forwards a request with the real key only while the session has a turn that Looper
+  opened and that is still running, the token is that session's own, the session's request limit
+  holds, and the request's path, model and tool list are the session's; any other request gets a
+  typed refusal with a status DSH does not retry (401, 402, 403, 404), and the session is revoked
+  before its process is ended. Token usage is metered per session from the response. Known limits:
+  the gateway constrains the model's requests, not the code of a plugin (which runs in the process
+  as the operator and can read the token from its own memory); the token only works against this
+  gateway, for that session, during a turn; a same-user process that can attach to the dsh process
+  can still read its memory. The step's
+  output, usage and session id are recorded as on the runner path. Platform tools,
   steering, agent rooms, read-only runs and Agent Profile plugins are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
