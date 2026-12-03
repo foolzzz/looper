@@ -61,8 +61,9 @@ jobs:
     # Keep the runner's PostgreSQL 16 client package available alongside the service.
     runs-on: ubuntu-24.04
     # Include service setup and dashboard staging, plus headroom for runner variance and
-    # count-based shard imbalance (one shard can run about twice as long as the others).
-    timeout-minutes: 30
+    # count-based shard imbalance (one shard can run about twice as long as the others). 35, not 30: the test step is
+    # interrupted 4 minutes before this limit (to print the tests in flight), and a green shard has taken 26.4 minutes.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -87,7 +88,7 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         # Setup time counts against the job limit, so the test step is interrupted relative to the job start.
         env:
-          JOB_LIMIT_MINUTES: 30
+          JOB_LIMIT_MINUTES: 35
           INTERRUPT_MARGIN_MINUTES: 4
         run: echo "TEST_INTERRUPT_AT=$(( $(date +%s) + (JOB_LIMIT_MINUTES - INTERRUPT_MARGIN_MINUTES) * 60 ))" >> "$GITHUB_ENV"
 

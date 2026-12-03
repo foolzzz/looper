@@ -378,7 +378,7 @@ def test_workflow_runs_eight_shards_behind_stable_required_check() -> None:
     assert "shard: [1, 2, 3, 4, 5, 6, 7, 8]" in shards
     assert "name: Agent system tests (shard ${{ matrix.shard }}/8)" in shards
     assert "LOOPER_TEST_SHARD: ${{ matrix.shard }}/8" in shards
-    assert "timeout-minutes: 30" in shards
+    assert "timeout-minutes: 35" in shards
     assert "fail-fast: false" in shards
     result = workflow.split("  agent-system-result:\n", 1)[1].split("\n  dashboard:", 1)[0]
     assert re.search(r"^    name: Agent system tests$", result, re.MULTILINE)
