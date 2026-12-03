@@ -246,4 +246,5 @@ DSH 插件是引擎属性，不进能力目录。本节只描述登记：把操�
 - **Reviewer**：以 `Access.FULL` 启动（`Launch.access_level` 只对 Planner 返回只读），因此不给 Reviewer 绑定带插件的 Profile。
 - **启动计划**（纯函数 `dsh_sdk_launch.plan_launch`）：对每个插件 `verify_registered`；patch 的 insert 条目与 #1990 的组合合并；插件树从存储只读引用到每次新建的 home；守卫白名单只多出记录在案的插件工具；清单含每个插件的名称、版本、指纹、config 哈希和 patch 哈希。已固定的旧指纹仍可启动，只有「没有选中版本」算未选。
 - **开关**：操作者专用的 `dsh_plugins.switch_get` 与 `switch_update`，说明里写明「在准入网关上线之前，插件还能读到这个 Profile 的模型 API key。」
-- **未包含**：sdk 入口本身（#1989）；在它合入前 `sdk_entry_enabled` 恒为假，带插件的 Profile 启动即拒绝。
+- **接入 sdk Worker 路径**：`[runtimes] dsh = "sdk"` 且 `dsh_sdk_worker = "on"` 时，装上 Worker 适配器才会把 `sdk_entry_enabled` 置真，管理器关闭时还原；没装适配器的进程里带插件的 Profile 仍启动即拒绝。Worker 的 `hosted_run` 发现 Profile 带插件，就把启动计划推迟到 `SdkRun.launch()`：此刻才读操作者开关（不沿用准备阶段的读数）、才启动引擎一次，再调用 `plan_launch`；任何拒绝（校验失败、开关已关、版本未选）都是带 `plugin_launch_refused` 的类型化步骤失败，发生在模型进程启动之前，并清掉计划已写的目录。进程用计划的新 profile 启动（`--profile` 不再是固定的 `sdk`）；启动后的 `require_active` 与不带插件时是同一套检查，首个请求的工具集必须等于角色工具加上记录在案的插件工具，否则停进程。启动清单写进该步骤的运行记录（`dsh_plugin_launch`），内容只有名称、版本、指纹、config 哈希、patch 哈希和工具名，不含 config 本身。agent room 的运行在计划之前就被拒。
+- **验收脚本**（保留为回归测试）：`tests/test_dsh_sdk_worker_plugins.py`（假进程，默认运行）和 `tests/test_dsh_sdk_worker_installed.py`（真实 dsh，`LOOPER_TEST_INSTALLED_DSH=1`，模型端点是回环桩，脚本化一次插件工具调用）：插件工具出现在首个请求的工具列表里并只被调用一次；步骤输出按 Planner 读取的方式记录；清单记录插件名与指纹；负例：改动已登记插件的一个字节，启动被拒、零请求。
