@@ -8,6 +8,12 @@ name: Python Tests
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Where the agent test shards run: hosted, phy (the self-hosted pool) or auto (pool when it has room)"
+        type: choice
+        options: [auto, hosted, phy]
+        default: auto
 
 permissions:
   contents: read
@@ -55,18 +61,45 @@ jobs:
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
           echo "web=$web" >> "$GITHUB_OUTPUT"
 
+  route:
+    # Always hosted: it must work when the self-hosted pool is down. Fork pull requests, and anything the pool
+    # cannot take right now, get hosted runners; see scripts/ci/phy_route.py.
+    name: Pick shard runners
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      matrix: ${{ steps.route.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts/ci
+      - name: Route
+        id: route
+        continue-on-error: true
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          REQUESTED_RUNNER: ${{ inputs.runner }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/phy_route.py route
+
   agent-system:
     name: Agent system tests (shard ${{ matrix.shard }}/8)
-    needs: changes
+    needs: [changes, route]
+    # Run even when the route job failed: the matrix then falls back to hosted runners.
+    if: ${{ !cancelled() && needs.changes.result == 'success' }}
     # Keep the runner's PostgreSQL 16 client package available alongside the service.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     # Include service setup and dashboard staging, plus headroom for runner variance and
     # count-based shard imbalance (one shard can run about twice as long as the others).
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+      matrix: ${{ fromJSON(needs.route.outputs.matrix || '{"include":[{"shard":1,"runner":"ubuntu-24.04"},{"shard":2,"runner":"ubuntu-24.04"},{"shard":3,"runner":"ubuntu-24.04"},{"shard":4,"runner":"ubuntu-24.04"},{"shard":5,"runner":"ubuntu-24.04"},{"shard":6,"runner":"ubuntu-24.04"},{"shard":7,"runner":"ubuntu-24.04"},{"shard":8,"runner":"ubuntu-24.04"}]}') }}
     services:
       postgres:
         image: postgres:16
@@ -149,10 +182,17 @@ jobs:
           # Ubuntu 24.04's AppArmor sysctl hides these namespaces. Other images have no such key.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || test ! -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns
 
+      - name: Pick the pytest worker count
+        if: needs.changes.outputs.docs_only != 'true'
+        # Hosted runners keep `auto`; the self-hosted pool reports 96 CPUs but each pod is limited by its cgroup.
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: echo "PYTEST_WORKERS=$(python scripts/ci/phy_route.py workers)" >> "$GITHUB_ENV"
+
       - name: Run the tests
         if: needs.changes.outputs.docs_only != 'true'
         # Let idle workers take queued slow cases instead of leaving one worker with a long tail.
-        run: uv run --extra test python -m pytest -q -n auto --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -m "not installed and not provenance"
+        run: uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -m "not installed and not provenance"
 
       - name: Upload shard durations
         if: always() && needs.changes.outputs.docs_only != 'true'

@@ -375,7 +375,9 @@ def test_invalid_shard_fails_at_configuration(shard: str) -> None:
 def test_workflow_runs_eight_shards_behind_stable_required_check() -> None:
     workflow = (ROOT / ".github/workflows/python-tests.yml").read_text(encoding="utf-8")
     shards = workflow.split("  agent-system:\n", 1)[1].split("\n  bridge-schema-pg18:", 1)[0]
-    assert "shard: [1, 2, 3, 4, 5, 6, 7, 8]" in shards
+    # The default matrix (used when the route job gave none) is the eight hosted shards.
+    default = json.loads(re.search(r"\|\| '(\{.*\})'\) \}\}", shards).group(1))
+    assert default == {"include": [{"shard": n, "runner": "ubuntu-24.04"} for n in range(1, 9)]}
     assert "name: Agent system tests (shard ${{ matrix.shard }}/8)" in shards
     assert "LOOPER_TEST_SHARD: ${{ matrix.shard }}/8" in shards
     assert "timeout-minutes: 30" in shards
