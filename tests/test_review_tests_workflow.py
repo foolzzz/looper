@@ -49,6 +49,19 @@ def test_it_runs_on_the_pool_with_the_same_database_service_as_the_shards() -> N
     assert job["env"]["LOOPER_TEST_DATABASE_URL"].startswith("postgresql://postgres:postgres@localhost:5432/")
 
 
+def test_python_gets_the_tool_cache_path_its_shared_library_needs() -> None:
+    job = _doc()["jobs"]["review"]
+    # Hosted runners already use this path; on the pool, child processes otherwise cannot load libpython (exit 127).
+    assert job["env"]["AGENT_TOOLSDIRECTORY"] == "/opt/hostedtoolcache"
+    names = [step.get("name") or step.get("uses") for step in job["steps"]]
+    prepare = names.index("Use the hosted tool cache path on the self-hosted pool")
+    setup = names.index("actions/setup-python@v6")
+    check = names.index("Check that Python starts without LD_LIBRARY_PATH")
+    assert prepare < setup < check
+    assert "sudo mkdir -p /opt/hostedtoolcache" in job["steps"][prepare]["run"]
+    assert job["steps"][check]["run"].startswith("env -u LD_LIBRARY_PATH python")
+
+
 def test_inputs_reach_the_shell_only_through_the_environment() -> None:
     env = _doc()["jobs"]["review"]["env"]
     assert env["REVIEW_REF"] == "${{ inputs.ref }}"

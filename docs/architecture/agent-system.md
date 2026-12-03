@@ -11270,7 +11270,9 @@ A reviewer who owes a test run, or a mutation check, can run it on the self-host
 with the manually dispatched `Review tests` workflow (`.github/workflows/review-tests.yml`). It is dispatch-only (no
 pull request, push or schedule trigger), has a read-only token and no secrets, and only checks out an existing
 branch of this repository. Its inputs reach the shell through environment variables after a regex check, never
-through script text.
+through script text. The job sets `AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache` and checks that Python starts without
+`LD_LIBRARY_PATH`, so child processes started with a clean environment can load Python's shared library on the pool
+(see the runner pool doc's "Python's shared library" section once it lands).
 
 ### How a reviewer uses it
 
