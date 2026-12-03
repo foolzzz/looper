@@ -150,3 +150,74 @@ def test_no_agent_tool_default_prompt_or_command_list_mentions_it():
               agent_settings.DEFAULT_HARNESS_PROMPT, chat_commands.help_text(), str(chat_commands.COMMANDS)]
     terms = ("/todo", "attention.", "needs you", "需要你处理")
     assert [text[:60] for text in texts if any(term in text.lower() for term in terms)] == []
+
+
+@pytest.fixture
+def acks(monkeypatch):
+    """The acknowledgement operations, stubbed: the stored behaviour is in ``test_attention_acks_db``."""
+    from looper.agents import attention_acks
+
+    done = {"batch_id": "b1", "count": 2, "not_ackable": [], "not_found": [],
+            "acknowledged": [{"key": "schedule:a", "kind": "schedules", "title": "nightly"},
+                             {"key": "schedule:b", "kind": "schedules", "title": "weekly"}]}
+    ack = AsyncMock(return_value=done)
+    undo = AsyncMock(return_value={"count": 1, "undone": [{"key": "schedule:a", "kind": "schedules", "title": "nightly"}]})
+    monkeypatch.setattr(attention_acks, "acknowledge", ack)
+    monkeypatch.setattr(attention_acks, "undo", undo)
+    return SimpleNamespace(ack=ack, undo=undo)
+
+
+@pytest.mark.usefixtures("agent_db")
+@pytest.mark.parametrize("source,context", [(LARK, {}), (WEB, {})])
+@pytest.mark.parametrize("word", ["schedules", "失败的定时任务"])
+def test_the_operators_todo_acknowledges_a_category_by_code(monkeypatch, acks, source, context, word):
+    world = _World(monkeypatch, on=True)
+    (reply,) = world.send(f"/todo 知道了 {word}", source=source, **context)
+    acks.ack.assert_awaited_once()
+    assert acks.ack.await_args.kwargs["filter"] == {"kinds": ["schedules"]} and acks.ack.await_args.kwargs["via"] == "todo"
+    assert world.model == [] and "已确认「失败的定时任务」2 项" in reply and "- nightly" in reply and "/todo 撤销" in reply
+
+
+@pytest.mark.usefixtures("agent_db")
+def test_the_operators_todo_undoes_the_last_batch_by_code(monkeypatch, acks):
+    world = _World(monkeypatch, on=True)
+    (reply,) = world.send("/todo 撤销")
+    acks.undo.assert_awaited_once_with(latest=True)
+    assert world.model == [] and "已撤销 1 项确认" in reply and "- nightly" in reply
+
+
+@pytest.mark.usefixtures("agent_db")
+@pytest.mark.parametrize("source,context", [
+    (LARK, {"chat_id": "oc_team", "chat_type": "group"}),
+    (LARK, {"sender_id": "ou_someone_else"}),
+    (WEB, {"client": {"id": "client-1", "name": "Some client"}}),
+])
+@pytest.mark.parametrize("text", ["/todo 知道了 schedules", "/todo 撤销"])
+def test_anyone_but_the_operator_cannot_acknowledge_or_undo_from_a_chat(monkeypatch, acks, source, context, text):
+    world = _World(monkeypatch, on=True)
+    assert world.send(text, source=source, **context) == [attention.FORBIDDEN]
+    assert world.model == [] and acks.ack.await_count == 0 and acks.undo.await_count == 0
+
+
+@pytest.mark.usefixtures("agent_db")
+def test_the_todo_words_do_nothing_while_off_and_reach_the_model_as_a_message(monkeypatch, acks):
+    world = _World(monkeypatch, on=False)
+    assert world.send("/todo 知道了 schedules") == ["model answer"]
+    assert acks.ack.await_count == 0
+
+
+@pytest.mark.usefixtures("agent_db")
+@pytest.mark.parametrize("word,expected", [("gates", "等你回复的关卡"), ("cost", "花费等你决定"),
+                                           ("failure_holds", "运行失败等你处理")])
+def test_a_category_that_waits_for_a_decision_is_refused_in_a_chat_with_the_real_way_to_answer(
+        monkeypatch, acks, word, expected):
+    world = _World(monkeypatch, on=True)
+    (reply,) = world.send(f"/todo 知道了 {word}")
+    assert acks.ack.await_count == 0 and expected in reply and "不能「知道了」" in reply
+
+
+@pytest.mark.usefixtures("agent_db")
+def test_an_unknown_category_lists_the_ones_that_can_be_acknowledged(monkeypatch, acks):
+    world = _World(monkeypatch, on=True)
+    (reply,) = world.send("/todo 知道了 whatever")
+    assert acks.ack.await_count == 0 and "没有「whatever」这个分类" in reply and "失败的定时任务" in reply

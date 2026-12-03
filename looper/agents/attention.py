@@ -45,18 +45,20 @@ from typing import Any
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
-from ..db import attention as store, ledger as db_ledger, schedules as db_schedules, tasks as db_tasks
+from ..db import attention as store, attention_acks as db_acks, ledger as db_ledger, schedules as db_schedules, tasks as db_tasks
 from ..db import system_settings as db_settings
 from ..db import reminders as db_reminders
-from . import card_actions, gate_routing, gate_service, leads_model, operator_identity
+from . import attention_acks, card_actions, gate_routing, gate_service, leads_model, operator_identity
 from .message import MessageEnvelope, is_lark, parse_channel_id
 from .log_redaction import redact_diagnostic
+from .ops import OpError
 
 logger = logging.getLogger(__name__)
 
 ENABLED_KEY = "attention.enabled"
 KINDS = ("gates", "confirmations", "schedules", "logins", "intents", "ledger", "deliveries", "cost", "failure_holds", "reminders", "vault_commits", "task_manager_refs")
 SHOWN = 20
+READ_MAX = attention_acks.READ_MAX  # items read before the acknowledged ones are split off
 DELIVERY_WINDOW = timedelta(hours=72)
 # The checks the dashboard's banner shows as a login that fails (web/src/components/claude-check-banner.tsx).
 LOGIN_CHECKS = ("codex_login", "coco_login", "grok_login", "cursor_login", "ttadk")
@@ -186,9 +188,9 @@ def _schedule_items(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return items
 
 
-async def _schedules(_: Any) -> Read:
+async def _schedules(_: Any, limit: int = SHOWN) -> Read:
     items = _schedule_items(await db_schedules.failing())
-    return items[:SHOWN], len(items)
+    return items[:limit], len(items)
 
 
 def _login_failing(checks: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -203,11 +205,11 @@ def _login_items(checks: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             for check in _login_failing(checks)]
 
 
-async def _logins(_: Any) -> Read:
+async def _logins(_: Any, limit: int = SHOWN) -> Read:
     if _status_checks is None:
         return NotRead.UNKNOWN
     items = _login_items(await _status_checks())
-    return items[:SHOWN], len(items)
+    return items[:limit], len(items)
 
 
 def _intent_item(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -216,12 +218,12 @@ def _intent_item(row: Mapping[str, Any]) -> dict[str, Any]:
                  confidence=row["confidence"], expires_at=row["expires_at"])
 
 
-async def _intents(_: Any) -> Read:
+async def _intents(_: Any, limit: int = SHOWN) -> Read:
     if not await leads_model.intents_enabled():
         return NotRead.OFF
     rules_on = await leads_model.rules_enabled()
-    rows, count = (await store.pending_intents(SHOWN, rules_on=True) if rules_on
-                   else await store.pending_intents(SHOWN))
+    rows, count = (await store.pending_intents(limit, rules_on=True) if rules_on
+                   else await store.pending_intents(limit))
     return [_intent_item(row) for row in rows], count
 
 
@@ -230,10 +232,10 @@ def _ledger_item(row: Mapping[str, Any]) -> dict[str, Any]:
                  kind=row["kind"], due_at=row["due_at"], overdue=row["overdue"])
 
 
-async def _ledger(_: Any) -> Read:
+async def _ledger(_: Any, limit: int = SHOWN) -> Read:
     if not await db_ledger.enabled():
         return NotRead.OFF
-    rows, count = await store.ledger_waiting(SHOWN)
+    rows, count = await store.ledger_waiting(limit)
     return [_ledger_item(row) for row in rows], count
 
 
@@ -264,13 +266,13 @@ def _delivery_item(row: Mapping[str, Any]) -> dict[str, Any]:
                  **({"reason": row["reason"]} if row.get("reason") else {}))
 
 
-async def _deliveries(_: Any) -> Read:
+async def _deliveries(_: Any, limit: int = SHOWN) -> Read:
     since = datetime.now(timezone.utc) - DELIVERY_WINDOW
-    rows, count = (await store.uncertain_deliveries(since, SHOWN, rules_on=True)
-                   if await leads_model.rules_enabled() else await store.uncertain_deliveries(since, SHOWN))
+    rows, count = (await store.uncertain_deliveries(since, limit, rules_on=True)
+                   if await leads_model.rules_enabled() else await store.uncertain_deliveries(since, limit))
     catchup = await _catchup_items()
-    source_items, source_count = await _source_stream_items()
-    return [*catchup, *source_items, *(_delivery_item(row) for row in rows)][:SHOWN], count + len(catchup) + source_count
+    source_items, source_count = await _source_stream_items(limit)
+    return [*catchup, *source_items, *(_delivery_item(row) for row in rows)][:limit], count + len(catchup) + source_count
 
 
 def _reminder_item(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -282,9 +284,9 @@ def _reminder_item(row: Mapping[str, Any]) -> dict[str, Any]:
                  due_at=row["due_at"], timezone=row["timezone"], state=state)
 
 
-async def _reminders(_: Any) -> Read:
+async def _reminders(_: Any, limit: int = SHOWN) -> Read:
     rows = await db_reminders.needing_attention(now=datetime.now(timezone.utc))
-    return [_reminder_item(row) for row in rows[:SHOWN]], len(rows)
+    return [_reminder_item(row) for row in rows[:limit]], len(rows)
 
 
 async def _earliest_reminders(_: Any) -> dict[str, Any] | None:
@@ -292,10 +294,10 @@ async def _earliest_reminders(_: Any) -> dict[str, Any] | None:
     return _reminder_item(rows[0]) if rows else None
 
 
-async def _source_stream_items() -> tuple[list[dict[str, Any]], int]:
+async def _source_stream_items(limit: int = SHOWN) -> tuple[list[dict[str, Any]], int]:
     from .message_stream_alerts import attention_items
 
-    return await attention_items(SHOWN, since=datetime.now(timezone.utc) - DELIVERY_WINDOW)
+    return await attention_items(limit, since=datetime.now(timezone.utc) - DELIVERY_WINDOW)
 
 
 async def _catchup_items() -> list[dict[str, Any]]:
@@ -336,7 +338,7 @@ async def _earliest_cost(_: Any) -> dict[str, Any] | None:
     return _oldest(read[0]) if isinstance(read, tuple) else None
 
 
-async def _vault_commits(_: Any) -> Read:
+async def _vault_commits(_: Any, limit: int = SHOWN) -> Read:
     from . import vault_commit_attention
 
     rows = await vault_commit_attention.pending()
@@ -345,7 +347,7 @@ async def _vault_commits(_: Any) -> Read:
     items = [_item(row["key"], "知识库提交受阻", context=Path(row["repo"]).name, since=row["since"],
                    branch=row["branch"], worktree=row["worktree"], reason=row["reason"], commit=row["commit"])
              for row in rows]
-    return items[:SHOWN], len(items)
+    return items[:limit], len(items)
 
 
 async def _earliest_vault_commits(_: Any) -> dict[str, Any] | None:
@@ -467,46 +469,91 @@ _EARLIEST = {"gates": _earliest_gates, "confirmations": _earliest_confirmations,
              "vault_commits": _earliest_vault_commits, "task_manager_refs": _earliest_task_manager_refs}
 
 
+async def _active_acks(kinds: Sequence[str] | None = None) -> list[dict[str, Any]]:
+    """The acknowledgements in force. A table that cannot be read hides nothing: the summary lists everything."""
+    try:
+        return await db_acks.active(kinds=kinds)
+    except Exception:
+        logger.exception("needs-you: could not read the acknowledgements; listing every item")
+        return []
+
+
+async def read_section(kind: str, managers: Any = None, *, wide: bool = False, rows: Sequence[Mapping[str, Any]] | None = None,
+                       now: datetime | None = None) -> dict[str, Any]:
+    """One section read and split into what is pending and what the operator acknowledged.
+
+    ``state`` is ``ok``, ``error``, ``unknown`` or ``off`` (the feature is off: the section is left out). ``count`` is
+    the pending count, from the source's own count less the acknowledged items read, so it stays right beyond
+    ``SHOWN``. A kind with acknowledgements (or ``wide``) is read up to ``READ_MAX`` items before it is split;
+    ``truncated`` says the source holds more than were read. Without acknowledgements a kind is read exactly as it
+    was before they existed."""
+    now = now or datetime.now(timezone.utc)
+    ackable = kind in attention_acks.ACKABLE
+    if ackable and rows is None:
+        rows = await _active_acks([kind])
+    rows = [row for row in rows or () if row["kind"] == kind]
+    try:
+        read = await (_READERS[kind](managers, attention_acks.READ_MAX if wide or rows else SHOWN) if ackable
+                      else _READERS[kind](managers))
+        if isinstance(read, tuple):
+            items, count = read
+            pending, acknowledged = await attention_acks.split(kind, items, rows, now)
+    except Exception as exc:
+        logger.exception("needs-you: could not read %s", kind)
+        return {"state": "error", "count": 0, "pending": [], "acknowledged": [], "truncated": False,
+                "error": f"{type(exc).__name__}: {exc}"[:300]}
+    if read is NotRead.OFF:
+        return {"state": "off", "count": 0, "pending": [], "acknowledged": [], "truncated": False, "error": None}
+    if read is NotRead.UNKNOWN:
+        return {"state": "unknown", "count": 0, "pending": [], "acknowledged": [], "truncated": False, "error": None}
+    return {"state": "ok", "count": count - len(acknowledged), "pending": pending, "acknowledged": acknowledged,
+            "truncated": count > len(items), "error": None}
+
+
 async def earliest(kind: str, *, managers: Any = None) -> dict[str, Any] | None:
     """The oldest item of one kind, from its own read.
 
     ``collect`` keeps at most ``SHOWN`` items and several kinds are ordered by urgency, so the oldest can be
-    missing from that list. This does not change the list ``/todo`` shows.
+    missing from that list. This does not change the list ``/todo`` shows. An acknowledged item is not pending, so
+    it is not the oldest; a kind with acknowledgements reads up to ``READ_MAX`` items to find the oldest pending one.
     """
     reader = _EARLIEST.get(kind)
     if reader is None:
         return None
+    if kind in attention_acks.ACKABLE and (rows := await _active_acks([kind])):
+        read = await read_section(kind, managers, rows=rows)
+        return _oldest(read["pending"]) if read["state"] == "ok" else None
     return await reader(managers)
 
 
 async def collect(*, managers: Any = None) -> dict[str, Any]:
     """The summary now: every section in ``KINDS`` order (a feature that is off leaves its own out) and ``total``,
-    the count of what the readable sections hold. Confirmations use durable cards when enabled, supplemented
-    by the Manager fleet's memory; without either source the section is ``unknown``."""
+    the count of what the readable sections hold that is still pending. Confirmations use durable cards when
+    enabled, supplemented by the Manager fleet's memory; without either source the section is ``unknown``. Each
+    section also says how many items the operator acknowledged and lists up to ``SHOWN`` of them."""
     sections = []
+    now = datetime.now(timezone.utc)
+    rows = await _active_acks()
     for kind in KINDS:
-        try:
-            read = await _READERS[kind](managers)
-        except Exception as exc:
-            logger.exception("needs-you: could not read %s", kind)
-            sections.append({"kind": kind, "state": "error", "count": 0, "items": [],
-                             "error": f"{type(exc).__name__}: {exc}"[:300]})
+        read = await read_section(kind, managers, rows=rows, now=now)
+        if read["state"] == "off":
             continue
-        if read is NotRead.OFF:
+        if read["state"] != "ok":
+            sections.append({"kind": kind, "state": read["state"], "count": 0, "items": [], "error": read["error"],
+                             "acknowledged_count": 0, "acknowledged": []})
             continue
-        if read is NotRead.UNKNOWN:
-            sections.append({"kind": kind, "state": "unknown", "count": 0, "items": [], "error": None})
-            continue
-        items, count = read
-        sections.append({"kind": kind, "state": "ok", "count": count, "items": items, "error": None})
-    return {"read_at": datetime.now(timezone.utc), "total": sum(s["count"] for s in sections if s["state"] == "ok"),
-            "sections": sections}
+        sections.append({"kind": kind, "state": "ok", "count": read["count"], "items": read["pending"][:SHOWN],
+                         "error": None, "acknowledged_count": len(read["acknowledged"]),
+                         "acknowledged": read["acknowledged"][:SHOWN]})
+    return {"read_at": now, "total": sum(s["count"] for s in sections if s["state"] == "ok"), "sections": sections}
 
 
 # --- /todo: the summary in a chat, written by code -------------------------------------------------------------
 
-# "/todo" and Telegram's "/todo@bot".
+# "/todo" and Telegram's "/todo@bot"; "/todo 知道了 <分类>" acknowledges a category, "/todo 撤销" undoes the last batch.
 _COMMAND = re.compile(r"^/todo(?:@\w+)?$", re.IGNORECASE)
+_ACK_COMMAND = re.compile(r"^/todo(?:@\w+)?\s+知道了\s+(\S.*)$", re.IGNORECASE)
+_UNDO_COMMAND = re.compile(r"^/todo(?:@\w+)?\s+撤销$", re.IGNORECASE)
 FORBIDDEN = "「需要你处理」只给你本人看：在你和机器人的私聊或控制台里发 /todo。"
 NOTHING = "现在没有需要你处理的事。"
 _TITLES = {"gates": "等你回复的关卡", "confirmations": "等你确认的操作", "schedules": "失败的定时任务",
@@ -535,7 +582,8 @@ _HINTS = {"gates": "发 /gates 看编号，再用 /gate N <回答> 回答。",
 
 
 def is_command(text: str) -> bool:
-    return _COMMAND.match(text.strip()) is not None
+    text = text.strip()
+    return any(pattern.match(text) for pattern in (_COMMAND, _ACK_COMMAND, _UNDO_COMMAND))
 
 
 def _ago(moment: Any, now: datetime) -> str:
@@ -625,11 +673,15 @@ def summary_text(summary: Mapping[str, Any]) -> str:
             else:
                 hint = _HINTS[kind].format(ref=section["items"][0]["ref"]) if kind in _HINTS else ""
             parts.append("\n".join(lines) + (f"\n\n{hint}" if hint else ""))
+    # The one line acknowledgements add; with none the text is exactly what it was.
+    acknowledged = sum(section.get("acknowledged_count", 0) for section in summary["sections"]
+                       if section["state"] == "ok")
+    tail = [f"另有 {acknowledged} 项已确认（在 Needs you 页或用 /todo 撤销 可撤回）"] if acknowledged else []
     if not parts and not unread:
-        return NOTHING
+        return "\n\n".join([NOTHING, *tail])
     head = (f"需要你处理（{summary['total']} 项）：" if parts
             else "读到的来源里没有需要你处理的事，但下面这些没读到，不能说没有：")
-    return "\n\n".join([head, *parts, *unread])
+    return "\n\n".join([head, *parts, *unread, *tail])
 
 
 async def command_reply(envelope: MessageEnvelope, *, managers: Any = None) -> str:
@@ -645,4 +697,47 @@ async def command_reply(envelope: MessageEnvelope, *, managers: Any = None) -> s
                                         client_id=client.get("id") if isinstance(client, dict) else None,
                                         operator_id=operator):
         return FORBIDDEN
+    text = str(envelope.payload.get("text") or "").strip()
+    if _UNDO_COMMAND.match(text):
+        return await _undo_reply()
+    if (command := _ACK_COMMAND.match(text)) is not None:
+        return await _ack_reply(command.group(1), managers)
     return summary_text(await collect(managers=managers))
+
+
+def _kind_named(name: str) -> str | None:
+    """The section a category word names: its key (``schedules``) or its title in the list (``失败的定时任务``)."""
+    name = " ".join(name.split())
+    for kind in KINDS:
+        if name in (kind, _TITLES[kind]):
+            return kind
+    return None
+
+
+async def _ack_reply(name: str, managers: Any) -> str:
+    kind = _kind_named(name)
+    ackable = "、".join(_TITLES[k] for k in attention_acks.ACKABLE)
+    if kind is None:
+        return f"没有「{_plain(name)}」这个分类。可以「知道了」的分类：{ackable}。"
+    if kind not in attention_acks.ACKABLE:
+        return f"「{_TITLES[kind]}」不能「知道了」，它在等你决定：{attention_acks.NOT_ACKABLE[kind]}。"
+    try:
+        done = await attention_acks.acknowledge(filter={"kinds": [kind]}, via="todo", operator="operator",
+                                                managers=managers)
+    except OpError as exc:
+        return f"没能「知道了」：{exc}"
+    if not done["count"]:
+        return f"「{_TITLES[kind]}」里没有待处理的项。"
+    lines = [f"已确认「{_TITLES[kind]}」{done['count']} 项：", *(f"- {row['title']}" for row in done["acknowledged"])]
+    if done["count"] > len(done["acknowledged"]):
+        lines.append(f"- 另有 {done['count'] - len(done['acknowledged'])} 项")
+    return "\n".join([*lines, "", "它们不再算待处理；发 /todo 撤销 可撤回这一批。"])
+
+
+async def _undo_reply() -> str:
+    try:
+        done = await attention_acks.undo(latest=True)
+    except OpError:
+        return "没有可撤销的确认。"
+    lines = [f"已撤销 {done['count']} 项确认，它们重新算待处理：", *(f"- {row['title']}" for row in done["undone"])]
+    return "\n".join(lines)
