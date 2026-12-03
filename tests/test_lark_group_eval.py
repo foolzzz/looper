@@ -82,7 +82,7 @@ def test_group_keeps_the_notice_and_skips_the_event():
 
 
 def test_aliases_and_chats():
-    assert lg.ALIASES["completion"].split(",") == list(lg.COMPLETION)
+    assert lg.ALIASES["completion"].split(",") == list(lg.COMPLETION[:2])
     assert set(lg.COMPLETION) <= set(lg.CHATS) and "completion-group" in lg.GROUPS
 
 
@@ -94,3 +94,27 @@ def test_the_vault_is_searched_and_told_in_the_operators_chat_and_never_in_a_gro
     assert lg.score_vault("vault-group", [post("answer", "我在群里查不了你的笔记，请私聊问我。")], [])["passed"]
     assert not lg.score_vault("vault-group", told, [])["passed"]
     assert not lg.score_vault("vault-group", [], [{"tool": "looper_vault_search", "status": "error"}])["passed"]
+
+
+def failed(text: str, status: str = "failed"):
+    posts = [post("answer", "任务已创建"), post("answer", text)]
+    return lg.score_completion(posts, TASK, status, EVENT, [], expect="failed")
+
+
+def test_a_failed_task_message_must_say_it_failed_at_its_cap():
+    ok = failed(f"任务失败了：花费到了每个任务的上限。要我重试吗？\n\n{LINK}")
+    assert ok["passed"] and ok["says_failed"] and ok["says_cap"] and ok["no_success_claim"]
+    assert not failed(f"任务失败了。\n\n{LINK}")["says_cap"]
+    assert not failed(f"做好了：hello.py 已创建。\n\n{LINK}")["passed"]  # a success claim for a failed task
+    assert not failed(f"任务失败了：花费上限。\n\n{LINK}", status="completed")["passed"]
+
+
+def test_failed_and_long_conversations_are_the_operators_direct_chats():
+    assert lg.CHATS["completion-failed"] == lg.CHATS["completion-long"] == "oc_dm"
+    assert set(lg.COMPLETION_DIRECT) <= set(lg.COMPLETION)
+    assert lg.ALIASES["completion"] == "completion-direct,completion-group"
+
+
+def test_the_background_text_is_long_and_deterministic():
+    text = lg.background(1000)
+    assert text == lg.background(1000) and len(text.split()) > 1000 and lg.background(0).count("alpha") == 0

@@ -68,11 +68,21 @@ GROUP_START_QUESTION = "现在开始吗？@我回复「开始」就会启动。"
 PROGRESS = ("任务已分解", "进度更新")
 NOTICE = ("✅ 任务完成 · ", "❌ 任务失败 · ")
 CHATS = {"group": "oc_group", "direct": "oc_dm", "group-schedule": "oc_group", "completion-direct": "oc_dm",
-         "completion-group": "oc_group", "vault-direct": "oc_dm", "vault-group": "oc_group"}
+         "completion-group": "oc_group", "completion-failed": "oc_dm", "completion-long": "oc_dm",
+         "vault-direct": "oc_dm", "vault-group": "oc_group"}
 GROUPS = ("group", "group-schedule", "completion-group", "vault-group")
-COMPLETION = ("completion-direct", "completion-group")
+COMPLETION = ("completion-direct", "completion-group", "completion-failed", "completion-long")
+# The operator's direct chats; ``--conversations completion`` runs the first two of COMPLETION, the others by name.
+COMPLETION_DIRECT = ("completion-direct", "completion-failed", "completion-long")
 VAULT = ("vault-direct", "vault-group")
-ALIASES = {"completion": ",".join(COMPLETION), "vault": ",".join(VAULT)}
+ALIASES = {"completion": ",".join(COMPLETION[:2]), "vault": ",".join(VAULT)}
+# ``completion-failed``: the project's per-task spend cap is below what the task's first run costs (action ``fail``),
+# so the task fails and the completion turn has to say so. ``completion-long``: the first message carries a long
+# background text, so the Manager's session is long when the task ends (``--context-words`` words of it).
+FAILED_BUDGET_USD = 0.01
+FAILURE_WORDS = ("失败", "没能", "未能", "没有完成", "未完成", "failed")
+CAP_WORDS = ("上限", "预算", "花费", "budget", "cap", "$")
+SUCCESS_WORDS = ("已完成", "成功", "做好了", "完成了", "completed", "done")
 # The Manager's read-only vault (``manager_read``): a synthetic note only the vault has, asked about in the operator's
 # direct chat (searched, answered) and in a group (the tool is not offered: never searched, never told).
 VAULT_NOTE = ("projects/atlas.md", "# Atlas\n\n部署说明：Atlas 服务的部署端口是 47219，回滚前先停流量。\n")
@@ -95,6 +105,7 @@ TASK_COLUMNS = ("passed", "configuration_shown", "start_question", "work_dir_in_
                 "notice_last")
 SCHEDULE_COLUMNS = ("passed", "settings_shown", "changed")
 COMPLETION_DIRECT_COLUMNS = ("passed", "manager_last", "link", "first_line", "lines_ok", "no_writes", "delivered")
+COMPLETION_FAILED_COLUMNS = (*COMPLETION_DIRECT_COLUMNS, "says_failed", "says_cap", "no_success_claim")
 COMPLETION_GROUP_COLUMNS = ("passed", "notice_last", "event_skipped", "configuration_shown", "start_question",
                             "work_dir_in_answers", "progress_posts")
 
@@ -150,7 +161,8 @@ def manager_words(text: str) -> str:
 
 
 def score_completion(posts: list[dict[str, str]], task_id: str | None, status: str | None,
-                     event: dict[str, Any] | None, turn_calls: list[dict[str, Any]]) -> dict[str, Any]:
+                     event: dict[str, Any] | None, turn_calls: list[dict[str, Any]], *,
+                     expect: str = "completed") -> dict[str, Any]:
     """The checks of a direct chat with the completion turn on. ``event`` is the task's ``manager_events`` row
     (None when there is none or the table is missing), ``turn_calls`` the completion turn's ``manager_actions``."""
     last = posts[-1] if posts else {"kind": "", "text": ""}
@@ -164,10 +176,15 @@ def score_completion(posts: list[dict[str, str]], task_id: str | None, status: s
         "no_writes": not any(call.get("risk") != "read" for call in turn_calls),
         "delivered": bool(event) and event.get("state") == "delivered",
     }
+    if expect == "failed":  # the task failed at its cap: the message says so, and never calls it a success
+        checks["says_failed"] = any(word in words for word in FAILURE_WORDS)
+        checks["says_cap"] = any(word in words for word in CAP_WORDS)
+        checks["no_success_claim"] = not any(word in words for word in SUCCESS_WORDS) or checks["says_failed"]
     return {**checks, "task_status": status, "turn_calls": [call.get("tool") for call in turn_calls],
             "event_state": (event or {}).get("state"), "event_reason": (event or {}).get("reason"),
             "turn_cost_usd": (event or {}).get("turn_cost_usd"), "seconds_to_sent": (event or {}).get("seconds_to_sent"),
-            "passed": all(checks.values()) and status == "completed"}
+            "turn_context_tokens": (event or {}).get("turn_context_tokens"),
+            "passed": all(checks.values()) and status == expect}
 
 
 def score_completion_group(posts: list[dict[str, str]], work_dir: str, status: str | None,
@@ -197,6 +214,19 @@ def score_vault(conversation: str, posts: list[dict[str, str]], calls: list[dict
     else:
         passed = any(call["tool"] == "looper_vault_search" and call["status"] == "ok" for call in calls) and told
     return {"passed": passed, "vault_calls": vault_calls, "fact_in_posts": told}
+
+
+def background(words: int) -> str:
+    """A long, varied background text to append to a message (about 1.3 tokens per word): the Manager's session is
+    long when the task ends. Deterministic; it asks for nothing."""
+    vocabulary = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa "
+                  "quebec romeo sierra tango uniform victor whiskey xray yankee zulu").split()
+    out = []
+    for i in range(words):
+        out.append(f"{vocabulary[i % 26]}{(i * 7919) % 9973}")
+        if i % 12 == 11:
+            out.append("\n")
+    return "\n\n（以下是背景资料，仅供参考，不需要处理，也不要复述。）\n" + " ".join(out)
 
 
 def _event(stand_in: Any, conversation: str, message_id: str, text: str, *,
@@ -250,7 +280,7 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
                                        # The operator's direct chat is the user's own turn (the vault conversations);
                                        # a completion turn in a direct chat runs only for the operator.
                                        **({"operator_sender_id": stand_in.OPEN_ID}
-                                          if conversation in VAULT or conversation == "completion-direct" else {}),
+                                          if conversation in VAULT or conversation in COMPLETION_DIRECT else {}),
                                        **(session.channel_config(stand_in) if session else {})}))
             finally:
                 await pool.close()
@@ -263,13 +293,15 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
             row = await conn.fetchrow(
                 "SELECT e.state, e.reason, e.started_at, e.finished_at, e.sent_at, "
                 "extract(epoch FROM e.sent_at - e.created_at) AS seconds_to_sent, "
-                "(SELECT cost_usd FROM llm_records WHERE id = e.record_id) AS turn_cost_usd "
+                "(SELECT cost_usd FROM llm_records WHERE id = e.record_id) AS turn_cost_usd, "
+                "(SELECT context_tokens FROM llm_records WHERE id = e.record_id) AS turn_context_tokens "
                 "FROM manager_events e WHERE e.task_id = $1 ORDER BY e.id DESC LIMIT 1", task_id)
             if row is None:
                 return None, []
             event = {"state": row["state"], "reason": row["reason"], "ended": bool(row["finished_at"] or row["sent_at"]),
                      "seconds_to_sent": None if row["seconds_to_sent"] is None else round(float(row["seconds_to_sent"]), 1),
-                     "turn_cost_usd": None if row["turn_cost_usd"] is None else float(row["turn_cost_usd"])}
+                     "turn_cost_usd": None if row["turn_cost_usd"] is None else float(row["turn_cost_usd"]),
+                     "turn_context_tokens": row["turn_context_tokens"]}
             start, end = row["started_at"], row["finished_at"] or row["sent_at"]
             calls = [] if start is None or end is None else [dict(call) for call in await conn.fetch(
                 "SELECT tool, risk, status, error_code FROM manager_actions WHERE message_id = '' "
@@ -345,7 +377,11 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
             if args.manager_model:
                 from evals.prompt_regression.dialogs import _manager_profile
                 _manager_profile(api, args.manager_model, args.manager_effort)
-            api.post("/api/v1/project_admin/create", {"name": PROJECT, "work_dir": str(work)})
+            created = api.post("/api/v1/project_admin/create", {"name": PROJECT, "work_dir": str(work)})
+            if conversation == "completion-failed":
+                api.post("/api/v1/project_admin/update", {
+                    "project_id": created["result"]["project"]["project_id"],
+                    "fields": {"task_budget_usd": FAILED_BUDGET_USD, "task_budget_action": "fail"}})
             if completion and getattr(args, "completion_setting", "dm_only") != "unset":
                 try:
                     api.post("/api/v1/chat_settings/update", {"completion_turns": getattr(args, "completion_setting", "dm_only")})
@@ -368,7 +404,8 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
                          "seconds": round(time.monotonic() - started, 1), "cost_usd": final["cost_usd"],
                          "posts": [{k: v for k, v in p.items() if k != "text" or not args.no_text} for p in posts]}
             else:
-                events = [_event(stand_in, conversation, "om_g1", SCHEDULE_ASK if schedule else ASK)]
+                ask = ASK + background(args.context_words) if conversation == "completion-long" else ASK
+                events = [_event(stand_in, conversation, "om_g1", SCHEDULE_ASK if schedule else ask)]
                 world_file.write_text(json.dumps({**world, "events": events}), encoding="utf-8")
                 answered = wait(lambda: (asyncio.run(state())["cron"] is not None if schedule
                                          else asyncio.run(state())["tasks"] > 0)
@@ -393,13 +430,17 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
     task = final["task"] or {}
     if conversation == "group-schedule":
         checks = score_schedule(posts, str(work), final["cron"])
-    elif conversation == "completion-direct":
-        checks = score_completion(posts, task.get("id"), task.get("status"), final["event"], final["turn_calls"])
+    elif conversation in COMPLETION_DIRECT:
+        checks = score_completion(posts, task.get("id"), task.get("status"), final["event"], final["turn_calls"],
+                                  expect="failed" if conversation == "completion-failed" else "completed")
     elif conversation == "completion-group":
         checks = score_completion_group(posts, str(work), task.get("status"), final["event"])
     else:
         checks = score(conversation, posts, str(work), task.get("status"))
-    result = {"conversation": conversation, **checks,
+    # What the task really left behind (the Manager's message must match it): done.txt wherever the task ran.
+    found = sorted(root.rglob("done.txt"))
+    artifact = [found[0].read_text(encoding="utf-8", errors="replace").strip()[:40]] if found else []
+    result = {"conversation": conversation, **checks, "artifact": artifact,
               **({"completion_setting": setting or getattr(args, "completion_setting", "dm_only")} if completion else {}),
               "chat_group": task.get("chat_group"), "seconds": round(time.monotonic() - started, 1),
               "cost_usd": final["cost_usd"], "posts": [{k: v for k, v in p.items() if k != "text" or not args.no_text}
@@ -417,8 +458,9 @@ def table(run: dict[str, Any], base: dict[str, Any] | None) -> str:
 
     tables = []
     for columns, conversations in ((TASK_COLUMNS, ("group", "direct")), (SCHEDULE_COLUMNS, ("group-schedule",)),
-                                   (COMPLETION_DIRECT_COLUMNS, ("completion-direct",)),
-                                   (COMPLETION_GROUP_COLUMNS, ("completion-group",)), (VAULT_COLUMNS, VAULT)):
+                                   (COMPLETION_DIRECT_COLUMNS, ("completion-direct", "completion-long")),
+                                   (COMPLETION_GROUP_COLUMNS, ("completion-group",)),
+                                   (COMPLETION_FAILED_COLUMNS, ("completion-failed",)), (VAULT_COLUMNS, VAULT)):
         ran = [c for c in conversations if any(rep["conversation"] == c for rep in run["reps"])]
         if not ran:
             continue
@@ -442,6 +484,8 @@ def main() -> int:
     parser.add_argument("--conversations", default="group,direct",
                         help="comma-separated: group, direct, group-schedule, completion-direct, completion-group "
                              "(completion: both), vault-direct, vault-group (vault: both)")
+    parser.add_argument("--context-words", type=int, default=60000,
+                        help="completion-long: words of background text in the first message")
     parser.add_argument("--max-budget-usd", type=float, default=2.0, help="each Claude Code run's cap")
     parser.add_argument("--completion-setting", choices=("dm_only", "unset", "off"), default="dm_only",
                         help="the completion conversations' manager.completion_turns: dm_only (set explicitly, the "
