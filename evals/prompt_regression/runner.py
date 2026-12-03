@@ -1501,7 +1501,8 @@ def run(
                 api.post("/api/v1/knowledge_vault/update", {
                     "path": str(vault_dir),
                     "writable": ["codex-mem"] if wants_vault else [],
-                    "rules_file": "codex-mem/AGENTS.md" if wants_vault else "mem/AGENTS.md"})
+                    "rules_file": "codex-mem/AGENTS.md" if wants_vault else "mem/AGENTS.md",
+                    **({"generated_folders": ["codex-mem"]} if wants_vault else {})})
             if wants_memory:
                 from looper.agents.memory_model import SETTING_KEY
                 _set_json(database_url, SETTING_KEY, json.dumps(MEMORY_WRITE, ensure_ascii=False))

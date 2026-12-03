@@ -52,7 +52,8 @@ def off_plan(tmp_path: Path) -> planner.TaskPlan:
 
 
 def off_config() -> SimpleNamespace:
-    return SimpleNamespace(writable=("codex-mem",), rules_file="codex-mem/AGENTS.md", folders=lambda: "codex-mem/")
+    return SimpleNamespace(writable=("codex-mem",), generated=("codex-mem",), rules_file="codex-mem/AGENTS.md",
+                           folders=lambda: "codex-mem/", generated_text=lambda: "codex-mem/")
 
 
 def off_row() -> dict:

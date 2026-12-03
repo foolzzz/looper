@@ -154,7 +154,7 @@ def test_disabled_retro_keeps_independent_vault_closeout(monkeypatch, tmp_path):
     async def check():
         forbidden = AsyncMock(side_effect=AssertionError("vault closeout started a retrospective"))
         monkeypatch.setattr(spawn, "run_child", forbidden)
-        monkeypatch.setattr(vault, "active", AsyncMock(return_value=vault.VaultConfig(Path("notes"), ("knowledge",), None)))
+        monkeypatch.setattr(vault, "active", AsyncMock(return_value=vault.VaultConfig(Path("notes"), ("knowledge",), None, generated=("knowledge",))))
         monkeypatch.setattr(vault, "rules_text", AsyncMock(return_value=(None, None)))
         monkeypatch.setattr(untrusted, "enabled", AsyncMock(return_value=False))
         agent = PlannerAgent(task_id="task-synthetic", runtime_root=tmp_path, ops=object())

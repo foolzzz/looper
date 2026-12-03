@@ -192,7 +192,7 @@ def test_memory_turn_does_not_write_a_configured_vault_folder(tmp_path, monkeypa
         await pool.execute("UPDATE projects SET vault = 'on' WHERE id = $1", project["id"])
         repo = await _enable(pool, tmp_path, LESSON_TARGETS)
         (repo / "codex-mem").mkdir()
-        await vault.update_settings({"path": str(repo), "writable": ["codex-mem"]})
+        await vault.update_settings({"path": str(repo), "writable": ["codex-mem"], "generated_folders": ["codex-mem"]})
         await _rows(pool, project["id"], task_id="task-memory")
         ops = PlannerOps(object(), url="http://127.0.0.1:9")
         token = ops.issue("task-memory")
