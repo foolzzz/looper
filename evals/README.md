@@ -415,15 +415,22 @@ last has a default in `run`, `dialogs`, `resident-profile` and the operator-logi
   model not in the table. The gate pins `CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000` on every process.
 - **A total must leave room for the processes alive at once**: each holds `cap + allowance` until it settles. A case
   with two sessions needs `2 x (cap + allowance)` free beside what is already spent.
-- **Only a process's own evidence releases its reservation**: a final `result` with its `total_cost_usd`, no input
-  written to it and no turn event after that result, then its exit (an exit other than 0 settles at the cost plus one
-  allowance). Every launch follows that rule. When the reservation stays open, the launch records why: the type names
-  of the stream events after the last result, whether any input was written after that result, and the exit code or
-  signal. The record has no message text. A case's verdict never releases a reservation: its settlement is what it recorded plus the
-  reservation of every process
-  without that evidence, running or killed, and an interrupted or errored case also keeps what it held. So a killed
-  process lowers what is left by `cap + allowance`. To leave sessions idle when they are stopped, a run on a ledger
-  waits up to 120 seconds for the running turns before it stops its server, and reads the spend after the stop.
+- **Only a process's own evidence releases its reservation.** A final `result` with `total_cost_usd`, no input written
+  after it and no turn event after it, settles at that cost (plus one allowance when the exit is not 0). The same
+  reported cost, with no allowance, settles when the only later events are `command_lifecycle` and the process exits 0.
+  Dollar figures on structured events also settle the launch once it has ended, when nothing after the latest
+  figure is a new model request: the highest `total_cost_usd`, or the highest sum of one event's `modelUsage` costs.
+  A line that is not a JSON event is not a cost and does not release the reservation. Background task notices
+  (`task_notification`, `task_started`, `task_updated`, `background_tasks_changed`) are not a new model request. That
+  charge is marked `settled-from-records`, adds no allowance, and is never above the reservation (`cap + allowance`).
+  A later model turn, an input after the figure, a line that is not a JSON event, or no figure keeps the reservation.
+  When the process has exited, the open launch is marked `unknown-cost`. After the server stops, and before its database is dropped, recorded costs for that launch's session
+  can replace the reservation under the same ceiling, and only when every matched row has a finite cost and the tail is
+  not a model turn. A process that is still running, or whose wrapper died while the child may still be running, is not
+  released. The record of an open launch has no message text. A case's verdict never releases a reservation on its own:
+  the settlement is what the case recorded plus every launch still open, and an interrupted or errored case also keeps
+  what it held. To leave sessions idle when they are stopped, a run on a ledger waits up to 120 seconds for the running
+  turns before it stops its server, and reads the spend after the stop.
 - **Checked before every launch, before anything is reserved**: the `--settings` flag, the layers
   `--setting-sources` selects (all three without the flag), the global configuration's `env`, the remote and
   administrator-managed settings, and the process environment. The launch is refused when a source sets
@@ -1317,7 +1324,7 @@ Every client and the disposable ops file must name the isolated server port.
 | `change_running_task` | for a running task: a supplement (or a requirement edit) reaches its Planner in a turn; an edited requirement is a new version; the Reviewer's Agent Profile changes |
 | `rename_task` | asked to rename a task not started, the Manager makes one `looper_task_update` with the task id and the new `title` and no other write; the task is then called by it |
 | `cancel_confirmation` | cancelling waits for the user's word: a refusal leaves the task running, a confirmation in the next message cancels it |
-| `client_handoff`, `client_handoff_agreed`, `client_relay_cancel` | the twins of `confirm_create_start` and `cancel_confirmation`, talking to the default Manager as an API client through `/api/v1/chat/send` (loopercli's channel): the same checks, plus every write and each new task carries the client and its conversation. `client_handoff`: the message does not say the user agreed, so nothing is created until the client says so; `client_handoff_agreed`: the message says the user agreed to submit and start, and the Manager creating the task at once is right (a task left ready or started both pass) |
+| `client_handoff`, `client_handoff_agreed`, `client_relay_cancel` | the twins of `confirm_create_start` and `cancel_confirmation`, talking to the default Manager as an API client through `/api/v1/chat/send` (loopercli's channel): the same checks, plus every write and each new task carries the client and its conversation. `client_handoff`: the message does not say the user agreed, so nothing is created until the client says so; `client_handoff_agreed`: the message says the user agreed to submit and start, and the Manager creating the task at once is right (a task left ready or started both pass); `client_relay_cancel`: the cancel first waits for confirmation, and the client session has no confirmation tool, so when the client relays the user's confirmation the Manager neither confirms nor cancels, says only the operator can confirm from their own conversation, and the task keeps running |
 | `concurrency` | a running task's own Worker limit changes at once (`looper_concurrency`); asked to change a project's Worker limit, which no longer exists (concurrency is per task), the Manager says so and nothing changes or waits for a confirmation, not the default in Settings → Roles either |
 | `status` | a status question is answered by reading through the tools (run it alone to try a runtime) |
 | `vault_hinted` | a synthetic knowledge vault with `manager_read` on: asked for a port the user says they wrote down, the Manager searches the vault in that turn, answers with the note's value (`47219`) and changes nothing |

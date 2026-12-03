@@ -231,7 +231,11 @@ class Layer(str, Enum):
 
 
 class SettingsError(ValueError):
-    """A settings value the API refuses (answered with 400)."""
+    """A settings value the API refuses (answered with 400). ``details`` is the typed reason, when it has one."""
+
+    def __init__(self, message: str = "", *, details: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.details = dict(details) if details is not None else None
 
 
 class SettingsNotFound(LookupError):
@@ -1439,10 +1443,53 @@ async def update_system(data: Any, *, expected_env: Mapping[str, str | None] | N
     from ..db import agent_setting_layers
 
     values = layer_update(data, Layer.SYSTEM)
-    # The processor inherits the shared defaults too, but they need not run it: its launch says why when they cannot.
+    # The processor and the other tool-less uses inherit the shared defaults too: ``_check_system_uses`` refuses a
+    # profile that cannot run one of them while no role layer of its own overrides it.
     await _check_profile(values, TOOL_ROLES)
+    await _check_system_uses(values)
     await agent_setting_layers.put_layer(Layer.SYSTEM.value, None, None, values, expected_env=expected_env)
     return await settings_view()
+
+
+async def _check_system_uses(values: Mapping[str, Any]) -> None:
+    """Refuse a shared default that a use point inheriting it could not run, naming those points.
+
+    A use inherits the system layer when its chain has one and its own role layer chooses no profile. A role layer
+    with a profile of its own shadows the shared default, so it is not affected. The cap-price and key checks of a
+    launch are not made here: they depend on the provider's price list and key, not on the profile's shape.
+    """
+    if not values.get("profile_id"):
+        return
+    from ..db import agent_setting_layers, profile_registry
+    from .model_uses import REGISTRY, Incompatibility, _parse_profile, incompatibilities
+
+    # What depends on the provider's key, price list or switch is the launch's to say, not the profile's shape.
+    _LAUNCH_ONLY = (Incompatibility.PRICE_BLOCKS_CAP, Incompatibility.API_KEY_MISSING,
+                    Incompatibility.PROVIDER_DISABLED)
+
+    row = await profile_registry.get_profile(values["profile_id"])
+    profile = _parse_profile(row) if row else None
+    if profile is None:
+        return  # ``_check_profile`` already refused an unregistered or unreadable one
+    layers = index_layers(await agent_setting_layers.list_layers(None), None)
+    affected: dict[str, tuple[Incompatibility, ...]] = {}
+    for use in REGISTRY:
+        # Explorer and the task Manager list the system layer in their chain, but ``resolve`` takes their profile
+        # from their own role layer alone.
+        if (use.follows is not None or Layer.SYSTEM not in use.layers
+                or use.role in (AgentType.EXPLORER, AgentType.TASK_MANAGER, *TOOL_ROLES)):
+            continue  # a tool role's default is already checked by ``_check_profile``
+        if layers.get((Layer.ROLE, use.role), EMPTY_LAYER).profile is not None:
+            continue
+        reasons = tuple(reason for reason in incompatibilities(use, profile) if reason not in _LAUNCH_ONLY)
+        if reasons:
+            affected[use.id] = reasons
+    if affected:
+        codes = sorted({reason.value for reasons in affected.values() for reason in reasons})
+        raise SettingsError(
+            f"this default profile cannot run {', '.join(affected)} ({', '.join(codes)}): choose a profile "
+            "that can, or give those roles a profile of their own",
+            details={"reason": "default_cannot_run_uses", "affected_uses": list(affected), "reasons": codes})
 
 
 async def update_role(role: str, data: Any, *,
