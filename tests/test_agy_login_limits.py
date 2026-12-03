@@ -184,24 +184,22 @@ def test_an_unrelated_error_that_mentions_credentials_or_authorization_is_not_a_
 
 
 def test_a_probe_that_takes_seconds_never_delays_the_event_loops_notes(tmp_path):
-    release = tmp_path / "release"
-    slow, counter = _binary(tmp_path, f'while [ ! -e "{release}" ]; do sleep 0.05; done; echo ok')
+    slow, counter = _binary(tmp_path, "sleep 2; echo ok")
     thread = threading.Thread(target=agy_login.cached_probe, args=(slow,))
     thread.start()
     deadline = time.monotonic() + 5
     while not _calls(counter) and time.monotonic() < deadline:
         time.sleep(0.02)
     assert _calls(counter), "the probe subprocess did not start"
-    try:
-        started = time.monotonic()
-        agy_login.note_run_succeeded()
-        agy_login.note_run_signed_out()
-        agy_login.note_run_succeeded()
-        assert time.monotonic() - started < 0.5  # the probe is still running (it waits for ``release``)
-        assert thread.is_alive()
-    finally:
-        release.write_text("go")
-        thread.join(10)
+    started = time.monotonic()
+    agy_login.note_run_succeeded()
+    agy_login.note_run_signed_out()
+    agy_login.note_run_succeeded()
+    elapsed = time.monotonic() - started
+    still_probing = thread.is_alive()
+    thread.join(10)
+    assert still_probing, "the probe finished before the notes ran: the measurement means nothing"
+    assert elapsed < 0.5, f"the notes waited {elapsed:.2f} s for the probe"
 
 
 def test_callers_during_a_probe_share_it(tmp_path):

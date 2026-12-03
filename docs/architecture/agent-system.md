@@ -3318,9 +3318,19 @@ Manager tools.
   launch is refused and the `agy_login` check fails, which Needs-you shows
   under `logins` as "agy 登录失效，请在终端运行 agy 重新登录". A timeout or any
   other answer is a separate, unknown state (a warning, never reported as
-  signed out). An authentication error during a run gives the same notice at
-  once (the run's error starts with it and the failure is typed `login`)
-  until a later run succeeds or ten minutes pass. The check runs only when
+  signed out). An authentication error during a run (recognised by the CLI's
+  sign-in wording in the error text; no typed code for it is known) makes
+  the login suspect, not refused: the run's error starts with the notice,
+  the failure is typed `login`, the notice shows at once, and the probe cache
+  is dropped, so the next launch asks `agy models` again and the answer
+  decides (signed in: it starts; signed out: the notice). A successful run
+  ends the suspicion. The probe and the usage poll run in a neutral working
+  directory, and the probe subprocess never runs under a lock the server's
+  event loop takes; callers share one probe in flight. The Agent Profile's
+  executable must be an absolute path (a command name is refused when the
+  Profile is checked). The hooks check runs once, when the launch command is
+  built: a hooks file created during a run is seen at the next launch.
+  The check runs only when
   the runtime is switched on and an Agent Profile uses agy (the provider type
   for it comes with the Profile form change). **Limits:** after a run,
   `agy usage --json` is read at most once a minute per server process
