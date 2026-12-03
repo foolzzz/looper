@@ -245,6 +245,19 @@ def test_incompatibility_reasons_are_typed() -> None:
     claude = _legacy("claude-code")
     assert incompatibilities(_BY_ID["manager"], claude) == ()
     assert incompatibilities(_BY_ID["worker"], claude) == ()
+    # The task Manager is settable on Claude Code and refused, with the typed reason, on every other runtime.
+    assert incompatibilities(_BY_ID["task_manager"], claude) == ()
+    listed = assemble_use(_BY_ID["task_manager"], _settings(), (
+        ("claude", "claude", claude), ("codex", "codex", codex)), ())
+    by_name = {row["name"]: row for row in listed["compatible_profiles"]}
+    assert by_name["claude"] == {"profile_id": "claude", "name": "claude", "compatible": True, "reasons": []}
+    assert by_name["codex"]["compatible"] is False
+    assert by_name["codex"]["reasons"] == [Incompatibility.NOT_CLAUDE_CODE.value]
+    for runtime_type in ADAPTERS:
+        if runtime_type == "claude-code":
+            continue
+        assert Incompatibility.NOT_CLAUDE_CODE in incompatibilities(
+            _BY_ID["task_manager"], _legacy(runtime_type)), runtime_type
 
 
 def test_consult_reports_the_worker_reasons_only_when_both_seats_fail(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -47,15 +47,15 @@ def test_the_roles_a_dsh_runtime_serves_are_the_old_ones_and_exactly_the_opened_
     assert old == SERVED_BEFORE
     assert set(servable_roles(DSH.capabilities, "dsh")) == SERVED_BEFORE | OPENED
     assert set(type_view(DSH)["roles"]) == SERVED_BEFORE | OPENED
-    # The task Manager is matched by its own name: the allowlist must keep it.
-    assert runtimes.serves_role(DSH, "task_manager")
+    # The task Manager needs a Claude Code sandbox: DSH does not serve it.
+    assert not runtimes.serves_role(DSH, "task_manager")
 
 
 def test_refused_roles_are_the_two_that_read_other_peoples_messages_as_extracted_items():
     assert set(REFUSED) == {"processor", "leads_check"}
 
 
-@pytest.mark.parametrize("role", sorted(OPENED | SERVED_BEFORE | {"task_manager"}))
+@pytest.mark.parametrize("role", sorted(OPENED | SERVED_BEFORE))
 def test_a_dsh_profile_can_be_chosen_for_the_roles_it_serves(tmp_path, role):
     check_roles(_profile(tmp_path), [role])
 
@@ -64,6 +64,12 @@ def test_a_dsh_profile_can_be_chosen_for_the_roles_it_serves(tmp_path, role):
 def test_a_dsh_profile_is_refused_when_chosen_for_the_processor_or_the_leads_check(tmp_path, role):
     with pytest.raises(RegistryError, match="runs only the"):
         check_roles(_profile(tmp_path), [role])
+
+
+def test_a_dsh_profile_is_refused_when_chosen_for_the_task_manager_and_the_refusal_does_not_name_it(tmp_path):
+    with pytest.raises(RegistryError, match="runs only the") as caught:
+        check_roles(_profile(tmp_path), ["task_manager"])
+    assert "task_manager" not in str(caught.value).split("runs only the ", 1)[1]
 
 
 @pytest.mark.parametrize("role", sorted(OPENED))
