@@ -124,7 +124,7 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-          ${{ matrix.runner == 'phy-looper' && '--tmpfs /var/lib/postgresql/data:size=12g' || '' }}
+          ${{ matrix.runner == 'phy-looper' && '--tmpfs /var/lib/postgresql/data:size=10g --memory 13g --memory-swap 13g' || '' }}
     env:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       LOOPER_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.total }}
@@ -282,12 +282,14 @@ jobs:
 
   pool-watchdog:
     # Hosted, so it still runs when the pool is gone. It exists only in a run whose shards are all on the pool, and
-    # fails (red) when a pool job queues for too long or does not finish within its timeout plus a margin.
+    # fails (red) when a pool SHARD job queues for too long or does not finish within its timeout plus a margin. It
+    # starts when `changes` is done (the shards are created then), looks at the shard jobs only, and ends as soon as
+    # they have all finished, so slow hosted jobs neither hold it nor turn a healthy run red.
     name: Pool watchdog
-    needs: route
-    if: ${{ !cancelled() && needs.route.outputs.pool == 'true' }}
+    needs: [route, changes]
+    if: ${{ !cancelled() && needs.route.outputs.pool == 'true' && needs.changes.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 50
     permissions:
       contents: read
       actions: read
@@ -451,10 +453,10 @@ jobs:
     name: Agent system tests
     needs: [changes, route, agent-system, bridge-schema-pg18, provenance, dashboard, wheel-smoke]
     if: always()
-    # On the pool when every shard is there (it saves a hosted queue wait); hosted when the route job gave no answer.
-    # A pool lost in the middle of a run leaves this required check pending: the pool watchdog job fails the run,
-    # and the run is then re-run as a whole with runner=hosted.
-    runs-on: ${{ needs.route.outputs.summary_runner || 'ubuntu-24.04' }}
+    # On the pool only when every shard ran there AND they all succeeded (the pool is then known to be alive, and the
+    # check is not stuck behind a lost pool's queue even though this job runs after a cancel or a failure); hosted
+    # otherwise, and when the route job gave no answer.
+    runs-on: ${{ (needs.route.outputs.summary_runner == 'phy-looper' && needs.agent-system.result == 'success') && 'phy-looper' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
       - name: Require shards and any enabled checks to succeed

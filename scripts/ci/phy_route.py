@@ -33,7 +33,7 @@ SHARDS = 8  # shards of a hosted run: split by 8, pytest -n auto
 # Both limits come from the repository variables PHY_POD_CAP (0..MAX_POD_CAP) and PHY_RUN_PODS (1..SHARDS); these
 # are the defaults for an unset or invalid value. PHY_POD_CAP=0 sends every run to hosted runners.
 MAX_POD_CAP = 16  # the scale set's own maximum
-POD_CAP = 10  # pool jobs (queued or running, any run or workflow) allowed at once; observed pod limit, see the docs
+POD_CAP = 8  # pool jobs (queued or running, any run or workflow) allowed at once; the largest size measured, see the docs
 PER_RUN = 4  # pool shards (and pods) of ONE run; the pool split is by this number
 UNHEALTHY_WAIT_MIN = 5  # a pool job that waited longer than this marks the pool unhealthy
 LOOKBACK_MIN = 30
@@ -52,6 +52,9 @@ POOL_FALLBACK_WORKERS = 4  # the worker count on the pool when the cgroup limit 
 # WATCH_QUEUE_MIN, or created more than SHARD_TIMEOUT_MIN + WATCH_MARGIN_MIN ago and still not finished.
 WATCH_QUEUE_MIN = 15
 WATCH_MARGIN_MIN = 5
+# The watchdog starts when the shards are about to be created; a pool run whose shard jobs do not show up within this
+# long has nothing to watch (the shards were skipped), and the watchdog ends instead of waiting out its own timeout.
+WATCH_APPEAR_MIN = 5
 WATCH_POLL_SECONDS = 30
 WATCH_ERRORS_BEFORE_GIVING_UP = 10
 MAX_RUNS = 60  # bound on API fan-out; more active runs than this means the pool is busy anyway
@@ -74,6 +77,17 @@ def summary_runner(matrix: dict) -> str:
 
 def _parse(ts: str | None) -> dt.datetime | None:
     return dt.datetime.fromisoformat(ts.replace("Z", "+00:00")) if ts else None
+
+
+def _started(job: dict) -> dt.datetime | None:
+    """When the job really started, or None. GitHub reports a QUEUED job's `started_at` equal to its `created_at`
+    (not null), so the status decides; a job that finished without ever running has no steps and no start."""
+    status = job.get("status")
+    if status in ("queued", "waiting", "pending"):
+        return None
+    if status == "completed" and not job.get("steps", [None]):
+        return None
+    return _parse(job.get("started_at"))
 
 
 def _hit_timeout(job: dict, started: dt.datetime | None) -> bool:
@@ -123,7 +137,7 @@ def pool_state(fetch: Fetch, repo: str, now: dt.datetime, own_run: str = "",
             if PHY not in job.get("labels", []):
                 continue
             created = _parse(job.get("created_at"))
-            started = _parse(job.get("started_at"))
+            started = _started(job)
             if job["status"] in ("queued", "in_progress", "waiting", "pending"):
                 in_flight += 1
             # A shard that ran into its timeout was created at least SHARD_TIMEOUT_MIN ago, so a timeout counts by when
@@ -134,7 +148,7 @@ def pool_state(fetch: Fetch, repo: str, now: dt.datetime, own_run: str = "",
                 timed_out += 1
             if created is None or created < window:
                 continue
-            end = started or now
+            end = started or (_parse(job.get("completed_at")) if job["status"] == "completed" else None) or now
             longest = max(longest, (end - created).total_seconds() / 60)
     return in_flight, reserved, longest, timed_out
 
@@ -174,16 +188,26 @@ def decide(event: str, head_repo: str, base_repo: str, requested: str, fetch: Fe
     return hosted_matrix(), f"{detail}: room for {max(room, 0)}, run needs {per_run}: whole run hosted"
 
 
-def watchdog_verdict(jobs: list[dict], now: dt.datetime) -> tuple[str, str]:
-    """('done'|'wait'|'fail', message) for the pool jobs of one run (the `jobs` API list, filter=latest)."""
-    pool_jobs = [job for job in jobs if PHY in job.get("labels", [])]
-    for job in pool_jobs:
+def _is_shard(job: dict) -> bool:
+    return PHY in job.get("labels", []) and str(job.get("name", "")).startswith(SHARD_JOB_PREFIX + " (")
+
+
+def watchdog_verdict(jobs: list[dict], now: dt.datetime, waited_for_shards: float = 0.0) -> tuple[str, str]:
+    """('done'|'wait'|'fail', message) from the pool SHARD jobs of one run (the `jobs` API list, filter=latest).
+    Only the shards count: hosted jobs (dependencies, the other checks) and the summary job are not the pool's
+    health, so a slow hosted queue neither holds the watchdog nor turns a healthy run red."""
+    shards = [job for job in jobs if _is_shard(job)]
+    if not shards:
+        if waited_for_shards > WATCH_APPEAR_MIN:
+            return "done", f"no pool shard jobs appeared within {WATCH_APPEAR_MIN} min; nothing to watch"
+        return "wait", "pool shard jobs are not created yet"
+    for job in shards:
         if job.get("status") == "completed":
             continue
         created = _parse(job.get("created_at"))
         if created is None:
             continue
-        started = _parse(job.get("started_at"))
+        started = _started(job)
         if started is None:  # still queued: the wait is measured from creation
             waited = (now - created).total_seconds() / 60
             if waited > WATCH_QUEUE_MIN:
@@ -195,15 +219,16 @@ def watchdog_verdict(jobs: list[dict], now: dt.datetime) -> tuple[str, str]:
             return "fail", (f"pool job '{job.get('name')}' is not finished {running:.0f} min after it started "
                             f"(limit {SHARD_TIMEOUT_MIN + WATCH_MARGIN_MIN}); the pool looks lost: "
                             "cancel this run and re-run it with runner=hosted")
-    summary = [job for job in pool_jobs if job.get("name") == SUMMARY_JOB]
-    if summary and all(job.get("status") == "completed" for job in summary):
-        return "done", "the summary job finished on the pool"
-    return "wait", f"{sum(1 for job in pool_jobs if job.get('status') != 'completed')} pool job(s) still open"
+    open_shards = sum(1 for job in shards if job.get("status") != "completed")
+    if not open_shards:
+        return "done", "every pool shard job finished"
+    return "wait", f"{open_shards} pool shard job(s) still open"
 
 
 def watchdog(fetch: Fetch, repo: str, run_id: str, sleep: Callable[[float], None], clock: Callable[[], dt.datetime],
              max_polls: int = 10_000) -> int:
     errors = 0
+    waited = 0.0
     for _ in range(max_polls):
         try:
             jobs = fetch(f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100&filter=latest")["jobs"]
@@ -217,13 +242,14 @@ def watchdog(fetch: Fetch, repo: str, run_id: str, sleep: Callable[[float], None
                 return 0
             sleep(WATCH_POLL_SECONDS)
             continue
-        verdict, message = watchdog_verdict(jobs, clock())
+        verdict, message = watchdog_verdict(jobs, clock(), waited)
         if verdict == "fail":
             print(f"::error::{message}")
             return 1
         if verdict == "done":
             print(f"watchdog: {message}")
             return 0
+        waited += WATCH_POLL_SECONDS / 60
         sleep(WATCH_POLL_SECONDS)
     print("watchdog: poll limit reached", file=sys.stderr)
     return 0

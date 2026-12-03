@@ -55,7 +55,7 @@ class Pool:
         if path.endswith("/jobs?per_page=100&filter=latest"):
             return {"jobs": [
                 {"status": status, "labels": self.labels, "created_at": _iso(created),
-                 "started_at": _iso(started) if started is not None else None}
+                 "started_at": _iso(created if status == "queued" else started)}  # GitHub: queued -> started_at == created_at
                 for status, created, started in self.jobs]}
         if "/actions/runs?" in path:
             return {"workflow_runs": [{"id": 1}]}
@@ -74,7 +74,8 @@ def _route_job(status: str, finished_minutes_ago: float | None = None) -> dict:
 def _shard(status: str, runner: str = PHY, conclusion: str | None = None, minutes_ago: float = 3,
            ran_minutes: float | None = None) -> dict:
     job = {"name": f"{route.SHARD_JOB_PREFIX} (shard 1/8)", "status": status, "conclusion": conclusion,
-           "labels": [runner], "created_at": _iso(minutes_ago), "started_at": _iso(minutes_ago - 0.1)}
+           "labels": [runner], "created_at": _iso(minutes_ago),
+           "started_at": _iso(minutes_ago if status == "queued" else minutes_ago - 0.1)}
     if ran_minutes is not None:  # finished after running this long
         job["completed_at"] = _iso(minutes_ago - 0.1 - ran_minutes)
     return job
@@ -105,7 +106,7 @@ def test_dispatch_hosted_and_phy_are_forced_without_querying_the_pool() -> None:
 def test_a_hosted_run_is_split_by_eight_and_a_pool_run_by_four_never_mixed() -> None:
     hosted = route.hosted_matrix()
     assert [e["shard"] for e in hosted["include"]] == list(range(1, 9)) and {e["total"] for e in hosted["include"]} == {8}
-    assert (route.PER_RUN, route.POD_CAP) == (4, 10)
+    assert (route.PER_RUN, route.POD_CAP) == (4, 8)
     for fetch in (Pool([]), Pool([("in_progress", 3, 2.9)] * 8)):  # room / no room
         matrix = _decide(fetch=fetch)[0]
         assert len({e["runner"] for e in matrix["include"]}) == 1 and len({e["total"] for e in matrix["include"]}) == 1
@@ -118,7 +119,7 @@ def test_same_repo_pull_request_and_dispatch_auto_use_the_pool_when_it_has_room(
         assert route.summary_runner(matrix) == PHY
 
 
-@pytest.mark.parametrize("in_flight,on_pool", [(0, True), (5, True), (6, True), (7, False), (10, False), (40, False)])
+@pytest.mark.parametrize("in_flight,on_pool", [(0, True), (3, True), (4, True), (5, False), (8, False), (40, False)])
 def test_the_whole_run_goes_to_the_pool_only_when_all_its_pods_fit(in_flight: int, on_pool: bool) -> None:
     matrix, reason = _decide(fetch=Pool([("in_progress", 3, 2.9)] * in_flight))
     assert on_pool == (route.POD_CAP - in_flight >= route.PER_RUN)
@@ -139,9 +140,9 @@ def test_a_run_that_routed_but_has_no_shards_yet_still_holds_its_pods() -> None:
     # Two runs routed one after the other, before either has created its shard jobs: the second must see the first.
     just_routed = {7: [_route_job("completed", finished_minutes_ago=1)]}
     matrix, reason = _decide(fetch=Pool([], runs=just_routed))
-    assert _runners(matrix).count(PHY) == 4 and f"reserved {route.PER_RUN}" in reason  # 10 - 4 = 6 >= 4: still fits
+    assert _runners(matrix).count(PHY) == 4 and f"reserved {route.PER_RUN}" in reason  # 8 - 4 = 4 >= 4: still fits
     two = {7: [_route_job("completed", finished_minutes_ago=1)], 8: [_route_job("completed", finished_minutes_ago=1)]}
-    assert set(_runners(_decide(fetch=Pool([], runs=two))[0])) == {HOSTED}  # 10 - 8 = 2 < 4
+    assert set(_runners(_decide(fetch=Pool([], runs=two))[0])) == {HOSTED}  # 8 - 8 = 0 < 4
     # The cap is a setting: with room for exactly one more run it fits, with one pod less it does not.
     assert set(_runners(_decide(fetch=Pool([], runs=two), pod_cap=12)[0])) == {PHY}
     assert set(_runners(_decide(fetch=Pool([], runs=two), pod_cap=11)[0])) == {HOSTED}
@@ -152,11 +153,11 @@ def test_a_run_that_routed_but_has_no_shards_yet_still_holds_its_pods() -> None:
 
 def test_reservations_end_when_shards_exist_or_after_the_reserve_window() -> None:
     routed = _route_job("completed", finished_minutes_ago=1)
-    # Its shards exist: only the real pool jobs count (7 running -> 3 left, a run needs 4 -> hosted; 6 -> pool).
-    seven = {7: [routed] + [_shard("in_progress")] * 7}
-    assert set(_runners(_decide(fetch=Pool([], runs=seven))[0])) == {HOSTED}
-    six = {7: [routed] + [_shard("in_progress")] * 6}
-    assert set(_runners(_decide(fetch=Pool([], runs=six))[0])) == {PHY}
+    # Its shards exist: only the real pool jobs count (5 running -> 3 left, a run needs 4 -> hosted; 4 -> pool).
+    five = {7: [routed] + [_shard("in_progress")] * 5}
+    assert set(_runners(_decide(fetch=Pool([], runs=five))[0])) == {HOSTED}
+    four = {7: [routed] + [_shard("in_progress")] * 4}
+    assert set(_runners(_decide(fetch=Pool([], runs=four))[0])) == {PHY}
     # Hosted-only shards (a hosted dispatch) release the reservation as soon as they exist.
     hosted_only = {7: [routed, _shard("in_progress", HOSTED)], 8: [routed, _shard("in_progress", HOSTED)],
                    9: [routed, _shard("in_progress", HOSTED)]}
@@ -168,9 +169,9 @@ def test_reservations_end_when_shards_exist_or_after_the_reserve_window() -> Non
 
 def test_the_run_that_is_routing_does_not_reserve_against_itself() -> None:
     own = {7: [_route_job("in_progress")], 6: [_route_job("in_progress")]}
-    assert set(_runners(_decide(fetch=Pool([], runs=own), own_run="7")[0])) == {PHY}  # only run 6 reserves: 4 of 10
+    assert set(_runners(_decide(fetch=Pool([], runs=own), own_run="7")[0])) == {PHY}  # only run 6 reserves: 4 of 8
     three = {**own, 5: [_route_job("in_progress")]}
-    assert set(_runners(_decide(fetch=Pool([], runs=three), own_run="7")[0])) == {HOSTED}  # runs 5 and 6 hold 8 of 10
+    assert set(_runners(_decide(fetch=Pool([], runs=three), own_run="7")[0])) == {HOSTED}  # runs 5 and 6 hold 8 of 8
     assert set(_runners(_decide(fetch=Pool([], runs=three), own_run="8")[0])) == {HOSTED}
 
 
@@ -210,8 +211,8 @@ def test_pull_requests_from_bot_accounts_stay_hosted() -> None:
 
 
 @pytest.mark.parametrize("raw,expected,warns", [
-    (None, 10, 0), ("", 10, 0), ("  ", 10, 0), ("0", 0, 0), ("5", 5, 0), ("16", 16, 0), (" 12 ", 12, 0),
-    ("17", 10, 1), ("100", 10, 1), ("-1", 10, 1), ("2.5", 10, 1), ("abc", 10, 1), ("٣", 10, 1),
+    (None, 8, 0), ("", 8, 0), ("  ", 8, 0), ("0", 0, 0), ("5", 5, 0), ("16", 16, 0), (" 12 ", 12, 0),
+    ("17", 8, 1), ("100", 8, 1), ("-1", 8, 1), ("2.5", 8, 1), ("abc", 8, 1), ("٣", 8, 1),
 ])
 def test_pod_cap_variable_accepts_only_integers_zero_to_sixteen(raw, expected, warns) -> None:
     warnings: list[str] = []
@@ -324,7 +325,7 @@ def test_python_tests_routes_only_the_agent_shards() -> None:
     assert "needs.route.outputs.matrix" in jobs["agent-system"]["strategy"]["matrix"]
     for name, job in jobs.items():
         if name == "agent-system-result":  # the required check follows the route: the pool only if every shard is there
-            assert job["runs-on"] == "${{ needs.route.outputs.summary_runner || 'ubuntu-24.04' }}"
+            assert "needs.route.outputs.summary_runner == 'phy-looper'" in job["runs-on"]  # see the summary test below
         elif name != "agent-system":
             assert str(job["runs-on"]).startswith("ubuntu-"), name  # short jobs and the route job stay hosted
     assert jobs["route"]["permissions"] == {"contents": "read", "actions": "read"}
@@ -377,10 +378,12 @@ def test_pool_shards_get_the_tool_cache_path_their_python_needs() -> None:
 def test_only_pool_shards_put_the_database_on_tmpfs_with_its_settings_in_an_init_script() -> None:
     job = _workflow()["jobs"]["agent-system"]
     options = job["services"]["postgres"]["options"]
-    cap = "--tmpfs /var/lib/postgresql/data:size=12g"
-    # The tmpfs option is a matrix expression: only a pool shard gets it, with an explicit size cap.
+    cap = "--tmpfs /var/lib/postgresql/data:size=10g --memory 13g --memory-swap 13g"
+    # The tmpfs option and the memory limit are one matrix expression: only a pool shard gets them. The tmpfs is
+    # smaller than the memory limit, so a full tmpfs ends as ENOSPC in the database, never as a kernel OOM kill.
     assert f"${{{{ matrix.runner == 'phy-looper' && '{cap}' || '' }}}}" in options
-    assert options.count("tmpfs") == 1
+    assert options.count("tmpfs") == 1 and options.count("--memory ") == 1
+    assert int(re.search(r"size=(\d+)g", cap).group(1)) < int(re.search(r"--memory (\d+)g", cap).group(1))
     script = next(step for step in job["steps"] if step.get("name") == "Increase PostgreSQL lock capacity")["run"]
     guard = script.index('if [ "$RUNNER_LABEL" = phy-looper ]; then')
     other = script.index("\nelse\n", guard)
@@ -416,11 +419,16 @@ def test_the_summary_job_follows_the_route_and_a_watchdog_covers_a_lost_pool() -
     jobs = _workflow()["jobs"]
     summary = jobs["agent-system-result"]
     assert "route" in summary["needs"]
-    assert summary["runs-on"] == "${{ needs.route.outputs.summary_runner || 'ubuntu-24.04' }}"
+    # The summary job runs after a cancel or a failure too (always()), so it may use the pool only when the pool shards
+    # SUCCEEDED; otherwise it would wait in a lost pool's queue.
+    assert summary["if"] == "always()"
+    assert summary["runs-on"] == ("${{ (needs.route.outputs.summary_runner == 'phy-looper' && "
+                                  "needs.agent-system.result == 'success') && 'phy-looper' || 'ubuntu-24.04' }}")
     assert summary["timeout-minutes"] == 5
     dog = jobs["pool-watchdog"]
-    assert dog["runs-on"] == "ubuntu-24.04" and dog["needs"] == "route"  # hosted: it must run when the pool is gone
-    assert "needs.route.outputs.pool == 'true'" in dog["if"]
+    assert dog["runs-on"] == "ubuntu-24.04"  # hosted: it must run when the pool is gone
+    assert dog["needs"] == ["route", "changes"]  # starts when the shards are created, not behind slow hosted jobs
+    assert "needs.route.outputs.pool == 'true'" in dog["if"] and "needs.changes.result == 'success'" in dog["if"]
     assert dog["permissions"] == {"contents": "read", "actions": "read"}
     assert dog["timeout-minutes"] >= route.WATCH_QUEUE_MIN + route.SHARD_TIMEOUT_MIN + route.WATCH_MARGIN_MIN
     assert dog["steps"][-1]["run"] == "python3 scripts/ci/phy_route.py watchdog"
@@ -431,8 +439,10 @@ def test_the_summary_job_follows_the_route_and_a_watchdog_covers_a_lost_pool() -
 
 
 def _pjob(name: str, status: str, created: float, started: float | None, runner: str = PHY) -> dict:
+    # GitHub's real shape: a queued job's started_at is its created_at, not null.
+    began = created if status == "queued" else started
     return {"name": name, "status": status, "labels": [runner], "created_at": _iso(created),
-            "started_at": _iso(started) if started is not None else None}
+            "started_at": _iso(began) if began is not None else None}
 
 
 SHARD_NAME = f"{route.SHARD_JOB_PREFIX} (shard 1/4)"
@@ -440,10 +450,16 @@ SHARD_NAME = f"{route.SHARD_JOB_PREFIX} (shard 1/4)"
 
 def test_watchdog_fails_when_a_pool_job_stays_queued_too_long() -> None:
     limit = route.WATCH_QUEUE_MIN
-    assert route.watchdog_verdict([_pjob(SHARD_NAME, "queued", limit + 1, None)], NOW)[0] == "fail"
-    verdict, message = route.watchdog_verdict([_pjob(SHARD_NAME, "queued", limit + 1, None)], NOW)
-    assert "runner=hosted" in message
+    queued = _pjob(SHARD_NAME, "queued", limit + 1, None)
+    assert queued["started_at"] == queued["created_at"]  # the real shape: this is what the old logic mistook for a start
+    verdict, message = route.watchdog_verdict([queued], NOW)
+    assert verdict == "fail" and "runner=hosted" in message
     assert route.watchdog_verdict([_pjob(SHARD_NAME, "queued", limit - 1, None)], NOW)[0] == "wait"  # control
+    # A job that finished without ever running (cancelled while queued) has no steps and no start either.
+    never_ran = {**_pjob(SHARD_NAME, "completed", limit + 1, None), "steps": [], "conclusion": "cancelled"}
+    assert route._started(never_ran) is None
+    ran = {**_pjob(SHARD_NAME, "completed", 20, 19), "steps": [{"name": "x"}]}
+    assert route._started(ran) is not None
 
 
 def test_watchdog_fails_when_a_started_pool_job_outlives_its_timeout_plus_margin_and_measures_from_its_start() -> None:
@@ -453,27 +469,45 @@ def test_watchdog_fails_when_a_started_pool_job_outlives_its_timeout_plus_margin
     assert route.watchdog_verdict([_pjob(SHARD_NAME, "in_progress", limit + 14, 20)], NOW)[0] == "wait"
 
 
-def test_watchdog_is_done_when_the_summary_job_finished_and_ignores_hosted_jobs() -> None:
-    done = _pjob(route.SUMMARY_JOB, "completed", 1, 0.9)
-    assert route.watchdog_verdict([_pjob(SHARD_NAME, "completed", 20, 19), done], NOW)[0] == "done"
-    assert route.watchdog_verdict([_pjob(SHARD_NAME, "completed", 20, 19)], NOW)[0] == "wait"  # no summary yet
+def test_watchdog_watches_only_pool_shards_and_is_done_when_they_have_all_finished() -> None:
+    finished = _pjob(SHARD_NAME, "completed", 20, 19)
+    assert route.watchdog_verdict([finished], NOW)[0] == "done"  # no need to wait for the summary or hosted jobs
+    assert route.watchdog_verdict([finished, _pjob(SHARD_NAME, "in_progress", 5, 4)], NOW)[0] == "wait"
+    # The summary job (also named like the check) and hosted jobs never count, however long they sit in a queue.
+    old_summary = _pjob(route.SUMMARY_JOB, "queued", 90, None)
     old_hosted = _pjob("Dashboard tests", "queued", 90, None, runner=HOSTED)
-    assert route.watchdog_verdict([old_hosted], NOW)[0] == "wait"  # hosted queueing is not the pool's problem
+    assert route.watchdog_verdict([finished, old_summary, old_hosted], NOW)[0] == "done"
+    assert route.watchdog_verdict([old_hosted], NOW)[0] == "wait"  # shards not created yet: still within the window
+    assert route.watchdog_verdict([old_hosted], NOW, route.WATCH_APPEAR_MIN + 1)[0] == "done"  # skipped shards: stop
 
 
 def test_watchdog_loop_reports_a_lost_pool_and_tolerates_an_api_that_fails() -> None:
     sleeps: list[float] = []
     stuck = [_pjob(SHARD_NAME, "queued", route.WATCH_QUEUE_MIN + 1, None)]
     assert route.watchdog(lambda path: {"jobs": stuck}, "o/r", "1", sleeps.append, lambda: NOW) == 1
-    healthy = iter([[_pjob(SHARD_NAME, "in_progress", 5, 4)], [_pjob(route.SUMMARY_JOB, "completed", 1, 0.9)]])
+    healthy = iter([[_pjob(SHARD_NAME, "in_progress", 5, 4)], [_pjob(SHARD_NAME, "completed", 6, 5)]])
     assert route.watchdog(lambda path: {"jobs": next(healthy)}, "o/r", "1", sleeps.append, lambda: NOW) == 0
     assert sleeps == [route.WATCH_POLL_SECONDS]
+    # no shard jobs ever appear: the loop ends after the appear window instead of waiting for its own timeout
+    sleeps.clear()
+    assert route.watchdog(lambda path: {"jobs": []}, "o/r", "1", sleeps.append, lambda: NOW) == 0
+    assert len(sleeps) * route.WATCH_POLL_SECONDS / 60 <= route.WATCH_APPEAR_MIN + 1
 
     def failing(path: str):
         raise OSError("api down")
     sleeps.clear()
     assert route.watchdog(failing, "o/r", "1", sleeps.append, lambda: NOW) == 0  # an API error is not a lost pool
     assert len(sleeps) == route.WATCH_ERRORS_BEFORE_GIVING_UP - 1
+
+
+def test_the_route_sees_a_queued_pool_job_as_waiting_with_the_real_shape() -> None:
+    # Four shards queued for 20 min on the pool (started_at == created_at, as GitHub reports it): the next run must
+    # not be sent to the pool. The old logic read started_at as a start and saw a wait of 0.
+    queued = Pool([("queued", 20, None)] * 4)
+    assert queued("/repos/o/r/actions/runs/1/jobs?per_page=100&filter=latest")["jobs"][0]["started_at"] == _iso(20)
+    matrix, reason = _decide(fetch=queued)
+    assert set(_runners(matrix)) == {HOSTED} and "pool unhealthy" in reason
+    assert set(_runners(_decide(fetch=Pool([("queued", 2, None)] * 4))[0])) == {PHY}  # control: a short wait is healthy
 
 
 @pytest.mark.parametrize("name", ["release.yml", "installed-tests.yml"])

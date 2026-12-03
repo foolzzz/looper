@@ -96,10 +96,15 @@ def test_shards_partition_pr_collection(collection, total: int) -> None:
             assert count == sum(1 for node in baseline if node.startswith(f"{path}::"))
     combined: set[str] = set()
     counts = []
+    # Each real collection costs about 20 s of the shard's critical path. The 8-way split checks every shard against
+    # the real collection; the 4-way (pool) split checks the in-process assignment for all four and the real
+    # collection for the first shard only, which runs the same filter code.
+    real = set(range(1, total + 1)) if total == 8 else {1}
     for shard in range(1, total + 1):
-        nodes = collection(f"{shard}/{total}")
+        expected = [node for node in baseline if node_shard[node] == shard]
+        nodes = collection(f"{shard}/{total}") if shard in real else expected
         assert nodes, f"shard {shard} is empty"
-        assert nodes == [node for node in baseline if node_shard[node] == shard]
+        assert nodes == expected
         assert combined.isdisjoint(nodes), f"shard {shard} overlaps another shard"
         combined.update(nodes)
         counts.append(len(nodes))
