@@ -1319,6 +1319,15 @@ class AgentHTTPServer:
         JSON body as its arguments and answers the protocol's object, 200 also for a refused call. Only the
         token of this server's Manager gets in, or a Planner's token, for that Planner's own tools
         (``ops.planner``)."""
+        from .runtimes.dsh_sdk import steer as sdk_steer
+
+        if (steering := sdk_steer.current()) is not None and steering.claims(headers.get("authorization")):
+            # A DSH sdk session's steer token: pull this session's messages, nothing else (no route takes text).
+            status, answer = steering.handle(method, path, headers.get("authorization"), body)
+            writer.write(_json_response(
+                {200: HTTP_200, 400: HTTP_400, 401: HTTP_401, 413: HTTP_413}.get(status, HTTP_404), answer))
+            await writer.drain()
+            return
         if self._planner_ops is not None and self._planner_ops.claims(headers.get("authorization")):
             await self._handle_planner_api(method, path, headers, body, writer)
             return

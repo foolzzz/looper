@@ -9,8 +9,13 @@ events are projected onto the same event shapes the headless stream produces (``
 recording, usage, cost and result reading are the code the runner path uses. Looper's instructions go into the
 process's system prompt through the composition; the task text is the first prompt.
 
-What this path does not do yet: platform tools, per-request admission, steering a running turn, the agent room, a
-read-only run and Agent Profile plugins. A launch that needs one of them is refused before any process starts.
+A message sent while the turn runs is steered into it (``steer``: a pull-only mailbox, delivered by the Looper-shipped
+steer plugin and confirmed only when the process's own session events show it). A read-only Worker gets the read tools
+and no shell or writer (``dsh_sdk_composition.READ_ONLY_TOOLS``). Tool calls other than the shell run under the
+deadline of ``tool-deadlines.json``, the file the runner path reads.
+
+What this path does not do yet: platform tools, per-request admission, the agent room and Agent Profile plugins. A
+launch that needs one of them is refused before any process starts.
 """
 
 from __future__ import annotations
@@ -42,6 +47,7 @@ from ..dsh_sdk_composition import (
 )
 from ..pricing import usage_event
 from ..runner.protocol import ErrorCode, ProtocolError
+from . import steer
 from .errors import LeaseLost, SdkError
 from .process import ProcessState, SdkProcess, ShutdownBudget
 from .runtime import SdkCapability, set_capability
@@ -185,8 +191,12 @@ class SdkRun:
 
     def __init__(self, *, manager: SessionManager, composition: SdkComposition, session_id: str, cwd: str,
                  route: str, model: str, effort: str, executable: str, max_turns: int, timeout_s: int,
-                 limits: Callable[[], Awaitable[TurnLimits]] | None = None) -> None:
+                 limits: Callable[[], Awaitable[TurnLimits]] | None = None,
+                 mailbox: steer.SteerMailbox | None = None) -> None:
         self._limits = limits
+        self._mailbox, self._sent, self._dropped = mailbox, {}, []
+        if mailbox is not None:
+            mailbox.on_returned = self._steer_returned
         self._manager, self._composition, self._session_id = manager, composition, session_id
         self._cwd, self._route, self._model, self._effort = cwd, route, model, effort
         self._executable, self._max_turns, self._timeout_s = executable, max_turns, timeout_s
@@ -265,6 +275,7 @@ class SdkRun:
             await asyncio.gather(self._turn, return_exceptions=True)
         self._events.put_nowait(None)  # idempotent: a closed stream stays closed for a consumer that is gone
         self._ready.set()
+        self._revoke_steer()
         self._forget_directory()
 
     async def _stop_process(self) -> None:
@@ -285,6 +296,13 @@ class SdkRun:
 
         await asyncio.to_thread(stop)
 
+    def _revoke_steer(self) -> None:
+        service = steer.current()
+        if self._mailbox is not None:
+            self._mailbox.close()
+            if service is not None:
+                service.close(self._mailbox)
+
     def _forget_directory(self) -> None:
         """A finished, clean run leaves nothing behind; a failed one keeps its directory (stderr log) to read."""
         if not self._clean:
@@ -297,6 +315,7 @@ class SdkRun:
         if self._turn is not None:
             await asyncio.gather(self._turn, return_exceptions=True)
         await self._stop_process()
+        self._revoke_steer()
         self._forget_directory()
         return 0
 
@@ -304,7 +323,7 @@ class SdkRun:
         return ""
 
     def dropped_input(self) -> list[str]:
-        return []
+        return list(self._dropped)
 
     # -- channel -------------------------------------------------------------------------------------------------
 
@@ -327,8 +346,48 @@ class SdkRun:
             yield event
 
     async def send(self, text: str, *, uuid: str | None = None) -> DeliveryResult:
-        # A message that arrives while a turn runs is not inserted into it: this path has no steering yet.
-        return DeliveryResult.REJECTED
+        """Queue a message for the running turn. ACCEPTED means queued: it reached the model only when a
+        ``steer_applied`` event names it, and one that did not by the end of the turn is a ``steer_dropped``. A run
+        with no steer endpoint, or no turn in progress, refuses (the message is the next turn's, not this one's)."""
+        mailbox, turn = self._mailbox, self._turn
+        if (mailbox is None or self._input_closed or self._stopped.is_set() or turn is None or turn.done()
+                or not self._ready.is_set()):
+            return DeliveryResult.REJECTED
+        message_id = uuid or "steer-" + uuid4().hex
+        if not message_id.startswith("looper-reminder-"):
+            self._sent[message_id] = text  # Only Planner input is returned by dropped_input().
+        if not mailbox.offer(message_id, text):
+            self._sent.pop(message_id, None)
+            return DeliveryResult.REJECTED
+        return DeliveryResult.ACCEPTED
+
+    def _steer_event(self, subtype: str, message_id: str, **runner: Any) -> dict[str, Any]:
+        return {"type": "system", "subtype": subtype, "runner": {"message_id": message_id, **runner}}
+
+    def _steer_returned(self, message_id: str, _text: str) -> None:
+        """The plugin found no turn running when it had the message: handed back, not applied."""
+        self._steer_drop(message_id, "no_turn_running", emit=self._emit)
+
+    def _steer_drop(self, message_id: str, reason: str, *, emit: Callable[[dict[str, Any]], None]) -> None:
+        text = self._sent.pop(message_id, None)
+        if text is not None:
+            self._dropped.append(text)
+        emit(self._steer_event("steer_dropped", message_id, reason=reason))
+
+    def _note_steer(self, frame: Mapping[str, Any]) -> None:
+        """Reader thread: the message the plugin applied shows up as a ``user/message`` event with the Looper source."""
+        mailbox = self._mailbox
+        params = frame.get("params")
+        event = params.get("event") if frame.get("method") == "session.event" and isinstance(params, Mapping) else None
+        if mailbox is None or not isinstance(event, Mapping) or event.get("type") != "user/message":
+            return
+        data = event.get("data")
+        source = data.get("source") if isinstance(data, Mapping) else None
+        message_id = data.get("id") if isinstance(data, Mapping) else None
+        if (isinstance(source, Mapping) and source.get("kind") == steer.SOURCE_KIND and isinstance(message_id, str)
+                and mailbox.confirm(message_id)):
+            self._sent.pop(message_id, None)
+            self._emit(self._steer_event("steer_applied", message_id, after_request_id=self._projection.messages))
 
     def end_input(self) -> None:
         self._input_closed = True
@@ -343,6 +402,7 @@ class SdkRun:
     def _on_note(self, frame: dict[str, Any]) -> None:
         """Reader-thread callback: project the note, and stop the process on a tool set that is not the role's."""
         process = self._process
+        self._note_steer(frame)
         try:
             events = self._projection.feed(frame)
         except Exception:
@@ -402,6 +462,11 @@ class SdkRun:
                 self._projection.stream.fail(self._stop_reason)
                 returncode = 1
             self._clean = returncode == 0
+            if self._mailbox is not None:
+                # What the turn never took in is dropped, in order, before the run's result.
+                for message_id, _text in self._mailbox.unconfirmed():
+                    self._steer_drop(message_id, "turn_ended", emit=self._events.put_nowait)
+                self._mailbox.close()
             for event in self._projection.stream.finish(returncode):
                 self._events.put_nowait(event)
             self.end_input()
@@ -461,6 +526,8 @@ class SdkWorkerRuntime(dsh_runner.DshRunnerRuntime):
         # launch's environment is not passed on (the composition refuses it, and the runner drops it as well).
         settings = {name: value for name, value in dict(launch.env).items()
                     if name in SETTINGS_ENV_ALLOWED and isinstance(value, str)}
+        service = steer.current()
+        mailbox = service.open(session_id) if service is not None and service.ready else None
         try:
             composition = compose(
                 root=self.manager.session_path(session_id), role="worker", route=policy.route, model=policy.model,
@@ -468,13 +535,16 @@ class SdkWorkerRuntime(dsh_runner.DshRunnerRuntime):
                 binding={KEY_ENV: provider.api_key}, identity=identity,
                 max_requests=max_turns if max_turns > 0 else dsh_runner.RUN_MAX_REQUESTS,
                 add_dirs=(*launch.knowledge.add_dirs, *launch.read_dirs), effort=policy.effort, context_window=launch.settings.resolved_model.model.context_window,
-                read_only=launch.read_only, system_prompt=text)
+                read_only=launch.read_only, system_prompt=text, tool_timeout_s=dsh_runner.tool_deadlines()["default_s"],
+                steer={"url": service.url, "token": mailbox.token} if mailbox is not None else None)
         except CompositionRefused as exc:
+            if mailbox is not None:
+                service.close(mailbox)
             raise RuntimeUnsupported(f"{TYPED_REFUSAL}: {exc}") from None
         return SdkRun(manager=self.manager, composition=composition, session_id=session_id, cwd=str(cwd),
                       route=policy.route, model=policy.model, effort=policy.effort,
                       executable=str(self.dsh), max_turns=max_turns if max_turns > 0 else dsh_runner.RUN_MAX_REQUESTS,
-                      timeout_s=timeout_s, limits=limits)
+                      timeout_s=timeout_s, limits=limits, mailbox=mailbox)
 
     def launch_record(self, launch: Launch) -> dict[str, Any]:
         record = super().launch_record(launch)
@@ -501,4 +571,5 @@ def install_worker(manager: SessionManager) -> tuple[Any, SdkCapability]:
         # No runner to keep the other roles on: start nothing rather than guess which adapter they would get.
         raise RuntimeUnsupported("the DSH sdk Worker path needs the runner adapter for the other roles")
     ADAPTERS["dsh"] = SdkWorkerRuntime(previous, manager)
+    steer.enable()
     return previous, set_capability(SdkCapability(composition_ready=True))

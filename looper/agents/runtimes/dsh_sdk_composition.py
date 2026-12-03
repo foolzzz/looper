@@ -24,6 +24,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ... import child_env
 from . import RuntimeUnsupported
@@ -69,10 +70,17 @@ DISABLED = tuple(dict.fromkeys((*RUNNER_DISABLED, *SDK_ONLY_DISABLED, *REVERSE_C
 # Tool names the model sees, by role. Every other tool, built in or from a plugin, is refused by the guard.
 WORKER_TOOLS = ("bash", "edit", "glob", "grep", "read", "write")
 WRITE_TOOLS = frozenset({"bash", "edit", "write"})
+# A read-only session sees these and nothing else: the shell and both file writers are not composed at all (no shell
+# plugin, not in the allowlist, not shown to the model), and the guard, told ``readOnly``, refuses any other name and
+# refuses to start with a list that names one (a read-only role composes the read tools and no
+# plugin, because a guard only stops model-initiated calls).
+READ_ONLY_TOOLS = ("glob", "grep", "read")
 MODEL_VISIBLE_TOOLS: Mapping[str, tuple[str, ...]] = {"worker": WORKER_TOOLS}
-# Plugins Looper ships; each is loaded from the package directory by file URL and fingerprinted.
-LOOPER_PLUGINS = ("guard", "bash")
-LOOPER_PLUGIN_IDS = {"guard": "looper-dsh-guard", "bash": "looper-dsh-bash"}
+# Plugins Looper ships; each is loaded from the package directory by file URL and fingerprinted. ``steer`` is
+# inserted only for a launch that has a steer endpoint, ``bash`` only when the role has a shell.
+LOOPER_PLUGINS = ("guard", "bash", "timeouts", "steer")
+LOOPER_PLUGIN_IDS = {"guard": "looper-dsh-guard", "bash": "looper-dsh-bash", "timeouts": "looper-dsh-timeouts",
+                     "steer": "looper-dsh-steer"}
 # Entry ids the patch uses itself; an Agent Profile's plugin may not take one (``engine_options.RESERVED_IDS``).
 RESERVED_IDS = frozenset({"agent-default-model", "llm-deepseek", "sandbox-policy", "approval", "compaction-basic",
                           "system-prompt", *LOOPER_PLUGIN_IDS.values()})
@@ -132,7 +140,7 @@ def plugin_fingerprint(directory: Path = PLUGIN_DIR) -> str:
 
 # The digest of the tree that ships. A change to any plugin file must change this line in the same commit; the
 # launch recomputes the digest and refuses to start on a difference (a tampered or half-upgraded installation).
-LOOPER_PLUGINS_FINGERPRINT = "6816cd7c76027947b0370a2283d37d24cfac9f8a131b1b9e20c52fe4854ee8b4"
+LOOPER_PLUGINS_FINGERPRINT = "6ad12ed2f3f414c12adab91f50eccfa16c8afdf182c08b377652bb5e2d642fcd"
 
 
 def require_plugin_integrity(directory: Path = PLUGIN_DIR, expected: str | None = None) -> str:
@@ -163,7 +171,7 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
               tool_timeout_s: int = DEFAULT_TOOL_TIMEOUT_S, read_only: bool = False,
               shell_env: Sequence[str] = (), plugins: Sequence[Mapping[str, Any]] = (),
               plugin_tools: Sequence[str] = (), system_prompt: str | None = None,
-              max_requests: int | None = None) -> list[dict[str, Any]]:
+              max_requests: int | None = None, steer: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
     """The ``--patch`` rows of one sdk launch for a role.
 
     Complete configs: a patch replaces each plugin's config. ``add_dirs`` are the extra directories the session
@@ -173,13 +181,15 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
     ``plugins`` are the registered user plugins an Agent Profile loads (``{id, name, config}``: ``dsh_sdk_launch``
     verified them) and ``plugin_tools`` exactly the tools they registered at registration: the guard's allowlist is
     the role's tool set plus those names and nothing else. A plugin's tools are write-level, so a read-only
-    composition has none."""
+    composition has none.
+
+    ``read_only`` composes ``READ_ONLY_TOOLS`` for the role instead of its own set. ``steer`` is the pull endpoint of
+    the steer plugin (``{url, token}``); without it the plugin is not loaded and the rows are as before."""
     tools = MODEL_VISIBLE_TOOLS.get(role)
     if tools is None:
         raise CompositionRefused(f"the sdk entry has no composition for the {role} role yet")
-    if read_only and WRITE_TOOLS & set(tools):
-        # The runner refuses this combination too; there is no read-only composition of the worker tool set.
-        raise CompositionRefused("the sdk entry has no read-only composition: its tool set can write and run commands")
+    if read_only:
+        tools = READ_ONLY_TOOLS
     if plugins and read_only:
         raise CompositionRefused("the sdk entry has no read-only composition with plugins: their tools can write")
     plugin_ids = [p.get("id") for p in plugins]
@@ -198,6 +208,8 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
         raise CompositionRefused("the request limit must be a positive whole number")
     if not route or not model or not base_url:
         raise CompositionRefused("the sdk entry needs a route, a model and an endpoint")
+    if steer is not None and not _steer_endpoint(steer):
+        raise CompositionRefused("the steer endpoint must be {url, token}: a loopback http address and a token")
     cwd = Path(workspace).absolute()
     roots = [str(cwd), *(str(Path(d).absolute()) for d in add_dirs)]
     config = {
@@ -214,11 +226,16 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
     rows += [{"id": name, "config": value} for name, value in config.items()]
     for plugin, extra in (
         ("guard", {"allow": [*tools, *sorted(plugin_tools)], "roots": roots, "cwd": str(cwd),
-                   **({"maxRequests": max_requests} if max_requests is not None else {})}),
+                   **({"maxRequests": max_requests} if max_requests is not None else {}),
+                   **({"readOnly": True} if read_only else {})}),
         ("bash", {"roots": roots, "cwd": str(cwd), "envNames": sorted(shell_env),
                   "defaultTimeoutS": tool_timeout_s, "maxTimeoutS": MAX_TOOL_TIMEOUT_S}),
+        # Every model-visible tool but the shell (which keeps its own deadline) runs under the same deadline.
+        ("timeouts", {"timeoutS": tool_timeout_s,
+                      "tools": sorted({*(t for t in tools if t != "bash"), *plugin_tools})}),
+        ("steer", dict(steer) if steer is not None else {}),
     ):
-        if plugin == "bash" and "bash" not in tools:
+        if (plugin == "bash" and "bash" not in tools) or (plugin == "steer" and steer is None):
             continue
         rows.append({"insert": [{"id": LOOPER_PLUGIN_IDS[plugin],
                                  "name": (plugin_dir / plugin / "index.js").as_uri(), "config": extra}]})
@@ -227,6 +244,14 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
     if system_prompt:
         rows.append({"id": "system-prompt", "config": {"personaSuffix": system_prompt}})
     return rows
+
+
+def _steer_endpoint(steer: Mapping[str, Any]) -> bool:
+    if set(steer) != {"url", "token"} or not all(isinstance(v, str) and v for v in steer.values()):
+        return False
+    parsed = urlsplit(steer["url"])
+    return parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1") and not (
+        parsed.username or parsed.password or parsed.path.strip("/") or parsed.query or parsed.fragment)
 
 
 # --- environment and layout ----------------------------------------------------------------------------------------
@@ -359,7 +384,7 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
             plugin_dir: Path = PLUGIN_DIR, expected_fingerprint: str | None = None,
             plugins: Sequence[Mapping[str, Any]] = (), plugin_tools: Sequence[str] = (),
             system_prompt: str | None = None, identity: Mapping[str, str] = {},
-            max_requests: int | None = None) -> SdkComposition:
+            max_requests: int | None = None, steer: Mapping[str, str] | None = None) -> SdkComposition:
     """Everything a transport needs to start one sdk process for ``role``, or a refusal before anything is written."""
     fingerprint = require_plugin_integrity(plugin_dir, expected_fingerprint)
     _require_plugin_files(plugin_dir)
@@ -373,14 +398,15 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
                       add_dirs=add_dirs, effort=effort, context_window=context_window,
                       tool_timeout_s=tool_timeout_s, read_only=read_only, plugin_dir=plugin_dir,
                       shell_env=shell_environment_names(env), plugins=plugins, plugin_tools=plugin_tools,
-                      system_prompt=system_prompt, max_requests=max_requests)
+                      system_prompt=system_prompt, max_requests=max_requests, steer=steer)
     # Every refusal above comes before anything is created on disk.
     layout = prepare_layout(root, workspace=workspace, add_dirs=add_dirs)
     text = json.dumps(patch, sort_keys=True, ensure_ascii=False)
     fd = os.open(layout.patch_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(text)
-    return SdkComposition(layout, patch, env, (*MODEL_VISIBLE_TOOLS[role], *sorted(plugin_tools)), fingerprint,
+    visible = READ_ONLY_TOOLS if read_only else MODEL_VISIBLE_TOOLS[role]
+    return SdkComposition(layout, patch, env, (*visible, *sorted(plugin_tools)), fingerprint,
                           hashlib.sha256(text.encode("utf-8")).hexdigest())
 
 
