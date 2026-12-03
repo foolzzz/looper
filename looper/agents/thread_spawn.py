@@ -51,10 +51,17 @@ def _run(argv: tuple[str, ...], kwargs: dict[str, Any], loop: asyncio.AbstractEv
     _publish(loop, exited, popen.wait())
 
 
-def _discard_late(popen: subprocess.Popen[bytes]) -> None:
-    """End a child nobody will adopt (its starter was cancelled or could not finish wrapping it)."""
-    for stream in (popen.stdin, popen.stdout, popen.stderr):
-        if stream is not None:
+def _discard_late(popen: subprocess.Popen[bytes], wrapped: dict[int, asyncio.BaseTransport] | None = None) -> None:
+    """End a child nobody will adopt (its starter was cancelled or could not finish wrapping it).
+
+    A pipe that already has a transport is closed through that transport (it is registered with the selector);
+    only the pipes not wrapped yet are closed as raw files."""
+    wrapped = wrapped or {}
+    for fd, stream in ((0, popen.stdin), (1, popen.stdout), (2, popen.stderr)):
+        if fd in wrapped:
+            with contextlib.suppress(Exception):
+                wrapped[fd].close()
+        elif stream is not None:
             with contextlib.suppress(Exception):
                 stream.close()
     with contextlib.suppress(OSError):
@@ -167,11 +174,16 @@ class ThreadedProcess(asyncio.subprocess.Process):
             self.stdin = asyncio.StreamWriter(transport, protocol, None, loop)
 
     async def wait(self) -> int:
-        """Return once the child has exited and every pipe of ours has disconnected, like asyncio's."""
+        """Like asyncio's ``Process.wait`` (``BaseSubprocessTransport._wait``): return at once when the exit was
+        already seen; a wait that began before the exit returns once the pipes of ours have disconnected too."""
+        if self._returncode is not None:
+            return self._returncode
         return await asyncio.shield(self._done)
 
     def send_signal(self, sig: int) -> None:
-        if self._returncode is not None:
+        # asyncio raises ProcessLookupError only once the exit was seen and every pipe has disconnected; between
+        # the exit and then the signal goes to Popen, which does nothing for a child it has already reaped.
+        if self._done.done():
             raise ProcessLookupError()
         self._popen.send_signal(sig)
 
@@ -225,6 +237,6 @@ async def start(*argv: str, limit: int = _LIMIT, **kwargs: Any) -> ThreadedProce
     try:
         await process._attach(limit)
     except BaseException:
-        _discard_late(popen)
+        _discard_late(popen, process._transport.pipes)  # type: ignore[attr-defined]
         raise
     return process

@@ -308,37 +308,199 @@ def test_stderr_can_be_merged_into_stdout_and_the_stream_limit_is_honoured() -> 
     assert sorted(out.decode().split()) == ["err", "out"]
 
 
-def test_wait_returns_only_after_the_pipes_disconnect_like_asyncio() -> None:
-    async def run() -> tuple[int | None, bool, int]:
+HELPER = "sleep 60 & echo $!"  # the shell exits at once; the helper keeps the inherited pipes open
+
+
+async def _helper_pid(process: asyncio.subprocess.Process) -> int:
+    assert process.stdout is not None
+    return int((await asyncio.wait_for(process.stdout.readline(), 10)).decode())
+
+
+async def _exited(process: asyncio.subprocess.Process) -> None:
+    for _ in range(500):
+        if process.returncode is not None:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("the child did not exit")
+
+
+# CPython 3.11-3.14 asyncio.base_subprocess.BaseSubprocessTransport._wait: ``if self._returncode is not None:
+# return self._returncode``; otherwise the waiter completes in ``_call_connection_lost`` (exit and every pipe
+# disconnected). ``_check_proc`` raises ProcessLookupError only once ``_proc`` was cleared there as well.
+def test_wait_begun_before_the_exit_returns_after_the_pipes_disconnect() -> None:
+    async def run() -> tuple[bool, int]:
         process = await proc_tree.spawn(
-            "/bin/sh", "-c", "sleep 60 & echo $!", stdin=asyncio.subprocess.DEVNULL,
+            "/bin/sh", "-c", "sleep 60 & echo $!; sleep 0.3", stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE)
-        assert process.stdout is not None
-        helper = int((await asyncio.wait_for(process.stdout.readline(), 10)).decode())
+        helper = await _helper_pid(process)
+        waiter = asyncio.ensure_future(process.wait())
         try:
-            for _ in range(250):  # the shell has exited; the helper still holds the pipe
-                if process.returncode is not None:
-                    break
-                await asyncio.sleep(0.02)
-            code = process.returncode
-            pending = False
-            try:
-                await asyncio.wait_for(process.wait(), 0.5)
-            except asyncio.TimeoutError:
-                pending = True
-            # Closing our end releases ``wait`` (this is what wait_service._drop_pipes does).
-            transport = process.stdout._transport  # type: ignore[attr-defined]
-            transport.close()
-            await asyncio.wait_for(process.wait(), 10)
-            return code, pending, helper
+            await _exited(process)
+            done, _ = await asyncio.wait({waiter}, timeout=0.5)
+            pending = not done  # the helper still holds the output pipe
+            process.stdout._transport.close()  # type: ignore[union-attr, attr-defined]
+            assert await asyncio.wait_for(waiter, 10) == 0
+            return pending, helper
         finally:
             os.kill(helper, 9)
             await asyncio.gather(*proc_tree._forgetting)
 
-    code, pending, _ = asyncio.run(asyncio.wait_for(run(), 60))
-    assert code == 0
+    pending, _ = asyncio.run(asyncio.wait_for(run(), 60))
     assert pending, "wait returned while the helper still held the output pipe"
 
+
+def test_wait_after_the_exit_returns_at_once_even_when_a_descendant_holds_a_pipe() -> None:
+    async def run() -> tuple[int, int]:
+        process = await proc_tree.spawn(
+            "/bin/sh", "-c", HELPER, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+        helper = await _helper_pid(process)
+        try:
+            await _exited(process)
+            return await asyncio.wait_for(process.wait(), 1), helper
+        finally:
+            os.kill(helper, 9)
+            await asyncio.gather(*proc_tree._forgetting)
+
+    code, _ = asyncio.run(asyncio.wait_for(run(), 60))
+    assert code == 0
+
+
+def test_communicate_and_reading_still_drain_the_output_of_a_finished_child() -> None:
+    async def run() -> tuple[bytes, bytes]:
+        process = await proc_tree.spawn(
+            "/bin/sh", "-c", "printf out; printf err >&2", stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        await _exited(process)
+        out, err = await asyncio.wait_for(process.communicate(b"ignored"), 10)
+        await asyncio.gather(*proc_tree._forgetting)
+        return out, err
+
+    assert asyncio.run(asyncio.wait_for(run(), 30)) == (b"out", b"err")
+
+
+def test_signals_after_the_exit_follow_asyncio() -> None:
+    """No-op between the exit and the pipes disconnecting; ProcessLookupError once ``wait`` could complete."""
+    async def run() -> tuple[bool, bool]:
+        process = await proc_tree.spawn(
+            "/bin/sh", "-c", HELPER, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE)
+        helper = await _helper_pid(process)
+        try:
+            await _exited(process)
+            process.kill()  # exited, pipe still open: asyncio does nothing
+            quiet = True
+            process.stdout._transport.close()  # type: ignore[union-attr, attr-defined]
+            await asyncio.wait_for(process.wait(), 10)
+            await asyncio.sleep(0)
+            try:
+                process.terminate()
+                raised = False
+            except ProcessLookupError:
+                raised = True
+            return quiet, raised
+        finally:
+            os.kill(helper, 9)
+            await asyncio.gather(*proc_tree._forgetting)
+
+    assert asyncio.run(asyncio.wait_for(run(), 60)) == (True, True)
+
+
+def test_cancelling_while_the_pipes_are_wrapped_closes_the_transports(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A start cancelled after Popen returned, between wrapping stdout and stderr: the wrapped pipe is closed through
+    its transport, the other as a raw file, and the child is ended."""
+    closed: list[str] = []
+    started: list[subprocess.Popen[bytes]] = []
+    real_start = thread_spawn.ThreadedProcess._attach
+
+    async def attach(self: Any, limit: int) -> None:
+        started.append(self._popen)
+        loop = self._loop
+        transport, _ = await loop.connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(asyncio.StreamReader(loop=loop), loop=loop), self._popen.stdout)
+        real_close = transport.close
+        transport.close = lambda: (closed.append("stdout transport"), real_close())[1]  # type: ignore[method-assign]
+        self._transport.pipes[1] = transport
+        raise asyncio.CancelledError  # the starter is cancelled before stderr is wrapped
+
+    monkeypatch.setattr(thread_spawn.ThreadedProcess, "_attach", attach)
+
+    async def run() -> None:
+        with pytest.raises(asyncio.CancelledError):
+            await thread_spawn.start(
+                "/bin/sleep", "60", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE)
+        popen = started[0]
+        for _ in range(500):
+            if popen.poll() is not None:
+                break
+            await asyncio.sleep(0.02)
+        assert popen.poll() is not None
+        assert popen.stderr is not None and popen.stderr.closed  # the unwrapped pipe: raw close
+        await asyncio.sleep(0)
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+    assert real_start is not None
+    assert closed == ["stdout transport"]
+
+
+def test_threads_return_to_the_baseline_after_many_short_spawns() -> None:
+    def spawners() -> int:
+        return sum(thread.name == "proc-spawn" for thread in threading.enumerate())
+
+    async def run() -> int:
+        for _ in range(25):
+            process = await thread_spawn.start(
+                "/bin/true", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL)
+            await asyncio.wait_for(process.wait(), 10)
+        for _ in range(250):
+            if spawners() == 0:
+                break
+            await asyncio.sleep(0.02)
+        return spawners()
+
+    assert spawners() == 0
+    assert asyncio.run(asyncio.wait_for(run(), 60)) == 0
+
+
+def test_concurrent_spawns_each_get_their_own_child_and_output() -> None:
+    async def one(index: int) -> tuple[int, bytes, int]:
+        process = await thread_spawn.start(
+            sys.executable, "-c", f"import os; print({index}); print(os.getpid())", stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE)
+        out, _ = await process.communicate()
+        return process.pid, out, process.returncode or 0
+
+    async def run() -> list[tuple[int, bytes, int]]:
+        return await asyncio.gather(*(one(index) for index in range(16)))
+
+    results = asyncio.run(asyncio.wait_for(run(), 60))
+    assert len({pid for pid, _, _ in results}) == 16
+    for index, (pid, out, code) in enumerate(results):
+        assert out.decode().split() == [str(index), str(pid)] and code == 0
+
+
+def test_process_exited_fires_at_the_reap_while_a_descendant_still_holds_a_pipe() -> None:
+    """keeper and runner_supervisor wrap ``get_protocol().process_exited``: it must run once at the exit, before the
+    pipes disconnect, with ``returncode`` already set."""
+    async def run() -> tuple[list[int | None], bool]:
+        process = await thread_spawn.start(
+            "/bin/sh", "-c", HELPER, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE)
+        seen: list[int | None] = []
+        protocol = process._transport.get_protocol()  # type: ignore[attr-defined]
+        original = protocol.process_exited
+        protocol.process_exited = lambda: (seen.append(process.returncode), original())[1]  # type: ignore[method-assign]
+        helper = await _helper_pid(process)
+        try:
+            await _exited(process)
+            waited = asyncio.ensure_future(process.wait())
+            await asyncio.sleep(0)
+            return seen, waited.done()
+        finally:
+            os.kill(helper, 9)
+            process.stdout._transport.close()  # type: ignore[union-attr, attr-defined]
+            await asyncio.wait_for(process.wait(), 10)
+
+    seen, _ = asyncio.run(asyncio.wait_for(run(), 60))
+    assert seen == [0]
 
 def test_an_exec_failure_is_an_oserror_and_leaves_nothing_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(proc_tree, "_records", tmp_path)
