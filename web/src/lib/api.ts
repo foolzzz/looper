@@ -4728,8 +4728,8 @@ export async function updateSystemSettings(fields: LayerUpdate): Promise<AgentSe
   return result;
 }
 
-/** A role's layer (Settings → Roles). */
-export async function updateRoleSettings(role: AgentRole, fields: LayerUpdate): Promise<AgentSettings> {
+/** A role's layer (Settings → Roles). ``role`` is the server's role id, including the task Manager. */
+export async function updateRoleSettings(role: string, fields: LayerUpdate): Promise<AgentSettings> {
   const result = await callV1<AgentSettings>("/api/v1/agent_settings/update_role", { role, values: fields });
   if ("status" in result) throw new V1Error(202, "unavailable", "Settings update needs explicit confirmation.");
   return result;

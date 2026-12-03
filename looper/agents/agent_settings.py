@@ -160,8 +160,10 @@ class AgentType(str, Enum):
     EXPLORER = "explorer"
 
 
-# The task Manager has dedicated operator controls, outside shared role discovery.
-GLOBAL_ROLES = tuple(role for role in AgentType if role is not AgentType.TASK_MANAGER)
+# The task Manager's global default is its role layer, set where the other roles are set. It does not inherit the
+# shared default's profile (``resolve`` keeps only the role layer and a task override). The Manager settings tool
+# stays on ``TOOL_ROLES`` and does not gain this role.
+GLOBAL_ROLES = tuple(role for role in AgentType if role is not AgentType.TASK_MANAGER) + (AgentType.TASK_MANAGER,)
 TASK_ROLES = (AgentType.PLANNER, AgentType.WORKER, AgentType.REVIEWER)
 # The roles whose runs another run starts, with no tool (``spawn``, the advisor RFC): only their role layer chooses
 # their profile and environment (the shared defaults are for the roles with tools, and a project sets their limits in
@@ -873,8 +875,11 @@ def _inherited_processor_problem(role: AgentType, settings: AgentSettings) -> st
     adapter = ADAPTERS.get(settings.profile.runtime.type)
     if adapter is None or not serves_role(adapter, role.value):
         return None  # served by every runtime, or refused by the usual check
-    others = sorted(r for r in served_roles(adapter) if ROLE_RESULT_SHAPES[r] is not ResultShape.EXTRACTION)
-    if adapter.result_shapes is None or not others:
+    served = served_roles(adapter)
+    if served is None:  # a runtime that declares no shapes runs every role as before
+        return None
+    others = sorted(r for r in served if ROLE_RESULT_SHAPES[r] is not ResultShape.EXTRACTION)
+    if not others:
         return None
     return (f"Agent Profile {settings.profile.name!r} cannot run the processor: its runtime "
             f"{settings.profile.runtime.type!r} runs only the {', '.join(others)}")
@@ -1453,14 +1458,34 @@ async def project_settings_view(project_id: str) -> dict[str, Any]:
 
 
 async def _check_profile(values: Mapping[str, Any], roles: Iterable[AgentType]) -> None:
-    """Refuse a layer's profile that is not registered, or that cannot run one of the layer's ``roles``."""
-    from .profile_registry import RegistryError, check_selection
+    """Refuse a layer's profile that is not registered, or that cannot run one of the layer's ``roles``.
 
-    if values.get("profile_id"):
-        try:
-            await check_selection(values["profile_id"], [role.value for role in roles])
-        except RegistryError as exc:
-            raise SettingsError(str(exc)) from None
+    A task Manager profile that is not Claude Code is refused here, before it is stored: launch would refuse it
+    later, and ``check_roles`` only sees capabilities, which a non-Claude runtime can still have.
+    """
+    from .profile_registry import AgentProfile, RegistryError, check_selection
+
+    profile_id = values.get("profile_id")
+    if not profile_id:
+        return
+    role_list = list(roles)
+    if AgentType.TASK_MANAGER in role_list:
+        from ..db import profile_registry as db
+
+        row = await db.get_profile(profile_id)
+        if row is not None:
+            try:
+                chosen = AgentProfile.from_row(row)
+            except (KeyError, TypeError, ValueError):
+                chosen = None
+            if chosen is not None and chosen.runtime.type != "claude-code":
+                raise SettingsError(
+                    f"Agent Profile {chosen.name!r} cannot run the task Manager: it runs only on Claude Code",
+                    details={"reason": "not_claude_code"})
+    try:
+        await check_selection(profile_id, [role.value for role in role_list])
+    except RegistryError as exc:
+        raise SettingsError(str(exc)) from None
 
 
 async def update_system(data: Any, *, expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:

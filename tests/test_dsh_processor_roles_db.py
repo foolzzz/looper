@@ -9,6 +9,7 @@ success whose parser decides. Runs only when LOOPER_TEST_DATABASE_URL points at 
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -161,7 +162,11 @@ async def _run_with_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope
         return rows
 
     async def unchecked(settings: Any, role: Any, *, wait: bool = True) -> Any:
-        return settings  # the login and the key of the stand-in's provider are not what this tests
+        # The login check is not what this tests; the key the real check injects is replaced by a fake one.
+        resolved = settings.profile.resolved_model
+        provider = dataclasses.replace(resolved.provider, api_key="fake-key")
+        return dataclasses.replace(settings, profile=dataclasses.replace(
+            settings.profile, resolved_model=dataclasses.replace(resolved, provider=provider)))
 
     monkeypatch.setattr(agent_setting_layers, "list_layers", list_layers)
     monkeypatch.setattr(agent_settings, "_check_profile_settings", unchecked)
@@ -207,3 +212,4 @@ def test_a_dsh_profile_chosen_for_the_processor_itself_runs_it(
         assert len(_seen(tmp_path)) == 1
 
     run_db(test, monkeypatch, setup=_setup)
+
