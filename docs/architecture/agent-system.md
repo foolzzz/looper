@@ -8269,7 +8269,7 @@ leaves nothing behind. It prints counts only.
 
 Operator-only POST operations under `/api/v1/leads/` are `search`, `mark`,
 `delete`, `settings_get`, `settings_put`, `chats` and `set_chat`; API clients
-cannot call them. While `leads.enabled` is absent or false, only settings,
+cannot call them. While `leads.enabled` is stored as a value other than `true` (a missing row is on), only settings,
 lead deletion and chat exclusion with deletion are allowed; other operations
 conflict. Marking a promoted lead conflicts. `leads.mark` opts out of operator
 audit so lead content and inaccuracy notes do not remain in `manager_actions`.
@@ -8450,6 +8450,11 @@ here pushes: the intent push service polls `intents`.
   what a day of the last 24 hours' in-scope events would cost, by the unit costs
   measured on the real path (`extraction.COST_PER_RUN_USD`, about $0.005–0.008
   a run, and `COST_PER_EVENT_USD`, about $0.0002 an event, with the date).
+  On-request recognition preview multiplies those 2026-11-20 unit costs by five
+  (`intent_recognition.RECOGNITION_ESTIMATE_FACTOR`), because a measured recognition
+  of about 100 messages cost about five times that estimate. The actual cost of
+  one recognition can still be several times the corrected estimate. Subscription
+  confirmation and backfill keep the unscaled unit costs.
 - **Backfill** (`looper msgflow leads-backfill --days N`): by default it counts
   the in-scope events (imports included) of the last N days up to where the
   leads subscription started, by chat kind and day, its windows and the
@@ -8469,7 +8474,7 @@ here pushes: the intent push service polls `intents`.
 
 ### Intents
 
-Intent handling is off until `intents.enabled` is true. Extraction subscriptions
+Intent handling is on unless `intents.enabled` is stored as a value other than `true` (a missing row is on). Extraction subscriptions
 write typed suggestions; `IntentPushService` checks for deliveries every ten
 seconds and expiries every five minutes. It sends only to the configured bot's
 operator direct chat, only when that target is offered by the channel and the
@@ -8625,7 +8630,10 @@ The operator-only v1 operations (all POST) are:
   anonymous human-message windows and all sourced lead labels to an ignored or
   external file of mode 600, for local review and count-only intent evaluation.
 - `intent_recognitions.preview`, `start`, `list`, `settings_put`, under
-  `/api/v1/intent_recognitions/`, expose separately opt-in one-off recognition.
+  `/api/v1/intent_recognitions/`, expose one-off recognition, on unless
+  `intents.on_request.enabled` is stored as a value other than `true` (a missing
+  row is on). It spends only when the operator names a chat and a time window,
+  and that request carries the cost cap.
   A confirmed intents subscription supplies the project and processor Profile.
   Preview reports the collected human-message count and estimated cost; the
   dashboard and Manager ask for confirmation before starting a background run.

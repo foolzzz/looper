@@ -19,6 +19,17 @@ from typing import Any
 import pytest
 
 DSN = os.environ.get("LOOPER_TEST_DATABASE_URL")
+# Switches whose missing row is on. Tests that pin another feature's catalog store explicit false.
+MESSAGE_SWITCHES_DEFAULT_ON = ("leads.enabled", "intents.enabled", "intents.on_request.enabled")
+
+
+async def explicit_message_switches_off(pool: Any) -> None:
+    """Store ``false`` for the message switches that are on when the row is absent."""
+    await pool.execute(
+        "INSERT INTO system_settings (key, value) VALUES "
+        "('leads.enabled', 'false'), ('intents.enabled', 'false'), "
+        "('intents.on_request.enabled', 'false') "
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
 # Schema DDL and DROP SCHEMA get this budget of their own. The caller's ``timeout`` stays on the test body, so a
 # migration that stalls under load is not reported as a slow test, and a slow test still fails at its own deadline.
 SCHEMA_PHASE_TIMEOUT = 30.0

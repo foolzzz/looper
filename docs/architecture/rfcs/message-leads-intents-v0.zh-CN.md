@@ -298,7 +298,7 @@ tasked、rejected、merged 是终态。
 
   撤销就是删掉 `intent_group_reads` 的那一行；再加入是新的一行，开始时间是再加入的时刻。计数表只留 30 天：写计数的事务顺手删掉更早的行。
 - **迁移 `intent_recognitions`**（`order = 1810`、`pending_order = 1810`，在持续识别的 1800 之后），随第二个实现 PR：建 `intent_recognitions`（11.7），`intents` 加 `recognition_id BIGINT REFERENCES intent_recognitions(id) ON DELETE CASCADE`，从 `intents_via_check` 的当前值放宽到含 `on_request`，保留 `followed_group` 等已有值，并加约束 `(via = 'on_request') = (recognition_id IS NOT NULL)`。
-- **开关：** `intents.group_read.enabled`（持续识别）和 `intents.on_request.enabled`（识别一次），都只有字符串 `true` 是开，读法和 `intents.enabled` 一样；键名和读取函数放在 `leads_model`。两个都要 `intents.enabled` 开着才起作用。打开持续识别时，`delivery.enabled` 不是开就拒绝，并说明原因。开关只管读不读，不动名单；关着也能维护名单。
+- **开关：** `intents.group_read.enabled`（持续识别）仍只有字符串 `true` 是开，没有这一行就是关。`intents.on_request.enabled`（识别一次）和 `intents.enabled` 一样：没有这一行是开，存了非 `true` 是关。键名和读取函数放在 `leads_model`。两个都要意图总开关开着才起作用。打开持续识别时，`delivery.enabled` 不是开就拒绝，并说明原因。开关只管读不读，不动名单；关着也能维护名单。
 - **能加什么：** `source_chats.kind` 为 `group` 或 `topic` 的会话（私聊本来就整段读；`unknown` 等采集认出类型再加），会话已在消息流里，并且没有被消息流或抽取排除。每个来源最多 10 个群。加入以后才被排除的，名单行留着但不读，列表里标出来。「识别一次」对会话的要求相同，不要求在名单上。
 - **不导出：** 配置导出（`config_transfer`）不含名单、开关和识别记录。
 
@@ -393,7 +393,7 @@ v1 操作都是 `operator_only`：只接受操作者身份（仪表盘），API 
 ### 11.9 关闭时
 
 - `intents.group_read.enabled` 不是 `true` 或名单为空时：读取的 SQL、前文、渲染、指令和契约、运行快照、`extract_counts`、计数行、确认文字、`config_version`、推送都和 `main` 一样。
-- `intents.on_request.enabled` 不是 `true` 时：默认 Manager 的工具列表、契约和进程签名不变，v1 的识别操作拒绝（`conflict`），推送服务不变。
+- `intents.on_request.enabled` 存了非 `true` 时：默认 Manager 的工具列表、契约和进程签名不变，v1 的识别操作拒绝（`conflict`），推送服务不变。没有这一行则是开，但只有操作者点名会话和时间窗才花钱。
 - 迁移只建空表、给 `intents` 加一个有默认值的列；已有的行不改写。
 
 **钉住的方式：** 第一个实现 PR 的第一个提交只加测试和基线，不改生产代码：在当时的 `main` 上截取一次完整意图运行的 golden（`tests/fixtures/model_calls/intents-group-read-off.json`）：处理器的启动参数、system prompt 和输入，`llm_records`、`schedule_runs`、`subscriptions`、`subscription_runs`、`intents`、`intent_sources` 的行，确认文字和 24 小时估算；窗口所在的来源里有一个群，群里有一条普通的人发消息，以及机器人、导入、`history` 的消息。之后「名单上有这个群、开关没设」「名单上有这个群、开关为 false」「开关为 true、名单为空」三种情况都必须和这份 golden 逐字节相同。第二个 PR 在 `tests/test_intents_default_off.py` 的冻结目录（`fixtures/catalog_default_off.json`）上证明开关关闭时 Manager 的工具和契约不变。

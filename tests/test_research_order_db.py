@@ -16,7 +16,7 @@ import pytest
 from looper.agents import chat_settings
 from looper.agents.message import MessageEnvelope, MessageType, channel_address, manager_address
 from looper.agents.ops.service import MANAGER_TOOLS
-from tests.db_support import DSN, run_db, run_with_channel_configs
+from tests.db_support import DSN, explicit_message_switches_off, run_db, run_with_channel_configs
 from tests.test_manager_tools_db import _converse
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -46,6 +46,7 @@ def test_off_the_manager_is_launched_as_before_and_on_it_reads_where_to_look(
 ) -> None:
     async def test(pool: Any) -> None:
         prepared = _prepared(monkeypatch)
+        await explicit_message_switches_off(pool)
         assert chat_settings.research_order() is False
         off = await _converse(tmp_path / "off", [[("looper_overview", {})]], ["hi"])
         monkeypatch.setattr(chat_settings, "_research_order", True)
@@ -85,7 +86,8 @@ def test_with_leads_on_the_users_own_turn_names_the_leads_search_and_a_group_tur
                                       correlation_id=f"corr-{index}", metadata={"origin_channel_id": origin})
 
     async def test(pool: Any) -> None:
-        await pool.execute("INSERT INTO system_settings (key, value) VALUES ('leads.enabled', 'true')")
+        await explicit_message_switches_off(pool)
+        await pool.execute("UPDATE system_settings SET value = 'true' WHERE key = 'leads.enabled'")
         await pool.execute("UPDATE channel_configs SET config = $1 WHERE channel_id = 'channel-lark'",
                            json.dumps({"allowed_open_ids": [OP], "operator_sender_id": OP}))
         bus = MessageBus(runtime_root=tmp_path)

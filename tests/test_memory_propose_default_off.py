@@ -20,7 +20,7 @@ from looper.agents.run_usage import Usage
 from looper.agents.serve import seed_channel_configs
 from looper.agents.tiers.manager import DEFAULT_SYSTEM_PROMPT, ManagerAgent, ManagerConfig
 from looper.db import managers
-from tests.db_support import DSN, run_db
+from tests.db_support import DSN, explicit_message_switches_off, run_db
 from tests.manager_surface_support import BASELINE, assert_main_surfaces, normalized, sections
 from tests.memory_propose_support import setup
 
@@ -138,6 +138,7 @@ def _assert_unavailable(view, root, *, scoped=False):
                                   "group", "other-sender", "api-client"])
 def test_off_keeps_the_frozen_tools_prompt_command_and_signature(monkeypatch, tmp_path, case):
     async def check(pool):
+        await explicit_message_switches_off(pool)
         definition = None
         if case == "scenario":
             row = await managers.insert_manager({"id": "manager-synthetic", "name": "Synthetic",
@@ -172,6 +173,7 @@ def test_off_keeps_the_frozen_tools_prompt_command_and_signature(monkeypatch, tm
 
 def test_on_adds_exactly_one_tool_and_one_section_after_the_frozen_ones(monkeypatch, tmp_path):
     async def check(pool):
+        await explicit_message_switches_off(pool)
         await setup(pool, tmp_path)
         view = await _observe(tmp_path, monkeypatch)
         tools, system = view["tools"], view["system"]
@@ -189,14 +191,17 @@ def test_on_adds_exactly_one_tool_and_one_section_after_the_frozen_ones(monkeypa
 def test_recognition_and_memory_keep_independent_tools_contracts_and_restart_signatures(
         monkeypatch, tmp_path, recognition, memory):
     async def check(pool):
+        await explicit_message_switches_off(pool)
         await setup(pool, tmp_path)
         if not memory:
             raw = json.loads(await pool.fetchval("SELECT value FROM system_settings WHERE key='memory_write'"))
             raw["enabled"] = False
             await pool.execute("UPDATE system_settings SET value=$1 WHERE key='memory_write'", json.dumps(raw))
-        await pool.execute("INSERT INTO system_settings (key,value) VALUES "
-                           "('intents.enabled','true'),('intents.on_request.enabled',$1)",
-                           "true" if recognition else "false")
+        await pool.execute(
+            "INSERT INTO system_settings (key, value) VALUES "
+            "('intents.enabled', 'true'), ('intents.on_request.enabled', $1) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            "true" if recognition else "false")
         view = await _observe(tmp_path, monkeypatch)
         assert_main_surfaces(view["tools"], view["system"], tmp_path)
         expected = [*([intents_recognize.TOOL_NAME] if recognition else []),

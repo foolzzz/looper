@@ -20,7 +20,7 @@ from manager_mcp_stand_in import manager_endpoint, mcp_manager_claude
 from looper.agents.bus import MessageBus
 from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
 from looper.agents.ops.service import MANAGER_TOOLS
-from tests.db_support import DSN, run_db
+from tests.db_support import DSN, explicit_message_switches_off, run_db
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -69,6 +69,7 @@ def test_the_managers_calls_create_a_new_project_only_after_the_next_message_con
     create = {"requirement": "build tetris", "title": "俄罗斯方块", "project": "Tetris", "work_dir": "/srv/tetris"}
 
     async def test(pool: Any) -> None:
+        await explicit_message_switches_off(pool)
         chat = await _converse(tmp_path, [[("looper_task_create", create)],
                                           [("looper_confirm", {"confirmation_id": "<confirmation>"})]],
                                ["建一个俄罗斯方块任务，放在新项目 Tetris 里，目录 /srv/tetris，确认", "确认"])

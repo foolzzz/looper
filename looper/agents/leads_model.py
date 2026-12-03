@@ -150,6 +150,13 @@ def shown_state(state: str, valid_until: datetime, now: datetime) -> str:
     return EXPIRED if state == LeadState.ACTIVE and valid_until <= now else state
 
 
+def stored_switch_on(raw: str | None, *, default: bool) -> bool:
+    """A missing row uses ``default``. Stored ``true`` is on; every other stored value is off."""
+    if raw is None:
+        return default
+    return raw == "true"
+
+
 async def _setting(key: str, db: Any = None) -> str | None:
     from ..db import system_settings
 
@@ -157,13 +164,13 @@ async def _setting(key: str, db: Any = None) -> str | None:
 
 
 async def leads_enabled(db: Any = None) -> bool:
-    """Whether leads are on (``leads.enabled`` is ``true``; no row is off)."""
-    return await _setting(LEADS_ENABLED_KEY, db) == "true"
+    """Whether leads are on (no row is on; a stored value other than ``true`` is off)."""
+    return stored_switch_on(await _setting(LEADS_ENABLED_KEY, db), default=True)
 
 
 async def intents_enabled(db: Any = None) -> bool:
-    """Whether intents are on (``intents.enabled`` is ``true``; no row is off)."""
-    return await _setting(INTENTS_ENABLED_KEY, db) == "true"
+    """Whether intents are on (no row is on; a stored value other than ``true`` is off)."""
+    return stored_switch_on(await _setting(INTENTS_ENABLED_KEY, db), default=True)
 
 
 async def rules_enabled(db: Any = None) -> bool:
@@ -182,8 +189,8 @@ def intent_type_visible(row: Any, *, rules_on: bool) -> bool:
 
 
 async def on_request_enabled(db: Any = None) -> bool:
-    """Whether operator-requested recognition is on; no row is off."""
-    return await _setting(INTENTS_ON_REQUEST_KEY, db) == "true"
+    """Whether operator-requested recognition is on (no row is on; any other stored value is off)."""
+    return stored_switch_on(await _setting(INTENTS_ON_REQUEST_KEY, db), default=True)
 
 
 async def group_read_enabled(db: Any = None) -> bool:

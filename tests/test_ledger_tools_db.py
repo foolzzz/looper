@@ -12,7 +12,7 @@ from looper.agents.ops import ledger as tools
 from looper.agents.ops.service import DEFAULT_SCOPE, MANAGER_TOOLS, ManagerOps, Platform, scope_for
 from looper.agents.managers_api import ManagerDefinition, ManagerTools, TaskPolicy, TaskScope
 from looper.db import ledger
-from tests.db_support import DSN, run_db
+from tests.db_support import DSN, explicit_message_switches_off, run_db
 
 OPERATOR = "ou_operator01"
 OTHER = "ou_colleague01"
@@ -81,6 +81,7 @@ async def say(ops, name, arguments, the_turn):
 
 def test_the_tools_exist_exactly_while_the_ledger_is_on_and_only_for_the_default_manager(monkeypatch):
     async def check(pool):
+        await explicit_message_switches_off(pool)
         ops = make_ops()
         baseline = [t.listing() for t in MANAGER_TOOLS if t.name != "looper_task_create"]
         off = await ops.current_listing()

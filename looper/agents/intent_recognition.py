@@ -24,6 +24,10 @@ RECOGNIZE_MAX_EVENTS = 2000
 RECOGNIZE_MAX_USD = 1.0
 RECOGNIZE_DEFAULT_DAYS = 7
 RECOGNIZE_MAX_DAYS = 30
+# A measured recognition of about 100 messages cost about five times the 2026-11-20
+# subscription unit costs (``extraction.COST_*``). Those figures stay the subscription
+# confirmation and backfill estimates. One recognition can still cost several times this.
+RECOGNITION_ESTIMATE_FACTOR = 5
 RESULT_LINES = 20
 logger = logging.getLogger(__name__)
 _active: IntentRecognitions | None = None
@@ -31,6 +35,13 @@ _active: IntentRecognitions | None = None
 _RANGE = """FROM source_events e JOIN source_chats c ON c.source_id=e.source_id AND c.chat_id=e.chat_id
     WHERE e.source_id=$1 AND e.chat_id=$2 AND e.sender_kind='user' AND e.origin IN ('live','history')
       AND e.sent_at >= $3 AND e.sent_at < $4 AND c.inclusion='included' AND c.extraction='included'"""
+
+
+def recognition_estimate(events: int, runs: int) -> tuple[float, float]:
+    """Preview cost of one on-request recognition, low and high, from the subscription unit costs."""
+    low, high = extraction.estimate(events, runs)
+    factor = RECOGNITION_ESTIMATE_FACTOR
+    return low * factor, high * factor
 
 
 def _time(value: datetime | str | None, default: datetime) -> datetime:
@@ -74,7 +85,8 @@ async def preview(*, source_id: str | None = None, chat_id: str, since: datetime
         effective = await db.fetchval(
             f"SELECT e.sent_at {_RANGE} ORDER BY e.sent_at DESC,e.seq DESC OFFSET $5 LIMIT 1",
             sid, chat_id, start, end, RECOGNIZE_MAX_EVENTS - 1)
-    low, high = extraction.estimate(min(n, RECOGNIZE_MAX_EVENTS), max(1, math.ceil(min(n, RECOGNIZE_MAX_EVENTS) / 500)))
+    counted = min(n, RECOGNIZE_MAX_EVENTS)
+    low, high = recognition_estimate(counted, max(1, math.ceil(counted / 500)))
     return {"chat": {"chat_id": chat_id, "name": chat["name"]}, "range_from": start.isoformat(),
             "range_to": end.isoformat(), "effective_from": effective.isoformat(), "events": n,
             "truncated": "messages" if n > RECOGNIZE_MAX_EVENTS else None,
