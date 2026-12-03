@@ -195,6 +195,7 @@ class SdkRun:
                  mailbox: steer.SteerMailbox | None = None) -> None:
         self._limits = limits
         self._mailbox, self._sent, self._dropped = mailbox, {}, []
+        self._dropped_ids: set[str] = set()
         if mailbox is not None:
             mailbox.on_returned = self._steer_returned
         self._manager, self._composition, self._session_id = manager, composition, session_id
@@ -369,6 +370,9 @@ class SdkRun:
         self._steer_drop(message_id, "no_turn_running", emit=self._emit)
 
     def _steer_drop(self, message_id: str, reason: str, *, emit: Callable[[dict[str, Any]], None]) -> None:
+        if message_id in self._dropped_ids:  # one receipt per message, whichever path reports it first
+            return
+        self._dropped_ids.add(message_id)
         text = self._sent.pop(message_id, None)
         if text is not None:
             self._dropped.append(text)
@@ -537,14 +541,18 @@ class SdkWorkerRuntime(dsh_runner.DshRunnerRuntime):
                 add_dirs=(*launch.knowledge.add_dirs, *launch.read_dirs), effort=policy.effort, context_window=launch.settings.resolved_model.model.context_window,
                 read_only=launch.read_only, system_prompt=text, tool_timeout_s=dsh_runner.tool_deadlines()["default_s"],
                 steer={"url": service.url, "token": mailbox.token} if mailbox is not None else None)
-        except CompositionRefused as exc:
+            return SdkRun(manager=self.manager, composition=composition, session_id=session_id, cwd=str(cwd),
+                          route=policy.route, model=policy.model, effort=policy.effort,
+                          executable=str(self.dsh),
+                          max_turns=max_turns if max_turns > 0 else dsh_runner.RUN_MAX_REQUESTS,
+                          timeout_s=timeout_s, limits=limits, mailbox=mailbox)
+        except BaseException as exc:
+            # Whatever went wrong before the run owns the mailbox, its token must not stay registered.
             if mailbox is not None:
                 service.close(mailbox)
-            raise RuntimeUnsupported(f"{TYPED_REFUSAL}: {exc}") from None
-        return SdkRun(manager=self.manager, composition=composition, session_id=session_id, cwd=str(cwd),
-                      route=policy.route, model=policy.model, effort=policy.effort,
-                      executable=str(self.dsh), max_turns=max_turns if max_turns > 0 else dsh_runner.RUN_MAX_REQUESTS,
-                      timeout_s=timeout_s, limits=limits, mailbox=mailbox)
+            if isinstance(exc, CompositionRefused):
+                raise RuntimeUnsupported(f"{TYPED_REFUSAL}: {exc}") from None
+            raise
 
     def launch_record(self, launch: Launch) -> dict[str, Any]:
         record = super().launch_record(launch)

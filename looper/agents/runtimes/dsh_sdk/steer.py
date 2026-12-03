@@ -195,6 +195,13 @@ class SteerService:
         return 404, {"error": f"no {method} {path}"}
 
 
+def loopback_bind(host: str) -> bool:
+    """Whether the API server listens on loopback only. On a wider bind (every address, a LAN address) steering stays
+    off: the token endpoint would be reachable from other machines, and the token is only as private as the model's
+    process."""
+    return host in LOOPBACK_HOSTS
+
+
 def _bearer(authorization: str | None) -> str:
     if not authorization or not authorization.lower().startswith("bearer "):
         return ""

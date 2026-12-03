@@ -690,3 +690,22 @@ def test_a_failed_composition_does_not_leave_a_live_token(setup, steering, monke
     with pytest.raises(RuntimeUnsupported):
         s.run()
     assert steering._mailboxes == {}
+
+
+def test_any_failure_before_the_run_exists_leaves_no_live_token(setup, steering, monkeypatch):
+    s = setup()
+    monkeypatch.setattr(sdk_worker, "compose", lambda **kw: (_ for _ in ()).throw(OSError("synthetic")))
+    with pytest.raises(OSError):
+        s.run()
+    assert steering._mailboxes == {}
+
+
+def test_a_message_gets_one_dropped_receipt_however_often_it_is_reported(setup, steering):
+    s = setup()
+    handle = s.run()
+    events: list[dict] = []
+    handle._sent["m1"] = "late"
+    handle._steer_drop("m1", "no_turn_running", emit=events.append)
+    handle._steer_drop("m1", "turn_ended", emit=events.append)
+    assert [e["runner"]["reason"] for e in events] == ["no_turn_running"] and handle.dropped_input() == ["late"]
+    asyncio.run(handle.end())

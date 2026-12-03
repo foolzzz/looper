@@ -134,3 +134,9 @@ def test_the_service_is_absent_until_enabled():
     finally:
         steer.disable()
     assert steer.current() is None
+
+
+@pytest.mark.parametrize("host,expected", [("127.0.0.1", True), ("localhost", True), ("::1", True),
+                                           ("0.0.0.0", False), ("", False), ("::", False), ("192.0.2.7", False)])
+def test_steering_is_only_offered_on_a_loopback_bind(host, expected):
+    assert steer.loopback_bind(host) is expected
