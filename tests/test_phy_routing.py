@@ -391,7 +391,7 @@ def test_only_pool_shards_put_the_database_on_tmpfs_with_its_settings_in_an_init
     assert script.count("ALTER SYSTEM") == 1 and other < script.index("ALTER SYSTEM")  # hosted keeps the old way
     # The restart empties the tmpfs, so the wait is over TCP for the final server, then the setting is asserted.
     assert script.index("docker-entrypoint-initdb.d") < script.index("docker restart") < script.index("-h 127.0.0.1")
-    assert "SHOW max_locks_per_transaction" in script and ") = 1024" in script
+    assert "SHOW max_locks_per_transaction" in script and '" = 1024' in script
 
 
 def test_pool_shards_get_make_and_a_locale_and_hosted_shards_do_not() -> None:
