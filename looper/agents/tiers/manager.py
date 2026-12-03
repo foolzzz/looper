@@ -417,7 +417,8 @@ NEW_SESSION_COMMAND = "/new"
 PREPARATION_STEPS: tuple[str, ...] = (
     "classify_speaker",  # reads the bot's operator and allowlist; before ``begin_turn``, which reads the speaker
     "persist_user_message", "attention_enabled", "route_to_gate", "route_ledger", "route_memory", "route_intent", "read_quote", "resident_settlement", "status_thinking", "tools_probe", "turn_lock", "load_db_config",
-    "load_session_state", "group_activity", "agent_settings", "templates", "library", "library_server", "outbound_review", "llmrec_attach",
+    "load_session_state", "group_activity", "agent_settings", "templates", "library", "library_server",
+    "restricted_profile", "outbound_review", "llmrec_attach",
     "shell_sandbox", "build_user_message", "session_budget",
     "claude_command", "tool_listing", "switch_session", "claude_stop", "resident_admission", "resume_brief", "recorder_start", "claude_start", "recorder_finish",
     "recorder_annotate",
@@ -2153,7 +2154,9 @@ class ManagerAgent:
             raise ScopeStartRefused(runtime=launch.runtime.type, scope=f"{scope.resolved.scope_id}@{scope.version}",
                                     mode=scope.mode.value)
         if scope is None and restricted and LaunchMode.PLATFORM_TOOLS not in launch.runtime.launch_modes:
-            raise await self._restricted_platform_tools_refusal(launch.runtime, envelope)
+            # A named step like every other preparation await: a stop abandons the operator-id read and the refusal.
+            raise await token.step(
+                "restricted_profile", self._restricted_platform_tools_refusal(launch.runtime, envelope))
         if self.ops is not None and await token.step("outbound_review", outbound_hook.enabled()):
             # The review hooks every tool call of the Manager; a runtime it cannot hook does not run while it is on.
             if not launch.runtime.tool_hook:
