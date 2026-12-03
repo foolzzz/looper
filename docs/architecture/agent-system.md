@@ -4304,6 +4304,33 @@ The tools are Looper's MCP tools, the same on every runtime.
   the vault on; an agent with a shell can still edit the vault's files
   directly (the tools are the supported way, not an enforced boundary); Looper
   gives no isolation between processes of the same user.
+- **No user-level MCP server in a launch.** An operator may have configured
+  each local agent CLI with an MCP server of the vault service, under that
+  CLI's own key. An agent Looper launches must not load it: its writes would
+  skip Looper's write proposal and be recorded under the CLI's own identity.
+  Every runtime therefore starts without the operator's user-level MCP
+  configuration, and keeps only the servers Looper installs for the run (its
+  own and the catalog's). The mechanism per runtime
+  (`tests/test_agent_user_mcp_isolation.py` holds the contract):
+
+  | Runtime | How user-level MCP stays out |
+  |---|---|
+  | Claude Code (every role and access level) | `--strict-mcp-config` with only Looper's `--mcp-config`, and `--setting-sources` is `project` or empty. The one exception is a task Manager's direct session, which loads a user-scope server by a name the operator allows for it (`tasks.conversations.manager_mcp`) |
+  | Codex, Coco | a generated `CODEX_HOME` / `TRAE_HOME` that holds only Looper's config |
+  | Grok | a generated `GROK_HOME` and `HOME`, and the scans of Claude Code's and Cursor's MCP directories off |
+  | OMP | a generated `HOME` |
+  | pi | `--no-mcp --no-extensions` and a generated `HOME` |
+  | DSH | a generated `HOME`, `DSH_HOME` and configuration bundle |
+  | Cursor Agent | no supported way: it keeps the operator's `HOME` and loads `~/.cursor/mcp.json` whatever the run's config and data directories are (no flag or variable leaves it out for one run). A launch is refused with a typed error while that file configures any server |
+  | ACP reviewer | the separate minimal config directory the write policy checked, as `HOME` and `GROK_HOME`; Looper injects no server |
+  | API | no CLI: the loop runs inside `looper serve` |
+
+  No launch carries an `OBS_*` variable: `child_env.inherited()` is an
+  allowlist, and every adapter's `environment` is wrapped
+  (`RuntimeAdapter.__init_subclass__`) to drop the vault's variables that the
+  Agent settings or a provider's own variables set. This keeps an agent from
+  inheriting a configured client; it is not a sandbox, since an agent with a
+  shell can still run a vault client with a key it finds on disk.
 
 ### Memory candidates: what Looper may write to the vault once confirmed
 

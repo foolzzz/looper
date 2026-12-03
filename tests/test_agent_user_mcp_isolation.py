@@ -392,3 +392,38 @@ def test_the_acp_reviewer_command_runs_in_its_checked_config_directory(tmp_path:
     assert environment["HOME"] == environment["GROK_HOME"] == str(tmp_path / "config")
     assert policy.record["looper_mcp_injected"] is False
 
+
+
+# --- Opt-in: the real CLIs (no model call) ---
+
+_REAL = {"codex": ("LOOPER_REAL_CODEX", ("CODEX_HOME",), _codex), "grok": ("LOOPER_REAL_GROK", ("GROK_HOME", "HOME"), _grok)}
+
+
+@pytest.mark.parametrize("runtime", sorted(_REAL))
+def test_real_cli_lists_no_obs_server_in_a_looper_launch(runtime: str, tmp_path: Path,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """Set ``LOOPER_REAL_CODEX`` / ``LOOPER_REAL_GROK`` to the real executable. The CLI's own ``mcp list`` (it starts
+    no model turn and sends no request) runs in the home and environment of a launch built the way Looper builds
+    it, beside a control in the operator's own home, which must list the server (else the check proves nothing)."""
+    import os
+    import subprocess
+
+    variable, names, make = _REAL[runtime]
+    executable = os.environ.get(variable)
+    if not executable:
+        pytest.skip(f"set {variable} to the real {runtime} executable to run this check")
+    operator = _operator_home(tmp_path, monkeypatch)
+    (operator / f".{runtime}" / "auth.json").write_text(json.dumps({"fake": "login"}))
+    launch = make()
+    command = ADAPTERS[runtime].run_command(executable, cwd=tmp_path, prompt_file=_prompt(tmp_path / "runtime"),
+                                            launch=launch)
+    assigned = _assignments(command)
+    base = {key: value for key, value in launch.environment().items() if key != "LOOPER_AGENT_RUN"}
+
+    def listed(variables: dict[str, str]) -> str:
+        done = subprocess.run([executable, "mcp", "list"], env={**base, **variables}, capture_output=True,
+                              text=True, timeout=60, cwd=tmp_path, check=False)
+        return done.stdout + done.stderr
+
+    assert re.search(r"(?<![a-z0-9])obs(?![a-z0-9])", listed({"HOME": str(operator)}).lower()), "control"
+    assert _clean(listed({name: assigned[name] for name in names}))
