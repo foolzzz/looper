@@ -10,7 +10,9 @@ A failed run gets one ``FailureCause``, and each cause belongs to one ``FailureC
 The class is read from typed fields wherever the runtime gives them (Claude Code's ``api_error`` and
 ``rate_limit_event``, Codex app-server's ``codexErrorInfo``, the API runtime's error kind, the exceptions Looper raises
 when it cannot start a run). Text is matched only where a runtime has no such field (an older Claude Code, Codex
-exec); such a failure says ``signal: text``. What cannot be told is ``unknown``, a judgment: what happens today.
+exec); such a failure says ``signal: text``, apart from Codex's own transport-error texts, which only appear in its
+error envelope and are treated as typed connection failures so the network pause can open. What cannot be told is
+``unknown``, a judgment: what happens today.
 
 ``ClaudeRunRecorder`` gathers each run's ``Evidence`` from every event it accounts, before the record's own keep
 filter, and on close asks ``recorded``: nothing while ``engine.failure_typing`` is ``off`` (the default), else the
@@ -220,11 +222,14 @@ _CODEX_TEXT: tuple[tuple[re.Pattern[str], FailureCause], ...] = (
     (re.compile(r"exceeded retry limit, last status: 429", re.I), FailureCause.RATE_LIMIT),
     (re.compile(r"Selected model is at capacity|exceeded retry limit, last status: 5\d\d", re.I),
      FailureCause.PROVIDER_OVERLOADED),
-    (re.compile(r"stream disconnected before completion|workspace routing discovery timed out|"
-                r"error sending request", re.I), FailureCause.CONNECTION_FAILED),
     (re.compile(r"ran out of room in the model's context window", re.I), FailureCause.CONTEXT),
     (re.compile(r"unable to get local issuer certificate|self[- ]signed certificate", re.I), FailureCause.TLS),
 )
+# Codex's own transport layer speaks these only in its error envelope: the failed result's errors[] or a system
+# codex_error event (never tool output or model text). They are model connection failures, so they carry the typed
+# signal that lets a network pause open; the other text rules stay text-only.
+_CODEX_TRANSPORT_TEXT = re.compile(
+    r"stream disconnected before completion|workspace routing discovery timed out|error sending request", re.I)
 
 
 def _text(rules: tuple[tuple[re.Pattern[str], FailureCause], ...], texts: list[str]) -> FailureCause | None:
@@ -309,7 +314,11 @@ def codex(result: Mapping[str, Any] | None, evidence: Evidence) -> Failure | Non
     info = (result or {}).get("codex_error_info", evidence.codex_error_info)
     if (cause := _codex_info(info)) is not None:
         return Failure(cause)
+    # Both channels here are Codex's error envelope: the failed result's errors[] and the stream's codex_error
+    # system events. The recorder never puts tool output or the model's replies into either.
     texts = [str(error) for error in (result or {}).get("errors") or []] + evidence.codex_messages[::-1]
+    if any(_CODEX_TRANSPORT_TEXT.search(text) for text in texts):
+        return Failure(FailureCause.CONNECTION_FAILED)
     if (cause := _text(_CODEX_TEXT, texts)) is not None:
         return Failure(cause, Signal.TEXT)
     return None
@@ -383,7 +392,9 @@ def network_unavailable(runtime: RuntimeAdapter | None, result: Mapping[str, Any
     """Whether a failed run has a structured model connection failure, independent of failure-typing mode.
 
     Runtime classifiers already distinguish transport errors from quota, auth and HTTP failures. Their text
-    fallbacks never qualify. Exact network codes qualify only in dedicated API fields or an explicitly marked
+    fallbacks never qualify, apart from Codex's own transport-error texts, which it reports only in its error
+    envelope (the failed result's errors[] or a codex_error system event), never in tool output or model prose.
+    Exact network codes qualify only in dedicated API fields or an explicitly marked
     model API envelope; a tool's connection failure must not pause the task.
     """
     if given is not None:
