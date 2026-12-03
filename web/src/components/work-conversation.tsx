@@ -11,8 +11,9 @@ import {
   type TaskDetail,
   type UserGate,
 } from "@/lib/api";
-import { historyFrom, joinStaged, pullBack } from "@/lib/composer";
+import { historyFrom, joinStaged, pullBack, type SteerState } from "@/lib/composer";
 import { randomId } from "@/lib/ids";
+import type { SteerRollback } from "@/lib/steer";
 import { useReplyStream } from "@/lib/use-reply-stream";
 import { useWorkManagerConversation } from "@/lib/use-work-manager-conversation";
 import { useWorkTaskConversation, type TaskConversationInput } from "@/lib/work-task-conversation";
@@ -32,6 +33,7 @@ export interface WorkPaneMessage {
   created_at?: string;
   streaming?: boolean;
   outcome?: string;
+  steerState?: SteerState;
 }
 
 /** The task row the page already loaded. Availability does not read `group`. */
@@ -69,6 +71,9 @@ export interface WorkConversationProps {
   notice?: string;
   canStop?: boolean;
   stopRefusal?: string;
+  canSteer?: boolean;
+  onSteer?: (text: string, rollback: SteerRollback) => void;
+  onSteerUnavailable?: () => void;
   /** Task thread only. Omitted, the pane keeps the Planner "recent messages" line and no earlier page. */
   earlier?: "hidden" | "ready" | "loading" | "error";
   earlierError?: string;
@@ -83,6 +88,10 @@ export const WORK_COMPOSER_COPY: ComposerCopy = {
   stoppable: "正在回复… 按 Enter 加入队列，Esc 停止", full: "队列已满",
   queued: "已排队 · 回复结束后发送", edit: "编辑", remove: "移除排队消息", message: "消息",
   stop: "停止回复（Esc）", stopReason: "停止回复", queue: "加入队列", queueButton: "加入队列", send: "发送",
+  replyingSteer: (shortcut) => `正在回复… Enter 排队，${shortcut} 立即并入`,
+  stoppableSteer: (shortcut) => `正在回复… Enter 排队，${shortcut} 立即并入，Esc 停止`,
+  steer: (shortcut) => `立即并入（${shortcut}）`,
+  steerButton: "立即并入",
 };
 
 const RECENT = "仅显示最近的对话";
@@ -259,6 +268,7 @@ export function WorkConversation(props: WorkConversationProps) {
   const {
     identity, missing, canSend, refusal, detail, messages, events, history, historyError, loadingText, onRetry,
     phase, replying, draft, onDraft, staged, onStaged, inputHistory, onSend, onStop, notice, canStop, stopRefusal,
+    canSteer, onSteer, onSteerUnavailable,
   } = props;
   const ownerKey = identity.kind === "manager" ? `manager:${identity.sessionId ?? ""}` : `${identity.kind}:${identity.taskId}`;
   const position = useWorkConversationViewport(identity, history === "ready" || history === "empty" || messages.length > 0);
@@ -321,6 +331,11 @@ export function WorkConversation(props: WorkConversationProps) {
           replying={replying ?? false}
           canStop={canStop ?? false}
           stopRefusal={stopRefusal}
+          {...(identity.kind === "manager" ? {
+            canSteer,
+            onSteer: onSteer ? (text, rollback) => { onSteer(text, rollback); position.afterSend(); } : undefined,
+            onSteerUnavailable,
+          } : {})}
           onSend={text => { onSend(text); position.afterSend(); }}
           onStop={onStop ?? (() => {})}
           notice={notice}
