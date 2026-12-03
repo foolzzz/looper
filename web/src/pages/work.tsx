@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Maximize2, Minimize2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ManagerWorkConversation, PlannerWorkConversation, TaskWorkConversation } from "@/components/work-conversation";
 import { WorkAttention } from "@/components/work-attention";
@@ -24,6 +25,7 @@ import {
   workStatusLabel, workSelection, workStorage,
 } from "@/lib/work";
 import { isGateShown } from "@/lib/gates";
+import { useFullScreen } from "@/lib/full-screen";
 import { WorkConversationStateProvider, useWorkConversationStore, workConversationKey } from "@/lib/use-work-conversation-state";
 
 const LINK = "text-sm text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
@@ -54,19 +56,49 @@ function useMedia(query: string): boolean {
   return matches;
 }
 
+function WorkFullScreenButton({ full, onToggle }: { full: boolean; onToggle: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      // Keep textarea focus and active IME composition undisturbed when toggled with a pointer.
+      onMouseDown={(event) => event.preventDefault()}
+      aria-label={full ? "退出全屏" : "全屏显示对话"}
+      title={full ? "退出全屏" : "全屏显示对话"}
+      aria-pressed={full}
+      className="flex h-9 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground transition-colors pointer-coarse:h-11 pointer-coarse:min-w-11 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      {full ? (
+        <>
+          <Minimize2 className="h-4 w-4" aria-hidden="true" />
+          <span>退出全屏</span>
+        </>
+      ) : (
+        <Maximize2 className="h-4 w-4" aria-hidden="true" />
+      )}
+    </button>
+  );
+}
+
 /** Centre shows Manager, or the selected task. Task conversations on uses the task thread; off keeps the Planner. */
 export function WorkPage({
-  sub, onNavigate,
-}: { sub: string; onNavigate: (sub: string, replace?: boolean) => void }) {
-  return <WorkConversationStateProvider><WorkPageContent sub={sub} onNavigate={onNavigate} /></WorkConversationStateProvider>;
+  sub, onNavigate, onFullScreenChange,
+}: { sub: string; onNavigate: (sub: string, replace?: boolean) => void; onFullScreenChange?: (full: boolean) => void }) {
+  return (
+    <WorkConversationStateProvider>
+      <WorkPageContent sub={sub} onNavigate={onNavigate} onFullScreenChange={onFullScreenChange} />
+    </WorkConversationStateProvider>
+  );
 }
 
 function WorkPageContent({
   sub,
   onNavigate,
+  onFullScreenChange,
 }: {
   sub: string;
   onNavigate: (sub: string, replace?: boolean) => void;
+  onFullScreenChange?: (full: boolean) => void;
 }) {
   const conversations = useWorkConversationStore();
   const [detail, setDetail] = useState<{ id: string; task?: TaskDetail; error?: string; missing?: boolean }>({ id: "" });
@@ -85,6 +117,41 @@ function WorkPageContent({
   const [gateTarget, setGateTarget] = useState<{ taskId: string; step: string } | null>(null);
   const [gateError, setGateError] = useState("");
   const conversation = useRef<HTMLDivElement>(null);
+  const conversationColumn = useRef<HTMLDivElement>(null);
+  const [full, toggleFull] = useFullScreen(conversationColumn);
+  const isFull = full !== "off";
+  const preFullScroll = useRef<{ top: number; atBottom: boolean } | null>(null);
+  const prevFull = useRef(full);
+  const handleToggleFull = useCallback(() => {
+    if (!isFull) {
+      setPanel(false);
+      const scroller = conversationColumn.current?.querySelector<HTMLElement>('[aria-label="对话历史"]');
+      if (scroller) {
+        const scrollable = scroller.scrollHeight > scroller.clientHeight;
+        const atBottom = scrollable && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 24;
+        preFullScroll.current = { top: scroller.scrollTop, atBottom };
+      } else {
+        preFullScroll.current = null;
+      }
+    }
+    toggleFull();
+  }, [isFull, toggleFull]);
+  useEffect(() => {
+    onFullScreenChange?.(isFull);
+  }, [isFull, onFullScreenChange]);
+  useEffect(() => () => { onFullScreenChange?.(false); }, [onFullScreenChange]);
+  useLayoutEffect(() => {
+    if (prevFull.current !== "off" && full === "off") {
+      const saved = preFullScroll.current;
+      preFullScroll.current = null;
+      const scroller = conversationColumn.current?.querySelector<HTMLElement>('[aria-label="对话历史"]');
+      if (scroller && saved && !saved.atBottom) {
+        scroller.scrollTop = saved.top;
+        scroller.dispatchEvent(new Event("scroll"));
+      }
+    }
+    prevFull.current = full;
+  }, [full]);
   const panelRef = useRef<HTMLElement>(null);
   const panelOpener = useRef<HTMLButtonElement>(null);
   const restorePanelFocus = useRef(false);
@@ -284,7 +351,12 @@ function WorkPageContent({
 
   return (
     <div className="flex h-full min-h-0 w-full">
-      <div inert={panel && !wide} className={`h-full min-h-0 w-full flex-col border-border md:flex md:w-80 md:shrink-0 md:border-r ${pane === "list" ? "flex" : "hidden"}`}>
+      <div
+        data-work-list-pane=""
+        hidden={isFull || undefined}
+        inert={isFull || (panel && !wide) || undefined}
+        className={isFull ? "hidden" : `h-full min-h-0 w-full flex-col border-border md:flex md:w-80 md:shrink-0 md:border-r ${pane === "list" ? "flex" : "hidden"}`}
+      >
         <WorkList
           selection={selection}
           preferredProjectId={selected?.project_id ?? null}
@@ -295,20 +367,39 @@ function WorkPageContent({
         />
       </div>
       <div className={`h-full min-h-0 min-w-0 flex-1 flex-col xl:flex-row ${pane === "detail" ? "flex" : "hidden md:flex"} ${shortColumn ? "overflow-y-auto" : ""}`} data-work-scroll={shortColumn ? "" : undefined}>
-        <div inert={panel && !wide} className={shortColumn && selection.kind === "task" ? "flex h-auto min-h-full shrink-0 flex-col" : "flex h-full min-h-0 min-w-0 flex-1 flex-col"}>
-          <div className="shrink-0 border-b border-border p-3 md:hidden">
-            <Button type="button" variant="outline" onClick={() => setPane("list")}>返回列表</Button>
-          </div>
+        <div
+          ref={conversationColumn}
+          data-work-fullscreen={isFull ? full : undefined}
+          inert={!isFull && panel && !wide ? true : undefined}
+          className={full === "overlay"
+            ? "fixed inset-0 z-50 flex h-dvh min-h-0 w-screen flex-col bg-background"
+            : full === "api"
+              ? "flex h-full min-h-0 w-full flex-1 flex-col bg-background"
+              : shortColumn && selection.kind === "task"
+                ? "flex h-auto min-h-full shrink-0 flex-col"
+                : "flex h-full min-h-0 min-w-0 flex-1 flex-col"}
+        >
+          {!isFull && (
+            <div className="shrink-0 border-b border-border p-3 md:hidden">
+              <Button type="button" variant="outline" onClick={() => setPane("list")}>返回列表</Button>
+            </div>
+          )}
           {selection.kind === "manager" ? (
             <>
-              <header aria-label="当前任务" className="shrink-0 border-b border-border p-4">
+              <header aria-label="当前任务" className="flex shrink-0 items-center justify-between gap-2 border-b border-border p-4">
                 <h1 className="text-lg font-semibold">管家</h1>
+                <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
               </header>
               <ManagerWorkConversation />
             </>
           ) : !selected ? (
             <div className="min-h-0 flex-1 overflow-y-auto p-4">
               <header aria-label="当前任务" className="space-y-3">
+                {isFull && (
+                  <div className="flex justify-end">
+                    <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
+                  </div>
+                )}
                 {detail.id !== taskId || !detail.error ? <p role="status">正在加载任务…</p>
                   : detail.missing ? <PlannerWorkConversation taskId={taskId} missing />
                     : <div role="alert"><p>{detail.error}</p><Button variant="outline" onClick={() => setRetry(n => n + 1)}>重试</Button></div>}
@@ -317,11 +408,14 @@ function WorkPageContent({
           ) : (
             <>
               <header aria-label="当前任务" className="shrink-0 space-y-3 border-b border-border p-4">
-                <h1 className="text-lg font-semibold">{taskTitle(selected.title, selected.created_at, selected.task_id)}</h1>
+                <div className="flex min-w-0 items-start justify-between gap-2">
+                  <h1 className="min-w-0 flex-1 text-lg font-semibold">{taskTitle(selected.title, selected.created_at, selected.task_id)}</h1>
+                  <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
+                </div>
                 <TaskStatusMark status={selected.status} label={workStatusLabel(selected.status)} />
                 {selected.project_name && <p className="text-sm text-muted-foreground">{selected.project_name}</p>}
                 <a className={LINK} href={`#tasks/${encodeURIComponent(taskId)}`}>打开任务页面</a>
-                {!wide && <Button ref={panelOpener} variant="outline" aria-haspopup="dialog" aria-expanded={panel}
+                {!wide && !isFull && <Button ref={panelOpener} variant="outline" aria-haspopup="dialog" aria-expanded={panel}
                   onClick={() => setPanel(true)}>任务详情</Button>}
                 {gateError && <p role="alert" className="text-sm text-destructive">{gateError}</p>}
                 {detail.error && <p role="alert" className="text-sm text-destructive">任务刷新失败： {detail.error}</p>}
@@ -329,7 +423,7 @@ function WorkPageContent({
               {draftControls && <WorkControls key={taskId} task={selected} onRefresh={refreshDetail}
                 disabled={draftSaving} compact onResult={onControlResult} />}
               <div ref={conversation} data-work-detail="" data-layout={shortColumn ? "scroll" : "split"}
-                className={shortColumn ? "work-short-conversation block" : "flex min-h-0 min-w-0 flex-1 flex-col"}>
+                className={shortColumn && !isFull ? "work-short-conversation block" : "flex min-h-0 min-w-0 flex-1 flex-col"}>
                 {isUnstartedTask(selected.status) ? <WorkDraft key={taskId} task={selected} onRefresh={refreshDetail}
                   disabled={controlBusy} onBusy={setDraftSaving} />
                   : !conversationMode[taskId] ? <p role="status">正在检查对话可用性</p>
@@ -340,12 +434,18 @@ function WorkPageContent({
             </>
           )}
         </div>
-        {showAttention && <WorkAttention />}
+        {showAttention && (
+          <div hidden={isFull || undefined} inert={isFull || undefined} className={isFull ? "hidden" : "contents"}>
+            <WorkAttention />
+          </div>
+        )}
       </div>
       {selected && (wide || panel) && <aside ref={panelRef} aria-label="任务详情"
+        hidden={isFull || undefined}
+        inert={isFull || undefined}
         role={wide ? undefined : "dialog"} aria-modal={wide ? undefined : true}
         onKeyDown={event => {
-          if (wide) return;
+          if (wide || isFull) return;
           if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closePanel(); }
           if (event.key === "Tab") {
             const buttons = [...(panelRef.current?.querySelectorAll<HTMLElement>("button:not(:disabled), a[href], summary") ?? [])];
@@ -354,7 +454,7 @@ function WorkPageContent({
             else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
           }
         }}
-        className={wide ? "min-h-0 w-72 shrink-0 overflow-y-auto border-l border-border"
+        className={isFull ? "hidden" : wide ? "min-h-0 w-72 shrink-0 overflow-y-auto border-l border-border"
           : "fixed inset-0 z-50 overflow-y-auto bg-background"}>
         {!wide && <div className="border-b border-border p-3"><Button variant="outline" onClick={closePanel}>关闭任务详情</Button></div>}
         <WorkSteps task={selected} onOpenGate={step => openGate(step.step_key)} />
