@@ -4228,7 +4228,13 @@ The tools are Looper's MCP tools, the same on every runtime.
   The dashboard form (Settings, Knowledge vault) has a Backend choice: Local
   folder, or obs-srv server with URL, a password-type token field (shows only
   whether one is configured; typing a new one replaces it), token file and
-  vault.
+  vault. For obs-srv it also shows the last connection check: whether the
+  server was reachable, the token was accepted and the root exists, plus the
+  error text. Until a check has been stored those three are unknown. Test
+  connection reads the settings view again and shows the probe it carries; it
+  does not send or show the token.
+  The Manager's settings view shows `backend` and `obs_srv_url` for obs-srv
+  (no token, and no `path: null`) and is unchanged for a files vault.
 - **Who gets the tools.** A task's Planner, Workers and Reviewers, when the
   task's project has `vault` on and the setting holds. The default Manager gets
   `looper_vault_search` and `looper_vault_read`, never a write, when the
