@@ -93,11 +93,14 @@ async def _unsupported(conn: Any, schema: str) -> list[str]:
                  + (SELECT count(*) FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid
                      WHERE c.relnamespace = $1::text::regnamespace)
                  + (SELECT count(*) FROM pg_statistic_ext WHERE stxnamespace = $1::text::regnamespace)""",
-        "column storage, compression, options or non-default collation": """
-            SELECT count(*) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
-              JOIN pg_type t ON t.oid = a.atttypid WHERE c.relnamespace = $1::text::regnamespace AND c.relkind = 'r'
+        "column storage, compression, options or access list": """
+            SELECT string_agg(c.relname || '.' || a.attname || ' storage=' || a.attstorage::text || '/' || t.typstorage::text
+                              || ' compression=' || a.attcompression::text || ' options=' || coalesce(a.attoptions::text, '')
+                              || ' acl=' || coalesce(a.attacl::text, ''), '; ')
+            FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_type t ON t.oid = a.atttypid
+            WHERE c.relnamespace = $1::text::regnamespace AND c.relkind = 'r'
               AND a.attnum > 0 AND NOT a.attisdropped AND (a.attstorage <> t.typstorage
-                   OR a.attcompression <> '' OR a.attoptions IS NOT NULL OR a.attacl IS NOT NULL)""",
+                   OR a.attcompression::text <> '' OR a.attoptions IS NOT NULL OR a.attacl IS NOT NULL)""",
         "function that is not a plain function": """
             SELECT count(*) FROM pg_proc WHERE pronamespace = $1::text::regnamespace AND (prokind <> 'f' OR proacl IS NOT NULL)""",
         "constraint kind": """
@@ -111,8 +114,9 @@ async def _unsupported(conn: Any, schema: str) -> list[str]:
               WHERE c.relnamespace = $1::text::regnamespace AND NOT t.tgisinternal AND t.tgenabled <> 'O'""",
     }
     for what, query in checks.items():
-        if await conn.fetchval(query, schema):
-            reasons.append(what)
+        found = await conn.fetchval(query, schema)
+        if found:
+            reasons.append(what if found is True or isinstance(found, int) else f"{what}: {found}"[:400])
     return reasons
 
 
