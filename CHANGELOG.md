@@ -18,6 +18,10 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+### Changed
+
+- **Failure typing records by default.** With no `engine.failure_typing` row, failed runs are classified and stored (`record`). An explicit `off` still writes a record's close exactly as before. `act` stays off until set. An unknown stored value, or a read that fails, still counts as `off`.
+
 ## [2.15.52] - 2026-12-01
 
 A frontend-only patch release on top of v2.15.51, cut from the `v2.15.51` tag with the three work-page pull requests below. The release body is [docs/releases/v2.15.52.md](docs/releases/v2.15.52.md). No backend, API, database or dependency change; a v2.15.51 backend serves it.

@@ -16,7 +16,7 @@ export interface FailureHold {
 }
 export interface FailureHistory { items: StepFailure[]; next_after_id: number | null }
 export interface HoldRelease { task_id: string; step_id: string; failure_id: number; action: "retry" | "planner" | "stop" }
-export interface EngineSettings { failure_typing: { value: FailureMode; source: "setting" | "built-in"; built_in: "off" } }
+export interface EngineSettings { failure_typing: { value: FailureMode; source: "setting" | "built-in"; built_in: "record" } }
 export function isConfirmation(value: unknown): value is V1PendingConfirmation {
   return typeof value === "object" && value !== null && "confirmation_id" in value;
 }
