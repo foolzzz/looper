@@ -824,6 +824,44 @@ describe("work conversation", () => {
     expect(container.textContent).toContain("shipped");
     expect(posts.find((post) => post.url.endsWith("/messages"))?.body).toEqual({ session_id: "planner-t1" });
   });
+
+  it("keeps Planner and task conversations free of steer hints, buttons, and Ctrl/Cmd+Enter handling", async () => {
+    await show(<TaskPane taskId="t1" />);
+    await say("turn 1");
+    expect(input().placeholder).toBe("正在回复… 按 Enter 加入队列");
+    expect([...container.querySelectorAll("button")].find((b) => b.textContent === "立即并入")).toBeUndefined();
+    type("draft");
+    const ev = new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true });
+    act(() => { input().dispatchEvent(ev); });
+    await flush();
+    expect(ev.defaultPrevented).toBe(false);
+    expect(api.sendChat).toHaveBeenCalledTimes(1);
+    expect(input().value).toBe("draft");
+
+    const onSteer = vi.fn();
+    await remount(
+      <WorkConversation
+        identity={{ kind: "task", taskId: "t1" }}
+        canSend
+        messages={[]}
+        history="empty"
+        replying
+        canSteer
+        onSteer={onSteer}
+        draft="task draft"
+        onDraft={() => {}}
+        staged={[]}
+        onStaged={() => {}}
+        onSend={() => {}}
+      />,
+    );
+    expect(input().placeholder).toBe("正在回复… 按 Enter 加入队列");
+    expect([...container.querySelectorAll("button")].find((b) => b.textContent === "立即并入")).toBeUndefined();
+    const taskEv = new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true });
+    act(() => { input().dispatchEvent(taskEv); });
+    expect(taskEv.defaultPrevented).toBe(false);
+    expect(onSteer).not.toHaveBeenCalled();
+  });
 });
 
 function json(result: unknown): Response {

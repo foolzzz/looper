@@ -19,6 +19,9 @@ from ..db import provider_limits as db_limits, profile_registry, system_settings
 
 logger = logging.getLogger(__name__)
 KEY = "engine.limit_signals.enabled"
+# Claude Code subscription and Codex login runtimes emit quota events. Other
+# account types do not, so a missing window is not a failed observation.
+SIGNAL_VENDORS = frozenset({"claude-subscription", "codex-login"})
 CODEX_EVENT = "provider_limit_signal"
 _STATUS = {"allowed": "allowed", "allowed_warning": "warning", "rejected": "rejected"}
 _NAME = re.compile(r"[a-z0-9_]{1,40}\Z")
@@ -31,8 +34,9 @@ def _warn(kind: str, message: str) -> None:
     logger.warning("%s (count=%d)", message, _warning_counts[kind])
 
 
-async def enabled() -> bool:
-    return (await system_settings.get_settings([KEY])).get(KEY) == "true"
+async def enabled(*, pool=None) -> bool:
+    """True only when the stored value is the string ``true``. A missing row stays off."""
+    return (await system_settings.get_settings([KEY], pool=pool)).get(KEY) == "true"
 
 
 async def settings_view() -> dict[str, bool]:
