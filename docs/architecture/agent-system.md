@@ -8789,6 +8789,16 @@ the list) and `/todo 撤销` (the newest batch); a group, another sender and an 
 With nothing acknowledged the `/todo` and morning-brief text is unchanged; with acknowledgements one line is added
 at the end (「另有 N 项已确认（在 Needs you 页或用 /todo 撤销 可撤回）」).
 
+The Needs you page calls the same operations. An acknowledgeable item has 「知道了」 (a single delivery says 「已核对」).
+A section has 「全部知道了（N）」, which lists the titles on the page and sends `filter` `{kinds: [that kind]}` with
+`expect_count` equal to the pending count; a conflict says the count changed and reads the summary again. A collapsed
+「已确认（N）」 lists acknowledged items, each with 「撤销」 (`attention.undo` of that key). Intents also offer 「建任务」
+(`intents.build`), 「拒绝」 (`intents.reject`) and 「全部拒绝（N）」 (`attention.intents_reject`). A ledger item offers
+「完成」 (`ledger.action` close). A failing schedule offers 「停用」 (`schedule_admin.update` with `enabled` false).
+Gates, confirmations, spend holds and failure holds keep only the action they already had. The three labels are not
+interchangeable: 「知道了」 stops the reminder and leaves the item unchanged, 「拒绝」 rejects the intent, and 「完成」
+closes the ledger item.
+
 An acknowledged schedule's failure messages and alerts go to the dashboard only while the acknowledgement is
 less than 24 hours old and the alert kind is one it already named; a new kind of alert, an undone acknowledgement and
 a lapsed one send as before. Housekeeping notes items their source no longer lists (`missing_since`, cleared if they
