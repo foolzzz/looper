@@ -16,7 +16,7 @@ from ...chat_scopes import LaunchMode
 from ...llmrec import LlmrecRoute, no_proxy
 from .. import (
     ApiProtocol, AuthKind, Capability, CostSource, Launcher, Probe, PromptBlock, ProviderBinding,
-    RunCost, RuntimeAdapter, RuntimeUnsupported, anthropic_root, runtime_prompt_text,
+    ResultShape, RunCost, RuntimeAdapter, RuntimeUnsupported, anthropic_root, runtime_prompt_text,
 )
 
 if TYPE_CHECKING:
@@ -78,7 +78,7 @@ class ApiRuntime(RuntimeAdapter):
     capabilities = frozenset({Capability.RESIDENT_SESSION, Capability.RESUME})
     protocols = frozenset({ApiProtocol.OPENAI_RESPONSES, ApiProtocol.ANTHROPIC_MESSAGES})
     auth_kinds = frozenset({AuthKind.API_KEY})
-    roles = frozenset({"manager"})
+    result_shapes = frozenset({ResultShape.MANAGER_TURNS})
     in_process = True
     launch_modes = frozenset({LaunchMode.PLATFORM_TOOLS, LaunchMode.FULL})
     isolation_id = "api-v1"

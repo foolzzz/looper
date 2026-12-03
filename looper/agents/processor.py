@@ -295,7 +295,7 @@ async def _role(role: AgentType = AgentType.PROCESSOR) -> _Role:
 def _problem(settings: AgentSettings, role: AgentType = AgentType.PROCESSOR) -> str | None:
     """Why ``settings`` cannot run the processor (or ``role``): the layers could not be read (a run never falls back
     to the built-in profile then), the profile cannot run the role, or its runtime's adapter has no tool-less mode."""
-    from .runtimes import ADAPTERS, Capability, can_replace_for
+    from .runtimes import ADAPTERS, Capability, can_replace_for, served_roles, serves_role
 
     if settings.error:
         return settings.error
@@ -305,9 +305,9 @@ def _problem(settings: AgentSettings, role: AgentType = AgentType.PROCESSOR) -> 
     if adapter is None or Capability.NO_TOOLS not in adapter.capabilities:
         return (f"Agent Profile {settings.profile.name!r} cannot run {_named(role)}: its runtime "
                 f"{settings.profile.runtime.type!r} has no mode without tools")
-    if adapter.roles is not None and role.value not in adapter.roles:
+    if not serves_role(adapter, role.value):
         return (f"Agent Profile {settings.profile.name!r} cannot run {_named(role)}: its runtime "
-                f"{settings.profile.runtime.type!r} runs only the {', '.join(sorted(adapter.roles))}")
+                f"{settings.profile.runtime.type!r} runs only the {', '.join(sorted(served_roles(adapter)))}")
     if not can_replace_for(adapter, _launch(settings, role)):
         return (f"Agent Profile {settings.profile.name!r} cannot run {_named(role)}: its runtime "
                 f"{settings.profile.runtime.type!r} cannot replace its system prompt")

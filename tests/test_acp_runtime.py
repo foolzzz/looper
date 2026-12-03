@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from looper.agents import runtimes
 from looper.agents.runtimes import ADAPTERS, AuthKind, Capability, CostSource, RuntimeUnsupported, VendorType
 from looper.agents.runtimes.acp import AcpRuntime, record_command
 from looper.agents.runtimes.acp_channel import AcpChannel
@@ -16,7 +17,7 @@ from looper.agents.run_usage import Usage
 
 def test_reviewer_is_the_only_role_and_run_the_only_capability():
     runtime = ADAPTERS["acp"]
-    assert runtime.roles == {"reviewer"}
+    assert runtimes.served_roles(runtime) == ("reviewer",)
     assert runtime.capabilities == {Capability.RUN}
     assert runtime.default_executable == ""
     assert runtime.auth_kinds == {AuthKind.OAUTH}
