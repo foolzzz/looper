@@ -928,6 +928,8 @@ def test_the_vault_client_directory_is_denied_for_reading_in_both_spellings(tmp_
     assert real(xdg / "obs-cli") in _denied_reads(moved) and real(home / ".config/obs-cli") in _denied_reads(moved)
     # A file inside it (the key) is under a denied directory, and the settings carry both Read rules.
     assert f"Read(/{real(home / '.config/obs-cli')}/**)" in plain.deny_rules
+    # Cursor's XDG form too.
+    assert real(xdg / "cursor") in _denied_reads(moved) and real(home / ".config/cursor") in _denied_reads(plain)
     # Not the whole configuration directory.
     assert real(home / ".config") not in _denied_reads(plain)
 
@@ -960,6 +962,10 @@ def test_the_vault_address_joins_the_denied_domains_and_nothing_changes_without_
     assert set(without.denied_domains) < set(with_vault.denied_domains)
     assert {f"{name}:8080" for name in sandbox.SERVICE_HOST_SPELLINGS} <= set(with_vault.denied_domains)
     assert set(with_vault.settings()["sandbox"]["network"]["deniedDomains"]) == set(with_vault.denied_domains)
+    # The admin address is read back the same way from the settings the sandbox is given.
+    with_admin = _box(tmp_path, vault_url="http://127.0.0.1:8080", vault_admin_url="http://127.0.0.1:19090")
+    read_back = set(with_admin.settings()["sandbox"]["network"]["deniedDomains"])
+    assert {f"{name}:19090" for name in sandbox.SERVICE_HOST_SPELLINGS} <= read_back
 
 
 def _stored(monkeypatch, value) -> None:

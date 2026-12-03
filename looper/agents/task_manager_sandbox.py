@@ -56,8 +56,9 @@ DIRECT_DROPPED_ENV = (*FORBIDDEN_ENV, *(name.lower() for name in FORBIDDEN_ENV),
 
 # F10: subdirectories of ~/.config (or $XDG_CONFIG_HOME) that hold credentials. Not the whole directory: git reads
 # ~/.config/git/config and other tools keep their settings there.
-# ``obs-cli`` holds the knowledge-vault client's keys (Looper's own and other agents', an admin key among them).
-CONFIG_CREDENTIAL_DIRS = ("gh", "hub", "gcloud", "glab-cli", "op", "Bitwarden CLI", "obs-cli")
+# ``obs-cli`` holds the knowledge-vault client's keys (Looper's own and other agents', an admin key among them);
+# ``cursor`` is the XDG form of Cursor's configuration directory (MCP server definitions with inline keys).
+CONFIG_CREDENTIAL_DIRS = ("gh", "hub", "gcloud", "glab-cli", "op", "Bitwarden CLI", "obs-cli", "cursor")
 # Credential files under ~/.config (git keeps its credential store beside its configuration).
 CONFIG_CREDENTIAL_FILES = ("git/credentials",)
 # Plain files in HOME that hold credentials.
@@ -293,8 +294,8 @@ def read_deny_entries(environment: Mapping[str, str], runtime_root: Path,
         home / ".config" / "looper",  # the default client directory, also when XDG_CONFIG_HOME moves it elsewhere
         home / ".config" / "obs-cli",  # likewise the vault client's default directory (its keys)
         # The container engine's control sockets (a connection gives every container and volume; obs-srv may run in
-        # one). Unix-socket connections are already refused (``allowUnixSockets`` is pinned empty); denying the paths,
-        # real paths included, keeps that true if a runtime lets a connect through on a readable path.
+        # one). What refuses a connection is ``allowUnixSockets`` pinned empty; the read denial of these paths is
+        # listed with the other control paths and is not relied on as a second defence.
         home / ".docker" / "run" / "docker.sock", *map(Path, SYSTEM_CONTAINER_SOCKETS),
         home / ".looper",  # the default runtime root, when the active one is elsewhere
         runtime_root,  # Looper's ops file, tokens, generated MCP configs and launch settings
