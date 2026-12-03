@@ -403,6 +403,27 @@ def test_shards_upload_total_test_durations_even_on_failure() -> None:
     assert int(upload["with"]["retention-days"]) <= 7
 
 
+def test_shard_hang_names_itself_and_is_interrupted_before_the_job_limit() -> None:
+    job = _workflow()["jobs"]["agent-system"]
+    steps = job["steps"]
+    run = next(step for step in steps if step.get("name") == "Run the tests")["run"]
+    # Stack dump of a test stuck for minutes, and SIGINT so pytest prints the tests in flight.
+    assert "-o faulthandler_timeout=240" in run
+    assert "timeout --signal=INT --kill-after=60s" in run
+    assert "TEST_INTERRUPT_AT" in run
+    # The interrupt deadline is derived from the job limit, not a second hard-coded number.
+    record = next(step for step in steps if step.get("name") == "Record the job deadline")
+    assert steps.index(record) < steps.index(next(s for s in steps if s.get("name") == "Run the tests"))
+    limit = int(record["env"]["JOB_LIMIT_MINUTES"])
+    margin = int(record["env"]["INTERRUPT_MARGIN_MINUTES"])
+    assert limit == job["timeout-minutes"]
+    assert 0 < margin < limit
+    assert "TEST_INTERRUPT_AT" in record["run"]
+    # A hang must stay red: nothing swallows the exit status.
+    assert "|| true" not in run and "continue-on-error" not in next(
+        step for step in steps if step.get("name") == "Run the tests")
+
+
 def test_workflows_verify_staged_dashboard_before_pytest() -> None:
     verify = "name: Verify the staged dashboard exists\n"
     workflow = (ROOT / ".github/workflows/python-tests.yml").read_text(encoding="utf-8")

@@ -83,6 +83,13 @@ jobs:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       LOOPER_TEST_SHARD: ${{ matrix.shard }}/8
     steps:
+      - name: Record the job deadline
+        # Setup time counts against the job limit, so the test step is interrupted relative to the job start.
+        env:
+          JOB_LIMIT_MINUTES: 30
+          INTERRUPT_MARGIN_MINUTES: 4
+        run: echo "TEST_INTERRUPT_AT=$(( $(date +%s) + (JOB_LIMIT_MINUTES - INTERRUPT_MARGIN_MINUTES) * 60 ))" >> "$GITHUB_ENV"
+
       - name: Increase PostgreSQL lock capacity
         if: needs.changes.outputs.docs_only != 'true'
         run: |
@@ -152,7 +159,12 @@ jobs:
       - name: Run the tests
         if: needs.changes.outputs.docs_only != 'true'
         # Let idle workers take queued slow cases instead of leaving one worker with a long tail.
-        run: uv run --extra test python -m pytest -q -n auto --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -m "not installed and not provenance"
+        # A test running longer than 240 s dumps every thread's stack (no kill). Near the job limit pytest gets SIGINT
+        # so it prints the tests in flight, the durations table and the JUnit file; the step still fails (exit 124 or 130).
+        run: |
+          remaining=$(( TEST_INTERRUPT_AT - $(date +%s) ))
+          if (( remaining < 60 )); then remaining=60; fi
+          timeout --signal=INT --kill-after=60s "${remaining}s" uv run --extra test python -m pytest -q -n auto --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -o faulthandler_timeout=240 -m "not installed and not provenance"
 
       - name: Upload shard durations
         if: always() && needs.changes.outputs.docs_only != 'true'
