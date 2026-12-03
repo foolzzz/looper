@@ -209,6 +209,39 @@ def mcp_servers(library: AgentLibrary) -> tuple[dict[str, dict[str, Any]], list[
     return translated, skipped
 
 
+# Where Cursor Agent reads the operator's own MCP servers (relative to HOME, which a run keeps). Verified against
+# Cursor CLI 2026.10.22 (``agent mcp list`` with a throwaway HOME): a server in this file loads although
+# CURSOR_CONFIG_DIR and CURSOR_DATA_DIR are the run's own, a server in HOME's ``.claude.json`` or ``.mcp.json`` does
+# not, and the CLI has no flag or variable that leaves the file out for one run (``mcp disable`` writes a list into
+# the config directory, which every run replaces).
+USER_MCP_FILE = ".cursor/mcp.json"
+
+
+def user_mcp_servers(home: str | Path) -> tuple[str, ...]:
+    """The names of the MCP servers the operator configured for Cursor Agent in ``home``. A missing or unreadable
+    file, or one that is not a JSON object with an ``mcpServers`` object, configures none (Cursor loads none from it
+    either)."""
+    try:
+        raw = json.loads((Path(home) / USER_MCP_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    servers = raw.get("mcpServers") if isinstance(raw, dict) else None
+    return tuple(sorted(servers)) if isinstance(servers, dict) else ()
+
+
+def refuse_user_mcp(env: Mapping[str, str]) -> None:
+    """Cursor Agent keeps the operator's HOME, so its runs load the MCP servers of the operator's own configuration:
+    a server the operator set up for their own use (the knowledge vault's among them) would be in an agent's tools,
+    with the operator's key, outside Looper's tools and records. Without a way to turn them off for a run, a launch
+    refuses while that file configures any server."""
+    names = user_mcp_servers(env.get("HOME") or Path.home())
+    if names:
+        raise RuntimeUnsupported(
+            f"Cursor Agent runs load the MCP servers of the operator's own Cursor configuration ({USER_MCP_FILE}: "
+            f"{', '.join(names)}) and cannot leave them out: remove them from that file or use a project's own "
+            ".cursor/mcp.json for them, or run this agent with another runtime")
+
+
 def runtime_notes(servers: list[str]) -> str:
     lines = [
         "# Runtime notes (Cursor Agent)",
@@ -336,6 +369,7 @@ class CursorAgentRuntime(RuntimeAdapter):
 
     def _command(self, executable: str, prompt_file: Path, launch: Launch, *, private_run: bool = False) -> list[str]:
         args = self.launch_args(launch)  # Refuse an unusable provider before writing anything.
+        refuse_user_mcp(self.environment(launch))
         servers, _ = mcp_servers(launch.library)
         files = {
             ".cursor-plugin/plugin.json": json.dumps({"name": "looper", "version": "1",
@@ -406,7 +440,7 @@ class CursorAgentRuntime(RuntimeAdapter):
         return [
             PromptBlock("Default prompt", "runtime", None, "Cursor's default prompt (not shown)"),
             PromptBlock("Operator configuration", "runtime", None,
-                        "the operator's own Cursor and Claude Code rules, skills, hooks and MCP servers (not shown)"),
+                        "the operator's own Cursor and Claude Code rules, skills and hooks (not shown)"),
             PromptBlock("Looper instructions", "looper",
                         instructions_block(runtime_prompt_text(launch, looper_prompt, runtime_notes(list(servers)))),
                         "stdin (before the turn prompt)"),
