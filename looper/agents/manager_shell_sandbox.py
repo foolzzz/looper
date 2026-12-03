@@ -22,7 +22,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from . import chat_settings, server_address, task_manager_project_instructions, task_manager_readback, task_manager_sandbox
+from . import chat_settings, server_address, vault, task_manager_project_instructions, task_manager_readback, task_manager_sandbox
 from .agent_settings import Launch
 from .claude_cli import ResidentClaude, TurnGuard, mcp_rule
 from .runtimes import CLAUDE_CODE, library_mcp_servers
@@ -170,12 +170,12 @@ def unsupported(launch: Launch) -> str | None:
 
 
 def _build(launch: Launch, runtime_root: Path, work_dir: Path,
-           config_file: Path | None) -> task_manager_sandbox.ShellSandbox:
+           config_file: Path | None, vault_url: str | None = None) -> task_manager_sandbox.ShellSandbox:
     return task_manager_sandbox.shell_sandbox(
         work_dir, environments=(launch.runtime.environment(launch), dict(os.environ)), runtime_root=runtime_root,
         config_file=config_file, service=server_address.read(runtime_root),
         allowed_domains=chat_settings.manager_shell_sandbox_domains(),
-        mcp_rules=[mcp_rule(name) for name in library_mcp_servers(launch.library)])
+        mcp_rules=[mcp_rule(name) for name in library_mcp_servers(launch.library)], vault_url=vault_url)
 
 
 async def attach(launch: Launch, *, runtime_root: Path, work_dir: Path, config_file: Path | None) -> Launch:
@@ -186,8 +186,12 @@ async def attach(launch: Launch, *, runtime_root: Path, work_dir: Path, config_f
         logger.error("the Manager's shell sandbox needs an isolated work directory (%s); this turn is not run",
                      problem[0].value)
         raise SandboxRefused(RefusalReason.WORK_DIR_NOT_ISOLATED, f"{problem[1]}（{problem[0].value}）")
+    # The obs-srv address of the knowledge vault (when that is its backend) is denied like Looper's own port; a vault
+    # setting that does not load is read as "none" here: the vault's own tools report that problem.
+    config, _ = await vault.load_any()
+    vault_url = config.obs_url if config is not None and config.backend == vault.OBS_SRV else None
     try:
-        box = await asyncio.to_thread(_build, launch, runtime_root, work_dir, config_file)
+        box = await asyncio.to_thread(_build, launch, runtime_root, work_dir, config_file, vault_url)
     except (OSError, ValueError) as exc:
         logger.error("the Manager's shell sandbox cannot be built; this turn is not run: %s", exc)
         raise SandboxRefused(RefusalReason.LAUNCH_NOT_BUILT, "启动配置生成失败（读不到服务地址或路径）") from None

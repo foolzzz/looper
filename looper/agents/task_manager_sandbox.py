@@ -26,6 +26,7 @@ the settings reference that could widen the boundary). Verified against Claude C
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import sys
 from collections.abc import Iterable, Mapping, Sequence
@@ -33,6 +34,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 # F9: the one place the built-in allowlist lives. Everything else Claude Code ships is out: Read, Grep, Glob, Write,
 # Edit, NotebookEdit, WebFetch, WebSearch, Monitor, SendMessage, EnterWorktree, LSP, the Cron tools, TodoWrite,
@@ -54,7 +56,8 @@ DIRECT_DROPPED_ENV = (*FORBIDDEN_ENV, *(name.lower() for name in FORBIDDEN_ENV),
 
 # F10: subdirectories of ~/.config (or $XDG_CONFIG_HOME) that hold credentials. Not the whole directory: git reads
 # ~/.config/git/config and other tools keep their settings there.
-CONFIG_CREDENTIAL_DIRS = ("gh", "hub", "gcloud", "glab-cli", "op", "Bitwarden CLI")
+# ``obs-cli`` holds the knowledge-vault client's keys (Looper's own and other agents', an admin key among them).
+CONFIG_CREDENTIAL_DIRS = ("gh", "hub", "gcloud", "glab-cli", "op", "Bitwarden CLI", "obs-cli")
 # Credential files under ~/.config (git keeps its credential store beside its configuration).
 CONFIG_CREDENTIAL_FILES = ("git/credentials",)
 # Plain files in HOME that hold credentials.
@@ -278,6 +281,7 @@ def read_deny_entries(environment: Mapping[str, str], runtime_root: Path,
     looper = (
         *clients,
         home / ".config" / "looper",  # the default client directory, also when XDG_CONFIG_HOME moves it elsewhere
+        home / ".config" / "obs-cli",  # likewise the vault client's default directory (its keys)
         home / ".looper",  # the default runtime root, when the active one is elsewhere
         runtime_root,  # Looper's ops file, tokens, generated MCP configs and launch settings
         *([config_file] if config_file is not None else []),  # the ops file, when it lives elsewhere
@@ -385,6 +389,30 @@ def service_denied_domains(host: str, port: int) -> tuple[str, ...]:
     elif host:
         hosts.append(host)
     return tuple(f"{name}:{port}" for name in dict.fromkeys(hosts))
+
+
+def vault_denied_domains(url: str | None) -> tuple[str, ...]:
+    """The denied spellings of the obs-srv address a knowledge vault is configured with (none when it has none).
+    Vault access goes through Looper's own tools outside the sandbox, so a sandboxed command needs no path to it. A
+    local server is denied under every spelling of this machine; a remote one under its own host. The port is the
+    URL's, or the scheme's default."""
+    if not url:
+        return ()
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+    except ValueError:
+        return ()
+    if not host or port is None:
+        return ()
+    try:
+        address = ipaddress.ip_address(host.split("%")[0])
+        local = address.is_loopback or address.is_unspecified
+    except ValueError:
+        local = host.lower() == "localhost"
+    if local:
+        return service_denied_domains("127.0.0.1", port)
+    return (f"[{host}]:{port}" if ":" in host else f"{host}:{port}",)
 
 
 def client_deny_paths(environments: Sequence[Mapping[str, str]], work_dir: Path) -> tuple[str, ...]:
@@ -515,11 +543,12 @@ def installation_paths() -> tuple[str, ...]:
 def shell_sandbox(work_dir: Path, *, environments: Sequence[Mapping[str, str]], runtime_root: Path,
                   config_file: Path | None, service: tuple[str, int], allowed_domains: Sequence[str],
                   mcp_rules: Sequence[str], installation: Sequence[str] | None = None,
-                  checkout: str | None = None) -> ShellSandbox:
+                  checkout: str | None = None, vault_url: str | None = None) -> ShellSandbox:
     """The sandbox of a Manager launch in ``work_dir``. ``environments``: the CLI's first, then any other whose home
     or client file must be protected too (the server's). ``service``: the address Looper's server published.
     ``installation`` (default: the running interpreter's environment and Looper package) and ``checkout`` (the
-    directory above the package) are what the service loads on its next start.
+    directory above the package) are what the service loads on its next start. ``vault_url``: the obs-srv address of
+    the knowledge vault, when that is its backend (denied like the service port).
     Blocking (resolves paths)."""
     real = os.path.realpath(work_dir)
     read_deny = tuple(dict.fromkeys((
@@ -567,5 +596,5 @@ def shell_sandbox(work_dir: Path, *, environments: Sequence[Mapping[str, str]], 
         *(f"{tool}({pattern})" for pattern in edit_patterns for tool in ("Edit", "Write")))))
     return ShellSandbox(
         work_dir=real, read_deny=read_deny, write_deny=write_deny,
-        allowed_domains=tuple(allowed_domains), denied_domains=service_denied_domains(*service),
+        allowed_domains=tuple(allowed_domains), denied_domains=tuple(dict.fromkeys((*service_denied_domains(*service), *vault_denied_domains(vault_url)))),
         allow_rules=tuple(dict.fromkeys((*SHELL_ALLOWED_TOOLS, *sorted(mcp_rules)))), deny_rules=deny_rules)

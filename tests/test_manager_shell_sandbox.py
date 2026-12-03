@@ -15,7 +15,7 @@ import pytest
 
 from fake_claude import fake_claude
 from looper import loopercli
-from looper.agents import (chat_settings, claude_cli, manager_shell_sandbox, server_address,
+from looper.agents import (chat_settings, claude_cli, manager_shell_sandbox, server_address, vault,
                            task_manager_readback as rb, task_manager_sandbox as sandbox)
 from looper.agents.agent_settings import AgentSettings, AgentType, Launch
 from looper.agents.bus import MessageBus
@@ -23,6 +23,7 @@ from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType
 from looper.agents.profile_registry import builtin_resolved_profile
 from looper.agents.runtimes import CLAUDE_CODE
 from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
+from looper.agents.vault import VaultConfig
 from tests.manager_shell_sandbox_support import bodies
 from tests.test_manager_reply import WEB, _ask, _result, _tool_use
 
@@ -374,6 +375,10 @@ def test_every_refusal_carries_its_own_typed_reason(tmp_path, monkeypatch):
         return asyncio.run(manager_shell_sandbox.attach(
             launch, runtime_root=tmp_path / "runtime", work_dir=tmp_path / "work", config_file=None))
 
+    async def no_vault():
+        return None, None
+
+    monkeypatch.setattr(vault, "load_any", no_vault)
     monkeypatch.setattr(sandbox, "SUPPORTED_PLATFORM", "no-such-platform")
     with pytest.raises(manager_shell_sandbox.SandboxRefused) as unavailable:
         attach()
@@ -906,3 +911,79 @@ def test_nothing_else_in_the_isolated_work_directory_is_denied(tmp_path):
     git = {entry for entry in inside if entry.startswith(f"{real}/.git/")}
     assert inside - allowed - git == set(), inside - allowed - git
     assert f"{real}/README.md" not in write_deny and real not in write_deny
+
+
+# --- the knowledge-vault client's credentials and the vault server's address ---
+
+
+def _denied_reads(box: sandbox.ShellSandbox) -> set[str]:
+    return set(box.read_deny)
+
+
+def test_the_vault_client_directory_is_denied_for_reading_in_both_spellings(tmp_path):
+    home, xdg = tmp_path / "home", tmp_path / "xdg"
+    real = os.path.realpath
+    plain = _box(tmp_path)
+    assert real(home / ".config/obs-cli") in _denied_reads(plain)
+    moved = _box(tmp_path, environments=({"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)},))
+    assert real(xdg / "obs-cli") in _denied_reads(moved) and real(home / ".config/obs-cli") in _denied_reads(moved)
+    # A file inside it (the key) is under a denied directory, and the settings carry both Read rules.
+    assert f"Read(/{real(home / '.config/obs-cli')}/**)" in plain.deny_rules
+    # Not the whole configuration directory.
+    assert real(home / ".config") not in _denied_reads(plain)
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("http://127.0.0.1:8080", {f"{name}:8080" for name in sandbox.SERVICE_HOST_SPELLINGS}),
+    ("http://localhost:9191/base", {f"{name}:9191" for name in sandbox.SERVICE_HOST_SPELLINGS}),
+    ("http://[::1]:8080", {f"{name}:8080" for name in sandbox.SERVICE_HOST_SPELLINGS}),
+    ("http://0.0.0.0:8080", {f"{name}:8080" for name in sandbox.SERVICE_HOST_SPELLINGS}),
+    ("http://localhost", {f"{name}:80" for name in sandbox.SERVICE_HOST_SPELLINGS}),
+    ("https://vault.example.com", {"vault.example.com:443"}),
+    ("http://192.0.2.7:7000", {"192.0.2.7:7000"}),
+    ("http://[2001:db8::1]:7000", {"[2001:db8::1]:7000"}),
+])
+def test_the_vault_servers_address_is_denied_under_every_spelling(url, expected):
+    assert set(sandbox.vault_denied_domains(url)) == expected
+
+
+@pytest.mark.parametrize("url", [None, "", "not a url", "http://", "http://127.0.0.1:notaport", "ftp://host"])
+def test_no_or_unusable_vault_address_denies_nothing(url):
+    assert sandbox.vault_denied_domains(url) == ()
+
+
+def test_the_vault_address_joins_the_denied_domains_and_nothing_changes_without_one(tmp_path):
+    without = _box(tmp_path)
+    assert without.denied_domains == sandbox.service_denied_domains("127.0.0.1", PORT)
+    # Unset or other than obs-srv: another local service on the conventional port stays reachable.
+    assert not any(entry.endswith(":8080") for entry in without.denied_domains)
+    with_vault = _box(tmp_path, vault_url="http://127.0.0.1:8080")
+    assert set(without.denied_domains) < set(with_vault.denied_domains)
+    assert {f"{name}:8080" for name in sandbox.SERVICE_HOST_SPELLINGS} <= set(with_vault.denied_domains)
+    assert set(with_vault.settings()["sandbox"]["network"]["deniedDomains"]) == set(with_vault.denied_domains)
+
+
+@pytest.mark.parametrize("config, denied", [
+    (VaultConfig(path=None, writable=(), rules_file=None, backend=vault.OBS_SRV, obs_url="http://127.0.0.1:18080",
+                 token_file=Path("/synthetic/token")), True),
+    (VaultConfig(path=Path("/synthetic/vault"), writable=(), rules_file=None), False),
+    (None, False),
+])
+def test_attach_denies_the_configured_vault_server_only_for_the_obs_srv_backend(tmp_path, monkeypatch, config, denied):
+    work, runtime = tmp_path / "work", tmp_path / "runtime"
+    work.mkdir(), runtime.mkdir()
+    seen: list = []
+
+    async def loaded():
+        return config, None
+
+    def build(launch, runtime_root, work_dir, config_file, vault_url=None):
+        seen.append(vault_url)
+        return _box(tmp_path, vault_url=vault_url)
+
+    monkeypatch.setattr(vault, "load_any", loaded)
+    monkeypatch.setattr(manager_shell_sandbox, "_build", build)
+    box = asyncio.run(manager_shell_sandbox.attach(_launch(), runtime_root=runtime, work_dir=work, config_file=None)
+                      ).shell_sandbox
+    assert seen == ["http://127.0.0.1:18080" if denied else None]
+    assert ("127.0.0.1:18080" in box.denied_domains) is denied
