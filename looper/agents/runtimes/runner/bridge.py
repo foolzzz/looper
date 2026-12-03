@@ -200,6 +200,12 @@ class HostLag:
             self.settle()
 
 
+async def _drain(turn, timeout):
+    drain = getattr(turn, "drain_tools", None)  # a turn adapter without admitted tool work has nothing to join
+    if drain is not None:
+        await drain(timeout)
+
+
 class RunnerBridge:
     def __init__(self, reader, writer, kind: str, *, control_timeout: float = 10,
                  max_updates: int = 128, on_failure: Callable | None = None):
@@ -813,7 +819,7 @@ class RunnerBridge:
         # them as unknown-outcome (never retried). The reverse callbacks that were waiting on them are
         # cancelled at the same bound; their responses could not be written to a closed connection anyway.
         timeout = turn_module.TOOL_JOIN_SECONDS if self.tool_join_seconds is None else self.tool_join_seconds
-        await asyncio.gather(*(entry.turn.drain_tools(timeout) for entry in self.sessions.values()
+        await asyncio.gather(*(_drain(entry.turn, timeout) for entry in self.sessions.values()
                                if entry.turn is not None), return_exceptions=True)
         _, stuck = await asyncio.wait(list(self._reverse_tasks), timeout=timeout) if self._reverse_tasks else (None, ())
         for task in stuck:
