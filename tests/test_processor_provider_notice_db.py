@@ -39,6 +39,8 @@ async def _world(pool: Any, *, enabled: bool = True, project: str = "p-one", sch
     await pool.execute("INSERT INTO llm_providers (id, name, auth, oauth_runtime_type, vendor_type) VALUES "
                        "('prov-other', 'other-account', 'oauth', 'claude-code', 'claude-subscription') "
                        "ON CONFLICT DO NOTHING")
+    await pool.execute("INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) VALUES "
+                       "('prov-other', 'anthropic-messages', '') ON CONFLICT DO NOTHING")
     await pool.execute("INSERT INTO llm_models (id, provider_id, name, protocol) VALUES "
                        "('model-other', 'prov-other', 'opus', 'anthropic-messages') ON CONFLICT DO NOTHING")
     await pool.execute("INSERT INTO agent_profiles (id, name, runtime_id, model_id) VALUES "
