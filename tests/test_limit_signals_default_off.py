@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from looper.agents import agent_settings, claude_cli
+from looper.agents import agent_settings, claude_cli, limit_signals
 from looper.db import llm_records, system_settings
 from tests.runtime_model_helpers import builtin_launch
 from tests.test_intents_default_off import assert_default_prompts_and_tools
@@ -25,8 +25,8 @@ def _frozen(current: dict, baseline: dict) -> None:
     assert {key: _sha(current[key]) if key in current else None for key in baseline["each"]} == baseline["each"]
 
 
-def captured(monkeypatch):
-    monkeypatch.setattr(system_settings, "get_settings", AsyncMock(return_value={}))
+def captured(monkeypatch, settings=None):
+    monkeypatch.setattr(system_settings, "get_settings", AsyncMock(return_value={} if settings is None else settings))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path("/home/operator")))
     monkeypatch.setattr(claude_cli, "_clock", lambda: 100.0)
     saved = {}
@@ -60,8 +60,18 @@ def captured(monkeypatch):
 
 
 def test_disabled_signals_match_main_bytes(monkeypatch):
+    """A missing setting stays off and matches the recorded bytes from before collection existed."""
     assert_default_prompts_and_tools()
     baseline = json.loads((Path(__file__).parent / "fixtures/limit_signals/default_off.json").read_text())
     got = captured(monkeypatch)
+    _frozen(got["commands"], baseline["commands"])
+    _frozen(got["records"], baseline["records"])
+
+
+def test_explicit_off_freezes_the_disabled_signal_bytes(monkeypatch):
+    """An installation that stored false keeps the same commands and recorded bytes."""
+    assert_default_prompts_and_tools()
+    baseline = json.loads((Path(__file__).parent / "fixtures/limit_signals/default_off.json").read_text())
+    got = captured(monkeypatch, {limit_signals.KEY: "false"})
     _frozen(got["commands"], baseline["commands"])
     _frozen(got["records"], baseline["records"])

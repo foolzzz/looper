@@ -109,7 +109,7 @@ from .manager_session import MAIN_SESSION, ManagerSession, _Process, session_fie
 from . import background_turn, idle_check_turn, manager_budget, triage_background
 from .background_turn import completion_context as _completion_context  # noqa: F401 (router compatibility)
 from .. import lanes, lanes_settings
-from .. import manager_shell_sandbox
+from .. import manager_shell_sandbox, manager_work_dir
 from .manager_routing import RouteOutcome, SessionRouter
 from . import group_session
 from .. import session_routing, cost_guard, cost_hold_routing, cost_manager
@@ -117,7 +117,7 @@ from ..mid_turn_input import MidTurnInputs
 from ..ops import QuotingBlock, Turn, TurnOrigin, intents_recognize as ops_recognize, leads as ops_leads, manager_vault as ops_vault
 from ..ops.service import _operator_turn, tools_down_reply
 from ..ops import session_search as ops_sessions
-from ..ops import memory_propose as ops_memory
+from ..ops import attention_ack as ops_attention_ack, memory_propose as ops_memory
 from ..task_notice import Notice, ends_task, web_end_text
 from ..ops.reminders import TOOL_NAMES as REMINDER_TOOLS
 from .. import task_notice_delivery
@@ -417,7 +417,8 @@ NEW_SESSION_COMMAND = "/new"
 PREPARATION_STEPS: tuple[str, ...] = (
     "classify_speaker",  # reads the bot's operator and allowlist; before ``begin_turn``, which reads the speaker
     "persist_user_message", "attention_enabled", "route_to_gate", "route_ledger", "route_memory", "route_intent", "read_quote", "resident_settlement", "status_thinking", "tools_probe", "turn_lock", "load_db_config",
-    "load_session_state", "group_activity", "agent_settings", "templates", "library", "library_server", "outbound_review", "llmrec_attach",
+    "load_session_state", "group_activity", "agent_settings", "templates", "library", "library_server",
+    "restricted_profile", "outbound_review", "llmrec_attach",
     "shell_sandbox", "build_user_message", "session_budget",
     "claude_command", "tool_listing", "switch_session", "claude_stop", "resident_admission", "resume_brief", "recorder_start", "claude_start", "recorder_finish",
     "recorder_annotate",
@@ -501,11 +502,17 @@ class _HandoffTools:
 
 
 class ProfileUnavailable(RuntimeError):
-    """The Agent Profile the Manager would run cannot launch; ``source`` is the layer that gave it."""
+    """The Agent Profile the Manager would run cannot launch; ``source`` is the layer that gave it.
 
-    def __init__(self, message: str, source: Layer) -> None:
+    ``reason`` is the typed cause of a platform-tools-only session a runtime cannot provide
+    (``session_routing.RestrictionReason``); None for the other profile failures. The reply envelope exposes it as
+    ``details.reason`` so the cause is machine-readable, not only matched in the localized text."""
+
+    def __init__(self, message: str, source: Layer, *,
+                 reason: session_routing.RestrictionReason | None = None) -> None:
         super().__init__(message)
         self.source = source
+        self.reason = reason
 
     def hint(self) -> str:
         """What the user can do about it, for the layers they can change from the chat."""
@@ -526,6 +533,38 @@ class ScopeStartRefused(ProfileUnavailable):
 
     def hint(self) -> str:
         return ""
+
+
+# A non-main session can run with platform tools only. When its runtime cannot provide that mode, the answer names
+# the real cause from typed state and the concrete fixes; it never says "routing" while routing is off.
+_RESTRICTED_PROFILE_FIX = "用 /profile 换一个运行时支持仅使用平台工具会话的 Agent Profile"
+_RESTRICTED_MAIN_OK = "面板的主聊天不受影响，仍以完整能力运行。"
+
+
+def _restricted_platform_tools_text(*, runtime_label: str, reason: session_routing.RestrictionReason,
+                                    kind: session_routing.SessionKind, operator_configured: bool) -> str:
+    """The refusal for a platform-tools-only session whose runtime lacks the mode, named by the typed ``reason``.
+    Only the ``SESSION_ROUTING`` cause (routing is on) may mention routing; the operator-profile and API-client
+    causes run with routing off and explain group isolation or the client's own session instead."""
+    head = f"{runtime_label} 不能在仅使用平台工具的会话里运行。"
+    if reason is session_routing.RestrictionReason.API_CLIENT:
+        return (head + "每个 API 客户端都有自己独立的、只能使用平台工具的会话，与其他会话设置无关。"
+                + _RESTRICTED_PROFILE_FIX + "。" + _RESTRICTED_MAIN_OK)
+    if reason is session_routing.RestrictionReason.SESSION_ROUTING:
+        where = "另一位成员的私聊" if kind is session_routing.SessionKind.DM else "这个群聊"
+        return (head + f"会话路由已开启，{where}运行在与主聊天隔离、只能使用平台工具的独立会话中。"
+                + _RESTRICTED_PROFILE_FIX + "。" + _RESTRICTED_MAIN_OK)
+    # OPERATOR_PROFILE: routing is off, so neither this text nor its key parts name routing. A turn confirmed as the
+    # operator's own runs in a full-capability session, so a platform-tools-only group turn here is another sender's,
+    # or any group turn when the bot has no operator id and cannot tell the operator apart.
+    if not operator_configured:
+        return (head + "操作者档案已开启，群聊与主聊天隔离，这个群的消息运行在只能使用平台工具的会话中。"
+                "要让操作者本人在群里的消息以完整能力运行，请在 设置 → 渠道 中为这个机器人填写「My ID」"
+                "（操作者的 sender id）；其他成员的消息仍只使用平台工具，可" + _RESTRICTED_PROFILE_FIX + "。"
+                + _RESTRICTED_MAIN_OK)
+    return (head + "操作者档案已开启，群聊与主聊天隔离；这条消息来自另一位成员，其会话只能使用平台工具"
+            "（机器人已配置操作者身份，操作者本人在群里的消息在完整能力的会话中运行）。要让这类会话也能运行，请"
+            + _RESTRICTED_PROFILE_FIX + "。" + _RESTRICTED_MAIN_OK)
 
 
 NEW_SESSION_REPLY = "已开始新的 Manager 会话，下一条消息从全新的上下文开始。"
@@ -859,6 +898,10 @@ def stopped_reply(partial: str, blocks: list[str]) -> str:
 class ManagerConfig:
     claude_bin: str = "claude"
     work_dir: Path = field(default_factory=lambda: Path.cwd())
+    # ``[manager] work_dir``: when set, each Manager's main session works in ``<work_dir_base>/<its id>`` instead of
+    # ``work_dir``, and its prompt names ``source_dir``, where the Looper source is. None: ``work_dir`` for all.
+    work_dir_base: Path | None = None
+    source_dir: Path | None = None
     ops_file: Path | None = None  # Looper's ops file, which the optional shell sandbox keeps unreadable
     max_context_tokens: int = 100_000
     http_ready: asyncio.Event | None = None
@@ -878,10 +921,12 @@ class GoalSnapshot:
 def reply_envelope(original: MessageEnvelope, text: str, source: AgentAddress, *, error: str | None = None,
                    outcome: ReplyOutcome | None = None, record: dict[str, Any] | None = None,
                    snapshot: str | None = None, cards: list[dict[str, Any]] | None = None,
-                   ephemeral: bool = False, manager_session: str = MAIN_SESSION) -> MessageEnvelope:
+                   ephemeral: bool = False, manager_session: str = MAIN_SESSION,
+                   details: dict[str, Any] | None = None) -> MessageEnvelope:
     """The reply from ``source`` to ``original``, addressed to the channel it came from; by default it is kept in
     the chat's history (``record``). Code-owned replies without a running session belong to main; callers answering
-    a session's interrupted turn pass its key. ``cards`` are blocks of ``text`` a channel with buttons sends as cards."""
+    a session's interrupted turn pass its key. ``cards`` are blocks of ``text`` a channel with buttons sends as cards.
+    ``details`` carries machine-readable failure context (e.g. the typed ``reason`` of an unavailable profile)."""
     outcome = outcome or (ReplyOutcome.FAILED if error else ReplyOutcome.ANSWERED)
     if record is None:
         record = _chat_record(original, f"{original.message_id}:reply", manager_session=manager_session)
@@ -889,7 +934,8 @@ def reply_envelope(original: MessageEnvelope, text: str, source: AgentAddress, *
         source=source,
         target=original.source,
         message_type=MessageType.AGENT_REPLY,
-        payload={"text": text, "outcome": outcome.value, **({"error": error} if error else {})},
+        payload={"text": text, "outcome": outcome.value, **({"error": error} if error else {}),
+                 **({"details": details} if details else {})},
         correlation_id=original.correlation_id,
         reply_to=original.message_id,
         metadata={"origin_channel_id": original.metadata.get("origin_channel_id"), **_reply_route(original), **record,
@@ -1046,10 +1092,17 @@ class ManagerAgent:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         return root
 
+    def _main_work_dir(self) -> Path:
+        """The directory of this Manager's main (and FULL-scope) session: its own under ``work_dir_base``, else
+        the shared ``work_dir``."""
+        if self._config.work_dir_base is None:
+            return self._config.work_dir
+        return manager_work_dir.manager_dir(self._config.work_dir_base, self.agent_id, self._runtime_root)
+
     def _session_work_dir(self) -> Path:
         session = self._session_now()
         if session.key == MAIN_SESSION or (session.scope is not None and session.scope.mode is LaunchMode.FULL):
-            return self._config.work_dir
+            return self._main_work_dir()
         path = self._session_root() / "work"
         path.mkdir(mode=0o700, exist_ok=True)
         return path
@@ -1835,16 +1888,23 @@ class ManagerAgent:
                 # Always answer: the chat stream waits for a final reply. What a tool did before is still shown.
                 cause = str(exc) or type(exc).__name__
                 logger.exception("%s failed to answer %s: %s", self._log, envelope.message_id, cause)
+                reason_details = ({"reason": exc.reason.value}
+                                  if isinstance(exc, ProfileUnavailable) and exc.reason is not None else None)
                 if await failures.typing_mode() is failures.FailureTyping.ACT:
-                    found = (failures.Failure(failures.FailureCause.PROFILE) if isinstance(exc, ProfileUnavailable)
+                    # A ProfileUnavailable with a typed restriction reason already names the cause and the fix;
+                    # the generic environment reply would discard that text, so let it take the normal reply path.
+                    found = (None if isinstance(exc, ProfileUnavailable) and exc.reason is not None
+                             else failures.Failure(failures.FailureCause.PROFILE) if isinstance(exc, ProfileUnavailable)
                              else failures.start_failure(exc) if isinstance(exc, OSError) else None)
                     if found is not None and (typed_reply := _typed_failure_reply(found)) is not None:
                         await self._send_reply(envelope, _with_blocks(typed_reply, turn.blocks),
-                                               error=f"{found.cls.value}/{found.cause.value}")
+                                               error=f"{found.cls.value}/{found.cause.value}",
+                                               details=reason_details)
                         return
                 hint = exc.hint() if isinstance(exc, ProfileUnavailable) else ""
                 await self._send_reply(
-                    envelope, _with_blocks(f"Manager 出错，没能完成这次回复：{cause}{hint}", turn.blocks), error=cause)
+                    envelope, _with_blocks(f"Manager 出错，没能完成这次回复：{cause}{hint}", turn.blocks),
+                    error=cause, details=reason_details)
                 return
         if turn.refused:
             token.metrics_delivery = TurnDelivery.FAILED
@@ -1868,6 +1928,33 @@ class ManagerAgent:
 
     async def _tools_problem(self) -> str | None:
         return await self.ops.tools_problem() if self.ops is not None else None
+
+    async def _restricted_platform_tools_refusal(self, runtime: Any, envelope: MessageEnvelope) -> ProfileUnavailable:
+        """The refusal when a platform-tools-only (non-main) session's runtime lacks that mode. The cause is derived
+        from typed state: the session key's kind and the current isolation reason, plus whether the bot names its
+        operator for an operator-profile group. A failed identity read fails closed (treated as "no operator id")."""
+        from ..operator_identity import operator_sender_id
+
+        key = self._session_now().route
+        reason = session_routing.restricted_session_reason(self.agent_id, key)
+        operator_configured = False
+        if reason is session_routing.RestrictionReason.OPERATOR_PROFILE and key.kind is session_routing.SessionKind.GROUP:
+            origin = _message_origin(envelope)
+            try:
+                operator_configured = await operator_sender_id(origin["channel_id"]) is not None
+            except Exception:
+                logger.warning("%s: cannot read the operator id for the restricted-session refusal", self._log,
+                               exc_info=True)
+        if reason is None:
+            # A non-main session still draining after its isolation was switched off: no live switch or typed cause
+            # to name, so the text stays neutral and carries no reason.
+            text = (f"{runtime.label} 不能在仅使用平台工具的会话里运行。这条会话与主聊天隔离、只能使用平台工具；"
+                    + _RESTRICTED_PROFILE_FIX + "。" + _RESTRICTED_MAIN_OK)
+        else:
+            text = _restricted_platform_tools_text(
+                runtime_label=runtime.label, reason=reason, kind=key.kind,
+                operator_configured=operator_configured)
+        return ProfileUnavailable(text, Layer.ROLE, reason=reason)
 
     async def _library_with_server(self, library: Any) -> Any:
         if self.ops is None:
@@ -2070,8 +2157,9 @@ class ManagerAgent:
             raise ScopeStartRefused(runtime=launch.runtime.type, scope=f"{scope.resolved.scope_id}@{scope.version}",
                                     mode=scope.mode.value)
         if scope is None and restricted and LaunchMode.PLATFORM_TOOLS not in launch.runtime.launch_modes:
-            raise ProfileUnavailable(f"{launch.runtime.label} 尚不支持仅使用平台工具的路由会话，请选择支持的 Agent Profile。",
-                                     agent_settings.profile_source)
+            # A named step like every other preparation await: a stop abandons the operator-id read and the refusal.
+            raise await token.step(
+                "restricted_profile", self._restricted_platform_tools_refusal(launch.runtime, envelope))
         if self.ops is not None and await token.step("outbound_review", outbound_hook.enabled()):
             # The review hooks every tool call of the Manager; a runtime it cannot hook does not run while it is on.
             if not launch.runtime.tool_hook:
@@ -2100,6 +2188,7 @@ class ManagerAgent:
         tools = await token.step("tool_listing", self.ops.current_listing(ask.turn)) if self.ops is not None else []
         self._recognize_on = any(t["name"] == ops_recognize.TOOL_NAME for t in tools)
         self._memory_contract = ops_memory.contract_for(tools)
+        self._attention_contract = ops_attention_ack.contract_for(tools)
         self._research = self._research_sources(tools, launch)
         system_prompt = self._composed_prompt(agent_settings)
         if launch.shell_sandbox is not None:
@@ -2130,7 +2219,8 @@ class ManagerAgent:
         has_reminders = any(t["name"] in REMINDER_TOOLS for t in tools)
         if (self._has_templates or has_workflows or has_leads or has_ledger or has_sessions or has_reminders
                 or self._recognize_on or any(t["name"] == "looper_skill_propose" for t in tools)
-                or self._memory_contract is not None or self.agent_id != DEFAULT_MANAGER_ID):
+                or self._memory_contract is not None or self._attention_contract is not None
+                or self.agent_id != DEFAULT_MANAGER_ID):
             # The MCP tool list is read when the process starts: a changed one restarts it.
             listing = json.dumps(tools, sort_keys=True) if self.ops is not None else ""
             signature += (hashlib.sha256(listing.encode("utf-8")).hexdigest(),)
@@ -2890,6 +2980,8 @@ class ManagerAgent:
                 contract_name, contract = contract_name + "+VAULT_CONTRACT", contract + "\n" + ops_vault.VAULT_CONTRACT
             if (memory := getattr(self, "_memory_contract", None)):
                 contract_name, contract = contract_name + "+MEMORY_CONTRACT", contract + "\n" + memory
+            if (attention := getattr(self, "_attention_contract", None)):
+                contract_name, contract = contract_name + "+ATTENTION_ACK_CONTRACT", contract + "\n" + attention
         if (research := getattr(self, "_research", None)) is not None:  # the turn's sources (``_prepare_turn``)
             contract_name += f"+{research_order.CONTRACT_NAME}"
             contract += "\n" + research_order.section(research)
@@ -2908,6 +3000,11 @@ class ManagerAgent:
         if operator_inputs is None and chat_settings.turn_context_enabled():
             contract_name += "+TURN_CONTEXT_CONTRACT"
             contract += "\n" + TURN_CONTEXT_CONTRACT
+        if self._config.source_dir is not None and (
+                self._session_now().key == MAIN_SESSION
+                or (scope is not None and scope.mode is LaunchMode.FULL)):
+            contract_name += "+SOURCE_LOCATION"
+            contract += "\n" + manager_work_dir.source_note(self._config.source_dir)
         return build_system_prompt(
             harness=agent_settings.harness if allowed(SessionInput.HARNESS) else Harness("", Layer.BUILTIN),
             custom_prompt=agent_settings.profile.custom_prompt if allowed(SessionInput.PROFILE_PROMPT) else "",
@@ -3921,7 +4018,7 @@ class ManagerAgent:
         session = self._session_now()
         runtime = launch.runtime
         if session.key == MAIN_SESSION:
-            command = runtime.resident_command(launch.executable(self._config.claude_bin), cwd=self._config.work_dir,
+            command = runtime.resident_command(launch.executable(self._config.claude_bin), cwd=self._main_work_dir(),
                                                prompt_file=prompt_file, launch=launch)
         else:
             command = runtime.resident_command(launch.executable(self._config.claude_bin), cwd=self._session_work_dir(),
@@ -4267,7 +4364,8 @@ class ManagerAgent:
     async def _send_reply(self, original: MessageEnvelope, text: str, *, error: str | None = None,
                           persist: bool = True, ephemeral: bool = False, outcome: ReplyOutcome | None = None,
                           snapshot: str | None = None, cards: list[dict[str, Any]] | None = None,
-                          resident_session_id: str | None = None) -> None:
+                          resident_session_id: str | None = None,
+                          details: dict[str, Any] | None = None) -> None:
         """Answer ``original``; ``error`` says why the turn failed (a chat channel shows it on its status line).
         The channel keeps the answer in the chat's history once it has sent it; ``persist`` controls external chat
         history (a user gate keeps its own discussion). ``ephemeral`` is an enabled ``/status``: the web channel
@@ -4282,7 +4380,7 @@ class ManagerAgent:
                   if persist else {})
         outcome = outcome or (ReplyOutcome.FAILED if error else ReplyOutcome.ANSWERED)
         reply = reply_envelope(original, text, self.agent_address, error=error, outcome=outcome,
-                               record=record, snapshot=snapshot, cards=cards, ephemeral=ephemeral)
+                               record=record, snapshot=snapshot, cards=cards, ephemeral=ephemeral, details=details)
         if resident_session_id and text == resident_text and is_lark(_message_origin(original)["channel"]):
             reply = replace(reply, metadata={**reply.metadata, "quote_session": {
                 "manager_id": self.agent_id, "key": self._session_now().key, "session_id": resident_session_id}})

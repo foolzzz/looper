@@ -28,6 +28,7 @@ from .... import child_env
 from ... import proc_tree
 from ..runner.protocol import ErrorCode, ProtocolError
 from .errors import LeaseLost, NodeLaunchRefused, ProcessFailed, SessionExists
+from .gateway import SdkGateway
 from .hooks import SdkHooks
 from .process import (
     ProcessState,
@@ -364,8 +365,27 @@ class SessionManager:
         self._previous_capability: Any = None
         self._previous_entry: Any = None
         self._bound = False
+        self._gateway: SdkGateway | None = None
         self.root = self.runtime_root / "dsh-sdk"
         self.session_dir = self.root / "sessions"
+
+    @property
+    def gateway(self) -> SdkGateway:
+        """The admission gateway of this manager's sessions, listening from its first use."""
+        with self._lock:
+            if self._closed:
+                raise ProcessFailed("the session manager is stopped")
+            if self._gateway is None:
+                self._gateway = SdkGateway()
+            gateway = self._gateway
+        gateway.start()
+        return gateway
+
+    def turn_open(self, session_id: str) -> bool:
+        """Whether Looper has a turn running on the session: the only state in which the gateway admits a request."""
+        with self._lock:
+            process = self._sessions.get(session_id)
+        return isinstance(process, SdkProcess) and process.state is ProcessState.RUNNING
 
     def session_path(self, session_id: str) -> Path:
         """The private directory of one session: the root a composition for it is built under."""
@@ -407,6 +427,7 @@ class SessionManager:
         composition: SdkComposition | None = None,
         executable: str | None = None,
         on_note: Callable[[dict[str, Any]], None] | None = None,
+        secret: bytes | None = None,
     ) -> SdkProcess:
         """Spawn one process, handshake, and leave it ``ready``.
 
@@ -431,6 +452,8 @@ class SessionManager:
                 raise ValueError("a composed launch takes no patch or env of its own")
             if composition.layout.root != (self.session_dir / _check_session_id(session_id)).absolute():
                 raise ProcessFailed("the composition was not built for this session's directory")
+        if (composition is not None and composition.gateway) != (secret is not None):
+            raise ValueError("a gateway launch needs its token channel, and no other launch takes one")
         if not isinstance(resource_class, ResourceClass):
             resource_class = ResourceClass(resource_class)
         session_id = _check_session_id(session_id)
@@ -470,6 +493,7 @@ class SessionManager:
                 stderr_path=directory / "stderr.log",
                 runtime_root=self.runtime_root,
                 resource_class=resource_class,
+                secret=secret,
             )
         except Exception:
             self._drop(session_id)
@@ -581,6 +605,9 @@ class SessionManager:
                 process.close()
             except Exception:
                 logger.info("dsh sdk session %s did not close", process.session_id)
+        if self._gateway is not None:
+            self._gateway.close()
+            self._gateway = None
         if self._bound:
             from .runtime import restore, set_capability
 
