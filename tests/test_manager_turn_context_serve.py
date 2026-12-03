@@ -1,6 +1,7 @@
 """Real serve/HTTP/MCP path with scripted Claude; no model or external channel calls."""
 
 import json
+from tests.default_on_support import seed_explicit_off
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,7 @@ def test_serve_applies_context_settings_to_the_next_dashboard_turn(tmp_path):
     body = "import sys\nif '--mcp-config' not in sys.argv:\n    print('2.1.0')\n    sys.exit(0)\n"
     fake_claude(bin_dir / "claude", body + "TURNS = [[], []]\n" + _BODY)
     with fresh_database_without_recording(DSN) as (database_url, _):
+        seed_explicit_off(database_url)  # an explicit off keeps the behaviour from before the switches shipped on
         with runner.running_server(database_url=database_url, runtime_root=runtime, bin_dir=bin_dir,
                                    log_path=tmp_path / "serve.log", home=tmp_path / "home") as api:
             assert _ask(api, "synthetic-context", "Before context", timeout=30) == "[]"
