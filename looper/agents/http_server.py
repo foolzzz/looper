@@ -166,6 +166,10 @@ DASHBOARD_HEADERS = {
 
 V1_HEADERS = {"Cache-Control": "no-store"}
 
+# The dashboard build ships a small, fixed set of files; cap their cached bytes so a rebuilt
+# static directory cannot grow the cache without bound. LRU order is the dict's insertion order.
+_STATIC_CACHE_MAX_ENTRIES = 128
+
 # The Manager's tools (``ops.service``).
 AGENT_API = "/api/agent/v1/"
 _RE_AGENT_OP = re.compile(r"^/api/agent/v1/ops/([a-z_]{1,64})$")
@@ -286,6 +290,9 @@ class AgentHTTPServer:
         self._supervisor = supervisor
         self._broadcaster = broadcaster or Broadcaster()
         self._static_dir = static_dir or default_static_dir()
+        # Dashboard file bytes keyed by (path, st_mtime_ns, st_size): a stat per request is cheap
+        # here, while the blocking open() on a cache miss runs in a worker thread.
+        self._static_cache: dict[tuple[Path, int, int], bytes] = {}
         # Where the agents' files live: project knowledge is materialized under it.
         self._runtime_root = runtime_root
         # The CLI's credential. Browsers use sessions, from a password or a one-time sign-in link.
@@ -2235,7 +2242,7 @@ class AgentHTTPServer:
         if content_type is None:
             content_type = "application/octet-stream"
 
-        data = file_path.read_bytes()
+        data = await self._read_static_bytes(file_path)
         policy = "".join(f"{key}: {value}\r\n" for key, value in DASHBOARD_HEADERS.items())
         response_headers = (
             f"HTTP/1.1 {HTTP_200}\r\n"
@@ -2248,3 +2255,24 @@ class AgentHTTPServer:
         )
         writer.write(response_headers.encode("utf-8") + data)
         await writer.drain()
+
+    async def _read_static_bytes(self, file_path: Path) -> bytes:
+        """Return dashboard bytes from the stat-keyed cache.
+
+        A cheap ``os.stat`` decides whether the cached copy is current; only a miss pays for the
+        blocking open(), and even that runs in a worker thread so the event loop never stalls on
+        the filesystem. A changed mtime or size invalidates the entry, so a rebuilt dashboard is
+        picked up without a restart.
+        """
+        stat = os.stat(file_path)
+        key = (file_path, stat.st_mtime_ns, stat.st_size)
+        cached = self._static_cache.pop(key, None)
+        if cached is not None:
+            self._static_cache[key] = cached  # refresh LRU position
+            return cached
+        data = await asyncio.to_thread(file_path.read_bytes)
+        self._static_cache[key] = data
+        if len(self._static_cache) > _STATIC_CACHE_MAX_ENTRIES:
+            for stale_key in list(self._static_cache)[:-_STATIC_CACHE_MAX_ENTRIES]:
+                del self._static_cache[stale_key]
+        return data
