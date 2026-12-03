@@ -59,6 +59,12 @@
 `problem` 是已保存的配置现在不成立的原因（如目录被删），这时工具一律拒绝并给出这条原因。
 `POST /api/v1/knowledge_vault/update` 收 `{path, writable?, rules_file?}`，`{"path": null}` 清除配置；回 get 的完整内容；operator 单次执行，client token 先确认再执行。
 
+**obs-srv 后端的根**：`backend: "obs-srv"` 时可设 `obs_srv_root`（知识库里的相对目录，如 `codex-mem`），相当于 files 后端的 `path`：
+搜索只在根里（向 obs-srv 指定根的顶层目录，返回里不在根内的命中一律丢弃），读写在路径前拼上根，越出根的路径（`..`、绝对路径、
+编码的点或分隔符、折叠成分隔符的 Unicode 字符）在发请求前就拒绝，obs-srv 把名字解析到根外笔记时也拒绝并不返回内容；模型看到的路径、
+`profile_source`、`rules_file`、`writable` 都相对于根，和 files 后端一致。不设根即整个知识库可达（不变）。保存 obs-srv 设置时探测一次
+（可达、令牌有效、根目录存在），失败则拒绝保存，不回落到 files。
+
 **项目开关**：`projects.vault`（`CHECK (vault IN ('off','on'))`，NULL 为关），在 `EXECUTION_COLUMNS` 里，和其他执行设置
 一样由项目接口读写。
 
