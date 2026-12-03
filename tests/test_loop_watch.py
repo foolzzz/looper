@@ -64,6 +64,7 @@ def test_watchdog_oversleep_suppresses_the_same_loop_interval(monkeypatch):
 
     async def run():
         watch = LoopWatch(clock=lambda: now[0], log=lambda fmt, *args: messages.append(fmt % args))
+        watch._watch_interval = 0.25  # this test steps the observer in 0.25 s
         watch.start()
         try:
             now[0] += 3.0
