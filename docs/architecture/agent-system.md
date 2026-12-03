@@ -3254,6 +3254,41 @@ Manager tools.
   `userInfo` contents are never retained or shown. The suggested models
   are `auto`, `gpt-5.3-codex`, `gpt-5.6-sol-high`, `composer-2.5` and
   `gemini-3.7-flash-high`, without built-in prices.
+- **Agy (skeleton)** (`looper/agents/runtimes/agy.py` and `agy_channel.py`,
+  the `agy` CLI, verified against 1.5.22) is off unless the server's
+  environment sets `LOOPER_AGY_RUNTIME`: without it the type is not in
+  `ADAPTERS`, so no runtime row is registered, probed or listed. It serves
+  Worker, Reviewer and Explorer runs only (`run`, `mcp`, `add_dirs`; no
+  steering, resident session, resume, mid-turn input, no-tool launch, plugin
+  or cost report). A run is one `agy acp --gemini-dir <private>
+  --disable-telemetry` process, ACP v1 on stdio, one session and one prompt:
+  Looper's prompt file and the task as two text parts, the model by
+  `session/set_model`, the run's MCP servers and extra directories in
+  `session/new` (never in a file). A refusal of the model or of a directory
+  ends the run before the prompt. The argv is fixed in code and never carries
+  the remote-agent, remote-control, skip-permissions or IDE flags; print mode
+  is not used, since it has no permission gate and no cancel.
+  **Isolation:** `--gemini-dir` points agy at a per-run directory of Looper's
+  (owner-only, MCP configuration empty, idle ones removed after a day)
+  instead of the operator's `~/.gemini`; measured, the operator's MCP
+  servers (the knowledge vault's among them), rules and skills do not load.
+  No `OBS_*` variable and none of the key variables agy would take instead of
+  its login (`CREDENTIAL_VARS`) reach it. The project's own `AGENTS.md`,
+  `.agents/skills` and `.agents/hooks.json` do load from the work directory,
+  and the hooks run commands: a repository that carries hooks is a known
+  risk until the start-up check of the next change refuses it.
+  **Login:** agy keeps its login in the macOS login keychain, found through
+  `HOME`, so a run keeps the operator's real `HOME`; Looper never reads,
+  copies or passes the token. The login probe, the sign-in notice, the
+  limit signals and the sandbox deny list for the keychain item come with the
+  next change. **Permissions:** every permission request is answered by the
+  run's access: a read-only run is allowed `read` and `search` only, a full
+  run `read`, `search`, `edit`, `delete`, `move`, `execute`, `fetch`
+  (agy's web tools cannot be turned off, and a Profile's `web_search: false` is Grok only) and `other` (its MCP tools); an unknown kind, a missing
+  kind, another session's request and every client file or terminal request
+  are refused and reported as permission denials. Tokens come from the end of
+  the prompt (`usage`, thinking counted as output); agy reports no money, so a
+  cost needs a price set for the model.
 - **Coco (TRAE CLI)** (`looper/agents/runtimes/coco.py`, the `coco` CLI)
   runs Manager and Planner through the Codex adapter's `exec --json` path.
   Workers and Reviewers use `coco app-server` and the shared `CodexChannel`
