@@ -1,59 +1,102 @@
 # CI: the self-hosted runner pool
 
 The agent test shards of `python-tests.yml` can run on a self-hosted runner scale set labelled `phy-looper`.
-The pool starts one ephemeral pod per job (destroyed afterwards) and runs at most 16 pods at once. It adds
+The pool starts one ephemeral pod per job (destroyed afterwards), each with 12 CPUs and 16 GiB. It adds
 concurrency next to GitHub-hosted runners; it is never the only place a check can run.
+
+## What was measured
+
+All numbers are from this branch's head, not from a merge to main, so shard contents differ slightly from a PR's.
+
+- **The bottleneck is the node's disk, not CPU.** The pods share one node (48 cores, 96 threads) with a single NVMe
+  disk. With eight databases on that disk it was 86 to 98 percent busy at about 320 MB/s while the CPU was 23 to 26
+  percent busy and the pods' quota never throttled. Each test builds its own schema, so the databases write a lot.
+- **Database data on a tmpfs removes it.** With the data directory in memory (pool shards only) the disk dropped to
+  5 to 7 percent, every timeout-type failure disappeared, and a shard's test time with eight shards at once fell
+  from 1233 to 1399 s to 607 to 709 s.
+- **Four pods per run, `-n 12`, split by four.** One run of four pods took 15.1 min from creation to the last shard
+  (tests 673 to 760 s, CPU 53 percent); two such runs at once took 23.5 min each. Eight pods at `-n 6` took 15.9 min
+  (twice the pods for the same time), eight pods at `-n 12` 16.5 min (CPU 88 percent). Hosted runs stay split by eight
+  with `-n auto`.
+- **At most 10 pods started at once** in the trials, although the scale set allows 16: with one run holding 8 pods,
+  a second run got 2 and its other shards queued about 10 min. Observed, source not confirmed (a scale-set limit or
+  the node's allocatable resources); the default cap below follows the observation.
+- Expected PR wall clock on the pool shards: about 15 min for one run, about 23.5 min for two at once. These
+  exclude the time the small hosted jobs wait for a hosted runner; that wait is why the summary job moves to the pool
+  when every shard is there.
 
 ## Routing
 
-The `route` job runs on a hosted runner, so it works when the pool is down. It prints the `{shard, runner}`
+The `route` job runs on a hosted runner, so it works when the pool is down. It prints the `{shard, total, runner}`
 matrix that `agent-system` uses (`scripts/ci/phy_route.py`). Routing is a scheduling rule for our own runs; it is
 not an access boundary (see "Who can run code on the pool").
 
 - Pull requests from forks: the route job gives them hosted runners and makes no API call for them.
 - Pull requests opened by a bot account (for example dependency updates): hosted.
 - Events other than `pull_request` and `workflow_dispatch`: hosted.
-- `workflow_dispatch` input `runner`: `hosted`, `phy` (all shards on the pool), or `auto` (the default).
-- `auto` and same-repository pull requests: the pool takes at most `QUOTA` shards of one run (default 3), and the
-  pool never holds more than `POOL_CAP` jobs at once in total (default 3); the rest of the shards stay hosted. The
-  count is the `phy-looper` jobs queued or running in this repository's active runs (read with the default
-  read-only token; the runners API is not used). The cap exists because the pods share one node and the database
-  containers are not limited by the pod quota: with all 8 shards of a run on the pool, each shard took about 2.6
-  times as long as a lone one and some timed out, so the pool is only faster than a hosted runner while it runs
-  about 3 shards.
+- `workflow_dispatch` input `runner`: `hosted`, `phy` (the pool's four shards), or `auto` (the default).
+- `auto` and same-repository pull requests are **all or nothing**. `in_flight` is the number of `phy-looper` jobs
+  queued or running in this repository's active runs (any workflow, `review-tests` included; read with the default
+  read-only token, the runners API is not used) plus the pods reserved by runs that have routed but not yet created
+  their shard jobs (below). If `POD_CAP - in_flight >= PER_RUN` the whole run goes to the pool: `PER_RUN` shards
+  (default 4), split by `PER_RUN` (`LOOPER_TEST_SHARD k/4`), each with `-n` from the pod's cgroup CPU limit. Otherwise
+  the whole run is hosted: 8 shards, split by 8, `-n auto`. A run never mixes the two splits: one shard left on a
+  hosted runner would put the hosted queue back in charge of the run's wall clock.
+- When every shard is on the pool, the summary job (the required check "Agent system tests") runs on the pool too, and
+  a hosted `Pool watchdog` job watches the run (below).
 - Concurrent runs: the route job has a `concurrency` group (`phy-route`, `cancel-in-progress: false`), so runs
   decide one at a time. Shard jobs only exist after the route job and the `changes` job have finished, so a run
-  that has routed but has no shard jobs yet still counts `QUOTA` slots for 10 minutes after its route job finished
-  (`RESERVE_MIN`). Together this bounds the pool to `POOL_CAP` shards committed at any moment, except for a run whose
-  `changes` job takes longer than 10 minutes. GitHub keeps only one waiting job per concurrency group: when several
-  runs wait for the route job, the older waiting ones are cancelled and those runs' shards use the default hosted
-  matrix, which is the safe outcome.
-- The pool counts as unhealthy, and every shard goes hosted, when a `phy-looper` job created in the last 30 minutes
+  that has routed but has no shard jobs yet still counts `PER_RUN` pods for 10 minutes after its route job finished
+  (`RESERVE_MIN`; a run that decided hosted reserves too, which is conservative). Together this bounds the pods
+  committed at any moment to `POD_CAP`, except for a run whose `changes` job takes longer than 10 minutes. GitHub keeps
+  only one waiting job per concurrency group: when several runs wait for the route job, the older waiting ones are
+  cancelled and those runs' shards use the default hosted matrix, which is the safe outcome.
+- The pool counts as unhealthy, and the whole run goes hosted, when a `phy-looper` job created in the last 30 minutes
   waited more than 5 minutes to start or hit its 30-minute timeout, or when the count query fails. GitHub reports a
   timed-out job as `cancelled`, so a cancelled pool job counts only when it ran for nearly the whole timeout; a shard
   cancelled early by a newer push is not a signal.
 
 ### Changing the limits (no code change)
 
-`QUOTA` and `POOL_CAP` come from the repository variables `PHY_SHARD_QUOTA` and `PHY_POOL_CAP` (Settings, Secrets
+`POD_CAP` and `PER_RUN` come from the repository variables `PHY_POD_CAP` and `PHY_RUN_PODS` (Settings, Secrets
 and variables, Actions, Variables). They take effect for the next run's route job.
 
-- Accepted values: integers 0 to 8. Unset means the default (3). Anything else uses the default and prints one
+- `PHY_POD_CAP`: integer 0 to 16, default 10 (the observed pod limit; 16 is the scale set's own maximum and needs
+  about 150 GB of node memory for the databases at the measured sizes, which was not tried). `PHY_RUN_PODS`:
+  integer 1 to 8, default 4 (the measured shape). Unset means the default. Anything else uses the default and prints one
   warning line in the route job's log.
-- `0` in either variable sends every shard of pull-request and `auto` runs to hosted runners: this is the one-step
-  rollback. It needs no pull request and no green CI. `workflow_dispatch` with `runner=phy` is explicit and ignores the
-  variables.
+- `PHY_POD_CAP=0` sends every pull-request and `auto` run to hosted runners: this is the one-step rollback. It needs
+  no pull request and no green CI. `workflow_dispatch` with `runner=phy` is explicit and ignores the variables.
 
-### Queued pool jobs and re-runs
+### Queued pool jobs, a lost pool and re-runs
 
 `timeout-minutes: 30` on the shard job covers a running job only; it does not count the time a job waits for a
 runner, and GitHub's own limit for a queued job is far longer. The route job's health check (5 minutes, `T`) keeps
-new runs away from a pool whose jobs are waiting, but a job that is already queued on the pool stays there. If a
-run is stuck behind pool shards, use "Re-run all jobs": it runs the route job again, which now sees the long wait
-and sends everything to hosted runners. Do not use "Re-run failed jobs": it reuses the earlier route output, so the
-shard goes back to the pool. Cancelling the run and dispatching it again with `runner=hosted` also works.
+new runs away from a pool whose jobs are waiting, but a job that is already queued on the pool stays there.
 
-Only the long test shards can move. `changes`, `route`, the dashboard, provenance and bridge jobs stay hosted.
+The `Pool watchdog` job (hosted, present only in a run whose shards are all on the pool) polls the run's jobs through
+the API and fails the run with a red check and the message "re-run with runner=hosted" when a pool job has waited
+more than 15 minutes for a runner, or has run for more than 35 minutes (the shard timeout plus a 5 minute margin).
+It cannot make the required check "Agent system tests" pass: if the pool is lost mid-run that check, which runs on the
+pool, stays pending. Cancel the run and dispatch it again with `runner=hosted`. A watchdog that cannot read the API
+for ten polls in a row stops without failing the run.
+
+If a run is stuck behind pool shards, "Re-run all jobs" runs the route job again, which now sees the long wait and
+sends everything to hosted runners. Do not use "Re-run failed jobs": it reuses the earlier route output, so the
+shards go back to the pool.
+
+Only the long test shards, and the summary when every shard is on the pool, can move. `changes`, `route`, the
+watchdog, the dashboard, provenance and bridge jobs stay hosted.
+
+### Memory of a pool shard
+
+Each pool shard's database is a Docker service container with a tmpfs data directory capped at 6 GB
+(`--tmpfs /var/lib/postgresql/data:size=6g`), so a full tmpfs fails the tests with an out-of-space error in the
+database instead of hanging. A database used 2.3 to 3.7 GB in the trials. A `Report the pool shard's memory use`
+step prints, for every pool shard, the job's cgroup limit and peak, the database container's cgroup peak and limit,
+the tmpfs's used size and the node's available memory.
+
+Measured numbers: to be filled in from this branch's own pool run.
 
 ## Who can run code on the pool
 
@@ -71,7 +114,7 @@ not stop a fork pull request that brings its own workflow. Approvers should look
 ## Security
 
 - No `pull_request_target`. No job that can run on the pool references `secrets.*`; the default `GITHUB_TOKEN` is
-  read-only (`contents: read`, plus `actions: read` for the route job only).
+  read-only (`contents: read`, plus `actions: read` for the route and watchdog jobs, which are hosted).
 - `scripts/ci/check_phy_workflows.py` parses the workflows and reports, for every pool-capable job: secrets or a
   write token in the job, in the workflow's top-level `env`/`defaults`, or in a job it needs; permissions other than
   `contents: read`; and, in a workflow that has such a job, any trigger outside `pull_request`, `workflow_dispatch`
@@ -91,9 +134,16 @@ not stop a fork pull request that brings its own workflow. Approvers should look
   regression fails in seconds instead of as a 30-minute timeout.
 - **pytest worker count.** Pods report the whole node's CPU count; the real limit is the cgroup `cpu.max`.
   `phy_route.py workers` derives `-n` from it. Hosted runners keep `-n auto`.
-- **PostgreSQL durability.** Each test builds its own schema, and with default settings PostgreSQL 16 syncs to disk
-  for every index it creates; at 12 workers that wait dominates the shard. On the pool only, the throwaway service
-  database runs with `fsync`, `synchronous_commit` and `full_page_writes` off and a larger `max_wal_size` and
-  `shared_buffers`. This is safe because the database lives and dies with the job; hosted shards keep the defaults.
+- **PostgreSQL storage and durability.** Each test builds its own schema, and with the data on the shared disk the
+  eight databases saturated it (see "What was measured"). On the pool only, the throwaway service database keeps its
+  data on a tmpfs and runs with `fsync`, `synchronous_commit` and `full_page_writes` off and `max_wal_size` 1 GB.
+  This is safe because the database lives and dies with the job; hosted shards keep the defaults. A tmpfs is empty
+  after `docker restart`, which the lock-capacity step needs, so on the pool the settings (`max_locks_per_transaction`
+  1024 included) are written into a script in `/docker-entrypoint-initdb.d/` of the container; the entrypoint runs
+  it when it initializes the new cluster. The step then waits over TCP for the final server (during initialization
+  only a temporary server answers, on the socket) and fails unless `max_locks_per_transaction` is 1024.
+- **Locale and `make`.** The pool image sets no `LANG` and has no `make`. A test that compares the child process
+  environment sees a locale variable the interpreter adds, and two eval tests call `make`. Pool shards export
+  `LANG=C.UTF-8` and install `make`; hosted shards are unchanged.
 - **Not preinstalled.** Python 3.11 and `postgresql-client-16` are installed by every job (about 40 s more tool time
   than hosted).
