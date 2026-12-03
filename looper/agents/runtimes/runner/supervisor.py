@@ -20,6 +20,7 @@ from ...log_redaction import add_secret, redact
 from ..per_turn import session_dir_name
 from .bridge import CloseState, ConnectionLost, HostLag, RpcFailure, RunnerBridge
 from .protocol import ErrorCode, MAX_FRAME_BYTES, ProtocolError
+from . import turn as turn_module
 
 logger = logging.getLogger(__name__)
 BACKOFF_BASE = 1.0
@@ -634,7 +635,7 @@ class RunnerSupervisor:
                                        generation.kind, type(error).__name__)
                     finally:
                         if entry is not None and entry.turn is not None:
-                            await entry.turn.drain_tools()
+                            await entry.turn.drain_tools(turn_module.SHUTDOWN_TOOL_JOIN_SECONDS if self._stopped else None)
                 except ConnectionLost:
                     self._failed(generation)
             if generation.failed:
@@ -681,6 +682,8 @@ class RunnerSupervisor:
         else:
             await proc_tree.end(process, label=f"runner {generation.kind}", known=known)
         if generation.bridge is not None:
+            if self._stopped:
+                generation.bridge.tool_join_seconds = turn_module.SHUTDOWN_TOOL_JOIN_SECONDS
             await generation.bridge.close()
         else:
             process.stdin.close()

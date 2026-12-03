@@ -240,9 +240,12 @@ class Turn:
         await self.gate.wait()
         return {"text": "written", "is_error": False, "ran": True}
 
-    async def drain_tools(self):
+    async def drain_tools(self, timeout=None):
         if self.gate:
-            await self.gate.wait()
+            try:
+                await asyncio.wait_for(self.gate.wait(), timeout)
+            except TimeoutError:
+                pass
 
     async def finish(self, params):
         from types import SimpleNamespace
