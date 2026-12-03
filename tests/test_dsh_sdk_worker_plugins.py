@@ -258,7 +258,7 @@ class ReplacedProfile(FakeEngine):
 
 
 @pytest.mark.usefixtures("pnpm_stub", "switch")
-class TestRoundTwo:
+class TestPluginLaunchGuards:
     def _guard(self, handle):
         return next(item for row in handle._composition.patch for item in row.get("insert", [])
                     if item["id"] == "looper-dsh-guard")
