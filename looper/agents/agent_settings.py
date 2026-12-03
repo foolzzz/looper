@@ -873,8 +873,11 @@ def _inherited_processor_problem(role: AgentType, settings: AgentSettings) -> st
     adapter = ADAPTERS.get(settings.profile.runtime.type)
     if adapter is None or not serves_role(adapter, role.value):
         return None  # served by every runtime, or refused by the usual check
-    others = sorted(r for r in served_roles(adapter) if ROLE_RESULT_SHAPES[r] is not ResultShape.EXTRACTION)
-    if adapter.result_shapes is None or not others:
+    served = served_roles(adapter)
+    if served is None:  # a runtime that declares no shapes runs every role as before
+        return None
+    others = sorted(r for r in served if ROLE_RESULT_SHAPES[r] is not ResultShape.EXTRACTION)
+    if not others:
         return None
     return (f"Agent Profile {settings.profile.name!r} cannot run the processor: its runtime "
             f"{settings.profile.runtime.type!r} runs only the {', '.join(others)}")
