@@ -10,15 +10,17 @@ permissions:
   contents: read
 jobs:
   trial:
-    name: trial ${{ matrix.side }} (-n ${{ matrix.workers }})
+    name: trial ${{ matrix.side }} (-n ${{ matrix.workers }}, pg ${{ matrix.pg }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {side: pool, runner: phy-looper, workers: 4}
-          - {side: pool, runner: phy-looper, workers: 12}
+          - {side: pool, runner: phy-looper, workers: 12, pg: tuned}
+          - {side: pool, runner: phy-looper, workers: 16, pg: default}
+          - {side: pool, runner: phy-looper, workers: 16, pg: tuned}
+          - {side: hosted, runner: ubuntu-24.04, workers: 4, pg: default}
     services:
       postgres:
         image: postgres:16
@@ -48,6 +50,12 @@ jobs:
           PG_ID="${{ job.services.postgres.id }}"
           echo "PG_ID=$PG_ID" >> "$GITHUB_ENV"
           docker exec "$PG_ID" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_locks_per_transaction = 1024"
+          if [ "${{ matrix.pg }}" = tuned ]; then
+            # Durability off for a throwaway test database: no fsync, no commit wait, no full-page images, rare checkpoints.
+            for setting in "fsync = off" "synchronous_commit = off" "full_page_writes = off" "max_wal_size = '8GB'" "shared_buffers = '512MB'"; do
+              docker exec "$PG_ID" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET $setting"
+            done
+          fi
           docker restart "$PG_ID"
           for attempt in {1..30}; do
             if docker exec "$PG_ID" pg_isready -U postgres -d postgres; then
@@ -77,7 +85,7 @@ jobs:
         run: |
           set +e
           cg=/sys/fs/cgroup
-          echo "nproc=$(nproc) online=$(getconf _NPROCESSORS_ONLN)"
+          echo "nproc=$(nproc) online=$(getconf _NPROCESSORS_ONLN) cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//')"
           for f in cpu.max cpu.weight cpu.max.burst memory.max memory.high memory.current memory.peak memory.swap.max pids.max; do
             echo "$f=$(cat "$cg/$f" 2>/dev/null || echo n/a)"
           done
@@ -99,7 +107,8 @@ jobs:
           echo "--- pg_test_fsync (1 s per method)"
           docker exec "$PG_ID" sh -c 'pg_test_fsync -s 1 -f /var/lib/postgresql/data/pgtf 2>&1 | grep -E "ops/sec" | head -8; rm -f /var/lib/postgresql/data/pgtf'
           echo "--- database settings"
-          psql -h localhost -U postgres -Atc "SELECT name || '=' || setting FROM pg_settings WHERE name IN ('max_connections','shared_buffers','fsync','synchronous_commit','max_locks_per_transaction','work_mem','max_wal_size')"
+          psql -h localhost -U postgres -Atc "SELECT name || '=' || setting FROM pg_settings WHERE name IN ('max_connections','shared_buffers','fsync','synchronous_commit','full_page_writes','max_locks_per_transaction','work_mem','max_wal_size')"
+          psql -h localhost -U postgres -Atc "SELECT pg_current_wal_lsn()" > "$RUNNER_TEMP/wal-start"
           echo "--- name resolution timings (seconds; names not printed)"
           python3 - <<'EOF'
           import socket, time
@@ -173,14 +182,18 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/sample.sh" <<'EOF'
           cg=/sys/fs/cgroup
+          read -r _ u n sy idle io irq sirq st _ < /proc/stat; pbusy=$((u + n + sy + irq + sirq + st)); ptotal=$((pbusy + idle + io))
           while true; do
-            thr=$(awk '/^(usage_usec|nr_periods|nr_throttled|throttled_usec) /{printf "%s=%s ", $1, $2}' "$cg/cpu.stat" 2>/dev/null)
-            psi=$(awk '/^some/{print $2}' "$cg/cpu.pressure" 2>/dev/null)
+            sleep 10
+            read -r _ u n sy idle io irq sirq st _ < /proc/stat; busy=$((u + n + sy + irq + sirq + st)); total=$((busy + idle + io))
+            node_busy=$(( 100 * (busy - pbusy) / (total - ptotal + 1) )); pbusy=$busy; ptotal=$total
+            use=$(awk '/^usage_usec /{print $2}' "$cg/cpu.stat" 2>/dev/null)
+            thr=$(awk '/^throttled_usec /{print $2}' "$cg/cpu.stat" 2>/dev/null)
+            mem=$(cat "$cg/memory.current" 2>/dev/null || echo 0)
+            waits=$(psql -h localhost -U postgres -Atc "SELECT string_agg(k || '=' || n, ' ' ORDER BY n DESC) FROM (SELECT coalesce(wait_event_type || ':' || wait_event, 'CPU') AS k, count(*) AS n FROM pg_stat_activity WHERE state = 'active' AND pid <> pg_backend_pid() AND backend_type = 'client backend' GROUP BY 1) w" 2>/dev/null)
             conns=$(psql -h localhost -U postgres -Atc "SELECT count(*) FROM pg_stat_activity" 2>/dev/null)
-            procs=$(ps -e --no-headers | wc -l)
-            pg=$(docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}}' "$PG_ID" 2>/dev/null)
-            echo "$(date -u +%T) load=$(cut -d' ' -f1-3 /proc/loadavg | tr ' ' ,) mem=$(( $(cat $cg/memory.current) / 1048576 ))M $thr cpu_psi=$psi pg_conns=$conns procs=$procs pg=[$pg]"
-            sleep 15
+            pg=$(docker stats --no-stream --format '{{.CPUPerc}}' "$PG_ID" 2>/dev/null)
+            echo "$(date -u +%T) load=$(cut -d' ' -f1 /proc/loadavg) node_busy=${node_busy}% usage_usec=$use throttled_usec=$thr mem=$((mem / 1048576))M procs=$(ps -e --no-headers | wc -l) conns=$conns pg_cpu=$pg active=[$waits]"
           done
           EOF
           nohup bash "$RUNNER_TEMP/sample.sh" > "$RUNNER_TEMP/sampler.log" 2>&1 &
@@ -208,6 +221,12 @@ jobs:
           echo "--- kernel OOM lines (count, then last 3 with digits masked)"
           sudo dmesg 2>/dev/null | grep -c -i -E "out of memory|oom-kill|killed process"
           sudo dmesg 2>/dev/null | grep -i -E "out of memory|oom-kill|killed process" | tail -3 | sed -E 's/[0-9]+/N/g'
+          echo "--- database activity"
+          psql -h localhost -U postgres -Atc "SELECT 'wal_bytes=' || pg_wal_lsn_diff(pg_current_wal_lsn(), '$(cat "$RUNNER_TEMP/wal-start")')"
+          psql -h localhost -U postgres -Atc "SELECT 'checkpoints timed=' || checkpoints_timed || ' requested=' || checkpoints_req || ' write_ms=' || checkpoint_write_time || ' sync_ms=' || checkpoint_sync_time FROM pg_stat_bgwriter"
+          psql -h localhost -U postgres -Atc "SELECT 'commits=' || sum(xact_commit) || ' rollbacks=' || sum(xact_rollback) || ' deadlocks=' || sum(deadlocks) || ' temp_bytes=' || sum(temp_bytes) FROM pg_stat_database"
+          echo "--- active backend wait events over the run (samples)"
+          grep -o 'active=\[[^]]*\]' "$RUNNER_TEMP/sampler.log" | tr -d '[]' | sed 's/^active=//' | tr ' ' '\n' | awk -F= 'NF==2{s[$1]+=$2} END{for (k in s) print s[k], k}' | sort -rn | head -15
           echo "--- database errors (counts)"
           docker logs "$PG_ID" > "$RUNNER_TEMP/pg.log" 2>&1
           for p in "too many clients" "remaining connection slots" "lock timeout" "deadlock detected" "could not resize shared memory" "No space left" "terminating connection"; do
@@ -221,7 +240,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: phy-trial-${{ matrix.side }}-n${{ matrix.workers }}
+          name: phy-trial-${{ matrix.side }}-n${{ matrix.workers }}-${{ matrix.pg }}
           path: |
             agent-shard-junit.xml
             pytest.log
