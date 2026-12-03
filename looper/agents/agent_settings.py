@@ -851,9 +851,33 @@ async def load_agent_settings(
             return replace(settings, profile=builtin_resolved_profile(),
                            profile_error=f"cannot read the built-in model binding ({type(exc).__name__})")
         settings = replace(settings, profile=profile)
+    if profile_id is None and (problem := _inherited_processor_problem(AgentType(role), settings)):
+        return replace(settings, profile_error=problem)
     if static:
         return replace(settings, profile_error=profile_problem(settings.profile, AgentType(role)))
     return await _check_profile_settings(settings, AgentType(role), wait=wait)
+
+
+def _inherited_processor_problem(role: AgentType, settings: AgentSettings) -> str | None:
+    """Why the processor refuses a profile it only inherits (the shared or the project default), None otherwise.
+
+    A runtime that declares the roles it serves took the processor's extraction shape in later: the processor runs on
+    it only when it is chosen for the processor (its role, in a project, or by a schedule). The shared and the project
+    default are not validated for the processor when they are saved, so an installation whose default is such a
+    profile keeps refusing the processor as before, instead of sending chat messages to another provider. The
+    reason is the one the runtime gave before it served the shape."""
+    from .runtimes import ADAPTERS, ROLE_RESULT_SHAPES, ResultShape, serves_role, served_roles
+
+    if role is not AgentType.PROCESSOR or settings.profile_source not in (Layer.SYSTEM, Layer.PROJECT):
+        return None
+    adapter = ADAPTERS.get(settings.profile.runtime.type)
+    if adapter is None or not serves_role(adapter, role.value):
+        return None  # served by every runtime, or refused by the usual check
+    others = sorted(r for r in served_roles(adapter) if ROLE_RESULT_SHAPES[r] is not ResultShape.EXTRACTION)
+    if adapter.result_shapes is None or not others:
+        return None
+    return (f"Agent Profile {settings.profile.name!r} cannot run the processor: its runtime "
+            f"{settings.profile.runtime.type!r} runs only the {', '.join(others)}")
 
 
 async def fallback_settings(settings: AgentSettings, role: AgentType) -> AgentSettings | None:

@@ -2863,7 +2863,12 @@ Manager tools.
   the processor). DSH declares every shape, so every role whose launch has no
   tool is served; a stored DSH runtime without `no_tools` is still refused. The
   roles it served before keep working, the task Manager
-  included. The outbound check's verdict gates a message the same way on DSH as
+  included. The processor runs on DSH only when a DSH profile is chosen for it
+  (its role layer, its role in a project, or its schedule): a DSH profile it
+  merely inherits from the shared or the project default is refused with the
+  runtime's earlier reason (`agent_settings._inherited_processor_problem`),
+  because those layers are not checked for the processor when saved and chat
+  messages must not move to another provider without that choice. The outbound check's verdict gates a message the same way on DSH as
   elsewhere: a timeout, a crash, an empty or an unparseable reply blocks it. Only this launch replaces the system prompt
   (`replaces_prompt_without_tools`, read through `runtimes.can_replace_for`):
   Looper's text is then the whole system prompt and DSH adds no section. The
