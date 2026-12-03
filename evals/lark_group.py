@@ -247,8 +247,10 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
                                    "WHERE channel_id='channel-lark'", json.dumps({
                                        "profile": "cli_main", "allowed_open_ids": [stand_in.OPEN_ID],
                                        "allowlist_app_id": "cli_main",
-                                       # The operator's direct chat is the user's own turn (the vault conversations).
-                                       **({"operator_sender_id": stand_in.OPEN_ID} if conversation in VAULT else {}),
+                                       # The operator's direct chat is the user's own turn (the vault conversations);
+                                       # a completion turn in a direct chat runs only for the operator.
+                                       **({"operator_sender_id": stand_in.OPEN_ID}
+                                          if conversation in VAULT or conversation == "completion-direct" else {}),
                                        **(session.channel_config(stand_in) if session else {})}))
             finally:
                 await pool.close()
