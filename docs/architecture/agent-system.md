@@ -2856,8 +2856,8 @@ Manager tools.
   (`loopercli dsh-plugins register`, operator-only, confirmed with the file list and fingerprint; see
   [the RFC](rfcs/dsh-runtime-v0.zh-CN.md), section 10). An Agent Profile may pin registered plugins in
   `engine_options.dsh_plugins` (experimental, off until an operator turns on the `dsh.plugins.enabled` switch; see
-  section 11 of the RFC). Only a Worker may run such a profile, and the DSH `sdk` entry that loads them is not yet
-  launchable, so a launch with plugins fails closed. The DSH effort accepts `off`, `low`, `high` and `max`; empty stays `high`.
+  section 11 of the RFC). Only a Worker may run such a profile, and only on the experimental DSH `sdk` Worker path
+  (`[runtimes] dsh = "sdk"` with `dsh_sdk_worker = "on"`); everywhere else a launch with plugins fails closed. The DSH effort accepts `off`, `low`, `high` and `max`; empty stays `high`.
   Any saved model of the provider is accepted and its id is sent unchanged,
   so a gateway's own model ids work; only the catalog aliases
   `deepseek-flash[1m]` and `deepseek-v4-pro[1m]` lose their `[1m]` suffix on
@@ -2986,8 +2986,14 @@ Manager tools.
   plugin inside the process and refuses request N + 1 before it leaves, so the endpoint never
   receives it (every model call counts, including the session's own helper calls). Until the admission gateway ships, a plugin can still read this
   Profile's model API key, and so can the model's shell through the process table. The step's
-  output, usage and session id are recorded as on the runner path. Platform tools, per-request admission,
-  steering, agent rooms, read-only runs and Agent Profile plugins are not on this path yet.
+  output, usage and session id are recorded as on the runner path. A Worker whose Agent Profile pins plugins
+  takes this path with a launch plan made when the run launches: the operator's switch is read then, every plugin
+  is verified against the store (a changed byte, a missing or unselected version refuses the launch before any
+  model process starts), the stored trees are referenced read-only from a fresh per-launch DSH home, the guard
+  allowlist is extended by exactly the tools recorded at registration, and the launch manifest (plugin names,
+  versions, fingerprints, config hashes, patch hash) is added to the step's run record. A refusal is a typed
+  step failure (`plugin_launch_refused`). Platform tools, per-request admission, steering, agent rooms and
+  read-only runs are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
   `cost` is the largest measured RSS of a running session's process tree, or the
