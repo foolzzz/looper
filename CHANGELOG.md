@@ -18,6 +18,24 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.53] - 2026-12-03
+
+Frozen at `caaa0efc5` (the merge of [#2005](https://github.com/foolzzz/looper/pull/2005)): everything merged to main after tag `v2.15.51`, up to that commit; it includes v2.15.52's frontend changes. The release body is [docs/releases/v2.15.53.md](docs/releases/v2.15.53.md). Two additive database migrations (2260 `activity_category`, 2270 `profile_engine_options`) and no dependency change. Read Before you upgrade in the release body first.
+
+### Added
+
+- **An obs-srv backend for the knowledge vault** ([#1973](https://github.com/foolzzz/looper/pull/1973), [#2005](https://github.com/foolzzz/looper/pull/2005)): optional, off by default, confined to a root folder (or an explicit whole-vault choice), with a probe on save. The vault tools and the operator profile work on it; memory and a project's `knowledge_dir` need the local files backend.
+- **Settings → 模型使用** ([#2013](https://github.com/foolzzz/looper/pull/2013)): a read-only page of every place Looper calls a model.
+- **Experimental, default off:** a sandbox for the default Manager's shell on macOS ([#1970](https://github.com/foolzzz/looper/pull/1970), [#1986](https://github.com/foolzzz/looper/pull/1986)); a per-message steer, backend only ([#2008](https://github.com/foolzzz/looper/pull/2008)); the DSH sdk transport and local DSH plugins ([#1989](https://github.com/foolzzz/looper/pull/1989), [#1990](https://github.com/foolzzz/looper/pull/1990), [#1991](https://github.com/foolzzz/looper/pull/1991), [#1993](https://github.com/foolzzz/looper/pull/1993), [#1995](https://github.com/foolzzz/looper/pull/1995), [#1999](https://github.com/foolzzz/looper/pull/1999), [#2007](https://github.com/foolzzz/looper/pull/2007), [#2011](https://github.com/foolzzz/looper/pull/2011)).
+
+### Changed
+
+- **The work list groups tasks by whether they need a reply, its columns resize, and unread marks follow notifying activity only** ([#2001](https://github.com/foolzzz/looper/pull/2001), [#2003](https://github.com/foolzzz/looper/pull/2003), [#1976](https://github.com/foolzzz/looper/pull/1976); migration 2260).
+- **One confirmation creates and starts a task** ([#1984](https://github.com/foolzzz/looper/pull/1984)); an API client's relay creates a task only when it says the user agreed ([#1996](https://github.com/foolzzz/looper/pull/1996)).
+- **Prompt texts, settings-layer environment variables and provider routes need confirmation or the operator** ([#1958](https://github.com/foolzzz/looper/pull/1958), [#1959](https://github.com/foolzzz/looper/pull/1959), [#1963](https://github.com/foolzzz/looper/pull/1963)): a client token can no longer change them.
+- **Group turns stay out of the session that holds the resident operator profile** ([#1971](https://github.com/foolzzz/looper/pull/1971), [#1982](https://github.com/foolzzz/looper/pull/1982)); runs under the outbound review hook get the project's instruction files ([#1972](https://github.com/foolzzz/looper/pull/1972)); mid-turn input fixes ([#1988](https://github.com/foolzzz/looper/pull/1988)).
+- **A kept run waits up to 30 s for its keeper** ([#1997](https://github.com/foolzzz/looper/pull/1997)); a timed-out schedule alert is resent after a delivery outage ([#1980](https://github.com/foolzzz/looper/pull/1980)); lane preemption no longer restarts the resident in the early window ([#2000](https://github.com/foolzzz/looper/pull/2000)); operator sign-in file reads leave the event loop ([#2002](https://github.com/foolzzz/looper/pull/2002)); a schedule you turned off no longer counts as failing ([#2016](https://github.com/foolzzz/looper/pull/2016)).
+
 ## [2.15.52] - 2026-12-01
 
 A frontend-only patch release on top of v2.15.51, cut from the `v2.15.51` tag with the three work-page pull requests below. The release body is [docs/releases/v2.15.52.md](docs/releases/v2.15.52.md). No backend, API, database or dependency change; a v2.15.51 backend serves it.

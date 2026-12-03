@@ -59,6 +59,7 @@ The types: ``claude-code`` (``claude_code``), ``codex`` (``codex``), ``omp``
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -68,6 +69,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
 
+from ... import child_env
 from ..chat_scopes import LaunchMode
 from ..system_prompt_mode import SystemPromptMode as SystemPromptMode
 from .channel import RunChannel as RunChannel, StreamChannel as StreamChannel
@@ -562,6 +564,22 @@ class RuntimeAdapter(ABC):
     # the user can stop the Manager's reply. A session run per turn has no such channel: a stop is refused, never
     # turned into a kill (``ResidentSession.can_interrupt`` says it of a running session).
     can_interrupt: ClassVar[bool] = False
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Every adapter's ``environment`` comes out without the knowledge vault's variables (``OBS_*``), whichever
+        layer set them (Agent settings, a provider's variables). Wrapped here once, so a runtime added later has it
+        too; an adapter that extends another one (Coco, the DSH and pi runners) is wrapped again, which is harmless."""
+        super().__init_subclass__(**kwargs)
+        own = cls.__dict__.get("environment")
+        if own is None or getattr(own, "vault_free", False):
+            return
+
+        @functools.wraps(own)
+        def environment(self: RuntimeAdapter, launch: Launch) -> dict[str, str]:
+            return child_env.without_vault(own(self, launch))
+
+        environment.vault_free = True  # type: ignore[attr-defined]
+        cls.environment = environment  # type: ignore[method-assign]
 
     def is_model_event(self, event: Mapping[str, Any]) -> bool:
         """A response or nonzero token usage; launcher initialization alone is not evidence."""
