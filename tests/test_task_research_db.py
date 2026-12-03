@@ -90,3 +90,25 @@ def test_a_database_without_the_column_gets_it_and_reopens_idempotently(monkeypa
         with pytest.raises(asyncpg.PostgresError, match="cannot change"):
             await pool.execute("UPDATE tasks SET research = $1::jsonb WHERE id = 'r1'", '{"budget_usd": 1}')
     run_db(run, monkeypatch)
+
+
+def test_the_room_and_the_planner_operations_read_a_research_task_without_a_room(monkeypatch):
+    """A project with the room on still gives a research task none: the room's three readers and the Planner
+    operations' settings all decide from the task."""
+    from looper.agents.ops import planner as ops_planner
+    from looper.agents.room import RoomService
+    from looper.agents.ops import ErrorCode, OpError
+
+    async def run(pool):
+        await _task(pool, research=MARKER)
+        await _task(pool, "o1")
+        room = RoomService(batch_seconds=0)
+        assert await room.enabled("o1") is True  # positive control: the project's room is on
+        assert await room.enabled("r1") is False
+        with pytest.raises(OpError) as refused:
+            await room._context("r1")
+        assert refused.value.code == ErrorCode.FORBIDDEN
+        assert (await room._context("o1")) is not None
+        assert (await ops_planner._execution(await tasks.get_task("o1", pool=pool))).room_on is True
+        assert (await ops_planner._execution(await tasks.get_task("r1", pool=pool))).room_on is False
+    run_db(run, monkeypatch)

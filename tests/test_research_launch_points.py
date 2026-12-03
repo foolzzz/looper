@@ -100,7 +100,16 @@ def test_a_research_planner_does_not_start_on_a_runtime_that_only_checks(agent_d
 
 @pytest.fixture
 def stand_in_launch(monkeypatch):
-    launch = Mock(side_effect=Reached("the launch was built"))
+    """Stands in for ``Launch``: the first call (the access check) builds a real launch, the second ends the run, so
+    both launch points of a run are recorded."""
+    real = worker.Launch
+
+    def build(*args, **kwargs):
+        if launch.call_count == 1:
+            return real(*args, **kwargs)
+        raise Reached("the launch was built")
+
+    launch = Mock(side_effect=build)
     monkeypatch.setattr(worker, "Launch", launch)
     return launch
 
@@ -129,7 +138,7 @@ def _run_worker(tmp_path, monkeypatch, task, *, review=False, settings=None):
 def test_the_run_of_a_research_task_launches_with_local_reading_only(
         tmp_path, monkeypatch, agent_db, stand_in_launch, review):
     _run_worker(tmp_path, monkeypatch, RESEARCH_TASK, review=review)
-    assert stand_in_launch.call_args_list and all(
+    assert len(stand_in_launch.call_args_list) == 2 and all(
         call.kwargs["access"] is Access.EXPLORE for call in stand_in_launch.call_args_list)
 
 
