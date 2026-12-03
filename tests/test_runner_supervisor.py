@@ -69,6 +69,12 @@ def fake_runner():
                 Path("observed.tmp").replace("observed.json")
             if options.get("slow_initialize"):
                 time.sleep(0.25 if options["slow_initialize"] is True else options["slow_initialize"])
+            if options.get("initialize_gate"):
+                # An explicit two-file gate: the host proves the process spawned and reached
+                # initialize, then releases it. Startup tests wait on these files, not wall clock.
+                Path("initialize-held").write_text("1")
+                while not Path("initialize-go").exists():
+                    time.sleep(0.01)
             result = {"protocol_version": options.get("version", "0.1"),
                 "runner": {"kind": options.get("kind", "fake"), "version": "1"}, "sdk": {"name": "fake", "version": "1"},
                 "capabilities": {"max_sessions": options.get("cap", 4),
