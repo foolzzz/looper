@@ -153,6 +153,9 @@ def _parser() -> argparse.ArgumentParser:
                       help="enable delivery recovery in every disposable Manager dialog")
     talk.add_argument("--untrusted-fence", action="store_true",
                       help="turn untrusted_fence.enabled on in every dialog's database (outside content fenced)")
+    talk.add_argument("--fresh-install", action="store_true",
+                      help="no dialog switches on the ledger, the research order, delivery recovery or stable "
+                           "context: the settings table keeps what a new install has")
     talk.add_argument("--reps", type=_reps, default=1, help=_REPS_HELP)
     talk.add_argument("--jobs", type=_jobs, default=1, help=_JOBS_HELP)
     talk.add_argument("--case-budget-usd", type=_case_budget, help=_CASE_BUDGET_HELP)
@@ -376,6 +379,7 @@ def _dialogs(args: argparse.Namespace) -> int:
             leads_fulltext=args.leads_fulltext,
             delivery_guard=args.delivery_guard,
             untrusted_fence=args.untrusted_fence,
+            fresh_install=args.fresh_install,
             claude_bin=args.claude,
         )
     except (ValueError, runner.EvalError) as exc:
