@@ -504,3 +504,56 @@ def test_coco_consult_and_a_turned_off_role_are_listed_as_not_evaluated() -> Non
         ((profile.id, profile.name, profile),), ())
     assert "consulted" not in (view["problem"] or "")
     assert "runnable" not in view
+
+
+def test_profile_view_includes_dsh_engine_options_and_off_effort_only_when_present() -> None:
+    from looper.agents.engine_options import EngineOptions, PluginRef
+    from looper.agents.profile_registry import Endpoint, ModelSpec, ProviderSpec, ResolvedAgentProfile, ResolvedModel
+    from looper.agents.runtimes import VendorType, adapter
+
+    operation = model_uses_api.OPERATIONS[0]
+    default_view = assemble_use(_BY_ID["worker"], _settings(), (), ())
+    assert "engine_options" not in default_view["profile"]
+
+    dsh = adapter("dsh")
+    provider = ProviderSpec("prov-dsh", "dsh-provider", VendorType.CUSTOM, AuthKind.API_KEY, api_key=None)
+    model = ModelSpec("model-dsh", provider.id, "synthetic-dsh-model", ApiProtocol.OPENAI_CHAT)
+    resolved = ResolvedModel(model, provider, Endpoint(provider.id, ApiProtocol.OPENAI_CHAT, "https://example.invalid/v1"))
+    plugin = PluginRef(
+        id="lint-plugin", name="@example/lint", version="1.2.3",
+        fingerprint="a" * 64, config={"secret_token": "never-leaked"},
+    )
+    with_plugins = ResolvedAgentProfile(
+        "prof-dsh", "dsh/worker-off",
+        RuntimeSpec("rt-dsh", "dsh", "dsh", capabilities=dsh.capabilities),
+        model.id, effort="off", engine_options=EngineOptions(dsh_plugins=(plugin,)), resolved_model=resolved,
+    )
+    view = assemble_use(_BY_ID["worker"], _installed(with_plugins, AgentType.WORKER), (), ())
+    assert view["profile"]["effort"] == "off"
+    assert view["profile"]["engine_options"] == {
+        "dsh_plugins": [{
+            "id": "lint-plugin",
+            "name": "@example/lint",
+            "version": "1.2.3",
+            "fingerprint": "a" * 12,
+            "config_sha256": plugin.config_sha256[:12],
+        }],
+    }
+    assert "never-leaked" not in str(view)
+    assert api_v1.validate_arguments(operation.result, {"uses": [view]}) == {"uses": [view]}
+
+    unreadable = ResolvedAgentProfile(
+        "prof-dsh-bad", "dsh/worker-bad",
+        RuntimeSpec("rt-dsh", "dsh", "dsh", capabilities=dsh.capabilities),
+        model.id, engine_options=EngineOptions(unreadable="raw-damaged-detail:secret-value"),
+        resolved_model=resolved,
+    )
+    bad_view = assemble_use(_BY_ID["worker"], _installed(unreadable, AgentType.WORKER), (), ())
+    assert bad_view["profile"]["engine_options"] == {
+        "dsh_plugins": [],
+        "unreadable": "the stored engine options cannot be read",
+    }
+    assert "raw-damaged-detail" not in str(bad_view)
+    assert "secret-value" not in str(bad_view)
+    assert api_v1.validate_arguments(operation.result, {"uses": [bad_view]}) == {"uses": [bad_view]}
+
