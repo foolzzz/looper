@@ -108,6 +108,26 @@ class TokenRejected(OpError):
         super().__init__(ErrorCode.UNAVAILABLE, message)
 
 
+class WriteScopeRefused(OpError):
+    """obs-srv answered 403 because the key may not write that space; ``writable_spaces`` are the space names the
+    server said it may write. A definite refusal: nothing was written, and asking again cannot change it."""
+
+    def __init__(self, message: str, writable_spaces: tuple[str, ...]) -> None:
+        super().__init__(ErrorCode.FORBIDDEN, message)
+        self.writable_spaces = writable_spaces
+
+
+_SPACE = r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}"
+_WRITABLE = re.compile(rf"it may write: ({_SPACE}(?:, ?{_SPACE}){{0,9}})\s*$")
+
+
+def _writable_spaces(message: str) -> tuple[str, ...]:
+    """The space names after ``it may write:`` in a write-scope refusal; empty unless the whole tail is a plain list
+    of space names (anything else, such as a path, is not quoted)."""
+    found = _WRITABLE.search(message.strip())
+    return tuple(name.strip() for name in found.group(1).split(",")) if found else ()
+
+
 def _vault_required(response: httpx.Response) -> OpError | None:
     try:
         error = response.json()["error"]
@@ -136,6 +156,8 @@ def _refusal(response: httpx.Response, what: str) -> OpError:
         return TokenRejected(f"obs-srv rejected the token: {detail}")
     if status == 429:
         return Transient(ErrorCode.RATE_LIMITED, detail)
+    if status == 403 and (spaces := _writable_spaces(message)):
+        return WriteScopeRefused(detail, spaces)
     if status >= 500 and what == "write":
         return Undecided(detail)
     return OpError(code or ErrorCode.UNAVAILABLE, detail)

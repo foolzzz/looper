@@ -376,6 +376,9 @@ def _refused(error: OpError) -> WriteFailure:
         return WriteFailure("conflict", "base_changed", "base_changed")
     detail = ("obs_srv_token_rejected" if isinstance(error, vault_obs_srv.TokenRejected)
               else "obs_srv_forbidden" if error.code is ErrorCode.FORBIDDEN else "obs_srv_refused")
+    if isinstance(error, vault_obs_srv.WriteScopeRefused):
+        # Only validated space names reach the note (never the server's text, which could name paths).
+        detail += ": writable spaces " + ", ".join(error.writable_spaces)
     return WriteFailure("blocked", "vault_problem", detail)
 
 
@@ -773,7 +776,8 @@ class MemoryWriteService:
         # Implemented below, sharing the exact verifier used before and after a normal merge.
         rows = await conn.fetch("SELECT * FROM memory_candidates WHERE destination = 'vault' AND state = 'writing'")
         for record in rows:
-            await self._reconcile_one(conn, config, settings, repo, record["id"])
+            # A write the previous process sent may still land: wait for its own id as long as the timeout path does.
+            await self._reconcile_one(conn, config, settings, repo, record["id"], settle=SETTLE_SECONDS)
 
     async def _reconcile_one(self, conn, config, settings, repo, cid, *, settle: float = 0.0):
         async with self._candidate(conn, cid) as found:

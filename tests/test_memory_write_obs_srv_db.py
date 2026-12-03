@@ -387,3 +387,61 @@ def test_recovery_is_not_misled_by_a_commit_that_lands_between_two_history_reads
         assert await writer._recover_obs_srv(config, settings, found) == obs.commits[-1]["hash"]
 
     run_db(check, monkeypatch, timeout=40)
+
+
+WRITE_SCOPE_BODY = 'this key may not write space "inbox"; it may write: codex-mem'
+
+
+def test_a_write_scope_refusal_is_typed_not_retried_and_names_the_writable_spaces(monkeypatch, obs):
+    async def check(pool):
+        settings = await configure(obs, pool)
+        cid = await confirmed(pool, settings)
+        obs.refuse_apply = (403, "forbidden", WRITE_SCOPE_BODY)
+        await one_pass(pool, cid)
+        row = await state(pool, cid)
+        assert (row["state"], row["reason"]) == ("blocked", "vault_problem")
+        assert await last_note(pool, cid) == "obs_srv_forbidden: writable spaces codex-mem"
+        assert len(obs.applies()) == 1 and obs.history_requests == 0  # no retry, never "outcome unknown"
+
+    run_db(check, monkeypatch, timeout=40)
+
+
+@pytest.mark.parametrize("message,spaces", [
+    (WRITE_SCOPE_BODY, ("codex-mem",)),
+    ('this key may not write space "root"; it may write: codex-mem, notes_2', ("codex-mem", "notes_2")),
+    ("this key may not write space \"x\"; it may write: ../../etc, a b", ()),
+    ("writes to this space are denied", ())])
+def test_the_writable_spaces_are_parsed_from_the_refusal_and_never_quote_other_text(message, spaces):
+    import httpx
+    response = httpx.Response(403, json={"error": {"code": "forbidden", "message": message}})
+    error = vault_obs_srv._refusal(response, "write")
+    assert isinstance(error, vault_obs_srv.WriteScopeRefused) == bool(spaces)
+    assert getattr(error, "writable_spaces", ()) == spaces
+    assert error.code is ErrorCode.FORBIDDEN
+
+
+def test_startup_reconciliation_waits_for_a_write_that_lands_late_and_does_not_write_it_again(monkeypatch, obs):
+    async def check(pool):
+        settings = await configure(obs, pool)
+        cid = await confirmed(pool, settings)
+        monkeypatch.setattr(vault_obs_srv, "TIMEOUT_SECONDS", 0.3)
+        monkeypatch.setattr(writer, "SETTLE_SECONDS", 4.0)
+        monkeypatch.setattr(writer, "SETTLE_INTERVAL", 0.1)
+        await sup.move(pool, cid, "writing", "claim", note="x")
+        found = await store.get(cid, db=pool)
+        late = {"hash": "b" * 40, "subject": writer.reason_line(found),
+                "before": {sup.NOTE["path"]: None, sup.INDEX["path"]: INDEX_TEXT},
+                "files": {sup.NOTE["path"]: sup.NOTE["content"],
+                          sup.INDEX["path"]: INDEX_TEXT + sup.INDEX["line"] + "\n"}}
+
+        async def land():
+            await asyncio.sleep(0.8)  # the write the dead process sent lands after the restart's first look
+            obs.commits.append(late)
+            obs.notes.update(late["files"])
+
+        landing = asyncio.create_task(land())
+        await writer.MemoryWriteService(None, db=pool).reconcile()
+        await landing
+        assert (await state(pool, cid))["state"] == "written" and not obs.applies()
+
+    run_db(check, monkeypatch, timeout=60)
