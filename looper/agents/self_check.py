@@ -612,8 +612,15 @@ async def gateway_check(*, runtime_root: Path | None = None, database_url: str =
 
 # The checks of the runtimes' own logins, by id: what reads each now (``/api/v1/system/status`` reads them on every poll).
 LOGIN_CHECKS = {"codex_login": codex_login_check, "grok_login": grok_login_check,
-                "cursor_login": cursor_login_check, "agy_login": agy_login_check, "coco_login": coco_login_check, "ttadk": ttadk_check,
+                "cursor_login": cursor_login_check, "coco_login": coco_login_check, "ttadk": ttadk_check,
                 "llmrec": llmrec_check, "gateway": gateway_check}
+
+# Agy's login check exists only where the operator switched the runtime on (``LOOPER_AGY_RUNTIME``): with it off the
+# status endpoint, its refresh and the startup log are what they were.
+from .runtimes.agy import enabled as _agy_enabled  # noqa: E402
+
+if _agy_enabled():
+    LOGIN_CHECKS["agy_login"] = agy_login_check
 
 
 async def provider_limit_checks_for_database(database_url: str) -> list[Check]:

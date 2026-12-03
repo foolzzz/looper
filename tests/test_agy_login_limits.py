@@ -187,7 +187,7 @@ def test_a_signed_out_login_is_a_failing_login_check_that_needs_you_lists():
     check = self_check.check_agy_login(1, agy_login.LoginStatus(agy_login.LoginState.NOT_LOGGED_IN,
                                                                  agy_login.SIGNED_OUT_NOTICE))
     assert check.id == "agy_login" and check.status == self_check.FAIL and agy_login.SIGNED_OUT_NOTICE in check.detail
-    assert "agy_login" in attention.LOGIN_CHECKS and "agy_login" in self_check.LOGIN_CHECKS
+    assert "agy_login" in attention.LOGIN_CHECKS
     items = attention._login_items([check.to_dict()])
     assert [item["key"] for item in items] == ["login:agy_login"]
     assert agy_login.SIGNED_OUT_NOTICE in items[0]["facts"]["detail"]
@@ -205,6 +205,17 @@ def test_the_agy_login_check_is_skipped_without_an_agent_profile_or_a_database()
     assert self_check.check_agy_login(1, None).status == self_check.PENDING
     ok = self_check.check_agy_login(1, agy_login.LoginStatus(agy_login.LoginState.LOGGED_IN, "signed in"))
     assert ok.status == self_check.OK
+
+
+def test_the_status_refresh_table_has_no_agy_entry_unless_the_runtime_is_on():
+    import subprocess
+    import sys
+
+    code = "import looper.agents.self_check as s; print('agy_login' in s.LOGIN_CHECKS)"
+    for value, expected in (("", "False"), ("1", "True")):
+        env = {**os.environ, "LOOPER_AGY_RUNTIME": value}
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True)
+        assert done.stdout.strip() == expected
 
 
 def test_the_startup_checks_have_no_agy_slot_while_the_runtime_is_off(monkeypatch):
