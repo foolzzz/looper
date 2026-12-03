@@ -97,6 +97,7 @@ def test_hourly_housekeeping_prunes_expired_chat_attachments_and_reports_count(t
     monkeypatch.setattr(housekeeping.proactive_deliveries, "purge", AsyncMock(return_value=0))
     monkeypatch.setattr(housekeeping.proactive_deliveries, "clear_bodies", AsyncMock(return_value=0))
     monkeypatch.setattr(housekeeping.idle_checks, "purge", AsyncMock(return_value=0))
+    monkeypatch.setattr(housekeeping.attention_acks, "housekeeping", AsyncMock(return_value=0))
     monkeypatch.setattr(housekeeping.decision_snapshots, "enabled", AsyncMock(return_value=False))
     monkeypatch.setattr(housekeeping, "_prune_llm_requests", AsyncMock())
     from looper.agents import skill_versions
