@@ -22,7 +22,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from . import chat_settings, server_address, task_manager_project_instructions, task_manager_readback, task_manager_sandbox
+from . import chat_settings, server_address, vault, task_manager_project_instructions, task_manager_readback, task_manager_sandbox
 from .agent_settings import Launch
 from .claude_cli import ResidentClaude, TurnGuard, mcp_rule
 from .runtimes import CLAUDE_CODE, library_mcp_servers
@@ -51,6 +51,7 @@ class RefusalReason(StrEnum):
     READBACK_UNANSWERED = "readback_unanswered"  # the check before the turn got no usable answer
     RUNTIME_UNSUPPORTED = "runtime_unsupported"  # the Manager's Agent Profile runs on a runtime other than Claude Code
     WORK_DIR_NOT_ISOLATED = "work_dir_not_isolated"  # the work directory is not an isolated one (``isolation_problem``)
+    VAULT_SETTING_UNREADABLE = "vault_setting_unreadable"  # the knowledge vault setting cannot be read: no denial known
 
 
 class SandboxRefused(RuntimeError):
@@ -170,12 +171,13 @@ def unsupported(launch: Launch) -> str | None:
 
 
 def _build(launch: Launch, runtime_root: Path, work_dir: Path,
-           config_file: Path | None) -> task_manager_sandbox.ShellSandbox:
+           config_file: Path | None, denials: vault.SandboxDenials) -> task_manager_sandbox.ShellSandbox:
     return task_manager_sandbox.shell_sandbox(
         work_dir, environments=(launch.runtime.environment(launch), dict(os.environ)), runtime_root=runtime_root,
         config_file=config_file, service=server_address.read(runtime_root),
         allowed_domains=chat_settings.manager_shell_sandbox_domains(),
-        mcp_rules=[mcp_rule(name) for name in library_mcp_servers(launch.library)])
+        mcp_rules=[mcp_rule(name) for name in library_mcp_servers(launch.library)], vault_url=denials.url,
+        vault_admin_url=denials.admin_url, vault_token_file=denials.token_file)
 
 
 async def attach(launch: Launch, *, runtime_root: Path, work_dir: Path, config_file: Path | None) -> Launch:
@@ -186,8 +188,16 @@ async def attach(launch: Launch, *, runtime_root: Path, work_dir: Path, config_f
         logger.error("the Manager's shell sandbox needs an isolated work directory (%s); this turn is not run",
                      problem[0].value)
         raise SandboxRefused(RefusalReason.WORK_DIR_NOT_ISOLATED, f"{problem[1]}（{problem[0].value}）")
+    # The obs-srv addresses of the knowledge vault (when that is its backend) are denied like Looper's own port, and its
+    # token file for reading. They come from the raw stored setting: when that cannot be read, the shell does not start.
     try:
-        box = await asyncio.to_thread(_build, launch, runtime_root, work_dir, config_file)
+        denials = await vault.sandbox_denials()
+    except (OSError, ValueError) as exc:
+        logger.error("the Manager's shell sandbox cannot read the knowledge vault setting; this turn is not run: %s", exc)
+        raise SandboxRefused(RefusalReason.VAULT_SETTING_UNREADABLE,
+                             f"读不到知识库设置，无法确定要拒绝的 vault 地址（{exc}）") from None
+    try:
+        box = await asyncio.to_thread(_build, launch, runtime_root, work_dir, config_file, denials)
     except (OSError, ValueError) as exc:
         logger.error("the Manager's shell sandbox cannot be built; this turn is not run: %s", exc)
         raise SandboxRefused(RefusalReason.LAUNCH_NOT_BUILT, "启动配置生成失败（读不到服务地址或路径）") from None

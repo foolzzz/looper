@@ -26,6 +26,7 @@ the settings reference that could widen the boundary). Verified against Claude C
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import sys
 from collections.abc import Iterable, Mapping, Sequence
@@ -33,6 +34,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 # F9: the one place the built-in allowlist lives. Everything else Claude Code ships is out: Read, Grep, Glob, Write,
 # Edit, NotebookEdit, WebFetch, WebSearch, Monitor, SendMessage, EnterWorktree, LSP, the Cron tools, TodoWrite,
@@ -54,12 +56,16 @@ DIRECT_DROPPED_ENV = (*FORBIDDEN_ENV, *(name.lower() for name in FORBIDDEN_ENV),
 
 # F10: subdirectories of ~/.config (or $XDG_CONFIG_HOME) that hold credentials. Not the whole directory: git reads
 # ~/.config/git/config and other tools keep their settings there.
-CONFIG_CREDENTIAL_DIRS = ("gh", "hub", "gcloud", "glab-cli", "op", "Bitwarden CLI")
+# ``obs-cli`` holds the knowledge-vault client's keys (Looper's own and other agents', an admin key among them);
+# ``cursor`` is the XDG form of Cursor's configuration directory (MCP server definitions with inline keys).
+CONFIG_CREDENTIAL_DIRS = ("gh", "hub", "gcloud", "glab-cli", "op", "Bitwarden CLI", "obs-cli", "cursor")
 # Credential files under ~/.config (git keeps its credential store beside its configuration).
 CONFIG_CREDENTIAL_FILES = ("git/credentials",)
 # Plain files in HOME that hold credentials.
 HOME_CREDENTIAL_FILES = (".netrc", ".git-credentials", ".npmrc", ".pypirc", ".vault-token", ".sentryclirc",
                          ".cargo/credentials.toml", ".gem/credentials", ".pulumi/credentials.json")
+# System-wide control sockets of the container engine (denied for reading, real paths included).
+SYSTEM_CONTAINER_SOCKETS = ("/var/run/docker.sock", "/run/docker.sock")
 # Credential directories in HOME (cloud, cluster, registry and infrastructure logins).
 HOME_CREDENTIAL_DIRS = (".docker", ".kube", ".azure", ".terraform.d", ".fly")
 # Shell history often holds tokens typed on a command line.
@@ -252,6 +258,14 @@ def read_deny_entries(environment: Mapping[str, str], runtime_root: Path,
     logins.append(home / ".copilot")
     if (environment.get("COPILOT_HOME") or "").strip():
         logins.append(Path(environment["COPILOT_HOME"]).expanduser())
+    # Other agent CLIs that can hold MCP servers keep a server's inline bearer key in their own configuration: Cursor
+    # (``~/.cursor``), Gemini/Antigravity (``~/.gemini``; ``GEMINI_CLI_HOME`` replaces the home it sits under) and omp
+    # (``~/.omp``; its agent directory can be moved by ``PI_CODING_AGENT_DIR``). The variable names are the CLIs'
+    # documented ones, not checked against an installed CLI here.
+    logins += [home / ".cursor", home / ".gemini", home / ".omp"]
+    for variable, suffix in (("CURSOR_CONFIG_DIR", ""), ("GEMINI_CLI_HOME", ".gemini"), ("PI_CODING_AGENT_DIR", "")):
+        if (environment.get(variable) or "").strip():
+            logins.append(Path(environment[variable]).expanduser() / suffix)
     credentials = (
         home / ".ssh",  # SSH keys
         home / ".aws",  # cloud credentials
@@ -278,6 +292,11 @@ def read_deny_entries(environment: Mapping[str, str], runtime_root: Path,
     looper = (
         *clients,
         home / ".config" / "looper",  # the default client directory, also when XDG_CONFIG_HOME moves it elsewhere
+        home / ".config" / "obs-cli",  # likewise the vault client's default directory (its keys)
+        # The container engine's control sockets (a connection gives every container and volume; obs-srv may run in
+        # one). What refuses a connection is ``allowUnixSockets`` pinned empty; the read denial of these paths is
+        # listed with the other control paths and is not relied on as a second defence.
+        home / ".docker" / "run" / "docker.sock", *map(Path, SYSTEM_CONTAINER_SOCKETS),
         home / ".looper",  # the default runtime root, when the active one is elsewhere
         runtime_root,  # Looper's ops file, tokens, generated MCP configs and launch settings
         *([config_file] if config_file is not None else []),  # the ops file, when it lives elsewhere
@@ -385,6 +404,30 @@ def service_denied_domains(host: str, port: int) -> tuple[str, ...]:
     elif host:
         hosts.append(host)
     return tuple(f"{name}:{port}" for name in dict.fromkeys(hosts))
+
+
+def vault_denied_domains(url: str | None) -> tuple[str, ...]:
+    """The denied spellings of the obs-srv address a knowledge vault is configured with (none when it has none).
+    Vault access goes through Looper's own tools outside the sandbox, so a sandboxed command needs no path to it. A
+    local server is denied under every spelling of this machine; a remote one under its own host. The port is the
+    URL's, or the scheme's default."""
+    if not url:
+        return ()
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+    except ValueError:
+        return ()
+    if not host or port is None:
+        return ()
+    try:
+        address = ipaddress.ip_address(host.split("%")[0])
+        local = address.is_loopback or address.is_unspecified
+    except ValueError:
+        local = host.lower() == "localhost"
+    if local:
+        return service_denied_domains("127.0.0.1", port)
+    return (f"[{host}]:{port}" if ":" in host else f"{host}:{port}",)
 
 
 def client_deny_paths(environments: Sequence[Mapping[str, str]], work_dir: Path) -> tuple[str, ...]:
@@ -515,16 +558,21 @@ def installation_paths() -> tuple[str, ...]:
 def shell_sandbox(work_dir: Path, *, environments: Sequence[Mapping[str, str]], runtime_root: Path,
                   config_file: Path | None, service: tuple[str, int], allowed_domains: Sequence[str],
                   mcp_rules: Sequence[str], installation: Sequence[str] | None = None,
-                  checkout: str | None = None) -> ShellSandbox:
+                  checkout: str | None = None, vault_url: str | None = None,
+                  vault_admin_url: str | None = None, vault_token_file: str | None = None) -> ShellSandbox:
     """The sandbox of a Manager launch in ``work_dir``. ``environments``: the CLI's first, then any other whose home
     or client file must be protected too (the server's). ``service``: the address Looper's server published.
     ``installation`` (default: the running interpreter's environment and Looper package) and ``checkout`` (the
-    directory above the package) are what the service loads on its next start.
+    directory above the package) are what the service loads on its next start. ``vault_url``: the obs-srv address of
+    the knowledge vault, when that is its backend (denied like the service port); ``vault_admin_url``: its admin
+    address, when the setting names one (denied the same way; none is guessed); ``vault_token_file``: the token file
+    the setting names (denied for reading, as the real path and as written).
     Blocking (resolves paths)."""
     real = os.path.realpath(work_dir)
     read_deny = tuple(dict.fromkeys((
         *(path for environment in environments for path in read_deny_paths(environment, runtime_root, config_file)),
-        *client_deny_paths(environments, work_dir))))
+        *client_deny_paths(environments, work_dir),
+        *((os.path.realpath(vault_token_file), vault_token_file) if vault_token_file else ()))))
     homes = dict.fromkeys(spelling for environment in environments
                           for home in (str(environment.get("HOME") or Path.home()),)
                           for spelling in (home, os.path.realpath(home)))
@@ -567,5 +615,6 @@ def shell_sandbox(work_dir: Path, *, environments: Sequence[Mapping[str, str]], 
         *(f"{tool}({pattern})" for pattern in edit_patterns for tool in ("Edit", "Write")))))
     return ShellSandbox(
         work_dir=real, read_deny=read_deny, write_deny=write_deny,
-        allowed_domains=tuple(allowed_domains), denied_domains=service_denied_domains(*service),
+        allowed_domains=tuple(allowed_domains), denied_domains=tuple(dict.fromkeys((
+            *service_denied_domains(*service), *vault_denied_domains(vault_url), *vault_denied_domains(vault_admin_url)))),
         allow_rules=tuple(dict.fromkeys((*SHELL_ALLOWED_TOOLS, *sorted(mcp_rules)))), deny_rules=deny_rules)
