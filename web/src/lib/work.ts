@@ -77,6 +77,119 @@ const SCROLL_KEY = "looper.work.scroll";
 const SELECTION_KEY = "looper.work.selection";
 const COLLAPSED_KEY = "looper.work.collapsed-projects";
 const ENDED_OPEN_KEY = "looper.work.ended-open";
+const COL_LEFT = "looper.work.col-left";
+const COL_RIGHT = "looper.work.col-right";
+const RIGHT_COLLAPSED = "looper.work.right-collapsed";
+
+/** A stored column width in rem. Missing or unreadable values keep the fallback; out-of-range values clamp. */
+export function columnRem(raw: string | null, fallback: number, min: number, max: number): number {
+  if (raw === null || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+/** The conversation column stays at least this wide, in CSS pixels, while three columns are on screen. */
+export const WORK_CONVERSATION_MIN_PX = 480;
+
+export const WORK_LEFT_COLUMN = { min: 16, max: 28, fallback: 20 };
+export const WORK_RIGHT_COLUMN = { min: 16, max: 32, fallback: 18 };
+
+/** Tailwind `w-2` on a column drag handle. */
+const COLUMN_HANDLE_REM = 0.5;
+
+export interface FitWorkColumnsInput {
+  viewportPx: number;
+  rootPx: number;
+  leftRem: number;
+  rightRem: number;
+  /** The right detail column is in the row (three columns, a task is open, and it is not collapsed). */
+  rightOpen: boolean;
+  /**
+   * Pixels already reserved beside the conversation and outside the two drag handles.
+   * The manager attention column is 20rem once the viewport places it in the row.
+   */
+  reservedPx?: number;
+}
+
+function finiteNumber(value: number, fallback: number): number {
+  return Number.isFinite(value) ? value : fallback;
+}
+
+function clampRem(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+/** Largest 0.1rem whose pixel width does not exceed `px`. */
+function floorTenthRem(px: number, root: number): number {
+  if (!(root > 0)) return 0;
+  return Math.max(0, Math.floor((px / root) * 10 + 1e-6) / 10);
+}
+
+/**
+ * Fit stored side-column widths into the viewport.
+ * Widths that already fit are returned unchanged (still inside their rem range).
+ * When they do not, the right column shrinks first, down to its rem minimum, then the left
+ * column. If the viewport still cannot hold those minima, the right column shrinks below
+ * its minimum, then the left, so the conversation stays at WORK_CONVERSATION_MIN_PX and
+ * the page does not scroll sideways. Shrunk widths are floored to 0.1rem.
+ */
+export function fitWorkColumns(input: FitWorkColumnsInput): { leftRem: number; rightRem: number } {
+  const root = finiteNumber(input.rootPx, 16) > 0 ? finiteNumber(input.rootPx, 16) : 16;
+  const viewport = Math.max(0, finiteNumber(input.viewportPx, 0));
+  const reserved = Math.max(0, finiteNumber(input.reservedPx ?? 0, 0));
+  const handlePx = COLUMN_HANDLE_REM * root;
+  const handles = (input.rightOpen ? 2 : 1) * handlePx;
+  const budget = Math.max(0, viewport - WORK_CONVERSATION_MIN_PX - handles - reserved);
+  const leftWant = clampRem(input.leftRem, WORK_LEFT_COLUMN.min, WORK_LEFT_COLUMN.max, WORK_LEFT_COLUMN.fallback);
+  const rightWant = input.rightOpen
+    ? clampRem(input.rightRem, WORK_RIGHT_COLUMN.min, WORK_RIGHT_COLUMN.max, WORK_RIGHT_COLUMN.fallback)
+    : 0;
+  let leftPx = leftWant * root;
+  let rightPx = rightWant * root;
+  let overflow = leftPx + rightPx - budget;
+  if (overflow <= 0.01) return { leftRem: leftWant, rightRem: rightWant };
+
+  const shrinkToMin = (px: number, minRem: number) => {
+    const taken = Math.min(Math.max(0, overflow), Math.max(0, px - minRem * root));
+    overflow -= taken;
+    return px - taken;
+  };
+  if (input.rightOpen) rightPx = shrinkToMin(rightPx, WORK_RIGHT_COLUMN.min);
+  leftPx = shrinkToMin(leftPx, input.rightOpen ? WORK_LEFT_COLUMN.min : 0);
+  if (overflow > 0 && input.rightOpen) {
+    const taken = Math.min(overflow, rightPx);
+    rightPx -= taken;
+    overflow -= taken;
+  }
+  if (overflow > 0) leftPx = Math.max(0, leftPx - overflow);
+  return {
+    leftRem: floorTenthRem(leftPx, root),
+    rightRem: input.rightOpen ? floorTenthRem(rightPx, root) : 0,
+  };
+}
+
+/** Largest 0.1rem one side may be dragged to without pushing the conversation under its minimum. */
+export function workColumnDragMax(input: {
+  side: "left" | "right";
+  viewportPx: number;
+  rootPx: number;
+  otherRem: number;
+  rightOpen: boolean;
+  reservedPx?: number;
+}): number {
+  const root = finiteNumber(input.rootPx, 16) > 0 ? finiteNumber(input.rootPx, 16) : 16;
+  const viewport = Math.max(0, finiteNumber(input.viewportPx, 0));
+  const reserved = Math.max(0, finiteNumber(input.reservedPx ?? 0, 0));
+  const handlePx = COLUMN_HANDLE_REM * root;
+  const handles = (input.rightOpen ? 2 : 1) * handlePx;
+  const budget = Math.max(0, viewport - WORK_CONVERSATION_MIN_PX - handles - reserved);
+  const bounds = input.side === "left" ? WORK_LEFT_COLUMN : WORK_RIGHT_COLUMN;
+  const otherPx = Math.max(0, finiteNumber(input.otherRem, 0)) * root;
+  const room = Math.max(0, budget - otherPx);
+  return floorTenthRem(Math.min(bounds.max * root, room), root);
+}
 
 function readStore(store: Storage, key: string): string | null {
   try {
@@ -131,6 +244,12 @@ export const workStorage = {
   setCollapsed: (ids: string[]) => writeStore(localStorage, COLLAPSED_KEY, JSON.stringify(ids)),
   endedOpen: () => readStore(localStorage, ENDED_OPEN_KEY) === "true",
   setEndedOpen: (open: boolean) => writeStore(localStorage, ENDED_OPEN_KEY, open ? "true" : "false"),
+  colLeft: () => columnRem(readStore(localStorage, COL_LEFT), 20, 16, 28),
+  setColLeft: (rem: number) => writeStore(localStorage, COL_LEFT, String(rem)),
+  colRight: () => columnRem(readStore(localStorage, COL_RIGHT), 18, 16, 32),
+  setColRight: (rem: number) => writeStore(localStorage, COL_RIGHT, String(rem)),
+  rightCollapsed: () => readStore(localStorage, RIGHT_COLLAPSED) === "true",
+  setRightCollapsed: (collapsed: boolean) => writeStore(localStorage, RIGHT_COLLAPSED, collapsed ? "true" : "false"),
 };
 
 function done<T>(value: T | V1PendingConfirmation): T {

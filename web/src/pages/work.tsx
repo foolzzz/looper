@@ -20,8 +20,8 @@ import { callV1, V1Error } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
 import { TaskStatusMark } from "@/pages/tasks";
 import {
-  awaitingTaskWorkspace, isMissingOperation, isUnstartedTask, markSeen, taskConversationsGet, taskTitle,
-  workStatusLabel, workSelection, workStorage,
+  awaitingTaskWorkspace, fitWorkColumns, isMissingOperation, isUnstartedTask, markSeen, taskConversationsGet, taskTitle,
+  WORK_LEFT_COLUMN, WORK_RIGHT_COLUMN, workColumnDragMax, workStatusLabel, workSelection, workStorage,
 } from "@/lib/work";
 import { isGateShown } from "@/lib/gates";
 import { WorkConversationStateProvider, useWorkConversationStore, workConversationKey } from "@/lib/use-work-conversation-state";
@@ -39,8 +39,10 @@ function detailEpochOf(epochs: Map<string, number>, id: string): number {
   return epochs.get(id) ?? 0;
 }
 
-/** Short screens scroll the conversation and composer together; details use the dismissible panel. */
-const SHORT_COLUMN = "(max-height: 32rem) and (max-width: 1023px)";
+const THREE_COLUMNS = "(min-width: 1100px)";
+const LIST_IN_FLOW = "(min-width: 800px)";
+type Drawer = "list" | "detail";
+const FOCUSABLE = "button:not(:disabled), a[href], summary";
 
 function useMedia(query: string): boolean {
   const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
@@ -52,6 +54,63 @@ function useMedia(query: string): boolean {
     return () => media.removeEventListener("change", onChange);
   }, [query]);
   return matches;
+}
+
+function rootRem(): number {
+  const size = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+  return Number.isFinite(size) && size > 0 ? size : 16;
+}
+
+function trapTab(event: { key: string; shiftKey: boolean; preventDefault: () => void }, root: HTMLElement | null) {
+  if (event.key !== "Tab" || !root) return;
+  const items = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)];
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (!first || !last) return;
+  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+}
+
+/** A vertical drag handle. `edge` "left" grows the left column as the pointer moves right. */
+function ColumnHandle({ label, edge, value, min, max, onChange }: {
+  label: string; edge: "left" | "right"; value: number; min: number; max: number;
+  onChange: (next: number) => void;
+}) {
+  const drag = useRef<{ x: number; value: number; pointer: number } | null>(null);
+  const sign = edge === "left" ? 1 : -1;
+  const moveTo = (clientX: number, startX: number, startValue: number) => {
+    onChange(Math.min(max, Math.max(min, startValue + sign * ((clientX - startX) / rootRem()))));
+  };
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={label}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={Math.round(value * 10) / 10}
+      tabIndex={0}
+      onPointerDown={event => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        drag.current = { x: event.clientX, value, pointer: event.pointerId };
+        try { event.currentTarget.setPointerCapture?.(event.pointerId); } catch { /* The handle still tracks pointermove when capture is missing. */ }
+      }}
+      onPointerMove={event => {
+        const start = drag.current;
+        if (!start || event.pointerId !== start.pointer) return;
+        moveTo(event.clientX, start.x, start.value);
+      }}
+      onPointerUp={event => { if (drag.current?.pointer === event.pointerId) drag.current = null; }}
+      onKeyDown={event => {
+        if (event.key === "ArrowLeft") { event.preventDefault(); onChange(Math.min(max, Math.max(min, value - sign))); }
+        else if (event.key === "ArrowRight") { event.preventDefault(); onChange(Math.min(max, Math.max(min, value + sign))); }
+        else if (event.key === "Home") { event.preventDefault(); onChange(min); }
+        else if (event.key === "End") { event.preventDefault(); onChange(max); }
+      }}
+      className="w-2 shrink-0 cursor-col-resize touch-none bg-border focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+    />
+  );
 }
 
 /** Centre shows Manager, or the selected task. Task conversations on uses the task thread; off keeps the Planner. */
@@ -71,11 +130,13 @@ function WorkPageContent({
   const conversations = useWorkConversationStore();
   const [detail, setDetail] = useState<{ id: string; task?: TaskDetail; error?: string; missing?: boolean }>({ id: "" });
   const [retry, setRetry] = useState(0);
-  const [pane, setPane] = useState<"list" | "detail">(sub === "" ? "list" : "detail");
   const [switcher, setSwitcher] = useState(false);
   const [finder, setFinder] = useState(true);
-  const [panel, setPanel] = useState(false);
-  const [wide, setWide] = useState(false);
+  const [drawers, setDrawers] = useState<Drawer[]>([]);
+  const [leftPref, setLeftPref] = useState(() => workStorage.colLeft());
+  const [rightPref, setRightPref] = useState(() => workStorage.colRight());
+  const [rightCollapsed, setRightCollapsed] = useState(() => workStorage.rightCollapsed());
+  const [viewportPx, setViewportPx] = useState(() => window.innerWidth);
   const [draftControlId, setDraftControlId] = useState("");
   const [draftSaving, setDraftSaving] = useState(false);
   const [controlBusy, setControlBusy] = useState(false);
@@ -86,13 +147,24 @@ function WorkPageContent({
   const [gateError, setGateError] = useState("");
   const conversation = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
+  const listRef = useRef<HTMLElement>(null);
   const panelOpener = useRef<HTMLButtonElement>(null);
-  const restorePanelFocus = useRef(false);
+  const listOpener = useRef<HTMLButtonElement>(null);
+  const pendingRestore = useRef<Drawer | null>(null);
   const opener = useRef<HTMLElement | null>(null);
   const seen = useRef("");
   const restored = useRef(false);
   const onFinder = useCallback((available: boolean) => setFinder(available), []);
-  const shortColumn = useMedia(SHORT_COLUMN);
+  const threeColumns = useMedia(THREE_COLUMNS);
+  const listInFlow = useMedia(LIST_IN_FLOW);
+  useEffect(() => {
+    const read = () => setViewportPx(window.innerWidth);
+    window.addEventListener("resize", read);
+    return () => window.removeEventListener("resize", read);
+  }, []);
+  const detailOpen = !threeColumns && drawers.includes("detail");
+  const listOpen = !listInFlow && drawers.includes("list");
+  const topDrawer = drawers.filter(item => (item === "list" ? listOpen : detailOpen)).at(-1) ?? null;
 
   // A bare #work restores the last selection. #work/manager and #work/task/… win over storage.
   useEffect(() => {
@@ -102,8 +174,6 @@ function WorkPageContent({
     if (saved && saved !== "manager") onNavigate(`task/${encodeURIComponent(saved)}`, true);
     else if (saved === "manager") onNavigate("manager", true);
   }, [sub, onNavigate]);
-
-  useEffect(() => { setPane(sub === "" ? "list" : "detail"); }, [sub]);
 
   const explicit = workSelection(sub);
   const selection = explicit ?? { kind: "manager" as const };
@@ -132,32 +202,46 @@ function WorkPageContent({
   }, [taskId, selected?.status]);
   useEffect(() => { setControlBusy(false); setDraftSaving(false); }, [taskId]);
   useEffect(() => {
-    const media = window.matchMedia("(min-width: 1280px)");
-    const update = () => { setWide(media.matches); setPanel(false); };
-    update(); media.addEventListener("change", update);
-    return () => media.removeEventListener("change", update);
-  }, []);
-  useEffect(() => { setPanel(false); setGateError(""); setGateTarget(null); }, [taskId]);
+    setDrawers(stack => {
+      const next = stack.filter(item => (item === "list" ? !listInFlow : !threeColumns));
+      return next.length === stack.length ? stack : next;
+    });
+  }, [listInFlow, threeColumns]);
+  useEffect(() => { setDrawers([]); setGateError(""); setGateTarget(null); }, [taskId]);
   useEffect(() => {
-    if (panel && !wide) panelRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
-    else if (restorePanelFocus.current) { restorePanelFocus.current = false; panelOpener.current?.focus(); }
-  }, [panel, wide]);
-  // Dismiss the mobile panel before scrolling/focusing the one conversation owner.
+    const top = drawers.filter(item => (item === "list" ? !listInFlow : !threeColumns)).at(-1) ?? null;
+    const pending = pendingRestore.current;
+    if (pending && pending !== top) {
+      pendingRestore.current = null;
+      const button = pending === "detail" ? panelOpener.current : listOpener.current;
+      if (button && !button.closest("[inert]")) { button.focus(); return; }
+    }
+    const root = top === "detail" ? panelRef.current : top === "list" ? listRef.current : null;
+    root?.querySelector<HTMLButtonElement>("button")?.focus();
+  }, [drawers, listInFlow, threeColumns]);
+  // Dismiss the detail drawer before scrolling/focusing the one conversation owner.
   useEffect(() => {
-    if (!gateTarget || panel) return;
+    if (!gateTarget || detailOpen) return;
     if (gateTarget.taskId === taskId && selected?.task_id === taskId) {
       const gate = selected.gates?.find(gate => gate.step === gateTarget.step);
       const located = gate && isGateShown(gate) && conversation.current && openWorkGate(gateTarget.step, conversation.current);
       setGateError(located ? "" : gate && !isGateShown(gate)
         ? "此状态没有对话卡片，无法定位" : "关卡已更新，请刷新");
-      if (!located && !wide) panelOpener.current?.focus();
+      if (!located && !threeColumns) panelOpener.current?.focus();
     }
     setGateTarget(null);
-  }, [gateTarget, panel, selected, taskId, wide]);
+  }, [gateTarget, detailOpen, selected, taskId, threeColumns]);
+  const openDrawer = useCallback((which: Drawer) => {
+    setDrawers(stack => [...stack.filter(item => item !== which), which]);
+  }, []);
+  const closeDrawer = useCallback((which: Drawer) => {
+    pendingRestore.current = which;
+    setDrawers(stack => stack.filter(item => item !== which));
+  }, []);
   const openGate = useCallback((step: string) => {
-    setPanel(false); setGateTarget({ taskId, step });
+    setDrawers(stack => stack.filter(item => item !== "detail"));
+    setGateTarget({ taskId, step });
   }, [taskId]);
-  const closePanel = () => { restorePanelFocus.current = true; setPanel(false); };
   // One generation per task, shared by the initial read, the requirement readback, the poll and a gate update.
   const detailEpoch = useRef(new Map<string, number>());
   const selectionRef = useRef(taskId);
@@ -249,11 +333,9 @@ function WorkPageContent({
   }, [sub, selection.kind, taskId]);
 
   const openTask = useCallback((id: string) => {
-    setPane("detail");
     onNavigate(`task/${encodeURIComponent(id)}`);
   }, [onNavigate]);
   const openManager = useCallback(() => {
-    setPane("detail");
     onNavigate("manager");
   }, [onNavigate]);
 
@@ -279,12 +361,92 @@ function WorkPageContent({
     return () => window.removeEventListener("keydown", onKey);
   }, [finder, switcher, openSwitcher]);
 
-  const detailVisible = useMedia("(min-width: 768px)");
-  const showAttention = selection.kind === "manager" && (pane === "detail" || detailVisible);
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || switcher || !topDrawer) return;
+      event.preventDefault();
+      pendingRestore.current = topDrawer;
+      setDrawers(stack => stack.filter(item => item !== topDrawer));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [switcher, topDrawer]);
+
+  const showAttention = selection.kind === "manager";
+  const rootPx = rootRem();
+  // The attention column sits beside the manager conversation from the `xl` breakpoint (80rem) up.
+  const attentionBeside = showAttention && viewportPx >= 80 * rootPx - 0.5;
+  const reservedPx = attentionBeside ? 20 * rootPx : 0;
+  const rightOpen = threeColumns && Boolean(selected) && !rightCollapsed;
+  const fitted = fitWorkColumns({
+    viewportPx, rootPx, leftRem: leftPref, rightRem: rightPref, rightOpen, reservedPx,
+  });
+  const leftMax = workColumnDragMax({
+    side: "left", viewportPx, rootPx, otherRem: rightOpen ? fitted.rightRem : 0, rightOpen, reservedPx,
+  });
+  const rightMax = workColumnDragMax({
+    side: "right", viewportPx, rootPx, otherRem: fitted.leftRem, rightOpen: true, reservedPx: 0,
+  });
+  const remember = (next: number) => Math.round(next * 10) / 10;
+  // A drag that cannot grow past the width already on screen must not replace a wider stored preference.
+  const commitColumn = (side: "left" | "right", next: number) => {
+    const width = remember(next);
+    const shown = side === "left" ? fitted.leftRem : fitted.rightRem;
+    const pref = side === "left" ? leftPref : rightPref;
+    if (Math.abs(width - shown) < 0.05 && width < pref - 0.05) return;
+    if (side === "left") { setLeftPref(width); workStorage.setColLeft(width); }
+    else { setRightPref(width); workStorage.setColRight(width); }
+  };
+  const collapseRight = (collapsed: boolean) => { setRightCollapsed(collapsed); workStorage.setRightCollapsed(collapsed); };
+  const drawerZ = (which: Drawer) => {
+    const visible = drawers.filter(item => (item === "list" ? listOpen : detailOpen));
+    const index = visible.lastIndexOf(which);
+    return index === visible.length - 1 ? 50 : 40;
+  };
+  const heading = selected ? taskTitle(selected.title, selected.created_at, selected.task_id) : "";
+  const listButton = !listInFlow ? (
+    <Button ref={listOpener} type="button" variant="outline" aria-haspopup="dialog" aria-expanded={listOpen}
+      onClick={() => openDrawer("list")}>任务列表</Button>
+  ) : null;
+
+  const detailBody = selected ? (
+    <>
+      <WorkSteps task={selected} onOpenGate={step => openGate(step.step_key)} />
+      {!draftControls && <WorkControls task={selected} onRefresh={refreshDetail} />}
+      <WorkRequirement task={selected} onRefresh={async () => { await refreshDetail(); }} />
+      <WorkTaskManagerModel
+        mode="task"
+        taskId={taskId}
+        snapshot={null}
+        onReread={() => Promise.reject(new Error("task manager profile read is not available"))}
+      />
+      <WorkTaskSandbox projectId={selected.project_id ?? null} />
+      <WorkGates task={selected} onOpenGate={openGate} />
+      <div className="p-4"><WorkChanges taskId={taskId} visible pendingWorkspace={isUnstartedTask(selected.status)}
+        awaitingWorkspace={awaitingTaskWorkspace(selected.status)} /></div>
+      <WorkCost task={selected} />
+    </>
+  ) : null;
 
   return (
-    <div className="flex h-full min-h-0 w-full">
-      <div inert={panel && !wide} className={`h-full min-h-0 w-full flex-col border-border md:flex md:w-80 md:shrink-0 md:border-r ${pane === "list" ? "flex" : "hidden"}`}>
+    <div className="flex h-full min-h-0 w-full min-w-0 overflow-x-hidden">
+      <aside
+        ref={listRef}
+        aria-label="任务列表"
+        inert={(listInFlow && detailOpen) || (!listInFlow && !listOpen) ? true : undefined}
+        hidden={!listInFlow && !listOpen ? true : undefined}
+        role={listOpen ? "dialog" : undefined}
+        aria-modal={listOpen ? true : undefined}
+        onKeyDown={event => { if (listOpen && topDrawer === "list") trapTab(event, listRef.current); }}
+        className={listInFlow
+          ? "flex h-full min-h-0 shrink-0 flex-col border-r border-border"
+          : "fixed inset-y-0 left-0 flex min-h-0 w-[min(20rem,calc(100vw-3rem))] flex-col overflow-y-auto border-r border-border bg-background"}
+        style={listInFlow
+          ? { width: threeColumns ? `${fitted.leftRem}rem` : "20rem" }
+          : { zIndex: drawerZ("list") }}
+      >
+        {listOpen && <div className="shrink-0 border-b border-border p-3"><Button type="button" variant="outline" onClick={() => closeDrawer("list")}>关闭</Button></div>}
+        <div className="min-h-0 flex-1">
         <WorkList
           selection={selection}
           preferredProjectId={selected?.project_id ?? null}
@@ -293,46 +455,52 @@ function WorkPageContent({
           onFinder={onFinder}
           onFind={openSwitcher}
         />
-      </div>
-      <div className={`h-full min-h-0 min-w-0 flex-1 flex-col xl:flex-row ${pane === "detail" ? "flex" : "hidden md:flex"} ${shortColumn ? "overflow-y-auto" : ""}`} data-work-scroll={shortColumn ? "" : undefined}>
-        <div inert={panel && !wide} className={shortColumn && selection.kind === "task" ? "flex h-auto min-h-full shrink-0 flex-col" : "flex h-full min-h-0 min-w-0 flex-1 flex-col"}>
-          <div className="shrink-0 border-b border-border p-3 md:hidden">
-            <Button type="button" variant="outline" onClick={() => setPane("list")}>返回列表</Button>
-          </div>
+        </div>
+      </aside>
+      {threeColumns && <ColumnHandle label="调整左栏宽度" edge="left" value={fitted.leftRem} min={Math.min(WORK_LEFT_COLUMN.min, leftMax)} max={leftMax} onChange={next => commitColumn("left", next)} />}
+      <div inert={topDrawer ? true : undefined} className="flex h-full min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
+        <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
           {selection.kind === "manager" ? (
             <>
-              <header aria-label="当前任务" className="shrink-0 border-b border-border p-4">
-                <h1 className="text-lg font-semibold">管家</h1>
+              <header aria-label="当前任务" className="flex shrink-0 items-center gap-2 border-b border-border p-4">
+                {listButton}
+                <h1 className="min-w-0 truncate text-lg font-semibold" title="管家">管家</h1>
               </header>
               <ManagerWorkConversation />
             </>
           ) : !selected ? (
-            <div className="min-h-0 flex-1 overflow-y-auto p-4">
-              <header aria-label="当前任务" className="space-y-3">
-                {detail.id !== taskId || !detail.error ? <p role="status">正在加载任务…</p>
-                  : detail.missing ? <PlannerWorkConversation taskId={taskId} missing />
-                    : <div role="alert"><p>{detail.error}</p><Button variant="outline" onClick={() => setRetry(n => n + 1)}>重试</Button></div>}
-              </header>
+            <div className="flex min-h-0 flex-1 flex-col">
+              {listButton && <div className="shrink-0 border-b border-border p-3">{listButton}</div>}
+              <div className="min-h-0 flex-1 overflow-y-auto p-4">
+                <header aria-label="当前任务" className="space-y-3">
+                  {detail.id !== taskId || !detail.error ? <p role="status">正在加载任务…</p>
+                    : detail.missing ? <PlannerWorkConversation taskId={taskId} missing />
+                      : <div role="alert"><p className="[overflow-wrap:anywhere]">{detail.error}</p><Button variant="outline" onClick={() => setRetry(n => n + 1)}>重试</Button></div>}
+                </header>
+              </div>
             </div>
           ) : (
             <>
-              <header aria-label="当前任务" className="shrink-0 space-y-3 border-b border-border p-4">
-                <h1 className="text-lg font-semibold">{taskTitle(selected.title, selected.created_at, selected.task_id)}</h1>
-                <TaskStatusMark status={selected.status} label={workStatusLabel(selected.status)} />
-                {selected.project_name && <p className="text-sm text-muted-foreground">{selected.project_name}</p>}
-                <a className={LINK} href={`#tasks/${encodeURIComponent(taskId)}`}>打开任务页面</a>
-                {!wide && <Button ref={panelOpener} variant="outline" aria-haspopup="dialog" aria-expanded={panel}
-                  onClick={() => setPanel(true)}>任务详情</Button>}
-                {gateError && <p role="alert" className="text-sm text-destructive">{gateError}</p>}
-                {detail.error && <p role="alert" className="text-sm text-destructive">任务刷新失败： {detail.error}</p>}
+              <header aria-label="当前任务" className="shrink-0 space-y-2 border-b border-border p-4">
+                <div className="flex min-w-0 items-center gap-2">
+                  {listButton}
+                  <h1 className="min-w-0 flex-1 truncate text-lg font-semibold" title={heading}>{heading}</h1>
+                  <TaskStatusMark status={selected.status} label={workStatusLabel(selected.status)} />
+                  {!threeColumns && <Button ref={panelOpener} type="button" variant="outline" aria-haspopup="dialog" aria-expanded={detailOpen}
+                    onClick={() => openDrawer("detail")}>任务详情</Button>}
+                </div>
+                {selected.project_name && <p className="truncate text-sm text-muted-foreground" title={selected.project_name}>{selected.project_name}</p>}
+                <a className={`${LINK} block max-w-full truncate`} title={`#tasks/${taskId}`} href={`#tasks/${encodeURIComponent(taskId)}`}>打开任务页面</a>
+                {gateError && <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">{gateError}</p>}
+                {detail.error && <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">任务刷新失败： {detail.error}</p>}
               </header>
               {draftControls && <WorkControls key={taskId} task={selected} onRefresh={refreshDetail}
                 disabled={draftSaving} compact onResult={onControlResult} />}
-              <div ref={conversation} data-work-detail="" data-layout={shortColumn ? "scroll" : "split"}
-                className={shortColumn ? "work-short-conversation block" : "flex min-h-0 min-w-0 flex-1 flex-col"}>
-                {isUnstartedTask(selected.status) ? <WorkDraft key={taskId} task={selected} onRefresh={refreshDetail}
-                  disabled={controlBusy} onBusy={setDraftSaving} />
-                  : !conversationMode[taskId] ? <p role="status">正在检查对话可用性</p>
+              <div ref={conversation} data-work-detail="" className="flex min-h-0 min-w-0 flex-1 flex-col">
+                <div data-work-now="" className="shrink-0 empty:hidden border-b border-border px-4" />
+                {isUnstartedTask(selected.status) ? <div className="min-h-0 flex-1 overflow-y-auto"><WorkDraft key={taskId} task={selected} onRefresh={refreshDetail}
+                  disabled={controlBusy} onBusy={setDraftSaving} /></div>
+                  : !conversationMode[taskId] ? <p role="status" className="p-4">正在检查对话可用性</p>
                   : conversationMode[taskId] === "task"
                     ? <TaskWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} />
                     : <PlannerWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} />}
@@ -342,36 +510,31 @@ function WorkPageContent({
         </div>
         {showAttention && <WorkAttention />}
       </div>
-      {selected && (wide || panel) && <aside ref={panelRef} aria-label="任务详情"
-        role={wide ? undefined : "dialog"} aria-modal={wide ? undefined : true}
-        onKeyDown={event => {
-          if (wide) return;
-          if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closePanel(); }
-          if (event.key === "Tab") {
-            const buttons = [...(panelRef.current?.querySelectorAll<HTMLElement>("button:not(:disabled), a[href], summary") ?? [])];
-            const first = buttons[0], last = buttons[buttons.length - 1];
-            if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
-            else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
-          }
-        }}
-        className={wide ? "min-h-0 w-72 shrink-0 overflow-y-auto border-l border-border"
-          : "fixed inset-0 z-50 overflow-y-auto bg-background"}>
-        {!wide && <div className="border-b border-border p-3"><Button variant="outline" onClick={closePanel}>关闭任务详情</Button></div>}
-        <WorkSteps task={selected} onOpenGate={step => openGate(step.step_key)} />
-        {!draftControls && <WorkControls task={selected} onRefresh={refreshDetail} />}
-        <WorkRequirement task={selected} onRefresh={async () => { await refreshDetail(); }} />
-        <WorkTaskManagerModel
-          mode="task"
-          taskId={taskId}
-          snapshot={null}
-          onReread={() => Promise.reject(new Error("task manager profile read is not available"))}
-        />
-        <WorkTaskSandbox projectId={selected.project_id ?? null} />
-        <WorkGates task={selected} onOpenGate={openGate} />
-        <div className="p-4"><WorkChanges taskId={taskId} visible pendingWorkspace={isUnstartedTask(selected.status)}
-          awaitingWorkspace={awaitingTaskWorkspace(selected.status)} /></div>
-        <WorkCost task={selected} />
-      </aside>}
+      {threeColumns && selected && !rightCollapsed && (
+        <ColumnHandle label="调整右栏宽度" edge="right" value={fitted.rightRem} min={Math.min(WORK_RIGHT_COLUMN.min, rightMax)} max={rightMax} onChange={next => commitColumn("right", next)} />
+      )}
+      {threeColumns && selected && rightCollapsed && (
+        <div className="flex shrink-0 items-start border-l border-border p-2">
+          <Button type="button" variant="outline" aria-expanded={false} onClick={() => collapseRight(false)}>任务详情</Button>
+        </div>
+      )}
+      {threeColumns && selected && !rightCollapsed && (
+        <aside aria-label="任务详情" className="flex min-h-0 shrink-0 flex-col overflow-y-auto border-l border-border" style={{ width: `${fitted.rightRem}rem` }}>
+          <div className="shrink-0 border-b border-border p-3">
+            <Button type="button" variant="outline" aria-expanded={true} onClick={() => collapseRight(true)}>收起</Button>
+          </div>
+          {detailBody}
+        </aside>
+      )}
+      {detailOpen && selected && (
+        <aside ref={panelRef} aria-label="任务详情" role="dialog" aria-modal="true"
+          onKeyDown={event => trapTab(event, panelRef.current)}
+          className={`fixed inset-y-0 right-0 flex min-h-0 flex-col overflow-y-auto border-l border-border bg-background ${listInFlow ? "w-[min(24rem,calc(100vw-3rem))]" : "w-[min(20rem,calc(100vw-3rem))]"}`}
+          style={{ zIndex: drawerZ("detail") }}>
+          <div className="shrink-0 border-b border-border p-3"><Button type="button" variant="outline" onClick={() => closeDrawer("detail")}>关闭任务详情</Button></div>
+          {detailBody}
+        </aside>
+      )}
       <WorkSwitcher open={switcher && finder} onClose={closeSwitcher} onOpen={openTask} restore={restore} />
     </div>
   );
