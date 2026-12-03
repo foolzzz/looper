@@ -610,6 +610,18 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   path. With routing off, merging also requires the same chat: a message from any other chat is not merged, it
   queues behind the running turn and gets its own reply. A merged message from the same chat is answered by
   the one combined reply. Earlier queued messages keep their order.
+  A separate operator-only key, `manager.mid_turn_input.on_demand` (default off; `mid_turn_steer.get/update`,
+  `on_demand`), gives a third mode. In code one `MidTurnMode` is read everywhere the switch matters (`enabled()`,
+  `open()`, the routing gate): `ALL` when `enabled` is on, else `ON_DEMAND` when `on_demand` is on, else `OFF`.
+  `operator_chat.send` takes `delivery: queue | steer`, carried to the message only when given (absent: the
+  message is byte-identical to before and follows the mode). The decision sits in `_merge`, after the settlement
+  chain, so order behind an unsettled steer holds: `queue` never merges; `steer` merges unless `OFF`; no field
+  merges only in `ALL`. A steer that is not merged returns to the queue behind earlier queued messages and
+  reports `steer=queued` on its status events; a merged one reports `steer=merged` and its run record's merged
+  entry carries `delivery`. `send` refuses synchronously, before storing or publishing, with `409
+  mid_turn_input_off` when `steer` meets `OFF`, and with `invalid` (field `delivery`) for `steer` to a non-default
+  Manager, a Planner or a task, or with attachments. `operator_chat.turn` reports `can_steer`. The text a
+  merged message adds to the turn is the same in both modes.
   A typed input phase closes admission when top-level model generation begins, an addition is folded,
   or a top-level tool result arrives, before event callbacks; the next assistant tool call reopens the
   tool-wait window. Subagent generation does not close that window.

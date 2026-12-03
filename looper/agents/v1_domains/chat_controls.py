@@ -1,6 +1,6 @@
 """Manager session profiles and operator chat controls, backed by the existing services."""
 
-from .. import api_v1, chat_settings, profile_registry, task_conversations_settings
+from .. import api_v1, chat_settings, mid_turn_input, profile_registry, task_conversations_settings
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
 from ..ops import ErrorCode, OpError
@@ -29,7 +29,7 @@ SESSION_VIEW = _object({
 })
 CHAT_TURN = _object({"message_id": _STR, "client_message_id": _NULL_STR, "channel": _STR,
                      "started_at": _STR, "state": _STR, "method": _NULL_STR,
-                     "stopping": _BOOL, "can_interrupt": _BOOL})
+                     "stopping": _BOOL, "can_interrupt": _BOOL, "can_steer": _BOOL})
 COMPLETION_TURNS = {"type": "string", "enum": [turns.value for turns in chat_settings.CompletionTurns]}
 _MISSING_BOT = _object({"channel_id": _STR, "channel_type": _STR, "name": _STR}, closed=True)
 _MAX_RESIDENT = {"type": "integer", "minimum": chat_settings.session_routing.MAX_RESIDENT_RANGE[0],
@@ -259,7 +259,8 @@ async def run(server, operation, arguments, principal, headers):
             "message_id": current.message_id, "client_message_id": current.client_message_id,
             "channel": current.channel, "started_at": current.received_at.isoformat(), "state": current.phase.value,
             "method": getattr(current.method, "value", current.method), "stopping": current.stop is not None,
-            "can_interrupt": agent.can_interrupt or current.admission_waiting}}
+            "can_interrupt": agent.can_interrupt or current.admission_waiting,
+            "can_steer": mid_turn_input.can_steer(agent)}}
     if name == "operator_chat.stop" and task_conversations_settings.enabled():
         from ..tiers.task_manager import current_pool
         pool = current_pool()

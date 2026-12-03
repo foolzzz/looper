@@ -4291,6 +4291,31 @@ export interface VendorType {
   requires_url_confirmation: boolean;
 }
 
+export interface ProfileDshPluginView {
+  id: string;
+  name: string;
+  version: string;
+  fingerprint: string;
+  config_sha256: string;
+}
+
+export interface ProfileDshPluginInput {
+  id: string;
+  name: string;
+  version: string;
+  fingerprint: string;
+  config?: Record<string, unknown>;
+}
+
+export interface ProfileEngineOptionsView {
+  dsh_plugins: ProfileDshPluginView[];
+  unreadable?: string;
+}
+
+export interface ProfileEngineOptionsInput {
+  dsh_plugins?: ProfileDshPluginInput[];
+}
+
 export interface AgentProfile {
   fallback_profile_id?: string | null;
   profile_id: string;
@@ -4302,6 +4327,7 @@ export interface AgentProfile {
   agent_teams: boolean;
   web_search: boolean;
   custom_prompt: string;
+  engine_options?: ProfileEngineOptionsView;
   runtime_id: string;
   runtime_name: string;
   runtime_type: string;
@@ -4345,6 +4371,7 @@ export interface ProfileFields {
   agent_teams?: boolean;
   web_search?: boolean;
   custom_prompt?: string;
+  engine_options?: ProfileEngineOptionsInput;
 }
 
 /** Mutable model settings. Empty numeric inputs clear overrides; invalid text is validated by the server. */
