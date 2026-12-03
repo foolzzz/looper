@@ -106,3 +106,40 @@ def test_an_undone_or_lapsed_acknowledgement_covers_nothing(monkeypatch, tmp_pat
         assert len(sender.sent) == sent + 1  # the failure message goes out again
 
     run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_the_failure_messages_reach_the_chat_again_once_a_new_kind_of_alert_shows_the_item_again(monkeypatch, tmp_path):
+    async def test(env: ScheduleEnv):
+        sender = with_sender(env)
+        sid = await configured(env)
+        await failed(env, sid, "run-1", streak=3)  # alert kind "failures"
+        await attention_acks.acknowledge(keys=[f"schedule:{sid}"], via="web", operator="operator")
+        sent = len(sender.sent)
+        await failed(env, sid, "run-2", streak=4)
+        assert len(sender.sent) == sent  # same alert kinds: still covered
+        await env.pool.execute("UPDATE schedules SET stale_alert_at = $2 WHERE id = $1", sid, env.clock.now)
+        await failed(env, sid, "run-3", streak=5)  # a new kind of alert: the item is pending again
+        assert len(sender.sent) == sent + 1
+        assert not await attention_acks.schedule_covers(sid, "run", env.clock.now, ["failures", "stale"])
+        assert await attention_acks.schedule_covers(sid, "run", env.clock.now, ["failures"])
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_an_acknowledged_schedule_still_sends_its_success_message_when_notify_is_always(monkeypatch, tmp_path):
+    async def test(env: ScheduleEnv):
+        sender = with_sender(env)
+        sid = await configured(env)
+        await env.pool.execute("UPDATE schedules SET notify = 'always' WHERE id = $1", sid)
+        await failed(env, sid, "run-1", streak=3)
+        await attention_acks.acknowledge(keys=[f"schedule:{sid}"], via="web", operator="operator")
+        sent = len(sender.sent)
+        await env.pool.execute("INSERT INTO schedule_runs (id, schedule_id, scheduled_for, trigger, status, finished_at) "
+                               "VALUES ('run-2', $1, $2, 'scheduled', 'succeeded', $2)", sid, env.clock.now)
+        await env.pool.execute("UPDATE schedules SET consecutive_failures = 0 WHERE id = $1", sid)
+        await env.scheduler._notifier.run_ended("run-2")
+        await env.scheduler._notifier.retry_due(env.clock.now)
+        assert len(sender.sent) == sent + 1  # the success message; the recovery stays on the dashboard
+        assert ("run", "sent") in await kinds(env, sid)
+
+    run_scheduled(test, monkeypatch, tmp_path)
