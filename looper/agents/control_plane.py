@@ -156,7 +156,7 @@ class ControlPlaneLease:
                 row = await conn.fetchrow(_HOLDER, *LOCK_KEY)
                 raise LockHeld(LockHolder(**dict(row)) if row else LockHolder(None, None, None, None))
             lease = cls(conn, on_lost, loop_watch=loop_watch, holder_check=lambda: _fresh_holder_pid(dsn))
-            conn.add_termination_listener(lambda c: lease.lose("lock connection closed"))
+            conn.add_termination_listener(lambda c: lease._lock_connection_closed())
             lease._health_task = asyncio.create_task(lease._health())
             return lease
         except BaseException:
@@ -172,6 +172,16 @@ class ControlPlaneLease:
                     return True
                 async with asyncio.timeout(timeout):
                     return await self._conn.fetchval(_HEALTH, *LOCK_KEY)
+
+    def _lock_connection_closed(self) -> None:
+        """While held, a closed lock connection is proof of loss. Once the lock is unconfirmed it is not: the client
+        closes the connection itself when it cannot send the cancel request for a query that timed out (the
+        database may be unreachable, not done with this session), so a fresh-connection read decides."""
+        if self.state is LeaseState.UNCERTAIN:
+            logger.error("control plane lock connection closed while the lock is unconfirmed; staying degraded until "
+                         "a fresh connection reads who holds it")
+            return
+        self.lose("lock connection closed")
 
     def _enter_degraded(self) -> None:
         self.state = LeaseState.UNCERTAIN
@@ -228,6 +238,7 @@ class ControlPlaneLease:
         entered: float | None = None
         verify_at, verified = 0.0, False  # verified: a fresh-connection check already ran in this window
         unanswered = alerts = 0  # fresh checks in a row without an answer; ERRORs logged for the bound
+        lock_conn_failed = False  # the lock connection closed or failed while unconfirmed: it cannot confirm
         while self.state in (LeaseState.HELD, LeaseState.UNCERTAIN):
             await asyncio.sleep(HEALTH_INTERVAL_SECONDS if entered is None
                                 else min(HEALTH_INTERVAL_SECONDS, RECHECK_INTERVAL_SECONDS))
@@ -261,21 +272,29 @@ class ControlPlaneLease:
                     return
                 connection_error = isinstance(exc, (asyncpg.PostgresConnectionError, OSError))
                 if self._conn.is_closed() or (connection_error and not isinstance(exc, TimeoutError)):
-                    self.lose(f"lock health check failed: {type(exc).__name__}")
-                    return
-                if not isinstance(exc, TimeoutError) and not lag:
-                    self.lose(f"lock health check failed: {type(exc).__name__}")
-                    return
-                now = time.monotonic()
-                if entered is None:
-                    entered = now
-                    verified = False
-                    unanswered = alerts = 0
-                    self._enter_degraded()
-                    logger.error("control plane lock cannot be confirmed: agent spawns and database writes are "
-                                 "refused until it is (windows=%d)", self.uncertain_windows)
-                logger.warning("lease health check timed out after %.1f s (loop lag %.1f s); rechecking",
-                               now - started, lag)
+                    if entered is None:
+                        self.lose(f"lock health check failed: {type(exc).__name__}")
+                        return
+                    # Unconfirmed already: not proof (see _lock_connection_closed), and this connection cannot
+                    # confirm the lock any more, so fresh-connection reads decide, the first one at once.
+                    if not lock_conn_failed:
+                        lock_conn_failed, verified, verify_at = True, True, time.monotonic()
+                        logger.error("control plane lock connection failed while the lock is unconfirmed (%s); "
+                                     "a fresh connection decides", type(exc).__name__)
+                else:
+                    if not isinstance(exc, TimeoutError) and not lag:
+                        self.lose(f"lock health check failed: {type(exc).__name__}")
+                        return
+                    now = time.monotonic()
+                    if entered is None:
+                        entered = now
+                        verified, lock_conn_failed = False, False
+                        unanswered = alerts = 0
+                        self._enter_degraded()
+                        logger.error("control plane lock cannot be confirmed: agent spawns and database writes are "
+                                     "refused until it is (windows=%d)", self.uncertain_windows)
+                    logger.warning("lease health check timed out after %.1f s (loop lag %.1f s); rechecking",
+                                   now - started, lag)
             if entered is not None and self.state is LeaseState.UNCERTAIN:
                 now = time.monotonic()
                 if not verified:

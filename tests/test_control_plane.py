@@ -172,11 +172,13 @@ def test_uncertain_lease_fences_spawns_until_rechecked(monkeypatch, recheck):
                     assert lease.state is control.LeaseState.HELD
                     assert not proc_tree.spawns_fenced()
                     assert not reasons
-                elif recheck == "timeout":
-                    # Only timeouts, and no fresh connection to ask: ownership is unknown, so it stays degraded.
+                elif recheck in ("timeout", "closed"):
+                    # Only timeouts, or a lock connection that fails once ownership is already unconfirmed, and no
+                    # fresh connection to ask: ownership is unknown, so it stays degraded.
                     while len(calls) < 4:
                         await asyncio.sleep(0.001)
-                    assert calls[2] - calls[1] >= 0.015
+                    if recheck == "timeout":
+                        assert calls[2] - calls[1] >= 0.015
                     assert lease.state is control.LeaseState.UNCERTAIN
                     assert proc_tree.spawns_fenced()
                     assert not reasons
@@ -395,6 +397,57 @@ def test_unknown_then_another_holder_appears_exits(monkeypatch, appears):
             assert len(checks) == 4  # three checks without an answer kept it up; the first answer ended it
             assert lease.state is control.LeaseState.LOST
             assert lease.loss_kind is control.LossKind.UNCONFIRMED
+        finally:
+            await lease.release()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["closed", control.asyncpg.ConnectionDoesNotExistError("gone"),
+                                     ConnectionResetError("reset")])
+@pytest.mark.parametrize("holder", [9999, None])
+def test_a_lock_connection_failing_while_unconfirmed_waits_for_a_positive_read(monkeypatch, failure, holder):
+    """The client closes the lock connection itself when it cannot send the cancel request for a timed-out query;
+    once ownership is unconfirmed, a closed or failing lock connection is not proof: a fresh read decides."""
+    async def run():
+        _fast(monkeypatch)
+        closed = False
+        calls, reasons, checks = [], [], []
+
+        async def query(*args):
+            calls.append(1)
+            if len(calls) == 1:
+                await asyncio.sleep(6)  # the first check times out: unconfirmed
+            if failure == "closed":
+                raise control.asyncpg.InterfaceError("connection is closed")
+            raise failure
+
+        conn = Mock(fetchval=query, close=AsyncMock(), is_closed=lambda: closed)
+        lease = _lease(conn, reasons, holder_check=_holder_check(["hang", "hang", "hang", holder], checks))
+        try:
+            await _until(lambda: lease.state is control.LeaseState.UNCERTAIN)
+            if failure == "closed":
+                closed = True
+                lease._lock_connection_closed()  # what the termination listener calls
+            await _until(lambda: len(checks) >= 3)
+            assert lease.state is control.LeaseState.UNCERTAIN and not reasons
+            await _until(lambda: reasons, limit=2.0)
+            assert len(checks) == 4  # the first answer ended it
+            assert lease.loss_kind is control.LossKind.UNCONFIRMED
+        finally:
+            await lease.release()
+    asyncio.run(run())
+
+
+def test_a_lock_connection_closed_while_held_is_proof(monkeypatch):
+    async def run():
+        _fast(monkeypatch)
+        reasons = []
+        conn = Mock(fetchval=AsyncMock(return_value=True), close=AsyncMock(), is_closed=Mock(return_value=False))
+        lease = _lease(conn, reasons)
+        try:
+            lease._lock_connection_closed()
+            assert lease.state is control.LeaseState.LOST and lease.loss_kind is control.LossKind.PROVEN
+            assert reasons == ["lock connection closed"]
         finally:
             await lease.release()
     asyncio.run(run())

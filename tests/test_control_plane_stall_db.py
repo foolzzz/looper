@@ -34,14 +34,23 @@ class BlackHole:
         self._gates: list[asyncio.Event] = []  # one per forwarded connection; shut: nothing passes either way
         self._handlers: set[asyncio.Task] = set()
         self._server: asyncio.Server | None = None
+        self._port = 0
 
     async def start(self) -> str:
         """Listen, and return the DSN that reaches the database through the proxy."""
         self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
-        port = self._server.sockets[0].getsockname()[1]
+        port = self._port = self._server.sockets[0].getsockname()[1]
         userinfo = self._dsn.netloc.rpartition("@")[0]
         return urlunsplit(self._dsn._replace(netloc=f"{userinfo}@127.0.0.1:{port}" if userinfo else
                                              f"127.0.0.1:{port}"))
+
+    def refuse(self) -> None:
+        """Stop listening: new connections are refused, as by a host that is down or unreachable."""
+        assert self._server is not None
+        self._server.close()
+
+    async def listen_again(self) -> None:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", self._port)
 
     def stall(self) -> None:
         self._door.clear()
@@ -173,6 +182,32 @@ def test_a_database_that_stops_answering_for_30_s_degrades_and_does_not_exit(sca
 
     with caplog.at_level("WARNING", logger=control_plane.__name__):
         asyncio.run(asyncio.wait_for(run(), STALL_SECONDS + 60))
+
+
+def test_the_client_closing_a_timed_out_lock_connection_is_not_proof(scaled):
+    """asyncpg sends a cancel request over a new connection for a query that timed out, and closes the connection
+    itself when that request cannot be sent. Once the lock is unconfirmed this is not proof of loss: the lease stays
+    degraded until a fresh connection reads who holds the lock."""
+    reads = scaled
+
+    async def run():
+        async with _behind_black_hole() as (proxy, lease, reasons):
+            proxy.stall()
+            proxy.refuse()
+            await until(lambda: lease._conn.is_closed(), "the client closing the lock connection", 15)
+            await until(lambda: reads.count(control_plane.HolderRead.UNKNOWN) >= 2, "refused fresh checks", 20)
+            assert lease.state is control_plane.LeaseState.UNCERTAIN
+            assert not reasons and lease.loss_kind is None
+            # The stalled session still holds the lock: a second server cannot start.
+            with pytest.raises(control_plane.LockHeld):
+                await _acquire_directly([])
+            await proxy.listen_again()
+            proxy.resume()  # the database learns that the session ended: nobody holds the lock
+            await until(lambda: reasons, "the exit on a positive read", 20)
+            assert reads[-1] is control_plane.HolderRead.NONE
+            assert lease.loss_kind is control_plane.LossKind.UNCONFIRMED
+
+    asyncio.run(asyncio.wait_for(run(), 90))
 
 
 def test_unknown_then_another_server_holds_the_lock_exits(scaled):
