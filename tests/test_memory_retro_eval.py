@@ -30,7 +30,7 @@ def test_fake_retrospective_cases_cover_evidence_targets_and_negative_outcomes(t
         return [await evaluate_case(key, rep, tmp_path / f"{key}-{rep}", mode="fake")
                 for rep in (1, 2) for key in CASES]
     results = asyncio.run(run())
-    assert len(results) == 20
+    assert len(results) == 22
     assert all(result["passed"] for result in results), results
     assert all(result["cost_usd"] == 0 and result["mode"] == "fake" for result in results)
 
