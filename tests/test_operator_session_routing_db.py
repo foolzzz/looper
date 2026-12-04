@@ -324,7 +324,7 @@ def test_a_completion_gives_up_on_an_unreadable_registry_without_telling_main(mo
         await _register(pool, THREAD_A)
         await _task(pool, tmp_path, THREAD_A)
         a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
-        reads = _failing_registry(mode, 10_000)
+        reads = _failing_registry(mode, 50)  # an unbounded loop would outlast the outage and tell the session
         reply = await _complete(rig, THREAD_A)
         assert reply.payload["chat_session_id"] == THREAD_A  # the recorded notice reaches the thread
         assert a.turns == [] and rig.main.turns == []
