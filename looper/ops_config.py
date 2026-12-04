@@ -130,6 +130,7 @@ class OpsConfig:
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     public_url: str = ""
+    allowed_hosts: tuple[str, ...] = ()  # names besides IP addresses, localhost and public_url that may reach a non-loopback bind
     log_level: str = "info"
     loop_stack_seconds: float = LoopWatchConfig.stack_seconds
     loop_count_seconds: float = LoopWatchConfig.count_seconds
@@ -190,6 +191,18 @@ def _public_url(value: Any, where: str) -> str:
         raise OpsConfigError(f"{where} must be the dashboard's http:// or https:// address, without a user, query or "
                              "fragment, such as https://looper.example.com")
     return value.rstrip("/")
+
+
+def _host_names(value: Any, where: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+        raise OpsConfigError(f"{where} must be an array of host names, such as [\"mac.local\"]")
+    names = []
+    for name in value:
+        name = name.strip().lower().rstrip(".")
+        if not re.fullmatch(r"[a-z0-9]([a-z0-9._-]*[a-z0-9])?", name) or ".." in name:
+            raise OpsConfigError(f"{where} holds {name!r}, which is not a host name without a port or scheme")
+        names.append(name)
+    return tuple(dict.fromkeys(names))
 
 
 def _log_level(value: Any, where: str) -> str:
@@ -323,6 +336,7 @@ SETTINGS = (
     _Setting("host", "server", "host", _text, flag="host"),
     _Setting("port", "server", "port", _port, flag="port"),
     _Setting("public_url", "server", "public_url", _public_url, variable="LOOPER_PUBLIC_URL"),
+    _Setting("allowed_hosts", "server", "allowed_hosts", _host_names),
     _Setting("log_level", "server", "log_level", _log_level, flag="log_level"),
     _Setting("loop_stack_seconds", "server", "loop_stack_seconds", _loop_seconds),
     _Setting("loop_count_seconds", "server", "loop_count_seconds", _loop_seconds),
@@ -588,6 +602,8 @@ def render(config: OpsConfig) -> str:
         f"port = {config.port}" if config.port != DEFAULT_PORT else f"# port = {DEFAULT_PORT}",
         f"public_url = {_toml_string(config.public_url)}" if config.public_url
         else '# public_url = "https://looper.example.com"',
+        (f"allowed_hosts = [{', '.join(_toml_string(name) for name in config.allowed_hosts)}]" if config.allowed_hosts
+         else '# allowed_hosts = ["mac.local"]  # more names that may reach a non-loopback host (file only)'),
         f"log_level = {_toml_string(config.log_level)}" if config.log_level != "info" else '# log_level = "info"',
         (f"loop_stack_seconds = {config.loop_stack_seconds}"
          if config.loop_stack_seconds != LoopWatchConfig.stack_seconds else "# loop_stack_seconds = 1.0"),

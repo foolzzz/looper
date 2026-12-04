@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .held_file import HeldFile, Unusable
-from .request_guard import hostname, is_loopback
+from .request_guard import hostname, ip_address, is_loopback
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,9 @@ TOKEN_FILE = "operator-token"
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 TOKEN_COOKIE_PREFIX = "looper_operator_"  # Not accepted; the server removes it from browsers that still hold one.
 PASSWORD_FILE = "operator-password"
+# Keys the session digests. Apart from the operator token: a new token (or a leaked Bearer) does not end or forge
+# browser sessions.
+SESSION_KEY_FILE = "session-key"
 # The generated password in the clear, until the operator changes it: it sits beside the operator token, which
 # already opens everything this password does.
 CREDENTIALS_FILE = "sign-in-credentials"
@@ -56,6 +59,8 @@ LINK_SESSION = b"sign-in-link"
 REFUSAL = ("this API answers the operator only: on the server's machine run looper dashboard to sign a browser in, "
            "or sign in at /login with the user name and password set by looper auth set-password; "
            "the looper CLI sends the token itself")
+NOT_LOCAL = ("operator and agent tokens are accepted only from the server's own machine: sign in at /login from a "
+             "browser instead")
 WRONG = ("the operator credential does not match this server's: sign the browser in again, or read the token again")
 
 
@@ -72,6 +77,8 @@ def _remedy(path: Path) -> str:
         return f"delete it, or run looper auth sign-out-everywhere: {path}"
     if path.name == TOKEN_FILE:
         return f"delete it and start looper serve again to make a new one: {path}"
+    if path.name == SESSION_KEY_FILE:
+        return f"delete it and restart looper serve to make a new one (every browser signs in again): {path}"
     return f"delete it and run looper auth set-password to make a new one: {path}"
 
 
@@ -123,7 +130,7 @@ def _read_credential(runtime_root: Path, name: str, held: HeldFile | None, limit
 
 def _read_private(dir_fd: int, name: str, path: Path, limit: int = 4096) -> bytes | None:
     remedy = _remedy(path)
-    kind = {TOKEN_FILE: "token", SESSIONS_FILE: "session store",
+    kind = {TOKEN_FILE: "token", SESSIONS_FILE: "session store", SESSION_KEY_FILE: "session key",
             CREDENTIALS_FILE: "sign-in record"}.get(name, "password record")
     fd = None
     try:
@@ -225,6 +232,36 @@ def ensure_token(runtime_root: Path) -> str:
         if not re.fullmatch(r"[A-Za-z0-9_-]{32,}", token):
             raise OperatorTokenError(f"operator credential is not a token; {_remedy(path)}")
         return token
+    except OSError as exc:
+        raise OperatorTokenError(f"cannot use operator credential {path}: {exc}; {_remedy(path)}") from None
+    finally:
+        os.close(dir_fd)
+
+
+def ensure_session_key(runtime_root: Path) -> bytes:
+    """The 32-byte key of the session digests, made once (like the token, without replacing a concurrent one)."""
+    path = runtime_root / SESSION_KEY_FILE
+    dir_fd = _open_root(runtime_root)
+    try:
+        data = _read_private(dir_fd, SESSION_KEY_FILE, path)
+        if data is None:
+            tmp = f".{SESSION_KEY_FILE}-{secrets.token_hex(16)}.tmp"
+            try:
+                _write_private(dir_fd, tmp, (secrets.token_hex(32) + "\n").encode())
+                try:
+                    os.link(tmp, SESSION_KEY_FILE, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+                except FileExistsError:
+                    pass
+            finally:
+                try:
+                    os.unlink(tmp, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+            data = _read_private(dir_fd, SESSION_KEY_FILE, path)
+        text = data.decode("ascii", "replace").strip() if data is not None else ""
+        if not re.fullmatch(r"[0-9a-f]{64}", text):
+            raise OperatorTokenError(f"operator credential {path} is not a session key; {_remedy(path)}")
+        return bytes.fromhex(text)
     except OSError as exc:
         raise OperatorTokenError(f"cannot use operator credential {path}: {exc}; {_remedy(path)}") from None
     finally:
@@ -441,16 +478,18 @@ def _parse_sessions(data: bytes) -> list[_Session]:
 
 class Sessions:
     """Browser sessions, kept in a 0600 file of the runtime root so that they last across restarts (in memory
-    without a runtime root). The file never holds a session id or the operator token: an entry's digest is keyed
-    with the token and bound to what signed in (``LINK_SESSION`` or the password record's hash), so a new token
-    or password matches nothing. Every check reads the file, so a sign-out or a change made by the CLI counts at
+    without a runtime root). The file never holds a session id or a key: an entry's digest is keyed with the root's
+    ``session-key`` (not the operator token, so a new token leaves the sessions alone) and bound to what signed in
+    (``LINK_SESSION`` or the password record's hash), so a new key or password matches nothing. Every check reads the file, so a sign-out or a change made by the CLI counts at
     once. A file that can't be trusted means no session.
     """
 
     def __init__(self, runtime_root: Path | None = None, *, token: str | None = None,
                  clock: Callable[[], float] = time.time) -> None:
         self._root = runtime_root
-        self._key = (token or "").encode()
+        # With a runtime root the key is its session-key file (read on first use, so that signing everyone out
+        # needs none); without one, only this process's memory holds sessions and the token keys them.
+        self._key: bytes | None = None if runtime_root is not None else (token or "").encode()
         self._clock = clock
         self._memory: list[_Session] = []
         self._reported: str | None = None
@@ -466,9 +505,14 @@ class Sessions:
                 self._parsed = None
             self._held.drop()
 
+    def _session_key(self) -> bytes:
+        if self._key is None:
+            self._key = ensure_session_key(self._root)
+        return self._key
+
     def _digest(self, session_id: str, binding: bytes) -> str:
         message = b"looper-session-v1\0" + binding + b"\0" + session_id.encode("utf-8", "surrogatepass")
-        return hmac.new(self._key, message, hashlib.sha256).hexdigest()
+        return hmac.new(self._session_key(), message, hashlib.sha256).hexdigest()
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[int | None]:
@@ -537,14 +581,23 @@ class Sessions:
         return session_id
 
     def valid(self, session_id: str, binding: bytes) -> bool:
-        digest = self._digest(session_id, binding)
+        try:
+            digest = self._digest(session_id, binding)
+        except OperatorTokenError as exc:
+            logger.error("no browser session is accepted until this is fixed: %s", exc)
+            return False
         return any(hmac.compare_digest(s.digest, digest) for s in self._live(self._read() or []))
 
     def end(self, session_id: str, record_hash: bytes | None = None) -> None:
         """Sign one session out. Without the password record to match, every password session ends."""
         if not session_id:
             return
-        digests = {self._digest(session_id, binding) for binding in (LINK_SESSION, record_hash) if binding}
+        try:
+            digests = {self._digest(session_id, binding) for binding in (LINK_SESSION, record_hash) if binding}
+        except OperatorTokenError as exc:
+            logger.error("%s; ending every browser session instead", exc)
+            self.clear()
+            return
         with self._locked() as fd:
             stored = self._read()
             if stored is not None:
@@ -717,10 +770,12 @@ def retrieval_token(token: str) -> str:
     return "lmr_" + hmac.new(token.encode(), b"looper-memory-retrieval-v1", hashlib.sha256).hexdigest()
 
 
-def is_retrieval(headers: Mapping[str, str], *, token: str | None, peer_host: str | None) -> bool:
-    """A memory credential is accepted only as a bearer on a direct loopback connection."""
+def is_retrieval(headers: Mapping[str, str], *, token: str | None, peer_host: str | None,
+                 listen_host: str | None = None, bind_host: str | None = None) -> bool:
+    """A memory credential is accepted only as a bearer on a direct local connection."""
     credential = bearer(headers)
-    return bool(token and credential and direct_loopback(headers, peer_host=peer_host)
+    return bool(token and credential and direct_local(headers, peer_host=peer_host, listen_host=listen_host,
+                                                  bind_host=bind_host)
                 and hmac.compare_digest(credential.encode(), retrieval_token(token).encode()))
 
 
@@ -744,6 +799,26 @@ def is_operator(headers: Mapping[str, str], *, token: str | None) -> bool:
     """The operator token as a Bearer credential. A browser's session cookie is the server's to check."""
     credential = _bearer(headers)
     return bool(token and credential is not None and hmac.compare_digest(credential.encode(), token.encode()))
+
+
+def _same_address(a: str | None, b: str | None) -> bool:
+    left, right = ip_address(a), ip_address(b)
+    return left is not None and left == right
+
+
+def direct_local(headers: Mapping[str, str], *, peer_host: str | None, listen_host: str | None = None,
+                 bind_host: str | None = None) -> bool:
+    """A request from this machine itself, with no sign of a proxy in between: the peer is loopback or the very
+    address it connected to (``listen_host``, the listener's own address; an exposed server's own agents, whose
+    ``_local_url`` is that address, come from it), and the Host names loopback, that address or the name the server
+    was told to bind."""
+    if peer_host is None or "forwarded" in headers or "x-forwarded-for" in headers:
+        return False
+    host = hostname(headers.get("host", ""))
+    own = listen_host if ip_address(listen_host) is not None and not ip_address(listen_host).is_unspecified else None
+    bound = (bind_host or "").strip().lower()
+    return ((is_loopback(peer_host) or _same_address(peer_host, own))
+            and (is_loopback(host) or _same_address(host, own) or bool(bound and host == bound)))
 
 
 def direct_loopback(headers: Mapping[str, str], *, peer_host: str | None) -> bool:
