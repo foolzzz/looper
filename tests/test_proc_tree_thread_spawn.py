@@ -482,26 +482,33 @@ def test_concurrent_spawns_each_get_their_own_child_and_output() -> None:
 def test_process_exited_fires_at_the_reap_while_a_descendant_still_holds_a_pipe() -> None:
     """keeper and runner_supervisor wrap ``get_protocol().process_exited``: it must run once at the exit, before the
     pipes disconnect, with ``returncode`` already set."""
-    async def run() -> tuple[list[int | None], bool]:
+    async def one() -> list[int | None]:
+        # The shell stays alive on ``read`` until the wrapper below is installed, so the thread cannot reap it (and
+        # run ``_on_exit``) before the wrap: the test is deterministic, not a race against a fast exit.
         process = await thread_spawn.start(
-            "/bin/sh", "-c", HELPER, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE)
+            "/bin/sh", "-c", "sleep 60 & echo $!; read _", stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE)
         seen: list[int | None] = []
         protocol = process._transport.get_protocol()  # type: ignore[attr-defined]
         original = protocol.process_exited
         protocol.process_exited = lambda: (seen.append(process.returncode), original())[1]  # type: ignore[method-assign]
         helper = await _helper_pid(process)
+        assert process.stdin is not None
+        process.stdin.write(b"\n")  # release the shell only now that the wrapper is in place
+        await process.stdin.drain()
+        process.stdin.close()
         try:
             await _exited(process)
-            waited = asyncio.ensure_future(process.wait())
-            await asyncio.sleep(0)
-            return seen, waited.done()
+            return seen
         finally:
             os.kill(helper, 9)
             process.stdout._transport.close()  # type: ignore[union-attr, attr-defined]
             await asyncio.wait_for(process.wait(), 10)
 
-    seen, _ = asyncio.run(asyncio.wait_for(run(), 60))
-    assert seen == [0]
+    async def run() -> list[list[int | None]]:
+        return [await one() for _ in range(30)]  # the old race showed up about once in a few runs
+
+    assert asyncio.run(asyncio.wait_for(run(), 120)) == [[0]] * 30
 
 def test_an_exec_failure_is_an_oserror_and_leaves_nothing_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(proc_tree, "_records", tmp_path)

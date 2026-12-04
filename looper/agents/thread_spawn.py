@@ -45,7 +45,7 @@ def _run(argv: tuple[str, ...], kwargs: dict[str, Any], before_fork: Callable[[]
     """Thread body: fork/exec, hand the Popen to the loop, then reap it."""
     try:
         if before_fork is not None:
-            before_fork()  # on this thread, right before the fork: nothing runs between the check and the fork
+            before_fork()  # worker thread, right before the fork: narrows the window; end_owned waits for _spawning
         popen = subprocess.Popen(argv, **kwargs)
     except BaseException as exc:  # noqa: BLE001 - every failure is the caller's, on the loop
         _publish(loop, started, error=exc)
