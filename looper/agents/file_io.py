@@ -43,7 +43,21 @@ it is unordered; an ordered call has already committed to its slot.
 
 ``write_*_atomic`` writes a temporary file in the target's directory, fsyncs
 it and ``os.replace``s it over the target; a failure leaves the old content and
-removes the temporary file. The directory entry itself is not fsynced.
+removes the temporary file. The directory entry itself is not fsynced. Replacing
+an existing file keeps its permission bits AND its owner and group: when the
+owner differs from the process's and ``fchown`` is refused, the write fails with
+``FilePermissionError`` (the old content stays) instead of silently handing the
+file to another user.
+
+Reads are bounded: ``read_*`` take ``max_bytes`` (default ``DEFAULT_MAX_READ_BYTES``,
+``None`` disables it) and raise ``FileTooLargeError`` instead of loading a huge
+file into memory.
+
+Errors are typed at the helper boundary: an ``OSError`` raised on the pool is
+re-raised as ``FileNotFound``, ``FilePermissionError``, ``FileTooLargeError`` or
+``FileIOFailure`` (all ``FileIOError``). The first two also subclass the builtin
+``FileNotFoundError`` / ``PermissionError``, so existing ``except`` clauses keep
+working; the original exception is the ``__cause__``. Non-OS errors pass through.
 """
 
 from __future__ import annotations
@@ -66,7 +80,59 @@ _T = TypeVar("_T")
 DEFAULT_WORKERS = 8
 THREAD_NAME_PREFIX = "looper-file-io"
 
+# A read larger than this raises FileTooLargeError. 64 MiB is far above any state,
+# journal or config file Looper reads on the loop, and small enough that a stray
+# huge file cannot take the process's memory.
+DEFAULT_MAX_READ_BYTES = 64 * 1024 * 1024
+
 PathLike = str | os.PathLike[str]
+
+
+class FileIOError(OSError):
+    """Base of the helper's typed errors. ``path`` is the file concerned, if known."""
+
+    path: str | None = None
+
+
+class FileNotFound(FileIOError, FileNotFoundError):
+    """The file (or a parent directory) does not exist."""
+
+
+class FilePermissionError(FileIOError, PermissionError):
+    """Access was denied, or the file's owner could not be preserved."""
+
+
+class FileTooLargeError(FileIOError):
+    """A read exceeded ``max_bytes``."""
+
+    def __init__(self, path: str, size: int | None, limit: int) -> None:
+        shown = f"{size} bytes" if size is not None else f"more than {limit} bytes"
+        super().__init__(f"{path}: {shown} exceeds the read limit of {limit} bytes")
+        self.path = path
+        self.size = size
+        self.limit = limit
+
+
+class FileIOFailure(FileIOError):
+    """Any other I/O failure (disk full, device error, ...)."""
+
+
+def _typed(exc: OSError) -> OSError:
+    if isinstance(exc, FileIOError):
+        return exc
+    if isinstance(exc, FileNotFoundError):
+        cls: type[FileIOError] = FileNotFound
+    elif isinstance(exc, PermissionError):
+        cls = FilePermissionError
+    else:
+        cls = FileIOFailure
+    new = cls(*exc.args)
+    if exc.filename is not None:  # assigning None would change str() to "[Errno None] ..."
+        new.filename = exc.filename
+        new.path = os.fspath(exc.filename)
+    if exc.filename2 is not None:
+        new.filename2 = exc.filename2
+    return new
 
 
 @dataclass(frozen=True)
@@ -140,7 +206,13 @@ class FileIO:
             started = time.monotonic()
             with self._mu:
                 self._waited += started - submitted
-            return fn(*args)
+            try:
+                return fn(*args)
+            except OSError as exc:
+                typed = _typed(exc)
+                if typed is exc:
+                    raise
+                raise typed from exc
 
         def finished(_: object) -> None:  # also runs for a call cancelled before it started
             with self._mu:
@@ -186,17 +258,25 @@ class FileIO:
 
     # -- reads --------------------------------------------------------------
 
-    async def read_bytes(self, path: PathLike, *, ordered: bool = False) -> bytes:
+    async def read_bytes(self, path: PathLike, *, ordered: bool = False, max_bytes: int | None = DEFAULT_MAX_READ_BYTES) -> bytes:
         p = Path(path)
         if ordered:
-            return await self.run_ordered(p, p.read_bytes)
-        return await self.run(p.read_bytes)
+            return await self.run_ordered(p, _read_bounded, p, max_bytes)
+        return await self.run(_read_bounded, p, max_bytes)
 
-    async def read_text(self, path: PathLike, *, encoding: str = "utf-8", errors: str = "strict", ordered: bool = False) -> str:
-        return (await self.read_bytes(path, ordered=ordered)).decode(encoding, errors)
+    async def read_text(
+        self,
+        path: PathLike,
+        *,
+        encoding: str = "utf-8",
+        errors: str = "strict",
+        ordered: bool = False,
+        max_bytes: int | None = DEFAULT_MAX_READ_BYTES,
+    ) -> str:
+        return (await self.read_bytes(path, ordered=ordered, max_bytes=max_bytes)).decode(encoding, errors)
 
-    async def read_json(self, path: PathLike, *, ordered: bool = False) -> Any:
-        return json.loads(await self.read_bytes(path, ordered=ordered))
+    async def read_json(self, path: PathLike, *, ordered: bool = False, max_bytes: int | None = DEFAULT_MAX_READ_BYTES) -> Any:
+        return json.loads(await self.read_bytes(path, ordered=ordered, max_bytes=max_bytes))
 
     # -- writes (serialized per path) ---------------------------------------
 
@@ -244,13 +324,30 @@ def _release_after(lock: asyncio.Lock) -> Callable[["asyncio.Future[Any]"], None
     return release
 
 
+def _read_bounded(path: Path, max_bytes: int | None) -> bytes:
+    with open(path, "rb") as f:
+        if max_bytes is None:
+            return f.read()
+        size = os.fstat(f.fileno()).st_size
+        if size > max_bytes:
+            raise FileTooLargeError(str(path), size, max_bytes)
+        data = f.read(max_bytes + 1)  # the file may have grown since fstat
+        if len(data) > max_bytes:
+            raise FileTooLargeError(str(path), None, max_bytes)
+        return data
+
+
 def _write_atomic(path: Path, data: bytes, mode: int | None, parents: bool) -> None:
     if parents:
         path.parent.mkdir(parents=True, exist_ok=True)
-    if mode is None:
-        try:
-            mode = os.stat(path).st_mode & 0o7777
-        except FileNotFoundError:
+    owner: tuple[int, int] | None = None
+    try:
+        existing = os.stat(path)
+        owner = (existing.st_uid, existing.st_gid)
+        if mode is None:
+            mode = existing.st_mode & 0o7777
+    except FileNotFoundError:
+        if mode is None:
             mode = 0o644
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -258,6 +355,15 @@ def _write_atomic(path: Path, data: bytes, mode: int | None, parents: bool) -> N
             f.write(data)
             f.flush()
             os.fchmod(f.fileno(), mode)
+            if owner is not None:
+                made = os.fstat(f.fileno())
+                if (made.st_uid, made.st_gid) != owner:
+                    try:
+                        os.fchown(f.fileno(), *owner)
+                    except PermissionError as exc:
+                        raise PermissionError(
+                            exc.errno, f"cannot keep the owner of {path} (uid {owner[0]}, gid {owner[1]}) when replacing it", str(path)
+                        ) from exc
             os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:

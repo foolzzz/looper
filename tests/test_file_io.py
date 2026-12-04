@@ -328,3 +328,155 @@ def test_pool_threads_are_named_with_the_prefix(tmp_path: Path) -> None:
     asyncio.run(go())
     helper.close()
     assert names and names[0].startswith("looper-file-io")
+
+
+# -- review round: owner, read bound, typed errors ---------------------------------
+
+
+class _FakeStat:
+    """The existing file's stat, but owned by someone else."""
+
+    def __init__(self, real: object, uid: int, gid: int) -> None:
+        self._real = real
+        self.st_uid, self.st_gid = uid, gid
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._real, name)
+
+
+def _pretend_owned_by_other(monkeypatch: pytest.MonkeyPatch, path: Path) -> tuple[int, int]:
+    real_stat = file_io.os.stat
+    me = real_stat(path)
+    other = (me.st_uid + 1, me.st_gid + 1)
+
+    def stat(p: object, *a: object, **k: object) -> object:
+        st = real_stat(p, *a, **k)
+        return _FakeStat(st, *other) if str(p) == str(path) else st
+
+    monkeypatch.setattr(file_io.os, "stat", stat)
+    return other
+
+
+@arun
+async def test_atomic_write_keeps_the_owner_and_group_of_the_replaced_file(
+    tmp_path: Path, io: FileIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "owned"
+    await io.write_text_atomic(path, "old")
+    other = _pretend_owned_by_other(monkeypatch, path)
+    calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(file_io.os, "fchown", lambda fd, uid, gid: calls.append((uid, gid)))
+    await io.write_text_atomic(path, "new")
+    assert calls == [other]  # the replacement was handed back to the old owner and group
+    assert path.read_text() == "new"
+
+
+@arun
+async def test_atomic_write_refuses_when_the_owner_cannot_be_kept(
+    tmp_path: Path, io: FileIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "owned"
+    await io.write_text_atomic(path, "old")
+    _pretend_owned_by_other(monkeypatch, path)
+
+    def deny(fd: int, uid: int, gid: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(file_io.os, "fchown", deny)
+    with pytest.raises(file_io.FilePermissionError, match="cannot keep the owner"):
+        await io.write_text_atomic(path, "new")
+    monkeypatch.undo()
+    assert path.read_text() == "old"  # not silently re-owned
+    assert [p.name for p in tmp_path.iterdir()] == ["owned"]
+
+
+@arun
+async def test_atomic_write_does_not_chown_when_the_owner_is_unchanged(
+    tmp_path: Path, io: FileIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "mine"
+    await io.write_text_atomic(path, "old")
+    monkeypatch.setattr(file_io.os, "fchown", lambda *a: pytest.fail("fchown on an unchanged owner"))
+    await io.write_text_atomic(path, "new")
+    assert path.read_text() == "new"
+
+
+@arun
+async def test_reads_over_the_bound_raise_a_typed_error(tmp_path: Path, io: FileIO) -> None:
+    path = tmp_path / "big"
+    path.write_bytes(b"x" * 11)
+    with pytest.raises(file_io.FileTooLargeError) as info:
+        await io.read_bytes(path, max_bytes=10)
+    assert (info.value.size, info.value.limit) == (11, 10)
+    for call in (io.read_text(path, max_bytes=10), io.read_json(path, max_bytes=10), io.read_bytes(path, max_bytes=10, ordered=True)):
+        with pytest.raises(file_io.FileTooLargeError):
+            await call
+    assert await io.read_bytes(path, max_bytes=11) == b"x" * 11  # exactly at the bound is fine
+    assert await io.read_bytes(path, max_bytes=None) == b"x" * 11
+
+
+@arun
+async def test_the_read_bound_also_catches_a_file_that_grew_after_the_size_check(
+    tmp_path: Path, io: FileIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "grows"
+    path.write_bytes(b"x" * 50)
+    real_fstat = file_io.os.fstat
+    monkeypatch.setattr(file_io.os, "fstat", lambda fd: _FakeSize(real_fstat(fd), 3))
+    with pytest.raises(file_io.FileTooLargeError) as info:
+        await io.read_bytes(path, max_bytes=10)
+    assert info.value.size is None
+
+
+class _FakeSize(_FakeStat):
+    def __init__(self, real: object, size: int) -> None:
+        self._real = real
+        self.st_size = size
+
+
+@arun
+async def test_the_default_read_bound_applies_without_an_argument(tmp_path: Path, io: FileIO) -> None:
+    path = tmp_path / "sparse"
+    with open(path, "wb") as f:
+        f.truncate(file_io.DEFAULT_MAX_READ_BYTES + 1)  # sparse: costs no disk or memory
+    with pytest.raises(file_io.FileTooLargeError):
+        await io.read_bytes(path)
+    with pytest.raises(file_io.FileTooLargeError):
+        await file_io.read_text(path)
+
+
+@arun
+async def test_errors_are_typed_at_the_boundary_and_keep_the_builtin_base(tmp_path: Path, io: FileIO) -> None:
+    missing = tmp_path / "nope"
+    with pytest.raises(file_io.FileNotFound) as nf:
+        await io.read_text(missing)
+    assert isinstance(nf.value, FileNotFoundError) and isinstance(nf.value, file_io.FileIOError)
+    assert nf.value.path == str(missing) and isinstance(nf.value.__cause__, FileNotFoundError)
+    with pytest.raises(file_io.FileNotFound):
+        await io.unlink(missing, missing_ok=False)
+    with pytest.raises(file_io.FileNotFound):
+        await io.write_text_atomic(tmp_path / "no-dir" / "f", "x")
+
+    def denied() -> None:
+        raise PermissionError(13, "Permission denied", "/x")
+
+    with pytest.raises(file_io.FilePermissionError) as pe:
+        await io.run(denied)
+    assert isinstance(pe.value, PermissionError) and pe.value.errno == 13
+
+    def broken() -> None:
+        raise OSError(28, "No space left on device")
+
+    with pytest.raises(file_io.FileIOFailure) as fe:
+        await io.run_ordered(tmp_path / "x", broken)
+    assert fe.value.errno == 28
+    assert not isinstance(fe.value, (FileNotFoundError, PermissionError))
+
+
+@arun
+async def test_non_os_errors_are_not_wrapped(io: FileIO) -> None:
+    def bad() -> None:
+        raise KeyError("k")
+
+    with pytest.raises(KeyError):
+        await io.run(bad)
