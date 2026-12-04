@@ -81,7 +81,9 @@ async def pause_alert(
     waiting: int,
 ) -> bool:
     """One alert as an account's background lane pauses and one as it resumes, keyed by the pause's window and
-    reset (its start day when the reset is unknown), so a restart during the pause sends neither again."""
+    reset (its start day when the reset is unknown), so a restart during the pause sends neither again. A second
+    pause of the same window before the same reset (utilization dipping under the threshold and back) has the same
+    keys and is not announced again: the first alert already named that reset."""
     account = await profile_registry.get_provider(provider_id)
     name = account["name"] if account else provider_id
     label = window or "unknown window"
