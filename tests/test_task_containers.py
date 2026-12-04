@@ -1,4 +1,4 @@
-"""A stopped task's own containers are paused and a restart unpauses them (``looper.agents.task_containers``).
+"""A task's own containers: ownership, the registry and the steward that acts on it (``looper.agents.task_containers``).
 
 Docker is a stand-in everywhere: no test reaches a real daemon or a real container.
 """
@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -19,11 +20,15 @@ import pytest
 from looper.agents import api_v1, proc_tree, task_containers as tc
 from looper.agents.action_levels import ActionLevel
 from looper.agents.ops.clients import ClientOps
-from looper.db import activity as db_activity, system_settings
+from looper.db import activity as db_activity, system_settings, task_containers as db_registry
 from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clients  # noqa: F401
 from tests.test_operator_auth import TOKEN
 
+RUNTIME = "/work"
 WORKTREE = "/work/task-worktrees/task-1"
+STEP_WORKTREE = "/work/worktrees/task-1/build-3"
+ROOTS = tc.roots_for("task-1", RUNTIME, worktree_path=WORKTREE)
+DEFAULTS = {"enabled": False, "stop_after_hours": 24, "remove_after_days": None}
 
 
 def view(name="c1", *, state="running", directory=WORKTREE, oneoff=True, cid=None):
@@ -32,18 +37,20 @@ def view(name="c1", *, state="running", directory=WORKTREE, oneoff=True, cid=Non
 
 
 class FakeDocker:
-    """A stand-in Docker client: ``ps`` lists ``containers``, ``pause`` and ``unpause`` change their state."""
+    """A stand-in Docker client: ``ps`` lists ``containers``; pause, unpause, stop and rm change them."""
 
-    def __init__(self, containers=(), *, down=False, fail_pause=(), fail_unpause=(), raise_unpause=()):
+    def __init__(self, containers=(), *, down=False, fail=(), raise_on=(), delay=0.0):
         self.containers = {c.id: c for c in containers}
         self.calls = []
         self.down = down
-        self.fail_pause = set(fail_pause)
-        self.fail_unpause = set(fail_unpause)
-        self.raise_unpause = set(raise_unpause)
+        self.fail = set(fail)  # (verb, id): the verb exits non-zero for that container
+        self.raise_on = set(raise_on)  # (verb, id): the daemon goes away during that call
+        self.delay = delay
 
     async def __call__(self, argv):
         self.calls.append(list(argv))
+        if self.delay:
+            await asyncio.sleep(self.delay)
         if self.down:
             raise tc.DockerUnavailable("no daemon")
         verb = argv[0]
@@ -51,21 +58,72 @@ class FakeDocker:
             lines = ["\t".join((c.id, c.name, c.state, c.project, c.working_dir, "True" if c.oneoff else "False"))
                      for c in self.containers.values()]
             return tc.RunResult(0, "\n".join(lines))
-        target = self.containers[argv[1]]
-        if verb == "pause":
-            if target.id in self.fail_pause:
-                return tc.RunResult(1)
-            self.containers[target.id] = tc.ContainerView(**{**target.__dict__, "state": "paused"})
-        elif verb == "unpause":
-            if target.id in self.raise_unpause:
-                raise tc.DockerUnavailable("the daemon went away")
-            if target.id in self.fail_unpause:
-                return tc.RunResult(1)
-            self.containers[target.id] = tc.ContainerView(**{**target.__dict__, "state": "running"})
+        target = self.containers[argv[-1]]
+        if (verb, target.id) in self.raise_on:
+            raise tc.DockerUnavailable("the daemon went away")
+        if (verb, target.id) in self.fail:
+            return tc.RunResult(1)
+        if verb == "rm":
+            del self.containers[target.id]
+            return tc.RunResult(0)
+        state = {"pause": "paused", "unpause": "running", "stop": "exited"}[verb]
+        self.containers[target.id] = tc.ContainerView(**{**target.__dict__, "state": state})
         return tc.RunResult(0)
 
     def verbs(self):
         return [call[0] for call in self.calls]
+
+    def mutations(self):
+        return [call for call in self.calls if call[0] != "ps"]
+
+
+class FakeRegistry:
+    """An in-memory ``task_containers`` table with the table's grace-clock rules, installed over the DB module."""
+
+    def __init__(self, clock):
+        self.rows = {}
+        self.clock = clock
+
+    async def list_for_task(self, task_id, *, pool=None):
+        return [dict(r) for (t, _), r in sorted(self.rows.items()) if t == task_id]
+
+    async def task_ids(self, *, pool=None):
+        return sorted({t for (t, _), r in self.rows.items() if r["state"] != "removed"})
+
+    async def register(self, task_id, container_id, *, ownership, state, pool=None):
+        now = self.clock()
+        old = self.rows.get((task_id, container_id))
+        paused = state in ("pausing", "paused")
+        stopped = state in ("stopped", "removed")
+        was_paused = old is not None and old["state"] in ("pausing", "paused")
+        was_stopped = old is not None and old["state"] in ("stopped", "removed")
+        self.rows[(task_id, container_id)] = {
+            "task_id": task_id, "container_id": container_id, "ownership": ownership, "state": state,
+            "paused_at": None if state == "running" else ((old["paused_at"] if was_paused else now) if paused
+                                                          else (old or {}).get("paused_at")),
+            "stopped_at": ((old["stopped_at"] if was_stopped else now) if stopped else None),
+            "limit_outcome": (old or {}).get("limit_outcome")}
+
+    async def set_limit_outcome(self, task_id, container_id, outcome, *, pool=None):
+        self.rows[(task_id, container_id)]["limit_outcome"] = outcome
+
+    async def forget(self, task_id, container_ids=None, *, pool=None):
+        for key in [k for k in self.rows if k[0] == task_id and (container_ids is None or k[1] in container_ids)]:
+            del self.rows[key]
+
+    def states(self, task_id="task-1"):
+        return {c: r["state"] for (t, c), r in sorted(self.rows.items()) if t == task_id}
+
+
+class Clock:
+    def __init__(self):
+        self.now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+
+    def __call__(self):
+        return self.now
+
+    def later(self, **delta):
+        self.now += timedelta(**delta)
 
 
 @pytest.fixture
@@ -99,10 +157,45 @@ def notes(monkeypatch):
     return written
 
 
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def registry(monkeypatch, clock):
+    fake = FakeRegistry(clock)
+    for name in ("list_for_task", "task_ids", "register", "set_limit_outcome", "forget"):
+        monkeypatch.setattr(db_registry, name, getattr(fake, name))
+    return fake
+
+
+def make_steward(docker, clock, monkeypatch, *, status="stopped", roots=ROOTS):
+    """A steward over ``docker`` whose task is in ``status`` (None: the task row is gone) with ``roots``."""
+    steward = tc.Steward(runtime_root=RUNTIME, runner=docker, clock=clock)
+
+    async def read_roots(task_id):
+        return roots, status
+
+    monkeypatch.setattr(steward, "_roots", read_roots)
+    return steward
+
+
+def switch_on(stored, **extra):
+    stored[tc.ENABLED_KEY] = "true"
+    for key, value in extra.items():
+        stored[getattr(tc, key.upper() + "_KEY")] = str(value)
+
+
 @pytest.mark.parametrize("name, kwargs, worktree, work_dir, expected", [
     ("oneoff in the worktree", {}, WORKTREE, None, tc.Ownership.STRONG),
     ("oneoff below the worktree", {"directory": WORKTREE + "/sub/dir"}, WORKTREE, None, tc.Ownership.STRONG),
+    ("oneoff in a step worktree", {"directory": STEP_WORKTREE}, WORKTREE, None, tc.Ownership.STRONG),
+    ("oneoff below a step worktree", {"directory": STEP_WORKTREE + "/pkg"}, WORKTREE, None, tc.Ownership.STRONG),
+    ("another task's step worktree", {"directory": "/work/worktrees/task-12/x"}, WORKTREE, None, tc.Ownership.NONE),
     ("long-lived stack in the worktree", {"oneoff": False}, WORKTREE, None, tc.Ownership.WEAK),
+    ("long-lived stack in a step worktree", {"directory": STEP_WORKTREE, "oneoff": False}, WORKTREE, None,
+     tc.Ownership.WEAK),
     ("task-1 is not task-12", {"directory": "/work/task-worktrees/task-12"}, WORKTREE, None, tc.Ownership.NONE),
     ("a sibling prefix is not inside", {"directory": WORKTREE + "-other"}, WORKTREE, None, tc.Ownership.NONE),
     ("elsewhere", {"directory": "/home/me/project"}, WORKTREE, None, tc.Ownership.NONE),
@@ -110,12 +203,15 @@ def notes(monkeypatch):
      tc.Ownership.WEAK),
     ("no worktree: long-lived in the work dir is weak", {"directory": "/home/me/project", "oneoff": False}, None,
      "/home/me/project", tc.Ownership.WEAK),
-    ("no worktree and no work dir", {}, None, None, tc.Ownership.NONE),
+    ("no recorded worktree: the task's own directory under the runtime root still counts", {}, None, None,
+     tc.Ownership.STRONG),
+    ("no worktree and no work dir", {"directory": "/home/me/project"}, None, None, tc.Ownership.NONE),
     ("a root work dir attributes nothing", {"directory": "/home/me"}, None, "/", tc.Ownership.NONE),
     ("no recorded directory", {"directory": ""}, WORKTREE, "/home/me/project", tc.Ownership.NONE),
 ])
 def test_ownership(name, kwargs, worktree, work_dir, expected):
-    assert tc.owner_of(view(**kwargs), worktree_path=worktree, work_dir=work_dir) is expected, name
+    roots = tc.roots_for("task-1", RUNTIME, worktree_path=worktree, work_dir=work_dir)
+    assert tc.owner_of(view(**kwargs), roots=roots) is expected, name
 
 
 def test_ownership_follows_symlinks(tmp_path):
@@ -123,165 +219,145 @@ def test_ownership_follows_symlinks(tmp_path):
     real.mkdir()
     link = tmp_path / "link"
     link.symlink_to(real)
-    assert tc.owner_of(view(directory=str(link)), worktree_path=str(real), work_dir=None) is tc.Ownership.STRONG
-    assert tc.owner_of(view(directory=str(real)), worktree_path=str(link), work_dir=None) is tc.Ownership.STRONG
+    assert tc.owner_of(view(directory=str(link)), roots=tc.Roots((str(real),))) is tc.Ownership.STRONG
+    assert tc.owner_of(view(directory=str(real)), roots=tc.Roots((str(link),))) is tc.Ownership.STRONG
 
 
-def test_stop_pauses_only_strongly_owned_running_containers_and_lists_the_weak(stored):
+# --- stop, restart ----------------------------------------------------------------------------------------------
+
+def test_stop_pauses_only_strongly_owned_running_containers_and_lists_the_weak(stored, notes, registry, clock,
+                                                                                monkeypatch):
+    switch_on(stored)
     docker = FakeDocker([
         view("mine"), view("mine-exited", state="exited"), view("mine-paused", state="paused"),
         view("stack", oneoff=False), view("other", directory="/work/task-worktrees/task-12"),
     ])
-    report = asyncio.run(tc.pause_task_containers("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker))
-    assert report.outcome is tc.PauseOutcome.PAUSED
-    assert [v.name for v in report.paused] == ["mine"]
-    assert [v.name for v in report.weak] == ["stack"]
+    steward = make_steward(docker, clock, monkeypatch)
+    asyncio.run(steward.handle(tc.Event.STOP, "task-1"))
     assert [c for c in docker.calls if c[0] == "pause"] == [["pause", "id-mine"]]
-    assert json.loads(stored[tc.PAUSED_KEY_PREFIX + "task-1"]) == ["id-mine"]
-    assert docker.containers["id-stack"].state == "running"
+    assert registry.states() == {"id-mine": "paused", "id-mine-exited": "stopped", "id-mine-paused": "paused"}
+    assert docker.containers["id-stack"].state == "running" and docker.containers["id-other"].state == "running"
+    assert "Paused 1" in notes[0]["summary"] and "mine" in notes[0]["summary"]
+    assert "stack" in notes[-1]["summary"] and "operator" in notes[-1]["summary"]
+    assert {n["worker"] for n in notes} == {"looper"} and {n["kind"] for n in notes} == {"containers"}
 
 
-def test_weak_containers_are_never_touched(stored):
-    docker = FakeDocker([view("a", directory="/home/me/project"), view("b", directory="/home/me/project/x",
-                                                                      oneoff=False)])
-    report = asyncio.run(tc.pause_task_containers("task-1", worktree_path=None, work_dir="/home/me/project",
-                                                  runner=docker))
-    assert report.outcome is tc.PauseOutcome.SKIPPED_WEAK and len(report.weak) == 2 and not report.paused
-    assert "pause" not in docker.verbs() and stored == {}
-
-
-@pytest.mark.parametrize("docker", [
-    FakeDocker(down=True),
-    FakeDocker([view()]),  # replaced below: a listing that exits non-zero
-])
-def test_unreadable_docker_is_unavailable_not_a_guess(stored, docker):
-    if not docker.down:
-        async def broken(argv):
-            docker.calls.append(list(argv))
-            return tc.RunResult(1)
-        runner = broken
-    else:
-        runner = docker
-    report = asyncio.run(tc.pause_task_containers("task-1", worktree_path=WORKTREE, work_dir=None, runner=runner))
-    assert report.outcome is tc.PauseOutcome.UNAVAILABLE
-    assert not report.paused and not report.weak and stored == {}
-    assert "pause" not in docker.verbs()
-
-
-def test_a_failed_pause_is_reported_and_not_remembered(stored):
-    docker = FakeDocker([view("a"), view("b")], fail_pause={"id-a"})
-    report = asyncio.run(tc.pause_task_containers("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker))
-    assert report.outcome is tc.PauseOutcome.FAILED
-    assert [v.name for v in report.failed] == ["a"] and [v.name for v in report.paused] == ["b"]
-    assert json.loads(stored[tc.PAUSED_KEY_PREFIX + "task-1"]) == ["id-b"]
-
-
-def test_restart_unpauses_exactly_the_containers_the_stop_paused(stored):
+def test_restart_unpauses_exactly_the_containers_the_stop_paused(stored, notes, registry, clock, monkeypatch):
+    switch_on(stored)
     docker = FakeDocker([view("mine"), view("someone-else", state="paused", directory="/elsewhere")])
-    asyncio.run(tc.pause_task_containers("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker))
-    docker.containers["id-someone-else"] = view("someone-else", state="paused", directory="/elsewhere")
-    resumed = asyncio.run(tc.unpause_task_containers("task-1", runner=docker)).resumed
-    assert [v.name for v in resumed] == ["mine"]
+    steward = make_steward(docker, clock, monkeypatch)
+    asyncio.run(steward.handle(tc.Event.STOP, "task-1"))
+    docker.calls.clear()
+    steward = make_steward(docker, clock, monkeypatch, status="running")
+    asyncio.run(steward.handle(tc.Event.RESTART, "task-1"))
     assert [c for c in docker.calls if c[0] == "unpause"] == [["unpause", "id-mine"]]
     assert docker.containers["id-someone-else"].state == "paused"
-    assert stored == {}  # the record is gone: a second restart does nothing
-    docker.calls.clear()
-    assert asyncio.run(tc.unpause_task_containers("task-1", runner=docker)).resumed == ()
-    assert docker.calls == []
-
-
-def test_restart_ignores_a_container_that_is_gone_or_no_longer_paused(stored):
-    docker = FakeDocker([view("a"), view("b")])
-    asyncio.run(tc.pause_task_containers("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker))
-    del docker.containers["id-a"]
-    docker.containers["id-b"] = view("b", state="running")
-    assert asyncio.run(tc.unpause_task_containers("task-1", runner=docker)).resumed == ()
-    assert "unpause" not in docker.verbs()
-
-
-def test_a_second_stop_merges_with_the_ids_an_earlier_stop_paused(stored):
-    key = tc.PAUSED_KEY_PREFIX + "task-1"
-    docker = FakeDocker([view("a")])
-    asyncio.run(tc.pause_task_containers("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker))
-    docker.down = True  # the restart could not read Docker: the record stays
-    asyncio.run(tc.unpause_task_containers("task-1", runner=docker))
-    docker.down = False
-    docker.containers["id-b"] = view("b")
-    asyncio.run(tc.pause_task_containers("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker))
-    assert json.loads(stored[key]) == ["id-a", "id-b"]
-    assert sorted(v.name for v in asyncio.run(tc.unpause_task_containers("task-1", runner=docker)).resumed) == [
-        "a", "b"]
-    assert stored == {}
-
-
-@pytest.mark.parametrize("kwargs", [{"fail_unpause": {"id-a"}}, {"raise_unpause": {"id-a"}}])
-def test_a_container_that_fails_to_unpause_stays_in_the_record_and_is_retried(stored, notes, kwargs):
-    key = tc.PAUSED_KEY_PREFIX + "task-1"
-    stored[tc.ENABLED_KEY] = "true"
-    docker = FakeDocker([view("a"), view("b")], **kwargs)
-    asyncio.run(tc.on_stop("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker))
-    resumed = asyncio.run(tc.on_restart("task-1", runner=docker))
-    assert [v.name for v in resumed] == ["b"]
-    assert json.loads(stored[key]) == ["id-a"]  # only the one that failed stays
-    assert docker.containers["id-a"].state == "paused"
-    assert "Could not resume 1" in notes[-1]["summary"] and "a" in notes[-1]["summary"]
-    docker.fail_unpause.clear()
-    docker.raise_unpause.clear()
-    assert [v.name for v in asyncio.run(tc.on_restart("task-1", runner=docker))] == ["a"]
-    assert stored.get(key) is None
-
-
-def test_with_the_switch_on_an_unreadable_docker_leaves_a_note(stored, notes):
-    stored[tc.ENABLED_KEY] = "true"
-    asyncio.run(tc.on_stop("task-1", worktree_path=WORKTREE, work_dir=None, runner=FakeDocker(down=True)))
-    assert len(notes) == 1 and "no container was paused" in notes[0]["summary"]
-
-
-def test_restart_keeps_the_record_when_docker_is_unreadable(stored):
-    docker = FakeDocker([view("a")])
-    asyncio.run(tc.pause_task_containers("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker))
-    docker.down = True
-    assert asyncio.run(tc.unpause_task_containers("task-1", runner=docker)).resumed == ()
-    assert tc.PAUSED_KEY_PREFIX + "task-1" in stored
-    docker.down = False
-    assert [v.name for v in asyncio.run(tc.unpause_task_containers("task-1", runner=docker)).resumed] == ["a"]
-
-
-def test_with_the_switch_off_a_stop_makes_no_docker_call(stored, notes):
-    docker = FakeDocker([view()])
-    assert asyncio.run(tc.on_stop("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker)) is None
-    assert docker.calls == [] and stored == {} and notes == []
-
-
-def test_with_the_switch_on_a_stop_pauses_and_tells_the_operator(stored, notes):
-    stored[tc.ENABLED_KEY] = "true"
-    docker = FakeDocker([view("mine"), view("stack", oneoff=False)])
-    asyncio.run(tc.on_stop("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker))
-    assert [c[0] for c in docker.calls if c[0] != "ps"] == ["pause"]
-    assert [n["task_id"] for n in notes] == ["task-1", "task-1"]
-    assert "Paused 1" in notes[0]["summary"] and "mine" in notes[0]["summary"]
-    assert "stack" in notes[1]["summary"] and "operator" in notes[1]["summary"]
-    asyncio.run(tc.on_restart("task-1", runner=docker))
+    assert registry.states() == {"id-mine": "running"}
     assert "Resumed 1" in notes[-1]["summary"]
 
 
-def test_a_restart_with_nothing_remembered_makes_no_docker_call(stored, notes):
+def test_a_restart_with_nothing_remembered_makes_no_docker_call(stored, notes, registry, clock, monkeypatch):
+    switch_on(stored)
     docker = FakeDocker([view()])
-    assert asyncio.run(tc.on_restart("task-1", runner=docker)) == ()
+    asyncio.run(make_steward(docker, clock, monkeypatch, status="running").handle(tc.Event.RESTART, "task-1"))
     assert docker.calls == [] and notes == []
 
 
-def test_the_switch_is_default_off_validated_and_fails_closed(stored, monkeypatch):
-    assert asyncio.run(tc.enabled()) is False
-    assert asyncio.run(tc.update({"enabled": True})) is True
+def test_a_restart_releases_what_a_stop_paused_even_when_the_switch_was_turned_off_since(
+        stored, notes, registry, clock, monkeypatch):
+    switch_on(stored)
+    docker = FakeDocker([view("mine")])
+    asyncio.run(make_steward(docker, clock, monkeypatch).handle(tc.Event.STOP, "task-1"))
+    stored.clear()
+    asyncio.run(make_steward(docker, clock, monkeypatch, status="running").handle(tc.Event.RESTART, "task-1"))
+    assert docker.containers["id-mine"].state == "running"
+    assert docker.verbs().count("pause") == 1 and docker.verbs().count("unpause") == 1
+
+
+@pytest.mark.parametrize("fail", [{("unpause", "id-a")}, set()])
+@pytest.mark.parametrize("how", ["exits", "raises"])
+def test_a_container_that_fails_to_unpause_stays_paused_and_is_retried(stored, notes, registry, clock, monkeypatch,
+                                                                       fail, how):
+    switch_on(stored)
+    docker = FakeDocker([view("a"), view("b")])
+    asyncio.run(make_steward(docker, clock, monkeypatch).handle(tc.Event.STOP, "task-1"))
+    if fail:
+        (docker.fail if how == "exits" else docker.raise_on).update(fail)
+    asyncio.run(make_steward(docker, clock, monkeypatch, status="running").handle(tc.Event.RESTART, "task-1"))
+    if fail:
+        assert registry.states() == {"id-a": "paused", "id-b": "running"}
+        assert docker.containers["id-a"].state == "paused"
+        assert "Could not unpause 1" in notes[-1]["summary"]
+        docker.fail.clear()
+        docker.raise_on.clear()
+        asyncio.run(make_steward(docker, clock, monkeypatch, status="running").handle(tc.Event.RESTART, "task-1"))
+    assert registry.states() == {"id-a": "running", "id-b": "running"}
+
+
+def test_a_failed_pause_is_reported_and_stays_pausing_for_the_next_pass(stored, notes, registry, clock, monkeypatch):
+    switch_on(stored)
+    docker = FakeDocker([view("a"), view("b")], fail={("pause", "id-a")})
+    steward = make_steward(docker, clock, monkeypatch)
+    asyncio.run(steward.handle(tc.Event.STOP, "task-1"))
+    assert registry.states() == {"id-a": "pausing", "id-b": "paused"}
+    assert any("Could not pause 1" in n["summary"] for n in notes)
+    docker.fail.clear()
+    asyncio.run(steward.handle(tc.Event.TICK, "task-1"))  # the next tick finishes the interrupted pause
+    assert registry.states() == {"id-a": "paused", "id-b": "paused"}
+
+
+def test_a_second_stop_keeps_the_first_stops_ids_and_its_grace_clock(stored, notes, registry, clock, monkeypatch):
+    switch_on(stored)
+    docker = FakeDocker([view("a")])
+    steward = make_steward(docker, clock, monkeypatch)
+    asyncio.run(steward.handle(tc.Event.STOP, "task-1"))
+    first = registry.rows[("task-1", "id-a")]["paused_at"]
+    clock.later(hours=5)
+    docker.containers["id-b"] = view("b")
+    asyncio.run(steward.handle(tc.Event.STOP, "task-1"))
+    assert registry.states() == {"id-a": "paused", "id-b": "paused"}
+    assert registry.rows[("task-1", "id-a")]["paused_at"] == first
+
+
+@pytest.mark.parametrize("event", [tc.Event.STOP, tc.Event.ENDED, tc.Event.RESTART])
+def test_an_unreadable_docker_changes_nothing_and_leaves_one_note(stored, notes, registry, clock, monkeypatch, event):
+    switch_on(stored)
+    registry.rows[("task-1", "id-a")] = {"task_id": "task-1", "container_id": "id-a", "ownership": "strong",
+                                         "state": "paused", "paused_at": clock(), "stopped_at": None,
+                                         "limit_outcome": None}
+    asyncio.run(make_steward(FakeDocker(down=True), clock, monkeypatch).handle(event, "task-1"))
+    assert registry.states() == {"id-a": "paused"}
+    assert len(notes) == 1 and "could not be read" in notes[0]["summary"]
+
+
+def test_an_unreadable_docker_is_not_a_listing_that_exits_non_zero_guess(stored, notes, registry, clock, monkeypatch):
+    switch_on(stored)
+
+    async def broken(argv):
+        return tc.RunResult(1)
+
+    asyncio.run(make_steward(broken, clock, monkeypatch).handle(tc.Event.STOP, "task-1"))
+    assert registry.rows == {} and len(notes) == 1
+
+
+# --- the switch --------------------------------------------------------------------------------------------------
+
+def test_the_settings_are_default_off_validated_and_fail_closed(stored, monkeypatch):
+    assert asyncio.run(tc.config()) == tc.Config()
+    assert asyncio.run(tc.update({"enabled": True})) == {**DEFAULTS, "enabled": True}
     assert stored == {tc.ENABLED_KEY: "true"}
-    assert asyncio.run(tc.update({"enabled": None})) is False and stored == {}
-    for bad in ({}, {"enabled": "true"}, {"enabled": 1}, {"enabled": True, "x": 1}):
+    assert asyncio.run(tc.update({"stop_after_hours": 6, "remove_after_days": 7})) == {
+        "enabled": True, "stop_after_hours": 6, "remove_after_days": 7}  # only the fields given change
+    assert asyncio.run(tc.update({"remove_after_days": None}))["remove_after_days"] is None
+    assert asyncio.run(tc.update({"enabled": None, "stop_after_hours": None})) == DEFAULTS and stored == {}
+    for bad in ({}, {"enabled": "true"}, {"enabled": 1}, {"enabled": True, "x": 1}, {"stop_after_hours": 0},
+                {"stop_after_hours": True}, {"stop_after_hours": 1.5}, {"remove_after_days": "7"},
+                {"remove_after_days": 0}, {"remove_after_days": 10 ** 6}):
         with pytest.raises(ValueError):
             asyncio.run(tc.update(bad))
     assert stored == {}
-    stored[tc.ENABLED_KEY] = "yes"
-    assert asyncio.run(tc.enabled()) is False
+    stored.update({tc.ENABLED_KEY: "yes", tc.STOP_AFTER_KEY: "junk", tc.REMOVE_AFTER_KEY: "-3"})
+    assert asyncio.run(tc.config()) == tc.Config()
     monkeypatch.setattr(system_settings, "get_settings", AsyncMock(side_effect=RuntimeError("down")))
     assert asyncio.run(tc.enabled()) is False
 
@@ -316,15 +392,18 @@ def test_operator_readback_update_and_audit_row(tmp_path, monkeypatch, stored):
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
             for action, body, expected in (
-                ("get", {}, {"enabled": False}), ("update", {"enabled": True}, {"enabled": True}),
-                ("get", {}, {"enabled": True}), ("update", {"enabled": None}, {"enabled": False}),
+                ("get", {}, DEFAULTS), ("update", {"enabled": True}, {**DEFAULTS, "enabled": True}),
+                ("update", {"stop_after_hours": 48}, {**DEFAULTS, "enabled": True, "stop_after_hours": 48}),
+                ("get", {}, {**DEFAULTS, "enabled": True, "stop_after_hours": 48}),
+                ("update", {"enabled": None, "stop_after_hours": None}, DEFAULTS),
             ):
                 status, _, answer = await _send(server, f"POST /api/v1/task_container_guard/{action}",
                                                _bearer(TOKEN), json.dumps(body))
                 assert status == 200 and answer["result"] == expected, answer
-            status, _, answer = await _send(server, "POST /api/v1/task_container_guard/update", _bearer(TOKEN),
-                                           json.dumps({"enabled": "yes"}))
-            assert status in (400, 422) and stored == {}
+            for bad in ({"enabled": "yes"}, {"stop_after_hours": 0}, {"remove_after_days": "7"}, {}):
+                status, _, answer = await _send(server, "POST /api/v1/task_container_guard/update", _bearer(TOKEN),
+                                               json.dumps(bad))
+                assert status in (400, 422) and stored == {}, bad
     asyncio.run(check())
     assert record.await_count >= 2  # each operator write leaves an audit row
 

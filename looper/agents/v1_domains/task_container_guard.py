@@ -17,13 +17,13 @@ OPERATIONS = (
               _object({}, closed=True), VIEW, risk="read", operator_only=True,
               level=ActionLevel.INSIDE),  # reads only Looper's own switch
     Operation("task_container_guard.update", "POST", "/api/v1/task_container_guard/update",
-              "Set the task container guard switch.",
-              "Set the task container guard switch and its grace periods. Only the fields given change; null "
+              "Set the task container guard switch and grace periods.",
+              "Set the task container guard switch and grace periods. Only the fields given change; null "
               "restores a default (disabled; 24 hours; never remove).",
               _object({"enabled": {"type": ["boolean", "null"]},
                        "stop_after_hours": {"type": ["integer", "null"], "minimum": 1,
                                             "maximum": task_containers.MAX_STOP_AFTER_HOURS},
-                       "remove_after_days": _DAYS}, closed=True), VIEW,
+                       "remove_after_days": _DAYS}, required=[], closed=True), VIEW,
               risk="high", confirms=True, operator_only=True,
               level=ActionLevel.INSIDE),  # stores only Looper's settings; acts on containers Looper's own tasks created
 )
