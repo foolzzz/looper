@@ -1462,7 +1462,7 @@ class AgentHTTPServer:
         still works (its Planner runs), for that task."""
         ops, header = self._planner_ops, headers.get("authorization")
         assert ops is not None
-        if not ops.authorized(header):
+        if not await ops.works(header):
             writer.write(_json_response(HTTP_401, {"error": "this Planner's token no longer works: its task ended or "
                                                             "a new Planner took over"}))
         elif path == f"{AGENT_API}tools" and method == "GET":

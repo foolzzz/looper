@@ -7855,9 +7855,17 @@ vault](#the-knowledge-vault-the-operators-notes-read-and-written-through-looper)
   kept as a hash and never logged); its MCP entry is the Manager's,
   `looper mcp-server` with `LOOPER_AGENT_URL` and that token, on all three
   runtimes the same way. The token stops working when that Planner stops (its
-  task ended, or a new Planner of the task replaced it) and once its task has
-  ended; the endpoint answers 401 then, and the Planner removes the MCP
-  configuration files that carried it. The same `/api/agent/v1/` endpoint
+  task ended, or a new Planner of the task replaced it), and before its task
+  shows as ended on every path: a completed or failed ending revokes it after
+  the closeout and before the phase and the final status; the TaskRouter
+  revokes it first on a stop or a cancel and before it writes any final
+  status. Every request also reads the task's status, so an ended (or
+  deleted) task's token is refused whatever that order: the endpoint answers
+  401 and every tool, the room's, the vault's and the explorers' included,
+  `forbidden`. The Planner removes the MCP configuration files that carried
+  it. Once the token is revoked the task must end: a phase or summary write
+  that fails after it still sends the router the final status, with a short
+  summary that names the error. The same `/api/agent/v1/` endpoint
   serves it: a `planner.` token lists and calls the Planner's tools only. A
   call naming another task, a Manager tool called with a Planner's token, or a
   Planner tool with the Manager's, is `forbidden`.
