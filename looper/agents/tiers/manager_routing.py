@@ -817,7 +817,7 @@ class SessionRouter:
                     break
                 if isinstance(item, _Completion) and item.state is not CompletionState.QUEUED:
                     continue
-                if session.key.kind is SessionKind.OPERATOR and await self._archived_while_queued(item):
+                if session.route.kind is SessionKind.OPERATOR and await self._archived_while_queued(item):
                     continue  # archived after it was queued: no process starts for it
                 if isinstance(item, _Completion):
                     item.state = CompletionState.STARTED

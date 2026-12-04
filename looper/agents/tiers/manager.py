@@ -2941,11 +2941,11 @@ class ManagerAgent:
         cannot be read (the built-in defaults before any). Without ``fallback`` the read error stays, so a turn
         never runs on a profile the user did not choose."""
         # Scenario sessions share their Manager's profile choice; default routed sessions follow Settings.
-        key = self._session_now().key
-        own = ({"manager_session": False} if self.agent_id == DEFAULT_MANAGER_ID and key != MAIN_SESSION else {})
+        session = self._session_now()
+        own = ({"manager_session": False} if self.agent_id == DEFAULT_MANAGER_ID and session.key != MAIN_SESSION else {})
         own_thread = operator_thread is None
-        if operator_thread is None and key.kind is session_routing.SessionKind.OPERATOR:
-            operator_thread = key.chat  # an operator session's profile is the one in its registry row
+        if operator_thread is None and session.route.kind is session_routing.SessionKind.OPERATOR:
+            operator_thread = session.route.chat  # an operator session's profile is the one in its registry row
         if operator_thread is not None and self.agent_id == DEFAULT_MANAGER_ID:
             own = {"manager_session": False, "operator_thread": operator_thread}
         agent_settings = await load_agent_settings(AgentType.MANAGER, manager_id=self.agent_id, wait=wait, **own)
