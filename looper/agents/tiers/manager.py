@@ -2149,8 +2149,7 @@ class ManagerAgent:
         if agent_settings.profile_error:  # answered as an error; never another profile
             raise ProfileUnavailable(agent_settings.profile_error, agent_settings.profile_source)
         scope = self._session_now().scope
-        restricted = (scope.mode is LaunchMode.PLATFORM_TOOLS if scope is not None
-                      else self.agent_id == DEFAULT_MANAGER_ID and not session_routing.full_capability(self._session_now().route))
+        restricted = self._launches_restricted()
         if not restricted:
             await token.step("templates", self._read_templates())
         library = EMPTY_LIBRARY if restricted else await token.step("library", load_installed(
@@ -2941,6 +2940,17 @@ class ManagerAgent:
         if settings.error or settings.profile_error:
             raise RuntimeError(settings.error or settings.profile_error)
         return {"run_cap": settings.max_budget_usd, "task_cap": None, "task_spent": 0}
+
+    def _launches_restricted(self) -> bool:
+        """Whether the turn's process launches with Looper's platform tools only (no built-in tools, empty library,
+        no catalog servers): a scoped session by its scope's mode; otherwise the default Manager's non-operator
+        sessions, and an API client's session of any Manager (the client allowlist is its policy)."""
+        session = self._session_now()
+        if session.scope is not None:
+            return session.scope.mode is LaunchMode.PLATFORM_TOOLS
+        if session_visibility.for_session(session.route, manager_id=self.agent_id) is session_visibility.CLIENT_ALLOWLIST:
+            return True
+        return self.agent_id == DEFAULT_MANAGER_ID and not session_routing.full_capability(session.route)
 
     def _research_sources(self, tools: list[dict[str, Any]], launch: Launch) -> ResearchSources | None:
         """Where a turn with ``tools`` and ``launch`` may look things up (Settings → Chat, research order): the
