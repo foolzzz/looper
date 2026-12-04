@@ -23,6 +23,7 @@ from ..session_routing import MAIN_KEY, OPERATOR_THREAD, SessionKey, SessionKind
 from ...db import manager_sessions as db_manager_sessions
 from ...db import operator_sessions as db_operator_sessions
 from ...db.connection import get_pool
+from ..profile_registry import RegistryError
 from .chat_controls import _manager
 
 _IDENTIFIER = re.compile(r"^(?:ou|on|oc|cli)_[0-9A-Za-z]+$")
@@ -228,7 +229,7 @@ async def run(server, operation, arguments, principal, headers):
     if key.kind is SessionKind.OPERATOR:
         row = await db_operator_sessions.get(agent.agent_id, key.chat)
         if row is None:
-            raise OpError(ErrorCode.NOT_FOUND, "no such Manager session")
+            raise _not_found()
         if row["state"] != "active":
             raise OpError(ErrorCode.CONFLICT, "session_archived: restore the session before resetting it",
                           details={"state": "archived", "reason": OperatorSessionError.SESSION_ARCHIVED.value})
@@ -287,6 +288,8 @@ async def _operate(agent: Any, operation_id: str, arguments: dict[str, Any]) -> 
     try:
         if operation_id == "manager_sessions.create":
             name, name_key = normalize_name(arguments["name"])
+            if arguments.get("profile_id") is not None:  # the rule select_profile applies, before anything is written
+                await agent._selectable_profile(arguments["profile_id"])
             row = await db_operator_sessions.create(
                 manager_id, new_operator_thread_id(), name, name_key, arguments.get("profile_id"), limit=limit)
             return await _operator_row(agent, row)
@@ -309,8 +312,9 @@ async def _operate(agent: Any, operation_id: str, arguments: dict[str, Any]) -> 
         raise _name_taken() from None
     except db_operator_sessions.ActiveLimitReached:
         raise _limit() from None
-    except db_operator_sessions.ProfileNotFound:
-        raise _refused(OperatorSessionError.PROFILE_NOT_FOUND, "no such Agent Profile", ErrorCode.INVALID,
+    except (db_operator_sessions.ProfileNotFound, RegistryError) as exc:
+        message = str(exc) if isinstance(exc, RegistryError) else "no such Agent Profile"
+        raise _refused(OperatorSessionError.PROFILE_NOT_FOUND, message, ErrorCode.INVALID,
                        field="profile_id") from None
     except db_operator_sessions.WrongState as exc:
         archived = operation_id == "manager_sessions.archive"

@@ -42,13 +42,15 @@ def normalize_name(raw: str) -> tuple[str, str]:
     """``(name, name_key)``: the NFC-normalized, stripped name and its case-folded comparison key.
 
     Checked in this order: empty, longer than 40 code points, any character of a ``C*`` Unicode category (control,
-    format such as zero-width and bidi overrides, surrogate, private use, unassigned), then the reserved names."""
+    format such as zero-width and bidi overrides, surrogate, private use, unassigned) or a line or paragraph
+    separator (``Zl``, ``Zp``: U+2028 and U+2029 show as line breaks), then the reserved names."""
     name = unicodedata.normalize("NFC", raw).strip()
     if not name:
         raise InvalidName(OperatorSessionError.NAME_EMPTY)
     if len(name) > MAX_NAME_LENGTH:
         raise InvalidName(OperatorSessionError.NAME_TOO_LONG)
-    if any(unicodedata.category(char).startswith("C") for char in name):
+    if any(unicodedata.category(char).startswith("C") or unicodedata.category(char) in ("Zl", "Zp")
+           for char in name):
         raise InvalidName(OperatorSessionError.NAME_INVALID_CHARACTER)
     key = name.casefold()
     if key in RESERVED_NAMES:

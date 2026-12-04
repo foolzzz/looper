@@ -2935,17 +2935,24 @@ class ManagerAgent:
         elif event == "recovered":
             logger.info("agent %s is stable again after crash-looping", agent_id)
 
-    async def _load_agent_settings(self, *, fallback: bool = True, wait: bool = True) -> AgentSettings:
+    async def _load_agent_settings(self, *, fallback: bool = True, wait: bool = True,
+                                   operator_thread: str | None = None) -> AgentSettings:
         """The Manager's agent settings (system and role layers), read now; the last ones read when they
         cannot be read (the built-in defaults before any). Without ``fallback`` the read error stays, so a turn
         never runs on a profile the user did not choose."""
         # Scenario sessions share their Manager's profile choice; default routed sessions follow Settings.
-        own = ({"manager_session": False} if self.agent_id == DEFAULT_MANAGER_ID
-               and self._session_now().key != MAIN_SESSION else {})
+        key = self._session_now().key
+        own = ({"manager_session": False} if self.agent_id == DEFAULT_MANAGER_ID and key != MAIN_SESSION else {})
+        own_thread = operator_thread is None
+        if operator_thread is None and key.kind is session_routing.SessionKind.OPERATOR:
+            operator_thread = key.chat  # an operator session's profile is the one in its registry row
+        if operator_thread is not None and self.agent_id == DEFAULT_MANAGER_ID:
+            own = {"manager_session": False, "operator_thread": operator_thread}
         agent_settings = await load_agent_settings(AgentType.MANAGER, manager_id=self.agent_id, wait=wait, **own)
         if agent_settings.error is not None:
             return (self._agent_settings or agent_settings) if fallback else agent_settings
-        self._agent_settings = agent_settings
+        if own_thread:  # a view of another session must not replace the cache of the session that runs
+            self._agent_settings = agent_settings
         return agent_settings
 
     async def _runner_limits(self) -> TurnLimits:
@@ -3636,7 +3643,8 @@ class ManagerAgent:
             saved = await db_agent_sessions.get_session(self.agent_id) or {}
         else:
             saved = await self._operator_saved(operator_row)
-        effective = await self._load_agent_settings(wait=False)
+        effective = await self._load_agent_settings(
+            wait=False, operator_thread=None if operator_row is None else operator_row["thread_id"])
         listed = await profile_choices(saved or None, effective)
         selected_id = saved.get("selected_profile_id")
         selected = None
