@@ -292,7 +292,9 @@ async def claim_and_create(conn, candidate, decision, fresh_facts, versions, *, 
         ["intents.rules.enabled", "intents.enabled", "delivery.enabled", "user.timezone"])}
     reason = None
     for key, code in (("intents.rules.enabled", "switch_off"), ("intents.enabled", "intents_off"), ("delivery.enabled", "delivery_off")):
-        if flags.get(key) != "true" and (not manual or key == "intents.enabled"):
+        # intents.enabled follows the switch: a missing row is on. The other two stay opt-in.
+        off = not leads_model.stored_switch_on(flags.get(key), default=key == "intents.enabled")
+        if off and (not manual or key == "intents.enabled"):
             reason = code
             break
     if not manual and flags.get("intents.rules.enabled") != "true":
