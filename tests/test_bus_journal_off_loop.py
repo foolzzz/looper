@@ -29,7 +29,7 @@ from looper.agents.message import (
     planner_address,
 )
 
-_OPERATIONS = ("mark_delivered", "transition", "undelivered", "compact")
+_OPERATIONS = ("mark_delivered", "mark_delivered_many", "transition", "undelivered", "compact")
 
 
 class _Threads:
@@ -148,7 +148,7 @@ def test_drain_queue_marks_off_the_loop(tmp_path: Path, monkeypatch: pytest.Monk
         await bus.shutdown()
 
     _run(run())
-    threads.assert_off_loop("mark_delivered")
+    threads.assert_off_loop("mark_delivered_many")
 
 
 def test_a_consumer_takes_delivery_off_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -344,3 +344,51 @@ def test_journal_writes_are_counted_per_window(monkeypatch: pytest.MonkeyPatch, 
         journal.mark_delivered("another")
     assert any("1 appended, 2 marked delivered" in record.getMessage() for record in caplog.records)
     assert rate._counts == {"append": 0, "delivered": 0}
+
+
+def test_a_consumed_message_notifies_observers_before_its_mark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    order: list[str] = []
+    entered, release = threading.Event(), threading.Event()
+    real = MessageJournal.mark_delivered
+
+    def mark(self: MessageJournal, message_id: str) -> None:
+        order.append("mark")
+        entered.set()
+        release.wait(5)
+        real(self, message_id)
+
+    monkeypatch.setattr(MessageJournal, "mark_delivered", mark)
+
+    async def run() -> None:
+        bus = MessageBus(tmp_path)
+        await bus.start()
+        bus.subscribe_topic(MessageType.USER_MESSAGE, lambda envelope: True, consumes=True)
+        bus.subscribe_topic(MessageType.USER_MESSAGE, lambda envelope: order.append("observer"))
+        publisher = asyncio.ensure_future(bus.publish(_user()))
+        for _ in range(500):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+        publisher.cancel()  # the publisher goes away while its mark is being written
+        release.set()
+        await asyncio.gather(publisher, return_exceptions=True)
+        await bus.shutdown()
+
+    _run(run())
+    assert order == ["observer", "mark"]
+
+
+def test_a_batched_mark_is_one_write_and_idempotent_per_id(tmp_path: Path) -> None:
+    journal = MessageJournal(tmp_path / "bus")
+    first, second, third = _user(), _user(), _user()
+    for envelope in (first, second, third):
+        journal.append(envelope)
+
+    async def run() -> None:
+        await journal.mark_delivered_many_async([first.message_id, second.message_id])
+        await journal.mark_delivered_many_async([])
+
+    _run(run())
+    assert (tmp_path / "bus" / "delivered.txt").read_text().split() == [first.message_id, second.message_id]
+    assert [e.message_id for e in journal.undelivered()] == [third.message_id]
