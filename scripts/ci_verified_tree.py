@@ -218,6 +218,10 @@ def _emit(path: str | None, verdict: Verdict) -> None:
     if path:
         with open(path, "a", encoding="utf-8") as handle:
             handle.write("\n".join(lines) + "\n")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if verdict.verified and summary:  # the job summary names the cut and the run that stands in for the shards
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write(f"### Verified tree\n\nShard test steps are skipped: {verdict.summary()}\n")
 
 
 def detect_main(environ: dict[str, str] | None = None, git: Git | None = None, gh: GitHub | None = None) -> Verdict:

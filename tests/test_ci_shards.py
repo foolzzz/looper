@@ -475,7 +475,7 @@ def test_workflow_runs_eight_shards_behind_stable_required_check() -> None:
     assert "fail-fast: false" in shards
     result = workflow.split("  agent-system-result:\n", 1)[1].split("\n  dashboard:", 1)[0]
     assert re.search(r"^    name: Agent system tests$", result, re.MULTILINE)
-    assert "needs: [changes, agent-system, bridge-schema-pg18, provenance, dashboard, wheel-smoke]" in result
+    assert "needs: [changes, agent-system, bridge-schema-pg18, provenance, dashboard, wheel-smoke, release-docs-gate, release-wheel-smoke]" in result
     assert "if: always()" in result
     assert "SHARDS_RESULT: ${{ needs.agent-system.result }}" in result
     assert 'test "$SHARDS_RESULT" = success' in result
@@ -544,6 +544,9 @@ def test_workflow_keeps_docs_only_required_jobs_successful() -> None:
         assert steps
         assert all("if: needs.changes.outputs.docs_only != 'true'" in step
                    or "if: always() && needs.changes.outputs.docs_only != 'true'" in step
+                   or "if: needs.changes.outputs.skip_tests != 'true'" in step  # also skipped on a verified tree
+                   or "if: always() && needs.changes.outputs.skip_tests != 'true'" in step
+                   or "if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.verified_tree == 'true'" in step
                    or "if: needs.changes.outputs.docs_only == 'true'" in step
                    for step in steps)
         assert any("run: echo" in step and "docs_only == 'true'" in step for step in steps)
@@ -658,11 +661,12 @@ def test_workflow_optional_job_conditions(event, ref, head, web, docs, canary, d
 
 
 @pytest.mark.parametrize("results", [
-    dict(zip(("changes", "agent-system", "bridge-schema-pg18", "provenance", "dashboard", "wheel-smoke"),
-             ("success", "success", *optional)))
-    for optional in product(("success", "skipped"), repeat=4)
+    dict(zip(("changes", "agent-system", "bridge-schema-pg18", "provenance", "dashboard", "wheel-smoke",
+              "release-docs-gate", "release-wheel-smoke"), ("success", "success", *optional)))
+    for optional in product(("success", "skipped"), repeat=6)
 ] + [
-    {name: result} for name in ("changes", "agent-system", "bridge-schema-pg18", "provenance", "dashboard", "wheel-smoke")
+    {name: result} for name in ("changes", "agent-system", "bridge-schema-pg18", "provenance", "dashboard",
+                                "wheel-smoke", "release-docs-gate", "release-wheel-smoke")
     for result in ("failure", "cancelled")
 ] + [{name: "skipped"} for name in ("changes", "agent-system")])
 def test_required_check_uses_actual_needs_results(results) -> None:

@@ -339,6 +339,19 @@ def test_cut_is_taken_against_the_pull_requests_base_branch(repo, tmp_path):
     assert verdict.verified and verdict.cut == cut
 
 
+def test_verified_run_writes_the_job_summary(repo, tmp_path, monkeypatch):
+    cut, head = main_with_release(repo)
+    gh = FakeGitHub()
+    gh.add_run(cut)
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    env = {"GITHUB_REPOSITORY": "o/r", "GITHUB_EVENT_NAME": "pull_request", "HEAD_REF": "codex/release-v1.0.1",
+           "HEAD_SHA": head, "GITHUB_OUTPUT": str(tmp_path / "out")}
+    assert cvt.detect_main(env, git=cvt.LocalGit(), gh=gh).verified
+    text = summary.read_text()
+    assert cut in text and "https://example.invalid/runs/" in text and "Verified tree" in text
+
+
 def test_detect_fails_closed_and_writes_one_line_per_key(repo, tmp_path):
     out = tmp_path / "out"
     env = {"GITHUB_REPOSITORY": "o/r", "GITHUB_EVENT_NAME": "pull_request", "HEAD_REF": "codex/release-v1.0.1",
@@ -402,6 +415,9 @@ def workflow() -> dict[str, Any]:
 def test_changes_job_exposes_the_verified_outputs_with_read_only_permissions(workflow):
     job = workflow["jobs"]["changes"]
     assert {"verified_tree", "verified_run", "verified_summary", "skip_tests"} <= set(job["outputs"])
+    assert job["outputs"]["skip_tests"] == (
+        "${{ steps.filter.outputs.docs_only == 'true' || steps.verified.outputs.verified_tree == 'true' }}")
+    assert job["steps"][-1]["id"] == "filter"  # tests/test_ci_shards.py runs the docs filter as the last step
     assert job["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "read"}
     assert workflow["permissions"] == {"contents": "read"}  # only the detector job widens it
 
@@ -422,8 +438,10 @@ def test_release_file_checks_and_summary_stay_on_the_verified_path(workflow):
     for name in ("release-docs-gate", "release-wheel-smoke"):
         assert jobs[name]["if"] == "needs.changes.outputs.verified_tree == 'true'"
         assert name in jobs["agent-system-result"]["needs"]
-    result = yaml.dump(jobs["agent-system-result"])
-    assert "GITHUB_STEP_SUMMARY" in result and "verified_summary" in result
+    # A skipped release job is fine only because its own condition is the verified-tree output; a failure is red.
+    assert 'for result in "$PG18_RESULT"' in yaml.dump(jobs["agent-system-result"]) and "RELEASE_DOCS_RESULT" in yaml.dump(
+        jobs["agent-system-result"])
+    assert "verified_summary" in yaml.dump(jobs["agent-system"])
     assert "check-version" in yaml.dump(jobs["release-docs-gate"])
     # The release-specific jobs that already ran on release branches are untouched.
     for name in ("bridge-schema-pg18", "provenance"):

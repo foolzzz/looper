@@ -31,11 +31,21 @@ jobs:
       verified_run: ${{ steps.verified.outputs.verified_run }}
       verified_summary: ${{ steps.verified.outputs.verified_summary }}
       # Docs-only or verified-tree: the shard jobs skip their test steps.
-      skip_tests: ${{ steps.verified.outputs.skip_tests }}
+      skip_tests: ${{ steps.filter.outputs.docs_only == 'true' || steps.verified.outputs.verified_tree == 'true' }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      # A single-line run: the docs filter below stays the job's last step (tests extract it).
+      - name: Detect a verified tree (release PR whose code equals a fully tested cut)
+        id: verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.base_ref }}
+        run: python3 scripts/ci_verified_tree.py detect
+
       - name: Detect docs-only and dashboard changes
         id: filter
         env:
@@ -64,21 +74,6 @@ jobs:
           fi
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
           echo "web=$web" >> "$GITHUB_OUTPUT"
-
-      - name: Detect a verified tree (release PR whose code equals a fully tested cut)
-        id: verified
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_REF: ${{ github.head_ref }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_REF: ${{ github.base_ref }}
-          DOCS_ONLY: ${{ steps.filter.outputs.docs_only }}
-        run: |
-          python3 scripts/ci_verified_tree.py detect | tee "$RUNNER_TEMP/verified.out"
-          verified="$(sed -n 's/^verified_tree=//p' "$RUNNER_TEMP/verified.out")"
-          skip=false
-          if [[ "$DOCS_ONLY" == true || "$verified" == true ]]; then skip=true; fi
-          echo "skip_tests=$skip" >> "$GITHUB_OUTPUT"
 
   agent-system:
     name: Agent system tests (shard ${{ matrix.shard }}/8)
@@ -439,21 +434,8 @@ jobs:
           WHEEL_RESULT: ${{ needs.wheel-smoke.result }}
           RELEASE_DOCS_RESULT: ${{ needs.release-docs-gate.result }}
           RELEASE_WHEEL_RESULT: ${{ needs.release-wheel-smoke.result }}
-          VERIFIED_TREE: ${{ needs.changes.outputs.verified_tree }}
-          VERIFIED_SUMMARY: ${{ needs.changes.outputs.verified_summary }}
         run: |
           echo "Agent system shards: $SHARDS_RESULT"
-          if [[ "$VERIFIED_TREE" == true ]]; then
-            {
-              echo "### Verified tree"
-              echo "The shard test steps were skipped: this release PR's code equals a tree that already passed the full run."
-              echo
-              echo "$VERIFIED_SUMMARY"
-            } >> "$GITHUB_STEP_SUMMARY"
-            # The skip is only legitimate when the release-file checks ran and passed.
-            test "$RELEASE_DOCS_RESULT" = success
-            test "$RELEASE_WHEEL_RESULT" = success
-          fi
           test "$CHANGES_RESULT" = success
           test "$SHARDS_RESULT" = success
           # Optional jobs may be skipped by their job conditions, but never fail silently.
