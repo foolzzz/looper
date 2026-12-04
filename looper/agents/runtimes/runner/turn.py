@@ -98,6 +98,10 @@ def _add(before: Usage, current: Usage) -> Usage:
     return replace(before.plus(current), cost_usd=cost)
 
 
+async def _returned_or_gone(work: asyncio.Task, info: _Call) -> None:
+    await asyncio.wait({work, info.gone}, return_when=asyncio.FIRST_COMPLETED)
+
+
 def _drop_exception(task: asyncio.Task) -> None:
     if not task.cancelled():
         task.exception()
@@ -320,7 +324,12 @@ class RunnerTurn:
         if not live:
             return
         # A concurrent drain that abandons a call also releases this one (the call's `gone` future).
-        await asyncio.wait([*live, *(info.gone for info in live.values())], timeout=timeout)
+        waits = [asyncio.ensure_future(_returned_or_gone(work, info)) for work, info in live.items()]
+        try:
+            await asyncio.wait(waits, timeout=timeout)
+        finally:
+            for wait in waits:
+                wait.cancel()
         for work, info in live.items():
             if work.done():
                 if not work.cancelled():
