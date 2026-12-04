@@ -443,8 +443,9 @@ class Steward:
     async def _loop(self) -> None:
         while True:
             try:
-                item = await asyncio.wait_for(self._queue.get(), self._poll_seconds)
-            except asyncio.TimeoutError:
+                async with asyncio.timeout(self._poll_seconds):  # unlike wait_for, never loses an item to a race
+                    item = await self._queue.get()
+            except TimeoutError:
                 await self._guarded(self._poll)
                 continue
             try:

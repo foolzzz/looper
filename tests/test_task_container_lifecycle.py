@@ -244,3 +244,27 @@ def test_the_limit_hook_runs_once_per_new_container_and_is_off_by_default(stored
     asyncio.run(steward.handle(tc.Event.SEEN, None))
     asyncio.run(steward.handle(tc.Event.SEEN, None))
     assert seen == ["id-a"] and registry.rows[("task-1", "id-a")]["limit_outcome"] == "applied"
+
+
+def test_the_loop_polls_when_idle_and_handles_queued_events_in_order(monkeypatch):
+    async def run():
+        steward = tc.Steward(runtime_root="/work", runner=FakeDocker(), poll_seconds=0.05)
+        handled, polled = [], []
+
+        async def handle(event, task_id, **kwargs):
+            handled.append((event, task_id))
+
+        async def poll():
+            polled.append(1)
+
+        monkeypatch.setattr(steward, "handle", handle)
+        monkeypatch.setattr(steward, "_poll", poll)
+        steward.start()
+        for event in (tc.Event.STOP, tc.Event.RESTART, tc.Event.ENDED):
+            steward.submit(event, "task-1")
+        await asyncio.wait_for(steward.drain(), 5)
+        await asyncio.sleep(0.2)
+        await steward.stop()
+        assert handled == [(tc.Event.STOP, "task-1"), (tc.Event.RESTART, "task-1"), (tc.Event.ENDED, "task-1")]
+        assert len(polled) >= 2
+    asyncio.run(run())
