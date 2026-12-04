@@ -32,7 +32,7 @@ from ..db.channel_configs import BUILTIN_CHANNEL_IDS
 from . import chat_settings, config_transfer, persona, scheduler_settings
 from .config_transfer import ConfigFileError
 from .library import LIBRARY_MAX_BYTES
-from .ops import ErrorCode, OpError
+from .ops import ErrorCode, OpError, client_stopgap
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +83,8 @@ async def authorize(data: dict[str, Any], policy: Literal["client", "operator"] 
                                   "set to off or observe, then enable enforce through cost_guard.update "
                                   "with operator confirmation.")
         return data
+    if (refused := client_stopgap.import_refusal(data)) is not None:
+        raise OpError(ErrorCode.FORBIDDEN, refused)
     settings = data.get("settings", {})
     if any(isinstance(entry, dict) and entry.get("role") == "outbound_check"
            for section in ("roles", "layers") for entry in settings.get(section, [])):

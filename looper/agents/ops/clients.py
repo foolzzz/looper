@@ -28,7 +28,7 @@ from ..managers_api import DEFAULT_MANAGER_ID
 from ..message import CancelBy, channel_address
 from ..tiers.journal import clip
 from ..user_gates import MESSAGE_MAX_CHARS
-from . import API_CHANNEL, Call, ErrorCode, OpError, Risk, Tool, Turn, check_arguments
+from . import API_CHANNEL, Call, ErrorCode, OpError, Risk, Tool, Turn, check_arguments, client_stopgap
 from .config import answered
 from .service import (CONFIRM_TOOL, CONFIRMATION_CHATS, CONFIRMATION_SECONDS, MANAGER_TOOLS, Platform, _created_task,
                       _error, _plain, _senders)
@@ -235,6 +235,8 @@ class ClientOps:
         arguments: dict[str, Any] = raw if isinstance(raw, dict) else {}
         watch = receipts.Watch()
         try:
+            if principal.kind != "operator" and (refused := client_stopgap.refusal(tool.name, arguments)):
+                raise OpError(ErrorCode.FORBIDDEN, refused)  # before validation: nothing is asked, nothing runs
             arguments = validator(tool.schema, raw)
             risk = tool.risk_of(arguments)
             if principal.kind != "operator" and risk is not Risk.READ \
