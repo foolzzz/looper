@@ -9113,7 +9113,7 @@ return) and deletes rows undone, or missing, for 30 days; a source that cannot b
 
 #### The Manager's acknowledgement tools
 
-`looper_attention_ack` (actions `preview`, `acknowledge`, `reject`) and `looper_attention_undo` are the default
+`looper_attention_list` (read-only), `looper_attention_ack` (actions `preview`, `acknowledge`, `reject`) and `looper_attention_undo` are the default
 Manager's, behind their own switch `attention.manager_ack.enabled` (operator only: `attention.manager_ack_get` /
 `attention.manager_ack_update`, default off, and in effect only while `attention.enabled` is on). Off, the tool list
 and the system prompt are byte-identical to before. They are `RestrictedTool(Audience.OPERATOR)` mounted in
@@ -9126,8 +9126,14 @@ same refusal of gates, confirmations, spend holds and failure holds with the ope
 rules), undo through `attention_acks.undo`, and `reject` (intents only) through `attention_acks.reject_intents`, that
 is `intents.reject`. The tool description says the difference in one line: acknowledging stops the reminders and the
 intent stays pending until it expires; rejecting closes it and the same request is not proposed again for 30 days.
-`preview` lists what a kinds filter holds (key, kind, title; at most 20) and changes nothing; the model acts on that
-list with keys or with kinds and `expect_count`.
+`looper_attention_list` is how the model reads the list: per kind the pending count and up to 20 items (id, a one-line
+summary, since when), changing nothing, with the same availability as the other two (the operator's own direct chat
+and console turns; never a group, an API client or another person's chat, pinned by tests). Only the kinds whose
+titles are the operator's own (schedules, logins, reminders) carry a title; the others carry a fixed label, so the list
+holds no text other people wrote and does not mark the turn as holding outside content. `preview` needs a non-empty
+`keys` list (ids from the list) and shows what exactly those items are (key, kind, title; at most 20), changes nothing,
+and without ids is refused with an error that names the list tool; the model acts with keys or with kinds and
+`expect_count` (the count the list gave).
 
 A turn that holds outside content (`Call.outside`: leads the turn's search found, a session that found leads,
 another person's message, a session mark that cannot be read) does not run an acknowledge or a reject: the tool
