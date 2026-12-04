@@ -232,8 +232,8 @@ describe("chat Manager picker", () => {
   it("asks for the selected Manager's session view", async () => {
     await mount();
     await pick("Code review");
-    await click(byText(/New session/i));
-    expect(api.fetchManagerSession).toHaveBeenCalledWith("manager-review", expect.anything());
+    await click(byText(/Reset session/i));
+    expect(api.fetchManagerSession).toHaveBeenCalledWith("manager-review", expect.anything(), undefined);
   });
 
   it("keeps each Manager's unsent draft separate", async () => {
@@ -304,13 +304,13 @@ describe("chat Manager picker", () => {
     expect(api.sendChat).toHaveBeenCalledOnce();
   });
 
-  it("closes the New session panel when the Manager changes", async () => {
+  it("closes the Reset session panel when the Manager changes", async () => {
     await mount();
     await pick("Code review");
-    await click(byText(/New session/i));
-    expect(byText(/Start new session/i)).toBeTruthy();
+    await click(byText(/Reset session/i));
+    expect(byText(/^Cancel$/)).toBeTruthy();
     await pick("Manager");
-    expect(byText(/Start new session/i)).toBeUndefined();
+    expect(byText(/^Cancel$/)).toBeUndefined();
   });
 
   it("watches the open thread under its Manager", async () => {
