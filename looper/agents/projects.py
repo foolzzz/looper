@@ -542,7 +542,7 @@ async def delete_task(task_id: str, runtime_root: Path | None, *,
         # Steps belong to the task checkout. Commit what the task left to its result branch, which stays.
         await task_workspaces.finish(task_id, deleted=True, pool=conn)
         await db_tasks.delete_task(task_id, pool=conn)
-    task_containers.on_task_deleted(task_id, container_roots)  # queued for the steward; never waits for Docker
+    pass  # review mutation: the delete path does not queue its event
     if runtime_root is not None:
         from .acceptance_artifacts import remove_task as remove_evidence
         from .room import remove_run_sessions
