@@ -337,6 +337,7 @@ describe("Settings → 模型使用 (read-only)", () => {
                 "runtime_lacks_role_capabilities",
                 "runtime_unknown",
                 "binding_invalid",
+                "restricted_sessions_unsupported",
               ],
             },
           ],
@@ -365,9 +366,29 @@ describe("Settings → 模型使用 (read-only)", () => {
     expect(panel.textContent).toContain("运行时缺少该角色所需能力");
     expect(panel.textContent).toContain("未知运行时");
     expect(panel.textContent).toContain("Profile 绑定配置无效");
+    expect(panel.textContent).toContain("运行时不支持受限会话（仅平台工具）");
 
     const consult = container.querySelector('[data-model-use-id="consult"]')!;
     expect(consult.textContent).toContain("跟随座位（来源不同）");
+  });
+
+  it("labels the conditional platform-tools requirement and restricted-session problem code", async () => {
+    vi.mocked(fetchModelUses).mockResolvedValue({
+      uses: [
+        makeUse({
+          id: "manager",
+          role: "manager",
+          group: "conversation",
+          requires: ["RESIDENT_SESSION", "PLATFORM_TOOLS"],
+          problem: "the profile is incompatible with this use: restricted_sessions_unsupported",
+        }),
+      ],
+    });
+    const container = await renderComponent(<ModelUsesSection />);
+    const row = container.querySelector('[data-model-use-id="manager"]')!;
+    expect(row.textContent).toContain("需平台工具模式");
+    expect(row.textContent).toContain("运行时不支持受限会话（仅平台工具）");
+    expect(row.textContent).toContain("restricted_sessions_unsupported");
   });
 
   it("expands N other overrides with links to the existing layer pages", async () => {

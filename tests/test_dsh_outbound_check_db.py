@@ -29,8 +29,12 @@ pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not
 _STAND_IN = f'''#!{sys.executable}
 import json, os, sys, time
 here = os.path.dirname(os.path.realpath(__file__))
+patch = None
+if "--patch" in sys.argv:
+    with open(sys.argv[sys.argv.index("--patch") + 1]) as handle:
+        patch = json.load(handle)
 with open(os.path.join(here, "seen.jsonl"), "a") as seen:
-    seen.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd()}}) + "\\n")
+    seen.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd(), "patch": patch}}) + "\\n")
 setup = json.load(open(os.path.join(here, "setup.json")))
 mode = setup["mode"]
 def emit(row):
