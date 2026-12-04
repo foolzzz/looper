@@ -73,7 +73,7 @@ SCHEMAS = {
                 ["kind", "notice", "detail"], closed=True),
         _object({"kind": {"const": "refused"}, "reason": {"const": "orchestrated"}, "status": _STR}, closed=True),
         _object({"kind": {"const": "refused"}, "reason": {"enum": [
-            "work_mode_off", "runtime_unsupported", "budget", "outbound_review_unavailable", "workspace",
+            "work_mode_off", "runtime_unsupported", "sandbox_required_runtime_unsupported", "budget", "outbound_review_unavailable", "workspace",
             "shutting_down", "review_hook_disabled", "cli_unverified", "manager_answers_off", "mcp_unresolved",
             "sandbox_unavailable", "readback_unavailable", "launch_setting_mismatch", "mcp_set_mismatch", "mcp_launcher_unsafe", "network_policy_invalid", "workspace_not_repo_root", "workspace_is_home", "workspace_contains_trusted_config", "workspace_in_system_dir", "workspace_overlaps_session", "workspace_unavailable", "worktree_unsupported", "head_moved", "head_detached", "private_tmpdir_unusable", "ref_symlink"]}}, closed=True),
     ]},
@@ -167,6 +167,17 @@ async def run(server, operation, arguments, principal, headers):
         owner = await server._thread_owner_for_send(session_id, target.agent_id)
         if owner != target.agent_id:
             raise await server._foreign_thread_error(owner)
+    if target.agent_type == "manager" and session_id:
+        from ...db import operator_sessions
+        from ..managers_api import DEFAULT_MANAGER_ID
+        from ..session_routing import OPERATOR_THREAD
+
+        # A message to an archived operator session is refused before anything is saved.
+        if target.agent_id == DEFAULT_MANAGER_ID and OPERATOR_THREAD.fullmatch(session_id):
+            row = await operator_sessions.get(target.agent_id, session_id)
+            if row is not None and row["state"] == "archived":
+                raise OpError(ErrorCode.CONFLICT, "session_archived: this dashboard session is archived; restore it "
+                              "before sending", details={"state": "archived", "reason": "session_archived"})
     attachments = arguments.get("attachments")
     if attachments:
         if target.agent_type != "manager":

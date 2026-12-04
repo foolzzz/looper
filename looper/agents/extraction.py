@@ -42,7 +42,7 @@ from typing import Any
 import asyncpg
 
 from ..db import connection as db_connection, schedules as db_schedules, subscriptions as db_subs
-from . import leads_model, model_call, processor, triage_settings
+from . import leads_model, message_parts, model_call, processor, triage_settings
 from .agent_settings import AgentType
 
 logger = logging.getLogger(__name__)
@@ -670,7 +670,7 @@ async def store_intents(conn: asyncpg.Connection, parsed: Parsed, *, source_id: 
         target = None
         if item["same_as"] is not None and not dropped and not (classification_on and item["type"] == leads_model.RULE_INTENT_TYPE):
             target = await conn.fetchval(
-                "SELECT id FROM intents WHERE id = $1 AND source_id = $2 AND ((state IN ('pending', 'tasked') "
+                "SELECT id FROM intents WHERE id = $1 AND source_id = $2 AND via <> 'lead' AND ((state IN ('pending', 'tasked') "
                 "AND created_at >= $3) OR (state = 'rejected' AND created_at >= $4))",
                 item["same_as"], source_id, now - SAME_MATTER_WITHIN, now - REJECTED_WITHIN)
         intent_id = await conn.fetchval(
@@ -787,7 +787,7 @@ async def recent_intents(conn: Any, source_id: str, *, now: datetime) -> list[di
         f"""
         SELECT i.id, i.type_key, i.state, i.title, i.created_at, COALESCE(NULLIF(c.name, ''), i.chat_id) AS chat_name
         FROM intents i LEFT JOIN source_chats c ON c.source_id = i.source_id AND c.chat_id = i.chat_id
-        WHERE i.source_id = $1 AND ((i.state IN ('pending', 'tasked') AND i.created_at >= $2)
+        WHERE i.source_id = $1 AND i.via <> 'lead' AND ((i.state IN ('pending', 'tasked') AND i.created_at >= $2)
                                     OR (i.state = 'rejected' AND i.created_at >= $3))
         ORDER BY i.created_at DESC, i.id DESC LIMIT {RECENT_INTENTS_MAX}
         """, source_id, now - SAME_MATTER_WITHIN, now - REJECTED_WITHIN)
@@ -1154,6 +1154,11 @@ async def execute(runs: Any, run_id: str, schedule: Mapping[str, Any], stream: M
         return False
     if runs._runtime_root is None:
         await end(status="failed", outcome="failed", error="this server cannot run a processor")
+        return False
+    # A run that spends only because the switch defaults to on first stores the operator's notice; no notice, no spend.
+    if kind in ("leads", "intents") and not await message_parts.default_on_notice(kind, schedule, pool):
+        await end(status="failed", outcome="failed", error="nothing was extracted: the notice that this switch is on "
+                  "by default could not be stored; the next run reads this window again")
         return False
     now = runs._clock()
     classification = await leads_model.classification_snapshot(pool) if kind == "intents" else None

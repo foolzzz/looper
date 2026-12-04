@@ -17,7 +17,7 @@ from looper.agents.ops import manager_vault
 from looper.agents.v1_domains import manager_retrieval as retrieval
 from tests import leads_support as leads
 from tests import subscription_support as stream
-from tests.db_support import run_db, v1_api
+from tests.db_support import explicit_message_switches_off, run_db, v1_api
 
 NOTE = "Atlas 服务的部署端口是 47219"
 
@@ -124,6 +124,7 @@ def test_leads_op_is_the_manager_answer_with_a_label(monkeypatch, fence):
 
 def test_leads_op_is_refused_while_leads_are_off(monkeypatch):
     async def test(pool):
+        await explicit_message_switches_off(pool)  # a missing row is on now
         with pytest.raises(OpError) as caught:
             await run("leads_search", {"query": "Beacon"})
         assert caught.value.code == ErrorCode.CONFLICT

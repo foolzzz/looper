@@ -5,7 +5,8 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { fetchResidentProfileSettings, updateResidentProfileSettings,
-  fetchVaultSettings, updateVaultSettings, type VaultSettings } from "@/lib/api";
+  fetchVaultSettings, updateVaultSettings, type MissingOperatorBot, type SettingWarning, type VaultSettings } from "@/lib/api";
+import { SettingWarnings } from "@/components/setting-warnings";
 import { errorText } from "@/lib/use-action";
 
 export function VaultSettingsSection() {
@@ -19,6 +20,8 @@ export function VaultSettingsSection() {
   const [token, setToken] = useState("");
   const [tokenFile, setTokenFile] = useState("");
   const [obsVault, setObsVault] = useState("");
+  const [obsScope, setObsScope] = useState<"root" | "whole_vault">("root");
+  const [obsRoot, setObsRoot] = useState("");
   const [writable, setWritable] = useState("");
   const [rulesFile, setRulesFile] = useState("");
   const [profileSource, setProfileSource] = useState("关于我.md");
@@ -34,6 +37,8 @@ export function VaultSettingsSection() {
     setToken("");
     setTokenFile(value.obs_srv_token_file ?? "");
     setObsVault(value.obs_srv_vault ?? "");
+    setObsScope(value.obs_srv_scope === "whole_vault" ? "whole_vault" : "root");
+    setObsRoot(value.obs_srv_root ?? "");
     setWritable(value.writable.join(", "));
     setRulesFile(value.rules_file ?? "");
     setProfileSource(value.profile_source ?? "关于我.md");
@@ -97,6 +102,10 @@ export function VaultSettingsSection() {
               backend: "obs-srv" as const,
               obs_srv_url: obsUrl.trim(),
               obs_srv_vault: obsVault.trim() || null,
+              // The scope is always chosen: a folder, or the whole vault (never implied by an empty folder).
+              ...(obsScope === "whole_vault"
+                ? { obs_srv_root: null, obs_srv_scope: "whole_vault" as const }
+                : { obs_srv_root: obsRoot.trim() || null }),
               // The token is write-only: a typed one replaces the stored token or file; with neither typed the
               // server keeps what it has.
               ...(token.trim() ? { obs_srv_token: token.trim() }
@@ -116,6 +125,15 @@ export function VaultSettingsSection() {
             <Icon aria-hidden="true" className="h-4 w-4 shrink-0" />
             <span className="min-w-0">{status}</span>
           </p>
+          {settings.backend === "obs-srv" && (
+            <p className="break-words text-xs text-muted-foreground">
+              {settings.obs_srv_scope === "whole_vault"
+                ? "Scope: the whole vault, including personal areas."
+                : settings.obs_srv_scope === "root" && settings.obs_srv_root
+                  ? `Scope: the folder ${settings.obs_srv_root} only.`
+                  : "Scope: not configured. Choose a folder, or the whole vault, and save."}
+            </p>
+          )}
           <div className="space-y-1.5">
             <label htmlFor={`${id}-backend`} className="text-xs font-medium text-muted-foreground">Backend</label>
             <select id={`${id}-backend`} value={backend} disabled={saving}
@@ -166,6 +184,24 @@ export function VaultSettingsSection() {
                 The vault to use when the key is bound to several. Optional for a key bound to one.
               </p>
             </div>
+            <div className="space-y-1.5">
+              <label htmlFor={`${id}-obs-scope`} className="text-xs font-medium text-muted-foreground">obs-srv scope</label>
+              <select id={`${id}-obs-scope`} value={obsScope} disabled={saving}
+                      onChange={(event) => setObsScope(event.target.value as "root" | "whole_vault")}
+                      className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm">
+                <option value="root">One folder of the vault</option>
+                <option value="whole_vault">The whole vault, including personal areas</option>
+              </select>
+              {obsScope === "root" ? (<>
+                <label htmlFor={`${id}-obs-root`} className="text-xs font-medium text-muted-foreground">obs-srv root folder</label>
+                <Input id={`${id}-obs-root`} value={obsRoot} onChange={(event) => setObsRoot(event.target.value)}
+                       placeholder="codex-mem" disabled={saving} />
+              </>) : (
+                <p role="alert" className="text-xs text-destructive">
+                  Looper will be able to read the whole vault, including personal areas.
+                </p>
+              )}
+            </div>
           </>)}
           <div className="space-y-1.5">
             <label htmlFor={`${id}-writable`} className="text-xs font-medium text-muted-foreground">Writable folders</label>
@@ -208,13 +244,20 @@ export function VaultSettingsSection() {
 function ResidentProfileSwitch() {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [isolation, setIsolation] = useState<string | null>(null);
+  const [missingBots, setMissingBots] = useState<MissingOperatorBot[]>([]);
+  const [warnings, setWarnings] = useState<SettingWarning[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let alive = true;
     fetchResidentProfileSettings().then((value) => {
-      if (alive) { setEnabled(value.enabled); setIsolation(value.group_isolation_reason); setError(""); }
+      if (alive) {
+        setEnabled(value.enabled);
+        setIsolation(value.group_isolation_reason);
+        setMissingBots(value.missing_operator_ids ?? []);
+        setError("");
+      }
     }).catch((err: unknown) => { if (alive) setError(errorText(err)); });
     return () => { alive = false; };
   }, [attempt]);
@@ -229,6 +272,8 @@ function ResidentProfileSwitch() {
       const view = await updateResidentProfileSettings(next);
       setEnabled(view.enabled);
       setIsolation(view.group_isolation_reason);
+      setMissingBots(view.missing_operator_ids ?? []);
+      setWarnings(next ? (view.warnings ?? []) : []);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -246,6 +291,18 @@ function ResidentProfileSwitch() {
       <Switch label="管家常驻画像" checked={enabled ?? false} disabled={enabled === null || saving}
               onChange={(next) => void save(next)} />
     </div>
+    {enabled && missingBots.length > 0 && (
+      <div role="alert" className="space-y-1 text-sm text-muted-foreground">
+        <p>以下机器人没有设置「My ID」：画像开启后，你在这些群里的消息也会进入受限共享会话，只能使用 Looper 的平台工具。</p>
+        <ul className="list-disc space-y-1 pl-5">
+          {missingBots.map((bot) => (
+            <li key={bot.channel_id} className="break-words">{bot.name} ({bot.channel_type})</li>
+          ))}
+        </ul>
+        <p>请在<a href="#settings/channels" className="text-primary hover:underline">Settings → Channels</a>为机器人设置 My ID。</p>
+      </div>
+    )}
+    <SettingWarnings warnings={warnings} />
     {error && <div className="space-y-2">
       <p role="alert" className="break-words text-sm text-destructive">{error}</p>
       {enabled === null && <Button type="button" variant="outline" onClick={() => setAttempt((n) => n + 1)}>重试画像设置</Button>}

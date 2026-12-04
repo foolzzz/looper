@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ..db import connection, intents as store, tasks as db_tasks
+from ..db import connection, intents as store, llm_records, tasks as db_tasks
 from . import card_actions, leads_model, projects, untrusted
 from .leads import source_view
 from .subscriptions import strip_mentions
@@ -84,6 +84,11 @@ async def candidates(intent_id: int, *, db: Any = None, now: datetime | None = N
         rows = await db.fetch("SELECT id,name FROM projects WHERE id=ANY($1::text[])", posted["candidates"])
         indexed = {r["id"]: dict(r) for r in rows}
         return [indexed.get(p, {"id": p, "name": "（已删除）"}) for p in posted["candidates"]]
+    return await recent_projects(db, now=now)
+
+
+async def recent_projects(db: Any, *, now: datetime | None = None) -> list[dict]:
+    """The up to five projects with the newest tasks of the last 30 days: what an intent without a stored push offers."""
     rows = await db.fetch("SELECT p.id,p.name FROM projects p JOIN tasks t ON t.project_id=p.id "
                           "WHERE t.created_at >= $1 GROUP BY p.id ORDER BY max(t.created_at) DESC,p.id LIMIT 5",
                           (now or _now()) - timedelta(days=30))
@@ -653,7 +658,39 @@ async def stats(days: int = 30, *, now: datetime | None = None, db: Any = None) 
         denominator = row["tasked"] + row["rejected"] + row["expired"]
         result.append({**dict(row), "adoption_rate": row["tasked"] / denominator if denominator else None,
                        "rejection_rate": row["rejected"] / denominator if denominator else None})
-    return {"days": days, "types": result}
+    shown = {"days": days, "types": result}
+    # The research figures appear once research is switched on or has ever made an intent; before, the answer is as it was.
+    from . import intent_research
+    if await intent_research.enabled(_db(db)) or await _db(db).fetchval("SELECT EXISTS (SELECT 1 FROM intents WHERE via='lead')"):
+        since = (now or _now()) - timedelta(days=days)
+        shown.update(by_via=await _via_stats(_db(db), since), research=await _research_stats(_db(db), since))
+    return shown
+
+
+async def _via_stats(db: Any, since: datetime) -> list[dict]:
+    """The intents of the window by how they were made (``intents.via``), counted as the types are."""
+    rows = await db.fetch("SELECT via, count(*) FILTER(WHERE state NOT IN ('merged','dropped')) AS recognized, "
+        "count(*) FILTER(WHERE state='tasked') AS tasked, count(*) FILTER(WHERE state='rejected') AS rejected, "
+        "count(*) FILTER(WHERE state='expired') AS expired FROM intents WHERE created_at >= $1 GROUP BY via ORDER BY via",
+        since)
+    return [dict(row) for row in rows]
+
+
+def _percentile(values: list[float], share: float) -> float | None:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(share * len(ordered)))] if ordered else None
+
+
+async def _research_stats(db: Any, since: datetime) -> dict:
+    """Research tasks started in the window, what they cost (P50 and P95 of the tasks with a known cost), and how many
+    of their intents were then built."""
+    tasks = [row["id"] for row in await db.fetch(
+        "SELECT id FROM tasks WHERE research->>'created_via'='intents.research' AND created_at >= $1", since)]
+    built = await db.fetchval("SELECT count(*) FROM intents WHERE state='tasked' AND research_task_id=ANY($1::text[])", tasks)
+    costs = [entry["cost_usd"] for entry in (await llm_records.task_costs(tasks, pool=db)).values()
+             if entry.get("cost_usd") is not None] if tasks else []
+    return {"started": len(tasks), "cost_p50_usd": _percentile(costs, 0.5), "cost_p95_usd": _percentile(costs, 0.95),
+            "built": built, "build_rate": built / len(tasks) if tasks else None}
 
 
 async def settings_get(*, db: Any = None) -> dict:
@@ -666,7 +703,9 @@ async def settings_get(*, db: Any = None) -> dict:
     for row in rows:
         subscriptions.append({"schedule_id": row["id"], "name": row["name"], "enabled": row["enabled"],
                               "project_id": row["project_id"], "target_ok": bool(await target_for(await db_schedules.get_schedule(row["id"], pool=db)))})
-    return {"enabled": await leads_model.intents_enabled(db), "subscriptions": subscriptions}
+    from . import message_parts
+    return {"enabled": await leads_model.intents_enabled(db), "subscriptions": subscriptions,
+            "parts": await message_parts.views(db)}
 
 
 async def settings_put(enabled: bool, *, db: Any = None) -> dict:

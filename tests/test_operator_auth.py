@@ -993,7 +993,7 @@ def test_login_page(tmp_path: Path, transport: str, path: str, password_set: boo
             assert "<title>Looper</title>" in body and "<script" not in body
             if password_set:
                 assert '<form method="post" action="/login">' in body
-                assert 'name="username" value="admin"' in body
+                assert 'name="username" autocomplete="username" required' in body and 'value="admin"' not in body
                 assert 'type="password" autocomplete="current-password"' in body
             else:
                 assert "<form" not in body and "No password is set." in body
@@ -1228,13 +1228,13 @@ def test_parallel_attempts_cannot_pass_the_limiter_together(tmp_path: Path, tran
 def test_password_cache_reloads_on_change_and_refuses_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     operator_auth.set_password(tmp_path, USER, PASSWORD)
     calls: list[Path] = []
-    real = operator_auth.load_password
+    real = operator_auth._parse_password
 
-    def load(root: Path) -> operator_auth.PasswordRecord | None:
-        calls.append(root)
-        return real(root)
+    def parse(data: bytes | None, path: Path) -> operator_auth.PasswordRecord | None:
+        calls.append(path)
+        return real(data, path)
 
-    monkeypatch.setattr(operator_auth, "load_password", load)
+    monkeypatch.setattr(operator_auth, "_parse_password", parse)
     server = AgentHTTPServer(runtime_root=tmp_path, web_adapter=SimpleNamespace(),
                              task_router=SimpleNamespace(), supervisor=SimpleNamespace())
     record = server._password_record()
@@ -1245,12 +1245,11 @@ def test_password_cache_reloads_on_change_and_refuses_symlink(tmp_path: Path, mo
     path.chmod(0o644)
     with pytest.raises(operator_auth.OperatorTokenError):
         server._password_record()
-    assert len(calls) == 3
     with pytest.raises(operator_auth.OperatorTokenError):
         server._password_record()
-    assert len(calls) == 3
+    assert len(calls) == 2
     path.chmod(0o600)
-    assert server._password_record() and len(calls) == 4
+    assert server._password_record() and len(calls) == 3
     target = tmp_path / "target"
     path.rename(target)
     path.symlink_to(target)

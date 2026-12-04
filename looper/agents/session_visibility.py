@@ -5,13 +5,13 @@ sections, contracts and tools do not inherit permission. Main (including every
 turn while routing is off) and unscoped scenario sessions keep their existing assembly and authorization.
 """
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 from types import MappingProxyType
 
 from . import session_tools_settings
+from .session_routing import SessionKey, SessionKind, full_capability, operator_group
 from .ops.session_tools import (ChatTaskSummary, ChatTaskDetail, ChatWriteOutcome, ChatControlOutcome,
                                 ChatInstructOutcome)
 
@@ -104,6 +104,7 @@ This session does not list ready tasks, open gates or goals; a missing section d
 OPERATOR_GROUP_DENIED_TOOLS = frozenset({
     "looper_session_search", "looper_leads_search", "looper_vault_search", "looper_vault_read",
     "looper_memory_propose", "looper_reminder_list",
+    "looper_attention_ack", "looper_attention_undo",  # the operator's list is theirs, not the group's
     "looper_config_export"})  # the export carries the persona's private fields (address, notes)
 SHARED_SPEAKERS_NOTE = "Several people may speak in this session; each message is labelled with its speaker."
 
@@ -177,7 +178,6 @@ task templates and workflows.
 - When a tool answers "needs_confirmation" (cancelling a task, starting one over), it did not run: only the operator
   can confirm it, from their own conversation. Say so and that it is waiting; you cannot confirm it.
 - Never say an operation ran unless its answer was "ok"."""
-CLIENT_KEY_PREFIX = "client:"
 
 PUBLIC_PROMPT = (
     "You are Looper's chat assistant for this conversation. Answer the current message using only this chat. "
@@ -220,30 +220,25 @@ PUBLIC_PROMPT_TOOLS = (
 )
 
 
-def is_operator_group_key(key: str) -> bool:
-    """Whether ``key`` is a group session key carrying a scope fingerprint (``session_routing.SessionKey.text``): for the
-    default Manager, the operator group session of one chat."""
-    return key.startswith("group:") and re.search(r"~[0-9a-f]{16}$", key) is not None
-
-
-def for_session(key: str, *, manager_id: str) -> SessionAllowlist | None:
-    """Scoped grants take precedence; otherwise preserve the default Manager's routed boundary."""
+def for_session(key: SessionKey, *, manager_id: str) -> SessionAllowlist | None:
+    """Scoped grants take precedence; otherwise preserve the default Manager's routed boundary. None: full
+    capability (``session_routing.full_capability``; an operator group session through ``operator_group``)."""
     from .managers_api import DEFAULT_MANAGER_ID
 
-    if (scoped := scoped_for(manager_id, key)) is not None:
+    if (scoped := scoped_for(manager_id, key.text)) is not None:
         return scoped
-    if manager_id != DEFAULT_MANAGER_ID or key == "main" or is_operator_group_key(key):
-        return None  # the default Manager's operator group session: full capabilities, ``OPERATOR_GROUP_INPUTS``
-    if key.startswith(CLIENT_KEY_PREFIX):
+    if manager_id != DEFAULT_MANAGER_ID or full_capability(key) or operator_group(key):
+        return None  # the operator's own sessions and the default Manager's operator group session: ``OPERATOR_GROUP_INPUTS``
+    if key.kind is SessionKind.CLIENT:
         return CLIENT_ALLOWLIST
     return NON_MAIN_WITH_TOOLS if session_tools_settings.enabled() else NON_MAIN_ALLOWLIST
 
 
-def denied_tools(key: str, *, manager_id: str) -> frozenset[str]:
+def denied_tools(key: SessionKey, *, manager_id: str) -> frozenset[str]:
     """Tools never listed or run in session ``key``: for the default Manager's operator group session (a group key
     carrying a scope fingerprint), ``OPERATOR_GROUP_DENIED_TOOLS``; none for any other session."""
     from .managers_api import DEFAULT_MANAGER_ID
 
-    if manager_id == DEFAULT_MANAGER_ID and is_operator_group_key(key):
+    if manager_id == DEFAULT_MANAGER_ID and operator_group(key):
         return OPERATOR_GROUP_DENIED_TOOLS
     return frozenset()

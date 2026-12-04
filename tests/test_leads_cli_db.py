@@ -70,10 +70,13 @@ def add(url, *, chat_id="oc_synthetic", **columns):
 
 
 def test_disabled_empty_json_and_no_results(tmp_path, database, capsys):
+    db_call(database, lambda conn: conn.execute(
+        "INSERT INTO system_settings (key, value) VALUES ('leads.enabled', 'false')"))
     for argv in (("search",), ("mark", "1", "--inaccurate")):
         assert run_cli(tmp_path, database, *argv) == 3
         assert capsys.readouterr().err.strip() == "消息线索没有启用：在控制台的消息流页打开"
-    enable(database)
+    db_call(database, lambda conn: conn.execute(
+        "UPDATE system_settings SET value = 'true' WHERE key = 'leads.enabled'"))
     assert run_cli(tmp_path, database, "search", "missing") == 1
     assert capsys.readouterr().out.strip() == "没有找到线索（查询：missing）"
     assert run_cli(tmp_path, database, "search", "--json") == 1

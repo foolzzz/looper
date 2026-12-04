@@ -340,3 +340,106 @@ class TestPluginLaunchGuards:
         text = asyncio.run(main())
         assert str(s.manager.runtime_root) not in text and str(tmp_path) not in text
         no_process_started(s)
+
+
+# -- the plugin Worker's wiring to the admission gateway ---------------------------------------------------------------
+
+PLUGIN_TOOL_LIST = PLUGIN_TOOLS.split(",")
+FIXED_TOOL_LIST = PLUGIN_TOOL_LIST[:-1]
+
+
+def _admit(handle, names):
+    """The gateway's decision for a model request that carries ``names`` as its tools, with a turn open."""
+    grant = handle._grant
+    grant.turn_open = lambda: True  # the turn-open question has its own tests; this one is about the tool set
+    body = json.dumps({"model": grant.model, "messages": [], "tools": [{"name": n} for n in names]}).encode()
+    _, reason, _ = handle._manager.gateway.admit(handle._session_id, [("x-api-key", grant.token)], "POST",
+                                                 "/v1/messages", body)
+    return reason
+
+
+@pytest.mark.usefixtures("pnpm_stub", "switch")
+class TestPluginWorkerGateway:
+    def test_the_grant_carries_the_launchs_declared_tools_and_a_plugin_worker_is_admitted(self, setup, tmp_path):
+        """Mutation: registering the grant with the fixed Worker tools only (no plugin tools) turns this red, and
+        so does widening it to every tool."""
+        s = setup("worker", "--tools", PLUGIN_TOOLS)
+        launch = with_plugins(s, ref(registered(s, tmp_path)))
+        handle = s.run(launch)
+        asyncio.run(handle.launch())
+        try:
+            assert handle._grant.tools == frozenset(PLUGIN_TOOL_LIST) == frozenset(handle._composition.tools)
+            assert _admit(handle, PLUGIN_TOOL_LIST) is None  # the plugin Worker's real tool list passes
+            assert _admit(handle, ["synthetic_ro"]) is None
+            assert _admit(handle, [*PLUGIN_TOOL_LIST, "undeclared_tool"]) == "tool"
+            assert _admit(handle, ["undeclared_tool"]) == "tool"
+        finally:
+            asyncio.run(handle.end())
+
+    def test_a_plugin_of_another_launch_is_not_in_this_launchs_grant(self, setup, tmp_path):
+        """A launch whose profile loads no plugin tool gets no plugin name in its grant."""
+        s = setup("worker", "--tools", PLUGIN_TOOLS)
+        handle = s.run()
+        asyncio.run(handle.launch())
+        try:
+            assert _admit(handle, FIXED_TOOL_LIST) is None
+            assert _admit(handle, ["synthetic_ro"]) == "tool"
+        finally:
+            asyncio.run(handle.end())
+
+    def test_a_non_plugin_workers_grant_is_the_fixed_worker_tool_set(self, setup):
+        from looper.agents.runtimes.dsh_sdk_composition import MODEL_VISIBLE_TOOLS
+
+        s = setup("worker")
+        handle = s.run()
+        try:
+            assert handle._grant.tools == frozenset(MODEL_VISIBLE_TOOLS["worker"])
+            assert handle._composition.tools == MODEL_VISIBLE_TOOLS["worker"]
+        finally:
+            asyncio.run(handle.end())
+
+    def test_the_plugin_launch_has_no_key_in_its_environment_and_uses_the_grants_base_url_and_token_pipe(
+            self, setup, tmp_path):
+        """Mutations: handing the plugin path the provider endpoint and the key in its environment with no gateway
+        and no token pipe turns every assertion here red."""
+        from looper.agents.runtimes.dsh_sdk_composition import GATEWAY_FD_ENV, KEY_ENV
+
+        s = setup("worker", "--tools", PLUGIN_TOOLS)
+        report = s.tmp / "plugin-gateway-report.json"
+        s.argv.extend(["--report", str(report)])
+        launch = with_plugins(s, ref(registered(s, tmp_path)))
+        handle = s.run(launch)
+        asyncio.run(handle.launch())
+        try:
+            seen = json.loads(report.read_text())
+            grant = handle._grant
+            provider_key = grant.api_key
+            assert provider_key
+            # no provider key and no key binding in the launched environment, none in the patch either
+            assert KEY_ENV not in seen["env"] and seen["has_api_key"] is False
+            assert provider_key not in json.dumps(seen["env"])
+            assert provider_key not in json.dumps(handle._composition.patch)
+            assert not [name for name, value in seen["env"].items() if value == provider_key]
+            # the token comes over the pipe, and the provider's base URL in the patch is the grant's loopback gateway
+            assert GATEWAY_FD_ENV in seen["env"]
+            assert seen["gateway_token"] == grant.token
+            assert grant.token not in json.dumps(seen["env"])
+            assert handle._composition.gateway is True
+            patch_text = json.dumps(handle._composition.patch)
+            assert grant.base_url in patch_text
+            assert grant.upstream not in patch_text
+        finally:
+            asyncio.run(handle.end())
+
+    def test_a_refused_plan_revokes_the_grant(self, setup, tmp_path, switch):
+        s = setup("worker", "--tools", PLUGIN_TOOLS)
+        launch = with_plugins(s, ref(registered(s, tmp_path)))
+        handle = s.run(launch)
+        switch["on"] = False
+
+        async def main():
+            with pytest.raises(RuntimeUnsupported, match="switch_off"):
+                await handle.launch()
+
+        asyncio.run(main())
+        assert handle._grant.revoked is True
