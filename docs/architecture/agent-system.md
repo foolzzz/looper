@@ -151,10 +151,13 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
 - <a id="manager-client-sessions"></a>**API client sessions** (always on; no setting): the default Manager runs
   every turn of an API client (a `chat/send` message from a client's token) in a session of that client's own,
   `client:api:<client id>` (`session_routing.client_key`), with session routing on or off. Another client's, and
-  the operator's, turns never run in it. A scenario Manager has no client sessions: its clients keep its main.
+  the operator's, turns never run in it. A scenario Manager has no client sessions, and a client's `chat/send` always
+  goes to the default Manager, whatever `manager_id` it names; a conversation a client held with another Manager
+  before takes no more messages (`forbidden`).
   - Tools: an explicit list, `session_visibility.CLIENT_TOOLS`, run through the Manager's own tool path (the same
     checks as in main: risk, a user turn for a write, the outbound review): `looper_tasks` (read tasks),
-    `looper_task_create`, `looper_task_control`, `looper_task_instruct` and `looper_task_update`. `looper_confirm` is not listed: a pending confirmation is keyed by chat only, so a client turn could confirm another session's item; a client's high-risk request (cancelling or restarting a task) is shown to the operator as waiting for confirmation, and only the operator confirms, in their own conversation. Any other name
+    `looper_task_create`, `looper_task_control` and `looper_task_instruct`; every write among them is also judged by
+    [the client write policy](#api-client-write-policy) (its own tasks only). `looper_confirm` is not listed: a pending confirmation is keyed by chat only, so a client turn could confirm another session's item; a client's high-risk request (cancelling or restarting a task) is shown to the operator as waiting for confirmation, and only the operator confirms, in their own conversation. Any other name
     is refused as `forbidden` before its arguments are read, whether or not the Manager has the tool, and the
     refusal is recorded by tool name only. A new Manager tool is not on the list until someone adds it there.
   - Inputs (`CLIENT_ALLOWLIST`): the client's own contract (`CLIENT_CONTRACT`, instead of the role prompt, the
@@ -6936,8 +6939,8 @@ Key reveal and rotation stay in the dashboard; the Manager receives neither
 keys nor client environment commands. Enablement, port and aliases can also
 be configured in Settings or through `/api/v1/gateway/{update,alias_set,alias_delete}`.
 The generated `loopercli settings gateway --gateway '{"port": 9000}'` command
-uses the same settings action, with confirmation for API clients and the
-existing direct-write behavior for authenticated operators. `loopercli gateway-env`
+uses the same settings action, which an API client is refused ([client write
+policy](#api-client-write-policy)), with the existing direct-write behavior for authenticated operators. `loopercli gateway-env`
 provides the client environment for an existing alias.
 
 Run this before starting Claude Code (replace `NAME` with the configured alias):
@@ -7489,7 +7492,27 @@ prompt, name, turns and switch, changing or removing a provider, or adding
 items to the catalog.
 
 API clients run the same catalog. `ClientOps` wraps it for an API client: a request is a turn (a write runs; one of risk
-`high` answers 202 until the client confirms its own request at `/api/v1/confirm`), and reads are not recorded. Attribution is kept: `client_id` on the
+`high` answers 202 until the client confirms its own request at `/api/v1/confirm`), and reads are not recorded.
+
+<a id="api-client-write-policy"></a>**What an API client may change** (`looper/agents/ops/client_policy.py`; changes to
+it need review). A client reads what it could read before; its writes are refused (`forbidden`, "This change needs
+the operator: use the dashboard, or the CLI with the operator token.") unless the typed allowlist `ALLOWED` names
+them, each with its reason, the arguments it may carry and whether it acts on the client's own task: creating a task
+in an existing project from its own requirement (no project fields, Agent Profile choice or task configuration),
+a supplement, start, stop, restart, start over or cancel, and a user gate's reply or end, each only for a task whose
+`client_id` is the caller's; its own conversation (`chat/send`) and confirmation (`/api/v1/confirm`, which runs only a
+call the policy let through); `runtimes.probe` and `schedule_admin.reset_planner_session`. Every other client write is
+classified in `REFUSED` (`later`: the operator's change, which a request-and-confirm flow may cover; `never`: provider
+endpoints and environment, gateway aliases, model routing and schedules, which carry commands). One decision,
+`client_policy.refusal`, is asked before arguments are validated, a body is read, an impact is asked or a pending
+confirmation is registered: by the `/api/v1` dispatch for every domain, tool, online and hand operation and the
+configuration upload (`http_server._respond_v1`; an operation's risk says whether it writes, with the exceptions the
+policy lists), by the client's chat session for every tool call (`ManagerOps.call`), and by a client's configuration
+import for every section (`config_imports.authorize`). `tests/test_client_policy.py` enumerates the operations, the
+Manager's tools, the client session's tools and the import sections, and fails until a new write is classified.
+Operators are not affected.
+
+Attribution is kept: `client_id` on the
 conversation's threads, on the tasks it creates and on the Manager calls, and `via` is `client:<name>` for a call made
 through the API and `manager:loopercli` for one the Manager made in a client conversation. The Manager sees such a
 message with the line `Channel: loopercli, client "<name>" …`, and a task created in a client conversation reports its
@@ -11307,10 +11330,9 @@ over 20,000 characters, invalid spend caps, credential-like variables, more than
 `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS` return 400 without partial writes. Concurrency is 1–64 and
 belongs only to global worker/reviewer role layers, not project layers or manager/planner layers.
 
-Operators execute these writes in one call, using the dashboard's existing dialogs. Clients receive
-202 `needs_confirmation` for shared-default updates, concurrency updates, raised/lifted effective spend
-caps, profile deletion and role-template deletion; the client confirms its own request with `POST /api/v1/confirm` in the same
-client/session (not an operator approval). Gate replies/end and wait controls execute directly. Client management is operator-only,
+Operators execute these writes in one call, using the dashboard's existing dialogs. An API client is refused
+them, except a gate reply or end on a task it created ([client write policy](#api-client-write-policy)), which
+executes directly. Client management is operator-only,
 with `Cache-Control: no-store` on responses; never log its one-time create token.
 
 The following request bodies illustrate the field nesting. Identifiers are placeholders for existing

@@ -6,9 +6,8 @@ from looper.agents import session_routing, session_visibility
 from looper.agents.ops import Audience
 from looper.agents.ops.service import _MANAGER_TOOL_NAMES, _OPERATOR_TOOLS, _audience
 
-EXPECTED = frozenset({
-    "looper_tasks", "looper_task_create", "looper_task_control", "looper_task_instruct", "looper_task_update",
-})
+# Editing a task (looper_task_update) is the operator's change (``ops.client_policy``), so it is not listed.
+EXPECTED = frozenset({"looper_tasks", "looper_task_create", "looper_task_control", "looper_task_instruct"})
 # The client relays a person: a task is created on that person's stated agreement, as the looper skill tells the
 # client to write it, not on the client's request alone.
 CREATE_RULE = """\
@@ -45,7 +44,8 @@ def test_every_listed_tool_is_a_manager_tool_open_to_any_turn() -> None:
 def test_no_configuration_cost_or_confirmation_tool_is_listed() -> None:
     for name in ("looper_settings", "looper_projects", "looper_schedules", "looper_costs", "looper_overview",
                  "looper_confirm", "looper_task_gate_reply", "looper_providers", "looper_models", "looper_catalog", "looper_config_export",
-                 "looper_agent_profiles", "looper_concurrency", "looper_session_search", "looper_vault_read"):
+                 "looper_agent_profiles", "looper_concurrency", "looper_session_search", "looper_vault_read",
+                 "looper_task_update"):
         assert name not in session_visibility.CLIENT_TOOLS, name
 
 
@@ -53,7 +53,7 @@ def test_a_client_session_has_the_client_allowlist_and_main_has_none() -> None:
     key = session_routing.client_key("client-1").text
     assert session_visibility.for_session(session_routing.parse_key_text(key), manager_id="manager") is session_visibility.CLIENT_ALLOWLIST
     assert session_visibility.for_session(session_routing.parse_key_text("main"), manager_id="manager") is None
-    # A scenario Manager's client messages stay on its own main: no client session there.
+    # A scenario Manager has no client session; a client's chat never reaches one (it goes to the default Manager).
     assert session_visibility.for_session(session_routing.parse_key_text(key), manager_id="scenario") is None
 
 

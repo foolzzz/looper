@@ -20,7 +20,7 @@ How the agent system works today is described in
 
 ### Changed
 
-- API clients can no longer make these changes for now (project background, Agent Profile custom prompts, project skills or knowledge, Manager definitions or templates, global role prompts, task requirements); the operator makes them in the dashboard or the CLI with the operator token. This holds for a client's own chat session and for a client's configuration import that carries these changes too. A request-and-confirm flow for clients follows.
+- API clients can read and work on their own tasks; every other change needs the operator, in the dashboard or the CLI with the operator token. A client may create a task in an existing project from its own requirement, add to it, start, stop, restart or cancel it and answer its user gates — only for tasks that client created — and probe a runtime or reset a schedule's Planner session. It can no longer change projects, Agent Profiles, role and harness prompts, settings, skills and installs, Managers and their templates, project knowledge, schedules, providers and models, other tasks or a task's requirement and configuration, or import configuration. A client's chat always runs in its own session with the default Manager, whatever Manager it names, and a conversation it held with another Manager takes no more messages. A request-and-confirm flow for clients follows.
 
 ## [2.15.58] - 2026-12-04
 
