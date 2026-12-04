@@ -292,6 +292,11 @@ RESULTS: dict[str, dict[str, Any]] = {
 }
 
 
+# Tools whose v1 operation only the operator may call: a client token can not make the server write an export of the
+# configuration (the file carries the personas' private fields), with or without secrets.
+OPERATOR_ONLY_TOOLS = frozenset({"looper_config_export"})
+
+
 def tool_operations(tools: Sequence[Tool]) -> list[Operation]:
     """One operation per action of a tool that has an ``action``, otherwise one per tool."""
     results = dict(RESULTS)
@@ -311,7 +316,8 @@ def tool_operations(tools: Sequence[Tool]) -> list[Operation]:
                 operation_id=base, method="POST", path=f"{PREFIX}/ops/{base}", summary=_summary(description),
                 description=description, request=copy.deepcopy(dict(tool.schema)),
                 result=results[base], tool=tool.name, risk=tool.risk.value,
-                confirms=tool.risk.value != "read" or tool.escalate is not None))
+                confirms=tool.risk.value != "read" or tool.escalate is not None,
+                operator_only=tool.name in OPERATOR_ONLY_TOOLS))
             continue
         for action in actions:
             request = copy.deepcopy(dict(tool.schema))
@@ -327,7 +333,8 @@ def tool_operations(tools: Sequence[Tool]) -> list[Operation]:
                 operation_id=operation_id, method="POST", path=f"{PREFIX}/ops/{base}/{action}",
                 summary=_summary(description), description=description, request=request,
                 result=results[operation_id], tool=tool.name, action=action, risk=risk,
-                confirms=risk != "read" or tool.escalate is not None))
+                confirms=risk != "read" or tool.escalate is not None,
+                operator_only=tool.name in OPERATOR_ONLY_TOOLS))
     return operations
 
 

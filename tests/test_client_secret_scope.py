@@ -16,6 +16,7 @@ from tests.test_operator_auth import TOKEN
 
 OPERATOR_ONLY = {
     "config.export": ("/api/v1/config/export", "{}"),
+    "config_export": ("/api/v1/ops/config_export", "{}"),
     "config.import_preview": ("/api/v1/config/import_preview", '{"document": {}}'),
     "config.import_upload": ("/api/v1/config/import_upload", "{}"),
     "config.import_apply": ("/api/v1/config/import_apply", '{"import_id": "x"}'),
