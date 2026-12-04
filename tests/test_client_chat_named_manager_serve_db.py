@@ -33,6 +33,9 @@ DESK_PERSONA = "PERSONA_DESK_0e5c: you are the support desk's assistant."
 OPERATOR_MARKER, OPERATOR_LATER_MARKER = "MARKER_OPERATOR_WIDE_4c1e", "MARKER_OPERATOR_WIDE_LATER_77d0"
 CLIENT_MARKER, DEFAULT_MARKER = "MARKER_CLIENT_WIDE_a93f", "MARKER_CLIENT_DEFAULT_51be"
 BACKGROUND = "BACKGROUND_ORIGINAL_3f80"
+# The API client's tools, written out: a change to the client allowlist must show up here.
+CLIENT_TOOLS = {"looper_tasks", "looper_task_create", "looper_task_control", "looper_task_instruct",
+                "looper_task_update"}
 
 # The Manager's runtime: one process per session, each logging what it was started with and every turn it took.
 STAND_IN = r'''
@@ -196,10 +199,9 @@ def test_a_client_naming_a_manager_gets_its_own_session_with_only_the_client_too
     main_dir = (tmp_path / "runtime" / "manager").resolve()  # the default Manager's main session works here
 
     entries = _entries(log)
-    client = set(session_visibility.CLIENT_TOOLS)
     # The scenario Manager with every tool: the client's turn has exactly the client tools, and keeps the persona.
     start, turn, calls = _turn_of(entries, CLIENT_MARKER)
-    assert set(turn["tools"]) == client, turn["tools"]
+    assert set(turn["tools"]) == CLIENT_TOOLS, turn["tools"]
     assert WIDE_PERSONA in start["prompt"] and session_visibility.CLIENT_CONTRACT.splitlines()[0] in start["prompt"]
     assert "## Looper's tools (required)" not in start["prompt"]  # not the operator's tool contract
     assert [c["tool"] for c in calls] == ["looper_projects", "looper_config_export", "looper_settings",
@@ -214,7 +216,7 @@ def test_a_client_naming_a_manager_gets_its_own_session_with_only_the_client_too
     assert harness == []
     # The default Manager named explicitly: the client's own session there, never its main.
     named_start, named_turn, named_calls = _turn_of(entries, DEFAULT_MARKER)
-    assert set(named_turn["tools"]) == client, named_turn["tools"]
+    assert set(named_turn["tools"]) == CLIENT_TOOLS, named_turn["tools"]
     assert Path(named_start["cwd"]).resolve() != main_dir
     assert WIDE_PERSONA not in named_start["prompt"]
     assert len(named_calls) == 2 and all(_forbidden(c) for c in named_calls), named_calls
@@ -254,7 +256,7 @@ def test_a_client_lists_creates_and_starts_a_task_through_a_tasks_only_manager(t
     start, turn, calls = _turn_of(entries, "MARKER_DESK_CREATE_9a")
     # A tasks-only Manager's tools, of them only the client's: its schedules, projects, gate reply and confirmation
     # are not the client's.
-    assert set(turn["tools"]) == set(session_visibility.CLIENT_TOOLS), turn["tools"]
+    assert set(turn["tools"]) == CLIENT_TOOLS, turn["tools"]
     assert DESK_PERSONA in start["prompt"]
     assert "You see and act on only the tasks you created." in start["prompt"]  # its task scope
     assert [c["answer"].get("status") for c in calls[:2]] == ["ok", "ok"], calls

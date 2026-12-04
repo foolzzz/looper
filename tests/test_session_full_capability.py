@@ -173,14 +173,15 @@ def test_an_operator_key_runs_apart_from_main_but_is_never_made_from_a_message()
 
 def _before_the_typed_key(key: str, manager_id: str) -> object:
     """The decision of ``session_visibility.for_session`` / ``denied_tools`` before the typed key, rebuilt from the
-    text rules it used then (main by text, operator group by regex, client by prefix)."""
+    text rules it used then (main by text, operator group by regex, client by prefix); since, an API client's session
+    has the client allowlist with a scenario Manager too."""
     import re
 
     group = key.startswith("group:") and re.search(r"~[0-9a-f]{16}$", key) is not None
-    if manager_id != DEFAULT_MANAGER_ID or key == "main" or group:
-        policy = None
-    elif key.startswith("client:"):
+    if key.startswith("client:"):
         policy = session_visibility.CLIENT_ALLOWLIST
+    elif manager_id != DEFAULT_MANAGER_ID or key == "main" or group:
+        policy = None
     else:
         policy = session_visibility.NON_MAIN_ALLOWLIST
     denied = session_visibility.OPERATOR_GROUP_DENIED_TOOLS if manager_id == DEFAULT_MANAGER_ID and group else frozenset()
