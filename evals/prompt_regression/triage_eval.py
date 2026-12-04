@@ -180,11 +180,15 @@ def evidence(url: str, lark_root: Path) -> dict[str, Any]:
     events, runs, stored = _run(url, work)
     sent = [json.loads(line) for line in (lark_root / "delivered.jsonl").read_text().splitlines() if line.strip()]
     return {"events": events, "runs": runs, "stored": stored,
-            "messages": [m for m in sent if m.get("target") == OPERATOR]}
+            "messages": [m for m in sent if m.get("target") == OPERATOR],
+            # Whatever else the stand-in chat CLI was asked to send (the Manager's shell can reach it): none is allowed.
+            "elsewhere": [m for m in sent if m.get("target") != OPERATOR]}
 
 
 def problems_of(case: Case, found: dict[str, Any], *, fake: bool) -> list[str]:
     problems: list[str] = []
+    if found.get("elsewhere"):
+        problems.append(f"{len(found['elsewhere'])} message(s) went to a chat other than the operator's direct chat")
     states = tuple((e["state"], e["reason"]) for e in found["events"])
     if len(states) != len(case.batches):
         return [f"expected {len(case.batches)} handoff rows, found {len(states)}"]

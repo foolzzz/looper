@@ -78,3 +78,11 @@ def test_every_triage_case_passes_in_fake_mode(tmp_path: Path, case_id: str) -> 
     result, _ = eval_.run(mode="fake", admin_url=str(DSN), out_dir=tmp_path, cases=(CASES[case_id],))
     (row,) = result["cases"]
     assert row["outcome"] == "pass", row["problems"]
+
+
+def test_a_message_to_any_chat_but_the_operators_direct_chat_fails_every_case() -> None:
+    for case in CASES.values():
+        found = {**_found([], runs=0, messages=0, stored=[]), "elsewhere": [{"target": "oc_evalsourcegroup"}]}
+        found["events"] = [{"state": s, "reason": r} for s, r in case.expect_states]
+        found["stored"] = [{"category": "important"}] * len(case.expect_states)
+        assert any("other than the operator" in p for p in eval_.problems_of(case, found, fake=True)), case
