@@ -184,7 +184,7 @@ def make_steward(docker, clock, monkeypatch, *, status="stopped", roots=ROOTS):
 def switch_on(stored, **extra):
     stored[tc.ENABLED_KEY] = "true"
     for key, value in extra.items():
-        stored[getattr(tc, key.upper() + "_KEY")] = str(value)
+        stored[{"stop_after_hours": tc.STOP_AFTER_KEY, "remove_after_days": tc.REMOVE_AFTER_KEY}[key]] = str(value)
 
 
 @pytest.mark.parametrize("name, kwargs, worktree, work_dir, expected", [

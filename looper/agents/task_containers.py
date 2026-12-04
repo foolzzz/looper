@@ -326,7 +326,6 @@ class Outcome:
     removed: list[ContainerView] = field(default_factory=list)
     failed: list[tuple[Action, ContainerView]] = field(default_factory=list)
     weak: list[ContainerView] = field(default_factory=list)
-    staying: list[ContainerView] = field(default_factory=list)  # stopped earlier; a restart does not start them
     unavailable: bool = False
 
 
@@ -357,9 +356,6 @@ async def _notes(task_id: str, event: Event, out: Outcome) -> None:
     if out.stopped:
         await _note(task_id, f"Stopped {len(out.stopped)} container(s) of this task: {_names(out.stopped)}. "
                              "A stopped container does not come back when the task restarts.", out.stopped)
-    if out.staying:
-        await _note(task_id, f"{len(out.staying)} container(s) of this task were stopped earlier and stay stopped: "
-                             f"{_names(out.staying)}. The task starts them again if it needs them.", out.staying)
     if out.removed:
         await _note(task_id, f"Removed {len(out.removed)} stopped container(s) of this task: {_names(out.removed)}.",
                     out.removed)
@@ -551,19 +547,21 @@ class Steward:
                     step = NOTHING  # only the containers of a running task are registered by looking
                 if step.action is not Action.NOTHING:
                     break
-            if step.action is Action.NOTHING and state is State.STOPPED and Event.RESTART in events:
-                out.staying.append(view)
-            await self._apply(task_id, view, state, step, out)
+            await self._apply(task_id, view, state, step, out,
+                              remove_too=Event.DELETED in events and cfg.remove_after_days is not None)
         present = {view.id for view in views}
         for container_id, row in rows.items():
             if container_id not in present and row["state"] != State.REMOVED:
                 # Gone from Docker (removed by someone else): the registry has nothing left to track.
                 await db_task_containers.forget(task_id, [container_id])
-        if event is Event.DELETED:
-            await db_task_containers.forget(task_id)
+        if Event.DELETED in events:
+            # A deleted task is no longer tracked; one whose container could not be stopped stays for the next pass.
+            await db_task_containers.forget(task_id, [v.id for v in views if v.id in rows
+                                                      and all(v.id != f.id for _, f in out.failed)])
         await self._tell(task_id, event, out)
 
-    async def _apply(self, task_id: str, view: ContainerView, state: State | None, step: Step, out: Outcome) -> None:
+    async def _apply(self, task_id: str, view: ContainerView, state: State | None, step: Step, out: Outcome,
+                     *, remove_too: bool = False) -> None:
         action = step.action
         if action is Action.NOTHING or step.to is None:
             return
@@ -585,11 +583,14 @@ class Steward:
                 return
             await self._run(task_id, view, action, ["unpause", view.id], step.to, out.resumed, out)
         elif action is Action.STOP:
-            if view.state not in ("running", "paused"):
+            if view.state in ("running", "paused"):
+                await self._run(task_id, view, action, ["stop", "-t", str(STOP_GRACE_SECONDS), view.id], step.to,
+                                out.stopped, out)
+            else:
                 await db_task_containers.register(task_id, view.id, ownership=Ownership.STRONG, state=State.STOPPED)
-                return
-            await self._run(task_id, view, action, ["stop", "-t", str(STOP_GRACE_SECONDS), view.id], step.to,
-                            out.stopped, out)
+            if remove_too and all(view.id != failed.id for _, failed in out.failed):
+                # A deleted task has no grace period: with removal on, what it left is removed at once.
+                await self._run(task_id, view, Action.REMOVE, ["rm", view.id], State.REMOVED, out.removed, out)
         elif action is Action.REMOVE:
             if view.state in ("running", "paused"):
                 return  # it was started again: not ours to remove while it runs
