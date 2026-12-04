@@ -114,8 +114,6 @@ looper/agents/proc_tree.py	sweep	.glob	1	existing
 looper/agents/proc_tree.py	sweep	.unlink	1	existing
 looper/agents/proc_tree.py	sweep	.unlink	2	existing
 looper/agents/proc_tree.py	sweep.end_record	.unlink	0	existing
-looper/agents/processor.py	_run_once	.mkdir	0	existing
-looper/agents/processor.py	_run_once	shutil.rmtree	0	existing
 looper/agents/project_move.py	preview	.stat	0	existing
 looper/agents/project_move.py	preview	.stat	1	existing
 looper/agents/project_move.py	_repair	.exists	0	existing
@@ -245,13 +243,10 @@ looper/agents/tiers/worker.py	WorkerPool._end_candidate	shutil.rmtree	0	existing
 looper/agents/tiers/worker.py	WorkerPool.adopt_dir	.read_text	0	existing
 looper/agents/tiers/worker.py	WorkerPool._discard_adoption	.exists	0	existing
 looper/agents/tiers/worker.py	WorkerPool._discard_adoption	shutil.rmtree	0	existing
-looper/agents/tiers/worker.py	WorkerPool._prepare	.mkdir	0	existing
-looper/agents/tiers/worker.py	WorkerPool._prepare	.glob	0	existing
 looper/agents/tiers/worker.py	WorkerPool._prepare	.read_text	0	existing
 looper/agents/tiers/worker.py	WorkerPool._prepare	.unlink	0	existing
 looper/agents/tiers/worker.py	WorkerPool._prepare	.unlink	1	existing
 looper/agents/tiers/worker.py	WorkerPool._prepare	.read_text	1	existing
-looper/agents/tiers/worker.py	WorkerPool._prepare	.exists	0	existing
 looper/agents/tiers/worker.py	WorkerPool._restore_verification_baseline	.mkdir	0	existing
 looper/agents/tiers/worker.py	WorkerPool._restore_verification_baseline	.write_text	0	existing
 looper/agents/tiers/worker.py	WorkerPool._restore_verification_baseline	.unlink	0	existing

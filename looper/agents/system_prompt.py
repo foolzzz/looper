@@ -63,6 +63,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import file_io
 from .reported_files import prompt_name
 
 from .agent_settings import WORKING_STYLE, Boundaries, Harness, Layer
@@ -509,6 +510,11 @@ class SystemPrompt:
         finally:
             temporary.unlink(missing_ok=True)
         return path
+
+    async def write_file_off_loop(self, runtime_root: Path) -> Path:
+        """``write_file`` on the file-IO pool, for a caller on the event loop. The file is complete when this returns."""
+        directory = runtime_root / ".local" / "prompts"
+        return await file_io.run_ordered(directory / f"{self.sha256}.md", self.write_file, runtime_root)
 
 
 def build_system_prompt(

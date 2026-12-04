@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -59,7 +60,7 @@ from ..agent_settings import AgentSettings, AgentType, Launch, fallback_settings
 from ..bus import MessageBus
 from ..claude_cli import ClaudeRunRecorder, RecordNotResumable, TurnBlocked, budget_error, ended_by, prompt_block
 from .. import admission, attempts, cost_guard, cost_dispatch, failures, outbound_hook, proc_tree, reported_files, vault
-from .. import git_jail, git_safe, ref_links
+from .. import file_io, git_jail, git_safe, hosted_start, ref_links
 from ...db import tasks as db_tasks
 from ...db import memory_lesson_injection as db_lesson_injection
 from .. import memory_lesson_injection as lesson_injection
@@ -1160,6 +1161,11 @@ class RunReply:
 
 def _task_step_log(task_id: str, step_id: str | None) -> str:
     return f" task={task_id} step={step_id}" if task_id else ""
+
+
+def _sorted_markers(pending: Path) -> list[Path]:
+    """The unrestored-verification markers of ``pending``, in name order (file IO: call it off the loop)."""
+    return sorted(pending.glob("*.json"))
 
 
 class WorkerPool:
@@ -2268,7 +2274,7 @@ class WorkerPool:
             problem = "No work directory for this step; set the task's work directory"
         else:
             try:
-                Path(work_dir).mkdir(parents=True, exist_ok=True)
+                await file_io.run(functools.partial(Path(work_dir).mkdir, parents=True, exist_ok=True))
             except OSError as exc:
                 problem = f"Cannot create work directory {reported_files.prompt_name(work_dir)}: {exc}"
         git_warnings: list[ref_links.Finding] = []
@@ -2286,17 +2292,17 @@ class WorkerPool:
         verification_source = None
         if payload.get("verification") is True and not is_verify:
             verification_source = work_dir
-            pending = self._verification_pending(parent_task_id, work_dir)
-            for marker in sorted(pending.glob("*.json")):
-                original = json.loads(marker.read_text())
+            pending = await file_io.run(self._verification_pending, parent_task_id, work_dir)
+            for marker in await file_io.run(_sorted_markers, pending):
+                original = json.loads(await file_io.read_text(marker))
                 restored = await asyncio.to_thread(_restore_verification, original["work_dir"],
                                                    Path(original["backup"]))
                 if not restored and await asyncio.to_thread(self._discard_verification_checkout,
                         original["work_dir"], Path(original["backup"])):
-                    marker.unlink(missing_ok=True)
+                    await file_io.unlink(marker)
                     continue  # Seed a fresh private checkout below, including after a restart.
                 if restored:
-                    marker.unlink()
+                    await file_io.unlink(marker, missing_ok=False)
                 error = "Verification changed the code: previous baseline restoration " + (
                     "completed; retry verification" if restored else "failed; repair required")
                 return {"status": "failed", "failure": "verification_changed_code", "error": error,
@@ -2310,19 +2316,20 @@ class WorkerPool:
                     if source["git"]:
                         # New attempts get current source; only this run's profile fallback reuses its checkout.
                         execution = ProjectExecution.from_row(project)
-                        backup = self._verification_backup(parent_task_id, worker_id, work_dir)
+                        backup = await file_io.run(self._verification_backup, parent_task_id, worker_id, work_dir)
                         work_dir = await asyncio.to_thread(_verification_checkout, work_dir,
                             backup, (*execution.link_paths, *(execution.verification_paths or ())))
-                        copied = json.loads((backup / "runtime-paths.json").read_text())
+                        copied = json.loads(await file_io.read_text(backup / "runtime-paths.json"))
                         await self._activity(parent_task_id, worker_id, "phase",
                             "Verification runtime inputs copied read-only: " + (", ".join(copied) or "none"), category=db_activity.ActivityCategory.PROGRESS)
                     verification = await asyncio.to_thread(_verification_baseline, work_dir,
-                        self._verification_backup(parent_task_id, payload.get("task_id"), work_dir))
+                        await file_io.run(self._verification_backup, parent_task_id, payload.get("task_id"), work_dir))
             except (OSError, ValueError, subprocess.SubprocessError):
                 verification = {"git": True, "error": "git_snapshot_unavailable"}
             if verification.get("error"):
-                backup = self._verification_backup(parent_task_id, payload.get("task_id"), work_dir)
-                changed = verification["error"] == "verification_baseline_changed" and (backup / "baseline.json").exists()
+                backup = await file_io.run(self._verification_backup, parent_task_id, payload.get("task_id"), work_dir)
+                changed = (verification["error"] == "verification_baseline_changed"
+                           and await file_io.run((backup / "baseline.json").exists))
                 if changed:
                     verification["restored"] = await self._restore_verification_baseline(
                         parent_task_id, payload.get("task_id"), work_dir, verification_source)
@@ -2563,7 +2570,7 @@ class WorkerPool:
             await self._activity(parent_task_id, worker_id, "error",
                                  f"Warning: {agent_settings.error}; this run uses the built-in defaults"[:500], category=db_activity.ActivityCategory.PROGRESS)
         try:
-            prompt_file = system_prompt.write_file(self._runtime_root)
+            prompt_file = await system_prompt.write_file_off_loop(self._runtime_root)
         except OSError as exc:
             if lesson_delivery:
                 await db_lesson_injection.abandon_injection(lesson_delivery["id"])
@@ -2578,8 +2585,9 @@ class WorkerPool:
         run_command = runtime.steer_command if launch.steers else runtime.run_command
         try:
             if hosted:
-                handle = runtime.hosted_run(
-                    launch.executable(self._config.claude_bin), cwd=work_dir, prompt_file=prompt_file,
+                # Reads the prompt file and writes the runner's copy: file IO, off the loop.
+                handle = await hosted_start.start(
+                    runtime, launch.executable(self._config.claude_bin), cwd=work_dir, prompt_file=prompt_file,
                     launch=launch, max_turns=max_turns, timeout_s=run_timeout, session_dir=session_dir,
                     tools=RoomTurnTools(self.room_ops, token) if token else None,
                     limits=self._run_limits(launch, project, parent_task_id))

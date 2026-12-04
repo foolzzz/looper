@@ -6,6 +6,7 @@ Runs only when LOOPER_TEST_DATABASE_URL points at a disposable database.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from pathlib import Path
@@ -211,6 +212,61 @@ def test_a_processor_run_gives_its_reply_and_keeps_no_message_text(monkeypatch: 
         assert events and not any(TOKEN in row["event"] for row in events)
         assert TOKEN not in json.dumps(record, default=str)
         assert (record["output_text"], record["output_tokens"]) == ("The canary deploy failed twice.", 6)
+
+    run_db(test, monkeypatch, setup=seed_role_configs)
+
+
+def test_a_processor_run_does_its_directory_and_prompt_file_io_off_the_loop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from looper.agents.serve import seed_role_configs
+    from tests.off_loop_support import LoopThreadIO
+
+    io = LoopThreadIO(monkeypatch, tmp_path / "runtime" / ".local")
+
+    async def test(pool: Any) -> None:
+        io.bind_loop()
+        done = await _run(tmp_path)
+        assert done.reply == "The canary deploy failed twice."
+        io.loop_thread = None  # the checks below read the files themselves
+        prompts = tmp_path / "runtime" / ".local" / "prompts"
+        (written,) = prompts.iterdir()  # complete before the process started: it read it
+        assert _seen(tmp_path)["system"] == written.read_text()
+        processor_dir = tmp_path / "runtime" / ".local" / "processor"
+        assert not processor_dir.exists() or not any(processor_dir.iterdir())  # removed after the run
+
+    run_db(test, monkeypatch, setup=seed_role_configs)
+    assert {"Path.mkdir", "Path.open", "os.replace", "shutil.rmtree"} <= io.seen
+    assert io.on_loop == []
+
+
+def test_a_processor_run_cancelled_during_its_directory_mkdir_leaves_no_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import threading
+
+    from looper.agents.serve import seed_role_configs
+
+    processor_dir = tmp_path / "runtime" / ".local" / "processor"
+    entered, proceed = threading.Event(), threading.Event()
+    real = Path.mkdir
+
+    def mkdir(self: Path, *args: Any, **kwargs: Any) -> None:
+        if self.parent == processor_dir:
+            entered.set()
+            assert proceed.wait(10)
+        return real(self, *args, **kwargs)
+
+    async def test(pool: Any) -> None:
+        monkeypatch.setattr(Path, "mkdir", mkdir)
+        task = asyncio.create_task(_run(tmp_path))
+        assert await asyncio.to_thread(entered.wait, 10)
+        task.cancel()
+        asyncio.get_running_loop().call_later(0.2, proceed.set)  # the directory appears after the cancel
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        await asyncio.sleep(0.6)  # past the release: a directory made by the thread after the cancel would exist now
+        assert proceed.is_set() and (not processor_dir.exists() or not any(processor_dir.iterdir()))
 
     run_db(test, monkeypatch, setup=seed_role_configs)
 
