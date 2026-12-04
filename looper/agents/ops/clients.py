@@ -7,6 +7,7 @@ its own: ``looper_task_pipeline`` and ``looper_gates``. It is not in a chat that
 does not wait for one: a write runs at once, as the operator's own request, and a ``high`` call is registered under
 the client and its session (``X-Looper-Session``) until the same client confirms it there, within
 ``CONFIRMATION_SECONDS``; nothing checks that a person saw it. Confirmations live in memory, as the Manager's do.
+Which writes a client may make at all is ``client_policy``'s decision, asked before a call reaches this module.
 """
 
 from __future__ import annotations
