@@ -149,18 +149,16 @@ class KeptStream:
 
     async def wait_at_gate(self, held: int) -> None:
         """The consumer's wait while run output is not consumed (``output_gate``), ``held`` being what it read and has
-        not handed on yet. Waiting there with nothing unread in the stream, it has processed everything before
-        ``delivered - held``, exactly as when it waits in ``read``: ``idle`` says so, and a detach may record that
-        offset. Nothing is fed while the gate is closed. Once the stream was handed to the next controller the
-        consumer never goes on (its task is cancelled)."""
+        not handed on yet. Waiting there, it has processed everything before ``delivered - held`` (what it has not
+        read yet was never delivered), as when it waits in ``read``: ``idle`` says so, and a detach may record that
+        offset. Once the stream was handed to the next controller the consumer never goes on (its task is
+        cancelled)."""
         if output_gate.paused():
-            if not self._readable:
-                self.held = held
-                self.idle.set()
+            self.held = held
+            self.idle.set()
             await output_gate.wait_open()
-            if self.held:
-                self.held = 0
-                self.idle.clear()  # it hands on what it held next
+            self.held = 0
+            self.idle.clear()  # it goes on: what it hands on or reads next is not processed yet
         if self.handed_off:
             await asyncio.Future()
 
@@ -706,7 +704,10 @@ class KeptRun:
             raise
         self.state = KeptRunState.DETACHED
         await self._client.close()
-        await self._client.wait_closed()
+        if not output_gate.paused():
+            # While output is paused the client holds its queued callbacks at the gate, and once detached each of
+            # them is a no-op: waiting for them would last as long as the pause.
+            await self._client.wait_closed()
         return DetachOutcome(DetachKind.DETACHED, consumed)
 
     async def end(self):

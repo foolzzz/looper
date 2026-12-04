@@ -99,6 +99,42 @@ def test_a_consumer_waiting_to_read_at_the_gate_is_detached_after_everything_it_
     exercise(run())
 
 
+STREAM = """
+import sys, time
+n = 0
+while True:
+    print('{"type": "assistant", "n": %d}' % n, flush=True)
+    n += 1
+    time.sleep(.02)
+"""
+
+
+def test_a_detach_while_output_is_paused_does_not_wait_for_the_held_callbacks(tmp_path):
+    async def run():
+        async with opened(tmp_path, STREAM) as handle:
+            stream, processed = handle._process.stdout, []
+
+            async def consume():
+                async for line in iter_lines(stream):
+                    processed.append(line)
+                    if len(processed) == 2:
+                        output_gate.pause()
+
+            consumer = asyncio.create_task(consume())
+            try:
+                await eventually(lambda: stream.idle.is_set() and len(processed) == 2)
+                await asyncio.sleep(.3)  # the child keeps writing: the client queues frames at the gate
+                outcome = await asyncio.wait_for(handle.detach(epoch=1, timeout=.3, guarded=True), 3)
+                assert outcome.kind is DetachKind.DETACHED
+                assert outcome.consumed == sum(map(len, processed))
+                assert (handle.run_dir / keeper.STDOUT).stat().st_size > outcome.consumed
+            finally:
+                consumer.cancel()
+                await asyncio.gather(consumer, return_exceptions=True)
+
+    exercise(run())
+
+
 def test_a_guarded_detach_writes_nothing_once_the_keeper_names_another_controller(tmp_path):
     async def run():
         async with opened(tmp_path, BURST) as handle:  # its keeper names epoch 1 as its controller
@@ -183,22 +219,20 @@ def test_a_run_that_is_not_clean_is_not_detached(tmp_path):
     exercise(run())
 
 
-def test_the_gate_wait_marks_idle_only_with_nothing_unread():
+def test_the_gate_wait_marks_idle_with_what_the_consumer_holds_until_it_goes_on():
     async def run():
         stream = KeptStream()
-        stream.feed(0, b'{"n": 0}\n')
+        stream.feed(0, b'{"n": 0}\n{"n": 1}\n')
+        assert await stream.read(9) == b'{"n": 0}\n'
         output_gate.pause()
-        waiting = asyncio.create_task(stream.wait_at_gate(0))
-        await asyncio.sleep(0)
-        assert not stream.idle.is_set()  # published but not read: the consumer is behind
-        assert await stream.read() == b'{"n": 0}\n'
-        waiting.cancel()
         waiting = asyncio.create_task(stream.wait_at_gate(4))
         await asyncio.sleep(0)
-        assert stream.idle.is_set() and stream.held == 4
+        # Unread bytes were never delivered: the consumer processed everything before delivered - held.
+        assert stream.idle.is_set() and stream.held == 4 and stream.delivered == 9
         output_gate.resume()
         await waiting
-        assert not stream.idle.is_set() and stream.held == 0  # it is handing on what it held
+        assert not stream.idle.is_set() and stream.held == 0  # it goes on with what it held and what is unread
+        assert await stream.read() == b'{"n": 1}\n'
 
     asyncio.run(run())
 
