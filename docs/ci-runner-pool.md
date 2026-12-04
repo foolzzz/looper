@@ -112,11 +112,14 @@ watchdog, the dashboard, provenance and bridge jobs stay hosted.
 
 ### Rerunning failed tests once (pool shards only)
 
-When a pool shard's pytest run ends with failed tests, the job reruns only those tests once (`pytest --last-failed`,
-same selection, workers and environment) and passes only if every one of them passes the second time. A test that
-failed again, a rerun that did not cover a failed test, more than 25 failures, less than 3 minutes left before the
-test deadline, and a first run that ended without a failed test (interrupted, crashed) all fail the shard as before.
-Hosted shards and the dashboard job (vitest, hosted only) are unchanged.
+When a pool shard's pytest run exits with 1 (the session ran to the end and some tests failed), the job reruns only
+those tests once (`pytest --last-failed`, same selection and workers) and passes only if every one of them passes the
+second time. The rerun runs without `LOOPER_TEST_SHARD`: the last-failed cache already holds only this shard's
+failures, and the shard hook would split that small set again and drop most of it. Any other first-run exit code
+(interrupted, internal error, collection or usage error, timeout, crash) is never rerun, even when its JUnit file
+lists a few failed tests. A test that failed or was skipped again, a rerun that did not cover a failed test, more than
+25 failures, less than 3 minutes left before the test deadline, and a first run without a failed test all fail the
+shard as before. Hosted shards and the dashboard job (vitest, hosted only) are unchanged.
 
 Tests that failed first and passed on the rerun are listed in the job summary and written to a `flaky-<run id>-<shard>`
 artifact (test id, first error line, run URL; kept 14 days). `scripts/ci/flaky_report.py` reads the last 7 days of these
