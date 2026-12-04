@@ -242,7 +242,7 @@ def test_session_scope(name):
     result = scopes.session_scope(resolved, 1, BUILTIN_JSON[name], _definition(),
                                   supported=SUPPORTED, inputs_version=1)
     assert result == scopes.SessionScope(resolved, 1, scopes.effective(scopes.BUILTIN_VERSIONS[name][1], _definition()),
-                                        PLATFORM if name == "chat_only" else FULL, result.fingerprint)
+                                        PLATFORM if name not in scopes.SHELL_SETS else FULL, result.fingerprint)
     assert result.fingerprint == scopes.fingerprint(scope_id=name, version=1, eff=result.effective,
                                                    audience=resolved.audience, inputs_version=1, mode=result.mode)
 
