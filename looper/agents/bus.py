@@ -273,6 +273,7 @@ class MessageBus:
         self._journal_executor: ThreadPoolExecutor | None = None
         self._journal_lock = asyncio.Lock()
         self._queued_before_start: set[str] = set()
+        self._settling: set[asyncio.Task[None]] = set()
 
     @property
     def journal(self) -> MessageJournal:
@@ -286,6 +287,23 @@ class MessageBus:
     async def settle_many(self, message_ids: Sequence[str]) -> None:
         """``settle`` for several messages in one journal write."""
         await self._journal.mark_delivered_many_async(message_ids)
+
+    def settle_soon(self, message_ids: Sequence[str]) -> None:
+        """``settle_many`` without waiting, for a caller that must not yield (the stop path: the turn has to be told
+        to stop and the replies queued before anything else runs). The mark is still written in call order with every
+        other journal mutation, and ``shutdown`` waits for it; a failed write is logged and the message replays after
+        a restart."""
+        async def mark() -> None:
+            try:
+                await self._journal.mark_delivered_many_async(ids)
+            except Exception:
+                logger.warning("could not mark %d stopped messages delivered; a restart may replay them", len(ids),
+                               exc_info=True)
+
+        ids = tuple(message_ids)
+        task = asyncio.get_running_loop().create_task(mark())
+        self._settling.add(task)
+        task.add_done_callback(self._settling.discard)
 
     async def settle_handled_many(self, envelopes: Sequence[MessageEnvelope]) -> None:
         """``settle_handled`` for several messages in one journal write."""
@@ -499,6 +517,8 @@ class MessageBus:
                 # A barrier is required even before start: channels can publish
                 # during startup, and cancelled publishers may still be writing.
                 await self._journal_io(lambda: None)
+                if self._settling:
+                    await asyncio.gather(*self._settling, return_exceptions=True)
                 if self._started:
                     await self._journal.run_exclusive(self._journal.compact)
                 self._started = False

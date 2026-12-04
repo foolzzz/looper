@@ -392,3 +392,18 @@ def test_a_batched_mark_is_one_write_and_idempotent_per_id(tmp_path: Path) -> No
     _run(run())
     assert (tmp_path / "bus" / "delivered.txt").read_text().split() == [first.message_id, second.message_id]
     assert [e.message_id for e in journal.undelivered()] == [third.message_id]
+
+
+def test_a_mark_taken_without_waiting_is_written_before_shutdown_returns(tmp_path: Path) -> None:
+    """The stop path cannot yield, so it hands its marks over and moves on; shutdown still waits for them."""
+    async def run() -> None:
+        bus = MessageBus(tmp_path)
+        first, second = _user(), _user()
+        bus.journal.append(first)
+        bus.journal.append(second)
+        bus.settle_soon([first.message_id])  # no await: nothing is written yet
+        assert first.message_id in [e.message_id for e in bus.journal.undelivered()]
+        await bus.shutdown()
+        assert [e.message_id for e in bus.journal.undelivered()] == [second.message_id]
+
+    _run(run())

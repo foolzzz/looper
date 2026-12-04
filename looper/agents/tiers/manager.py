@@ -2577,13 +2577,6 @@ class ManagerAgent:
                     self._mid_turn.release_binding(token)  # a queued native turn may already own the bridge
                 self._last_activity = self._clock()
 
-    async def _settle_stopped(self, message_ids: list[str]) -> None:
-        try:
-            await self._bus.settle_many(message_ids)
-        except OSError:
-            logger.warning("%s: could not mark stopped messages delivered; a restart may replay them", self._log,
-                           exc_info=True)
-
     async def stop_turn(self, message_id: str, *, via: str) -> StopResult:
         """Ask the user turn of ``message_id`` (the envelope's id or the web page's own), in any phase, to stop.
         Does not wait for the turn's lock: the turn ends by itself, replying with what it had written. Refused when
@@ -2597,25 +2590,18 @@ class ManagerAgent:
             return StopResult.ALREADY_STOPPING
         if not self.can_interrupt and not token.admission_waiting:
             return StopResult.CANNOT_INTERRUPT
-        # The marks go first, on the file-IO pool: from request_stop on nothing may await before the turn is told to
-        # stop and the replies are queued, or the turn would end ahead of the stop's own answer. A restart in between
-        # does not replay a message the user is stopping. A failed write is logged; the stop still happens.
-        marks = [token.message_id, *self._mid_turn.additions(token)]
-        if self._bus is not None:
-            await self._settle_stopped(marks)
-        # Back on the event loop with no await since: the stop is for this turn, never for one that starts meanwhile.
+        # Before anything is awaited: the stop is for this turn, never for one that starts meanwhile. Nothing below
+        # yields until the replies are queued, or the turn would end ahead of the stop's own answer.
         if not token.request_stop(via):
-            # (Another stop got in while the marks were written.)
-            return StopResult.ALREADY_STOPPING if token.phase is TurnPhase.STOPPING else StopResult.NOT_RUNNING
+            return StopResult.NOT_RUNNING
         if token.ops_turn is not None and self.ops is not None:
             # At once, before Claude is stopped: a call it still has under way asks the user nothing and runs nothing.
             self.ops.stop_turn(token.ops_turn)
-        late = [m for m in self._mid_turn.stop(token) if m not in marks]  # merged in while the marks were written
+        marks = [token.message_id, *self._mid_turn.stop(token)]
         if self._bus is not None:
+            self._bus.settle_soon(marks)  # on the file-IO pool; a restart does not replay a message the user stopped
             if token.envelope is not None:
                 await self._send_status(token.envelope, "Stopping…", phase=True)
-            if late:
-                await self._settle_stopped(late)
         return StopResult.STOPPING
 
     def turn_for(self, message_id: str) -> TurnToken | None:
