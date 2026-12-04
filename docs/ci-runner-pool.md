@@ -1,8 +1,9 @@
 # CI: the self-hosted runner pool
 
 The agent test shards of `python-tests.yml` can run on a self-hosted runner scale set labelled `phy-looper`.
-The pool starts one ephemeral pod per job (destroyed afterwards), each with 12 CPUs and 16 GiB. It adds
-concurrency next to GitHub-hosted runners; it is never the only place a check can run.
+The pool starts one ephemeral pod per job (destroyed afterwards): a job container with 12 CPUs and 16 GiB and a
+Docker container (15 GiB) that runs the job's service database. It adds concurrency next to GitHub-hosted runners; it
+is never the only place a check can run. What the pool's side provides is in "The runner side" below.
 
 ## What was measured
 
@@ -20,8 +21,8 @@ All numbers are from this branch's head, not from a merge to main, so shard cont
   with `-n auto`.
 - **At most 10 pods started at once** in the trials, although the scale set allows 16: with one run holding 8 pods,
   a second run got 2 and its other shards queued about 10 min. Observed, source not confirmed (a scale-set limit or
-  the node's allocatable resources). The default cap below (8) is the largest size that was measured, not this
-  observation.
+  the node's allocatable resources). The cap is now 6, set by the node's memory (see "The runner side"); two runs
+  of four at once no longer fit.
 - Expected PR wall clock on the pool shards: about 15 min for one run, about 23.5 min for two at once. These
   exclude the time the small hosted jobs wait for a hosted runner; that wait is why the summary job moves to the pool
   when every shard is there.
@@ -75,8 +76,8 @@ not an access boundary (see "Who can run code on the pool").
 `POD_CAP` and `PER_RUN` come from the repository variables `PHY_POD_CAP` and `PHY_RUN_PODS` (Settings, Secrets
 and variables, Actions, Variables). They take effect for the next run's route job.
 
-- `PHY_POD_CAP`: integer 0 to 16, default 8 (two runs of four pods, the largest size measured; 16 is the scale set's
-  own maximum and needs about 340 GB of node memory at the measured peaks, which the node does not have). `PHY_RUN_PODS`:
+- `PHY_POD_CAP`: integer 0 to 6, default 6 (one run of four pods plus room for review pods; 6 is the scale set's own
+  maximum, sized by the node's memory in "The runner side"). `PHY_RUN_PODS`:
   integer 1 to 8, default 4 (the measured shape). Unset means the default. Anything else uses the default and prints one
   warning line in the route job's log.
 - `PHY_POD_CAP=0` sends every pull-request and `auto` run to hosted runners: this is the one-step rollback. It needs
@@ -136,8 +137,9 @@ Each pool shard's database is a Docker service container with two explicit limit
 capped at 10 GB (`--tmpfs /var/lib/postgresql/data:size=10g`) and its memory is limited to 13 GB
 (`--memory 13g --memory-swap 13g`, no swap). The tmpfs cap is below the memory limit on purpose, so a full tmpfs
 ends as an out-of-space error from the database (the tests fail) before the memory limit can be reached by data. A `Report the pool shard's memory use` step prints, for every pool shard, the
-job's cgroup limit and peak, the database container's cgroup peak and limit, the tmpfs's used size and its sampled
-peak, and the node's available memory.
+job's cgroup limit and peak, the database container's cgroup peak and limit (the peak includes the tmpfs), the
+tmpfs's used size at the end, and the node's available memory. The 5-second tmpfs sampler used for the table below
+was removed once the pod's requests covered the database (see "The runner side").
 
 Measured on this branch's head, four shards of a 4-way split at `-n 12` (one run, pool shards 2, 3 and 4 of 4):
 
@@ -158,6 +160,11 @@ Measured on this branch's head, four shards of a 4-way split at `-n 12` (one run
   (`memory.max` was `max`), so its tmpfs and memory were **not** bound by the pod's 16 GiB and counted against the node.
   The job's own processes are bound by the pod quota; its peak includes page cache. With `--memory 13g` the database
   container is bounded by its own limit, still separate from the pod's 16 GiB (the two add up on the node).
+- Until the runner-side change in "The runner side", the database container was not part of the pod at all: the
+  pod's Docker daemon shared the node's cgroup namespace and created its containers under the node's root cgroup, so
+  Kubernetes did not see their memory (it reported the Docker container at 0 while the database used about 1 GiB).
+  Now the database container is a child of the pod's Docker container and counts against that container's 15 GiB
+  limit and the pod's resource requests.
 - Measured on the pool with the limits in place (a probe run on this branch, since removed): the container's
   `memory.max` read 13958643712 bytes (13 GiB) and `memory.current` 63 MB when empty. **The tmpfs is counted inside
   that container's memory**: with the tmpfs filled to its cap (writing 11 GB stopped with out-of-space at 10 GiB,
@@ -173,8 +180,9 @@ Measured on this branch's head, four shards of a 4-way split at `-n 12` (one run
   up to 12 GB for the job, so about 21 GB; 10 pods at once would be about 210 GB against a node reporting about
   188 GB total. The job figure includes reclaimable cache, so the real figure is lower: the node's available memory
   read at the end of these runs, with 4 pods running, was 104 to 144 GB. Two runs of four pods (8 pods) were
-  measured earlier with at least 54 GB available at the lowest point. Ten pods at once was **not** measured, so the
-  default `PHY_POD_CAP` is 8, the size that was.
+  measured earlier with at least 54 GB available at the lowest point. Ten pods at once was **not** measured. The
+  pod's requests now state this cost (see "The runner side"), and the node fits 6 such pods next to its other
+  workloads, so the scale set's maximum and the default `PHY_POD_CAP` are 6.
 - `review-tests` pods are counted in `PHY_POD_CAP` (they are `phy-looper` jobs), but a dispatch of that workflow is
   never refused, so they can add pods on top of the cap. Measured on one run (185 tests from four files, 29 s): the job
   cgroup peak was 4.6 GB and the database container's peak 1.5 GB (its database is on the disk, not a tmpfs, and it
@@ -187,6 +195,27 @@ Measured on this branch's head, four shards of a 4-way split at `-n 12` (one run
   stated. The two limits exist to make our own job fail first and clearly. What is verified is
   the failure of a full tmpfs: the database returns out-of-space errors, tests fail, and the job ends with failures
   instead of hanging.
+
+## The runner side
+
+The scale set's own configuration lives with the cluster, not in this repository. What it provides, as of
+foolzzz/looper#2139:
+
+- **Runner image.** The stock `actions-runner` image plus `postgresql-client-16`, `make`, `LANG=C.UTF-8`, and
+  Python 3.11 and Node 24 in `/opt/hostedtoolcache` (`AGENT_TOOLSDIRECTORY`), where `actions/setup-python` and
+  `actions/setup-node` find them without a download. It is built by hand outside the pool and pulled from a registry
+  in the pool's cluster; the pool never builds its own image, so a broken image cannot stop the pool from being fixed.
+  A workflow that needs another Python or Node version still downloads it.
+- **Docker in the pod.** The pod's Docker daemon runs in its own cgroup namespace, so service containers count against
+  the Docker container's limit (15 GiB, request 14 GiB: the database's 13 GiB cap plus the daemon). Its image store is
+  a separate volume of at most 40 GiB on the node's disk.
+- **Image cache.** The Docker daemon pulls Docker Hub images through a pull-through cache in the cluster, which fetches
+  from Google's Docker Hub mirror on a miss. Only Docker Hub names go through it: `postgres:16` does,
+  `mirror.gcr.io/library/postgres:16` does not. `POOL_POSTGRES_IMAGE` overrides the pool's database image, for
+  example to that mirror name if the cache is down.
+- **Size.** A pod requests 22 GiB (8 GiB for the job, 14 GiB for Docker). The node has about 188 GiB allocatable and
+  its other workloads request about 35 GiB, so it fits 6 pods with some headroom: the scale set's maximum is 6, and
+  `PHY_POD_CAP` defaults to it. More pods need more memory on the node.
 
 ## Who can run code on the pool
 
@@ -217,9 +246,9 @@ not stop a fork pull request that brings its own workflow. Approvers should look
   `_work/_tool`, and the Linux build it installs only finds `libpython` without `LD_LIBRARY_PATH` when it sits under
   `/opt/hostedtoolcache`, where the hosted images keep it. Anything started with a clean environment (the keepers,
   the MCP server, stand-in CLIs) then exits 127 with `error while loading shared libraries: libpython3.11.so.1.0`,
-  and the tests that wait for those processes time out. The workflow therefore sets
-  `AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache` for the shard job (the value hosted images already use), creates and
-  chowns that directory on the pool, and runs `env -u LD_LIBRARY_PATH python -c ...` right after setup-python so a
+  and the tests that wait for those processes time out. The pool's runner image therefore keeps Python 3.11 under
+  `/opt/hostedtoolcache` and sets `AGENT_TOOLSDIRECTORY` to it; the workflow sets the same value for the job (the
+  value hosted images already use) and runs `env -u LD_LIBRARY_PATH python -c ...` right after setup-python so a
   regression fails in seconds instead of as a shard timeout.
 - **pytest worker count.** Pods report the whole node's CPU count; the real limit is the cgroup `cpu.max`.
   `phy_route.py workers` derives `-n` from it. Hosted runners keep `-n auto`.
@@ -231,8 +260,8 @@ not stop a fork pull request that brings its own workflow. Approvers should look
   1024 included) are written into a script in `/docker-entrypoint-initdb.d/` of the container; the entrypoint runs
   it when it initializes the new cluster. The step then waits over TCP for the final server (during initialization
   only a temporary server answers, on the socket) and fails unless `max_locks_per_transaction` is 1024.
-- **Locale and `make`.** The pool image sets no `LANG` and has no `make`. A test that compares the child process
-  environment sees a locale variable the interpreter adds, and two eval tests call `make`. Pool shards export
-  `LANG=C.UTF-8` and install `make`; hosted shards are unchanged.
-- **Not preinstalled.** Python 3.11 and `postgresql-client-16` are installed by every job (about 40 s more tool time
-  than hosted).
+- **Locale and `make`.** The stock runner image sets no `LANG` and has no `make`: a test that compares the child
+  process environment sees a locale variable the interpreter adds, and two eval tests call `make`. The pool's runner
+  image sets `LANG=C.UTF-8` and has `make`; hosted shards are unchanged.
+- **Preinstalled.** The pool's runner image has Python 3.11, Node 24 and `postgresql-client-16`, so pool jobs install
+  none of them; hosted jobs still install the PostgreSQL client.
