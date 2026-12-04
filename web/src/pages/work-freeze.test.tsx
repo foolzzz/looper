@@ -51,7 +51,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function rendered(Component: ComponentType, hash: string) {
+async function rendered(Component: ComponentType, hash: string, { stripGlobalCollapse = false } = {}) {
   identity.next = 0;
   localStorage.clear();
   sessionStorage.clear();
@@ -66,7 +66,14 @@ async function rendered(Component: ComponentType, hash: string) {
     }
     expect(host.querySelector("aside[aria-label=Navigation]")).not.toBeNull();
     expect(host.querySelector("main")).not.toBeNull();
-    return { html: host.innerHTML, hash: window.location.hash };
+    const hasCollapse = host.querySelector("[data-sidebar-collapse]") !== null;
+    if (stripGlobalCollapse) {
+      // Global wide-screen sidebar collapse ships on every page regardless of the Work switch.
+      host.querySelector("[data-sidebar-collapse]")?.remove();
+      const aside = host.querySelector("aside[aria-label=Navigation]");
+      if (aside) aside.className = aside.className.replace("transition-[transform,visibility,width]", "transition-[transform,visibility]");
+    }
+    return { html: host.innerHTML, hash: window.location.hash, hasCollapse };
   } finally {
     await act(async () => { root.unmount(); });
     host.remove();
@@ -76,14 +83,17 @@ async function rendered(Component: ComponentType, hash: string) {
 describe.each<Switch>(["off", "404", "unknown"])("Work default-off full-page freeze (%s)", (value) => {
   it.each(routes)("preserves the main sidebar and real page at %s", async (hash) => {
     mode = value;
-    const baseline = await rendered(MainApp, hash);
-    const current = await rendered(App, hash);
-    expect(current).toEqual(baseline);
+    const baseline = await rendered(MainApp, hash, { stripGlobalCollapse: true });
+    const current = await rendered(App, hash, { stripGlobalCollapse: true });
+    expect(current.hasCollapse).toBe(true);
+    expect({ html: current.html, hash: current.hash }).toEqual({ html: baseline.html, hash: baseline.hash });
   });
 
   it.each(["#work", "#work/manager", "#work/task/task-example"])("redirects unavailable route %s to the main dashboard", async (hash) => {
     mode = value;
-    const baseline = await rendered(MainApp, "#dashboard");
-    expect(await rendered(App, hash)).toEqual(baseline);
+    const baseline = await rendered(MainApp, "#dashboard", { stripGlobalCollapse: true });
+    const current = await rendered(App, hash, { stripGlobalCollapse: true });
+    expect(current.hasCollapse).toBe(true);
+    expect({ html: current.html, hash: current.hash }).toEqual({ html: baseline.html, hash: baseline.hash });
   });
 });

@@ -1,6 +1,6 @@
 # RFC：热升级 v0（计划内重启不中断运行，只升级改了的组件）
 
-- **状态：** 已批准（2026-10-30）。第 9 节的四个问题都按推荐答案执行；先做 S0，S1 在 S0 上线之后开工。
+- **状态：** 已批准（2026-10-30）。第 9 节的四个问题都按推荐答案执行；先做 S0，S1 在 S0 上线之后开工。维护者 2026-10-31 关于失锁时不脱离托管运行的决定已于 2026-12 修改，见第 9 节末尾和第 7.6 节「启动时」。
 - **需求：** 维护者问：能不能在任务继续跑的情况下重启？把系统拆成几个组件，每次只升级改了的组件。请设计一个热升级方案。
 - **相关：** [Agent SDK 运行器](agent-sdk-runner-v0.zh-CN.md)（运行器协议 0.1、generation、`session/load`）、[定时任务](scheduled-tasks-v0.zh-CN.md)（错过的触发怎么补）、[issue #909](https://github.com/foolzzz/looper/issues/909)（同一个库上跑两个 `looper serve` 不安全）、[开发计划](../../plans/2026-10-13-long-horizon-agent-context.zh-CN.md) 第 1 节第 8 条（合入后部署）和第 5.2 节、`docs/architecture/agent-system.md` 的「How an agent is stopped」和「Message Bus」两节。
 - **核对基线：** `main` `6a3cbb94e`（v2.14.26），本文的代码行号已逐项核对。变更频率仍统计 2026-10-15（改名之后）到 2026-10-30 的 246 个发布 tag（v2.8.0 到 v2.14.25）。本文只读了代码和 git 历史，没有启动服务，也没有读运行中服务的数据库。内存数字来自本机 CPython 3.11 的一次性测量，启动耗时来自一次性库上升级检查的日志。
@@ -34,7 +34,7 @@
 
 ### 1.3 不做
 
-- 不保证控制面崩溃时运行不中断。S1 只管计划内重启，崩溃后的接管放到 S2。
+- 不保证控制面崩溃时运行不中断。S1 管计划内重启，以及两种不是因为确证失锁的退出（无法确认失锁的退出、长时间降级后的自重启，见第 7.6 节）；`kill -9` 等崩溃和确证失锁之后的接管放到 S2。
 - 机器重启、看护进程自己崩溃时，运行照今天的方式中断后重做。
 - Manager、Planner 正在进行的模型回合不跨重启保留。排空会等它们结束，超时就中断后重做，和今天一样。
 - 不把 API/控制台、渠道、调度器拆成单独的进程。它们随控制面一起重启，空窗只有几秒（理由见第 3 节结论 1）。
@@ -223,7 +223,7 @@
 |---|---|---|---|---|
 | **S0** | 组件指纹和升级计划；排空状态和暂停点；`looper service upgrade` / `restart --drain`；不再丢 Telegram 消息 | 约 20% 的发布不用重启；其余发布最多等 20 分钟，排空期限内结束的运行一个不浪费，不再等「没有任务」；重启不会再制造 `gate_failed`；空窗期间的消息不丢 | — | 3 |
 | **S1** | 看护进程（每个运行一个）；Claude Code 的 Worker/Reviewer 运行可以被托管；计划内脱离和接管；agent API 断线重试；令牌持久化；单控制面锁和纪元围栏 | 约 77% 的发布只重启控制面，Claude Code 的运行不中断、不重跑 | S0 | 5 |
-| **S2** | 控制面崩溃后的接管：持久化消费偏移，副作用全部做成幂等 | 控制面崩溃不再杀掉运行 | S1 | 2 |
+| **S2** | 控制面崩溃（`kill -9`、确证失锁）后的接管：持久化消费偏移，副作用全部做成幂等 | 控制面崩溃不再杀掉运行 | S1 | 2 |
 | **S3** | 看护进程持有运行器进程；运行器协议 0.2 支持重新挂接、按序号补发更新、按 `call_id` 去重反向请求；Codex `app-server`、OMP rpc、Grok ACP 逐个变成可托管 | 其余运行时的运行也不中断 | S1 | 3–4 |
 | S4（可选） | 空闲的 Manager/Planner 常驻进程也交给看护进程，跨重启保持温热 | 少一次冷启动 | S1 | 2 |
 
@@ -364,7 +364,7 @@ class DrainStatus: phase: DrainPhase; scope: DrainScope | None; since: datetime 
 - **`KeptRun`（实现 `RunHandle`，`looper/agents/runtimes/channel.py:30-49`）：** `launch()` 写好 `manifest.json`，启动看护进程，调 `initialize`，从 0 开始订阅 stdout 和 stderr，然后交出一个模仿 `asyncio.subprocess.Process` 的对象：`pid` 是子进程的 pid；`stdin` 适配成 `write/drain/close/is_closing`，底下调 `stdin/write`；`stdout/stderr` 是由 `stream/data` 喂数据的 `asyncio.StreamReader`；`wait()` 和 `returncode` 跟着 `child/exited` 走。`runtime.run_channel(process, …)` 和各适配器的 `parse` 都不用改。`end()` 调 `child/end`。`ProcessRun`（`worker.py:341-398`）在开关打开、运行时可托管时换成 `KeptRun`。
 - **把 `_execute` 拆开**（`worker.py:853-1300`）：拆成 `prepare(envelope) → RunContext` 和 `consume(ctx, handle, replay_until=None)`。`RunContext` 里可以序列化的字段就写进 `manifest.json`。
 - **脱离（只在计划内重启时）：** `WorkerPool.stop(detach=True)` 对每个托管的运行：停止往 reader 里喂数据；等到 reader 的缓冲区空了、消费者正停在等下一行上，此时「喂进去的字节数」就等于「已经处理完的字节数」；写 `detach.json`；关闭套接字。运行记录保持 `running`；`finally` 里撤销令牌、标记离线这些动作都跳过（`worker.py:827-835`）。不可托管的运行照今天的方式处理。
-- **启动时：** 在 `end_unfinished_records` 之前扫描 `.local/runs/*/`。看护进程还活着（或者已经 `exited` 但日志还在）、并且有 `detach.json`、纪元等于上一个控制面的纪元的，算作候选；`end_unfinished_records(keep=候选的 record_id)` 不碰它们。没有干净脱离的运行在 S1 里直接结束（S2 再处理）。
+- **启动时：** 在 `end_unfinished_records` 之前扫描 `.local/runs/*/`。看护进程还活着（或者已经 `exited` 但日志还在）、并且有 `detach.json`、纪元等于上一个控制面的纪元的，算作候选；`end_unfinished_records(keep=候选的 record_id)` 不碰它们。没有干净脱离的运行在 S1 里直接结束（S2 再处理）。除了回合排空期间的 SIGTERM，还有两种退出会写 `detach.json`：无法确认失锁的退出（全新连接查到别的持有者、没人持有，或 30 秒内没有回答），以及降级超过 10 分钟、全新连接仍显示本控制面持锁时的自重启（脱离、explorer 脱离、录制代理交接、隔离连接池、释放锁、退出 75）。两种情况在降级期间都已暂停消费运行输出，只脱离干净的句柄（期间没有被吞掉的落库失败），并且带写入守卫：只在看护进程的状态文件仍记着本控制面的纪元时写入，已有 `detach.json` 时不写、从不覆盖。确证失锁（`held=False`、连接断开或出错）仍然不脱离。
 - **接管：** `Planner._resume` 对 `dispatched` 的步骤，先调 `worker_pool.adopt(step.worker_id)`，失败才走 `_dispatch_step(same_attempt=True)`；对 `completed`（在评审中）的步骤，对 `reviewer_id` 做同样的事。`adopt` 的步骤：只有当库里这个步骤仍然引用这个 `worker_id` 时才接管；按清单重建 `WorkerProcess`；在派新运行之前先重新占回这个运行的位子；重新登记输入通道和席位令牌；启动 `consume(ctx, KeptRun.attach(dir), replay_until=consumed)`。
 - **重放：** 把日志的 `[0, consumed)` 送进同一条解析管线，带上 `replaying=True`。这时运行记录器只更新内存里的计数（用量、模型、上下文、压缩、花费上限），不写库；WorkerPool 不写活动、不发提醒、不回引导确认、不执行花费上限的停止；`stdin.log` 用来重建 `_Reminders.uuids`。重放完了再接实时输出：如果这时已经超过花费上限，立刻停；超时按清单里的 `started_at` 重新计算。运行记录器加一个 `ClaudeRunRecorder.resume(record_id)`：不插新行，`_seq` 从库里的最大值接着往下编（`looper/db/schema.sql:1160-1166` 的主键是 `(record_id, seq)`）。
 - **结果只交一次：** 在控制面停着的时候跑完的运行，重放到 result 事件后照常发 `WORK_RESULT`。如果旧控制面已经交过结果，而且 Planner 已经存进库，这个步骤就不会再是 `dispatched`，也就不会被接管，所以不会重复。
@@ -461,4 +461,4 @@ Looper 是本机服务，没有独立的指标系统。可观测性落在三个�
 3. **要不要把「一个数据库只跑一个 `looper serve`」做成启动检查。** 推荐要。这是 B 依赖的前提，而且第二个实例会被明确拒绝，而不是悄悄地不安全。#909 里剩下的两条多实例问题，以「拒绝第二个实例」为由关闭；方案 C 不做。
 4. **部署顺序和安装布局。** 推荐：S0 起部署脚本先从 git 树或 wheel 算出计划；需要重启时，排空完成或到期后先停止旧控制面，S1 还要完成托管运行的脱离，确认旧进程退出后才 `git merge --ff-only` 或 `pip install`，最后启动新控制面。S1 继续就地安装，并约束看护进程只用启动时导入的代码。按版本分开的不可变安装目录（`releases/<version>` 加一个 `current` 链接）先记成待办，等到看护进程跨好几个版本长期存活成为常态再做。
 
-维护者于 2026-10-31 确认本阶段的五项决定：只有在回合排空期间收到 SIGTERM 才脱离托管运行；`CONTROL_PLANE` 升级对不能托管的运行等待到 `--drain-timeout`；失去控制面锁时，控制面结束自己直接启动的 agent 进程，保留托管运行；单控制面锁在 keeper 开关默认开启的同一次变更中改为无条件启用；维护者的服务经过约一周、至少 20 次 `CONTROL_PLANE` 部署且未出现 P1（接管数少于保留数）后，再翻转默认值。
+维护者于 2026-10-31 确认本阶段的五项决定：只有在回合排空期间收到 SIGTERM 才脱离托管运行；`CONTROL_PLANE` 升级对不能托管的运行等待到 `--drain-timeout`；失去控制面锁时，控制面结束自己直接启动的 agent 进程，保留托管运行（2026-12 修改：无法确认失锁的退出先用本控制面的纪元脱离干净的托管运行，确证失锁仍不脱离。原先不脱离，是因为失锁时数据库先被隔离、落库失败被吞掉，脱离偏移会超前于已落库的事件；现在降级期间暂停消费运行输出，`clean` 标记让有过落库失败的运行拒绝脱离，脱离偏移要么准确，要么不脱离）；单控制面锁在 keeper 开关默认开启的同一次变更中改为无条件启用；维护者的服务经过约一周、至少 20 次 `CONTROL_PLANE` 部署且未出现 P1（接管数少于保留数）后，再翻转默认值。
