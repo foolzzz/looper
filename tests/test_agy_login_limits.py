@@ -176,6 +176,64 @@ def test_a_probe_in_flight_when_a_run_reports_a_sign_out_does_not_publish_its_ol
     assert agy_login._probed == {}  # but the cache does not keep it: the next launch asks again
 
 
+def test_a_launch_after_a_mark_never_takes_the_answer_of_a_probe_that_started_before_it(monkeypatch):
+    """Review S1: probe A is in flight, a run reports a sign-out, then a launch begins: it must get its own probe."""
+    started = [threading.Event(), threading.Event()]
+    release_first = threading.Event()
+    calls = []
+
+    def fake_probe(_executable):
+        index = len(calls)
+        calls.append(index)
+        started[index].set()
+        if index == 0:
+            release_first.wait(10)
+            return agy_login.LoginStatus(agy_login.LoginState.LOGGED_IN, "signed in")  # the pre-mark answer
+        return agy_login.LoginStatus(agy_login.LoginState.NOT_LOGGED_IN, agy_login.SIGNED_OUT_NOTICE)
+
+    monkeypatch.setattr(agy_login, "probe_login", fake_probe)
+    answers = {}
+    first = threading.Thread(target=lambda: answers.setdefault("first", agy_login.cached_probe("/x/agy")))
+    first.start()
+    assert started[0].wait(5)
+    agy_login.note_run_signed_out()
+    later = threading.Thread(target=lambda: answers.setdefault("later", agy_login.cached_probe("/x/agy")))
+    later.start()
+    later.join(3)  # with its own probe it answers while the first is still blocked
+    release_first.set()
+    first.join(10)
+    later.join(10)
+    assert answers["later"].state is agy_login.LoginState.NOT_LOGGED_IN
+    assert answers["first"].state is agy_login.LoginState.LOGGED_IN  # its caller still gets what it asked
+    assert len(calls) == 2
+    assert agy_login._probed["/x/agy"][1].state is agy_login.LoginState.NOT_LOGGED_IN  # the stale one never published
+
+
+def test_a_mark_between_a_probes_generation_compare_and_its_publish_is_not_lost(monkeypatch):
+    """Review S2: a mark landing after the compare and before the cache write must survive the publish."""
+
+    class MarkingDict(dict):
+        armed = True
+
+        def __setitem__(self, key, value):  # the cache write: the point after the compare
+            if self.armed:
+                self.armed = False
+                marker = threading.Thread(target=agy_login.note_run_signed_out)
+                marker.start()
+                marker.join(1)  # unlocked it finishes right here; under the lock it waits for the publish
+                self.marker = marker
+            super().__setitem__(key, value)
+
+    marking = MarkingDict()
+    monkeypatch.setattr(agy_login, "_probed", marking)
+    monkeypatch.setattr(agy_login, "probe_login",
+                        lambda _e: agy_login.LoginStatus(agy_login.LoginState.LOGGED_IN, "signed in"))
+    agy_login.cached_probe("/x/agy")
+    marking.marker.join(10)
+    assert agy_login._reported is not None, "the newer suspicion was cleared by the older probe's publish"
+    assert agy_login._probed == {}, "the older answer stayed in the cache after the newer mark"
+
+
 def test_an_unrelated_error_that_mentions_credentials_or_authorization_is_not_a_sign_out(tmp_path):
     for scenario in ("mcp_authorization_error",):
         _, events, _ = _run(tmp_path, scenario, scenario)

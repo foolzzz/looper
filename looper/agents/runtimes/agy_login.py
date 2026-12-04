@@ -6,7 +6,8 @@ signed in it exits 0) with the executable the Agent Profile names, as an absolut
 (another tool's wrapper of the same name can sit first there). The answer is cached for ``_PROBE_TTL_SEC``, like
 ``cursor_login``. A run whose ACP session fails with an authentication error reports it here too
 (``note_run_signed_out``): the notice shows at once, the cache is dropped and the next launch probes again, so the probe
-decides (the report alone never refuses a launch). The probe never runs under a lock the event loop takes.
+decides (the report alone never refuses a launch). The probe never runs under a lock the event loop takes; one probe is shared per executable, and a launch that began
+after a run's failure report never takes the answer of a probe that started before it.
 
 Three outcomes, each its own state: signed in, signed out (``SIGNED_OUT_NOTICE``: the operator signs in again in a
 terminal) and not known (the probe timed out, did not run or answered something else): a timeout is never reported
@@ -84,7 +85,9 @@ _reported: float | None = None
 class _Flight:
     """One probe in progress for an executable; later callers wait for its answer instead of starting another."""
 
-    def __init__(self) -> None:
+    def __init__(self, generation: int) -> None:
+        # The generation current when the probe started: a launch that began after a later mark never joins it.
+        self.generation = generation
         self.done = threading.Event()
         self.status = LoginStatus(LoginState.UNKNOWN, "the login check did not finish")
 
@@ -93,16 +96,18 @@ def cached_probe(executable: str) -> LoginStatus:
     """The current answer for ``executable``: a fresh-enough cached probe, else one probe shared by every caller (runs
     in a worker thread). The subprocess runs outside ``_lock``, so ``note_run_*`` on the event loop never wait for it. A
     run's authentication failure drops the cache, so the next call asks agy again and the probe decides."""
-    global _generation, _reported
+    global _reported
     with _lock:
         found = _probed.get(executable)
         if found is not None and time.monotonic() - found[0] <= _PROBE_TTL_SEC:
             return found[1]
         flight = _inflight.get(executable)
+        if flight is not None and flight.generation != _generation:
+            flight = None  # started before the latest mark: its answer is stale for this launch, probe again
         leader = flight is None
         if leader:
-            flight = _inflight[executable] = _Flight()
-        generation = _generation
+            flight = _inflight[executable] = _Flight(_generation)
+        generation = flight.generation
     assert flight is not None
     if not leader:
         flight.done.wait(PROBE_TIMEOUT_SEC + 5.0)
@@ -116,7 +121,8 @@ def cached_probe(executable: str) -> LoginStatus:
                 _probed[executable] = (time.monotonic(), status)
                 _reported = None
             flight.status = status
-            _inflight.pop(executable, None)
+            if _inflight.get(executable) is flight:  # a newer probe may have taken the slot: leave it
+                del _inflight[executable]
         flight.done.set()
     return status
 
@@ -133,28 +139,32 @@ def cached_status(executable: str) -> LoginStatus | None:
 def note_run_signed_out() -> None:
     """A run's ACP session failed with an authentication error: the login is suspect. The notice shows at once, and the
     next launch asks agy again whatever the cache holds (it does not refuse on the run's word: the operator may
-    have signed in again). Called on the event loop: it takes no lock and starts no probe."""
+    have signed in again). Called on the event loop: it starts no probe and takes ``_lock`` only for the instant of the
+    update (no one holds it across a probe), which makes a probe's compare-and-publish atomic against it."""
     global _generation, _reported
-    _generation += 1
-    _reported = time.monotonic()
-    _probed.clear()
+    with _lock:
+        _generation += 1
+        _reported = time.monotonic()
+        _probed.clear()
 
 
 def note_run_succeeded() -> None:
     """A run got an answer, so the login works: the suspicion ends and a cached "not signed in" answer is dropped (a
-    signed-in answer stays, so successful runs do not multiply probes). Lock-free, like ``note_run_signed_out``."""
+    signed-in answer stays, so successful runs do not multiply probes). Locks like ``note_run_signed_out``."""
     global _reported
-    _reported = None
-    for key, (_, status) in list(_probed.items()):
-        if status.state is not LoginState.LOGGED_IN:
-            _probed.pop(key, None)
+    with _lock:
+        _reported = None
+        for key, (_, status) in list(_probed.items()):
+            if status.state is not LoginState.LOGGED_IN:
+                _probed.pop(key, None)
 
 
 def forget_probe() -> None:
     global _generation, _reported
-    _generation += 1
-    _reported = None
-    _probed.clear()
+    with _lock:
+        _generation += 1
+        _reported = None
+        _probed.clear()
 
 
 def problem_text(status: LoginStatus) -> str | None:
