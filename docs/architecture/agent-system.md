@@ -10652,7 +10652,8 @@ An exit on an unconfirmed lock (another backend, nobody, or no answer; never
 proof of loss) first detaches the clean kept runs with this server's epoch,
 before it fences the rest: output was paused for the whole degraded state, so a
 clean handle's consumed offset is exact (a handle with a dropped write is not
-clean and is not detached). A kept stream knows where its consumer waits at the
+clean and is not detached; a consumer held at a write that was under way when
+the state began is not idle, so its detach is busy). A kept stream knows where its consumer waits at the
 paused gate and how many bytes it read and has not handed on, so the record
 names exactly what was processed. These detaches are guarded: a record is
 written only while the keeper's state file still names this server's epoch as
