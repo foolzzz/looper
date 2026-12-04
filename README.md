@@ -483,6 +483,7 @@ never shows the value.
 | `server.host` | No | Address to bind (default `127.0.0.1`) |
 | `server.port` | No | Port (default 8767) |
 | `server.public_url` | No | The dashboard's address as people open it (for example `https://looper.example.com`), for the links that task-end notices and schedule messages send to Telegram and Lark; unset, the server's own `http://<host>:<port>`. An invalid value stops `looper serve` from starting |
+| `server.allowed_hosts` | No | File only. Host names, besides IP addresses, `localhost` and the `public_url` host, that may reach a server listening on a non-loopback address (for example `["mac.local"]`); any other Host name is answered with 403 |
 | `server.log_level` | No | `debug`, `info`, `warning` or `error` (default `info`) |
 | `server.loop_stack_seconds` | No | Seconds an event-loop block lasts before the server logs the loop thread's stack (default `1.0`, up to `5.0`; file only). Must not be below `server.loop_count_seconds` |
 | `server.loop_count_seconds` | No | Seconds from which an event-loop block is counted, without a stack, in one `loop blocks` summary line per minute that has any (count, longest block, top innermost frames; default `0.25`, from `0.1`; file only) |
