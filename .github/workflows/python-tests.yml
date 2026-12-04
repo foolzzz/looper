@@ -131,7 +131,7 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-          ${{ matrix.runner == 'phy-looper' && '--tmpfs /var/lib/postgresql/data:size=10g --memory 13g --memory-swap 13g' || '' }}
+          ${{ matrix.runner == 'phy-looper' && (matrix.shard == 4 && '--memory 13g --memory-swap 13g' || '--tmpfs /var/lib/postgresql/data:size=10g --memory 13g --memory-swap 13g') || '' }}
     env:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       LOOPER_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.total }}
@@ -154,8 +154,10 @@ jobs:
         env:
           PG_ID: ${{ job.services.postgres.id }}
           RUNNER_LABEL: ${{ matrix.runner }}
+          # Shard 4 of the pool keeps its database on the node's disk: its data outgrew the 10 GB tmpfs.
+          POOL_DISK_SHARD: ${{ matrix.runner == 'phy-looper' && matrix.shard == 4 }}
         run: |
-          if [ "$RUNNER_LABEL" = phy-looper ]; then
+          if [ "$RUNNER_LABEL" = phy-looper ] && [ "$POOL_DISK_SHARD" != true ]; then
             # Pool only. The database's data directory is a tmpfs (see the service options): the pool's shared disk was
             # the bottleneck when several pods wrote to it. A restart empties a tmpfs, so the settings go into an init
             # script that lives in the container's own filesystem and appends them to postgresql.conf whenever the
@@ -170,6 +172,12 @@ jobs:
           else
             # Concurrent schema creation/drop locks every table and index until commit.
             docker exec "$PG_ID" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_locks_per_transaction = 1024"
+            if [ "$RUNNER_LABEL" = phy-looper ]; then
+              # The data directory survives the restart, so the pool settings are set in the running cluster.
+              for setting in "fsync = off" "synchronous_commit = off" "full_page_writes = off" "max_wal_size = '1GB'" "shared_buffers = '512MB'" "max_connections = 400"; do
+                docker exec "$PG_ID" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ${setting/ = / TO }"
+              done
+            fi
           fi
           docker restart "$PG_ID"
           # Wait on TCP: while a new cluster is initialized only a temporary server answers, and only on the socket.
@@ -323,7 +331,7 @@ jobs:
           read_cg() { cat "/sys/fs/cgroup/$1" 2>/dev/null || echo n/a; }
           echo "job cgroup: memory.max=$(read_cg memory.max) memory.peak=$(read_cg memory.peak) oom_kill=$(grep -h '^oom_kill ' /sys/fs/cgroup/memory.events 2>/dev/null | cut -d' ' -f2)"
           docker exec "$PG_ID" sh -c 'echo "database container cgroup: memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a) memory.peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) oom_kill=$(grep -h "^oom_kill " /sys/fs/cgroup/memory.events 2>/dev/null | cut -d" " -f2)"' || true
-          docker exec "$PG_ID" df -m /var/lib/postgresql/data | awk 'NR==2{print "database tmpfs: size_mb=" $2 " used_mb=" $3}' || true
+          docker exec "$PG_ID" du -sm /var/lib/postgresql/data | awk '{print "database data dir at the end: " $1 " MB"}' || true
           echo "docker memory limit of the database container: $(docker inspect -f '{{.HostConfig.Memory}}' "$PG_ID") bytes (0 = none)"
           grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
 

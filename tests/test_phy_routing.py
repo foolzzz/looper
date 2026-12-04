@@ -413,23 +413,34 @@ def test_every_shard_pulls_postgres_16_and_only_the_pool_honours_the_image_varia
     assert image == "${{ matrix.runner == 'phy-looper' && vars.POOL_POSTGRES_IMAGE || 'postgres:16' }}"
 
 
+def step_env(job: dict, name: str) -> dict:
+    return next(step for step in job["steps"] if step.get("name") == name)["env"]
+
+
 def test_only_pool_shards_put_the_database_on_tmpfs_with_its_settings_in_an_init_script() -> None:
     job = _workflow()["jobs"]["agent-system"]
     options = job["services"]["postgres"]["options"]
     cap = "--tmpfs /var/lib/postgresql/data:size=10g --memory 13g --memory-swap 13g"
+    disk_cap = "--memory 13g --memory-swap 13g"
     # The tmpfs option and the memory limit are one matrix expression: only a pool shard gets them. The tmpfs is
     # smaller than the memory limit, so a full tmpfs ends as ENOSPC in the database, never as a kernel OOM kill.
-    assert f"${{{{ matrix.runner == 'phy-looper' && '{cap}' || '' }}}}" in options
-    assert options.count("tmpfs") == 1 and options.count("--memory ") == 1
+    # Pool shard 4 keeps the memory limit but its data directory is on disk: its data outgrew the tmpfs.
+    assert f"${{{{ matrix.runner == 'phy-looper' && (matrix.shard == 4 && '{disk_cap}' || '{cap}') || '' }}}}" in options
+    assert options.count("tmpfs") == 1 and options.count("--memory ") == 2  # one tmpfs; the limit in both branches
     assert int(re.search(r"size=(\d+)g", cap).group(1)) < int(re.search(r"--memory (\d+)g", cap).group(1))
     script = next(step for step in job["steps"] if step.get("name") == "Increase PostgreSQL lock capacity")["run"]
-    guard = script.index('if [ "$RUNNER_LABEL" = phy-looper ]; then')
+    guard = script.index('if [ "$RUNNER_LABEL" = phy-looper ] && [ "$POOL_DISK_SHARD" != true ]; then')
+    assert step_env(job, "Increase PostgreSQL lock capacity")["POOL_DISK_SHARD"] == "${{ matrix.runner == 'phy-looper' && matrix.shard == 4 }}"
     other = script.index("\nelse\n", guard)
     for setting in ("fsync = off", "synchronous_commit = off", "full_page_writes = off", "max_wal_size = '1GB'", "max_connections = 400"):
-        assert script.count(setting) == 1 and guard < script.index(setting) < other, setting
+        assert script[guard:other].count(setting) == 1 and guard < script.index(setting) < other, setting
     assert guard < script.index('"max_locks_per_transaction = 1024"') < other  # in the init script, not only ALTER SYSTEM
     assert "docker-entrypoint-initdb.d" in script[guard:other] and "ALTER SYSTEM" not in script[guard:other]
-    assert script.count("ALTER SYSTEM") == 1 and other < script.index("ALTER SYSTEM")  # hosted keeps the old way
+    # Hosted keeps the old way; pool shard 4 (data on disk, survives the restart) sets the pool settings with ALTER SYSTEM.
+    assert other < script.index("ALTER SYSTEM SET max_locks_per_transaction = 1024")
+    disk = script[other:script.index("docker restart")]
+    for setting in ("fsync = off", "synchronous_commit = off", "full_page_writes = off", "max_wal_size = '1GB'", "shared_buffers = '512MB'", "max_connections = 400"):
+        assert disk.count(f'"{setting}"') == 1, setting
     # The restart empties the tmpfs, so the wait is over TCP for the final server, then the setting is asserted.
     assert script.index("docker-entrypoint-initdb.d") < script.index("docker restart") < script.index("-h 127.0.0.1")
     assert "SHOW max_locks_per_transaction" in script and '" = 1024' in script
