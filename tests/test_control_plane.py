@@ -575,3 +575,65 @@ def test_degraded_mode_sets_every_checkout_read_only_and_sets_back_after(monkeyp
         conn.add_termination_listener.call_args.args[0](conn)
         assert connection._pooled == {} and connection._conn_read_only == set()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("state_first", ["held", "unconfirmed"])
+@pytest.mark.parametrize("failure", [control.asyncpg.QueryCanceledError("canceling statement due to statement timeout"),
+                                     ValueError("unexpected")])
+def test_an_error_that_is_not_a_positive_read_is_unknown_not_proof(monkeypatch, failure, state_first):
+    """Only a lock read of False, a failed connection and a fresh positive read end the lease: a statement
+    cancelled by the server's timeout or any other error leaves it degraded, whatever the loop lag was."""
+    async def run():
+        _fast(monkeypatch)
+        calls, reasons, checks = [], [], []
+
+        async def query(*args):
+            calls.append(1)
+            if state_first == "unconfirmed" and len(calls) == 1:
+                await asyncio.sleep(6)
+            raise failure
+
+        conn = Mock(fetchval=query, close=AsyncMock(), is_closed=Mock(return_value=False))
+        lease = _lease(conn, reasons, holder_check=_holder_check(["hang", 4242], checks))
+        try:
+            await _until(lambda: len(checks) >= 2)
+            assert lease.state is control.LeaseState.UNCERTAIN and not reasons
+            assert len(calls) > 3  # the lock connection kept being rechecked and kept failing
+        finally:
+            await lease.release()
+    asyncio.run(run())
+
+
+def test_an_error_on_the_lock_connection_then_a_positive_other_holder_read_exits(monkeypatch):
+    async def run():
+        _fast(monkeypatch)
+        reasons, checks = [], []
+        conn = Mock(fetchval=AsyncMock(side_effect=control.asyncpg.QueryCanceledError("statement timeout")),
+                    close=AsyncMock(), is_closed=Mock(return_value=False))
+        lease = _lease(conn, reasons, holder_check=_holder_check(["hang", 9999], checks))
+        try:
+            await _until(lambda: reasons, limit=2.0)
+            assert lease.loss_kind is control.LossKind.UNCONFIRMED
+        finally:
+            await lease.release()
+    asyncio.run(run())
+
+
+def test_a_health_task_that_dies_with_an_error_fails_closed(monkeypatch):
+    async def run():
+        _fast(monkeypatch)
+        reasons = []
+        conn = Mock(fetchval=AsyncMock(return_value=True), close=AsyncMock(), is_closed=Mock(return_value=False))
+        conn.get_server_pid = Mock(return_value=4242)
+        lease = control.ControlPlaneLease(conn, reasons.append)
+        monkeypatch.setattr(lease, "_query_health", AsyncMock(side_effect=TimeoutError))
+        monkeypatch.setattr(lease, "_enter_degraded", Mock(side_effect=RuntimeError("bug")))  # outside the checks
+        lease._health_task = asyncio.create_task(lease._health())
+        lease._health_task.add_done_callback(lease._health_task_ended)
+        try:
+            await _until(lambda: reasons)
+            assert reasons == ["lock health task failed: RuntimeError"]
+        finally:
+            with pytest.raises(RuntimeError, match="bug"):  # release surfaces the task's error
+                await lease.release()
+    asyncio.run(run())

@@ -10754,7 +10754,13 @@ again every 10 minutes, and still does not exit. Meanwhile a second server
 cannot start: the session lock stays with this server's backend until the
 database ends that backend. If the database ends it and another server takes the
 lock, this server is still degraded (no writes, no spawns) and exits at its next
-answered fresh check. A positive reply on the lock connection at any time
+answered fresh check. What counts as proof is an allow-list: a lock read of false, a lock connection
+that is closed or fails at the transport level while the lock is still confirmed,
+and a fresh connection's positive read of another holder or none. Everything else
+on the lock connection (a timeout, a statement cancelled by the server's statement
+timeout, any other error) is unknown and is decided by a fresh-connection read.
+A health task that ends with an error is a defect, not a reading, and fails
+closed. A positive reply on the lock connection at any time
 restores spawns and writes. Degraded for 10 minutes
 (`DEGRADED_RESTART_SECONDS`) while the fresh connection still shows this server
 as the holder, the server restarts the planned way while the lock is still its

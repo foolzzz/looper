@@ -158,6 +158,7 @@ class ControlPlaneLease:
             lease = cls(conn, on_lost, loop_watch=loop_watch, holder_check=lambda: _fresh_holder_pid(dsn))
             conn.add_termination_listener(lambda c: lease._lock_connection_closed())
             lease._health_task = asyncio.create_task(lease._health())
+            lease._health_task.add_done_callback(lease._health_task_ended)
             return lease
         except BaseException:
             await conn.close()
@@ -172,6 +173,13 @@ class ControlPlaneLease:
                     return True
                 async with asyncio.timeout(timeout):
                     return await self._conn.fetchval(_HEALTH, *LOCK_KEY)
+
+    def _health_task_ended(self, task: asyncio.Task) -> None:
+        """Nothing else watches the lock: a health task that ends with an error while the lease is held or
+        unconfirmed would leave the server writing unwatched, so it fails closed (a defect, not a lock reading)."""
+        if task.cancelled() or task.exception() is None or self.state not in (LeaseState.HELD, LeaseState.UNCERTAIN):
+            return
+        self.lose(f"lock health task failed: {type(task.exception()).__name__}")
 
     def _lock_connection_closed(self) -> None:
         """While held, a closed lock connection is proof of loss. Once the lock is unconfirmed it is not: the client
@@ -232,7 +240,7 @@ class ControlPlaneLease:
     async def _health(self) -> None:
         # While HELD a positive answer confirms the lock whatever the loop lag was: the lock is session-scoped,
         # so a reply of held=True on an open connection is proof, and a stall can only delay its arrival.
-        # While UNCERTAIN (timeouts only, no proof of loss) spawns and database writes are refused; the lease is
+        # While UNCERTAIN (no proof of loss: timeouts and any other error that is not a positive read) spawns and database writes are refused; the lease is
         # given up only on proof of loss, or when, after the extended window, a fresh connection reads that another
         # backend or none holds the lock. A fresh check without an answer keeps it degraded and is retried.
         entered: float | None = None
@@ -282,9 +290,9 @@ class ControlPlaneLease:
                         logger.error("control plane lock connection failed while the lock is unconfirmed (%s); "
                                      "a fresh connection decides", type(exc).__name__)
                 else:
-                    if not isinstance(exc, TimeoutError) and not lag:
-                        self.lose(f"lock health check failed: {type(exc).__name__}")
-                        return
+                    # Not proof: a timeout, a statement cancelled by the server's own timeout, any other error.
+                    # Only the checks above (a lock read of False, a closed or failed connection while held) and a
+                    # fresh connection's positive read of another holder end the lease.
                     now = time.monotonic()
                     if entered is None:
                         entered = now
