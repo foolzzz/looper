@@ -214,3 +214,15 @@ def test_window_held_handoff_preserves_automatic_sessions_and_allows_explicit_sw
         finally:
             cost_manager._defer_rotation.reset(token)
     asyncio.run(check())
+
+
+def test_probe_rerun_fails_once_then_passes() -> None:
+    """Throwaway probe on a throwaway branch: fails the first time it runs in a job, passes on the rerun."""
+    import os
+    import tempfile
+    from pathlib import Path
+
+    flag = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()) / f"looper-rerun-probe-{Path(__file__).stem}"
+    if not flag.exists():
+        flag.write_text("seen")
+        raise AssertionError("probe: the first run fails on purpose")

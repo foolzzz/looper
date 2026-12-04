@@ -299,3 +299,15 @@ def test_codex_commands_and_config_match_the_original_adapter(
     resident_home = tmp_path / "runtime" / ".local" / "codex" / "sessions" / "manager"
     assert session._turn_argv() == ["env", f"CODEX_HOME={resident_home}", *_EXEC, "-"]
     assert (resident_home / "config.toml").read_text() == (fork / "config.toml").read_text() == config
+
+
+def test_probe_rerun_fails_once_then_passes() -> None:
+    """Throwaway probe on a throwaway branch: fails the first time it runs in a job, passes on the rerun."""
+    import os
+    import tempfile
+    from pathlib import Path
+
+    flag = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()) / f"looper-rerun-probe-{Path(__file__).stem}"
+    if not flag.exists():
+        flag.write_text("seen")
+        raise AssertionError("probe: the first run fails on purpose")

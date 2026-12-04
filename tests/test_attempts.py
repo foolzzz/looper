@@ -53,3 +53,15 @@ def test_observation_failures_are_logged_and_do_not_escape(name, args, caplog):
     result = asyncio.run(getattr(attempts, name)(*args, pool=BrokenPool()))
     assert result is None
     assert "observation unavailable" in caplog.text
+
+
+def test_probe_rerun_fails_once_then_passes() -> None:
+    """Throwaway probe on a throwaway branch: fails the first time it runs in a job, passes on the rerun."""
+    import os
+    import tempfile
+    from pathlib import Path
+
+    flag = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()) / f"looper-rerun-probe-{Path(__file__).stem}"
+    if not flag.exists():
+        flag.write_text("seen")
+        raise AssertionError("probe: the first run fails on purpose")
