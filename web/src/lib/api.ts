@@ -2690,7 +2690,7 @@ export interface TaskDetail extends TaskInfo {
   } | null;
   error: string | null;
   /** "task_budget": the task failed at its project's task spend cap and can continue with a higher one. */
-  fail_kind: "task_budget" | "quota_exhausted" | "environment" | null;
+  fail_kind: "task_budget" | "quota_exhausted" | "environment" | "planner_request_cap" | null;
   /** Present only with active failure handling or retained failure history. */
   holds?: import("./api-task-failures").FailureHold[];
   /** Present while a model API connection failure pauses this task or waits for an operator. */
