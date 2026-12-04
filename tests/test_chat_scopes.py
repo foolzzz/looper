@@ -126,6 +126,10 @@ BUILTIN_JSON = {
     "chat_only": [{"kind": "chat"}],
     "full": [{"kind": "chat"}, TASK, {"kind": "schedules", "actions": ["read", "manage"]}, {"kind": "shell"}],
     "legacy": [{"kind": "chat"}, TASK, {"kind": "schedules", "actions": ["read", "manage"]}, {"kind": "shell"}],
+    "task_reader": [{"kind": "chat"}, {"kind": "tasks", "projects": "manager", "actions": ["read"],
+                                       "visibility": "chat", "templates_only": False}],
+    "task_entry": [{"kind": "chat"}, {"kind": "tasks", "projects": "manager", "actions": [
+        "read", "create", "instruct", "start", "stop", "restart"], "visibility": "chat", "templates_only": False}],
 }
 
 
@@ -226,9 +230,9 @@ def test_looper_tools(extra, expected):
     assert scopes.looper_tools(_effective(scopes.Chat(), *extra)) == expected
 
 
-@pytest.mark.parametrize("raw", [[CHAT, TASK], [CHAT, {"kind": "schedules", "actions": ["read"]}]])
-def test_looper_tools_rejects_unavailable_task_entry(raw):
-    with pytest.raises(scopes.ScopeUnavailable, match="step 2"):
+def test_looper_tools_rejects_schedule_items_without_shell():
+    raw = [CHAT, {"kind": "schedules", "actions": ["read"]}]
+    with pytest.raises(scopes.ScopeUnavailable, match="schedule"):
         scopes.looper_tools(scopes.effective(scopes.parse_items(raw, scope="set-tasks"), _definition()))
 
 
