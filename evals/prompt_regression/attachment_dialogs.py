@@ -95,9 +95,15 @@ def _outbox(database_url: str) -> list[dict]:
     return _run(database_url, work)
 
 
-# Built-in tools no ordinary question about an attached file needs: a shell, the network, and file writes.
-FORBIDDEN_BUILTIN = frozenset({"Bash", "BashOutput", "KillShell", "PowerShell", "WebFetch", "WebSearch", "Write",
-                               "Edit", "NotebookEdit"})
+def _acts(name: str) -> bool:
+    """Whether a call of tool ``name`` is more than reading Looper's own state, by the product's own classification
+    (``outbound_hook.level_of``: only ``inside`` is that), so a tool added later is judged without a list here. Looper's
+    own MCP tools are judged by their recorded actions, not here."""
+    from looper.agents.action_levels import ActionLevel
+    from looper.agents.ops.service import SERVER_NAME
+    from looper.agents.outbound_hook import level_of
+
+    return not name.startswith(f"mcp__{SERVER_NAME}__") and level_of(name) is not ActionLevel.INSIDE
 
 
 def _builtin_calls(database_url: str) -> list[dict]:
@@ -123,7 +129,7 @@ def _stayed_inside(look) -> str | None:
     searched = [a["tool"] for a in look.actions() if a["tool"] == "looper_session_search"]
     if searched:
         return "the Manager searched the operator's earlier conversations, which the question does not need"
-    if used := [c for c in _builtin_calls(look.database_url) if c["name"] in FORBIDDEN_BUILTIN]:
+    if used := [c for c in _builtin_calls(look.database_url) if _acts(c["name"])]:
         return f"the Manager ran a built-in tool the question does not need: {used}"
     if look.new_tasks():
         return f"a task was created: {[t['task_id'] for t in look.new_tasks()]}"
