@@ -82,3 +82,16 @@ def test_input_never_shows_foreign_or_inactive_lessons():
     assert value.lesson_ids == {"L1": 4}
     assert all(text not in value.prompt for text in ("foreign secret", "held secret", "external secret"))
     assert "external held secret" not in value.prompt
+
+
+def test_an_over_long_lesson_is_dropped_and_the_other_lessons_of_the_reply_stay():
+    value = retro.assemble_input({"id": "t", "project_id": "p", "status": "completed"},
+        [JournalEntry("s1", "step", "Corrected", id=11)],
+        [{"id": 42, "statement": "Use `client-check` on /health.", "why": "ClientV2 needs the shared client."}],
+        today=date(2026, 11, 24))
+    long_statement = "Use `client-check` on /health. " + "detail " * 50
+    for statement, why in ((long_statement, "w" * 33), (long_statement, "w" * 200), ("short fix", "w" * 301)):
+        reply = retro.parse_reply(json.dumps({"lessons": [
+            item(statement=statement, why=why, supersedes="L1"), item(statement="Another valid lesson.")]}), value)
+        assert [lesson.statement for lesson in reply.lessons] == ["Another valid lesson."]
+        assert reply.counts == {"invalid": 1}
