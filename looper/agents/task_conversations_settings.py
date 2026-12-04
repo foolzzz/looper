@@ -13,9 +13,12 @@ MAX_RESIDENT_KEY = "tasks.managers.max_resident"
 MCP_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 MAX_MANAGER_MCP = 20
 DEFAULT_MAX_RESIDENT = 6
+# Work mode ships on: a fresh install with no stored row gets the Work console. An explicit "false" keeps it off,
+# so installations that turned it off are byte-for-byte unchanged.
+DEFAULT_ENABLED = True
 MANAGER_OFF_TEXT = ("the task Manager does not answer: tasks.conversations.manager_answers is off. "
                     "Turn it on with task_conversations.update (manager_answers: true).")
-_enabled = False
+_enabled = DEFAULT_ENABLED
 _manager_answers = False
 _max_resident = DEFAULT_MAX_RESIDENT
 _manager_mcp: tuple[str, ...] = ()
@@ -50,7 +53,8 @@ def set_manager_answers(value: bool) -> None:
 async def load() -> None:
     global _max_resident, _manager_mcp
     stored = await db_settings.get_settings([KEY, MANAGER_ANSWERS_KEY, MAX_RESIDENT_KEY, MANAGER_MCP_KEY])
-    set_enabled(stored.get(KEY) == "true")
+    # No row, or an explicit "true", is on; only the stored string "false" turns work mode off.
+    set_enabled(stored.get(KEY) != "false")
     set_manager_answers(stored.get(MANAGER_ANSWERS_KEY) == "true")
     _max_resident = int(stored.get(MAX_RESIDENT_KEY, DEFAULT_MAX_RESIDENT))
     _checked_max_resident(_max_resident)
@@ -115,7 +119,7 @@ async def update(value: bool | None | object = _UNSET, *, max_resident: int | No
         fields[MANAGER_MCP_KEY] = _checked_manager_mcp(manager_mcp)
     await db_settings.put_settings(fields)
     if value is not _UNSET:
-        set_enabled(False if value is None else value)
+        set_enabled(DEFAULT_ENABLED if value is None else value)
     if manager_answers is not _UNSET:
         set_manager_answers(False if manager_answers is None else manager_answers)
     if manager_mcp is not _UNSET:

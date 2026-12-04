@@ -1,4 +1,4 @@
-"""Work mode is a durable, default-off operator setting."""
+"""Work mode is a durable operator setting, on by default; an explicit false keeps the old off behavior."""
 
 import asyncio
 import json
@@ -17,30 +17,65 @@ from tests.test_operator_auth import TOKEN
 
 @pytest.fixture(autouse=True)
 def reset_settings(monkeypatch):
-    monkeypatch.setattr(settings, "_enabled", False)
+    monkeypatch.setattr(settings, "_enabled", settings.DEFAULT_ENABLED)
     monkeypatch.setattr(settings, "_manager_answers", False)
     monkeypatch.setattr(settings, "_max_resident", 6)
     monkeypatch.setattr(settings, "_manager_mcp", ())
 
 
-def test_switch_default_off(monkeypatch, tmp_path):
+def test_switch_defaults_on_and_honors_explicit_values(monkeypatch, tmp_path):
     async def check(pool):
+        # No stored row: the built-in default is on.
+        assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key=$1", settings.KEY) == 0
         await settings.load()
-        assert settings.enabled() is False
+        assert settings.enabled() is True
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
             status, _, body = await _send(server, "POST /api/v1/task_conversations/get", _bearer(TOKEN), "{}")
-            assert status == 200 and body["result"] == {"enabled": False, "manager_answers": False, "max_resident": 6, "manager_mcp": []}
+            assert status == 200 and body["result"] == {"enabled": True, "manager_answers": False, "max_resident": 6, "manager_mcp": []}
+            # An explicit true stays on and is read back as before.
             assert await settings.update(True) == {"enabled": True, "manager_answers": False, "max_resident": 6, "manager_mcp": []}
             assert await pool.fetchval("SELECT value FROM system_settings WHERE key=$1", settings.KEY) == "true"
             settings.set_enabled(False)
             await settings.load()
             assert settings.enabled() is True
-            assert await settings.update(None) == {"enabled": False, "manager_answers": False, "max_resident": 6, "manager_mcp": []}
+            # An explicit false turns work mode off; load() reads the row rather than the default.
+            assert await settings.update(False) == {"enabled": False, "manager_answers": False, "max_resident": 6, "manager_mcp": []}
+            assert await pool.fetchval("SELECT value FROM system_settings WHERE key=$1", settings.KEY) == "false"
+            settings.set_enabled(True)
+            await settings.load()
+            assert settings.enabled() is False
+            # Null removes the row, so the built-in default (on) applies again.
+            assert await settings.update(None) == {"enabled": True, "manager_answers": False, "max_resident": 6, "manager_mcp": []}
             assert await pool.fetchval("SELECT value FROM system_settings WHERE key=$1", settings.KEY) is None
+            await settings.load()
+            assert settings.enabled() is True
             status, _, body = await _send(server, "POST /api/v1/task_conversations/update", _bearer(TOKEN),
                                           json.dumps({"enabled": "true"}))
             assert status == 400 and body["error"]["code"] == "invalid"
+    run_db(check, monkeypatch)
+
+
+def test_explicit_off_freezes_the_old_surface(monkeypatch, tmp_path):
+    """An install that stored false keeps every off-behavior of the previous version."""
+    from looper.db import projects
+
+    async def check(pool):
+        await pool.execute("INSERT INTO system_settings(key, value) VALUES ($1, 'false')", settings.KEY)
+        await settings.load()
+        assert settings.enabled() is False
+        assert settings.manager_active() is False
+        owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
+        async with _serving(tmp_path) as server:
+            server._client_ops = ClientOps(SimpleNamespace())
+            status, _, body = await _send(server, "POST /api/v1/task_conversations/get", _bearer(TOKEN), "{}")
+            assert status == 200 and body["result"]["enabled"] is False
+            # The draft gate reports the same conflict as the old default-off version.
+            status, _, body = await _send(server, "POST /api/v1/tasks/create_draft", _bearer(TOKEN),
+                                          json.dumps({"project_id": owner["id"]}))
+            assert status == 409 and body["error"]["code"] == "conflict"
+            assert body["error"]["message"] == "work mode is off (tasks.conversations.enabled)"
+            assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
     run_db(check, monkeypatch)
 
 
@@ -52,7 +87,7 @@ def test_invalid_setting_never_writes(monkeypatch, value):
         with pytest.raises(ValueError, match="true, false or null"):
             await settings.update(value)
         write.assert_not_awaited()
-        assert settings.enabled() is False
+        assert settings.enabled() is settings.DEFAULT_ENABLED
     asyncio.run(check())
 
 
@@ -70,7 +105,7 @@ def test_invalid_resident_cap_never_writes(monkeypatch, value):
 
 def test_resident_cap_persists_and_null_restores_default(monkeypatch):
     async def check(pool):
-        assert await settings.update(max_resident=2) == {"enabled": False, "manager_answers": False, "max_resident": 2, "manager_mcp": []}
+        assert await settings.update(max_resident=2) == {"enabled": True, "manager_answers": False, "max_resident": 2, "manager_mcp": []}
         assert await pool.fetchval("SELECT value FROM system_settings WHERE key=$1", settings.MAX_RESIDENT_KEY) == "2"
         settings._max_resident = 6
         await settings.load()
@@ -86,7 +121,7 @@ def test_failed_setting_write_keeps_memory(monkeypatch):
     async def check():
         with pytest.raises(RuntimeError, match="offline"):
             await settings.update(True)
-        assert settings.enabled() is False
+        assert settings.enabled() is settings.DEFAULT_ENABLED
     asyncio.run(check())
 
 
@@ -130,7 +165,7 @@ def test_resident_cap_operation_updates_without_toggling_work_mode(monkeypatch):
         assert await domain.impact(None, op, {"max_resident": None}, api_v1.OPERATOR, {}) == (
             "Set tasks.managers.max_resident to 6?")
         assert await domain.run(None, op, {"max_resident": 20}, api_v1.OPERATOR, {}) == {
-            "enabled": False, "manager_answers": False, "max_resident": 20, "manager_mcp": []}
+            "enabled": True, "manager_answers": False, "max_resident": 20, "manager_mcp": []}
         write.assert_awaited_once_with({settings.MAX_RESIDENT_KEY: "20"})
     asyncio.run(check())
 
@@ -156,9 +191,9 @@ def test_manager_answers_is_its_own_field_of_the_same_operation(monkeypatch):
         text = await domain.impact(None, op, {"manager_answers": True}, api_v1.OPERATOR, {})
         assert text.startswith(f"Set {settings.MANAGER_ANSWERS_KEY} to true?")
         assert await domain.run(None, op, {"manager_answers": True}, api_v1.OPERATOR, {}) == {
-            "enabled": False, "manager_answers": True, "max_resident": 6, "manager_mcp": []}
+            "enabled": True, "manager_answers": True, "max_resident": 6, "manager_mcp": []}
         write.assert_awaited_once_with({settings.MANAGER_ANSWERS_KEY: "true"})
-        assert settings.enabled() is False
+        assert settings.enabled() is settings.DEFAULT_ENABLED
     asyncio.run(check())
 
 
