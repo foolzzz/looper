@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
 WORKFLOW = "python-tests.yml"
-SHARDS = 8
+RESULT_JOB = "Agent system tests"
 SHARD_JOB = re.compile(r"^Agent system tests \(shard (\d+)/(\d+)\)$")
 TEST_STEP = "Run the tests"
 RELEASE_BRANCH = re.compile(r"^codex/release-v(\d+\.\d+\.\d+)")
@@ -113,19 +113,32 @@ def version_only(git: Git, cut: str, head: str, changed: list[str]) -> str | Non
 
 
 def full_green(gh: GitHub, run: dict[str, Any]) -> bool:
-    """True when every shard job ran its tests and succeeded (not skipped as docs-only / verified)."""
+    """True when the run is a complete, green python-tests run: the shard count N is read from the run's own
+    "(shard i/N)" job names (hosted runs split in 8, pool-routed runs in fewer), every index 1..N is present once
+    with one common N, every shard job and its test step succeeded (not skipped as docs-only / verified), and the
+    result job succeeded."""
     if run.get("status") != "completed" or run.get("conclusion") != "success":
         return False
     seen: dict[int, bool] = {}
+    totals: set[int] = set()
+    result_ok = False
     for job in gh.jobs(run["id"]):
-        match = SHARD_JOB.match(job.get("name", ""))
+        name = job.get("name", "")
+        if name == RESULT_JOB:
+            result_ok = job.get("conclusion") == "success"
+            continue
+        match = SHARD_JOB.match(name)
         if not match:
             continue
         shard, total = int(match[1]), int(match[2])
+        totals.add(total)
         steps = {s.get("name"): s.get("conclusion") for s in job.get("steps", [])}
-        ok = total == SHARDS and job.get("conclusion") == "success" and steps.get(TEST_STEP) == "success"
+        ok = job.get("conclusion") == "success" and steps.get(TEST_STEP) == "success"
         seen[shard] = seen.get(shard, True) and ok
-    return sorted(seen) == list(range(1, SHARDS + 1)) and all(seen.values())
+    if len(totals) != 1 or not result_ok:
+        return False
+    (total,) = totals
+    return total >= 1 and sorted(seen) == list(range(1, total + 1)) and all(seen.values())
 
 
 def _repo_of(run_or_side: dict[str, Any], key: str) -> str | None:
@@ -150,6 +163,16 @@ def merged_pull_evidence(git: Git, pull: dict[str, Any], cut: str, repo: str) ->
     return sha
 
 
+def _run_of_pull(git: Git, run: dict[str, Any], pull: dict[str, Any], head: str) -> bool:
+    """The pull_request run belongs to this merged PR, and the base tip it was merged with is already in the PR
+    head (so the run tested the head's own tree, not the head plus commits the head lacks). Unknown -> False."""
+    for entry in run.get("pull_requests") or []:
+        base_sha = (entry.get("base") or {}).get("sha")
+        if entry.get("number") == pull.get("number") and base_sha:
+            return git.is_ancestor(base_sha, head)
+    return False
+
+
 def find_evidence(git: Git, gh: GitHub, cut: str, repo: str = "") -> Verdict:
     cut_tree = git.tree(cut)
     if cut_tree is None:
@@ -168,7 +191,8 @@ def find_evidence(git: Git, gh: GitHub, cut: str, repo: str = "") -> Verdict:
             continue
         for run in gh.runs_on_sha(head):
             if (run.get("head_sha") == head and run.get("event") == "pull_request"
-                    and _repo_of(run, "head_repository") == repo and full_green(gh, run)):
+                    and _repo_of(run, "head_repository") == repo and _run_of_pull(git, run, pull, head)
+                    and full_green(gh, run)):
                 return Verdict(True, f"evidence (b): pull request #{pull.get('number')} head has the cut's tree",
                                cut, run["html_url"], head, cut_tree, head_tree)
     return Verdict(False, "no full green python-tests run on the cut sha or on a merged PR head with the cut's tree",

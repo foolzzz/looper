@@ -35,9 +35,11 @@ so every release carries one, built from its tag. Users upgrade by running
      the pull request's diff against that cut (the merge base with its base
      branch) is only `CHANGELOG.md`,
      `docs/releases/**`, and the version line of `pyproject.toml` and
-     `looper/__init__.py`, the eight test shards skip their test steps and the
-     job summary names the cut and the run it reuses
-     (`scripts/ci_verified_tree.py`). The shards, the pool watchdog and the
+     `looper/__init__.py`, the job summary names the cut and the run it reuses
+     (`scripts/ci_verified_tree.py`; a run counts as complete when every shard
+     its own job names announce, whatever their number, succeeded with its tests
+     run, and a pull request's run only when it belongs to the merged pull
+     request and its base tip is in the pull request head). The test shards, the pool watchdog and the
      shard partition tests are not scheduled in that case, and the required
      check demands that they were skipped. Runs from other repositories never
      count. The release-notes check, the version

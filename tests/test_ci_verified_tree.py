@@ -23,6 +23,7 @@ sys.modules[spec.name] = cvt  # dataclasses resolves annotations through sys.mod
 spec.loader.exec_module(cvt)
 
 PYPROJECT = '[project]\nname = "x"\nversion = "1.0.0"\ndependencies = ["a"]\n\n[tool.other]\nversion = "9.9.9"\n'
+ROOT_SHA = ""
 INIT = '"""doc"""\n\n__all__ = ["__version__"]\n\n__version__ = "1.0.0"\n'
 
 
@@ -55,6 +56,8 @@ def repo(tmp_path: Path, monkeypatch) -> Path:
     commit(root, "base", **{"pyproject.toml": PYPROJECT, "looper@@__init__.py": INIT, "CHANGELOG.md": "# c\n",
                             "looper@@code.py": "x = 1\n"})
     monkeypatch.chdir(root)
+    global ROOT_SHA
+    ROOT_SHA = sh(root, "rev-list", "--max-parents=0", "HEAD")  # an ancestor of every test commit
     return root
 
 
@@ -69,13 +72,18 @@ def release_commit(repo: Path, version: str = "1.0.1", **extra: str) -> str:
     return commit(repo, "release", **files)
 
 
-def green_jobs(skipped_test_step: bool = False, failed: int | None = None, shards: int = 8) -> list[dict]:
+def green_jobs(skipped_test_step: bool = False, failed: int | None = None, shards: int = 8,
+               total: int | None = None, summary: str | None = "success") -> list[dict]:
+    """Shard jobs named like the workflow's matrix: ``shards`` of them, each saying "i/total" (default: shards)."""
+    total = shards if total is None else total
     jobs = [{"name": "Changes", "conclusion": "success", "steps": []}]
     for shard in range(1, shards + 1):
         test_step = "skipped" if skipped_test_step else "success"
-        jobs.append({"name": f"Agent system tests (shard {shard}/8)",
+        jobs.append({"name": f"Agent system tests (shard {shard}/{total})",
                      "conclusion": "failure" if shard == failed else "success",
                      "steps": [{"name": "Run the tests", "conclusion": test_step}]})
+    if summary is not None:
+        jobs.append({"name": "Agent system tests", "conclusion": summary, "steps": []})
     return jobs
 
 
@@ -87,12 +95,15 @@ class FakeGitHub:
         self.next_id = 100
 
     def add_run(self, sha: str, jobs: list[dict] | None = None, *, event: str = "workflow_dispatch",
-                conclusion: str = "success", run_sha: str | None = None, repo_name: str = "o/r") -> int:
+                conclusion: str = "success", run_sha: str | None = None, repo_name: str = "o/r",
+                pull_requests: list[dict] | None = None) -> int:
         self.next_id += 1
         self.runs.setdefault(sha, []).append({
             "id": self.next_id, "html_url": f"https://example.invalid/runs/{self.next_id}", "event": event,
             "conclusion": conclusion, "status": "completed", "head_sha": run_sha or sha,
-            "head_repository": {"full_name": repo_name}})
+            "head_repository": {"full_name": repo_name},
+            "pull_requests": ([{"number": 7, "base": {"sha": ROOT_SHA}}] if pull_requests is None and
+                              event == "pull_request" else pull_requests or [])})
         self.jobs_by_run[self.next_id] = jobs if jobs is not None else green_jobs()
         return self.next_id
 
@@ -197,7 +208,7 @@ def test_cut_without_full_green_evidence_is_not_verified(repo, case):
     elif case == "failed_shard":
         gh.add_run(cut, green_jobs(failed=3), conclusion="failure")
     elif case == "seven_shards":
-        gh.add_run(cut, green_jobs(shards=7))
+        gh.add_run(cut, green_jobs(shards=7, total=8))
     elif case == "other_sha":
         gh.add_run(cut, run_sha="0" * 40)  # the API hands back a run that ran on another commit
     elif case == "failed_run":
@@ -205,6 +216,48 @@ def test_cut_without_full_green_evidence_is_not_verified(repo, case):
     elif case == "pr_event_on_cut":
         gh.add_run(cut, event="pull_request")  # (a) accepts push/dispatch only
     assert not decide(repo, gh, head).verified
+
+
+@pytest.mark.parametrize("shards,total", [(8, 8), (4, 4), (1, 1), (2, 2)])
+def test_expected_shard_count_comes_from_the_run_itself(repo, shards, total):
+    """Hosted runs split in 8, pool-routed runs in per_run (4 by default): both are complete runs."""
+    cut, head = main_with_release(repo)
+    gh = FakeGitHub()
+    gh.add_run(cut, green_jobs(shards=shards, total=total))
+    assert decide(repo, gh, head).verified
+
+
+@pytest.mark.parametrize("jobs", [
+    green_jobs(shards=3, total=4),  # a shard is missing
+    green_jobs(shards=7, total=8),
+    green_jobs(shards=0, total=4),  # no shard job at all
+    green_jobs(failed=2, shards=4),
+    green_jobs(skipped_test_step=True, shards=4),
+    green_jobs(shards=4, total=0),
+    green_jobs(shards=5, total=4),  # an index above the total
+    green_jobs(shards=4, summary=None),  # no result job
+    green_jobs(shards=4, summary="failure"),
+    green_jobs(shards=4, summary="skipped"),
+], ids=["missing_4", "missing_8", "no_shards", "failed", "skipped_step", "total_zero", "index_over_total",
+        "no_summary", "summary_red", "summary_skipped"])
+def test_incomplete_or_inconsistent_shard_sets_are_not_green(repo, jobs):
+    cut, head = main_with_release(repo)
+    gh = FakeGitHub()
+    gh.add_run(cut, jobs)
+    assert not decide(repo, gh, head).verified
+
+
+def test_mixed_shard_totals_in_one_run_are_not_green(repo):
+    cut, head = main_with_release(repo)
+    mixed = green_jobs(shards=4, total=4)
+    mixed[-2]["name"] = "Agent system tests (shard 4/8)"  # same indices 1..4, but one job disagrees on the total
+    gh = FakeGitHub()
+    gh.add_run(cut, mixed)
+    assert not decide(repo, gh, head).verified
+    both = green_jobs(shards=4, total=4)[:-1] + green_jobs(shards=8, total=8)[1:]  # a 4-run and an 8-run mixed
+    gh2 = FakeGitHub()
+    gh2.add_run(cut, both)
+    assert not decide(repo, gh2, head).verified
 
 
 def test_failed_shard_with_run_marked_success_is_still_rejected(repo):
@@ -351,6 +404,21 @@ def _evidence_b(repo, **override):
 ])
 def test_evidence_b_rejects_a_pull_request_that_is_not_merged_into_the_default_branch_as_the_cut(repo, override):
     assert not _evidence_b(repo, **override).verified
+
+
+@pytest.mark.parametrize("case", ["no_pull_field", "other_pull", "base_outside_head", "no_base_sha"])
+def test_evidence_b_run_must_belong_to_the_merged_pull_request_and_its_base_must_be_in_the_head(repo, case):
+    cut, pr_head = merge_pr(repo, main_moves_first=False)
+    head = release_on(repo, cut)
+    sh(repo, "checkout", "-q", "-b", "elsewhere", ROOT_SHA)
+    elsewhere = commit(repo, "a base the PR head does not contain", **{"looper@@else": "e = 1\n"})
+    pulls = {"no_pull_field": [], "other_pull": [{"number": 8, "base": {"sha": ROOT_SHA}}],
+             "base_outside_head": [{"number": 7, "base": {"sha": elsewhere}}],
+             "no_base_sha": [{"number": 7, "base": {}}]}[case]
+    gh = FakeGitHub()
+    gh.pulls[cut] = [pr_entry(cut, pr_head)]
+    gh.add_run(pr_head, event="pull_request", pull_requests=pulls)
+    assert not decide(repo, gh, head).verified
 
 
 def test_evidence_b_rejects_a_fork_pull_request(repo):
