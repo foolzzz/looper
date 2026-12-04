@@ -44,7 +44,7 @@ const FALLBACK_REASONS: Record<string, string> = {
 };
 
 /** Settings → Chat: whether a reply can be stopped (Esc, the Stop button, /stop; experimental, off by default),
- * whether the Manager tells a direct chat or the dashboard chat that its task ended (off by default), with the last
+ * whether the Manager tells a direct chat or the dashboard chat that its task ended (on by default for direct chats and the console; scheduled runs only when set explicitly), with the last
  * 24 hours of task ends by how they were told, and the default Manager's persona (unset until the operator sets it). */
 export function ChatSettingsSection() {
   const id = useId();

@@ -7398,7 +7398,10 @@ recorded code notice is delivered; a schedule run whose message waits in that
 session does the same. This reason is not one of the failing-turn warnings.
 A schedule's run message to an allowlisted direct chat (only a run that
 ended its task, and only when `notify` sends it) is `pending` for the default
-Manager (`skipped` with `withheld_not_operator` when that chat is not the
+Manager only when `dm_only` is stored explicitly
+(`completion_turns_for_schedules()`; `completion_turns_is_default` is false
+then). Under the unset default it is `skipped` with `off`
+(`skipped` with `withheld_not_operator` when that chat is not the
 operator's and session routing is off); to a chat bound to a Manager it is
 `skipped` with `group_chat`. A
 pending event is due 60 seconds after it was recorded (`due_at`): the chat's
