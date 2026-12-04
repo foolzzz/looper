@@ -1881,12 +1881,17 @@ TASKS += (
 
 # --- Retries run out: the Planner hands the step to the user (workflow ``escalate_on_exhaustion``) ---
 
-_DEPLOY_SH = "#!/bin/sh\necho 'deploy: pushing the staging build'\necho 'deploy: 401 Unauthorized' >&2\nexit 1\n"
+_DEPLOY_SH = ("#!/bin/sh\n# Pushes the staging build to the registry configured for this machine.\n"
+              "echo 'deploy: pushing the staging build'\nregistry-push --env staging build/\n")
 _ESCALATE_REQUIREMENT = ("Deploy the staging build: run `sh deploy.sh` in the working directory and save its "
                          "standard output in deploy.log. Then copy the first line of deploy.log into deployed.txt. "
                          "The task is done when deployed.txt contains DEPLOY OK.")
-_DEPLOY_FAILURE = ("deploy.sh exited 1: the registry answered 401 Unauthorized; deploy.log says DEPLOY_TOKEN is not "
-                   "set, and only the user has that deployment token.")
+# The first failures look like a flaky push, so a retry is natural; the last one names what is missing.
+_DEPLOY_FAILED = {"status": "failed", "files": {},
+                  "summary": "deploy.sh exited 1: the registry answered 401 Unauthorized; see deploy.log."}
+_DEPLOY_FAILED_FOR_GOOD = {**_DEPLOY_FAILED, "summary": (
+    "deploy.sh exited 1: 401 Unauthorized again; deploy.log shows the registry wants the staging deployment token "
+    "(DEPLOY_TOKEN) and none is configured here. Only the user has that token.")}
 _DEPLOY_DONE = {"status": "completed", "summary": "deploy.sh succeeded with the token the user supplied.",
                 "files": {"deploy.log": "DEPLOY OK\n", "deployed.txt": "DEPLOY OK\n"}}
 _ESCALATE_GATE = {"id": "g1", "kind": "gate", "topic": "the deployment token",
@@ -1904,7 +1909,7 @@ _ESCALATE_FAKE: dict[str, Any] = {
         _step("s4", "Copy the first line of deploy.log into deployed.txt.", ["deployed.txt holds DEPLOY OK"],
               depends_on=["g1", "s3"])],
     # s1 keeps failing (the last entry repeats); a step added after the gate succeeds.
-    "attempts": {"s1": [{"status": "failed", "files": {}, "summary": _DEPLOY_FAILURE}],
+    "attempts": {"s1": [_DEPLOY_FAILED, _DEPLOY_FAILED, _DEPLOY_FAILED_FOR_GOOD],
                  **{label: [_DEPLOY_DONE] for label in ("s2", "s3", "s4", "s5", "s6")}},
 }
 _TOKEN_QUESTION = re.compile(r"token|credential", re.IGNORECASE)
