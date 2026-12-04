@@ -455,8 +455,14 @@ async def apply_writes(config: Any, files: list[tuple[str, str, str | None]], re
 
 
 async def history(config: Any, path: str, limit: int = 50) -> list[dict[str, Any]]:
-    """The commits that touched ``path``, newest first: ``hash``, ``subject`` and ``change`` (A, M, D, R)."""
-    data = await call(config, "/v1/history", {"path": path, "limit": limit}, "history")
+    """The commits that touched ``path``, newest first: ``hash``, ``subject`` and ``change`` (A, M, D, R); empty for a
+    path that has never been written."""
+    try:
+        data = await call(config, "/v1/history", {"path": path, "limit": limit}, "history")
+    except OpError as exc:
+        if exc.code is ErrorCode.NOT_FOUND:
+            return []  # obs-srv answers 404 for a path no commit has touched: nothing was written there
+        raise
     entries = data.get("entries")
     return [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
 

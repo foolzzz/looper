@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 TOKEN = "synthetic-obs-token"
+REASON_MAX = 200  # obs-srv rejects a longer commit reason with 400
 
 
 def sha(text: str) -> str:
@@ -113,6 +114,8 @@ class FakeObs:
         if route == "/v1/history":
             entries = [{"hash": c["hash"], "subject": c["subject"], "change": "A" if c["before"].get(body["path"]) is None else "M"}
                        for c in reversed(self.commits) if body["path"] in c["files"]]
+            if not entries:  # like obs-srv: a path no commit ever touched has no history to list
+                return 404, {"error": {"code": "not_found", "message": f'no history for "{body["path"]}"'}}
             return 200, {"path": body["path"], "entries": entries[: body.get("limit", 20)]}
         if route == "/v1/history/read":
             for c in self.commits:
@@ -125,6 +128,9 @@ class FakeObs:
         return 404, {"error": {"code": "not_found", "message": route}}
 
     def apply(self, body: dict) -> tuple[int, dict]:
+        reason = body.get("reason") or ""
+        if len(reason) > REASON_MAX or "\n" in reason or "\r" in reason:  # characters, like obs-srv
+            return 400, {"error": {"code": "bad_request", "message": f"reason must be one line of at most {REASON_MAX} characters"}}
         if self.refuse_apply:
             status, code, message = self.refuse_apply
             return status, {"error": {"code": code, "message": message}}

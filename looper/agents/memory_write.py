@@ -333,18 +333,30 @@ def _write(config: vault.VaultConfig, settings: model.MemorySettings, found: Map
     return result.commit
 
 
+REASON_MAX_CHARS = 200  # obs-srv rejects a longer one-line commit reason with 400
 _ORIGIN_MAX_CHARS = 100
+_TITLE_MAX_CHARS = 120
+_ORIGIN_MIN_CHARS = 40  # the origin gives way to the title down to this many characters, then the title is cut
 
 
-def _origin(found: Mapping[str, Any]) -> str:
-    """Where a candidate came from, for the commit reason: its task ids, leads or the Manager's chat."""
+def _origin(found: Mapping[str, Any], limit: int = _ORIGIN_MAX_CHARS) -> str:
+    """Where a candidate came from, for the commit reason: its task ids, leads or the Manager's chat. Over ``limit``
+    characters the first names stay and the rest become "+N more" (a name is never cut in half)."""
     names: list[str] = []
     for source in found["sources"]:
         name = (f"task {source['task_id']}" if source["kind"] == "journal"
                 else f"lead-{source['lead_id']}" if source["kind"] == "lead" else "manager")
         if name not in names:
             names.append(name)
-    return (", ".join(names) or "manager")[:_ORIGIN_MAX_CHARS]
+    names = names or ["manager"]
+    full = ", ".join(names)
+    if len(full) <= limit:
+        return full
+    for keep in range(len(names) - 1, 0, -1):
+        short = f"{', '.join(names[:keep])} +{len(names) - keep} more"
+        if len(short) <= limit:
+            return short
+    return f"{names[0]} +{len(names) - 1} more"[:max(limit, 1)]
 
 
 def reason_marker(row: Mapping[str, Any]) -> str:
@@ -359,11 +371,19 @@ def reason_pattern(row: Mapping[str, Any]) -> re.Pattern[str]:
 
 
 def reason_line(found: Mapping[str, Any]) -> str:
-    """The one-line commit reason obs-srv takes, like the files backend's ``looper: <task> <who>:``: the origin and
-    the writer's role, then the candidate, attempt, revision and content hash that recovery looks for in the
-    history, then the title."""
+    """The one-line commit reason obs-srv takes (at most ``REASON_MAX_CHARS`` characters), like the files backend's
+    ``looper: <task> <who>:``: the origin and the writer's role, then the candidate, attempt, revision and content
+    hash that recovery looks for in the history (never shortened), then the title. When the line is too long the
+    origin is shortened first and then the title is cut with an ellipsis at a character boundary."""
     row = found["candidate"]
-    return f"looper: {_origin(found)} memory: {reason_marker(row)}: {' '.join(str(row['title']).split())[:120]}"
+    marker = reason_marker(row)
+    title = " ".join(str(row["title"]).split())[:_TITLE_MAX_CHARS]
+    fixed = len(f"looper:  memory: {marker}: ")
+    origin = _origin(found, min(_ORIGIN_MAX_CHARS, max(REASON_MAX_CHARS - fixed - len(title), _ORIGIN_MIN_CHARS)))
+    room = REASON_MAX_CHARS - fixed - len(origin)
+    if len(title) > room:
+        title = title[:max(room - 1, 0)].rstrip() + "…" if room > 0 else ""
+    return f"looper: {origin} memory: {marker}: {title}"
 
 
 class Retry(Exception):
