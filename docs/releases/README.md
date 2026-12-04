@@ -27,6 +27,22 @@ so every release carries one, built from its tag. Users upgrade by running
      while IFS= read -r arg; do surfaces+=("$arg"); done < <(scripts/release-surface-args.sh docs/releases/vX.Y.Z.surfaces)
      uv run --extra test python examples/release/release-readiness-doc-smoke.py --release-notes docs/releases/vX.Y.Z.md "${surfaces[@]}"
      ```
+   - **CI on the release pull request.** The branch is named
+     `codex/release-vX.Y.Z` and is created from a `main` commit that already
+     has a green full `python-tests` run (the canary, or the pull request that
+     became that commit). When the pull request's diff against that cut
+     (`git merge-base origin/main HEAD`) is only `CHANGELOG.md`,
+     `docs/releases/**`, and the version line of `pyproject.toml` and
+     `looper/__init__.py`, the eight test shards skip their test steps and the
+     job summary names the cut and the run it reuses
+     (`scripts/ci_verified_tree.py`). The release-notes check, the version
+     consistency check (pyproject, `looper.__version__`, the notes file name
+     and the branch name agree), the wheel smoke, the PostgreSQL 18 bridge
+     upgrade tests and the provenance tests still run. Any other changed
+     file, or a cut without a full green run, runs the full shards as before.
+     A release that is tagged on the merge commit after other pull requests
+     merged is not covered by the reused run; tag the release pull request's
+     head instead (step 2).
 
 2. **Tag.** After the pull request merges, tag the commit this release ships
    and push the tag. When nothing merged into `main` between the scope freeze
