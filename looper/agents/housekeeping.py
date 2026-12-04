@@ -16,7 +16,7 @@ from typing import Any
 
 from ..db import (connection as db_connection, decision_snapshots, idle_checks, manager_events, proactive_deliveries,
                   schedules as db_schedules, llm_requests, channel_outbox, provider_admission)
-from . import admission, attention_acks, chat_attachments, scheduler_settings
+from . import admission, attention_acks, chat_attachments, scheduler_settings, task_containers
 from .command_runs import CommandRuns, Finished, Lost, LOGS_DIR, RUNNER_DIR, RUNS_DIR
 from .llmrec import ROUTES_DIR, RouteFile
 from .llmrec import settings as llmrec_settings
@@ -337,6 +337,8 @@ async def run_once(runtime_root: Path, now: datetime, *, current_runner: Path | 
     with _step(report, "llm route files"):
         report.llm_route_files = await asyncio.to_thread(prune_route_files, runtime_root / ROUTES_DIR, now)
 
+    with _step(report, "task containers"):
+        task_containers.advance()  # queued for the steward: grace periods that ran out take effect
     with _step(report, "chat attachments"):
         report.chat_attachments = await asyncio.to_thread(chat_attachments.prune, runtime_root, now)
 
