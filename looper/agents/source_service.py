@@ -363,10 +363,12 @@ async def _pass(source: Mapping[str, Any], directory: Path, mode: str, trigger: 
         await store.interrupt_stale_runs(conn, source["id"])
         run_id = report.run_id = await store.start_run(conn, source["id"], mode,
                                                        "manual" if days is not None else trigger, now=now)
-    names = await asyncio.to_thread(_load_pass_names, directory)
     import_since = now - timedelta(days=days) if days is not None else None
     failures: list[str] = []
     try:
+        # Inside the try so a cancel landing in this worker call is recorded as interrupted, like the directory
+        # listing below; placing it before start_run would instead leave no run row for a cancelled scheduled pass.
+        names = await asyncio.to_thread(_load_pass_names, directory)
         files = await asyncio.to_thread(_bridge_chat_files, directory)
         if files is None:
             report.error = "the bridge directory has no chats directory"
