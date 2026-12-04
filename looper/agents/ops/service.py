@@ -668,7 +668,9 @@ class ManagerOps:
             _check_answering(turn)  # stopped while escalate read: nothing runs and the user is asked nothing
             if impact is not None:
                 risk = Risk.HIGH
-                if _not_operator(turn) or turn.client_id is not None:  # only the operator can confirm: nothing waits
+                # A scenario Manager's session with an API client refuses outright: nothing waits for a confirmation the
+                # client cannot give. The default Manager's client session keeps its confirmation flow.
+                if _not_operator(turn) or (turn.client_id is not None and self._scope.manager_id != DEFAULT_MANAGER_ID):
                     raise _OperatorOnly(turn)
                 pending = self._ask(tool, arguments, impact, turn, confirmation=call.confirmation,
                                     session_key=resolved_session)
