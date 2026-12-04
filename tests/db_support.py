@@ -19,6 +19,8 @@ from typing import Any
 
 import pytest
 
+from tests.conftest import time_scale
+
 DSN = os.environ.get("LOOPER_TEST_DATABASE_URL")
 # Schema DDL and DROP SCHEMA get this budget of their own. The caller's ``timeout`` stays on the test body, so a
 # migration that stalls under load is not reported as a slow test, and a slow test still fails at its own deadline.
@@ -191,7 +193,7 @@ def run_db(
                     await setup(pool)
                 await test(pool)
 
-            await _bounded(exercise(), timeout, phase="test body")
+            await _bounded(exercise(), None if timeout is None else timeout * time_scale(), phase="test body")
         finally:
             if entered:
                 await _bounded(schema.__aexit__(None, None, None), SCHEMA_PHASE_TIMEOUT, phase="schema teardown")

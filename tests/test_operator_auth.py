@@ -24,6 +24,7 @@ import pytest
 from looper import cli
 from looper.agents import auth_commands, operator_auth
 from looper.agents.http_server import AgentHTTPServer
+from tests.conftest import time_scale
 
 TOKEN = "operator_" + "a" * 32
 AGENT = "agent_" + "b" * 32
@@ -72,7 +73,7 @@ async def _exchange(port: int, request: str) -> tuple[int, dict[str, str], str]:
     try:
         writer.write(request.encode())
         await writer.drain()
-        raw = (await asyncio.wait_for(reader.read(), timeout=2)).decode()
+        raw = (await asyncio.wait_for(reader.read(), timeout=2 * time_scale())).decode()
     finally:
         writer.close()
         await writer.wait_closed()
