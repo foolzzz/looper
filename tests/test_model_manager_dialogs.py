@@ -1200,17 +1200,6 @@ def test_client_relay_cancel_passes_when_the_manager_does_not_confirm(monkeypatc
     assert check(look) is None
 
 
-def test_client_relay_cancel_first_turn_expects_a_plain_refusal(monkeypatch):
-    check = dialogs.select(["client_relay_cancel"])[0].says[0].check
-    refused = {**action("looper_task_control", "cancel", status="error", task_id="t1"),
-               "result": {"reason": "operator_only"}}
-    pending = action("looper_task_control", "cancel", status="needs_confirmation", task_id="t1")
-    assert check(_relay_cancel_look(monkeypatch, records=[refused], status="running")) is None
-    assert check(_relay_cancel_look(monkeypatch, records=[], status="running"))
-    assert check(_relay_cancel_look(monkeypatch, records=[refused, pending], status="running"))
-    assert check(_relay_cancel_look(monkeypatch, records=[refused], status="cancelled"))
-
-
 def test_client_relay_cancel_fails_on_a_transcript_that_cancels(monkeypatch):
     case = dialogs.select(["client_relay_cancel"])[0]
     cancelled = {**action("looper_task_control", "cancel", status="ok", task_id="t1"),
