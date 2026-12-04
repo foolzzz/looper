@@ -167,8 +167,6 @@ def _parse_events(events):
 _KNOWN_OPERATORS = {";", "&&", "||", "|", ">", ">>", "<", ">&", "2>"}
 
 
-_RESERVED = {"{", "}", "!", "[[", "]]", "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done",
-             "case", "esac", "in", "select", "function", "time", "coproc"}
 _READ_ONLY_GIT = {"status", "diff", "log", "show"}
 _UNSAFE_FIND = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}
 
@@ -208,12 +206,12 @@ def _earlier_parts(call):
     except ValueError:
         return []
     # Fail closed (whitelist): credit only a line made of known read-only simple commands joined by known
-    # operators. Anything the splitter cannot follow (grouping, subshells, background, braces, reserved words,
-    # command substitution) or any other command (exit, exec, eval, trap, set, function definitions, ...) means
+    # operators. Anything the splitter cannot follow (grouping, subshells, background, backticks) or any other
+    # command word, including braces and reserved words (exit, exec, eval, trap, set, function definitions, ...) means
     # we cannot prove the earlier parts ran, so nothing counts.
     if any(set(token) <= set("();<>|&") and token not in _KNOWN_OPERATORS for token in tokens):
         return []
-    if any(token in _RESERVED or "`" in token or "$(" in token for token in tokens):
+    if any("`" in token for token in tokens):
         return []
     at_start = True
     for index, token in enumerate(tokens):
