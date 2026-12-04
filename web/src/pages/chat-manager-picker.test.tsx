@@ -308,9 +308,9 @@ describe("chat Manager picker", () => {
     await mount();
     await pick("Code review");
     await click(byText(/Reset session/i));
-    expect(byText(/Reset session/i)).toBeTruthy();
+    expect(byText(/Reset Manager session/i)).toBeTruthy();
     await pick("Manager");
-    expect(byText(/Reset session/i)).toBeUndefined();
+    expect(byText(/Reset Manager session/i)).toBeUndefined();
   });
 
   it("watches the open thread under its Manager", async () => {

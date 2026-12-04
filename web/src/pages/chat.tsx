@@ -345,6 +345,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   const [input, setInputState] = useState(() => readDraft(MANAGER_TARGET.id, sessionId));
   const inputRef = useRef(input);
   const [notice, setNotice] = useState("");
+  const pendingNoticeRef = useRef("");
   const [staged, setStagedState] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
   // The id of the message this page's own reply stream answers.
@@ -708,8 +709,8 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     listManagerSessions().then((list) => {
       const row = list.sessions.filter(isOperatorRow).find((r) => r.session_id === id);
       if (row?.state !== "archived") return;
+      pendingNoticeRef.current = `"${row.name}" was archived, so the main session is open. Restore it from the session switcher to continue there.`;
       selectOperatorSession(null);
-      setNotice(`"${row.name}" was archived, so the main session is open. Restore it from the session switcher to continue there.`);
     }).catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -989,7 +990,9 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   useEffect(() => {
     stagedRef.current = readStaged(sessionId);
     setStagedState(stagedRef.current);
-    setNotice("");
+    // Opening a thread clears the notice, except one the switch itself queued (an archived session fell back to main).
+    setNotice(pendingNoticeRef.current);
+    pendingNoticeRef.current = "";
     stopPoll();
     setServerTurn(null);
     // A Manager's turn is followed only on a thread confirmed as its own.
