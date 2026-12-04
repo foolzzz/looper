@@ -1290,6 +1290,12 @@ def _check_target_ops_file(host: Host, source: str, *, wheel: bool, ops_path: Pa
         raise TargetOpsFileError(f"{cannot}: {detail}")
 
 
+def _sync_check_command(host: Host, project: Path) -> list[str]:
+    """uv's own verdict on the sync, without the project itself: exit 0 only when the environment already holds
+    the lock's dependencies; it changes nothing and, with the lock frozen, needs no network."""
+    return [*_sync_command(host, project), "--no-install-project", "--frozen", "--check", "--dry-run"]
+
+
 def _site_packages(environment: Path) -> list[Path]:
     return sorted([*environment.glob("lib*/python*/site-packages"), *environment.glob("Lib/site-packages")])
 
@@ -1404,7 +1410,7 @@ def _dependency_verdict(host: Host, source: str, sources: Path, running_lock: by
         if not _editable_checkout(environment, host.cwd):
             return full(f"looper in {environment} is not the editable install of {host.cwd}")
         snapshot = _environment_snapshot(environment)
-        check = host.run([*_sync_command(host, sources), "--no-install-project", "--frozen", "--check", "--dry-run"],
+        check = host.run(_sync_check_command(host, sources),
                          env={**_tool_environment(host), "UV_PROJECT_ENVIRONMENT": str(environment), "UV_OFFLINE": "1"})
         if check.returncode:
             detail = " / ".join(line.strip() for line in (check.stderr or check.stdout).splitlines() if line.strip())
@@ -1704,33 +1710,37 @@ def _refresh_editable_install(host: Host, mgr: _Manager, deferred: _DeferredInst
         except ServiceError:
             return False
 
-    print("refreshing the editable install's metadata (the service is already serving)", file=sys.stderr, flush=True)
-    started = host.clock()
-    try:
-        deferred.refresh()
-        outcome = "ok"
-    except (ServiceError, OSError) as exc:
-        outcome = f"failed: {exc}"
-    intact = imports_checkout()
-    if not intact:
+    def sync() -> str:
         try:
             deferred.refresh()
+            return "ok"
         except (ServiceError, OSError) as exc:
-            outcome += f"; the second sync failed too: {exc}"
+            return f"failed: {exc}"
+
+    print("refreshing the editable install's metadata (the service is already serving)", file=sys.stderr, flush=True)
+    started = host.clock()
+    outcome = sync()
+    broke = not imports_checkout()
+    intact = not broke
+    if broke:
+        outcome += f"; looper stopped importing from the checkout; second sync: {sync()}"
         intact = imports_checkout()
-        outcome += "; looper stopped importing from the checkout" + ("; a second sync repaired it" if intact else "")
     report["editable_refresh"] = outcome
     report["editable_refresh_seconds"] = round(host.clock() - started, 3)
     if not intact:
-        message = (f"the service's environment no longer imports looper from {host.cwd}: new looper processes (hooks, "
-                   f"MCP servers) and the next restart fail until it is repaired; run `{deferred.repair_hint}` now")
-        report.setdefault("alerts", []).append({"level": "P1", "message": message})
+        level, message = "P1", (f"the service's environment no longer imports looper from {host.cwd}: new looper "
+                                "processes (hooks, MCP servers) and the next restart fail until it is repaired; run "
+                                f"`{deferred.repair_hint}` now")
+    elif broke:
+        level, message = "P2", ("the editable install's refresh after the start left the service's environment unable "
+                                "to import looper until a second sync repaired it")
     elif outcome != "ok":
-        message = ("looper's editable install keeps the previous version's metadata (its refresh after the start "
-                   "failed); the service and its next restart are unaffected, and the next dependency sync refreshes it")
-        report.setdefault("alerts", []).append({"level": "P3", "message": message})
+        level, message = "P3", ("looper's editable install keeps the previous version's metadata (its refresh after the "
+                                "start failed); the service and its next restart are unaffected, and the next "
+                                "dependency sync refreshes it")
     else:
         return
+    report.setdefault("alerts", []).append({"level": level, "message": message})
     print(f"warning: {message} ({outcome})", file=sys.stderr, flush=True)
 
 
