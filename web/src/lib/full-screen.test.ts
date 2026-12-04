@@ -97,6 +97,19 @@ describe("fullScreen", () => {
     expect(taken.stopImmediatePropagation).not.toHaveBeenCalled();
   });
 
+  it("ignores Esc while an IME composition is in progress", async () => {
+    for (const ime of [{ isComposing: true, keyCode: 27 }, { isComposing: false, keyCode: 229 }]) {
+      const { control } = setup("missing");
+      await control.enter();
+      const event = { ...escape(), ...ime };
+      control.key(event);
+      await Promise.resolve();
+      expect(control.mode()).toBe("overlay");
+      expect(event.preventDefault).not.toHaveBeenCalled();
+      expect(event.stopImmediatePropagation).not.toHaveBeenCalled();
+    }
+  });
+
   it("stops listening, and leaves the browser's full screen, when disposed", async () => {
     const { host, control, listeners } = setup();
     await control.enter();
