@@ -9128,9 +9128,13 @@ is `intents.reject`. The tool description says the difference in one line: ackno
 intent stays pending until it expires; rejecting closes it and the same request is not proposed again for 30 days.
 `looper_attention_list` is how the model reads the list: per kind the pending count and up to 20 items (id, a one-line
 summary, since when), changing nothing, with the same availability as the other two (the operator's own direct chat
-and console turns; never a group, an API client or another person's chat, pinned by tests). Only the kinds whose
-titles are the operator's own (schedules, logins, reminders) carry a title; the others carry a fixed label, so the list
-holds no text other people wrote and does not mark the turn as holding outside content. `preview` needs a non-empty
+and console turns; never a group, an API client or another person's chat, pinned by tests). The list
+gives every item its kind's fixed label and its id, never a title: a title (a schedule's name, which an API client or a
+group-level task Manager can change; an intent's text; a reminder's text) can come from someone other than the
+operator, so the list holds no such text and does not mark the turn. A preview of ids shows titles and marks the turn
+as holding outside content (every kind). Acknowledging or rejecting items of the kinds whose text other people wrote
+(intents, ledger entries, deliveries, vault commits) always shows the confirmation page, even in a turn that never
+read a title, so going from the list straight to the act does not skip it. `preview` needs a non-empty
 `keys` list (ids from the list) and shows what exactly those items are (key, kind, title; at most 20), changes nothing,
 and without ids is refused with an error that names the list tool; the model acts with keys or with kinds and
 `expect_count` (the count the list gave).
