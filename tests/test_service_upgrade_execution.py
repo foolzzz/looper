@@ -166,7 +166,7 @@ def deployment(tmp_path, monkeypatch, system_responses):
     monkeypatch.setattr(components, "loaded_manifest", lambda: current)
     monkeypatch.setattr(service, "_install_target", install)
 
-    def prepare_dependencies(host, source):
+    def prepare_dependencies(host, source, environment=None):
         assert state.running, "the target's dependencies are prepared while the old version serves"
         assert "drain" not in events
         scenario.prepared.append(source)
