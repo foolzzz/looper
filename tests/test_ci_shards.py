@@ -484,7 +484,7 @@ def test_workflow_runs_eight_shards_behind_stable_required_check() -> None:
     assert "fail-fast: false" in shards
     result = workflow.split("  agent-system-result:\n", 1)[1].split("\n  dashboard:", 1)[0]
     assert re.search(r"^    name: Agent system tests$", result, re.MULTILINE)
-    assert "needs: [changes, route, agent-system, bridge-schema-pg18, provenance, dashboard, wheel-smoke]" in result
+    assert "needs: [changes, route, agent-system, shard-partition, bridge-schema-pg18, provenance, dashboard, wheel-smoke]" in result
     assert "if: always()" in result
     assert "SHARDS_RESULT: ${{ needs.agent-system.result }}" in result
     assert 'test "$SHARDS_RESULT" = success' in result
@@ -503,6 +503,19 @@ def test_shards_upload_total_test_durations_even_on_failure() -> None:
     assert upload["with"]["name"] == "agent-shard-junit-${{ matrix.shard }}-of-${{ matrix.total }}"
     assert upload["with"]["path"] == "agent-shard-junit.xml"
     assert int(upload["with"]["retention-days"]) <= 7
+
+
+def test_partition_tests_run_in_their_own_hosted_job_and_not_on_a_shard() -> None:
+    # They collect the whole suite several times (about 11 min); on a shard they were the critical path.
+    jobs = _workflow()["jobs"]
+    shard_run = next(step for step in jobs["agent-system"]["steps"] if step.get("name") == "Run the tests")["run"]
+    assert "--ignore=tests/test_ci_shards.py" in shard_run
+    own = jobs["shard-partition"]
+    assert own["runs-on"] == "ubuntu-24.04" and own["needs"] == "changes"  # hosted, parallel to the shards
+    assert own["if"] == "needs.changes.outputs.docs_only != 'true'"
+    assert any("tests/test_ci_shards.py" in str(step.get("run", "")) for step in own["steps"])
+    assert "shard-partition" in jobs["agent-system-result"]["needs"]  # the required check still covers it
+    assert jobs["agent-system-result"]["steps"][0]["env"]["PARTITION_RESULT"] == "${{ needs.shard-partition.result }}"
 
 
 def test_workflows_verify_staged_dashboard_before_pytest() -> None:

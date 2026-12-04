@@ -146,9 +146,12 @@ def test_a_run_that_routed_but_has_no_shards_yet_still_holds_its_pods() -> None:
     # The cap is a setting: with room for exactly one more run it fits, with one pod less it does not.
     assert set(_runners(_decide(fetch=Pool([], runs=two), pod_cap=12)[0])) == {PHY}
     assert set(_runners(_decide(fetch=Pool([], runs=two), pod_cap=11)[0])) == {HOSTED}
-    # A route job still running (a run that predates the serialization) reserves too.
+    # Runs are not serialized: a route job still running, or still queued, reserves too.
     running = {7: [_route_job("in_progress")], 8: [_route_job("in_progress")]}
     assert set(_runners(_decide(fetch=Pool([], runs=running))[0])) == {HOSTED}
+    queued = {7: [_route_job("queued")], 8: [_route_job("queued")]}
+    assert set(_runners(_decide(fetch=Pool([], runs=queued))[0])) == {HOSTED}
+    assert set(_runners(_decide(fetch=Pool([], runs={7: [_route_job("queued")]}))[0])) == {PHY}  # one reserves 4 of 8
 
 
 def test_reservations_end_when_shards_exist_or_after_the_reserve_window() -> None:
@@ -334,7 +337,9 @@ def test_python_tests_routes_only_the_agent_shards() -> None:
 
 def test_route_decisions_are_serialized_and_the_limits_come_from_repository_variables() -> None:
     route_job = _workflow()["jobs"]["route"]
-    assert route_job["concurrency"] == {"group": "phy-route", "cancel-in-progress": False}
+    # One group per run: a group shared by all runs keeps one WAITING job and cancelled the route job of a second run
+    # dispatched at the same time.
+    assert route_job["concurrency"] == {"group": "phy-route-${{ github.run_id }}", "cancel-in-progress": False}
     assert route_job["name"] == route.ROUTE_JOB  # the script finds other runs' route jobs by this name
     env = route_job["steps"][1]["env"]
     assert env["PHY_POD_CAP"] == "${{ vars.PHY_POD_CAP }}" and env["PHY_RUN_PODS"] == "${{ vars.PHY_RUN_PODS }}"

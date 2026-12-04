@@ -131,7 +131,9 @@ def pool_state(fetch: Fetch, repo: str, now: dt.datetime, own_run: str = "",
         for job in jobs:
             if str(run_id) != str(own_run) and not shards_exist and job.get("name") == ROUTE_JOB:
                 done = _parse(job.get("completed_at"))
-                if job["status"] == "in_progress" or (
+                # A route job that is still queued on a crowded hosted pool counts too: runs are not serialized,
+                # so this is how two runs routed together see each other.
+                if job["status"] in ("in_progress", "queued") or (
                         job["status"] == "completed" and done and done >= now - dt.timedelta(minutes=RESERVE_MIN)):
                     reserved += per_run
             if PHY not in job.get("labels", []):

@@ -68,11 +68,12 @@ jobs:
     name: Pick shard runners
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    # One routing decision at a time across all runs, so each one sees the slots the previous one reserved. GitHub
-    # keeps only one waiting job per group: a newer waiting route job cancels an older waiting one, and that run's
-    # shards then take the hosted default matrix below.
+    # One group per run: a group shared by all runs keeps only one WAITING job, so two runs routed together cancelled
+    # each other's route job. Runs are no longer serialized; instead each route job counts the other runs' route jobs
+    # that are still running or just finished as reserved pool slots (scripts/ci/phy_route.py, pool_state). Only a route
+    # job that has not started yet is invisible to another one, see docs/ci-runner-pool.md.
     concurrency:
-      group: phy-route
+      group: phy-route-${{ github.run_id }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -251,8 +252,9 @@ jobs:
 
       - name: Run the tests
         if: needs.changes.outputs.docs_only != 'true'
-        # Let idle workers take queued slow cases instead of leaving one worker with a long tail.
-        run: uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -m "not installed and not provenance"
+        # Let idle workers take queued slow cases instead of leaving one worker with a long tail. The partition tests
+        # (tests/test_ci_shards.py, about 11 min of real collections) run in their own job, not on a shard's critical path.
+        run: uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total --ignore=tests/test_ci_shards.py -m "not installed and not provenance"
 
       - name: Report the pool shard's memory use
         # Numbers only. The database's tmpfs is charged to the database container's memory cgroup, not to the job's.
@@ -449,9 +451,29 @@ jobs:
           LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
         run: uv run python examples/release/agent-serve-wheel-smoke.py
 
+  shard-partition:
+    # The CI-shard tests collect the whole suite several times (about 11 min together), which made whichever shard held
+    # them the slowest one. They run here, hosted and in parallel with the shards, which ignore the file.
+    name: Shard partition tests
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        run: python -m pip install uv
+      - name: Run the shard partition tests
+        run: uv run --extra test python -m pytest -q -n 4 --dist worksteal tests/test_ci_shards.py
+
   agent-system-result:
     name: Agent system tests
-    needs: [changes, route, agent-system, bridge-schema-pg18, provenance, dashboard, wheel-smoke]
+    needs: [changes, route, agent-system, shard-partition, bridge-schema-pg18, provenance, dashboard, wheel-smoke]
     if: always()
     # On the pool only when every shard ran there AND they all succeeded (the pool is then known to be alive, and the
     # check is not stuck behind a lost pool's queue even though this job runs after a cancel or a failure); hosted
@@ -467,12 +489,13 @@ jobs:
           PROVENANCE_RESULT: ${{ needs.provenance.result }}
           DASHBOARD_RESULT: ${{ needs.dashboard.result }}
           WHEEL_RESULT: ${{ needs.wheel-smoke.result }}
+          PARTITION_RESULT: ${{ needs.shard-partition.result }}
         run: |
           echo "Agent system shards: $SHARDS_RESULT"
           test "$CHANGES_RESULT" = success
           test "$SHARDS_RESULT" = success
           # Optional jobs may be skipped by their job conditions, but never fail silently.
-          for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" "$WHEEL_RESULT"; do
+          for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" "$WHEEL_RESULT" "$PARTITION_RESULT"; do
             case "$result" in
               success|skipped) ;;
               *) echo "Enabled check did not succeed: $result"; exit 1 ;;
