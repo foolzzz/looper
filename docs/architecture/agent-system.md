@@ -10565,7 +10565,16 @@ is proof of loss and takes the terminal exit path at once. A health query that
 only times out (5 seconds) makes ownership uncertain, a typed degraded state:
 new agent spawns are refused, pooled database transactions are read-only from
 their next checkout (a connection already checked out keeps its mode until it
-is released), the epoch cannot be bumped, and the HTTP listener stays open. The
+is released), the epoch cannot be bumped, and the HTTP listener stays open.
+Run output is not consumed either (`output_gate`): before writes are refused,
+`iter_lines` (every runtime's event loop) and the keeper client's dispatcher
+stop reading, and they start again after writes work. A directly started child
+then fills the OS pipe (64 KiB) and the reader buffer and blocks in `write`; a
+kept run's keeper keeps appending to its own log (capped at 512 MiB) while the
+client holds at most 64 queued frames and re-reads the rest from that log, so
+nothing is dropped however long the degraded state lasts. A run whose record
+write was dropped anyway (an event in flight when the state began) has its handle
+marked not clean, and `detach` on it returns busy. The
 lease is rechecked every second with a 15-second query timeout. The recheck
 deadline is 30 seconds plus the loop/process stall time measured since the
 uncertainty began, capped at 120 seconds. At the deadline a fresh connection
@@ -10576,7 +10585,10 @@ at any time restores spawns and writes. An exit that came from an unconfirmable
 lock (not from proof of loss) leaves a typed record in the runtime root; the
 next start reads it once, holds the interrupted tasks back while the host's
 1-minute load average per CPU is at or above 1.0 (at most 10 minutes), then
-resumes them and adds one activity entry per task naming the delayed steps. Kept runs are
+resumes them and adds one activity entry per task naming the delayed steps and
+how long run output was paused (`streams_paused_seconds` in the entry's metadata).
+The adoption window of kept-run candidates (300 seconds) starts after that delayed
+resume, not at startup. Kept runs are
 fenced synchronously before any owned agent cleanup: their sockets close
 without sending a request or touching their files. Command schedule runners
 are also left running: they deliberately start outside `proc_tree.spawn`,
