@@ -7,8 +7,8 @@ import { MorningBriefSettingsSection } from "./morning-brief-settings";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 afterEach(() => vi.unstubAllGlobals());
 
-async function mount(fail = false, settings: { enabled: boolean; time: string; cutoff: string | { kind: "end_of_day" } } =
-  { enabled: false, time: "09:15", cutoff: "12:00" }) {
+async function mount(fail = false, settings: { enabled: boolean; time: string; cutoff: string | { kind: "end_of_day" }; task_sections: boolean } =
+  { enabled: false, time: "09:15", cutoff: "12:00", task_sections: false }) {
   const requests: { path: string; body: Record<string, unknown>; session: string }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
     requests.push({ path, body: JSON.parse(String(init.body)),
@@ -44,7 +44,7 @@ it("loads both local times and saves only after the operator confirms", async ()
     await act(async () => page.container.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
     await submit(page.container);
     expect(page.requests.map(({ path }) => path)).toEqual(["/api/v1/morning_brief/get", "/api/v1/morning_brief/update"]);
-    expect(page.requests[1].body).toEqual({ enabled: true, time: "09:15", cutoff: "11:30" });
+    expect(page.requests[1].body).toEqual({ enabled: true, time: "09:15", cutoff: "11:30", task_sections: false });
     expect(page.container.querySelector('[role="dialog"]')?.textContent).toContain("更新晨报");
     const confirm = [...page.container.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
       .find((button) => button.textContent === "确认保存")!;
@@ -62,7 +62,7 @@ it("sends null for blank times to restore defaults and cancellation does not con
     await enter(page.container.querySelector('[id$="-time"]')!, "");
     await enter(page.container.querySelector('[id$="-cutoff"]')!, "");
     await submit(page.container);
-    expect(page.requests[1].body).toEqual({ enabled: false, time: null, cutoff: null });
+    expect(page.requests[1].body).toEqual({ enabled: false, time: null, cutoff: null, task_sections: false });
     const cancel = [...page.container.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
       .find((button) => button.textContent === "取消")!;
     await act(async () => cancel.click());
@@ -87,8 +87,19 @@ it.each(["21:30", "23:59"])("reads an end-of-day cutoff for %s and preserves der
     expect(page.container.querySelector<HTMLInputElement>('[id$="-cutoff"]')!.value).toBe("");
     expect(page.container.querySelector('[id$="-cutoff-help"]')?.textContent).toContain("24:00");
     await submit(page.container);
-    expect(page.requests[1].body).toEqual({ enabled: true, time, cutoff: null });
+    expect(page.requests[1].body).toEqual({ enabled: true, time, cutoff: null, task_sections: false });
     expect(page.container.querySelector('[role="dialog"]')).not.toBeNull();
+  } finally { page.close(); }
+});
+
+it("saves the task sections switch without touching the other fields", async () => {
+  const page = await mount(false, { enabled: true, time: "09:15", cutoff: "12:00", task_sections: false });
+  try {
+    const switches = page.container.querySelectorAll<HTMLButtonElement>('[role="switch"]');
+    expect(switches).toHaveLength(2);
+    await act(async () => switches[1].click());
+    await submit(page.container);
+    expect(page.requests[1].body).toEqual({ enabled: true, time: "09:15", cutoff: "12:00", task_sections: true });
   } finally { page.close(); }
 });
 
