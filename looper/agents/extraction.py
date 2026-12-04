@@ -42,7 +42,7 @@ from typing import Any
 import asyncpg
 
 from ..db import connection as db_connection, schedules as db_schedules, subscriptions as db_subs
-from . import leads_model, model_call, processor, triage_settings
+from . import leads_model, message_parts, model_call, processor, triage_settings
 from .agent_settings import AgentType
 
 logger = logging.getLogger(__name__)
@@ -1155,6 +1155,8 @@ async def execute(runs: Any, run_id: str, schedule: Mapping[str, Any], stream: M
     if runs._runtime_root is None:
         await end(status="failed", outcome="failed", error="this server cannot run a processor")
         return False
+    if kind in ("leads", "intents"):
+        await message_parts.announce_default_on(kind, pool)
     now = runs._clock()
     classification = await leads_model.classification_snapshot(pool) if kind == "intents" else None
     rules_on = bool(classification and classification.types_on)

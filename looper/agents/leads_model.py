@@ -17,6 +17,10 @@ LEADS_ENABLED_KEY = "leads.enabled"
 LEADS_VALID_DAYS_KEY = "leads.valid_days"
 INTENTS_ENABLED_KEY = "intents.enabled"
 INTENTS_ON_REQUEST_KEY = "intents.on_request.enabled"
+INTENTS_ON_REQUEST_DAILY_CAP_KEY = "intents.on_request.daily_cap_usd"
+# What on-request recognitions may spend together in any 24 hours; each run reserves its own $1 ceiling up front.
+DEFAULT_ON_REQUEST_DAILY_CAP_USD = 5.0
+ON_REQUEST_DAILY_CAP_RANGE = (0.0, 100.0)
 INTENTS_GROUP_READ_KEY = "intents.group_read.enabled"
 INTENTS_RULES_ENABLED_KEY = "intents.rules.enabled"
 GROUP_INTENT_TYPES = ("dev_task", "bug_triage")  # what a group request may be (RFC section 11.1)
@@ -191,6 +195,18 @@ def intent_type_visible(row: Any, *, rules_on: bool) -> bool:
 async def on_request_enabled(db: Any = None) -> bool:
     """Whether operator-requested recognition is on (no row is on; any other stored value is off)."""
     return stored_switch_on(await _setting(INTENTS_ON_REQUEST_KEY, db), default=True)
+
+
+async def on_request_daily_cap(db: Any = None) -> float:
+    """The daily spend cap of on-request recognition in USD (default 5; a stored value that is not a number in range,
+    or not finite, is the default; 0 refuses every run)."""
+    raw = await _setting(INTENTS_ON_REQUEST_DAILY_CAP_KEY, db)
+    try:
+        cap = float(raw) if raw is not None else DEFAULT_ON_REQUEST_DAILY_CAP_USD
+    except ValueError:
+        return DEFAULT_ON_REQUEST_DAILY_CAP_USD
+    low, high = ON_REQUEST_DAILY_CAP_RANGE
+    return cap if low <= cap <= high else DEFAULT_ON_REQUEST_DAILY_CAP_USD  # NaN fails the comparison
 
 
 async def group_read_enabled(db: Any = None) -> bool:

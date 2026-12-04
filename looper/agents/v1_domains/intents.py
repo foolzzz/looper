@@ -82,7 +82,8 @@ _RECOGNITION = _object({"id": _STR, "source_id": _STR, "chat_id": _STR, "name": 
     "events_in_range": _INT, "events_read": _INT, "truncated": _nullable(_enum(("messages", "budget"))),
     "cost_usd": {"type": "number"}, "error": _NULL_STR, "created_at": _STR, "finished_at": _NULL_STR,
     "intents": _array(_RECOGNITION_INTENT)}, closed=True)
-_RECOGNITIONS = _object({"enabled": _BOOL, "recognitions": _array(_RECOGNITION)}, closed=True)
+_RECOGNITIONS = _object({"enabled": _BOOL, "daily_cap_usd": {"type": "number"},
+    "spent_24h_usd": {"type": "number"}, "recognitions": _array(_RECOGNITION)}, closed=True)
 _RECOGNITION_RANGE = {**_SOURCE_ID, **_CHAT, "since": _STR, "until": _STR}
 _RECOGNITION_PREVIEW = _object({"chat": _object({"chat_id": _STR, "name": _STR}, closed=True),
     "range_from": _STR, "range_to": _STR, "effective_from": _STR, "events": _INT,
@@ -146,8 +147,9 @@ OPERATIONS = (
         _object({"recognition": _RECOGNITION}, closed=True), required=["chat_id"], risk="write"),
     _op("intent_recognitions", "list", {**_SOURCE_ID,
         "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, _RECOGNITIONS, required=[]),
-    _op("intent_recognitions", "settings_put", {**_SOURCE_ID, "enabled": _BOOL}, _RECOGNITIONS,
-        required=["enabled"], risk="write"),
+    _op("intent_recognitions", "settings_put", {**_SOURCE_ID, "enabled": _BOOL,
+        "daily_cap_usd": {"type": "number", "minimum": 0, "maximum": 100}}, _RECOGNITIONS,
+        required=[], risk="write", at_least=("enabled", "daily_cap_usd")),
     _op("intent_group_reads", "list", _SOURCE_ID, _GROUPS, required=[]),
     _op("intent_group_reads", "preview", {**_SOURCE_ID, **_CHAT}, _PREVIEW, required=["chat_id"]),
     _op("intent_group_reads", "put", {**_SOURCE_ID, **_CHAT}, _GROUPS, required=["chat_id"], risk="write"),

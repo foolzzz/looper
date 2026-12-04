@@ -113,3 +113,28 @@ async def states(db: Any = None) -> list[PartState]:
 
 async def views(db: Any = None) -> list[dict[str, Any]]:
     return [state.view() for state in await states(db)]
+
+
+_DEFAULT_ON_KEYS = {"leads": leads_model.LEADS_ENABLED_KEY, "intents": leads_model.INTENTS_ENABLED_KEY}
+
+
+async def announce_default_on(kind: str, db: Any = None) -> None:
+    """Tell the operator once per kind, at the first extraction run, that it runs only because the switch has no stored
+    value (an install that confirmed a subscription before the switches defaulted to on). Best effort: never raises,
+    and a run does not wait on a failed send."""
+    key = _DEFAULT_ON_KEYS.get(kind)
+    if key is None:
+        return
+    try:
+        from ..db import system_settings
+        from . import admission_notices
+
+        if key in await system_settings.get_settings([key], pool=db):
+            return
+        command = f"loopercli {'leads' if kind == 'leads' else 'intents'} settings-put --no-enabled"
+        await admission_notices.operator_notice(
+            f"message_default_on_notice:{kind}",
+            f"{'消息线索' if kind == 'leads' else '意图识别'}的开关没有存过值，升级后默认开启，已确认的订阅现在开始运行并产生模型花费。"
+            f"要关闭：{command}")
+    except Exception:
+        logger.warning("could not announce the default-on %s run", kind, exc_info=True)

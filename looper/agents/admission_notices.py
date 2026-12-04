@@ -67,3 +67,31 @@ async def freeze_alert(
                 await system_settings.put_settings({key: None})
             except Exception:
                 logger.error("cannot release admission freeze alert claim", exc_info=True)
+
+
+async def operator_notice(key: str, text: str) -> bool:
+    """Send ``text`` to the operator's dashboard chat once per ``key`` (the claim row); an unsent claim is released.
+    Never raises; False when nothing was sent now (no sender or chat yet, already sent, or a failed send)."""
+    from .gate_service import dashboard_target
+
+    claimed = sent = False
+    try:
+        chat = await dashboard_target()
+        if _sender is None or chat is None:
+            return False
+        claimed = await system_settings.claim(key, "sent")
+        if not claimed:
+            return False
+        sent, error = await _sender(chat.channel_id, chat.target.id, text, group=chat.target.group,
+                                    idempotency_key=key)
+        if not sent:
+            logger.error("cannot send operator notice %s: %s", key, error)
+    except Exception:
+        logger.error("cannot deliver operator notice %s", key, exc_info=True)
+    finally:
+        if claimed and not sent:
+            try:
+                await system_settings.put_settings({key: None})
+            except Exception:
+                logger.error("cannot release operator notice claim %s", key, exc_info=True)
+    return sent
