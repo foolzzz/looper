@@ -635,7 +635,7 @@ class RunnerSupervisor:
                                        generation.kind, type(error).__name__)
                     finally:
                         if entry is not None and entry.turn is not None:
-                            await entry.turn.drain_tools(turn_module.SHUTDOWN_TOOL_JOIN_SECONDS if self._stopped else None)
+                            await entry.turn.drain_tools()
                 except ConnectionLost:
                     self._failed(generation)
             if generation.failed:
@@ -682,8 +682,6 @@ class RunnerSupervisor:
         else:
             await proc_tree.end(process, label=f"runner {generation.kind}", known=known)
         if generation.bridge is not None:
-            if self._stopped:
-                generation.bridge.tool_join_seconds = turn_module.SHUTDOWN_TOOL_JOIN_SECONDS
             await generation.bridge.close()
         else:
             process.stdin.close()
@@ -708,11 +706,9 @@ class RunnerSupervisor:
     async def stop(self) -> None:
         self._stopped = True
         self._shutdown.set()
-        # Every wait on in-flight tool calls from here on adds to the downtime of this stop.
-        for state in self._kinds.values():
-            for generation in state.members:
-                if generation.bridge is not None:
-                    generation.bridge.tool_join_seconds = turn_module.SHUTDOWN_TOOL_JOIN_SECONDS
+        # Every wait on in-flight tool calls from here on adds to the downtime of this stop (serve sets this
+        # earlier, before agents close their own turns).
+        turn_module.begin_service_shutdown()
         if self._stop_task is None:
             self._stop_task = asyncio.create_task(self._stop())
         await _joined(self._stop_task)

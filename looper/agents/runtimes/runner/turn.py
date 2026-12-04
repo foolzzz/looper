@@ -22,6 +22,23 @@ logger = logging.getLogger(__name__)
 # its downtime (and the whole shutdown has a 15 s deadline), so it uses the much shorter SHUTDOWN_TOOL_JOIN_SECONDS.
 TOOL_JOIN_SECONDS = 30.0
 SHUTDOWN_TOOL_JOIN_SECONDS = 2.0
+_service_stopping = False
+
+
+def begin_service_shutdown() -> None:
+    """Called at the very start of a service stop: every later wait on tool calls uses the short bound."""
+    global _service_stopping
+    _service_stopping = True
+
+
+def reset_service_shutdown() -> None:
+    global _service_stopping
+    _service_stopping = False
+
+
+def join_seconds() -> float:
+    """The bound in force right now; read at each wait so a service stop shortens waits that start after it."""
+    return SHUTDOWN_TOOL_JOIN_SECONDS if _service_stopping else TOOL_JOIN_SECONDS
 BudgetPhase = Literal["authorize", "request_end", "finish"]
 
 
@@ -298,22 +315,23 @@ class RunnerTurn:
         """Wait for admitted writes even after their RPC timed out, for at most `timeout` seconds.
 
         Calls still running at the bound are abandoned (see TOOL_JOIN_SECONDS)."""
-        timeout = TOOL_JOIN_SECONDS if timeout is None else timeout
-        pending = [work for work, info in self._work.items() if info.abandoned_at is None]
-        if not pending:
+        timeout = join_seconds() if timeout is None else timeout
+        live = {work: info for work, info in self._work.items() if info.abandoned_at is None}
+        if not live:
             return
-        done, running = await asyncio.wait(pending, timeout=timeout)
-        for work in done:
-            if not work.cancelled():
-                work.exception()
-        for work in running:
-            if self._work[work].abandoned_at is None:
+        # A concurrent drain that abandons a call also releases this one (the call's `gone` future).
+        await asyncio.wait([*live, *(info.gone for info in live.values())], timeout=timeout)
+        for work, info in live.items():
+            if work.done():
+                if not work.cancelled():
+                    work.exception()
+            elif info.abandoned_at is None:
                 self._abandon(work)
 
-    async def finish(self, params: Mapping[str, Any], timeout: float | None = None) -> TurnSummary:
+    async def finish(self, params: Mapping[str, Any]) -> TurnSummary:
         self._trace(params)
         self.stop()
-        await self.drain_tools(timeout)
+        await self.drain_tools()
         async with self._lock:
             if self._summary is not None:
                 raise ProtocolError(ErrorCode.NOT_RUNNING)
@@ -354,7 +372,7 @@ class RunnerTurn:
             outcome = params.get("outcome", "failed")
             if self.cap_reason and not lost:
                 outcome = "max_requests" if self.cap_reason == "max_requests" else "capped"
-            if self.abandoned_tools and not lost:
+            if self.abandoned_tools and not lost and outcome not in ("capped", "max_requests"):
                 outcome = "failed"  # an abandoned call's effect is unknown, so the turn cannot be reported as done
             self._summary = TurnSummary(self.usage, totals, models, outcome, self.cap_reason, self.usage_complete,
                                         tuple(self.abandoned_tools))

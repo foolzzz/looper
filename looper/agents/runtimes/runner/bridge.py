@@ -214,8 +214,6 @@ class RunnerBridge:
         self.writer, self.kind = writer, kind
         self.control_timeout, self.max_updates = control_timeout, max_updates
         self.on_failure = on_failure
-        # Bound on joining tool calls still running when this connection closes (see turn.TOOL_JOIN_SECONDS).
-        self.tool_join_seconds: float | None = None
         self.sessions: dict[str, SessionEntry] = {}
         self.tombstones: dict[str, Tombstone] = {}
         self._pending: dict[str, Pending] = {}
@@ -758,9 +756,7 @@ class RunnerBridge:
             settled = {**settled, "usage_complete": False, "requests": entry.requests_ended,
                        "outcome": "lost" if settled["outcome"] == "lost" else "failed",
                        "error": {"kind": "INVALID_REQUEST", "message": "runner usage lacks matching authorization"}}
-        # A service stop sets a shorter bound for joining tool calls; otherwise the turn's own default applies.
-        summary = await _value(entry.turn.finish(settled) if self.tool_join_seconds is None
-                               else entry.turn.finish(settled, self.tool_join_seconds))
+        summary = await _value(entry.turn.finish(settled))
         entry.summary = summary
         outcome = summary.outcome
         event = {"type": "result", "subtype": "success", "is_error": False, "result": settled["final_text"]}
@@ -770,10 +766,11 @@ class RunnerBridge:
             subtype = BUDGET_SUBTYPE if outcome == "capped" else (
                 "error_max_turns" if outcome == "max_requests" else "error_during_execution")
             abandoned = getattr(summary, "abandoned_tools", ())
-            reason = ("; ".join(turn_module.unknown_outcome_text(name) for name in abandoned) if abandoned else
-                      f"runner authorization stopped: {summary.cap_reason}" if outcome == "capped" else
+            reason = (f"runner authorization stopped: {summary.cap_reason}" if outcome == "capped" else
                       "runner reached its request limit" if outcome == "max_requests" else
                       redact(settled.get("error", {}).get("message", "runner failed"))[:512])
+            if abandoned:  # keep the lost/capped reason; the unknown-outcome record is added, never substituted
+                reason = "; ".join([reason, *(turn_module.unknown_outcome_text(name) for name in abandoned)])
             event.update(subtype=subtype, is_error=True, result="", errors=[reason])
         u = summary.usage
         event.update(session_id=entry.session_id, trace_id=entry.trace_id,
@@ -820,10 +817,14 @@ class RunnerBridge:
         # Started tool writes belong to the turn adapter: it joins them for a bounded time, then abandons
         # them as unknown-outcome (never retried). The reverse callbacks that were waiting on them are
         # cancelled at the same bound; their responses could not be written to a closed connection anyway.
-        timeout = turn_module.TOOL_JOIN_SECONDS if self.tool_join_seconds is None else self.tool_join_seconds
-        await asyncio.gather(*(_drain(entry.turn, timeout) for entry in self.sessions.values()
-                               if entry.turn is not None), return_exceptions=True)
-        _, stuck = await asyncio.wait(list(self._reverse_tasks), timeout=timeout) if self._reverse_tasks else (None, ())
+        # One deadline covers both waits, so the close never takes twice the bound.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + turn_module.join_seconds()
+        await asyncio.gather(*(_drain(entry.turn, max(0.0, deadline - loop.time()))
+                               for entry in self.sessions.values() if entry.turn is not None),
+                             return_exceptions=True)
+        _, stuck = (await asyncio.wait(list(self._reverse_tasks), timeout=max(0.0, deadline - loop.time()))
+                    if self._reverse_tasks else (None, ()))
         for task in stuck:
             task.cancel()
         await asyncio.gather(*tasks, *self._reverse_tasks, return_exceptions=True)

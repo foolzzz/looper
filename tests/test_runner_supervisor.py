@@ -241,15 +241,16 @@ class Turn:
         return {"text": "written", "is_error": False, "ran": True}
 
     async def drain_tools(self, timeout=None):
+        from looper.agents.runtimes.runner import turn as turn_module
         if self.gate:
             try:
-                await asyncio.wait_for(self.gate.wait(), timeout)
+                await asyncio.wait_for(self.gate.wait(), turn_module.join_seconds() if timeout is None else timeout)
             except TimeoutError:
                 pass
 
-    async def finish(self, params, timeout=None):
+    async def finish(self, params):
         from types import SimpleNamespace
-        await self.drain_tools(timeout)
+        await self.drain_tools()
         self.finishes += 1
         return SimpleNamespace(outcome=params["outcome"], usage=Usage(), totals=Usage(),
                                model_usage={}, cap_reason=None, usage_complete=False)
@@ -1438,7 +1439,8 @@ def test_stopping_with_a_never_returning_tool_ends_within_the_shutdown_bound(run
             started = asyncio.get_running_loop().time()
         assert asyncio.get_running_loop().time() - started < 4
         assert all(process.returncode is not None for process in processes)
-    asyncio.run(asyncio.wait_for(exercise(), 20))
+    from test_runner_tool_join_deadline import hard
+    hard(exercise, 20)
 
 
 def test_health_timeout_loses_only_the_hung_member_and_replaces_on_demand(runners, monkeypatch, caplog):

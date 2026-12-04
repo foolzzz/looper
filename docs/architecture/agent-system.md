@@ -2459,7 +2459,8 @@ Closing a runner joins the tool calls the runner had already started, but only
 for a bounded time, and it never retries one. A normal stop (a user's stop, a
 finished task, an idle runner being disposed) waits at most `TOOL_JOIN_SECONDS`
 (30 s). A service stop waits at most `SHUTDOWN_TOOL_JOIN_SECONDS` (2 s), because
-that wait adds straight to the downtime; a keeper cannot take over, since
+that wait adds straight to the downtime. The shorter bound is switched on at the very start of the
+service shutdown (before agents close their own turns) and every wait reads the bound in force when it starts; a keeper cannot take over, since
 keepers hold only Claude Code Worker and Reviewer processes, not runner
 connections. A call still running at the bound is cancelled and abandoned. The
 turn closes as failed (a lost connection stays `lost`), and the tool result
