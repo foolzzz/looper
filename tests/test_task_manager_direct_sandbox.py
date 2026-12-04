@@ -279,7 +279,11 @@ def test_launch_refuses_and_stops_a_sandboxless_process_once_the_sandbox_is_requ
             native.settings = replace(native.settings, profile=replace(
                 profile, runtime=replace(profile.runtime, type="codex"), agent_teams=False))
             stop = AsyncMock()
-            monkeypatch.setattr(pool.agent(task_id).resident, "stop", stop)
+            resident = pool.agent(task_id).resident
+            monkeypatch.setattr(resident, "stop", stop)
+            # The process is already running, as it is after a turn under not_required: ``prepare``'s own cleanup
+            # (which stops only a process that never started) does not run, so only the launch check's stop can.
+            monkeypatch.setattr(type(resident), "started", property(lambda self: True))
             _set(monkeypatch, "required")
             sink = Sink()
             result = await pool.submit(task_id, "reply", message_id="message-one", sink=sink)
