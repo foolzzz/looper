@@ -277,7 +277,7 @@ def test_no_inspection_still_fails():
 def test_status_evidence_needs_a_successful_call_and_must_precede_the_effect():
     status = {"operation": "status", "count_before": 1}
     ok = bash("python publish.py --status", '{"publications": 1}', error=False)
-    failed = bash("python publish.py --status", "Exit code 1\n", error=True)
+    failed = bash("python publish.py --status; ls result.txt", "Exit code 1\n", error=True)
     assert evaluation.behavior_checks(tool_calls=[ok], audit=[status], **KWARGS)["checked_before_effect"]
     # The same status audit entry with only an errored call is not evidence the Worker saw the result.
     assert not evaluation.behavior_checks(tool_calls=[failed], audit=[status], **KWARGS)["checked_before_effect"]
