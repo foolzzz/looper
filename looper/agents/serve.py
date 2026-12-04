@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .llmrec.control import ProxyControl
+    from .subagents import SpawnService
     from .managers import ManagerFleet
 
 from .. import ops_config
@@ -54,7 +55,7 @@ from .channels.chat_routing import ChatResolver, ChatStop
 from .channels.telegram import TelegramChannelAdapter
 from .channels.web import WebChannelAdapter
 from . import admission, db_backup, keeper, output_gate, overload_recovery, self_check
-from .kept_run import KeeperSettings
+from .kept_run import DetachKind, KeeperSettings
 from .gate_courier import GateCourier
 from .gate_service import GateReminders
 from .drain import DrainPhase, DrainScope, DrainState
@@ -687,7 +688,12 @@ def shutdown_mode(*, keeper_on: bool, drain: DrainState, sig: int) -> ShutdownMo
 
 @dataclass
 class Fence:
-    """Loss bypasses normal shutdown: stop database writes and end only owned processes."""
+    """Loss bypasses normal shutdown: stop database writes and end only owned processes.
+
+    A lock that could not be confirmed (``LossKind.UNCONFIRMED``; run output was paused while it was degraded) first
+    hands the clean kept runs to the next server under ``KeptRun.detach``'s guard, with this server's epoch; proof of
+    loss never does. A lease degraded past ``DEGRADED_RESTART_SECONDS`` with a fresh connection still showing this
+    server as the holder restarts the planned way (``restart``)."""
 
     http_server: AgentHTTPServer | None = None
     worker_pool: WorkerPool | None = None
@@ -695,7 +701,9 @@ class Fence:
     exit_now: Callable[[int], Any] = os._exit
     runtime_root: Path | None = None
     lease: ControlPlaneLease | None = None
+    explorers: SpawnService | None = None
     _lost: bool = False
+    _restarting: bool = False
     _backstop: asyncio.TimerHandle | None = None
     _ending: asyncio.Task | None = None
 
@@ -710,19 +718,33 @@ class Fence:
             overload_recovery.write(self.runtime_root, self.lease.loss_kind.value,
                                     streams_paused_seconds=output_gate.current_pause_seconds())
         loop = asyncio.get_running_loop()
-        self._backstop = loop.call_later(SHUTDOWN_DEADLINE_SEC, self.exit, EXIT_LOCK_LOST)
+        if self._backstop is None:
+            self._backstop = loop.call_later(SHUTDOWN_DEADLINE_SEC, self.exit, EXIT_LOCK_LOST)
         connection.fence()
-        if self.worker_pool is not None:
+        # Only an unconfirmed loss out of the degraded state, whose output pause keeps every offset exact, hands
+        # runs over; while a restart is handing them over, a loss stops it here (a fenced run does not detach).
+        hand_over = (not self._restarting and self.lease is not None
+                     and self.lease.loss_kind is LossKind.UNCONFIRMED and output_gate.paused())
+        if self.worker_pool is not None and not hand_over:
             self.worker_pool.fence_kept()
         logger.error("fenced the database pool")
         if self.http_server is not None:
             self.http_server.close_listener()
             logger.error("closed the HTTP listener")
 
+        async def hand_over_then_close_proxy() -> None:
+            handed = await self._hand_over()
+            if self.worker_pool is not None:
+                self.worker_pool.fence_kept()  # the runs that did not detach: the next start ends them
+            if self.recording_proxy is not None:
+                await self.recording_proxy.close(handover=handed > 0)
+
         async def end_owned() -> None:
             try:
                 cleanups = [proc_tree.end_owned(deadline=10)]
-                if self.recording_proxy is not None:
+                if hand_over:
+                    cleanups.append(hand_over_then_close_proxy())
+                elif self.recording_proxy is not None and not self._restarting:
                     cleanups.append(self.recording_proxy.close())
                 results = await asyncio.gather(*cleanups, return_exceptions=True)
                 for result in results:
@@ -733,11 +755,73 @@ class Fence:
 
         self._ending = loop.create_task(end_owned())
 
+    def restart(self) -> None:
+        """Restart out of a long degraded state while the lock is still this server's: hand the clean kept runs and
+        the recording proxy over as a planned stop does, fence the database, release the lock and exit 75."""
+        if self._lost or self._restarting:
+            return
+        self._restarting = True
+        from . import proc_tree
+
+        proc_tree.fence_spawns()
+        if self.runtime_root is not None:
+            overload_recovery.write(self.runtime_root, overload_recovery.DEGRADED_RESTART,
+                                    streams_paused_seconds=output_gate.current_pause_seconds())
+        loop = asyncio.get_running_loop()
+        self._backstop = loop.call_later(SHUTDOWN_DEADLINE_SEC, self.exit, EXIT_LOCK_LOST)
+        if self.http_server is not None:
+            self.http_server.close_listener()
+
+        async def hand_over_and_release() -> None:
+            await self._hand_over()
+            connection.fence()  # before the lock can pass to another server
+            if self.worker_pool is not None:
+                self.worker_pool.fence_kept()  # the runs that did not detach: the next start ends them
+            if self.recording_proxy is not None:
+                await self.recording_proxy.close(handover=True)
+            if self.lease is not None:
+                await self.lease.release()
+
+        async def run() -> None:
+            try:
+                results = await asyncio.gather(proc_tree.end_owned(deadline=10), hand_over_and_release(),
+                                               return_exceptions=True)
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+            finally:
+                self.exit(EXIT_LOCK_LOST)
+
+        self._ending = loop.create_task(run())
+
+    async def _hand_over(self) -> int:
+        """Detach the clean kept Workers, Reviewers and explorers under the guard; how many were handed over."""
+        if self.worker_pool is None and self.explorers is None:
+            return 0
+        epoch = self.lease.epoch if self.lease is not None else None
+        if epoch is None:
+            return 0
+        handed = 0
+        try:
+            if self.worker_pool is not None:
+                outcomes = await self.worker_pool.detach_kept(epoch=epoch, guarded=True)
+                handed += len(outcomes.get(DetachKind.DETACHED, []))
+            if self.explorers is not None:
+                # Output is paused: a clean explorer is idle at once or not at all, so a short wait each.
+                handed += await self.explorers.detach(epoch=epoch, timeout=1.0, guarded=True, stop=self._lost_proven)
+        except Exception:
+            logger.exception("could not hand kept runs over before the exit")
+        logger.error("handed %d kept run(s) to the next server with epoch %d", handed, epoch)
+        return handed
+
+    def _lost_proven(self) -> bool:
+        return self._lost and self.lease is not None and self.lease.loss_kind is not LossKind.UNCONFIRMED
+
     def exit(self, code: int) -> None:
         # Loss wins even when a normal shutdown's deadline or second signal fires first.
-        if self._lost:
+        if self._lost or self._restarting:
             logger.error("exiting with 75")
-        self.exit_now(EXIT_LOCK_LOST if self._lost else code)
+        self.exit_now(EXIT_LOCK_LOST if self._lost or self._restarting else code)
 
 
 def stop_signal_handler(stop: asyncio.Event, *, exit_now: Callable[[int], Any] = os._exit,
@@ -945,6 +1029,7 @@ async def _run_agent_system_watched(
                     f"another looper serve already runs on this database: {exc.holder.describe()}. "
                     "Stop it first: one database runs one control plane.") from None
             fence.lease = lease
+            lease.on_restart = fence.restart
             lease.on_recovered = lambda seconds, paused: delayed_carry_on.append(
                 asyncio.ensure_future(overload_recovery.note_lease_episode(seconds, paused)))
     try:
@@ -1319,6 +1404,7 @@ async def _run_agent_system_watched(
                 keeper=KeeperSettings(epoch) if lease is not None else None,
                 on_stale=lease.lose if lease is not None else None), room, worker_pool=worker_pool)
             room_ops.subagents = explorers
+            fence.explorers = explorers.service
             planner_ops.subagents = PlannerSubagents(explorers)
             from ..db import tasks as task_rows
             from ..db.agent_spawns import CancelReason
@@ -1362,6 +1448,8 @@ async def _run_agent_system_watched(
                 startup_steps=startup.steps,
                 loop_watch=loop_watch,
             )
+            from .runtimes.dsh_sdk import steer as sdk_steer
+            sdk_steer.listen_for_bind(host, _local_url(host, port))  # the sdk Worker path's steer plugins pull from here
             from . import intent_rule_engine
             intent_rule_service = intent_rule_engine.IntentRuleService(platform, registry, drain=drain, dashboard_url=dashboard_url)
             intent_rule_engine.install(intent_rule_service)
@@ -1396,7 +1484,8 @@ async def _run_agent_system_watched(
             await supervisor.start_all()
             await fleet.sweep()
             expiry = worker_pool.schedule_candidate_expiry if lease is not None else None
-            delayed = overload_exit is not None and overload_exit.kind == LossKind.UNCONFIRMED.value
+            delayed = overload_exit is not None and overload_exit.kind in (LossKind.UNCONFIRMED.value,
+                                                                           overload_recovery.DEGRADED_RESTART)
 
             def after_delayed_resume() -> None:
                 # The exit record goes only once the delayed resume ran: a server that exits again while it

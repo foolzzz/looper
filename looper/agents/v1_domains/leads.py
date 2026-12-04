@@ -3,7 +3,7 @@
 from datetime import date, datetime, time, timedelta, timezone
 
 from ...db import lead_admin, message_leads, message_stream
-from .. import leads, leads_model as model
+from .. import leads, leads_model as model, message_parts
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
 from ..ops import ErrorCode, OpError
 from ..ops.service import _plain
@@ -16,7 +16,10 @@ _LEAD = _object({
     "id": _STR, "kind": _STR, "summary": _STR, "detail": _STR, "confidence": _STR, "state": _STR,
     "valid_until": _STR, "superseded_by": _NULL_STR, "sources": _array(_SOURCE), "sources_total": _INT}, closed=True)
 _SUBSCRIPTION = _object({"schedule_id": _STR, "name": _STR, "enabled": _BOOL, "project_id": _STR}, closed=True)
-_SETTINGS = _object({"enabled": _BOOL, "valid_days": _INT, "subscriptions": _array(_SUBSCRIPTION)}, closed=True)
+PART_VIEW = _object({"part": {"type": "string", "enum": [str(p) for p in message_parts.Part]}, "present": _BOOL,
+                     "reason": {"type": "string", "enum": [str(r) for r in message_parts.Reason]}}, closed=True)
+_SETTINGS = _object({"enabled": _BOOL, "valid_days": _INT, "subscriptions": _array(_SUBSCRIPTION),
+                     "parts": _array(PART_VIEW)}, closed=True)
 _EXTRACTION = {"type": "string", "enum": ["included", "excluded"]}
 _CHAT = _object({
     "chat_id": _STR, "name": _STR, "kind": _STR, "extraction": _EXTRACTION,
@@ -107,7 +110,7 @@ def _since(arguments):
 
 async def _settings():
     return {"enabled": await model.leads_enabled(), "valid_days": await model.valid_days(),
-            "subscriptions": await lead_admin.leads_subscriptions()}
+            "subscriptions": await lead_admin.leads_subscriptions(), "parts": await message_parts.views()}
 
 
 async def _mark(arguments):

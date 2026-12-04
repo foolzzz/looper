@@ -379,3 +379,159 @@ def test_recognize_once_records_spend_but_stores_nothing_when_disabled_during_a_
         finally:
             await service.stop()
     run_db(check, monkeypatch, setup=seed_role_configs)
+
+
+async def booked(pool, cost, *, at, state="done"):
+    """A recognition row of this chat that started at ``at`` and cost ``cost``."""
+    await pool.execute(
+        "INSERT INTO intent_recognitions(source_id,chat_id,range_from,range_to,requested_via,state,events_in_range,"
+        "cost_usd,created_at,finished_at) VALUES($1,'g',$2,$3,'dashboard',$4,1,$5,$6,$7)", SOURCE,
+        at - timedelta(hours=2), at - timedelta(hours=1), state, cost, at, None if state == "running" else at)
+
+
+def cap_service(tmp_path):
+    return intent_recognition.IntentRecognitions(SimpleNamespace(), runtime_root=tmp_path, claude_bin="unused",
+                                                 clock=lambda: NOW)
+
+
+def test_the_daily_cap_refuses_a_run_that_could_pass_it_and_admits_one_that_cannot(monkeypatch, tmp_path):
+    fake = processor_says(monkeypatch, REPLY)
+    async def check(pool):
+        await configured(pool)
+        await many(pool, 3)
+        await booked(pool, 4.5, at=NOW - timedelta(hours=3))  # default cap 5: 4.5 spent plus the $1 ceiling is over
+        service = cap_service(tmp_path)
+        await service.start()
+        try:
+            with pytest.raises(db_intents.IntentRefused, match="daily cap") as refused:
+                await service.begin(source_id=SOURCE, chat_id="g", requested_via="dashboard", reply=None)
+            assert refused.value.code == "conflict" and fake.calls == []
+            assert await pool.fetchval("SELECT count(*) FROM intent_recognitions") == 1
+            await pool.execute("UPDATE intent_recognitions SET cost_usd=3.9")  # 3.9 + 1 fits
+            await service.begin(source_id=SOURCE, chat_id="g", requested_via="dashboard", reply=None)
+            assert (await finished(service, pool))["state"] == "done" and len(fake.calls) == 1
+        finally:
+            await service.stop()
+    run_db(check, monkeypatch, setup=seed_role_configs)
+
+
+def test_the_daily_cap_counts_only_the_last_24_hours_and_reserves_a_running_run(monkeypatch, tmp_path):
+    processor_says(monkeypatch, REPLY)
+    async def check(pool):
+        await configured(pool)
+        await booked(pool, 4.9, at=NOW - timedelta(hours=25))  # outside the window: not counted
+        assert await intent_recognition.spent_in_window(pool, NOW) == 0
+        await booked(pool, 0.1, at=NOW - timedelta(hours=1), state="running")  # counted at its $1 ceiling
+        assert await intent_recognition.spent_in_window(pool, NOW) == 1.0
+        await pool.execute("INSERT INTO system_settings(key,value) VALUES('intents.on_request.daily_cap_usd','1.5')")
+        service = cap_service(tmp_path)
+        with pytest.raises(db_intents.IntentRefused, match="daily cap"):  # 1.0 reserved + 1.0 > 1.5, not "already running"
+            await service.begin(source_id=SOURCE, chat_id="g", requested_via="dashboard", reply=None)
+    run_db(check, monkeypatch, setup=seed_role_configs)
+
+
+OTHER = "stream_two"
+
+
+async def other_source(pool):
+    """A second source with the same group name and its own confirmed intents subscription."""
+    await source(pool, OTHER)
+    await chat(pool, "g", name="Synthetic group", source_id=OTHER)
+    await pool.execute("INSERT INTO schedules(id,project_id,name,cron,timezone,requirement,kind,run_budget_usd,"
+                       "run_timeout_mode,run_timeout_seconds) VALUES('s2','p','Synthetic intents two','*/10 * * * *',"
+                       "'UTC',$1,'subscription',0.3,'seconds',20)", extraction.INTENTS_INSTRUCTIONS)
+    await db_subs.create(pool, "s2", subscriptions.preset("intents", source_id=OTHER, zone_name="UTC")["subscription"])
+    row = await db_schedules.get_schedule("s2")
+    await db_subs.update(pool, "s2", {"target_confirmed_at": NOW,
+                                     "target_confirmed_version": await subscriptions.config_version(row)})
+
+
+def held_runs(monkeypatch):
+    """Admitted runs stay running (reserved at their $1 ceiling) and call no processor."""
+    async def idle(self, rid):
+        return None
+
+    monkeypatch.setattr(intent_recognition.IntentRecognitions, "_run", idle)
+
+
+def test_two_sources_starting_at_once_get_one_admission_when_the_cap_has_room_for_one(monkeypatch, tmp_path):
+    held_runs(monkeypatch)
+    real, checked, both = intent_recognition._within_daily_cap, [], asyncio.Event()
+
+    async def racing(conn, now):
+        await real(conn, now)
+        checked.append(now)
+        if len(checked) == 2:
+            both.set()
+        try:  # keep the checked admission open: without the lock, the other start passes its check meanwhile
+            await asyncio.wait_for(both.wait(), 1.0)
+        except asyncio.TimeoutError:
+            pass
+
+    monkeypatch.setattr(intent_recognition, "_within_daily_cap", racing)
+
+    async def check(pool):
+        await configured(pool)
+        await other_source(pool)
+        await pool.execute("INSERT INTO system_settings(key,value) VALUES('intents.on_request.daily_cap_usd','1.5')")
+        service = cap_service(tmp_path)
+        try:
+            results = await asyncio.gather(*(service.begin(source_id=sid, chat_id="g", requested_via="dashboard",
+                                                           reply=None) for sid in (SOURCE, OTHER)),
+                                           return_exceptions=True)
+            admitted = [result for result in results if isinstance(result, dict)]
+            refused = [result for result in results if isinstance(result, db_intents.IntentRefused)]
+            assert (len(admitted), len(refused)) == (1, 1), results
+            assert "daily cap" in str(refused[0]) and refused[0].code == "conflict"
+            assert await pool.fetchval("SELECT count(*) FROM intent_recognitions") == 1
+            assert len(checked) == 1  # the second start checked only after the first was stored
+        finally:
+            await service.stop()
+    run_db(check, monkeypatch, setup=seed_role_configs)
+
+
+def test_the_daily_cap_sums_the_runs_of_every_source(monkeypatch, tmp_path):
+    held_runs(monkeypatch)
+
+    async def check(pool):
+        await configured(pool)
+        await other_source(pool)
+        await booked(pool, 0.8, at=NOW - timedelta(hours=2))  # spent on the first source
+        await pool.execute("INSERT INTO system_settings(key,value) VALUES('intents.on_request.daily_cap_usd','1.5')")
+        service = cap_service(tmp_path)
+        try:
+            with pytest.raises(db_intents.IntentRefused, match="daily cap"):  # 0.8 elsewhere + the $1 ceiling > 1.5
+                await service.begin(source_id=OTHER, chat_id="g", requested_via="dashboard", reply=None)
+            assert await pool.fetchval("SELECT count(*) FROM intent_recognitions WHERE source_id=$1", OTHER) == 0
+            await pool.execute("UPDATE system_settings SET value='2' WHERE key='intents.on_request.daily_cap_usd'")
+            await service.begin(source_id=OTHER, chat_id="g", requested_via="dashboard", reply=None)  # 1.8 fits 2
+            assert await intent_recognition.spent_in_window(pool, NOW) == pytest.approx(1.8)
+            with pytest.raises(db_intents.IntentRefused, match="daily cap"):  # the running one counts on both sources
+                await service.begin(source_id=SOURCE, chat_id="g", requested_via="dashboard", reply=None)
+        finally:
+            await service.stop()
+    run_db(check, monkeypatch, setup=seed_role_configs)
+
+
+def test_the_daily_cap_setting_is_validated_stored_and_read_back(monkeypatch):
+    async def check(pool):
+        await configured(pool)
+        assert (await intent_recognition.list_recognitions(db=pool))["daily_cap_usd"] == 5.0
+        await booked(pool, 0.4, at=datetime.now(timezone.utc) - timedelta(hours=1))
+        shown = await intent_recognition.settings_put(daily_cap_usd=2.5, db=pool)
+        assert (shown["daily_cap_usd"], shown["spent_24h_usd"], shown["enabled"]) == (2.5, 0.4, True)
+        shown = await intent_recognition.settings_put(False, db=pool)  # the switch alone leaves the cap
+        assert (shown["daily_cap_usd"], shown["enabled"]) == (2.5, False)
+        for bad in (-1, 100.5, True, "3", float("nan"), float("inf")):
+            with pytest.raises(ValueError):
+                await intent_recognition.settings_put(daily_cap_usd=bad, db=pool)
+        with pytest.raises(ValueError):
+            await intent_recognition.settings_put(db=pool)
+        for stored in ("abc", "-3", "nan", "1000"):  # a stored value that is not a usable cap is the default
+            await pool.execute("UPDATE system_settings SET value=$1 WHERE key='intents.on_request.daily_cap_usd'", stored)
+            assert (await intent_recognition.list_recognitions(db=pool))["daily_cap_usd"] == 5.0
+        await intent_recognition.settings_put(True, daily_cap_usd=0, db=pool)  # 0 refuses every run
+        with pytest.raises(db_intents.IntentRefused, match="daily cap"):
+            await intent_recognition.IntentRecognitions(SimpleNamespace(), runtime_root=None).begin(
+                source_id=SOURCE, chat_id="g", requested_via="dashboard", reply=None)
+    run_db(check, monkeypatch, setup=seed_role_configs)

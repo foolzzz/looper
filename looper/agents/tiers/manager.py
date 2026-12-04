@@ -91,7 +91,7 @@ from ..gate_service import dashboard_target as gate_dashboard_target, gate_chat 
 from ..library import EMPTY_LIBRARY, load_installed
 from ..run_usage import Usage
 from ..reported_files import prompt_name
-from .. import leads_model, manager_persona_context, manager_turn_context, operator_profile, research_order, session_switch, untrusted as untrusted_text
+from .. import leads_model, message_parts, manager_persona_context, manager_turn_context, operator_profile, research_order, session_switch, untrusted as untrusted_text
 from ..turn_context import TURN_CONTEXT_CONTRACT, render as render_turn_context
 from ..research_order import ResearchSources
 from ..runtimes import CLAUDE_CODE, ImageInput, InProcessTools, ReportsContext, ResidentSession
@@ -1318,7 +1318,7 @@ class ManagerAgent:
         except Exception:
             logger.debug("could not load manager config from database", exc_info=True)
         try:
-            self._leads_on = await leads_model.leads_enabled()
+            self._leads_on = (await message_parts.leads_state()).present
             self._vault_on = await ops_vault.manager_vault() is not None
         except Exception:
             logger.debug("could not read leads.enabled; keeping the last value", exc_info=True)
