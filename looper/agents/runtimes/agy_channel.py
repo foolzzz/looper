@@ -30,7 +30,14 @@ READ_ONLY_KINDS = frozenset({"read", "search"})
 # A run with every tool: what changes files, runs commands, fetches pages, or is another kind the agent defines
 # (its MCP tools arrive as ``other``). An unknown kind, or a missing one, is refused.
 FULL_KINDS = frozenset({"read", "search", "edit", "delete", "move", "execute", "fetch", "other"})
-_AUTH_ERROR = re.compile(r"(?i)\b(auth(?:entication|orization)?|sign[ -]?in|log[ -]?in|credentials?|unauthori[sz]ed)\b")
+# agy reports no typed authentication error (ACP's -32000 code is the generic server error: quota errors use it too),
+# so the match is text, and narrow: the CLI's own sign-in wording. Words such as credentials, authorization or login
+# also appear in unrelated errors (an MCP server's, say) and do not match. A false match is cheap anyway: it only makes
+# the next launch probe the login again, and the probe decides.
+_AUTH_ERROR = re.compile(r"(?i)\b(please sign[ -]?in|not signed in|sign[ -]?in required|authentication (?:failed|required)"
+                         r"|unauthenticated)\b")
+# A rate-limit or quota error: the JSON-RPC code or ``data`` status 429 is typed, these words in the message are text.
+_RATE_LIMIT_TEXT = re.compile(r"(?i)\b429\b|rate[ _-]?limit|resource[ _-]?exhausted|quota")
 _DENIED_INPUT_CHARS = 500
 _ERROR_CHARS = 300
 
@@ -73,6 +80,7 @@ class AgyChannel:
         self._denials: list[dict[str, str]] = []
         self._can_add_directories = False
         self._login_required = False
+        self._rate_limited: bool | None = None  # None: no rate-limit error; True: typed 429; False: from the text
         self._cancel_sent = False
 
     # --- Output ---
@@ -212,10 +220,20 @@ class AgyChannel:
             event["modelUsage"] = {self._model or "agy": tokens}
         if self._denials:
             event["permission_denials"] = self._denials
+        from . import agy_login
+
         if error:
             event["errors"] = [error]
+            if self._rate_limited is not None:
+                event["api_error_status"] = 429
+                event["api_error_typed"] = self._rate_limited
             if self._login_required:
+                # Never a silent failure: the run says why, and the login state (Needs you) hears of it at once.
+                event["errors"] = [f"{agy_login.SIGNED_OUT_NOTICE}: {error}"]
                 event["login_required"] = True
+                agy_login.note_run_signed_out()
+        else:
+            agy_login.note_run_succeeded()
         return event
 
     def _failed(self, response: Mapping[str, Any], method: str) -> str:
@@ -227,6 +245,13 @@ class AgyChannel:
         text = redact(text)[:_ERROR_CHARS] if isinstance(text, str) else "no message"
         if _AUTH_ERROR.search(text):
             self._login_required = True
+        data = error.get("data") if isinstance(error, Mapping) else None
+        statuses = (error.get("code") if isinstance(error, Mapping) else None,
+                    *((data.get(key) for key in ("status", "httpStatus", "statusCode")) if isinstance(data, Mapping) else ()))
+        if any(type(status) is int and status == 429 for status in statuses):
+            self._rate_limited = True
+        elif _RATE_LIMIT_TEXT.search(text) and not self._login_required:
+            self._rate_limited = False
         return f"agy {method} failed: {text}"
 
     # --- The run ---
