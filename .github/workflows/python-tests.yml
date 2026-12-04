@@ -279,15 +279,51 @@ jobs:
           RUNNER_TRACKING_ID="" setsid nohup bash -c 'while docker exec "$PG_ID" true 2>/dev/null; do docker exec "$PG_ID" df -m /var/lib/postgresql/data 2>/dev/null | awk "NR==2{print \$3}" >> "$RUNNER_TEMP/tmpfs-used.log"; sleep 5; done' </dev/null >/dev/null 2>&1 &
 
       - name: Run the tests
+        id: tests
         if: needs.changes.outputs.docs_only != 'true'
+        # Pool only: a failure here is judged by the rerun step below, which fails the job unless every failed test
+        # passed on its rerun. Hosted shards keep the failure as the result.
+        continue-on-error: ${{ matrix.runner == 'phy-looper' }}
+        env:
+          # Pool only: the test guard writes its session-level failures here (they are not in the JUnit file); the
+          # rerun step reruns nothing unless the file exists and lists none. Empty on hosted runners: nothing written.
+          PYTEST_LOOPER_SESSION_REPORT: ${{ matrix.runner == 'phy-looper' && 'agent-shard-session.json' || '' }}
         # Let idle workers take queued slow cases instead of leaving one worker with a long tail. The partition tests
         # (tests/test_ci_shards.py, about 11 min of real collections) run in their own job, not on a shard's critical path.
         # A test running longer than 240 s dumps every thread's stack (no kill). Near the job limit pytest gets SIGINT
         # so it prints the tests in flight, the durations table and the JUnit file; the step still fails (exit 124 or 130).
+        # The step's exit status is also written to its outputs (the pool's rerun step reads it); the trap exits with
+        # that same status even if the write fails.
         run: |
+          trap 'rc=$?; set +e; echo "exit_code=$rc" >> "$GITHUB_OUTPUT"; exit "$rc"' EXIT
           remaining=$(( TEST_INTERRUPT_AT - $(date +%s) ))
           if (( remaining < 60 )); then remaining=60; fi
           timeout --signal=INT --kill-after=60s "${remaining}s" uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -o faulthandler_timeout=240 --ignore=tests/test_ci_shards.py -m "not installed and not provenance"
+
+      - name: Rerun the failed tests once (pool only)
+        # Only the tests that failed in the first run, with its selection and workers. The shard passes only when all
+        # of them pass the second time; they are listed in the job summary and in a flaky-<run id>-<shard> artifact
+        # (scripts/ci/flaky_report.py counts them). Only a first run that exited with 1 (the session finished, some
+        # tests failed) is rerun: an interrupted or crashed run, a timeout, a test-guard failure in the session
+        # report (or no report), no failed test, too many, or the deadline too close fails the job here exactly as it
+        # did before. The rerun drops LOOPER_TEST_SHARD: the last-failed cache holds only this shard's failures, and
+        # the shard hook would split that small set again and drop most of it. Every value from the workflow reaches
+        # the script through env.
+        if: needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper' && steps.tests.outcome == 'failure'
+        env:
+          FIRST_EXIT_CODE: ${{ steps.tests.outputs.exit_code }}
+          SHARD: ${{ matrix.shard }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          rerun_rc=skipped
+          if python scripts/ci/flaky_rerun.py plan --junit agent-shard-junit.xml --session-report agent-shard-session.json --exit-code "$FIRST_EXIT_CODE" --deadline "$TEST_INTERRUPT_AT"; then
+            remaining=$(( TEST_INTERRUPT_AT - $(date +%s) ))
+            set +e
+            timeout --signal=INT --kill-after=60s "${remaining}s" env -u LOOPER_TEST_SHARD -u LOOPER_TEST_SHARD_BY uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --last-failed --last-failed-no-failures none --junitxml=agent-shard-rerun-junit.xml -o junit_family=xunit1 -o faulthandler_timeout=240 --ignore=tests/test_ci_shards.py -m "not installed and not provenance"
+            rerun_rc=$?
+            set -e
+          fi
+          python scripts/ci/flaky_rerun.py record --first agent-shard-junit.xml --second agent-shard-rerun-junit.xml --rerun-rc "$rerun_rc" --out-dir flaky --run-id "$GITHUB_RUN_ID" --shard "$SHARD" --run-url "$RUN_URL"
 
       - name: Report the pool shard's memory use
         # Numbers only. The database's tmpfs is charged to the database container's memory cgroup, not to the job's.
@@ -310,6 +346,14 @@ jobs:
           name: agent-shard-junit-${{ matrix.shard }}-of-${{ matrix.total }}
           path: agent-shard-junit.xml
           retention-days: 7
+
+      - name: Upload the tests that passed on rerun
+        if: always() && needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper' && hashFiles('flaky/*.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: flaky-${{ github.run_id }}-${{ matrix.shard }}
+          path: flaky/*.json
+          retention-days: 14
 
       - name: Report docs-only success
         if: needs.changes.outputs.docs_only == 'true'
