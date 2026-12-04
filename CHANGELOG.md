@@ -18,6 +18,8 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+- **A configuration export without secrets no longer contains env values (provider, settings layers, MCP, command schedules); it keeps the names.** Each value is the secret placeholder; "include secrets" writes them as before. Importing such a file keeps the values already stored; a variable the file has no stored value for is left out and listed under the secrets still to fill in.
+
 ## [2.15.59] - 2026-12-04
 
 Frozen at `d9494e899`: everything merged to main after the v2.15.58 cut `c1f7f9d5d` except the v2.15.58 release merge ([#2113](https://github.com/foolzzz/looper/pull/2113)): #2019, #2022, #2052, #2091, #2101, #2118, #1920, #2038, #2049, #2064, #2098, #2110 and #2128. No migration and no dependency change.
