@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from urllib.parse import quote
 from uuid import uuid4
 
 from .. import chat_settings
@@ -29,6 +30,8 @@ from .lark_content import ResourceRef
 logger = logging.getLogger(__name__)
 _CONSUMER_STDERR_LINES = 5
 _CONSUMER_STOP_GRACE_SEC = 5.0
+# Card-press event ids remembered to drop a redelivered press.
+_CARD_EVENTS_KEPT = 1024
 # A message read's first try; the rest of its time goes to the second. Measured through lark-cli: a single read
 # takes 4–5 s (about 1.5 s of it lark-cli's own start and sign-in, the rest the platform's), the batch read of
 # the same message about 3 s; on a long merged forward the platform sometimes gives up after about 5 s.
@@ -100,7 +103,7 @@ class LarkTransport(Protocol):
 
 # All protocol writes require explicit wrappers. Forward only reviewed reads/receive state, so a newly added
 # transport write cannot silently bypass the gateway even before it is added to the protocol.
-LARK_WRITE_METHODS: frozenset[str] = frozenset({'send', 'reply', 'edit', 'react'})
+LARK_WRITE_METHODS: frozenset[str] = frozenset({'send', 'reply', 'edit', 'react', 'send_card', 'reply_card', 'update_card'})
 _LARK_READ_ATTRIBUTES = frozenset({'download', 'events', 'names', 'available', 'consumer_started',
                                  'get_message', 'list_messages', 'list_threads', 'list_thread_messages',
                                  'chat_mode'})  # card authorization checks whether the source chat is direct
@@ -320,6 +323,8 @@ class CliTransport:
     """Send through lark-cli and consume one event subprocess per connection."""
 
     kind = LarkTransportKind.CLI
+    CARD_POLL_SECONDS = 10.0
+    CARD_RESTART_SECONDS = 10.0
 
     def __init__(self, profile: str = "", *, max_event_bytes: int = DEFAULT_MAX_EVENT_BYTES) -> None:
         self._profile = profile
@@ -327,6 +332,9 @@ class CliTransport:
         self.consumer_started = asyncio.Event()
         self._history_chat_types: dict[str, str] = {}
         self.on_thread_activity: Callable[[str, str], Awaitable[None]] | None = None
+        # Whether the card buttons are on (the channel sets it); None: no card consumer, ever.
+        self.cards_enabled: Callable[[], Awaitable[bool]] | None = None
+        self._card_events_seen: dict[str, None] = {}
 
     async def _history_chat_type(self, chat_id: str) -> str:
         # History omits chat mode. Never infer p2p from a missing mention: that would admit group chatter.
@@ -497,6 +505,43 @@ class CliTransport:
     async def react(self, message_id: str) -> None:
         await lark_cli.run(lark_cli.reaction_command(message_id, profile=self._profile))
 
+    async def send_card(self, card: dict[str, Any], *, chat_id: str | None = None, user_id: str | None = None,
+                        idempotency_key: str | None = None) -> tuple[str | None, str | None]:
+        """Send an interactive card as the bot: the message it became and its chat."""
+        try:
+            argv = lark_cli.send_card_command(card, chat_id=chat_id, user_id=user_id, profile=self._profile,
+                                              idempotency_key=idempotency_key)
+        except ValueError as exc:
+            raise lark_cli.LarkCliError(str(exc), not_sent=True) from exc
+        return self._sent_card(await lark_cli.run_json(argv, keep_result=True))
+
+    async def reply_card(self, message_id: str, card: dict[str, Any], *, idempotency_key: str | None = None,
+                         reply_in_thread: bool = False) -> tuple[str | None, str | None]:
+        try:
+            argv = lark_cli.reply_card_command(message_id, card, profile=self._profile,
+                                               idempotency_key=idempotency_key, reply_in_thread=reply_in_thread)
+        except ValueError as exc:
+            raise lark_cli.LarkCliError(str(exc), not_sent=True) from exc
+        return self._sent_card(await lark_cli.run_json(argv, keep_result=True))
+
+    @staticmethod
+    def _sent_card(answer: dict[str, Any]) -> tuple[str | None, str | None]:
+        data = answer.get("data") if isinstance(answer.get("data"), dict) else answer
+        chat = data.get("chat_id") if isinstance(data, dict) else None
+        return lark_cli.sent_message_id(answer), str(chat) if chat else None
+
+    async def update_card(self, message_id: str, card: dict[str, Any]) -> None:
+        """Replace a card the bot sent (everyone in the chat sees the new one)."""
+        await lark_cli.run(lark_cli.update_card_command(message_id, card, profile=self._profile))
+
+    async def chat_mode(self, chat_id: str) -> str | None:
+        """A chat's mode as the platform says it (``p2p``, ``group``, ``topic``)."""
+        info = await lark_cli.run_json([
+            *lark_cli._base(self._profile), "api", "GET", f"/open-apis/im/v1/chats/{quote(chat_id, safe='')}",
+            "--as", "bot"])
+        data = info.get("data")
+        return data.get("chat_mode") if isinstance(data, dict) else None
+
     async def download(self, message_id: str, ref: ResourceRef, part: Path, *, max_bytes: int) -> None:
         answer = await lark_cli.run_json(lark_cli.resource_command(
             message_id, ref.key, ref.kind.value, part.name, profile=self._profile), timeout=30, cwd=part.parent)
@@ -522,6 +567,142 @@ class CliTransport:
         self._history_chat_types.clear()
 
     async def events(self) -> AsyncIterator[dict[str, Any]]:
+        """The messages the bot receives and, while ``cards_enabled`` says the card buttons are on, the presses of
+        its cards (a second lark-cli subscription: lark-cli subscribes to one event per process). Without
+        ``cards_enabled`` this is the message stream alone, as it always was."""
+        if self.cards_enabled is None:
+            async for event in self._message_events():
+                yield event
+            return
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        end = object()
+
+        async def pump_messages() -> None:
+            try:
+                async for event in self._message_events():
+                    await queue.put(event)
+            except Exception as exc:
+                await queue.put(exc)
+            else:
+                await queue.put(end)
+
+        tasks = [asyncio.create_task(pump_messages()), asyncio.create_task(self._card_supervisor(queue))]
+        try:
+            while True:
+                item = await queue.get()
+                if item is end:
+                    return
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+    async def _card_supervisor(self, queue: asyncio.Queue[Any]) -> None:
+        """Run the card-press consumer while the switch is on; stop it when the switch goes off and start it again
+        after it died, never faster than ``CARD_RESTART_SECONDS``."""
+        assert self.cards_enabled is not None
+        consumer: asyncio.Task[None] | None = None
+        retry_at = 0.0
+        loop = asyncio.get_running_loop()
+        try:
+            while True:
+                try:
+                    on = bool(await self.cards_enabled())
+                except Exception:
+                    logger.warning("cannot tell whether card buttons are on; the card consumer is not started",
+                                   exc_info=True)
+                    on = False
+                if consumer is not None and consumer.done():
+                    consumer = None
+                    retry_at = loop.time() + self.CARD_RESTART_SECONDS
+                if on and consumer is None and loop.time() >= retry_at:
+                    consumer = asyncio.create_task(self._pump_cards(queue))
+                elif not on and consumer is not None:
+                    await self._stop_task(consumer)
+                    consumer = None
+                await asyncio.sleep(self.CARD_POLL_SECONDS)
+        finally:
+            if consumer is not None:
+                await self._stop_task(consumer)
+
+    @staticmethod
+    async def _stop_task(task: asyncio.Task[None]) -> None:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+
+    async def _pump_cards(self, queue: asyncio.Queue[Any]) -> None:
+        async for event in self._card_events():
+            await queue.put(event)
+
+    def _card_press(self, line: str) -> dict[str, Any] | None:
+        """One press as the adapter's ``_card_action`` takes it, or None for a line that is not a press of one of
+        our buttons (not JSON, no ``looper`` value in ``action_value``) or one seen before (by ``event_id``)."""
+        try:
+            raw = json.loads(line)
+            action = raw.get("action_value")
+            value = (json.loads(action) if isinstance(action, str) else action).get("looper")
+        except (ValueError, AttributeError):
+            logger.debug("skipping a card event that is not a press of our buttons")
+            return None
+        if not isinstance(value, str) or not value:
+            return None
+        event_id = raw.get("event_id")
+        if isinstance(event_id, str) and event_id:
+            if event_id in self._card_events_seen:
+                return None
+            self._card_events_seen[event_id] = None
+            while len(self._card_events_seen) > _CARD_EVENTS_KEPT:
+                del self._card_events_seen[next(iter(self._card_events_seen))]
+        return {"type": lark_cli.CARD_EVENT, "event_id": event_id if isinstance(event_id, str) else "",
+                "operator_id": str(raw.get("operator_id") or ""), "chat_id": str(raw.get("chat_id") or ""),
+                "message_id": str(raw.get("message_id") or ""), "value": value}
+
+    async def _card_events(self) -> AsyncIterator[dict[str, Any]]:
+        """The presses one card consumer reports, until it ends; the process is stopped whenever this ends."""
+        process = await _spawn_consumer(lark_cli.card_consume_command(self._profile), lark_cli.environment())
+        assert process.stdout is not None and process.stderr is not None
+        stderr_tail: deque[str] = deque(maxlen=_CONSUMER_STDERR_LINES)
+
+        async def _read_stderr() -> None:
+            assert process.stderr is not None
+            async for raw in process.stderr:
+                text = raw.decode("utf-8", errors="replace").strip()
+                if text:
+                    stderr_tail.append(text[:300])
+
+        stderr_task = asyncio.create_task(_read_stderr())
+        stopped = False
+        try:
+            async for raw_line in _bounded_lines(process.stdout, self._max_event_bytes):
+                if isinstance(raw_line, _Oversized):
+                    continue  # a press is small; a line over the cap is not one
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line and (press := self._card_press(line)) is not None:
+                    yield press
+        except (asyncio.CancelledError, GeneratorExit):
+            stopped = True
+            raise
+        finally:
+            await _stop_consumer(process)
+            close_pipes = getattr(process, "close_pipes", None)
+            if close_pipes is not None:
+                close_pipes()
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            if not stopped and stderr_tail:
+                logger.warning("lark card consumer stopped (exit %s); its last output: %s",
+                               process.returncode, " | ".join(stderr_tail))
+
+    async def _message_events(self) -> AsyncIterator[dict[str, Any]]:
         """Keep stdin open until cancellation, then let lark-cli end its subscription."""
         self.consumer_started.clear()
         process = await _spawn_consumer(lark_cli.consume_command(self._profile), lark_cli.environment())
@@ -680,6 +861,23 @@ class GatedLarkTransport:
     async def aclose(self) -> None:
         await self.gateway.stop()
         await self.inner.aclose()
+
+    async def send_card(self, card: dict[str, Any], **kwargs: Any) -> tuple[str | None, str | None]:
+        if not self._enabled():
+            return await self.inner.send_card(card, **kwargs)
+        return await self.gateway.write("send", lambda: self.inner.send_card(card, **kwargs),
+                                        keyed=kwargs.get("idempotency_key") is not None)
+
+    async def reply_card(self, message_id: str, card: dict[str, Any], **kwargs: Any) -> tuple[str | None, str | None]:
+        if not self._enabled():
+            return await self.inner.reply_card(message_id, card, **kwargs)
+        return await self.gateway.write("reply", lambda: self.inner.reply_card(message_id, card, **kwargs),
+                                        keyed=kwargs.get("idempotency_key") is not None)
+
+    async def update_card(self, message_id: str, card: dict[str, Any]) -> None:
+        if not self._enabled():
+            return await self.inner.update_card(message_id, card)
+        await self.gateway.edit(message_id, lambda: self.inner.update_card(message_id, card))
 
     async def react(self, message_id: str) -> None:
         if not self._enabled():

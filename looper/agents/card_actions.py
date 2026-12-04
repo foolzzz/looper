@@ -45,7 +45,7 @@ OPEN_ID = re.compile(r"ou_[A-Za-z0-9]+")
 
 ENABLED_KEY = "cards.actions.enabled"
 # The channel types whose adapter sends buttons and receives their presses; any other shows the card's text.
-BUTTON_CHANNELS = frozenset({"lark_bot", "telegram"})
+BUTTON_CHANNELS = frozenset({"lark", "lark_bot", "telegram"})
 # How long a channel waits for a press's answer (Lark gives 3 s); past it the channel is told it was received and
 # the card is updated when the action ends.
 ANSWER_SECONDS = 2.5
@@ -340,6 +340,16 @@ async def _finish_late(task: asyncio.Task[Answer], update: Callable[[Card], Awai
         await _update_later(_ready(answer.card), update)
     if answer.later is not None:
         await _update_later(answer.later, update)
+
+
+async def pending_card(value: str, channel_id: str) -> Card | None:
+    """The card a press is working on, as the channel shows it meanwhile: its text and ``RECEIVED``, no buttons;
+    None when the press names no card of this channel."""
+    token = value.partition(":")[0]
+    row = await db_cards.get(token) if token else None
+    if row is None or row["channel_id"] != channel_id:
+        return None
+    return Card.from_dict(row["payload"].get("card") or {}).settled(f"⏳ {RECEIVED}")
 
 
 async def _ready(card: Card) -> Card:

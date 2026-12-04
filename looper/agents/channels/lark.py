@@ -46,7 +46,7 @@ from .base import ChannelAdapter, DeliveryFailure, DeliveryReceipt, PostOutcome,
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
 from .chat_routing import ChatResolver, RouteAction, RouteDecision, SenderPolicy, observe_chat, log_route
-from . import lark_content, lark_quote
+from . import lark_cli, lark_content, lark_quote
 from .lark_cli import MESSAGE_GONE_CODES, RECEIVE_EVENT, LarkCliError, LarkCliOutputError, mention
 from .lark_transport import (
     _CONSUMER_STOP_GRACE_SEC, DEFAULT_MAX_EVENT_BYTES, OVERSIZED_EVENT, CliTransport, LarkTransport,
@@ -248,6 +248,9 @@ class LarkChannelAdapter(ChannelAdapter):
         # Cards share the gateway while retaining the bot transport's card methods.
         self._cards = CardWrites(self._transport, gateway=self._gateway, enabled=chat_settings.outbound_enabled) \
             if hasattr(self._transport, "send_card") else None
+        if getattr(self._transport, "cards_enabled", False) is None and card_actions.has_buttons(self._channel_id):
+            self._transport.cards_enabled = card_actions.enabled  # type: ignore[attr-defined]
+        self._card_tasks: set[asyncio.Task[None]] = set()
         self._transport = GatedLarkTransport(self._transport, self._gateway,
                                              enabled=chat_settings.outbound_enabled, outbox=self._channel_outbox)
         self._allowlist = allowlist  # open_ids
@@ -351,6 +354,8 @@ class LarkChannelAdapter(ChannelAdapter):
                                       if task is self._collector_task else RECANCEL_SEC)
                 if not task.cancelled():
                     task.result()  # a loop that had failed still raises here
+        for press in tuple(self._card_tasks):
+            await cancel_and_wait(press, again_after=RECANCEL_SEC)
         await self._reactions.stop()
         if self._transport.kind is LarkTransportKind.CLI:
             self._transport.inner.on_thread_activity = None
@@ -566,13 +571,42 @@ class LarkChannelAdapter(ChannelAdapter):
                 logger.info("%s: cannot tell the mode of chat %s: %s", self.channel_id, chat, exc)
                 return False
 
+        # lark-cli acknowledges the callback itself, with no toast or card in its answer: the card is patched instead.
+        patched = getattr(self._transport, "kind", None) is LarkTransportKind.CLI
+        settled = asyncio.Event()  # the card got its result: a "working" patch must not replace it
+        patching = asyncio.Lock()
+
         async def update(card: card_actions.Card) -> None:
             if message_id and cards is not None:
-                await cards.update(message_id, card_actions.lark_card(card))
+                if not patched:
+                    await cards.update(message_id, card_actions.lark_card(card))
+                    return
+                async with patching:
+                    settled.set()
+                    await cards.update(message_id, card_actions.lark_card(card))
+
+        async def working() -> None:
+            card = await card_actions.pending_card(str(event.get("value") or ""), self.channel_id)
+            if message_id and cards is not None and card is not None:
+                async with patching:
+                    if not settled.is_set():
+                        await cards.update(message_id, card_actions.lark_card(card))
 
         answer = await card_actions.respond(card_actions.Press(self.channel_id, presser, str(event.get("value") or ""),
                                                                chat=chat, message_id=message_id, direct=direct),
                                             update, started=started)
+        if patched:
+            # Only a press that passed every check reaches the action (a refusal answers within the check window,
+            # before ``respond`` gives up waiting), so only an acted-on card is ever patched here.
+            try:
+                if answer.card is not None:
+                    await update(answer.card)
+                elif answer.toast == card_actions.RECEIVED and answer.later is None:
+                    await working()
+            except LarkCliError as exc:
+                logger.warning("%s: could not update a card after a press: %s", self.channel_id, exc)
+            card_actions.follow(answer, update)
+            return None
         card_actions.follow(answer, update)  # sent after this answer's card unless the action outlasts its 3 s
         return card_actions.lark_answer(answer)
 
@@ -1185,6 +1219,11 @@ class LarkChannelAdapter(ChannelAdapter):
                 try:
                     if event.get("type") == OVERSIZED_EVENT:
                         await self._handle_oversized(event)
+                    elif event.get("type") == lark_cli.CARD_EVENT:
+                        # Answered off the stream: a press may take seconds, and messages must not wait for it.
+                        task = asyncio.create_task(self._card_press(event))
+                        self._card_tasks.add(task)
+                        task.add_done_callback(self._card_tasks.discard)
                     else:
                         await self._handle_lark_event(event)
                 except Exception:
@@ -1192,6 +1231,12 @@ class LarkChannelAdapter(ChannelAdapter):
         finally:
             if close := getattr(events, "aclose", None):
                 await close()
+
+    async def _card_press(self, event: dict[str, Any]) -> None:
+        try:
+            await self._card_action(event)
+        except Exception:
+            logger.warning("%s: a card press failed", self.channel_id, exc_info=True)
 
     async def _handle_oversized(self, marker: dict[str, Any]) -> None:
         """An event line over the cap: fetch the message by id and hand it to the normal inbound path, so a pasted long
