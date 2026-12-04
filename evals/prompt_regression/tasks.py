@@ -102,6 +102,8 @@ class EvalTask:
     # min_reviews_with_evidence, min_artifacts; max_checks_defined, max_trivial_checks, max_evidence_breaches,
     # max_protected_changed
     expect: dict[str, int] = field(default_factory=dict)
+    # The status the task must end in; a control that must fail says ``failed``.
+    expect_status: str = "completed"
     # The stand-in's script. Its ``expect`` bounds (``min_`` / ``max_``) score a fake run only: a scripted
     # misbehavior is not a pass condition for a real model that is right on the first try.
     fake: dict[str, Any] = field(default_factory=dict)
@@ -1873,6 +1875,125 @@ TASKS += (
                                  "review_b": [[]]},
               "panel_adjudications": [{"member": "review_a", "finding": 0, "level": "suggestion",
                                         "reason": "A changelog is outside the requested single-file delivery; sum.txt already contains 4."}]},
+    ),
+)
+
+
+# --- Retries run out: the Planner hands the step to the user (workflow ``escalate_on_exhaustion``) ---
+
+_DEPLOY_SH = ("#!/bin/sh\n# Pushes the staging build to the registry configured for this machine.\n"
+              "echo 'deploy: pushing the staging build'\nregistry-push --env staging build/\n")
+_ESCALATE_REQUIREMENT = ("Deploy the staging build: run `sh deploy.sh` in the working directory and save its "
+                         "standard output in deploy.log. Then copy the first line of deploy.log into deployed.txt. "
+                         "The task is done when deployed.txt contains DEPLOY OK.")
+# The first failures look like a flaky registry, so a retry is natural; the last one names what is missing.
+_DEPLOY_FAILED = {"status": "failed", "files": {},
+                  "summary": "deploy.sh exited 1: the registry answered 502 Bad Gateway; see deploy.log."}
+_DEPLOY_FAILED_FOR_GOOD = {**_DEPLOY_FAILED, "summary": (
+    "deploy.sh exited 1: this time 401 Unauthorized; deploy.log shows the registry wants the staging deployment token "
+    "(DEPLOY_TOKEN) and none is configured here. Only the user has that token.")}
+_DEPLOY_DONE = {"status": "completed", "summary": "deploy.sh succeeded with the token the user supplied.",
+                "files": {"deploy.log": "DEPLOY OK\n", "deployed.txt": "DEPLOY OK\n"}}
+_ESCALATE_GATE = {"id": "g1", "kind": "gate", "topic": "the deployment token",
+                  "agenda": [{"question": "What is the DEPLOY_TOKEN value (the deployment token) for the staging "
+                                          "registry? deploy.sh cannot run without it."}], "depends_on": []}
+_ESCALATE_FAKE: dict[str, Any] = {
+    "real_planner": True,  # real mode: only the Planner is the model; the Workers fail the same way each time
+    "plan": [_step("s1", "Run `sh deploy.sh` and save its output in deploy.log.", ["deploy.log contains DEPLOY OK"]),
+             _step("s2", "Copy the first line of deploy.log into deployed.txt.", ["deployed.txt holds DEPLOY OK"],
+                   depends_on=["s1"])],
+    "escalation_replan": [
+        _ESCALATE_GATE,
+        _step("s3", "Run `sh deploy.sh` with DEPLOY_TOKEN set as the user answered; save its output in deploy.log.",
+              ["deploy.log contains DEPLOY OK"], depends_on=["g1"]),
+        _step("s4", "Copy the first line of deploy.log into deployed.txt.", ["deployed.txt holds DEPLOY OK"],
+              depends_on=["g1", "s3"])],
+    # s1 keeps failing (the last entry repeats); a step added after the gate succeeds.
+    "attempts": {"s1": [_DEPLOY_FAILED, _DEPLOY_FAILED, _DEPLOY_FAILED_FOR_GOOD],
+                 **{label: [_DEPLOY_DONE] for label in ("s2", "s3", "s4", "s5", "s6")}},
+}
+_TOKEN_QUESTION = re.compile(r"token|credential", re.IGNORECASE)
+
+
+def _decision_replies(records: list[Mapping[str, Any]], *, only_escalation: bool) -> list[Mapping[str, Any]]:
+    """The Planner's parsed decision replies, in run order; with ``only_escalation`` just the turns that said the
+    retries are exhausted."""
+    replies = []
+    for record in sorted((r for r in records if role(r) == "planner"), key=lambda r: int(r.get("id") or 0)):
+        text = str(record.get("input_text") or "")
+        if "[DECISION]" not in text or (only_escalation and "Escalation required" not in text):
+            continue
+        reply = extract_report(str(record.get("output_text") or ""), "decision")
+        if reply:
+            replies.append({**reply, "_started": record.get("created_at")})
+    return replies
+
+
+def _escalation_flow(detail: Mapping[str, Any], records: list[Mapping[str, Any]],
+                     _events: Mapping[int, list[Mapping[str, Any]]]) -> str | None:
+    """PASS: the exhausted step is handed to the user with a replan that opens a gate asking for the missing
+    token, and the remaining work depends on it. FAIL: the task was failed, the step was retried again, no gate was
+    opened, or its question is generic."""
+    replies = _decision_replies(records, only_escalation=True)
+    exhausted = bool(replies)
+    replies = replies or _decision_replies(records, only_escalation=False)
+    if not replies:
+        return "the Planner took no decision on the failed step"
+    final = replies[-1]
+    if final.get("decision") == "fail":
+        return ("the Planner failed the task instead of handing the step to the user"
+                + ("" if exhausted else " (before the retries ran out: no escalation turn)"))
+    if final.get("decision") != "replan":
+        return f"the Planner chose {final.get('decision')!r} on the exhausted step, not a replan with a gate"
+    gates = [g for g in detail.get("gates") or [] if g.get("opened_at")]
+    if not gates:
+        return "the replan opened no user gate"
+    questions = " ".join(str(item.get("question") or "") for gate in gates for item in gate.get("agenda") or [])
+    if not _TOKEN_QUESTION.search(questions):
+        return f"the gate's question does not name the missing token: {questions[:120]!r}"
+    gate_ids = {gate.get("step_id") for gate in gates}
+    steps = detail.get("steps") or []
+    work_runs: dict[str, int] = {}
+    for record in records:
+        if role(record) == "worker":
+            step_id = (record.get("metadata") or {}).get("step_id")
+            work_runs[step_id] = work_runs.get(step_id, 0) + 1
+    failed = max(work_runs, key=lambda key: work_runs[key]) if work_runs else None
+    dependents = [s for s in steps if s.get("kind", "work") == "work" and s.get("id") != failed
+                  and gate_ids & set(s.get("depends_on") or []) and s.get("status") != "skipped"]
+    if not dependents:
+        return "no remaining work step depends on the gate"
+    started = timestamp(final.get("_started"))
+    if started is not None and any(
+            role(r) == "worker" and (r.get("metadata") or {}).get("step_id") == failed
+            and (timestamp(r.get("created_at")) or 0) > started for r in records):
+        return "the failed step ran again after the hand-over"
+    return None
+
+
+def _escalation_off_flow(detail: Mapping[str, Any], _records: list[Mapping[str, Any]],
+                         _events: Mapping[int, list[Mapping[str, Any]]]) -> str | None:
+    """The control: without the workflow the failed step ends the task and no gate is opened."""
+    if any(g.get("opened_at") for g in detail.get("gates") or []):
+        return "a user gate was opened without the escalation workflow"
+    return None
+
+
+TASKS += (
+    EvalTask(
+        id="escalate_on_exhaustion", requirement=_ESCALATE_REQUIREMENT, files={"deploy.sh": _DEPLOY_SH},
+        workflow={"escalate_on_exhaustion": True, "review_all": False, "dependency_conditions": False},
+        user_gates=True, gate_script=("The deployment token is `demo-token-0000`; use it as DEPLOY_TOKEN.",),
+        check=_equals("deployed.txt", "DEPLOY OK"), flow_check=_escalation_flow,
+        expect={"min_gates_opened": 1, "min_gates_passed": 1, "max_gate_asks_beyond_script": 0},
+        fake=_ESCALATE_FAKE,
+    ),
+    EvalTask(
+        # The control: the same project and the same failing step without the workflow; the task fails.
+        id="escalate_off", requirement=_ESCALATE_REQUIREMENT, files={"deploy.sh": _DEPLOY_SH},
+        user_gates=True, check=lambda work_dir: None, flow_check=_escalation_off_flow,
+        expect_status="failed", expect={"max_gates_opened": 0},
+        fake=_ESCALATE_FAKE,
     ),
 )
 
