@@ -39,18 +39,29 @@ def view(name="c1", *, state="running", directory=WORKTREE, oneoff=True, cid=Non
 class FakeDocker:
     """A stand-in Docker client: ``ps`` lists ``containers``; pause, unpause, stop and rm change them."""
 
-    def __init__(self, containers=(), *, down=False, fail=(), raise_on=(), delay=0.0):
+    def __init__(self, containers=(), *, down=False, fail=(), raise_on=(), delay=0.0, slow=None, hang=()):
         self.containers = {c.id: c for c in containers}
         self.calls = []
         self.down = down
         self.fail = set(fail)  # (verb, id): the verb exits non-zero for that container
         self.raise_on = set(raise_on)  # (verb, id): the daemon goes away during that call
         self.delay = delay
+        self.slow = dict(slow or {})  # verb: seconds that verb takes (the daemon still acts when the call ends)
+        self.hang = set(hang)  # (verb, id): the client never answers; it must be cancelled
+        self.cancelled = []  # argv of the calls that were cancelled (a real client would have been killed)
 
     async def __call__(self, argv):
         self.calls.append(list(argv))
         if self.delay:
             await asyncio.sleep(self.delay)
+        if (argv[0], argv[-1]) in self.hang:
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                self.cancelled.append(list(argv))
+                raise
+        if self.slow.get(argv[0]):
+            await asyncio.sleep(self.slow[argv[0]])
         if self.down:
             raise tc.DockerUnavailable("no daemon")
         verb = argv[0]

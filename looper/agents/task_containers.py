@@ -24,6 +24,7 @@ daemon cannot be read nothing is done and the operator is told, never a guess.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -48,11 +49,12 @@ DEFAULT_STOP_AFTER_HOURS = 24
 MAX_STOP_AFTER_HOURS = 24 * 365
 MAX_REMOVE_AFTER_DAYS = 3650
 DOCKER_TIMEOUT_SEC = 15.0
-EVENT_DEADLINE_SEC = 20.0  # one event, all its Docker calls together
+EVENT_DEADLINE_SEC = 20.0  # reading the container list for one event
 POLL_SECONDS = 30.0
 SWEEP_DEADLINE_SEC = 600.0
 QUEUE_SIZE = 256
 STOP_GRACE_SECONDS = 10
+STOP_MARGIN_SECONDS = 10.0  # on top of the grace: a stop needs the whole grace on a paused or SIGTERM-deaf container
 TASK_WORKTREES_DIR = "task-worktrees"  # == task_workspaces.TASK_WORKTREES_DIR
 STEP_WORKTREES_DIR = "worktrees"  # == step_workspaces.WORKTREES_DIR
 _ONEOFF_LABEL = "com.docker.compose.oneoff"
@@ -101,6 +103,10 @@ class Action(StrEnum):
 
 class DockerUnavailable(Exception):
     """The Docker daemon could not be read (no client, no daemon, a timeout or a failing listing)."""
+
+
+class DockerTimeout(DockerUnavailable):
+    """The client was started and did not answer in time (and was killed): what the call did is unknown."""
 
 
 @dataclass(frozen=True)
@@ -179,8 +185,15 @@ def plan(state: State | None, ownership: Ownership, event: Event, *, age_hours: 
     return _TABLE.get((state, event), NOTHING)
 
 
+def call_deadline(argv: Sequence[str]) -> float:
+    """How long one Docker call may take: a stop is given its whole grace period plus a margin."""
+    return DOCKER_TIMEOUT_SEC if not argv or argv[0] != "stop" else max(DOCKER_TIMEOUT_SEC,
+                                                                        STOP_GRACE_SECONDS + STOP_MARGIN_SECONDS)
+
+
 async def docker_runner(argv: Sequence[str]) -> RunResult:
-    """Run the Docker client with ``argv``; an unusable client, or one that does not answer in time, is unavailable."""
+    """Run the Docker client with ``argv``; an unusable client, or one that does not answer in time, is unavailable.
+    The client process never outlives its call: it is killed on a timeout and when the call is cancelled."""
     try:
         process = await asyncio.create_subprocess_exec(
             "docker", *argv, env=child_env.backup(), stdin=asyncio.subprocess.DEVNULL,
@@ -188,12 +201,16 @@ async def docker_runner(argv: Sequence[str]) -> RunResult:
     except OSError as exc:
         raise DockerUnavailable(str(exc)) from None
     try:
-        async with asyncio.timeout(DOCKER_TIMEOUT_SEC):
+        async with asyncio.timeout(call_deadline(argv)):
             stdout, _ = await process.communicate()
     except TimeoutError:
         process.kill()
         await process.wait()
-        raise DockerUnavailable("the docker client did not answer in time") from None
+        raise DockerTimeout("the docker client did not answer in time") from None
+    except BaseException:  # cancelled from outside: do not leave the client running
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        raise
     return RunResult(process.returncode or 0, stdout.decode("utf-8", "replace"))
 
 
@@ -326,6 +343,7 @@ class Outcome:
     removed: list[ContainerView] = field(default_factory=list)
     failed: list[tuple[Action, ContainerView]] = field(default_factory=list)
     weak: list[ContainerView] = field(default_factory=list)
+    unknown: list[tuple[Action, ContainerView]] = field(default_factory=list)  # the call went out, no answer in time
     unavailable: bool = False
 
 
@@ -362,6 +380,10 @@ async def _notes(task_id: str, event: Event, out: Outcome) -> None:
     for action, views in _by_action(out.failed):
         await _note(task_id, f"Could not {action.value} {len(views)} container(s) of this task: {_names(views)}. "
                              "The next pass tries again.", views)
+    for action, views in _by_action(out.unknown):
+        await _note(task_id, f"Docker did not confirm in time whether it could {action.value} {len(views)} "
+                             f"container(s) of this task: {_names(views)}. They are checked again on the next pass.",
+                    views)
     if out.weak and event in (Event.STOP, Event.ENDED):
         await _note(task_id, f"{len(out.weak)} container(s) near this task's directory were left running "
                              f"because they may not be the task's: {_names(out.weak)}. The operator decides.",
@@ -453,7 +475,7 @@ class Steward:
                     self._resweep = False
                     await self._guarded(lambda: self.handle(Event.TICK, None), seconds=SWEEP_DEADLINE_SEC)
                 await self._guarded(lambda: self.handle(item.event, item.task_id, roots=item.roots),
-                                    seconds=SWEEP_DEADLINE_SEC if item.task_id is None else EVENT_DEADLINE_SEC * 3)
+                                    seconds=SWEEP_DEADLINE_SEC)
             finally:
                 if self._queue.empty():
                     self._idle.set()
@@ -500,12 +522,9 @@ class Steward:
                 await self._tell(tid, event, Outcome(unavailable=True))
             return
         for tid in task_ids:
-            try:
-                async with asyncio.timeout(EVENT_DEADLINE_SEC):
-                    await self._settle(tid, event, views, cfg, roots)
-            except TimeoutError:
-                logger.warning("task %s: its containers did not answer in time", tid)
-                await self._tell(tid, event, Outcome(unavailable=True))
+            # No deadline over the whole task: every Docker call has its own (``call_deadline``), so a task with
+            # several slow stops is not cut off half way and nothing already done goes unrecorded.
+            await self._settle(tid, event, views, cfg, roots)
 
     async def _tell(self, task_id: str, event: Event, out: Outcome) -> None:
         if event is Event.DELETED:
@@ -528,38 +547,43 @@ class Steward:
         if given is not None:
             roots = Roots(tuple(dict.fromkeys(roots.owned + given.owned)), roots.work_dir or given.work_dir)
         # A tick reads the task's real state: the grace periods first, then what its status calls for.
+        # A task that runs takes only its restart rows: its grace periods do not apply to it.
         events = (Event.TICK, _event_for(status)) if event is Event.TICK else (event,)
+        if event is Event.TICK and status in db_tasks.ACTIVE_STATUSES:
+            events = (Event.RESTART,)
         out = Outcome()
         rows = {r["container_id"]: r for r in await db_task_containers.list_for_task(task_id)}
-        now = self._clock()
-        for view in views:
-            ownership = owner_of(view, roots=roots)
-            if ownership is Ownership.WEAK:
-                out.weak.append(view)
-            if ownership is not Ownership.STRONG:
-                continue
-            row = rows.get(view.id)
-            state = State(row["state"]) if row else None
-            since = (row["stopped_at"] if state is State.STOPPED else row["paused_at"]) if row else None
-            step = NOTHING
-            for each in events:
-                step = plan(state, ownership, each, age_hours=db_task_containers.age_hours(since, now), config=cfg)
-                if each is Event.SEEN and status not in db_tasks.ACTIVE_STATUSES:
-                    step = NOTHING  # only the containers of a running task are registered by looking
-                if step.action is not Action.NOTHING:
-                    break
-            await self._apply(task_id, view, state, step, out,
-                              remove_too=Event.DELETED in events and cfg.remove_after_days is not None)
-        present = {view.id for view in views}
-        for container_id, row in rows.items():
-            if container_id not in present and row["state"] != State.REMOVED:
-                # Gone from Docker (removed by someone else): the registry has nothing left to track.
-                await db_task_containers.forget(task_id, [container_id])
-        if Event.DELETED in events:
-            # A deleted task is no longer tracked; one whose container could not be stopped stays for the next pass.
-            await db_task_containers.forget(task_id, [v.id for v in views if v.id in rows
-                                                      and all(v.id != f.id for _, f in out.failed)])
-        await self._tell(task_id, event, out)
+        try:
+            now = self._clock()
+            for view in views:
+                ownership = owner_of(view, roots=roots)
+                if ownership is Ownership.WEAK:
+                    out.weak.append(view)
+                if ownership is not Ownership.STRONG:
+                    continue
+                row = rows.get(view.id)
+                state = State(row["state"]) if row else None
+                since = (row["stopped_at"] if state is State.STOPPED else row["paused_at"]) if row else None
+                step = NOTHING
+                for each in events:
+                    step = plan(state, ownership, each, age_hours=db_task_containers.age_hours(since, now), config=cfg)
+                    if each is Event.SEEN and status not in db_tasks.ACTIVE_STATUSES:
+                        step = NOTHING  # only the containers of a running task are registered by looking
+                    if step.action is not Action.NOTHING:
+                        break
+                await self._apply(task_id, view, state, step, out,
+                                  remove_too=Event.DELETED in events and cfg.remove_after_days is not None)
+            present = {view.id for view in views}
+            for container_id, row in rows.items():
+                if container_id not in present and row["state"] != State.REMOVED:
+                    # Gone from Docker (removed by someone else): the registry has nothing left to track.
+                    await db_task_containers.forget(task_id, [container_id])
+            if Event.DELETED in events:
+                # A deleted task is no longer tracked; one whose container could not be stopped stays for the next pass.
+                await db_task_containers.forget(task_id, [v.id for v in views if v.id in rows
+                                                          and all(v.id != f.id for _, f in out.failed + out.unknown)])
+        finally:  # whatever was done is recorded, also when the task's handling is cut short
+            await self._tell(task_id, event, out)
 
     async def _apply(self, task_id: str, view: ContainerView, state: State | None, step: Step, out: Outcome,
                      *, remove_too: bool = False) -> None:
@@ -589,7 +613,7 @@ class Steward:
                                 out.stopped, out)
             else:
                 await db_task_containers.register(task_id, view.id, ownership=Ownership.STRONG, state=State.STOPPED)
-            if remove_too and all(view.id != failed.id for _, failed in out.failed):
+            if remove_too and all(view.id != failed.id for _, failed in out.failed + out.unknown):
                 # A deleted task has no grace period: with removal on, what it left is removed at once.
                 await self._remove(task_id, view, out)
         elif action is Action.REMOVE:
@@ -605,8 +629,15 @@ class Steward:
     async def _run(self, task_id: str, view: ContainerView, action: Action, argv: list[str], to: State,
                    done: list[ContainerView], out: Outcome) -> None:
         try:
-            ok = (await self.runner(argv)).returncode == 0
-        except (DockerUnavailable, OSError, asyncio.TimeoutError):
+            async with asyncio.timeout(call_deadline(argv)):
+                ok = (await self.runner(argv)).returncode == 0
+        except (TimeoutError, DockerTimeout):
+            # The call went out and did not answer: what it did is unknown. The registry keeps its row, and the next
+            # pass reads the container's real state from Docker.
+            logger.warning("task %s: %s of container %s did not answer in time", task_id, action.value, view.name)
+            out.unknown.append((action, view))
+            return
+        except (DockerUnavailable, OSError):
             logger.warning("task %s: could not %s container %s", task_id, action.value, view.name, exc_info=True)
             ok = False
         if not ok:

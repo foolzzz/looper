@@ -268,3 +268,124 @@ def test_the_loop_polls_when_idle_and_handles_queued_events_in_order(monkeypatch
         assert handled == [(tc.Event.STOP, "task-1"), (tc.Event.RESTART, "task-1"), (tc.Event.ENDED, "task-1")]
         assert len(polled) >= 2
     asyncio.run(run())
+
+
+def _fast_deadlines(monkeypatch, *, event=0.4, call=0.4):
+    monkeypatch.setattr(tc, "EVENT_DEADLINE_SEC", event)
+    monkeypatch.setattr(tc, "DOCKER_TIMEOUT_SEC", call)
+    monkeypatch.setattr(tc, "STOP_GRACE_SECONDS", 0)
+    monkeypatch.setattr(tc, "STOP_MARGIN_SECONDS", 0.0)
+
+
+def test_two_slow_stops_are_both_done_and_recorded(stored, notes, registry, clock, monkeypatch):
+    """Each stop takes close to its own deadline; together they take longer than the old whole-task deadline."""
+    _fast_deadlines(monkeypatch)
+    switch_on(stored)
+    docker = FakeDocker([view("a", state="paused"), view("b", state="paused")], slow={"stop": 0.25})
+    for cid in docker.containers:
+        registry.rows[("task-1", cid)] = {
+            "task_id": "task-1", "container_id": cid, "ownership": "strong", "state": "paused",
+            "paused_at": clock(), "stopped_at": None, "limit_outcome": None}
+    steward = make_steward(docker, clock, monkeypatch, status="completed")
+    asyncio.run(steward.handle(E.ENDED, "task-1"))
+    assert [c.state for c in docker.containers.values()] == ["exited", "exited"]
+    assert registry.states() == {"id-a": "stopped", "id-b": "stopped"}
+    assert [n["summary"] for n in notes if "Stopped 2" in n["summary"]]
+    assert not [n for n in notes if "no container" in n["summary"] or "did not confirm" in n["summary"]]
+
+
+def test_a_stop_that_does_not_answer_is_cancelled_and_recorded_as_unknown(stored, notes, registry, clock,
+                                                                         monkeypatch):
+    """The first stop is confirmed, the second hangs: the first is recorded, the second is unknown (never "nothing
+    was changed"), its client call is cancelled, and the next pass settles it from what Docker really says."""
+    _fast_deadlines(monkeypatch, call=0.1)
+    switch_on(stored)
+    docker = FakeDocker([view("a", state="paused"), view("b", state="paused")], hang={("stop", "id-b")})
+    for cid in docker.containers:
+        registry.rows[("task-1", cid)] = {
+            "task_id": "task-1", "container_id": cid, "ownership": "strong", "state": "paused",
+            "paused_at": clock(), "stopped_at": None, "limit_outcome": None}
+    steward = make_steward(docker, clock, monkeypatch, status="completed")
+    asyncio.run(steward.handle(E.ENDED, "task-1"))
+    assert docker.cancelled == [["stop", "-t", "0", "id-b"]]
+    summaries = [n["summary"] for n in notes]
+    assert any(t.startswith("Stopped 1 container(s)") and "a" in t for t in summaries)
+    assert any("did not confirm in time" in t and "b" in t for t in summaries)
+    assert not any("no container" in t for t in summaries)
+    assert registry.states() == {"id-a": "stopped", "id-b": "paused"}
+    # The daemon did stop b meanwhile: the next pass finds it exited and records it, without another stop.
+    docker.containers["id-b"] = tc.ContainerView(**{**docker.containers["id-b"].__dict__, "state": "exited"})
+    docker.hang.clear()
+    asyncio.run(steward.handle(E.TICK, None))
+    assert registry.states() == {"id-a": "stopped", "id-b": "stopped"}
+    assert len([c for c in docker.mutations() if c[0] == "stop"]) == 2
+
+
+def test_a_cut_short_task_still_records_what_was_done(stored, notes, registry, clock, monkeypatch):
+    """The whole handling is cancelled from outside after the first stop: its record is written anyway."""
+    switch_on(stored)
+    docker = FakeDocker([view("a", state="paused"), view("b", state="paused")], hang={("stop", "id-b")})
+    for cid in docker.containers:
+        registry.rows[("task-1", cid)] = {
+            "task_id": "task-1", "container_id": cid, "ownership": "strong", "state": "paused",
+            "paused_at": clock(), "stopped_at": None, "limit_outcome": None}
+    steward = make_steward(docker, clock, monkeypatch, status="completed")
+
+    async def run():
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.3):
+                await steward.handle(E.ENDED, "task-1")
+
+    asyncio.run(run())
+    assert any(n["summary"].startswith("Stopped 1 container(s)") for n in notes)
+    assert not any("no container" in n["summary"] for n in notes)
+
+
+def test_a_delete_does_not_forget_a_container_whose_stop_is_unknown(stored, notes, registry, clock, monkeypatch):
+    _fast_deadlines(monkeypatch, call=0.1)
+    switch_on(stored)
+    docker = FakeDocker([view("a", state="paused")], hang={("stop", "id-a")})
+    registry.rows[("task-1", "id-a")] = {
+        "task_id": "task-1", "container_id": "id-a", "ownership": "strong", "state": "paused",
+        "paused_at": clock(), "stopped_at": None, "limit_outcome": None}
+    steward = make_steward(docker, clock, monkeypatch, status=None)
+    asyncio.run(steward.handle(E.DELETED, "task-1"))
+    assert ("task-1", "id-a") in registry.rows
+
+
+def test_an_active_task_takes_only_its_restart_rows_on_a_tick(stored, notes, registry, clock, monkeypatch):
+    """A restart whose unpause was lost must be retried by the next tick, not turned into a pause or a stop."""
+    switch_on(stored, stop_after_hours=1)
+    docker = FakeDocker([view("a", state="paused")])
+    registry.rows[("task-1", "id-a")] = {
+        "task_id": "task-1", "container_id": "id-a", "ownership": "strong", "state": "paused",
+        "paused_at": clock(), "stopped_at": None, "limit_outcome": None}
+    clock.later(hours=5)
+    steward = make_steward(docker, clock, monkeypatch, status="running")
+    asyncio.run(steward.handle(E.TICK, None))
+    assert docker.mutations() == [["unpause", "id-a"]]
+
+
+def test_the_docker_command_shapes_are_pinned(stored, notes, registry, clock, monkeypatch):
+    switch_on(stored, remove_after_days=1)
+    docker = FakeDocker([view("a")])
+    steward = make_steward(docker, clock, monkeypatch, status="stopped")
+    asyncio.run(steward.handle(E.STOP, "task-1"))
+    clock.later(hours=25)
+    asyncio.run(steward.handle(E.TICK, None))  # paused 25 h: stop
+    clock.later(days=2)
+    asyncio.run(steward.handle(E.TICK, None))  # stopped 2 days: rm
+    steward = make_steward(docker, clock, monkeypatch, status="running", roots=tc.roots_for("task-1", "/work"))
+    ps = docker.calls[0]
+    assert ps[:4] == ["ps", "-a", "--no-trunc", "--filter"] and ps[4] == "label=com.docker.compose.project"
+    assert ps[5:] == ["--format", tc._LIST_FORMAT]
+    assert docker.mutations() == [["pause", "id-a"], ["stop", "-t", "10", "id-a"], ["rm", "id-a"]]
+    assert tc.call_deadline(["stop", "-t", "10", "x"]) > tc.STOP_GRACE_SECONDS > 0
+    assert tc.call_deadline(["pause", "x"]) == tc.DOCKER_TIMEOUT_SEC
+
+
+def test_parse_reads_real_docker_ps_output():
+    line = "\t".join(("0123abcd" * 8, "proj-web-run-1", "Running", "proj", "/work/task-worktrees/task-1", "True"))
+    other = "\t".join(("beef" * 16, "db", "exited", "proj", "", ""))
+    parsed = tc._parse(line + "\n" + other + "\nnoise\n")
+    assert [(v.name, v.state, v.oneoff) for v in parsed] == [("proj-web-run-1", "running", True), ("db", "exited", False)]
