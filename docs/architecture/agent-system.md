@@ -10712,7 +10712,11 @@ that answers `held=True` on the open lock connection confirms the lock whatever
 loop lag the watchdog measured: the lock is session-scoped, so it outlives a
 stalled client and ends only when the database ends the backend or the
 connection drops. `held=False`, a closed lock connection or a connection error
-is proof of loss and takes the terminal exit path at once. A health query that
+is proof of loss and takes the terminal exit path at once, while the lock is
+confirmed. Once it is unconfirmed (below), only `held=False` is: the client
+closes the lock connection itself when it cannot send the cancel request for a
+query that timed out, so a closed or failing lock connection then leaves the
+decision to the fresh-connection read. A health query that
 only times out (5 seconds) makes ownership uncertain, a typed degraded state:
 new agent spawns are refused, pooled database transactions are read-only on
 every checkout and every live pooled connection is ended when the state begins
