@@ -15,11 +15,11 @@ describe("NewSessionPanel", () => {
       <NewSessionPanel settingsName="claude-code/opus" choices={[choice(1, "agent-a"), choice(2, "agent-b", "no login")]}
         onStart={() => {}} onCancel={() => {}} />,
     );
-    expect(html).toContain("New Manager session");
+    expect(html).toContain("Reset Manager session");
     expect(html.indexOf("Follow Settings (claude-code/opus)")).toBeGreaterThan(-1);
     expect(html.indexOf("Follow Settings (claude-code/opus)")).toBeLessThan(html.indexOf("agent-a"));
     expect(html).toMatch(/<option value="agent-b" disabled="">[^<]*no login/);
-    expect(html).toContain("Start new session");
+    expect(html).toContain("Reset session");
     expect(html).toContain("Cancel");
   });
 });

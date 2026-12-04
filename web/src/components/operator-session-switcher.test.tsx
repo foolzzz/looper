@@ -143,7 +143,7 @@ describe("Operator session switcher", () => {
       });
     await mount();
     await open();
-    await act(async () => (buttons().find((b) => b.textContent?.includes("New session")) as HTMLButtonElement).click());
+    await act(async () => (buttons().find((b) => b.textContent?.includes("New named session")) as HTMLButtonElement).click());
     const nameInput = container.querySelector("#operator-session-name") as HTMLInputElement;
     act(() => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
@@ -173,7 +173,7 @@ describe("Operator session switcher", () => {
       });
     await mount();
     await open();
-    await act(async () => (buttons().find((b) => b.textContent?.includes("New session")) as HTMLButtonElement).click());
+    await act(async () => (buttons().find((b) => b.textContent?.includes("New named session")) as HTMLButtonElement).click());
     const nameInput = container.querySelector("#operator-session-name") as HTMLInputElement;
     act(() => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
@@ -259,7 +259,7 @@ describe("Operator session switcher", () => {
     });
     await mount();
     await open();
-    await act(async () => (buttons().find((b) => b.textContent?.includes("New session")) as HTMLButtonElement).click());
+    await act(async () => (buttons().find((b) => b.textContent?.includes("New named session")) as HTMLButtonElement).click());
     const nameInput = container.querySelector("#operator-session-name") as HTMLInputElement;
     act(() => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
@@ -269,6 +269,28 @@ describe("Operator session switcher", () => {
     await act(async () => (buttons().find((b) => b.textContent === "Create") as HTMLButtonElement).click());
     await flush();
     expect(container.querySelector("[role=alert]")!.textContent).toContain(error.message);
+  });
+
+  it("moves focus into the popover on open and back to the trigger on Escape", async () => {
+    await mount();
+    const trigger = container.querySelector("button[aria-haspopup='dialog']") as HTMLButtonElement;
+    trigger.focus();
+    await open();
+    const dialog = container.querySelector("[role=dialog]") as HTMLElement;
+    expect(document.activeElement).toBe(dialog);
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(container.querySelector("[role=dialog]")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("gives the trigger and row controls a 44 px touch target below the sm breakpoint", async () => {
+    await mount();
+    const trigger = container.querySelector("button[aria-haspopup='dialog']") as HTMLButtonElement;
+    expect(trigger.className).toContain("h-11");
+    await open();
+    for (const label of ["Rename 发布排查", "Archive 发布排查"]) {
+      expect(byLabel(label)!.className).toContain("h-11 w-11");
+    }
   });
 
   it("shows a load failure without dropping the rest of the chat page", async () => {

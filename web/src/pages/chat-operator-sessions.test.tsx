@@ -161,6 +161,34 @@ describe("chat operator session switching", () => {
       "still in the named session", OP_A, expect.any(String), { kind: "manager" }, expect.anything());
   });
 
+  it("falls back to the main session, with a notice, when the restored session was archived", async () => {
+    localStorage.setItem("looper-chat-operator-session", OP_A);
+    sessions.listManagerSessions.mockResolvedValue({
+      ...LIST, sessions: [LIST.sessions[0], operatorRow(OP_A, "发布排查", "archived"), LIST.sessions[2]],
+    });
+    await mount();
+    expect(localStorage.getItem("looper-chat-operator-session")).toBeNull();
+    expect(container.textContent).toContain("发布排查\" was archived");
+    await say("on main again");
+    expect(api.sendChat).toHaveBeenLastCalledWith(
+      "on main again", SID, expect.any(String), { kind: "manager" }, expect.anything());
+  });
+
+  it("keeps the restored session when the list lookup fails", async () => {
+    localStorage.setItem("looper-chat-operator-session", OP_A);
+    sessions.listManagerSessions.mockRejectedValue(new Error("offline"));
+    await mount();
+    expect(localStorage.getItem("looper-chat-operator-session")).toBe(OP_A);
+  });
+
+  it("names the two actions apart: Reset session resets, New named session creates", async () => {
+    await mount();
+    expect(buttons().some((b) => b.textContent?.trim() === "Reset session")).toBe(true);
+    expect(buttons().some((b) => b.textContent?.trim() === "New session")).toBe(false);
+    await openSwitcher();
+    expect(buttons().some((b) => b.textContent?.includes("New named session"))).toBe(true);
+  });
+
   it("does not offer the switcher for a scenario Manager", async () => {
     api.fetchChatTargets.mockResolvedValue([
       MANAGER,

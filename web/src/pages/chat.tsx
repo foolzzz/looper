@@ -16,7 +16,7 @@ import { ChatComposer } from "@/components/chat-composer";
 import { NewSessionPanel } from "@/components/new-session-panel";
 import { ManagerSessionProfile } from "@/components/manager-session-profile";
 import { OperatorSessionSwitcher } from "@/components/operator-session-switcher";
-import { isOperatorThread } from "@/lib/operator-sessions";
+import { isOperatorRow, isOperatorThread, listManagerSessions } from "@/lib/operator-sessions";
 import { Markdown } from "@/components/markdown";
 import { ChannelBadge, ConversationList } from "@/components/chat-conversations";
 import { channelLabel, undeliveredText } from "@/lib/chat-channels";
@@ -702,6 +702,15 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     const id = restoredOperatorRef.current;
     restoredOperatorRef.current = null;
     if (id && id !== sessionId) switchWebSession(id);
+    if (!id) return;
+    // The stored session may have been archived since (here or elsewhere): an archived thread refuses new messages,
+    // so go back to the main session and say so. A failed lookup leaves the restored session open.
+    listManagerSessions().then((list) => {
+      const row = list.sessions.filter(isOperatorRow).find((r) => r.session_id === id);
+      if (row?.state !== "archived") return;
+      selectOperatorSession(null);
+      setNotice(`"${row.name}" was archived, so the main session is open. Restore it from the session switcher to continue there.`);
+    }).catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   // Pin the shown thread to this history entry before New conversation pushes the next one.
@@ -1469,10 +1478,11 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
                 onClick={toggleNewPanel}
                 disabled={sending}
                 className="flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-border px-2 text-xs text-muted-foreground hover:text-foreground hover:bg-accent transition-colors disabled:opacity-50"
-                title="Start a new Manager session, optionally on another Agent Profile"
+                title="Reset this Manager session and start clean, optionally on another Agent Profile"
+                aria-label="Reset session"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                New session
+                Reset session
               </button>
             )}
             {target.kind === "manager" && !viewing && !operatorThreadId && (
