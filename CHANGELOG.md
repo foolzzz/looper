@@ -20,7 +20,7 @@ How the agent system works today is described in
 
 ### Changed
 
-- API clients can no longer make these changes for now (project background, Agent Profile custom prompts, project skills or knowledge, Manager definitions or templates, task requirements); the operator makes them in the dashboard or the CLI. A request-and-confirm flow for clients follows.
+- API clients can no longer make these changes for now (project background, Agent Profile custom prompts, project skills or knowledge, Manager definitions or templates, task requirements); the operator makes them in the dashboard or the CLI with the operator token. This holds for a client's own chat session and for a client's configuration import that carries these changes too. A request-and-confirm flow for clients follows.
 
 ## [2.15.58] - 2026-12-04
 

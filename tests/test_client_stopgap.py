@@ -24,7 +24,7 @@ REFUSED = [
     ("looper_agent_profiles", {"action": "create", "name": "a", "custom_prompt": "x"}),
     ("looper_agent_profiles", {"action": "update", "profile": "a", "custom_prompt": "x"}),
     ("profiles.create", {"name": "a", "custom_prompt": "x"}),
-    ("profiles.update", {"profile_id": "a", "custom_prompt": "x"}),
+    ("profiles.update", {"profile_id": "a", "fields": {"custom_prompt": "x"}}),
     # 3 project skills
     ("project_skills.add", {"project_id": "p", "name": "s", "content": "c"}),
     ("project_skills.update", {"project_id": "p", "name": "s", "content": "c"}),
