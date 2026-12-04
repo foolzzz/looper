@@ -586,8 +586,18 @@ async def tasks_left_running(pool: Any) -> LeftRunning:
     return LeftRunning(resumable, starting)
 
 
-async def carry_on_tasks(task_router: TaskRouter, left: LeftRunning) -> None:
-    """Resume the tasks with a live plan and start those the previous server had not given a Planner yet."""
+async def carry_on_tasks(task_router: TaskRouter, left: LeftRunning, *,
+                         after_overload: list[asyncio.Task[None]] | None = None) -> None:
+    """Resume the tasks with a live plan and start those the previous server had not given a Planner yet.
+    With ``after_overload`` (the previous server exited because the host was too overloaded to confirm its lock)
+    they resume in a background task that waits for the host first; the task is appended to that list."""
+    if after_overload is not None:
+        after_overload.append(asyncio.create_task(carry_on_after_overload(task_router, left)))
+        return
+    await resume_left_running(task_router, left)
+
+
+async def resume_left_running(task_router: TaskRouter, left: LeftRunning) -> None:
     if left.resumable:
         logger.info("resuming %d task(s) from their saved plans", len(left.resumable))
         await task_router.resume_tasks(left.resumable)
@@ -622,7 +632,7 @@ async def carry_on_after_overload(task_router: TaskRouter, left: LeftRunning, *,
     waited, recovered = await (wait or overload_recovery.wait_for_recovery)()
     logger.warning("resuming interrupted tasks after a host-overload exit (waited %.0f s, recovered=%s)",
                    waited, recovered)
-    await carry_on_tasks(task_router, left)
+    await resume_left_running(task_router, left)
     for task_id, keys in steps.items():
         try:
             await db_activity.insert_activity(
@@ -889,7 +899,7 @@ async def _run_agent_system_watched(
                        "(load per CPU %.2f then)", overload_exit.load_per_cpu)
     lease = None
     advisory_checks: asyncio.Task[None] | None = None
-    delayed_carry_on: asyncio.Task[None] | None = None
+    delayed_carry_on: list[asyncio.Task[None]] = []
     http_server: AgentHTTPServer | None = None
     control = None
     recognition_service: intent_recognition.IntentRecognitions | None = None
@@ -1355,10 +1365,8 @@ async def _run_agent_system_watched(
             idle_check_service = await _prepare_idle_checks(bus, fleet, drain, post=registry.post)
             await supervisor.start_all()
             await fleet.sweep()
-            if overload_exit is None:
-                await carry_on_tasks(task_router, left_running)
-            else:
-                delayed_carry_on = asyncio.create_task(carry_on_after_overload(task_router, left_running))
+            await carry_on_tasks(task_router, left_running,
+                                 after_overload=delayed_carry_on if overload_exit is not None else None)
             await failure_service.restore()
             if lease is not None:
                 worker_pool.schedule_candidate_expiry()
@@ -1446,7 +1454,7 @@ async def _run_agent_system_watched(
             if end_explorers in task_rows.task_ended_listeners:
                 task_rows.task_ended_listeners.remove(end_explorers)
             logger.info("shutting down agent system...")
-            await cancel_tasks([delayed_carry_on])
+            await cancel_tasks(delayed_carry_on)
             if mode is not ShutdownMode.DETACH_KEPT:
                 await explorers.stop()
             await consults.stop()

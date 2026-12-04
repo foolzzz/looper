@@ -162,7 +162,8 @@ class ControlPlaneLease:
         if self._holder_check is None:
             return False
         try:
-            holder = await asyncio.wait_for(self._holder_check(), HOLDER_CHECK_TIMEOUT_SECONDS)
+            async with asyncio.timeout(HOLDER_CHECK_TIMEOUT_SECONDS):
+                holder = await self._holder_check()
         except Exception as exc:
             logger.error("lease holder check on a fresh connection failed: %s", type(exc).__name__)
             return False

@@ -111,3 +111,31 @@ def test_interrupted_tasks_resume_after_the_wait_and_each_is_told_what_was_delay
             "t1": recovery.delay_note(["build"], 30.0, True), "t2": recovery.delay_note(["3"], 30.0, True)}
         assert all(n["category"] is activity.ActivityCategory.MESSAGE for n in notes)
     asyncio.run(run())
+
+
+def test_carry_on_with_an_overload_record_resumes_in_the_background_after_the_wait(monkeypatch):
+    async def run():
+        order, release = [], asyncio.Event()
+
+        async def wait():
+            order.append("wait")
+            await release.wait()
+            return 0.0, True
+
+        monkeypatch.setattr(recovery, "wait_for_recovery", wait)
+        monkeypatch.setattr(serve, "_interrupted_steps", AsyncMock(return_value={}))
+
+        async def resume_tasks(ids):
+            order.append("resume")
+
+        router = SimpleNamespace(resume_tasks=resume_tasks, start_tasks=AsyncMock())
+        background: list[asyncio.Task] = []
+        await serve.carry_on_tasks(router, serve.LeftRunning(["t1"], []), after_overload=background)
+        await asyncio.sleep(0)
+        assert order == ["wait"] and len(background) == 1  # startup was not held back
+        release.set()
+        await background[0]
+        assert order == ["wait", "resume"]
+        await serve.carry_on_tasks(router, serve.LeftRunning(["t1"], []))
+        assert order == ["wait", "resume", "resume"]  # no record: at once
+    asyncio.run(run())
