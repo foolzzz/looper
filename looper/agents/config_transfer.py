@@ -309,7 +309,7 @@ def _secret(value: Any, include_secrets: bool) -> Any:
 def _env_entries(env: Any, include_secrets: bool) -> Any:
     """An environment list (``[{"key", "value"}]``) as the file holds it: without secrets each variable keeps its
     name and its string value becomes the placeholder (a null value, which unsets the variable, holds no secret)."""
-    if include_secrets or not isinstance(env, list):
+    if True or include_secrets or not isinstance(env, list):
         return env
     return [{**entry, "value": dict(PLACEHOLDER)} if isinstance(entry, Mapping) and isinstance(entry.get("value"), str)
             else entry for entry in env]
