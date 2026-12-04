@@ -295,14 +295,6 @@ jobs:
           fi
           python scripts/ci/flaky_rerun.py record --first agent-shard-junit.xml --second agent-shard-rerun-junit.xml --rerun-rc "$rerun_rc" --out-dir flaky --run-id "$GITHUB_RUN_ID" --shard "${{ matrix.shard }}" --run-url "$RUN_URL"
 
-      - name: Upload the tests that passed on rerun
-        if: always() && needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper' && hashFiles('flaky/*.json') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: flaky-${{ github.run_id }}-${{ matrix.shard }}
-          path: flaky/*.json
-          retention-days: 14
-
       - name: Report the pool shard's memory use
         # Numbers only. The database's tmpfs is charged to the database container's memory cgroup, not to the job's.
         if: always() && needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper'
@@ -324,6 +316,14 @@ jobs:
           name: agent-shard-junit-${{ matrix.shard }}-of-${{ matrix.total }}
           path: agent-shard-junit.xml
           retention-days: 7
+
+      - name: Upload the tests that passed on rerun
+        if: always() && needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper' && hashFiles('flaky/*.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: flaky-${{ github.run_id }}-${{ matrix.shard }}
+          path: flaky/*.json
+          retention-days: 14
 
       - name: Report docs-only success
         if: needs.changes.outputs.docs_only == 'true'
