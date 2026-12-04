@@ -80,7 +80,7 @@ def test_every_intent_operation_rejects_api_client_identity(monkeypatch, tmp_pat
         async with v1_api(tmp_path, pool) as call:
             operations = [op for op in api_v1.operations() if op.operation_id.split(".")[0] in
                           ("intents", "intent_types", "intent_bindings", "intent_alert_senders", "intent_group_reads", "intent_recognitions")]
-            assert len(operations) == 30
+            assert len(operations) == 33
             for operation in operations:
                 assert operation.operator_only
                 status, answer = await call(operation.operation_id, {}, client=True)

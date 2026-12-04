@@ -3,10 +3,11 @@
 from datetime import datetime, timezone
 
 from ...db.intents import IntentRefused
+from .. import intent_research
 from .. import intents as service
 from .. import intent_recognition
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
-from ..leads_model import Confidence, IntentPriority, IntentState, parse_intent_id
+from ..leads_model import Confidence, IntentPriority, IntentState, parse_intent_id, parse_lead_id
 from ..ops import ErrorCode, OpError
 from ..ops.service import Platform, _plain
 from ..projects import RequestError
@@ -61,6 +62,10 @@ _STAT = _object({"key": _STR, "name": _STR,
     **dict.fromkeys(("recognized", "tasked", "rejected", "expired", "merged", "dropped"), _INT),
     **dict.fromkeys(("adoption_rate", "rejection_rate"), {"type": ["number", "null"]})}, closed=True)
 
+_VIA_STAT = _object({"via": _STR, **dict.fromkeys(("recognized", "tasked", "rejected", "expired"), _INT)}, closed=True)
+_RESEARCH_STAT = _object({"started": _INT, "built": _INT, **dict.fromkeys(
+    ("cost_p50_usd", "cost_p95_usd", "build_rate"), {"type": ["number", "null"]})}, closed=True)
+
 _ID = {"intent_id": {"type": "string", "pattern": r"^(?:[Ii]-)?\d{1,18}$"}}
 _KEY = {"key": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"}}
 _FIELDS = {"name": {"type": "string", "minLength": 1, "maxLength": 30},
@@ -87,13 +92,26 @@ _RECOGNITION_PREVIEW = _object({"chat": _object({"chat_id": _STR, "name": _STR},
     "estimate_usd": {**_array({"type": "number"}), "minItems": 2, "maxItems": 2}}, closed=True)
 
 
-def _op(domain, action, fields, result, *, required=None, risk="read", at_least=None):
+_RESEARCH_PROJECT = _object({"id": _STR, "name": _STR}, closed=True)
+_RESEARCH_RESULT = _object({
+    "outcome": _enum(intent_research.OUTCOMES), "reason": _nullable(_enum(intent_research.REASONS)),
+    "intent": _NULL_STR, "research_task_id": _NULL_STR, "lead": _NULL_STR, "dry_run": _BOOL,
+    "requirement": _NULL_STR, "candidates": _array(_RESEARCH_PROJECT),
+    "leads": _array(_object({"id": _STR, "kind": _STR, "summary": _STR}, closed=True)), "message": _NULL_STR},
+    closed=True)
+_RESEARCH_SETTINGS = _object({"enabled": _BOOL, "budget_usd": {"type": "number"}, "day_max": _INT,
+                              "concurrent_max": _INT}, closed=True)
+_RESEARCH_BUDGET = {"type": ["number", "null"], "minimum": intent_research.BUDGET_RANGE[0],
+                    "maximum": intent_research.BUDGET_RANGE[1]}
+
+
+def _op(domain, action, fields, result, *, required=None, risk="read", at_least=None, summary=None, detail=""):
     request = _object(fields, required, closed=True)
     if at_least:
         request["anyOf"] = [{"required": [field]} for field in at_least]
-    description = f"Operator only: {domain.replace('_', ' ')} {action.replace('_', ' ')}."
-    return Operation(f"{domain}.{action}", "POST", f"/api/v1/{domain}/{action}", description, description,
-                     request, result, risk=risk, operator_only=True)
+    description = summary or f"Operator only: {domain.replace('_', ' ')} {action.replace('_', ' ')}."
+    return Operation(f"{domain}.{action}", "POST", f"/api/v1/{domain}/{action}", description,
+                     f"{description} {detail}".strip(), request, result, risk=risk, operator_only=True)
 
 
 RESULTS = {}
@@ -112,7 +130,23 @@ OPERATIONS = (
     _op("intents", "reject", {**_ID, "reason": {"type": "string", "maxLength": 200}}, _ONE_INTENT,
         required=["intent_id"], risk="write"),
     _op("intents", "stats", {"days": {"type": "integer", "minimum": 1, "maximum": 365}},
-        _object({"days": _INT, "types": _array(_STAT)}, closed=True), required=[]),
+        _object({"days": _INT, "types": _array(_STAT), "by_via": _array(_VIA_STAT), "research": _RESEARCH_STAT},
+                closed=True), required=[]),
+    _op("intents", "research", {"lead_id": {"type": "string", "pattern": r"^(?:lead-)?\d{1,18}$"},
+        "intent_id": _ID["intent_id"], "query": {"type": "string", "minLength": 1, "maxLength": 200},
+        "project": _STR, "dry_run": _BOOL}, _RESEARCH_RESULT, required=[], risk="write",
+        at_least=("lead_id", "intent_id", "query"),
+        summary="Operator only: start a read-only research task for a lead or an intent.",
+        detail="Give exactly one of lead_id, intent_id or query (a query must find one lead). Makes the matter an "
+               "intent, runs a research task that only reads the project directory and writes a comparison of "
+               "options, and never builds a development task. dry_run previews without writing. Needs "
+               "leads, intents and research switched on; at most 10 a day and 2 at once."),
+    _op("intents", "research_settings_get", {}, _RESEARCH_SETTINGS,
+        summary="Operator only: read the lead research switch and its spend cap."),
+    _op("intents", "research_settings_put", {"enabled": _BOOL, "budget_usd": _RESEARCH_BUDGET}, _RESEARCH_SETTINGS,
+        risk="write", at_least=("enabled", "budget_usd"),
+        summary="Operator only: switch lead research on or off and set the spend cap of one task.",
+        detail="Off by default. budget_usd is in dollars, 0.5 to 20; null restores the default of 3."),
     _op("intents", "settings_get", {}, _SETTINGS),
     _op("intents", "settings_put", {"enabled": _BOOL}, _SETTINGS, risk="write"),
     _op("intent_types", "list", {}, _object({"types": _array(TYPE)}, closed=True)),
@@ -170,6 +204,16 @@ async def run(server, operation, arguments, principal, headers):
                 values["before_id"] = parse_intent_id(values["before_id"])
             if action == "list":
                 return _plain(await service.list_intents(**values))
+            if action == "research_settings_get":
+                return _plain(await intent_research.settings_get())
+            if action == "research_settings_put":
+                return _plain(await intent_research.settings_put(**values))
+            if action == "research":
+                if "lead_id" in values:
+                    values["lead_id"] = parse_lead_id(values["lead_id"])
+                platform = Platform(bus=server._supervisor.bus, task_router=server._task_router,
+                                    runtime_root=server._runtime_root)
+                return _plain(await intent_research.research_intent(**values, platform=platform))
             if action == "build":
                 platform = Platform(bus=server._supervisor.bus, task_router=server._task_router,
                                     runtime_root=server._runtime_root)
