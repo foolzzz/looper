@@ -31,7 +31,9 @@ _EVENT = _object({"action": _STR, "actor": _STR, "via": _STR, "revision": _NULL_
                   "note": _NULL_STR, "at": _STR}, closed=True)
 DETAIL = _object({**_CANDIDATE_FIELDS, "current": {"anyOf": [_REVISION, {"type": "null"}]},
                   "sources": _array(_SOURCE), "events": _array(_EVENT)}, closed=True)
-_VIEW = _object({"configured": _BOOL, "enabled": _BOOL, "settings": _NULL_OBJ, "problem": _NULL_STR}, closed=True)
+_VIEW = _object({"configured": _BOOL, "enabled": _BOOL, "settings": _NULL_OBJ, "problem": _NULL_STR,
+                 "backend": {"type": "string", "enum": ["obs-srv"]}},
+                ["configured", "enabled", "settings", "problem"], closed=True)
 _CHECK = _object({"configured": _BOOL, "enabled": _BOOL, "ok": _BOOL,
                   "checks": _array(_object({"name": _STR, "ok": _BOOL, "detail": _STR}, closed=True))}, closed=True)
 _ID = {"type": "string", "pattern": r"^[Mm]-\d{1,18}$"}

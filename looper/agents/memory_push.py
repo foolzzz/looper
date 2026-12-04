@@ -17,6 +17,7 @@ from ..db import channel_configs, connection, memory as db_memory, system_settin
 from . import memory_model as model, memory_settings, memory_write, vault
 from .channels.base import PostOutcome
 from .message import LARK_CHANNEL_TYPES
+from .ops import OpError
 from .operator_identity import OPERATOR_KEY
 from .supervisor import cancel_tasks
 from .subscription_runs import push_target
@@ -297,12 +298,14 @@ class MemoryPushService:
         if row['state'] == 'pending' and not any(p['revision'] == row['revision'] and (
                 since is None or p['created_at'] >= since) for p in pushes):
             detail = await db_memory.get(candidate_id, db=conn)
-            config, problem = await vault.load()
+            config, problem = await vault.load_any()
             lines = None
             if config is not None and not problem:
                 try:
-                    lines = await asyncio.to_thread(changed_lines, config.path, detail['revision']['changes'])
-                except (ValueError, OSError, memory_write.WriteFailure):
+                    root = await memory_write.source(
+                        config, [change['path'] for change in detail['revision']['changes']])
+                    lines = await asyncio.to_thread(changed_lines, root, detail['revision']['changes'])
+                except (ValueError, OSError, OpError, memory_write.WriteFailure):
                     pass
             raw = await memory_settings.stored(conn)
             channel = await channel_configs.get_config(target[0], pool=conn)

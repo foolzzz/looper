@@ -18,7 +18,8 @@ from typing import Any
 
 from .. import child_env
 from ..db import channel_configs, system_settings
-from . import memory_model as model, vault
+from . import memory_model as model, vault, vault_obs_srv
+from .ops import OpError
 from .message import LARK_CHANNEL_TYPES
 from .operator_identity import OPERATOR_KEY
 
@@ -173,7 +174,7 @@ async def load(db: Any = None) -> tuple[model.MemorySettings | None, str | None]
     raw = await stored(db)
     if raw is None:
         return None, None
-    config, problem = await vault.load()
+    config, problem = await vault.load_any()
     if config is None:
         return None, f"the knowledge vault does not hold: {problem or 'it is not configured'}"
     try:
@@ -190,9 +191,10 @@ async def enabled(db: Any = None) -> bool:
 async def settings_view(db: Any = None) -> dict[str, Any]:
     raw = await stored(db)
     settings, problem = await load(db)
+    config, _ = await vault.load_any() if raw is not None else (None, None)
     return {"configured": raw is not None, "enabled": settings is not None and settings.enabled,
             "settings": settings.to_json() if settings is not None else (dict(raw) if raw else None),
-            "problem": problem}
+            "problem": problem, **({"backend": vault.OBS_SRV} if config is not None and _obs(config) else {})}
 
 
 async def update_settings(body: Mapping[str, Any], *, db: Any = None) -> dict[str, Any]:
@@ -202,13 +204,23 @@ async def update_settings(body: Mapping[str, Any], *, db: Any = None) -> dict[st
     if dict(body) == {"root": None}:
         await system_settings.put_settings({model.SETTING_KEY: None}, pool=db)
         return await settings_view(db)
-    config, problem = await vault.load()
+    config, problem = await vault.load_any()
     if config is None:
         raise SettingsError(f"configure the knowledge vault first: {problem or 'it is not configured'}")
     try:
         settings = model.check_settings(body, config)
     except (ValueError, OSError) as error:
         raise SettingsError(str(error)) from None
+    if _obs(config):
+        if why := await _obs_problem(config, settings):
+            raise SettingsError(why)
+        if why := await _push_channel_problem(settings.push_channel, db):
+            raise SettingsError(why)
+        settings = replace(settings, branch=None, worktree_root=None,
+                           commit_prefix=settings.commit_prefix or (settings.root.split("/")[0] or "vault"))
+        await system_settings.put_settings({model.SETTING_KEY: json.dumps(settings.to_json(), ensure_ascii=False)},
+                                           pool=db)
+        return await settings_view(db)
     facts = await asyncio.to_thread(git_facts, config, settings)
     if facts.toplevel is None:
         raise SettingsError("the knowledge vault is not in a git repository: Looper writes memory as commits")
@@ -232,6 +244,27 @@ async def update_settings(body: Mapping[str, Any], *, db: Any = None) -> dict[st
     return await settings_view(db)
 
 
+def _obs(config: vault.VaultConfig) -> bool:
+    return config.backend == vault.OBS_SRV
+
+
+async def _obs_problem(config: vault.VaultConfig, settings: model.MemorySettings) -> str | None:
+    """What obs-srv says about the setting now: it answers, and every configured page and rules file exists (folders
+    are made by the first note written in them). Nothing is written."""
+    try:
+        await vault_obs_srv.status(config)
+        for path in (*settings.rules_files, *(f"{settings.root}/{page}" if settings.root else page
+                                              for target in settings.targets.values()
+                                              for page in (*([target.index] if target.index else []), *target.files))):
+            if (await vault_obs_srv.read_note(config, path)).data is None:
+                return f"{path} does not exist in obs-srv"
+    except OpError as error:
+        return str(error)
+    except ValueError as error:
+        return str(error)
+    return None
+
+
 def _check(name: str, problem: str | None, detail: str = "") -> dict[str, Any]:
     return {"name": name, "ok": problem is None, "detail": problem if problem is not None else detail}
 
@@ -248,8 +281,14 @@ async def check(*, runtime_root: Path | None, db: Any = None) -> dict[str, Any]:
     checks = [_check("setting", problem, "the setting holds against the knowledge vault")]
     if settings is None:
         return {"configured": True, "enabled": False, "ok": False, "checks": checks}
-    config, _ = await vault.load()
+    config, _ = await vault.load_any()
     assert config is not None  # load() held
+    if _obs(config):
+        checks.append(_check("obs_srv", await _obs_problem(config, settings), config.obs_url or ""))
+        checks.append(_check("push_channel", await _push_channel_problem(settings.push_channel, db),
+                             settings.push_channel or "not set: candidates show on the memory page only"))
+        return {"configured": True, "enabled": settings.enabled, "ok": all(item["ok"] for item in checks),
+                "checks": checks}
     facts = await asyncio.to_thread(git_facts, config, settings)
     checks.append(_check("git", None if facts.toplevel else "the knowledge vault is not in a git repository",
                          str(facts.toplevel or "")))
@@ -280,13 +319,23 @@ async def confirmation_impact(body: Mapping[str, Any], *, runtime_root: Path | N
     raw = await stored(db)
     if raw is not None and raw.get("enabled") is True and body.get("push_channel") == raw.get("push_channel"):
         return None
-    config, _ = await vault.load()
+    config, _ = await vault.load_any()
     if config is None:
         return None
     try:
         settings = model.check_settings(body, config)
     except (ValueError, OSError):
         return None
+    if _obs(config):
+        changing = raw is not None and raw.get("enabled") is True
+        return "\n".join((
+            "Change where memory proposals are pushed." if changing else
+            "Turn on memory writing: memories you confirm are written into your knowledge vault through obs-srv, "
+            "one commit each.",
+            f"Memory folder: {settings.root or '(the whole vault)'}",
+            f"obs-srv: {config.obs_url}" + (f" (vault {config.vault_name})" if config.vault_name else ""),
+            f"Push target: {settings.push_channel or 'none (the memory page only)'}",
+            f"Daily drafting budget: ${settings.daily_budget_usd:g}"))
     facts = await asyncio.to_thread(git_facts, config, settings)
     worktrees = worktree_root(settings, runtime_root)
     changing = raw is not None and raw.get("enabled") is True

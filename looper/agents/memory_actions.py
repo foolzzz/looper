@@ -14,6 +14,7 @@ from typing import Any
 
 from ..db import memory as db_memory
 from . import memory, memory_model as model, memory_settings, memory_write, vault
+from .ops import OpError
 
 
 def _refuse(message: str, code: str = "invalid", *, state: str | None = None) -> None:
@@ -29,7 +30,7 @@ async def _enabled(db: Any) -> None:
 
 async def _configuration(db: Any):
     settings, problem = await memory_settings.load(db)
-    config, vault_problem = await vault.load()
+    config, vault_problem = await vault.load_any()
     if settings is None or config is None or problem or vault_problem:
         _refuse("the memory vault configuration no longer holds", "invalid")
     return config, settings
@@ -134,7 +135,10 @@ async def act(action: str, candidate: str, *, content_hash: str | None = None, c
 
             if [identity(item) for item in parsed] != [identity(item) for item in detail["revision"]["changes"]]:
                 _refuse("editing changes text only: keep the same operations, paths and anchors")
-            after, before = await asyncio.to_thread(memory_write.replay, config.path, parsed)
+            try:
+                after, before = await memory_write.replay_for(config, parsed)
+            except OpError:
+                _refuse("the vault cannot be read now: try again", "invalid")
             stats = _stats(after, before)
             large_removal = any(
                 item["op"] == model.ChangeOp.REPLACE_NOTE and before[item["path"]]
@@ -155,8 +159,10 @@ async def act(action: str, candidate: str, *, content_hash: str | None = None, c
             parsed = await asyncio.to_thread(memory_write.validate_changes, config, settings, row["kind"],
                                              detail["revision"]["changes"])
             try:
-                await asyncio.to_thread(memory_write.replay, config.path, parsed)
+                await memory_write.replay_for(config, parsed)
                 target = model.State.PENDING
+            except OpError:
+                _refuse("the vault cannot be read now: try again", "invalid")
             except memory_write.WriteFailure as error:
                 if error.state != model.State.CONFLICT:
                     raise

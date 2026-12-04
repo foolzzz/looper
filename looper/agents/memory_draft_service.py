@@ -136,7 +136,7 @@ class MemoryDraftService:
             raw = await memory_settings.stored(conn)
             if raw is None or raw.get("enabled") is not True:
                 return False
-            config, problem = await vault.load()
+            config, problem = await vault.load_any()
             if config is None or problem:
                 return False
             try:

@@ -23,7 +23,7 @@ const SOURCES: [keyof MemorySettings["sources"], string][] = [
 ];
 const CHECK_ZH: Record<string, string> = {
   setting: "设置", git: "git 仓库", branch: "分支", operation: "主检出里没有进行中的操作", ignored: "目标没被 git 忽略",
-  worktree_root: "worktree 目录", push_channel: "推送目标",
+  worktree_root: "worktree 目录", obs_srv: "obs-srv 可用，页面都在", push_channel: "推送目标",
 };
 
 interface TargetDraft { shape: "" | "note" | "entry"; folders: string; index: string; files: string }
@@ -231,12 +231,16 @@ export function MemorySettingsSection() {
             </div>
           </div>
 
-          <dl className="grid gap-x-6 gap-y-1 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
-            <dt className="text-muted-foreground">分支</dt>
-            <dd className="break-all font-mono text-xs">{stored?.branch ?? "保存时取知识库主检出的当前分支"}</dd>
-            <dt className="text-muted-foreground">worktree 目录</dt>
-            <dd className="break-all font-mono text-xs">{stored?.worktree_root ?? "运行目录下的 vault-worktrees"}</dd>
-          </dl>
+          {view.backend === "obs-srv" ? (
+            <p className="text-sm text-muted-foreground">知识库在 obs-srv 上：每次写入由 obs-srv 自己提交，没有分支和 worktree。</p>
+          ) : (
+            <dl className="grid gap-x-6 gap-y-1 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
+              <dt className="text-muted-foreground">分支</dt>
+              <dd className="break-all font-mono text-xs">{stored?.branch ?? "保存时取知识库主检出的当前分支"}</dd>
+              <dt className="text-muted-foreground">worktree 目录</dt>
+              <dd className="break-all font-mono text-xs">{stored?.worktree_root ?? "运行目录下的 vault-worktrees"}</dd>
+            </dl>
+          )}
 
           <div className="flex flex-wrap items-center gap-3">
             <Button type="submit" disabled={saving}>{saving ? "保存中…" : "保存"}</Button>
