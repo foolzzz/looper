@@ -39,7 +39,9 @@ class RunnerChannel:
         self._tools = tools if tools is not None else NoTools()
         self._budget = dict(provider_id=provider_id, model=model, price=price, limits=limits,
                             max_requests=descriptor.max_requests)
-        # Database writes by the consumer must not block the shared bridge's update worker.
+        # Database writes by the consumer must not block the shared bridge's update worker. While run output is not
+        # stored (output_gate) the consumer is held at its write, and this queue grows only by the rest of the model
+        # request under way: the next one is not authorized until the gate opens (RunnerTurn.authorize).
         self._events: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         self._ready = asyncio.Event()
         self._launched = False
