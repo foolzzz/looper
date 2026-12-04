@@ -11,6 +11,7 @@ import {
   Puzzle,
   RefreshCw,
 } from "lucide-react";
+import { SettingWarnings } from "@/components/setting-warnings";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader } from "@/components/ui/card";
@@ -340,6 +341,8 @@ function ModelUseRow({ use }: { use: ModelUseItem }) {
           </div>
         )}
       </div>
+
+      <SettingWarnings warnings={use.warnings ?? []} />
 
       {/* Prominent no_default + unconfigured warning */}
       {unconfigured && (

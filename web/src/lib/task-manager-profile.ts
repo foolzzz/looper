@@ -1,3 +1,4 @@
+import type { SettingWarning } from "@/lib/api";
 import { SessionEndedError } from "@/lib/session";
 import { callV1, V1Error } from "@/lib/v1";
 import { isMissingOperation } from "@/lib/work";
@@ -26,6 +27,8 @@ export interface TaskManagerProfileView {
   effective: { profile_id: string; model: string; runtime: string; provider: string; effort: string | null };
   source: string;
   choices: TaskManagerProfileChoice[];
+  /** Typed notices about the effective runtime; absent when there is none. */
+  warnings?: SettingWarning[];
 }
 
 export type ProfileSetResult =
@@ -64,6 +67,18 @@ function parseSetResult(value: unknown): { task_id: string; profile_id: string |
 
 const VIEW_KEYS = ["choices", "effective", "override_profile_id", "source", "task_id"];
 
+function parseWarnings(value: unknown): SettingWarning[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return null;
+  const found: SettingWarning[] = [];
+  for (const item of value) {
+    if (!isRecord(item) || !text(item.reason) || !text(item.message) || !Array.isArray(item.fixes)) return null;
+    if (!item.fixes.every((fix) => typeof fix === "string")) return null;
+    found.push({ reason: item.reason, message: item.message, fixes: item.fixes as string[] });
+  }
+  return found;
+}
+
 function parseProfileView(value: unknown): TaskManagerProfileView | null {
   if (!isRecord(value) || !text(value.task_id) || !text(value.source) || !Array.isArray(value.choices)) return null;
   if (value.override_profile_id !== null && !text(value.override_profile_id)) return null;
@@ -76,6 +91,8 @@ function parseProfileView(value: unknown): TaskManagerProfileView | null {
     if (!isRecord(row) || !text(row.profile_id) || !text(row.label) || !text(row.model) || !text(row.runtime)) return null;
     choices.push({ profile_id: row.profile_id, label: row.label, model: row.model, runtime: row.runtime });
   }
+  const warnings = parseWarnings(value.warnings);
+  if (warnings === null) return null;
   return {
     task_id: value.task_id,
     override_profile_id: value.override_profile_id,
@@ -88,13 +105,14 @@ function parseProfileView(value: unknown): TaskManagerProfileView | null {
     },
     source: value.source,
     choices,
+    ...(warnings.length ? { warnings } : {}),
   };
 }
 
 /** The server's closed view is proof when it names this task and the requested override. */
 function profileViewConfirms(value: unknown, taskId: string, profileId: string | null): boolean {
   if (!isRecord(value)) return false;
-  const keys = Object.keys(value).sort();
+  const keys = Object.keys(value).filter((key) => key !== "warnings").sort();
   if (keys.length !== VIEW_KEYS.length || VIEW_KEYS.some((key, index) => keys[index] !== key)) return false;
   const view = parseProfileView(value);
   if (!view || view.task_id !== taskId || view.override_profile_id !== profileId) return false;

@@ -1,3 +1,4 @@
+import type { SettingWarning } from "@/lib/api";
 import { callV1, V1Error } from "@/lib/v1";
 
 export type ModelUseGroup =
@@ -65,6 +66,8 @@ export interface ModelUseItem {
   notes: string[];
   compatible_profiles: ModelUseCompatibleProfile[];
   overrides: ModelUseOverrides;
+  /** Factual notices about the effective profile, e.g. a task Manager runtime without a shell sandbox. */
+  warnings?: SettingWarning[];
 }
 
 export interface ModelUsesListResult {

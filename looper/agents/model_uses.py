@@ -77,6 +77,7 @@ class Incompatibility(str, Enum):
     RUNTIME_LACKS_RESIDENT_SESSION = "runtime_lacks_resident_session"
     READ_ONLY_NOT_ENFORCED = "read_only_not_enforced"
     NOT_CLAUDE_CODE = "not_claude_code"
+    SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED = "sandbox_required_runtime_unsupported"
     GATEWAY_TRANSLATED = "gateway_translated"
     RUNTIME_LACKS_ROLE_CAPABILITIES = "runtime_lacks_role_capabilities"
     RUNTIME_EXCLUDES_ROLE = "runtime_excludes_role"
@@ -320,8 +321,14 @@ def _requirement_reasons(profile: AgentProfile, requires: frozenset[Requirement]
     if Requirement.READ_ONLY_ENFORCED in requires and (
             adapter is None or adapter.read_only_for(capabilities) is ReadOnly.CHECK):
         reasons.append(Incompatibility.READ_ONLY_NOT_ENFORCED)
-    if Requirement.CLAUDE_CODE_SANDBOX in requires and profile.runtime.type != "claude-code":
-        reasons.append(Incompatibility.NOT_CLAUDE_CODE)
+    if Requirement.CLAUDE_CODE_SANDBOX in requires:
+        from . import task_manager_runtime
+
+        found = task_manager_runtime.problem(profile.runtime.type)
+        if found is task_manager_runtime.Problem.UNSUPPORTED:
+            reasons.append(Incompatibility.NOT_CLAUDE_CODE)
+        elif found is task_manager_runtime.Problem.SANDBOX_REQUIRED:
+            reasons.append(Incompatibility.SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED)
     if Requirement.NOT_GATEWAY_TRANSLATED in requires and _is_translated(profile):
         reasons.append(Incompatibility.GATEWAY_TRANSLATED)
     return tuple(reasons)
@@ -596,6 +603,16 @@ def assemble_use(
     """
     profile, layer, problem = _effective(use, settings, present=present)
     requires = sorted(item.value for item in use.requires)
+    notices: list[dict[str, Any]] = []
+    if Requirement.CLAUDE_CODE_SANDBOX in use.requires:
+        from . import chat_settings, task_manager_runtime
+
+        # The sandbox is a requirement of the use only while ``task_manager_direct_sandbox`` is required; without
+        # it a runtime that has none is marked with a factual notice instead.
+        if chat_settings.task_manager_direct_sandbox() != "required":
+            requires.remove(Requirement.CLAUDE_CODE_SANDBOX.value)
+        if (notice := task_manager_runtime.notice(settings[use.role].profile.runtime.type)) is not None:
+            notices.append(notice)
     # The Manager entry only needs platform tools while a session outside main can actually be started.
     restricted_reason: Incompatibility | None = None
     if use.id == "manager":
@@ -623,6 +640,7 @@ def assemble_use(
         "notes": request_limit_notes(use, settings.get(use.role), (max_turns or {}).get(use.role)),
         "compatible_profiles": _compatible(use, catalog, present=present),
         "overrides": count_overrides(counted_roles(use), overrides),
+        **({"warnings": notices} if notices else {}),
     }
 
 

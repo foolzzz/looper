@@ -12,7 +12,7 @@ import logging
 import math
 
 import asyncpg
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -669,12 +669,18 @@ class SpawnService:
                 self._handles.pop(row["id"], None)
                 self._running.pop(row["id"], None)
 
-    async def detach(self, *, epoch: int, timeout: float = 5) -> None:
-        """Hand keepable children to the next controller; cancel the others."""
+    async def detach(self, *, epoch: int, timeout: float = 5, guarded: bool = False,
+                     stop: Callable[[], bool] | None = None) -> int:
+        """Hand keepable children to the next controller; cancel the others. ``guarded`` (giving up the lock without
+        a planned stop, the database refusing writes): records are written under ``KeptRun.detach``'s guard, the
+        others are left to the next start, and once ``stop()`` is true no further child is handed over. Returns how
+        many were handed over."""
         from .kept_run import DetachKind
         detached = set()
         for spawn_id, handle in list(self._handles.items()):
-            outcome = await handle.detach(epoch=epoch, timeout=timeout)
+            if stop is not None and stop():
+                break
+            outcome = await handle.detach(epoch=epoch, timeout=timeout, guarded=guarded)
             if outcome.kind is DetachKind.DETACHED:
                 detached.add(spawn_id)
                 child = self._children.get(spawn_id)
@@ -684,7 +690,10 @@ class SpawnService:
                 running = self._running.get(spawn_id)
                 if running is not None:
                     await asyncio.gather(running, return_exceptions=True)
+        if guarded:
+            return len(detached)
         for spawn_id in list(self._running):
             if spawn_id in detached:
                 continue
             await self.cancel(spawn_id, reason=CancelReason.SERVER)
+        return len(detached)

@@ -612,6 +612,9 @@ class SessionManager:
             from .runtime import restore, set_capability
 
             restore(self._previous_adapter)
+            from . import steer
+
+            steer.disable()
             if self._previous_capability is not None:
                 set_capability(self._previous_capability)
             if self._previous_entry is not None:

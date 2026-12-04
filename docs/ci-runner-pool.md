@@ -110,6 +110,26 @@ shards go back to the pool.
 Only the long test shards, and the summary after successful pool shards, can move. `changes`, `route`, the
 watchdog, the dashboard, provenance and bridge jobs stay hosted.
 
+### Rerunning failed tests once (pool shards only)
+
+When a pool shard's pytest run exits with 1 (the session ran to the end and some tests failed), the job reruns only
+those tests once (`pytest --last-failed`, same selection and workers) and passes only if every one of them passes the
+second time. The rerun runs without `LOOPER_TEST_SHARD`: the last-failed cache already holds only this shard's
+failures, and the shard hook would split that small set again and drop most of it. Any other first-run exit code
+(interrupted, internal error, collection or usage error, timeout, crash) is never rerun, even when its JUnit file
+lists a few failed tests. A rerun also clears only failures that the JUnit file accounts for: the test suite's
+runtime-root guard writes its session-level failures to a session report (`PYTEST_LOOPER_SESSION_REPORT`, set on the
+pool only) — refusals charged to no test or to another test, which fail the session without a JUnit entry, tests the
+guard failed, and xdist workers that went down without handing over their refusals. Any entry there, or a missing or
+unreadable report, fails the shard without a rerun. A test that failed or was skipped again, a rerun that did not
+cover a failed test, more than 25 failures, less than 3 minutes left before the test deadline, and a first run without
+a failed test all fail the shard as before. Hosted shards and the dashboard job (vitest, hosted only) are unchanged.
+
+Tests that failed first and passed on the rerun are listed in the job summary and written to a `flaky-<run id>-<shard>`
+artifact (test id, first error line, run URL; kept 14 days). `scripts/ci/flaky_report.py` reads the last 7 days of these
+artifacts with the `gh` CLI (read-only) and prints the tests that were rerun-passed at least `--min` times (default 3);
+it creates no issue or comment.
+
 ### Memory of a pool shard
 
 Each pool shard's database is a Docker service container with two explicit limits: its data directory is a tmpfs

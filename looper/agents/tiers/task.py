@@ -624,6 +624,8 @@ class TaskRouter:
 
         if task.status == "awaiting_budget" and not ends_task(status):
             status = "awaiting_budget"
+        if ends_task(status):
+            self._end_planner_token(task_id)  # before the status below shows the task as ended
         summary = envelope.payload.get("summary") or None
         branch_line = await self._finish_workspace(task) if status == "completed" else None
         fail_kind = envelope.payload.get("fail_kind") if status == "failed" else None
@@ -784,6 +786,7 @@ class TaskRouter:
         if not task:
             return
 
+        self._end_planner_token(task_id)
         task.status = "cancelled"
         from .. import cost_guard
         await cost_guard.release_queued(task_id)
@@ -807,6 +810,9 @@ class TaskRouter:
     async def _handle_stop(self, envelope: MessageEnvelope) -> None:
         assert self._bus is not None
         task_id = envelope.payload.get("task_id", "")
+        # Its Planner's token stops working before the task can show as stopped: a turn still running gets nothing
+        # done through it from here on.
+        self._end_planner_token(task_id)
         # Only the task's own Planner stops it at its model-request limit (``PlannerAgent._stop_at_request_cap``).
         at_request_cap = (envelope.payload.get("fail_kind") == db_tasks.FailKind.PLANNER_REQUEST_CAP.value
                           and envelope.source == planner_address(task_id))
@@ -1017,6 +1023,12 @@ class TaskRouter:
 
         if self._broadcaster:
             self._broadcaster.close_task(task_id)
+
+    def _end_planner_token(self, task_id: str) -> None:
+        """The task's Planner's token stops working (``PlannerOps.revoke_task``); called before anything shows the
+        task as ended, so no request finds it ended with a token that still works."""
+        if self.planner_ops is not None:
+            self.planner_ops.revoke_task(task_id)
 
     async def _stop_step(self, step: str, task_id: str, step_call: Awaitable[Any]) -> None:
         """Run one cleanup step of a stop; a failure is logged and does not stop the rest."""

@@ -9,12 +9,14 @@ from ..acp_guards import refuse_client_selection
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL, _OBJ, _NULL_OBJ
 from ..model_uses import Incompatibility
 from ..turn_request_cap import MAX_TURNS_LIMIT
+from ..task_manager_runtime import NO_SANDBOX_NOTICE_REASON
 from ..ops import ErrorCode, OpError
 from ..ops.config import answered
 from ..ops.settings import _Place, _checked, _layers, _raises_a_cap, _shown_value, LIMIT_NOTE
 
 _SETTING_WARNING = _object({
-    "reason": {"type": "string", "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value]},
+    "reason": {"type": "string", "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value,
+                                          NO_SANDBOX_NOTICE_REASON]},
     "message": _STR, "fixes": _array(_STR),
 }, closed=True)
 
