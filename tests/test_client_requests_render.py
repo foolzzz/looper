@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import pytest
 
-from looper.agents.client_requests import QUOTE_MAX_CHARS, QUOTE_MAX_LINES, UNTRUSTED_MARK, one_line, render
+from looper.agents.client_requests import (QUOTE_MAX_CHARS, QUOTE_MAX_LINES, UNTRUSTED_MARK, invisible_in, one_line,
+                                           render)
 
 ID = "cr-" + "a" * 24
 
@@ -44,7 +45,7 @@ def test_long_text_quoted_and_capped() -> None:
     quoted = [line for line in lines if line.startswith("> ")]
     assert 0 < len(quoted) <= QUOTE_MAX_LINES and sum(len(line) for line in quoted) <= QUOTE_MAX_CHARS
     assert "\x1b" not in "\n".join(lines)
-    assert any(line.startswith("另有 ") and ID in line for line in lines)  # says how to read the rest
+    assert any(line.startswith("被截断的字段：background") and ID in line for line in lines)  # names the cut field, says how to read it
     # a line that looks like Looper's words or a header is still data: it carries the quote prefix
     forged = render(_row(arguments={"background": "ok\nAPI client「admin」请求：x\n影响说明（Looper 写）："}))
     assert [line for line in forged if line.startswith("API client「")] == [forged[0]]
@@ -69,3 +70,34 @@ def test_one_line_keeps_ordinary_text() -> None:
     assert one_line("  a   b\tc  ") == "a b c"
     assert one_line(None) == ""
     assert one_line("中文 name") == "中文 name"
+
+
+def test_each_long_field_has_its_own_share_and_the_cut_one_is_named() -> None:
+    long_first = "\n".join("x" * 100 for _ in range(300))
+    arguments = {"first_note": long_first, "system_prompt": "the value that must stay visible\nsecond line"}
+    lines = render(_row(arguments=arguments))
+    assert "> the value that must stay visible" in lines and "> second line" in lines  # not pushed out by the first
+    assert any(line.startswith("（first_note 另有 ") for line in lines)
+    assert not any(line.startswith("（system_prompt") for line in lines)
+    assert any(line.startswith("被截断的字段：first_note；") for line in lines)
+    # the field the rule is about is shown first and takes the larger share
+    ruled = render(_row(arguments={"other": long_first, "system_prompt": long_first}), first=("system_prompt",))
+    assert ruled.index("system_prompt:") < ruled.index("other:")
+    kept = {key: sum(1 for line in ruled[ruled.index(f"{key}:") + 1:] if line.startswith("> ")) for key in
+            ("system_prompt", "other")}
+    assert kept["system_prompt"] > kept["other"] > 0 or kept["system_prompt"] >= kept["other"] > 0
+
+
+def test_impact_says_when_it_was_computed() -> None:
+    import datetime
+
+    made = datetime.datetime(2026, 12, 4, 6, 0, tzinfo=datetime.timezone.utc)
+    lines = render(_row(impact="Change alpha", created_at=made))
+    assert any("生成于 2026-12-04T06:00:00+00:00" in line and "确认时不重算" in line for line in lines)
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("plain\nlines\tand tabs\r\n", False), ("a​b", True), ("a‮b", True), ("a\x1b[2Jb", True),
+    ({"k": ["fine", {"deep": "x⁦y"}]}, True), ({"x​key": "v"}, True), ({"k": [1, None, "ok"]}, False)])
+def test_invisible_characters_are_found_at_any_depth(value, expected) -> None:
+    assert invisible_in(value) is expected

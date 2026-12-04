@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 UNTRUSTED_MARK = "以下内容由客户端提交，Looper 没有核实"
@@ -19,6 +19,8 @@ IMPACT_LINE_MAX_CHARS = 200
 IMPACT_MAX_LINES = 10
 QUOTE_MAX_LINES = 40
 QUOTE_MAX_CHARS = 4000
+QUOTE_MIN_LINES = 4  # the least a long field is shown, whatever its share
+QUOTE_MIN_CHARS = 400
 _LINE_BREAKS = "  \x85\r"
 
 
@@ -43,33 +45,64 @@ def _shown(value: Any) -> str:
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
 
-def render(row: Mapping[str, Any], *, summary: str | None = None) -> list[str]:
-    """The lines that show ``row`` to the operator."""
+def invisible_in(value: Any) -> bool:
+    """Whether a string in ``value`` (a key or a value, at any depth) carries a control or format character (bidi
+    controls, zero-width characters, escape codes); newline, carriage return and tab are ordinary text."""
+    if isinstance(value, str):
+        return any(unicodedata.category(ch) in ("Cc", "Cf") and ch not in "\n\r\t" for ch in value)
+    if isinstance(value, Mapping):
+        return any(invisible_in(k) or invisible_in(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(invisible_in(v) for v in value)
+    return False
+
+
+def render(row: Mapping[str, Any], *, summary: str | None = None, first: Collection[str] = ()) -> list[str]:
+    """The lines that show ``row`` to the operator. Each long field has its own share of the quote budget (one named
+    in ``first``, the fields the operation's rule is about, gets double and comes first), so one long field cannot push
+    another's value out; a field that is cut says so, and the closing line names every cut field."""
     name = one_line(row["client_name"]).replace("「", "").replace("」", "")  # a name cannot close its own quotes
     lines = [f"API client「{name}」请求：{one_line(summary or row['operation_id'])}",
              UNTRUSTED_MARK]
-    quoted_lines = quoted_chars = 0
-    omitted = 0
-    for key, value in (row.get("arguments") or {}).items():
+    items = sorted((row.get("arguments") or {}).items(), key=lambda item: item[0] not in first)
+    short: list[tuple[str, str]] = []
+    long: list[tuple[str, str]] = []
+    for key, value in items:
         text = _shown(value)
         if "\n" not in text and not any(mark in text for mark in _LINE_BREAKS) and len(text) <= NAME_MAX_CHARS \
                 and not isinstance(value, (Mapping, list, tuple)):
-            lines.append(f"{one_line(key)}: {one_line(text)}")
-            continue
+            short.append((key, text))
+        else:
+            long.append((key, text))
+    weight = {key: 2 if key in first else 1 for key, _ in long}
+    total = sum(weight.values()) or 1
+    cut: list[str] = []
+    for key, text in short:
+        lines.append(f"{one_line(key)}: {one_line(text)}")
+    for key, text in long:
+        max_lines = max(QUOTE_MIN_LINES, QUOTE_MAX_LINES * weight[key] // total)
+        max_chars = max(QUOTE_MIN_CHARS, QUOTE_MAX_CHARS * weight[key] // total)
         lines.append(f"{one_line(key)}:")
+        used_lines = used_chars = omitted = 0
         for line in _quoted(text):
-            if quoted_lines >= QUOTE_MAX_LINES or quoted_chars + len(line) > QUOTE_MAX_CHARS:
+            if used_lines >= max_lines or used_chars + len(line) > max_chars:
                 omitted += len(line)
                 continue
-            quoted_lines += 1
-            quoted_chars += len(line)
+            used_lines += 1
+            used_chars += len(line)
             lines.append(line)
-    if omitted:
-        lines.append(f"另有 {omitted} 字未显示：`loopercli client-requests list --request-id {row['id']} --json`")
+        if omitted:
+            cut.append(one_line(key))
+            lines.append(f"（{one_line(key)} 另有 {omitted} 字未显示）")
+    if cut:
+        lines.append(f"被截断的字段：{', '.join(cut)}；全文：`loopercli client-requests list --request-id {row['id']} --json`")
     if row.get("impact"):
         impact = [one_line(line, IMPACT_LINE_MAX_CHARS) for line in str(row["impact"]).splitlines()]
         impact = [line for line in impact if line]
-        lines.append("影响说明（Looper 写，其中的名字来自客户端）：")
+        made = row.get("created_at")
+        lines.append("影响说明（Looper 写，其中的名字来自客户端"
+                     + (f"；生成于 {made.isoformat() if hasattr(made, 'isoformat') else made}，确认时不重算）：" if made
+                        else "）："))
         lines.extend(f"  {line}" for line in impact[:IMPACT_MAX_LINES])
         if len(impact) > IMPACT_MAX_LINES:
             lines.append(f"  … 另有 {len(impact) - IMPACT_MAX_LINES} 行")

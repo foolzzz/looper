@@ -5,7 +5,7 @@ import json
 
 from ...db import client_requests as db_requests
 from ...db.connection import get_pool
-from .. import client_requests
+from .. import api_v1, client_requests
 from ..api_v1 import Operation, _array, _object, _STR
 from ..ops import ErrorCode, OpError
 from ..ops.service import _plain
@@ -53,13 +53,23 @@ def _iso(value):
     return value.isoformat() if value is not None else None
 
 
+def _first(row):
+    """The fields the operation's rule is about: shown first, with a larger share of the quote budget."""
+    from ..ops import TOOL_CLIENT_CONFIRM
+
+    operation = next((op for op in api_v1.operations() if op.operation_id == row["operation_id"]), None)
+    rule = operation.client_confirm if operation is not None and operation.client_confirm is not None \
+        else TOOL_CLIENT_CONFIRM.get(row["operation_id"])
+    return rule.fields if rule is not None else ()
+
+
 def _view(row, summary=None):
     return _plain({
         "request_id": row["id"], "client": {"id": row["client_id"], "name": row["client_name"]},
         "operation": row["operation_id"], "state": row["state"], "created_at": _iso(row["created_at"]),
         "expires_at": _iso(row["expires_at"]), "decided_at": _iso(row["decided_at"]),
         "decided_by": row["decided_by"], "reason": row["reason"],
-        "shown": client_requests.render(row, summary=summary), "arguments": row["arguments"]})
+        "shown": client_requests.render(row, summary=summary, first=_first(row)), "arguments": row["arguments"]})
 
 
 async def _row(request_id):
@@ -77,12 +87,13 @@ async def impact(server, operation, arguments, principal, headers):
     row = await _row(arguments["request_id"])
     if row["state"] != db_requests.PENDING:
         raise OpError(ErrorCode.CONFLICT, f"request {row['id']} is already {row['state']}")
-    return "\n".join(client_requests.render(row))
+    return "\n".join(client_requests.render(row, first=_first(row)))
 
 
 async def run(server, operation, arguments, principal, headers):
     name = operation.operation_id
     if name == "client_requests.list":
+        await server._client_ops.started()  # a request an earlier process left claimed reads as interrupted
         if arguments.get("request_id"):
             await db_requests.settle()
             row = await db_requests.get(arguments["request_id"])

@@ -392,6 +392,71 @@ def test_confirm_runs_with_the_validated_arguments(monkeypatch: pytest.MonkeyPat
     run_db(test, monkeypatch)
 
 
+def test_request_with_invisible_characters_is_refused_at_storage(monkeypatch: pytest.MonkeyPatch,
+                                                                 tmp_path: Path) -> None:
+    async def test(pool: Any) -> None:
+        probe = Probe()
+        ops = _ops(tmp_path, probe)
+        client = await _client(pool)
+        for arguments in ({"target": "al​pha"}, {"target": "a", "note": "x‮y"}):
+            answer = await ops.call(client, "s1", NAME, arguments)
+            assert (answer["status"], answer["error"]["code"]) == ("error", "invalid")
+        assert await _states(pool) == [] and probe.ran == []
+
+    run_db(test, monkeypatch)
+
+
+def test_row_swept_while_running_is_not_reported_applied(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(pool: Any) -> None:
+        probe = Probe()
+        ops = _ops(tmp_path, probe)
+        request_id = (await _request(ops, await _client(pool)))["request_id"]
+        original = probe._run
+
+        async def run_then_swept(call):
+            result = await original(call)
+            await db_requests.interrupt_applying()  # another process starts and sweeps the row meanwhile
+            return result
+
+        ops.tools = {NAME: replace(probe.tool, run=run_then_swept)}
+        with pytest.raises(OpError) as refused:
+            await ops.apply_request(request_id, await _resolve(ops))
+        assert refused.value.code is ErrorCode.CONFLICT
+        assert [(r["state"], r["reason"]) for r in await _states(pool)] == [("interrupted", "restarted")]
+
+    run_db(test, monkeypatch)
+
+
+def test_concurrent_first_uses_wait_for_the_sweep(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(pool: Any) -> None:
+        probe = Probe()
+        first = _ops(tmp_path, probe)
+        request_id = (await _request(first, await _client(pool)))["request_id"]
+        assert (await db_requests.claim(request_id)) is not None  # an earlier process claimed it and died
+        ops = _ops(tmp_path, probe)  # a new process: its first two uses arrive together
+        await asyncio.gather(ops.started(), ops.started())
+        assert [(r["state"], r["reason"]) for r in await _states(pool)] == [("interrupted", "restarted")]
+        # a later request is not swept by a late sweep: the sweep ran once
+        second = (await _request(ops, await _client(pool, "other")))["request_id"]
+        await ops.started()
+        assert (await db_requests.claim(second)) is not None
+
+    run_db(test, monkeypatch)
+
+
+def test_confirm_runs_as_the_clients_current_name(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(pool: Any) -> None:
+        probe = Probe()
+        ops = _ops(tmp_path, probe)
+        client = await _client(pool, "old-name")
+        request_id = (await _request(ops, client))["request_id"]
+        await pool.execute("UPDATE api_clients SET name = 'new-name' WHERE id = $1", client.client_id)
+        await ops.apply_request(request_id, await _resolve(ops))
+        assert probe.ran[0]["client_name"] == "new-name" and probe.ran[0]["client_id"] == client.client_id
+
+    run_db(test, monkeypatch)
+
+
 def test_caps_rate_limited(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     async def test(pool: Any) -> None:
         probe = Probe()

@@ -11,6 +11,7 @@ the client and its session (``X-Looper-Session``) until the same client confirms
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -22,7 +23,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...db import (client_requests as db_requests, manager_actions as db_actions, projects as db_projects,
+from ...db import (api_clients as db_clients, client_requests as db_requests, manager_actions as db_actions, projects as db_projects,
                    tasks as db_tasks, user_gates as db_user_gates)
 from .. import client_requests, gate_service, projects, receipts, receipts_settings
 from ..managers_api import DEFAULT_MANAGER_ID
@@ -224,6 +225,7 @@ class ClientOps:
         self._pending: OrderedDict[tuple[str, str], _Pending] = OrderedDict()
         # The first use after a start settles the requests an earlier process left claimed (``_started``).
         self._swept = False
+        self._sweep_lock = asyncio.Lock()  # a second first-use waits for the sweep instead of racing it
 
     def _turn(self, principal: Principal, session: str) -> Turn:
         return Turn(channel=API_CHANNEL, chat=session, message_id=f"api-{uuid.uuid4().hex[:12]}",
@@ -262,7 +264,7 @@ class ClientOps:
                 return blocked
             rule = client_confirm or TOOL_CLIENT_CONFIRM.get(tool.name, SELF)
             if principal.kind != "operator" and rule.applies(arguments):
-                return await self._request(principal, session, turn, tool, arguments, watch)  # nothing runs
+                return await self._request(principal, session, turn, tool, arguments, watch, rule)  # nothing runs
             call = Call(arguments, turn, self._platform)
             impact = await receipts.escalate(tool, call, watch)
             if impact is not None:
@@ -341,22 +343,25 @@ class ClientOps:
                            watch=watch, initiator=turn)
         return _ok(result, turn)
 
-    async def _started(self) -> None:
-        """Once per process, before the first request is stored or decided: a request claimed by an earlier process
-        and never finished becomes ``interrupted``. It is never run again; the operator checks what happened."""
-        if not self._swept:
-            self._swept = True
-            try:
+    async def started(self) -> None:
+        """Once per process, before a request is stored, listed or decided: a request claimed by an earlier process
+        and never finished becomes ``interrupted``. It is never run again; the operator checks what happened. Callers
+        that arrive during the sweep wait for it."""
+        if self._swept:
+            return
+        async with self._sweep_lock:
+            if not self._swept:
                 await db_requests.interrupt_applying()
-            except Exception:
-                self._swept = False
-                raise
+                self._swept = True
 
     async def _request(self, principal: Principal, session: str, turn: Turn, tool: Tool,
-                       arguments: dict[str, Any], watch: receipts.Watch) -> dict[str, Any]:
+                       arguments: dict[str, Any], watch: receipts.Watch, rule: ClientConfirmRule) -> dict[str, Any]:
         """Store the client's call as a request for the operator: it asks ``escalate`` for the impact and the snapshot
         (which only read) and never calls ``tool.run``."""
-        await self._started()
+        await self.started()
+        if client_requests.invisible_in(arguments):  # what the operator reads must be what would be written
+            raise OpError(ErrorCode.INVALID, "the request carries control or invisible characters (escape codes, "
+                                             "zero-width or bidirectional marks); remove them and ask again")
         call = Call(arguments, turn, self._platform)
         impact = await receipts.escalate(tool, call, watch)
         try:
@@ -369,7 +374,7 @@ class ClientOps:
                           + (" from this client" if str(exc) == "client" else "") + "; try again later") from None
         await self._record(turn, tool, arguments, Risk.HIGH, "needs_confirmation", confirmation_id=row["id"])
         return {"status": "pending_operator", "request_id": row["id"], "expires_at": row["expires_at"].isoformat(),
-                "shown": client_requests.render(row, summary=_summary(tool.description))}
+                "shown": client_requests.render(row, summary=_summary(tool.description), first=rule.fields)}
 
     async def apply_request(self, request_id: str,
                             resolve: Callable[[str, Principal], Awaitable[Admission | None]]) -> dict[str, Any]:
@@ -380,11 +385,13 @@ class ClientOps:
         request; nothing is run a second time."""
         from ..api_v1 import Principal
 
-        await self._started()
+        await self.started()
         row = await db_requests.claim(request_id)
         if row is None:
             raise await _unclaimable(request_id)
-        principal = Principal("client", row["client_id"], row["client_name"])
+        # the client as it is now (its current name), not as the request remembers it; claim refused a revoked one
+        name = (await db_clients.names([row["client_id"]])).get(row["client_id"], row["client_name"])
+        principal = Principal("client", row["client_id"], name)
         initiator = self._turn(principal, row["session"])
         turn = replace(initiator, recorded_kind="operator")  # audit attribution only: the client's identity stays
         arguments = dict(row["arguments"])
@@ -422,7 +429,10 @@ class ClientOps:
                                                  "check its result before asking again") from None
         action_id = await self._record(turn, tool, arguments, Risk.HIGH, "ok", result=result,
                                        confirmation_id=row["id"], watch=watch, initiator=initiator)
-        await db_requests.finish(row["id"], db_requests.APPLIED, action_id=action_id)
+        if not await db_requests.finish(row["id"], db_requests.APPLIED, action_id=action_id):
+            # another process swept the row to interrupted meanwhile: it ran, but is not reported as applied
+            raise OpError(ErrorCode.CONFLICT, f"request {row['id']} ran but was no longer marked as applying; "
+                                              "check its result before asking again")
         return {"request_id": row["id"], "state": db_requests.APPLIED, "result": result}
 
     @staticmethod
