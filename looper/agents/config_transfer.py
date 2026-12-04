@@ -1525,7 +1525,6 @@ class _Importer:
 
     async def profile(self, entry: Any) -> None:
         from . import env_guard
-        from .ops import client_stopgap
         from .profile_registry import (RegistryError, _selected_roles, check_engine_options, check_profile_model,
                                        check_roles, entry_name, default_agent_teams)
 
@@ -1586,7 +1585,6 @@ class _Importer:
             if current is not None:
                 current["engine_options"] = EngineOptions.stored(row.get("engine_options")).to_dict()
             env_guard.imported_profile(self.client, current, values)
-            client_stopgap.imported_profile(self.client, current, values)
             action = self.outcome("profiles", name, current, _differs(values, current, values))
             profile_id = spec.id
             if self.apply and action in (Action.ADDED, Action.CHANGED):
@@ -1736,10 +1734,6 @@ class _Importer:
 
         action = self.outcome(section, label, current, _differs(values, current, _LAYER_FIELDS))
         env_guard.imported_layer(self.client, current, values)
-        from .ops import client_stopgap
-
-        if key[0] == "role":  # a global role's layer
-            client_stopgap.imported_layer(self.client, current, values)
         if self.apply and action in (Action.ADDED, Action.CHANGED):
             from ..db import config_transfer as db
 
@@ -1770,9 +1764,6 @@ class _Importer:
             values["prompt"] = None  # this installation's recommended prompt, which it then follows
         current = role_entry(row) if row is not None else None
         action = self.outcome("settings.roles", role, current, _differs(values, current, _ROLE_FIELDS))
-        from .ops import client_stopgap
-
-        client_stopgap.imported_role(self.client, current, values)
         if self.apply and action in (Action.ADDED, Action.CHANGED):
             await db.write_role(self.conn, role, values, exists=row is not None)
 
@@ -2163,7 +2154,6 @@ class _Importer:
     async def project(self, entry: Mapping[str, Any]) -> str | None:
         """Add or update a project's own fields; its id (``new:...`` in a preview), or None when skipped."""
         from ..db.projects import EXECUTION_COLUMNS
-        from .ops import client_stopgap
         from .project_execution import execution_fields, acceptance_checks_mode, AcceptanceChecksMode
         from .projects import RequestError, _create_project_row, project_background, project_name, project_work_dir
 
@@ -2215,7 +2205,6 @@ class _Importer:
                 self.record("projects", name, Action.SKIPPED, reason=str(exc))
                 return None
         current = {k: row[k] for k in values} if row else None
-        client_stopgap.imported_project(self.client, current, values)
         action = self.outcome("projects", name, current, _differs(values, current, values))
         project_id = row["id"] if row else f"new:{name}"
         if self.apply and action is Action.ADDED:

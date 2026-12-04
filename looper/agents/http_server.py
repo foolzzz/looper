@@ -45,12 +45,13 @@ from .channels.registry import ChannelRegistry
 from .scheduler import Scheduler
 from .supervisor import AgentSupervisor, cancel_tasks
 from .task_roles import record_role
-from .ops import Call, ErrorCode, OpError, PublicOpError, Risk, Tool, check_arguments
+from .ops import Call, ErrorCode, OpError, PublicOpError, Risk, Tool, check_arguments, client_policy
 from .ops.clients import DEFAULT_SESSION, ClientOps
 from .ops.planner import PlannerOps
 from .ops.room import GrantState, RoomOps
 from .ops.task_manager import TaskManagerOps
 from .managers import ManagerFleet
+from .managers_api import DEFAULT_MANAGER_ID
 from .ops.service import ManagerOps
 from .tiers.manager import ManagerAgent
 from .tiers.task import TaskRouter
@@ -833,7 +834,16 @@ class AgentHTTPServer:
             await writer.drain()
             return {}
 
-        if upload is not None:
+        # An API client's write is refused here unless ``client_policy`` allows it: before an upload's body is read,
+        # and before any operation (domain, tool, online or hand) validates, asks or runs.
+        policy = (await client_policy.refusal(
+            operation.operation_id, {} if upload is not None else self._v1_body(body),
+            client_id=principal.client_id, write=client_policy.writes(operation))
+            if principal.kind != "operator" and operation is not None and not operation.operator_only else None)
+        if policy is not None:
+            log_refusal(logger, operation, principal, "forbidden")
+            status, answer = api_v1.error(ErrorCode.FORBIDDEN, policy)
+        elif upload is not None:
             domain = api_v1.domain_for(operation)
             status, answer = await domain.receive(self, *upload, principal, headers)
         elif operation is not None and operation.operator_only and principal.kind != "operator":
@@ -1140,23 +1150,23 @@ class AgentHTTPServer:
         text = arguments["text"].strip()
         if not text:
             return api_v1.error(ErrorCode.INVALID, "text is required")
-        manager_id, conversation_id = arguments.get("manager_id"), arguments.get("conversation_id")
+        # An API client always talks to the default Manager, in its own allowlist session, whatever Manager it
+        # names (``client_policy``): a scenario Manager's session has that Manager's whole tool scope.
+        conversation_id = arguments.get("conversation_id")
         try:
-            target = await resolve_chat_target(
-                {"kind": "manager", "id": manager_id} if manager_id else None, self._task_router, self._managers)
             if conversation_id is None:
+                target = await resolve_chat_target(None, self._task_router, self._managers)
                 conversation_id = api_v1.CONVERSATION_PREFIX + secrets.token_hex(8)
                 await db_chat.claim_thread(conversation_id, target.agent_id, client_id=principal.client_id)
             else:
                 if await db_chat.thread_client(conversation_id) != principal.client_id:
                     return api_v1.error(ErrorCode.NOT_FOUND, f"no conversation {conversation_id} of this client")
-                owner = await db_chat.thread_owner(conversation_id) or "manager"
-                if manager_id and manager_id != owner:
-                    return api_v1.error(
-                        ErrorCode.CONFLICT, f"conversation {conversation_id} belongs to Manager {owner}")
-                target = await resolve_chat_target(
-                    None if owner == "manager" and self._managers is None else {"kind": "manager", "id": owner},
-                    self._task_router, self._managers)
+                owner = await db_chat.thread_owner(conversation_id) or DEFAULT_MANAGER_ID
+                if owner != DEFAULT_MANAGER_ID:
+                    return api_v1.error(ErrorCode.FORBIDDEN, f"conversation {conversation_id} is with Manager "
+                                                             f"{owner}; an API client talks to the default Manager: "
+                                                             "start a new conversation")
+                target = await resolve_chat_target(None, self._task_router, self._managers)
         except ChatTargetError as exc:
             return api_v1.error(ErrorCode.CONFLICT if exc.status == HTTP_409 else ErrorCode.INVALID, str(exc))
         message_id = f"cli-m-{uuid.uuid4().hex[:12]}"

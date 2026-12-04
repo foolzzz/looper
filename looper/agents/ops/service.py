@@ -73,7 +73,7 @@ from ..turn_context import SpeakerKind
 from . import (API_CHANNEL, Audience, Call, ErrorCode, OpError, QuotingBlock, RestrictedTool, Risk, Tool, Turn, TurnState,
                check_arguments)
 from .concurrency import TOOLS as CONCURRENCY_TOOLS
-from . import attention_ack as attention_ack_tools, client_stopgap, intents_recognize, prompt_fields
+from . import attention_ack as attention_ack_tools, client_policy, intents_recognize, prompt_fields
 from . import ledger as ledger_tools
 from . import reminders as reminder_tools
 from . import skill_proposals as skill_proposal_tools
@@ -583,16 +583,20 @@ class ManagerOps:
             return _error(ErrorCode.FORBIDDEN, "this turn belongs to another session; the call did not run")
         key = session_key if session_key is not None else self._binding_sessions.get(
             binding or "", self._session_of(bound or self._turn))
-        policy = session_visibility.for_session(self.route_of(key), manager_id=self._scope.manager_id)
+        route = self.route_of(key)
+        policy = session_visibility.for_session(route, manager_id=self._scope.manager_id)
         if policy is session_visibility.CLIENT_ALLOWLIST and name not in policy.tools:
             # An API client's session runs the Manager's own tool path, but only for the tools its allowlist
             # names; any other name, listed in the Manager's scope or not, is refused without running or validating.
             return await self._client_refusal(name, raw, self._bindings.get(binding) if binding else None)
-        if policy is session_visibility.CLIENT_ALLOWLIST and (refused := client_stopgap.refusal(name, raw)):
-            # The same decision as ClientOps.call: a client session's call of a change the operator makes is
-            # refused before its arguments are validated, escalated or registered as pending.
+        client_id = route.chat if route.kind is SessionKind.CLIENT else getattr(
+            bound or self._session_turns.get(key), "client_id", None)
+        if client_id and (refused := await self._client_policy(name, raw, client_id)):
+            # The same decision as the /api/v1 dispatch (``client_policy``): an API client's write that is not on its
+            # allowlist, or not on its own task, is refused before its arguments are validated, escalated or
+            # registered as pending.
             return await self._client_refusal(name, raw, self._bindings.get(binding) if binding else None,
-                                              message=refused, reason="client_stopgap")
+                                              message=refused, reason="client_policy")
         if policy is not None and policy is not session_visibility.CLIENT_ALLOWLIST:
             # Also deny guessed, unknown and stale tool names, without revealing global
             # schemas, validation errors or return values. Authenticated sessions cannot
@@ -1013,6 +1017,17 @@ class ManagerOps:
             self._lapse(self._pending.pop(next(iter(self._pending))))
         turn.blocks.append(block)
         return pending
+
+    async def _client_policy(self, name: str, raw: Any, client_id: str) -> str | None:
+        """``client_policy``'s refusal for an API client's call of tool ``name``; None when it may run (an unknown
+        tool's call is refused by the path that follows)."""
+        tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
+        if tool is None:
+            return None
+        arguments = raw if isinstance(raw, dict) else {}
+        return await client_policy.refusal(client_policy.tool_operation(tool, arguments),
+                                           {key: value for key, value in arguments.items() if key != "action"},
+                                           client_id=client_id, write=tool.risk_of(arguments) is not Risk.READ)
 
     async def _client_refusal(self, name: str, raw: Any, turn: Turn | None, *, message: str | None = None,
                               reason: str = "client_session_tool") -> dict[str, Any]:
