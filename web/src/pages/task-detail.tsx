@@ -734,6 +734,8 @@ function OverviewTab({
       <TaskWaits task={task} onChanged={onContinued} />
       {task.status === "failed" && (task.fail_kind === "environment" || task.fail_kind === "quota_exhausted") &&
         <p role="status" className="text-sm text-destructive">{task.fail_kind === "environment" ? "运行环境需要修复后重启任务。" : "额度等待已达到任务时限。"}</p>}
+      {task.status === "stopped" && task.fail_kind === "planner_request_cap" &&
+        <p role="status" className="text-sm text-warning">规划在 Planner 的模型请求上限（max_turns）处暂停，任务没有失败：点 Start 从停下的地方继续规划（自动续跑次数重新计算）；也可以先在 Settings → Roles 调高 Planner 的 max_turns。</p>}
       {task.status === "failed" && task.fail_kind === "task_budget" && (
         <ContinueAtCap
           taskId={task.task_id}
