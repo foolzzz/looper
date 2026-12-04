@@ -38,7 +38,9 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
+import uuid
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from functools import lru_cache
@@ -240,13 +242,16 @@ async def begin_end(process: asyncio.subprocess.Process) -> Tree:
 
 
 async def _record_tree(pid: int, tree: Tree) -> None:
-    path, started = _recorded[pid]
+    entry = _recorded.get(pid)
+    if entry is None:  # forgotten meanwhile (reaped, or ended by another caller): its record is gone on purpose
+        return
+    path, started = entry
     starts = await asyncio.to_thread(_start_times, tree)
     if starts is None:
         logger.warning("cannot read start times for agent pid %s; keeping its recorded tree", pid)
         return
     assert _server is not None
-    _write_record(path.parent, pid, started, _server, tree=starts, run_dir=_owner_run_dir)
+    await asyncio.to_thread(_write_record, path.parent, pid, started, _server, tree=starts, run_dir=_owner_run_dir)
 
 
 async def end(process: asyncio.subprocess.Process, *, label: str, known: Tree | None = None) -> None:
@@ -374,12 +379,10 @@ async def _end(process: _Agent, *, label: str, known: Tree, exclude: frozenset[i
                     label, process.pid, len(seen), len(seen) - len(alive), len(alive))
         _ending.discard(process.pid)
         if recorded is not None and process.returncode is not None and not (snapshot_failed and not seen):
-            try:
-                if json.loads(path.read_text(encoding="utf-8")).get("started") == started:
-                    path.unlink()
-            except (OSError, ValueError):
-                pass
+            # Forget the pid before the threaded removal: nothing may read ``_recorded`` for it after an await
+            # that separates it from this decision.
             _recorded.pop(process.pid, None)
+            await asyncio.to_thread(_drop_record, path, started)
 
 
 def fence_spawns() -> None:
@@ -546,8 +549,60 @@ def _write_record(
         record["run_dir"] = str(run_dir)
     if tree is not None:
         record["tree"] = [{"pid": p, "started": s} for p, s in tree.items()]
-    path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    _replace_atomically(path, json.dumps(record) + "\n")
     return path
+
+
+def _replace_atomically(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` so a reader sees the old or the new content, never an empty or partial file.
+
+    The text goes to a uniquely named temp file in the same directory (same
+    file system, so ``os.replace`` is atomic; the name does not end in
+    ``.json``, so a sweep never takes it for a record), then replaces the
+    record. No fsync: a record only has to survive a process crash, not power
+    loss; after power loss the agents it names are gone too. A failed write
+    leaves no temp file behind. An existing record keeps its permissions and
+    its owner and group; when the owner cannot be set, that record is rewritten
+    in place (the owner stays, atomicity is given up). The mode semantics match
+    ``file_io._write_atomic`` with ``mode=None``, the function this one is to be
+    unified with.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp")
+    try:
+        # 0o666 before the umask, as write_text creates the file.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        in_place = False
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            try:  # the replacement is a new inode: carry the existing record's mode and owner over
+                original = os.stat(path)
+            except FileNotFoundError:
+                original = None  # a new record keeps the mode and owner a plain write gives it
+            if original is not None:
+                os.fchmod(handle.fileno(), original.st_mode & 0o7777)
+                created = os.fstat(handle.fileno())
+                if (created.st_uid, created.st_gid) != (original.st_uid, original.st_gid):
+                    try:
+                        os.fchown(handle.fileno(), original.st_uid, original.st_gid)
+                    except PermissionError:
+                        in_place = True  # may not set the owner: keep the owner, give up atomicity
+        if in_place:
+            logger.warning("cannot keep the owner of agent record %s on an atomic replace; rewriting it in place", path)
+            path.write_text(text, encoding="utf-8")
+        else:
+            os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _drop_record(path: Path, started: str | None) -> None:
+    """Remove the record at ``path`` unless it now names another agent (a reused pid); runs off the loop."""
+    try:
+        if json.loads(path.read_text(encoding="utf-8")).get("started") == started:  # not a later agent's pid
+            path.unlink()
+    except (OSError, ValueError):
+        pass
 
 
 async def spawn(*argv: str, env: Mapping[str, str] | None = None, **kwargs: Any) -> asyncio.subprocess.Process:
@@ -564,7 +619,7 @@ async def spawn(*argv: str, env: Mapping[str, str] | None = None, **kwargs: Any)
         process = await asyncio.create_subprocess_exec(
             *argv, env=child_env.inherited() if env is None else env, start_new_session=True, **kwargs)
         _owned.add(process)
-        path, started = None, None
+        path, started, writing = None, None, None
         try:
             if _records is not None and _server is not None:
                 if (started := await asyncio.to_thread(_start_time, process.pid)) is None:
@@ -572,7 +627,11 @@ async def spawn(*argv: str, env: Mapping[str, str] | None = None, **kwargs: Any)
                                    process.pid)
                 else:
                     try:
-                        path = _write_record(_records, process.pid, started, _server, run_dir=_owner_run_dir)
+                        # Off the loop, but spawn returns only once the record exists. Shielded, so a cancel that
+                        # arrives mid-write still finds out below whether the file landed.
+                        writing = asyncio.ensure_future(asyncio.to_thread(
+                            _write_record, _records, process.pid, started, _server, run_dir=_owner_run_dir))
+                        path = await asyncio.shield(writing)
                     except OSError as exc:
                         logger.warning("cannot record agent pid %s for the next sweep: %s", process.pid, exc)
                     else:
@@ -580,6 +639,10 @@ async def spawn(*argv: str, env: Mapping[str, str] | None = None, **kwargs: Any)
         except asyncio.CancelledError:
             # The caller has not received the handle yet and cannot clean it up.
             await end(process, label="cancelled agent spawn")
+            if writing is not None:  # the record of a process that was just ended must not outlive it
+                landed, = await asyncio.gather(writing, return_exceptions=True)
+                if isinstance(landed, Path):
+                    await asyncio.shield(asyncio.to_thread(_drop_record, landed, started))
             raise
         finally:
             forget = loop.create_task(_forget(process, path, started))
@@ -598,12 +661,10 @@ async def _forget(process: asyncio.subprocess.Process, path: Path | None, starte
         return
     if process.pid in _ending:
         return
-    try:
-        if json.loads(path.read_text(encoding="utf-8")).get("started") == started:  # not a later agent's pid
-            path.unlink()
-    except (OSError, ValueError):
-        pass
+    # Forget the pid on the loop before the threaded removal yields it: an ``end`` that arrives meanwhile must
+    # find the agent unrecorded (the record is going away anyway) rather than read ``_recorded`` after the pop.
     _recorded.pop(process.pid, None)
+    await asyncio.to_thread(_drop_record, path, started)
 
 
 def own_records(runtime_root: Path, *, run_dir: Path | None = None) -> None:
@@ -620,6 +681,20 @@ def own_records(runtime_root: Path, *, run_dir: Path | None = None) -> None:
         raise RuntimeError("cannot read this owner's start time")
     _records, _server = directory, (os.getpid(), started)
     _owner_run_dir = run_dir.resolve() if run_dir is not None else None
+
+
+_REREAD_DELAY_SEC = 0.2
+# A temp file older than this belongs to a writer that died between write and replace.
+_STALE_TMP_SEC = 300.0
+
+
+def _parse_record(path: Path) -> dict[str, Any] | None:
+    """The record at ``path``, or None when it is empty, not JSON or not an object; a missing file raises."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+    return record if isinstance(record, dict) else None
 
 
 async def sweep(runtime_root: Path) -> None:
@@ -646,11 +721,24 @@ async def sweep(runtime_root: Path) -> None:
     orphans: list[int] = []
     ends: dict[Path, list[tuple[_Orphan, str]]] = {}
     keep: set[Path] = set()
+    for leftover in directory.glob(".*.tmp"):
+        try:
+            if time.time() - leftover.stat().st_mtime > _STALE_TMP_SEC:
+                leftover.unlink(missing_ok=True)
+        except OSError:
+            pass
     for path in sorted(directory.glob("*.json")):
         try:
-            record = json.loads(path.read_text(encoding="utf-8"))
+            record = _parse_record(path)
+            if record is None:  # unreadable: a writer may be replacing it, so look once more before judging
+                await asyncio.sleep(_REREAD_DELAY_SEC)
+                record = _parse_record(path)
+            if record is None:
+                raise ValueError("unreadable")
             pid, started = int(record["pid"]), str(record["started"])
             server = (int(record["server_pid"]), str(record["server_started"]))
+        except FileNotFoundError:
+            continue  # removed meanwhile
         except (OSError, ValueError, KeyError, TypeError):
             logger.warning("removing the unreadable agent record %s", path.name)
             path.unlink(missing_ok=True)

@@ -98,9 +98,10 @@ def _setup(name: str, manager: ManagerAgent, session: _Session, agent_db: Any,
     return session
 
 
-# Reached only by a scoped group session that shows group activity; it has its own stop test in
-# test_group_activity_db.py (a stop while the activity is read) and an off-path check there.
-_SCOPED_ONLY_STEPS = ("group_activity",)
+# Steps the generic main-session rig cannot reach: group_activity belongs to a scoped group session and has its own
+# stop test in test_group_activity_db.py; restricted_profile is reached only by a non-main session whose runtime
+# lacks the platform-tools mode, covered by tests/test_restricted_session_refusal_db.py.
+_SCOPED_ONLY_STEPS = ("group_activity", "restricted_profile")
 
 
 @pytest.mark.parametrize("name", [name for name in PREPARATION_STEPS if name not in _SCOPED_ONLY_STEPS])

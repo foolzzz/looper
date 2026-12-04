@@ -65,6 +65,8 @@ class VaultConfig:
     # The obs-srv token stored in the setting (write-only: no view returns it); at most one of it and token_file.
     token: str | None = field(default=None, repr=False)
     vault_name: str | None = None  # the obs-srv vault the requests name; None: the key's only vault
+    # The obs-srv admin address, when the setting names one: Looper never calls it; the Manager's shell sandbox denies it.
+    admin_url: str | None = None
     # obs-srv only: a vault-relative folder the backend is confined to. Searches stay inside it, reads and writes are
     # joined to it, every path the model sees is relative to it. None: the whole vault, as before.
     root: str | None = None
@@ -141,7 +143,7 @@ def check_config(raw: Mapping, *, validate_profile: bool = True) -> VaultConfig:
     if backend not in (FILES, OBS_SRV):
         raise ValueError(f"backend must be {FILES!r} or {OBS_SRV!r}")
     keys = ("path", "worktree_root") if backend == FILES else ("obs_srv_url", "obs_srv_token_file", "obs_srv_token", "obs_srv_vault",
-                                                    "obs_srv_root", "obs_srv_scope")
+                                                    "obs_srv_root", "obs_srv_scope", "obs_srv_admin_url")
     for key in raw:
         if key not in ("backend", "writable", "rules_file", "manager_read", "profile_source", *keys):
             raise ValueError(f"unknown knowledge vault key {key!r}")
@@ -238,6 +240,8 @@ def _check_obs_srv(raw: Mapping, manager_read: bool) -> VaultConfig:
     token = vault_obs_srv.check_token(raw["obs_srv_token"]) if has_token else None
     token_file = vault_obs_srv.check_token_file(raw["obs_srv_token_file"]) if has_file else None
     vault_name = vault_obs_srv.check_vault_name(raw.get("obs_srv_vault"))
+    admin = raw.get("obs_srv_admin_url")
+    admin_url = None if admin in (None, "") else vault_obs_srv.check_url(admin, "obs_srv_admin_url")
     root = raw.get("obs_srv_root")
     if root is None or root == "":
         root = None
@@ -277,7 +281,7 @@ def _check_obs_srv(raw: Mapping, manager_read: bool) -> VaultConfig:
     if not isinstance(source, str):
         raise ValueError("profile_source must be a path relative to the knowledge vault")
     return VaultConfig(None, tuple(folders), rules, manager_read, source, None, OBS_SRV, url, token_file, token,
-                       vault_name, root, root is None)
+                       vault_name, admin_url, root, root is None)
 
 
 def _scope_word(root: str | None, whole_vault: bool) -> str | None:
@@ -315,10 +319,13 @@ async def stored_connection() -> dict[str, str | None] | None:
 
 
 async def with_stored_token(body: Mapping) -> Mapping:
-    """An obs-srv update that names no token and no token file keeps the stored one (the token is write-only, so
-    a client never has it to send back); naming either replaces whichever was stored."""
+    """An obs-srv update keeps what the stored setting has for a field the body leaves out: the token (write-only, so
+    a client never has it to send back; naming a token or a token file replaces whichever was stored) and the admin
+    address (a client that does not know the field must not drop it by omission; naming it as null or empty clears it)."""
     if body.get("backend") != OBS_SRV:
         return body
+    keep_token = all(body.get(key) in (None, "") for key in ("obs_srv_token", "obs_srv_token_file"))
+    keep_admin = "obs_srv_admin_url" not in body
     stored = await _stored_raw()
     if stored.get("backend") != OBS_SRV:
         return body
@@ -327,9 +334,11 @@ async def with_stored_token(body: Mapping) -> Mapping:
     kept = {"obs_srv_root": stored["obs_srv_root"]} if "obs_srv_root" not in body and stored.get("obs_srv_root") else {}
     if "obs_srv_scope" not in body and "obs_srv_root" not in body and stored.get("obs_srv_scope") == WHOLE_VAULT:
         kept["obs_srv_scope"] = WHOLE_VAULT
-    if any(body.get(key) not in (None, "") for key in ("obs_srv_token", "obs_srv_token_file")):
-        return {**body, **kept}
-    return {**body, **kept, **{key: stored[key] for key in ("obs_srv_token", "obs_srv_token_file") if stored.get(key)}}
+    if keep_token:
+        kept.update({key: stored[key] for key in ("obs_srv_token", "obs_srv_token_file") if stored.get(key)})
+    if keep_admin and stored.get("obs_srv_admin_url"):
+        kept["obs_srv_admin_url"] = stored["obs_srv_admin_url"]
+    return {**body, **kept}
 
 
 async def read_text(config: VaultConfig, path: str) -> str:
@@ -376,6 +385,40 @@ async def load_any() -> tuple[VaultConfig | None, str | None]:
         return None, f"the knowledge vault setting no longer holds: {exc}"
 
 
+@dataclass(frozen=True)
+class SandboxDenials:
+    """What the Manager's shell sandbox must not reach because the knowledge vault is on obs-srv."""
+
+    url: str | None = None  # the server's address
+    admin_url: str | None = None  # its admin address, when the setting names one (none is guessed)
+    token_file: str | None = None
+
+
+async def sandbox_denials() -> SandboxDenials:
+    """The obs-srv addresses and token file the stored setting names, read from the raw stored value so that a setting
+    that fails its checks (a token file briefly unreadable, say) is still denied. Nothing for no setting or the files
+    backend. ``ValueError``/``OSError`` when the stored setting cannot be read or names an unusable address: the caller
+    refuses the turn rather than start a shell without the denial."""
+    stored = await system_settings.get_settings([SETTING_KEY])
+    if not stored.get(SETTING_KEY):
+        return SandboxDenials()
+    raw = json.loads(stored[SETTING_KEY])
+    if not isinstance(raw, Mapping):
+        raise ValueError("the knowledge vault setting is not an object")
+    if raw.get("backend", FILES) != OBS_SRV:
+        return SandboxDenials()
+    url, admin_url = (None if raw.get(key) in (None, "") else vault_obs_srv.check_url(raw[key], key)
+                      for key in ("obs_srv_url", "obs_srv_admin_url"))
+    token_file = raw.get("obs_srv_token_file")
+    if token_file in (None, ""):
+        token_file = None
+    elif not isinstance(token_file, str) or "\0" in token_file:
+        raise ValueError("obs_srv_token_file is not a path")
+    if url is None:
+        raise ValueError("the obs-srv knowledge vault setting has no address")
+    return SandboxDenials(url, admin_url, token_file)
+
+
 async def active() -> VaultConfig | None:
     return (await load_any())[0]
 
@@ -402,7 +445,8 @@ async def settings_view() -> dict:
         # The token itself is never shown: only that one is configured (and the token file's path, if that is how).
         return {"configured": True, "backend": OBS_SRV, "obs_srv_url": config.obs_url, "token_configured": True,
                 "obs_srv_token_file": str(config.token_file) if config.token_file else None,
-                "obs_srv_vault": config.vault_name, "obs_srv_root": config.root, "obs_srv_scope": _scope_word(config.root, config.whole_vault),
+                "obs_srv_vault": config.vault_name, "obs_srv_admin_url": config.admin_url,
+                "obs_srv_root": config.root, "obs_srv_scope": _scope_word(config.root, config.whole_vault),
                 "path": None, "writable": list(config.writable), "rules_file": config.rules_file,
                 "manager_read": config.manager_read, "profile_source": config.profile_source, "git": False,
                 "problem": None}
@@ -423,6 +467,7 @@ async def settings_view() -> dict:
                 "token_configured": bool(raw.get("obs_srv_token") or raw.get("obs_srv_token_file")),
                 "obs_srv_token_file": raw.get("obs_srv_token_file") or None,
                 "obs_srv_vault": raw.get("obs_srv_vault") or None, "obs_srv_root": raw.get("obs_srv_root") or None,
+                "obs_srv_admin_url": raw.get("obs_srv_admin_url") or None,
                 "obs_srv_scope": _scope_word(raw.get("obs_srv_root") or None, raw.get("obs_srv_scope") == WHOLE_VAULT),
                 "path": None,
                 "writable": raw.get("writable") or [], "rules_file": raw.get("rules_file"),
@@ -469,6 +514,7 @@ async def update_settings(body: Mapping) -> dict:
                     **({"obs_srv_token": config.token} if config.token else
                        {"obs_srv_token_file": str(config.token_file)}),
                     **({"obs_srv_vault": config.vault_name} if config.vault_name else {}),
+                    **({"obs_srv_admin_url": config.admin_url} if config.admin_url else {}),
                     **({"obs_srv_root": config.root} if config.root else {"obs_srv_scope": WHOLE_VAULT}),
                     "writable": list(config.writable), "rules_file": config.rules_file,
                     **({"profile_source": config.profile_source}

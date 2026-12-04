@@ -1384,7 +1384,7 @@ def test_a_reaped_agents_record_is_removed(
         recorded = record.exists()
         await process.wait()
         assert process.returncode == 0
-        await asyncio.sleep(0.05)  # the record is removed once the process is reaped
+        await asyncio.gather(*proc_tree._forgetting)  # the record is removed once the process is reaped
         return recorded, record.exists()
 
     assert asyncio.run(_run()) == (recordable, False)
@@ -2047,3 +2047,170 @@ def test_sweep_leaves_unrecorded_process_in_its_own_session(tmp_path: Path) -> N
     finally:
         process.kill()
         process.wait(timeout=2)
+
+
+# --- Records are replaced atomically ---
+
+
+def test_a_record_is_never_seen_empty_or_partial_while_it_is_rewritten(tmp_path: Path) -> None:
+    directory = tmp_path / "records"
+    directory.mkdir()
+    tree = {1000 + i: f"started {i}" for i in range(200)}  # big enough that a plain write is not one chunk
+    stop = threading.Event()
+    failures: list[str] = []
+
+    def _writer() -> None:
+        while not stop.is_set():
+            proc_tree._write_record(directory, 4242, "s", (1, "x"), tree=tree)
+
+    def _reader(path: Path) -> None:
+        while not stop.is_set():
+            try:
+                text = path.read_text()
+            except FileNotFoundError:
+                continue
+            try:
+                assert len(json.loads(text)["tree"]) == len(tree)
+            except Exception as error:  # noqa: BLE001 - collected, asserted in the test body
+                failures.append(f"{type(error).__name__}: {text[:40]!r}")
+                return
+
+    path = proc_tree._write_record(directory, 4242, "s", (1, "x"), tree=tree)
+    threads = [threading.Thread(target=_writer), threading.Thread(target=_reader, args=(path,))]
+    for thread in threads:
+        thread.start()
+    time.sleep(1.0)
+    stop.set()
+    for thread in threads:
+        thread.join()
+    assert failures == []
+    assert [p.name for p in directory.iterdir()] == ["4242.json"]  # no temp file is left
+
+
+def test_a_failed_record_write_leaves_no_temp_file_and_keeps_the_old_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = proc_tree._write_record(tmp_path, 7, "s", (1, "x"))
+    before = path.read_text()
+
+    def _boom(src: Any, dst: Any) -> None:
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(proc_tree.os, "replace", _boom)
+    with pytest.raises(OSError):
+        proc_tree._write_record(tmp_path, 7, "s2", (1, "x"))
+    assert path.read_text() == before
+    assert [p.name for p in tmp_path.iterdir()] == ["7.json"]
+
+
+def test_the_sweep_keeps_a_record_that_is_being_rewritten(
+    runtime_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(proc_tree, "_REREAD_DELAY_SEC", 0.01)
+    other_server = subprocess.Popen(["/bin/sleep", "30"])  # another server on this runtime root, still running
+    try:
+        started = proc_tree._start_time(other_server.pid)
+        assert started is not None
+        pid, agent_started = _exited()
+        path = _record(runtime_root, pid, agent_started, (other_server.pid, started))
+        complete = path.read_text()
+        real_parse = proc_tree._parse_record
+        reads: list[Path] = []
+
+        def _first_read_sees_a_truncated_file(target: Path) -> dict[str, Any] | None:
+            reads.append(target)
+            return None if len(reads) == 1 else real_parse(target)  # a writer had truncated it; it is whole again
+
+        monkeypatch.setattr(proc_tree, "_parse_record", _first_read_sees_a_truncated_file)
+        asyncio.run(proc_tree.sweep(runtime_root))
+        assert len(reads) == 2
+        assert path.read_text() == complete  # its server runs, so the record is left alone, not deleted
+    finally:
+        other_server.kill()
+        other_server.wait()
+
+
+def test_the_sweep_still_removes_a_record_that_stays_corrupt(runtime_root: Path) -> None:
+    directory = runtime_root / proc_tree.RECORDS_DIR
+    directory.mkdir(parents=True)
+    corrupt = directory / "99.json"
+    corrupt.write_text("{not json")
+    asyncio.run(proc_tree.sweep(runtime_root))
+    assert not corrupt.exists()
+
+
+def test_a_rewrite_keeps_the_mode_of_the_existing_record(tmp_path: Path) -> None:
+    path = proc_tree._write_record(tmp_path, 7, "s", (1, "x"))
+    os.chmod(path, 0o600)
+    proc_tree._write_record(tmp_path, 7, "s2", (1, "x"))
+    assert json.loads(path.read_text())["started"] == "s2"
+    assert path.stat().st_mode & 0o7777 == 0o600
+
+
+def test_a_rewrite_keeps_the_owner_and_group_of_the_existing_record(tmp_path: Path) -> None:
+    path = proc_tree._write_record(tmp_path, 7, "s", (1, "x"))
+    before = path.stat()
+    proc_tree._write_record(tmp_path, 7, "s2", (1, "x"))
+    after = path.stat()
+    assert json.loads(path.read_text())["started"] == "s2"
+    assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid)
+
+
+def test_a_rewrite_sets_the_original_owner_when_the_temp_file_has_another_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = proc_tree._write_record(tmp_path, 7, "s", (1, "x"))
+    real_stat = os.stat
+    original = real_stat(path)
+    fake_original = SimpleNamespace(st_mode=original.st_mode, st_uid=original.st_uid + 1000, st_gid=original.st_gid + 1000)
+    chowned: list[tuple[int, int]] = []
+    monkeypatch.setattr(proc_tree.os, "stat", lambda p, *a, **k: fake_original if Path(p) == path else real_stat(p, *a, **k))
+    monkeypatch.setattr(proc_tree.os, "fchown", lambda fd, uid, gid: chowned.append((uid, gid)))
+    proc_tree._write_record(tmp_path, 7, "s2", (1, "x"))
+    assert chowned == [(fake_original.st_uid, fake_original.st_gid)]
+    assert json.loads(path.read_text())["started"] == "s2"
+
+
+def test_a_record_is_rewritten_in_place_when_its_owner_cannot_be_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    path = proc_tree._write_record(tmp_path, 7, "s", (1, "x"))
+    real_stat = os.stat
+    inode = real_stat(path).st_ino
+    original = real_stat(path)
+    fake_original = SimpleNamespace(st_mode=original.st_mode, st_uid=original.st_uid + 1000, st_gid=original.st_gid)
+
+    def _refuse(fd: int, uid: int, gid: int) -> None:
+        raise PermissionError("not permitted")
+
+    monkeypatch.setattr(proc_tree.os, "stat", lambda p, *a, **k: fake_original if Path(p) == path else real_stat(p, *a, **k))
+    monkeypatch.setattr(proc_tree.os, "fchown", _refuse)
+    with caplog.at_level(logging.WARNING, logger=proc_tree.logger.name):
+        proc_tree._write_record(tmp_path, 7, "s2", (1, "x"))
+    assert real_stat(path).st_ino == inode  # same inode: written in place, the owner stays
+    assert json.loads(path.read_text())["started"] == "s2"
+    assert [p.name for p in tmp_path.iterdir()] == ["7.json"]
+    assert [r for r in caplog.records if str(path) in r.getMessage()]
+
+
+def test_a_new_record_gets_the_mode_a_plain_write_would(tmp_path: Path) -> None:
+    old_umask = os.umask(0o022)
+    try:
+        path = proc_tree._write_record(tmp_path, 8, "s", (1, "x"))
+    finally:
+        os.umask(old_umask)
+    assert path.stat().st_mode & 0o7777 == 0o644
+
+
+def test_the_sweep_removes_only_stale_temp_files(runtime_root: Path) -> None:
+    directory = runtime_root / proc_tree.RECORDS_DIR
+    directory.mkdir(parents=True)
+    stale = directory / ".5.json.1.2.abc.tmp"
+    fresh = directory / ".6.json.1.2.def.tmp"
+    stale.write_text("{")
+    fresh.write_text("{")
+    old = time.time() - proc_tree._STALE_TMP_SEC - 60
+    os.utime(stale, (old, old))
+    asyncio.run(proc_tree.sweep(runtime_root))
+    assert not stale.exists()
+    assert fresh.exists()  # a live writer's temp file

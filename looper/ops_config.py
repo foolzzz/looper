@@ -10,6 +10,8 @@
     port = 8767
     public_url = "https://looper.example.com"   # the dashboard's address in chat links
     log_level = "info"                          # debug, info, warning or error
+    # loop_stack_seconds = 1.0                  # an event-loop block this long logs the loop thread's stack
+    # loop_count_seconds = 0.25                 # a block this long is counted; one summary line a minute
 
     [runtimes]
     # Pi and DSH profiles default to their SDK runners. Set "cli" to opt out.
@@ -64,6 +66,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .agents.channels import lark_cli
+from .agents.loop_watch import MAX_STACK_SECONDS, MIN_COUNT_SECONDS, LoopWatchConfig
 from .paths import home_runtime_root
 
 FILE = Path("ops") / "server.toml"
@@ -73,6 +76,8 @@ _LEGACY_PREFIX = ("LOOPER_", "LOOPX_")
 LOG_LEVELS = ("debug", "info", "warning", "error")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8767
+MIN_LOOP_SECONDS = MIN_COUNT_SECONDS
+MAX_LOOP_SECONDS = MAX_STACK_SECONDS
 
 
 class OpsConfigError(ValueError):
@@ -124,12 +129,15 @@ class OpsConfig:
     port: int = DEFAULT_PORT
     public_url: str = ""
     log_level: str = "info"
+    loop_stack_seconds: float = LoopWatchConfig.stack_seconds
+    loop_count_seconds: float = LoopWatchConfig.count_seconds
     pg_dump: str = ""
     backup_command: tuple[str, ...] = ()
     backup_verify_command: tuple[str, ...] = ()
     message_backups: str = "off"  # "daily" dumps source_events once a day; omitted from the file until then
     operator_notes_root: str = ""
     projects_root: str = ""
+    manager_work_dir: str = ""  # base directory of the Managers' own work directories; "" keeps the process cwd
     pi_runtime: str = "runner"
     dsh_runtime: str = "runner"
     dsh_sdk_worker: str = "off"  # "on": with dsh = "sdk", Worker steps run on the sdk entry (experimental)
@@ -186,6 +194,16 @@ def _log_level(value: Any, where: str) -> str:
     if value not in LOG_LEVELS:
         raise OpsConfigError(f"{where} must be one of {', '.join(LOG_LEVELS)}")
     return value
+
+
+def _loop_seconds(value: Any, where: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise OpsConfigError(f"{where} must be a number of seconds")
+    try:
+        LoopWatchConfig(stack_seconds=value, count_seconds=value)  # the range of one threshold; the pair is checked later
+    except ValueError:
+        raise OpsConfigError(f"{where} must be from {MIN_LOOP_SECONDS} to {MAX_LOOP_SECONDS} seconds") from None
+    return float(value)
 
 
 def _runtime_choice(value: Any, where: str) -> str:
@@ -294,6 +312,7 @@ SETTINGS = (
     _Setting("dsh_sdk_worker", "runtimes", "dsh_sdk_worker", _off_or_on),
     _Setting("keeper_mode", "agent_host", "keeper", _keeper_mode),
     _Setting("projects_root", "projects", "root", _absolute_path),
+    _Setting("manager_work_dir", "manager", "work_dir", _absolute_path),
     _Setting("probe_notify_channel", "probe", "notify_channel", _probe_channel),
     _Setting("probe_notify_chat", "probe", "notify_chat", _probe_chat),
     _Setting("probe_after_minutes", "probe", "after_minutes", _probe_after_minutes),
@@ -303,6 +322,8 @@ SETTINGS = (
     _Setting("port", "server", "port", _port, flag="port"),
     _Setting("public_url", "server", "public_url", _public_url, variable="LOOPER_PUBLIC_URL"),
     _Setting("log_level", "server", "log_level", _log_level, flag="log_level"),
+    _Setting("loop_stack_seconds", "server", "loop_stack_seconds", _loop_seconds),
+    _Setting("loop_count_seconds", "server", "loop_count_seconds", _loop_seconds),
     _Setting("pg_dump", "backup", "pg_dump", _text, variable="LOOPER_PG_DUMP"),
     _Setting("backup_command", "backup", "command", _command, variable="LOOPER_BACKUP_CMD", from_variable=_split),
     _Setting("backup_verify_command", "backup", "verify_command", _command, variable="LOOPER_BACKUP_VERIFY_CMD",
@@ -398,6 +419,12 @@ def read_file(path: Path, *, required: bool = False) -> dict[str, Any]:
                 raise OpsConfigError(f"{path}: unknown key {section}.{key}; [{section}] takes "
                                      f"{', '.join(settings)}")
             values[setting.name] = setting.check(value, f"{setting.dotted} in {path}")
+    if "loop_stack_seconds" in values or "loop_count_seconds" in values:
+        try:
+            LoopWatchConfig(values.get("loop_stack_seconds", LoopWatchConfig.stack_seconds),
+                            values.get("loop_count_seconds", LoopWatchConfig.count_seconds))
+        except ValueError:
+            raise OpsConfigError(f"{path}: server.loop_count_seconds must not exceed server.loop_stack_seconds") from None
     if ("probe_notify_channel" in values) != ("probe_notify_chat" in values):
         raise OpsConfigError(f"{path}: probe.notify_channel and probe.notify_chat must be configured together")
     return values
@@ -527,6 +554,10 @@ def render(config: OpsConfig) -> str:
         f"public_url = {_toml_string(config.public_url)}" if config.public_url
         else '# public_url = "https://looper.example.com"',
         f"log_level = {_toml_string(config.log_level)}" if config.log_level != "info" else '# log_level = "info"',
+        (f"loop_stack_seconds = {config.loop_stack_seconds}"
+         if config.loop_stack_seconds != LoopWatchConfig.stack_seconds else "# loop_stack_seconds = 1.0"),
+        (f"loop_count_seconds = {config.loop_count_seconds}"
+         if config.loop_count_seconds != LoopWatchConfig.count_seconds else "# loop_count_seconds = 0.25"),
         "",
         '# Pi and DSH profiles default to their SDK runners. Set "cli" to opt out. '
         'The setting is read once at startup; restart required.',
@@ -551,6 +582,7 @@ def render(config: OpsConfig) -> str:
         f"root = {_toml_string(config.operator_notes_root)}" if config.operator_notes_root
         else '# root = "/absolute/path/to/claude/projects"',
         *(["", "[projects]", f"root = {_toml_string(config.projects_root)}"] if config.projects_root else []),
+        *(["", "[manager]", f"work_dir = {_toml_string(config.manager_work_dir)}"] if config.manager_work_dir else []),
         "",
         "# Check the service every minute and alert through Lark after a sustained failure.",
         "[probe]" if probe_configured else "# [probe]",

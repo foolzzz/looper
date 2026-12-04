@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, IO
 
 from . import lifecycle, protocol
+from ..dsh_sdk_composition import GATEWAY_FD_ENV
 from .errors import ProcessFailed, ProtocolViolation, SdkError
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,21 @@ class ShutdownBudget:
     eof_s: float = 2.0
 
 
+def _secret_channel(secret: bytes) -> int:
+    """A pipe holding ``secret`` with its write end closed; returns the read end (the caller closes it)."""
+    if not 0 < len(secret) <= 4096:
+        raise ValueError("a channel secret is 1 to 4096 bytes")
+    read_end, write_end = os.pipe()
+    try:
+        os.write(write_end, secret)  # an empty pipe takes 4 KiB at once, so this never blocks
+    except BaseException:
+        os.close(read_end)
+        raise
+    finally:
+        os.close(write_end)
+    return read_end
+
+
 class SdkProcess:
     """The child and its framed stdio. Its pid and start time are recorded for the next startup sweep."""
 
@@ -89,6 +105,7 @@ class SdkProcess:
         stderr_path: Path,
         runtime_root: Path,
         resource_class: ResourceClass,
+        secret: bytes | None = None,
     ) -> None:
         self.session_id = session_id
         self.argv = list(argv)
@@ -115,6 +132,14 @@ class SdkProcess:
         stderr_path.parent.mkdir(parents=True, exist_ok=True)
         self._stderr = open(stderr_path, "a", encoding="utf-8")  # noqa: SIM115 — closed in close()
         os.chmod(stderr_path, 0o600)
+        child_env = dict(env)
+        channel = _secret_channel(secret) if secret is not None else None
+        pass_fds: tuple[int, ...] = ()
+        if channel is not None:
+            # The token travels on an inherited pipe whose write end is already closed: the child reads it to EOF
+            # and closes the descriptor. It is in no environment block and no file.
+            child_env[GATEWAY_FD_ENV] = str(channel)
+            pass_fds = (channel,)
         try:
             self.proc = subprocess.Popen(
                 list(argv),
@@ -122,13 +147,17 @@ class SdkProcess:
                 stdout=subprocess.PIPE,
                 stderr=self._stderr,
                 cwd=str(cwd),
-                env=dict(env),
+                env=child_env,
                 start_new_session=True,
+                pass_fds=pass_fds,
             )
         except Exception:
             self._stderr.close()
             self._stderr = None
             raise
+        finally:
+            if channel is not None:
+                os.close(channel)  # the parent's copy: the child has its own
         self.pid = self.proc.pid
         try:
             lifecycle.remember(runtime_root, self.pid)

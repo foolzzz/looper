@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from looper.agents.session_routing import MAIN_KEY
 from looper.agents.bus import MessageBus
 from looper.agents.channels.allowlist import SenderAllowlist
 from looper.agents.channels.chat_routing import RouteAction, RouteDecision
@@ -360,7 +361,7 @@ def test_thread_reply_keeps_raw_references_for_gate_routing(
             assert message.payload["channel_context"]["root_id"] == raw["root_id"]
             # Exercise the Manager's real pre-model branch, exactly as live ingress does.
             manager = SimpleNamespace(
-                agent_id="manager-helper", _session_now=lambda: SimpleNamespace(key="main"),
+                agent_id="manager-helper", _session_now=lambda: SimpleNamespace(key="main", route=MAIN_KEY),
                 _bus=bus, ops=SimpleNamespace(platform=SimpleNamespace(
                     task_router=SimpleNamespace(has_planner=lambda _: True))),
                 agent_address=manager_address("manager-helper"), _acting=lambda _: None)
