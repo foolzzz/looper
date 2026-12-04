@@ -324,14 +324,20 @@ class RunnerSession:
                 prior_totals=self._totals, prior_model_usage=self._models, cancel=capped, **budget)
             checked = False
 
-            async def emit(event):
-                nonlocal initialized, checked
+            def verify_ack():
+                # Decided once per turn, at the prompt's acceptance (its result carries the admitted tools; an
+                # acceptance without them counts as a mismatch). The first event runs the same check if the
+                # acceptance's continuation has not.
+                nonlocal checked
                 if self._turn_check is not None and not checked:
-                    # The first event follows the prompt's acceptance, whose result carries the admitted tools.
                     checked = True
                     self.turn_mismatch = self._turn_check(bridge.sessions[sid].turn_tools)
                     if self.turn_mismatch is not None:
                         self._request_cancel()
+
+            async def emit(event):
+                nonlocal initialized
+                verify_ack()
                 if self.turn_mismatch is not None and event.get("type") != "result":
                     return
                 # An opened session owns the resume brief only after accepting this prompt.
@@ -379,6 +385,8 @@ class RunnerSession:
                         self._cancel.sent()
                     return await failure("runner generation was lost before prompting")
                 # An installed trace owns a single lost settlement, never replay.
+            else:
+                verify_ack()
             entry = bridge.sessions[sid]
             if entry.prompt_sent:
                 self._cancel.sent()

@@ -195,10 +195,17 @@ def test_a_runner_that_reports_other_tools_or_roots_is_refused_before_any_turn(m
     run_db(check, monkeypatch, timeout=30)
 
 
-def test_a_prompt_the_runner_admits_other_tools_for_is_stopped_and_refused(monkeypatch, tmp_path, dshtm):
+@pytest.mark.parametrize("admitted", [
+    lambda d, names: sorted({*d.builtin, *names, "run_code"}),  # an extra built-in tool
+    lambda d, names: sorted({*d.builtin, *names} - {"bash"}),  # a missing one
+    lambda d, names: None,  # an acceptance that names no tools at all
+], ids=["extra_tool", "missing_tool", "ack_without_tools"])
+def test_a_prompt_the_runner_admits_other_tools_for_is_stopped_and_refused(monkeypatch, tmp_path, dshtm, admitted):
+    # The stand-in applies the tier's check; the session's own handling of the acceptance is pinned in
+    # tests/test_runner_session.py on the real RunnerSession.
     async def check(db):
         task_id, _, _ = await dshtm.create(db)
-        FakeBase.admitted = staticmethod(lambda d, names: sorted({*d.builtin, *names, "run_code"}))
+        FakeBase.admitted = staticmethod(admitted)
         pool = _pool(dshtm, tmp_path)
         try:
             sink = Sink()
