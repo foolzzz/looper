@@ -44,6 +44,11 @@ class Client:
         server_socket.setblocking(False)
         reader, writer = await asyncio.open_connection(sock=client_socket)
         server_reader, server_writer = await asyncio.open_connection(sock=server_socket)
+        # A socket pair has no IP peer; present the connection as a direct loopback client, which is where an
+        # operator token is accepted.
+        real_extra = server_writer.get_extra_info
+        server_writer.get_extra_info = lambda name, default=None: (
+            ("127.0.0.1", 12345) if name in ("peername", "sockname") else real_extra(name, default))
         serving = asyncio.create_task(self.server._handle_connection(server_reader, server_writer))
         headers = f"Host: 127.0.0.1:{self.server._port}\r\n"
         if token is not None:
