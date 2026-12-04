@@ -95,6 +95,20 @@ def test_editing_a_profile_the_task_manager_uses_carries_the_notice(monkeypatch,
             assert [item["reason"] for item in body["result"]["task_manager_warnings"]] == [REASON]
             # a sandboxed profile in use by the task Manager never carries it
             await agent_setting_layers.put_layer("role", "task_manager", None, {"profile_id": "agent-claude-code-opus"})
-            status, body = await call("profiles.update", {"profile_id": "agent-claude-code-opus", "fields": {"effort": "high"}})
-            assert status == 200 and "task_manager_warnings" not in body["result"], body
+            assert await task_manager_runtime.in_use_notice("agent-claude-code-opus") is None
+    run_db(check, monkeypatch)
+
+
+def test_the_manager_tool_edit_carries_the_notice_as_a_warning(monkeypatch, tmp_path):
+    from tests.test_api_v1_profiles_db import _api
+
+    async def check(db):
+        await create(db, tmp_path)
+        async with _api(tmp_path, db) as call:
+            status, body = await call("agent_profiles.update", {"profile": "agent-codex", "name": "Renamed codex"})
+            assert status == 200 and body["result"]["warnings"] == [], body
+            await agent_setting_layers.put_layer("role", "task_manager", None, {"profile_id": "agent-codex"})
+            status, body = await call("agent_profiles.update", {"profile": "agent-codex", "name": "Renamed again"})
+            assert status == 200, body
+            assert body["result"]["warnings"] == [task_manager_runtime.notice("codex")["message"]]
     run_db(check, monkeypatch)
