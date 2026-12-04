@@ -10623,12 +10623,46 @@ the `control_plane_epoch` key in `system_settings` after the schema check. If th
 closes or a health check finds the lock lost, the server
 fences its database pool, closes the HTTP listener, ends its own agents and exits
 with code 75, without updating run records or detaching runs. A health query
-that times out after 5 seconds, or overlaps a loop/process stall reported by
-the watchdog, instead makes ownership uncertain: new agent spawns are fenced
-while the HTTP listener stays open. The lease is rechecked immediately with
-a 15-second query timeout for at most 30 seconds. A clean held-lock reply
-removes only the temporary fence; a missing lock, connection failure, or
-exhausted recheck window takes the terminal exit path. Kept runs are
+that answers `held=True` on the open lock connection confirms the lock whatever
+loop lag the watchdog measured: the lock is session-scoped, so it outlives a
+stalled client and ends only when the database ends the backend or the
+connection drops. `held=False`, a closed lock connection or a connection error
+is proof of loss and takes the terminal exit path at once. A health query that
+only times out (5 seconds) makes ownership uncertain, a typed degraded state:
+new agent spawns are refused, pooled database transactions are read-only on
+every checkout and every live pooled connection is ended when the state begins
+(an open transaction rolls back), the epoch cannot be bumped, and the HTTP
+listener stays open. Run output is held, not lost (`output_gate`): every write
+of run output (`ClaudeRunRecorder.persist`, its heartbeat and usage checkpoint,
+a Worker's activity rows and room-delivery confirmations) waits for the gate,
+so every runtime's consumer stops taking events whatever it reads from, and
+`iter_lines` and the keeper client's dispatcher also stop reading. A write under
+way when the state begins fails on its ended or read-only connection and is
+written again after recovery with the same `(record_id, seq)`; a key conflict on
+that retry means the first attempt had committed. Where output waits meanwhile:
+a directly started child fills the OS pipe (64 KiB) and the reader buffer and
+blocks in `write`; a kept run's keeper keeps appending to its own log (capped at
+512 MiB) while the client holds at most 64 queued frames and re-reads the rest
+from that log; the SDK runner channel's queue grows only by the rest of the model
+request under way, because the runner turn authorizes no new model request while
+the gate is closed; the Codex app-server channel reads through `iter_lines`; the
+DSH SDK path's reader thread keeps reading, so its queue grows with what that
+process writes during the pause. A write that still fails (any other error)
+marks the run's handle not clean, and `detach` on it returns busy. The
+lease is rechecked every second with a 15-second query timeout. The recheck
+deadline is 30 seconds plus the loop/process stall time measured since the
+uncertainty began, capped at 120 seconds. At the deadline a fresh connection
+asks who holds the lock: this server's own backend means it stays degraded and
+asks again every 30 seconds; another backend, nobody, or no answer within 30
+seconds takes the terminal exit path. A positive reply on the lock connection
+at any time restores spawns and writes. An exit that came from an unconfirmable
+lock (not from proof of loss) leaves a typed record in the runtime root; the
+next start reads it once, holds the interrupted tasks back while the host's
+1-minute load average per CPU is at or above 1.0 (at most 10 minutes), then
+resumes them and adds one activity entry per task naming the delayed steps and
+how long run output was paused (`streams_paused_seconds` in the entry's metadata).
+The adoption window of kept-run candidates (300 seconds) starts after that delayed
+resume, not at startup. Kept runs are
 fenced synchronously before any owned agent cleanup: their sockets close
 without sending a request or touching their files. Command schedule runners
 are also left running: they deliberately start outside `proc_tree.spawn`,
