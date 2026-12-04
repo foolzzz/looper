@@ -215,6 +215,30 @@ def test_a_processor_run_gives_its_reply_and_keeps_no_message_text(monkeypatch: 
     run_db(test, monkeypatch, setup=seed_role_configs)
 
 
+def test_a_processor_run_does_its_directory_and_prompt_file_io_off_the_loop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from looper.agents.serve import seed_role_configs
+    from tests.off_loop_support import LoopThreadIO
+
+    io = LoopThreadIO(monkeypatch, tmp_path / "runtime" / ".local")
+
+    async def test(pool: Any) -> None:
+        io.bind_loop()
+        done = await _run(tmp_path)
+        assert done.reply == "The canary deploy failed twice."
+        io.loop_thread = None  # the checks below read the files themselves
+        prompts = tmp_path / "runtime" / ".local" / "prompts"
+        (written,) = prompts.iterdir()  # complete before the process started: it read it
+        assert _seen(tmp_path)["system"] == written.read_text()
+        processor_dir = tmp_path / "runtime" / ".local" / "processor"
+        assert not processor_dir.exists() or not any(processor_dir.iterdir())  # removed after the run
+
+    run_db(test, monkeypatch, setup=seed_role_configs)
+    assert {"Path.mkdir", "Path.open", "os.replace", "shutil.rmtree"} <= io.seen
+    assert io.on_loop == []
+
+
 def test_a_processor_run_replaces_the_runtimes_prompt_with_its_role_instructions_and_reply(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

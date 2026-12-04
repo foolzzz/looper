@@ -269,6 +269,58 @@ def test_hosted_consult_answers_from_a_fork(monkeypatch: pytest.MonkeyPatch, tmp
     run_db(test, monkeypatch)
 
 
+def test_a_hosted_consult_prepares_its_run_off_the_loop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import threading
+
+    from looper.agents.runtimes import ADAPTERS
+    from tests.off_loop_support import LoopThreadIO
+
+    async def test(pool: Any) -> None:
+        await _room_task(pool)
+        await _ran(pool, tmp_path / "work")
+        question = await _question(pool, "qty?")
+        handle = ScriptedRun([
+            {"type": "system", "subtype": "init", "session_id": "consult-fork"},
+            usage_event("claude-haiku-4-5", Usage(input_tokens=0, output_tokens=2000,
+                                                 cache_read_tokens=0, cache_creation_tokens=0)),
+            {"type": "result", "subtype": "success", "total_cost_usd": 37.01,
+             "result": json.dumps({"answers": [{"reply_to": question["id"], "body": "the field is qty"}]})},
+        ])
+        _host_consults(monkeypatch, handle)
+        hosted = ADAPTERS["claude-code"].hosted_run
+        seen: dict[str, Any] = {}
+
+        def noted(executable: str, **kwargs: Any) -> Any:
+            # The consult's process is about to start: its prompt file must be complete, on a pool thread.
+            seen["thread"] = threading.get_ident()
+            seen["prompt"] = Path(kwargs["prompt_file"]).read_bytes()
+            return hosted(executable, **kwargs)
+
+        monkeypatch.setattr(ADAPTERS["claude-code"], "hosted_run", noted)
+        room = RoomService(batch_seconds=0)
+        service = _service(tmp_path, room, _Pool({"worker-2": "running"}))
+        session_dir = tmp_path / "source-session"
+        session_dir.mkdir()
+        (session_dir / "session").write_text("original")
+        monkeypatch.setattr(service, "_session_dir", lambda *args: session_dir)
+        io = LoopThreadIO(monkeypatch, tmp_path / "runtime" / ".local" / "prompts")
+        try:
+            member = (await room._context("task-r")).member("backend_rd@s1")
+            io.bind_loop()
+            assert await service.ask("task-r", member, question) is None
+            row = await _settled(pool)
+            io.loop_thread = None
+            await until(lambda: not service._running, "the hosted consult's end")
+            assert row["state"] == "answered", row
+            assert seen["thread"] != threading.get_ident() and seen["prompt"]
+        finally:
+            await service.stop()
+        assert {"os.replace", "Path.open"} <= io.seen
+        assert io.on_loop == []
+
+    run_db(test, monkeypatch)
+
+
 @pytest.mark.parametrize("refusal", [ErrorCode.SESSION_NOT_FOUND, ErrorCode.SESSION_OWNED, None])
 def test_hosted_consult_distinguishes_unopened_fork_from_invalid_answer(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, refusal: ErrorCode | None,
