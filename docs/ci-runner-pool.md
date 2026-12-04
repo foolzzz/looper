@@ -132,6 +132,10 @@ it creates no issue or comment.
 
 ### Memory of a pool shard
 
+Stop-gap: pool shard 4's database keeps the 13 GB memory limit but its data directory is on the node's disk, not a
+tmpfs, because that shard's data outgrew the 10 GB tmpfs (out-of-space errors). Its pool settings are applied with
+`ALTER SYSTEM` (the data directory survives the restart). The report step prints the data directory's size at the end.
+
 Each pool shard's database is a Docker service container with two explicit limits: its data directory is a tmpfs
 capped at 10 GB (`--tmpfs /var/lib/postgresql/data:size=10g`) and its memory is limited to 13 GB
 (`--memory 13g --memory-swap 13g`, no swap). The tmpfs cap is below the memory limit on purpose, so a full tmpfs
