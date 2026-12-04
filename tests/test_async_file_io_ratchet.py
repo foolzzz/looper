@@ -25,7 +25,7 @@ PACKAGE = ROOT / "looper"
 ALLOWLIST = ROOT / "tests" / "fixtures" / "async_file_io_allowlist.txt"
 # The allowlist only shrinks: lower this number in the change that deletes rows. Raising it is
 # the same reviewed decision as adding a row.
-MAX_ALLOWLIST_ROWS = 249
+MAX_ALLOWLIST_ROWS = 248
 
 
 def _scan_source(tmp_path: Path, source: str) -> list[IoSite]:

@@ -18,6 +18,35 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.59] - 2026-12-04
+
+Frozen at `d9494e899`: everything merged to main after the v2.15.58 cut `c1f7f9d5d` except the v2.15.58 release merge ([#2113](https://github.com/foolzzz/looper/pull/2113)): #2019, #2022, #2052, #2091, #2101, #2118, #1920, #2038, #2049, #2064, #2098, #2110 and #2128. No migration and no dependency change.
+
+### Changed
+
+- **Leads and intents extraction, and on-request intent recognition, now default to on** ([#2038](https://github.com/foolzzz/looper/pull/2038)): `leads.enabled`, `intents.enabled` and `intents.on_request.enabled` are on when no value has ever been stored. An installation with a confirmed, enabled leads or intents subscription that never stored the switch starts paid model extraction after the upgrade; installations without such a subscription are unchanged. New spend is bounded at $18 per day with one subscription of each kind: leads $10 plus intents $3 (each subscription's daily budget) plus the on-request recognition cap of $5 over 24 hours (`intents.on_request.daily_cap_usd`, default 5, range 0 to 100). The triage budget of $3 is unchanged. Before the first paid extraction a one-time notice is written to Needs you; if it cannot be written, nothing is extracted. To switch off: `loopercli leads settings-put --no-enabled`, `loopercli intents settings-put --no-enabled`, `loopercli intent-recognitions settings-put --no-enabled`, or `loopercli intent-recognitions settings-put --daily-cap-usd 0`.
+- **A server bound beyond loopback without a dashboard password refuses to start** ([#2110](https://github.com/foolzzz/looper/pull/2110)): also on upgrade (`looper service install`, `restart` and `upgrade` refuse before stopping anything); set a password first with `looper auth set-password`. A loopback bind without a password keeps working and logs one notice. A new install gets a random user name and password, kept in a local 0600 file until the password is changed (`looper auth show-password`); `loopercli login --local` gives `loopercli` its own client token.
+- **Clean kept runs survive an unconfirmed control-plane lock exit** ([#2101](https://github.com/foolzzz/looper/pull/2101)): they are handed to the next server (exit code 75 is a planned restart), and a lock degraded for 10 minutes while still ours restarts the server in a planned way; the delayed resume reads the stored step columns.
+- **Agent processes start on a worker thread** ([#2064](https://github.com/foolzzz/looper/pull/2064)): the event loop is no longer held during the fork and exec of Worker, Planner, keeper, gate and wait-service starts.
+- **The task Manager's runtime checks decide by capability, with a new `task_manager_direct_sandbox` setting** ([#2091](https://github.com/foolzzz/looper/pull/2091)): moving the task Manager's profile onto a runtime without a shell sandbox is refused for the Manager tool and API clients (operator only); default `not_required`, the Claude Code launch is unchanged.
+- **A resumed Claude session with lower reported totals records the turn's own usage** ([#2049](https://github.com/foolzzz/looper/pull/2049)).
+- **Work conversation full screen and a collapsible global sidebar** ([#2019](https://github.com/foolzzz/looper/pull/2019)).
+- **The experimental DSH sdk Worker path gets a read-only guard, pull-only steer and tool deadlines** ([#2022](https://github.com/foolzzz/looper/pull/2022)) (default off).
+- **A bridge pass reads its name files off the event-loop thread** ([#2052](https://github.com/foolzzz/looper/pull/2052)).
+- **CI only: failed pool-shard tests are rerun once and flaky ones recorded** ([#2098](https://github.com/foolzzz/looper/pull/2098)); **the loop-tick timing test is retried once on the pool** ([#2118](https://github.com/foolzzz/looper/pull/2118)); **the pool's PostgreSQL image comes through a Docker Hub mirror** ([#2128](https://github.com/foolzzz/looper/pull/2128)).
+
+### Added
+
+- **A default-off desktop RPC contract and in-memory driver** ([#1920](https://github.com/foolzzz/looper/pull/1920)): nothing in the service starts the listener.
+
+## [2.15.58] - 2026-12-04
+
+Frozen at `c1f7f9d5d` (the merge of [#2103](https://github.com/foolzzz/looper/pull/2103)): everything merged to main after the v2.15.57 cut `96f53f13c` except the v2.15.57 release merge ([#2109](https://github.com/foolzzz/looper/pull/2109)): [#2103](https://github.com/foolzzz/looper/pull/2103). No migration and no dependency change.
+
+### Fixed
+
+- **A Planner's task token stops working no later than the moment its task is observably ended** ([#2103](https://github.com/foolzzz/looper/pull/2103)): for a short window after a task ended (stopped, cancelled, finished), its Planner token still worked against the Planner API; the token is now revoked before the task's end is recorded, and requests in that window get 401. Every Planner request also re-reads its task and is refused once the task has ended.
+
 ## [2.15.57] - 2026-12-04
 
 Frozen at `96f53f13c` (the merge of [#2108](https://github.com/foolzzz/looper/pull/2108)): everything merged to main after the v2.15.56 cut `af1762628` except the v2.15.56 release merge ([#2088](https://github.com/foolzzz/looper/pull/2088)): [#2039](https://github.com/foolzzz/looper/pull/2039), [#2045](https://github.com/foolzzz/looper/pull/2045), [#2056](https://github.com/foolzzz/looper/pull/2056), [#2066](https://github.com/foolzzz/looper/pull/2066), [#2069](https://github.com/foolzzz/looper/pull/2069), [#2070](https://github.com/foolzzz/looper/pull/2070), [#2071](https://github.com/foolzzz/looper/pull/2071), [#2074](https://github.com/foolzzz/looper/pull/2074), [#2080](https://github.com/foolzzz/looper/pull/2080), [#2081](https://github.com/foolzzz/looper/pull/2081), [#2083](https://github.com/foolzzz/looper/pull/2083), [#2084](https://github.com/foolzzz/looper/pull/2084), [#2085](https://github.com/foolzzz/looper/pull/2085); the CI and test-tooling pull requests [#2107](https://github.com/foolzzz/looper/pull/2107) and [#2108](https://github.com/foolzzz/looper/pull/2108) and the documentation-only [#2093](https://github.com/foolzzz/looper/pull/2093) and [#2097](https://github.com/foolzzz/looper/pull/2097) have no entry. The release body is [docs/releases/v2.15.57.md](docs/releases/v2.15.57.md). Two database migrations (orders 2320 and 2330) and no dependency change.

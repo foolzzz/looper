@@ -434,7 +434,10 @@ the browser app, not the Looper server or its stored tasks.
 
 The dashboard uses operator authentication: on the server's machine `looper dashboard` opens a signed-in browser
 with a one-time link; any browser can also sign in with the user name and password set by
-`looper auth set-password`. Sign-in sessions persist across restarts for 7 days;
+`looper auth set-password`. A new installation gets a random user name and password on its first start:
+`looper service install` shows them once, `looper auth show-password` shows them again until you change the
+password (`looper auth set-password --generate` makes a new pair). A server that listens on an address other than
+loopback does not start without a password. Sign-in sessions persist across restarts for 7 days;
 `looper auth sign-out-everywhere` ends them all. Programs use an operator Bearer token or an API client
 token; client management is operator-only. Migrated v1 operations below use POST with a JSON body and return
 200 `{status: "ok", result: ...}` (`OpOk`), or a typed error; see the reference for client confirmations.

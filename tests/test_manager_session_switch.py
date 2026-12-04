@@ -19,7 +19,7 @@ import pytest
 
 from agent_fixtures import profile_json
 from fake_claude import fake_claude
-from looper.agents import profile_registry
+from looper.agents import profile_registry, proc_tree
 from looper.agents.bus import MessageBus
 from looper.agents.message import MessageEnvelope, MessageType
 from looper.agents.tiers import manager as manager_module
@@ -233,13 +233,13 @@ def _new_chat(monkeypatch: pytest.MonkeyPatch, agent_db: Any, tmp_path: Path, me
     spawned: list[list[str]] = []
     stopped: list[bool] = []
     stopped_by_first: list[bool] = []
-    real_exec = asyncio.create_subprocess_exec
+    real_exec = proc_tree._start_process
 
     async def _exec(*args: Any, **kwargs: Any) -> Any:
         spawned.append([str(a) for a in args])
         return await real_exec(*args, **kwargs)
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _exec)
+    monkeypatch.setattr(proc_tree, "_start_process", _exec)
     log = tmp_path / "claude.log"
 
     async def _run() -> list[str]:

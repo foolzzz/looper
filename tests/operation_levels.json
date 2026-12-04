@@ -441,6 +441,8 @@
  "task_feedback.get": "inside",
  "task_feedback.set": "inside",
  "task_instruct": "inside",
+ "task_manager_direct_sandbox.get": "inside",
+ "task_manager_direct_sandbox.update": "machine",
  "task_pipeline": "inside",
  "task_update": "inside",
  "task_container_guard.get": "inside",

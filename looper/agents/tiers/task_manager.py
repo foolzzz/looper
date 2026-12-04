@@ -17,7 +17,7 @@ from typing import Any, Literal, Protocol
 
 from ...db import activity, agent_sessions, projects, tasks
 from .. import operator_mcp, outbound_hook, step_workspaces, task_budget, task_conversations_settings
-from .. import (task_manager_alerts, task_manager_denials, task_manager_dirs, task_manager_edit,
+from .. import (task_manager_alerts, task_manager_runtime, task_manager_denials, task_manager_dirs, task_manager_edit,
                 task_manager_network, task_manager_project_instructions, task_manager_readback, task_manager_refs,
                 task_manager_safety, task_manager_sandbox, task_manager_settings, task_manager_tmpdir)
 from .. import git_confinement, git_jail, task_workspaces
@@ -35,6 +35,16 @@ from ..supervisor import RECANCEL_SEC, cancel_tasks
 from ..untrusted import Source, fence
 
 logger = logging.getLogger(__name__)
+
+
+async def brief_activity(task_id: str, *, pool=None) -> list[Any]:
+    """The newest 20 activity summaries for a task Manager's brief, newest first. Denial and container records are
+    for the operator: the model's brief is unchanged by them."""
+    from ...db.connection import get_pool
+
+    return await (pool or get_pool()).fetch(
+        "SELECT summary FROM activity WHERE task_id=$1 AND kind <> ALL($2::text[]) ORDER BY seq DESC LIMIT 20",
+        task_id, list(activity.BRIEF_EXCLUDED_KINDS))
 
 
 class TaskManagerEvent(str, Enum):
@@ -69,6 +79,7 @@ class TurnSink(Protocol):
 class RefuseReason(str, Enum):
     WORK_MODE_OFF = "work_mode_off"
     RUNTIME_UNSUPPORTED = "runtime_unsupported"
+    SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED = task_manager_runtime.SANDBOX_REQUIRED_REASON
     BUDGET = "budget"
     OUTBOUND_REVIEW_UNAVAILABLE = "outbound_review_unavailable"
     WORKSPACE = "workspace"
@@ -374,9 +385,17 @@ class TaskManagerAgent:
         if task is None:
             raise Refused(RefuseReason.WORKSPACE, "The task no longer exists.")
         settings = await task_manager_settings.load_task_manager_settings(task)
-        if settings.profile.runtime.type != "claude-code":
+        found = task_manager_runtime.problem(settings.profile.runtime.type)
+        if found is task_manager_runtime.Problem.UNSUPPORTED:
             raise Refused(RefuseReason.RUNTIME_UNSUPPORTED,
                           f"Profile {settings.profile.name}: the task Manager runs only on Claude Code for now.")
+        if found is task_manager_runtime.Problem.SANDBOX_REQUIRED:
+            # A process already running without a sandbox must not take another turn.
+            await self.resident.stop(kill=True)
+            task_manager_safety.record_refusal(task_manager_safety.Reason.SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED,
+                                               "resume" if self.session_id else "launch")
+            raise Refused(RefuseReason.SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED,
+                          task_manager_runtime.sandbox_required_text(settings.profile.name))
         if settings.error or settings.profile_error:
             raise RuntimeError(settings.error or settings.profile_error)
         project = await projects.get_task_project(self.task_id)
@@ -466,10 +485,7 @@ class TaskManagerAgent:
             # Recorded before any process of the session starts: from here on Looper's git there stays confined.
             await git_confinement.record_direct(reopened.work_dir, project["id"], self.task_id)
         # Query newest summaries directly, so a long-lived task never gets its oldest activity as its brief.
-        from ...db.connection import get_pool
-        # Denial records are for the operator: the model's brief is unchanged by them.
-        recent = await get_pool().fetch("SELECT summary FROM activity WHERE task_id=$1 AND kind <> 'sandbox_denial' "
-                                        "ORDER BY seq DESC LIMIT 20", self.task_id)
+        recent = await brief_activity(self.task_id)
         # Direct mode reads the project's instruction files every turn; the orchestrated prompt stays as it was.
         loaded, skipped = task_manager_project_instructions.read(reopened.work_dir) if direct else ([], [])
         self.instructions_skipped = tuple(skipped)
