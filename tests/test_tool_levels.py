@@ -172,6 +172,9 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "manager_persona.update": INSIDE,  # changes Looper's stored persona; sends nothing
     "manager_sessions.list": INSIDE,  # reads the default Manager's stored sessions; sends nothing
     "manager_sessions.reset": INSIDE,  # clears one Looper session; sends nothing
+    # Change only Looper's own operator-session registry and stop a local process; send nothing.
+    **dict.fromkeys(("manager_sessions.create", "manager_sessions.rename", "manager_sessions.archive",
+                     "manager_sessions.restore"), INSIDE),
     "providers.limits": INSIDE,  # reads stored quota windows and usage
     "limit_signals_settings.get": INSIDE,  # reads Looper's collection switch
     "limit_signals_settings.update": INSIDE,  # changes only Looper's collection switch

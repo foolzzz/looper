@@ -14,12 +14,12 @@ from typing import Any
 
 import pytest
 
-from looper.agents import chat_settings, operator_identity, session_routing
+from looper.agents import chat_settings, completion_events, operator_identity, session_routing
 from looper.agents.completion_service import CompletionService
 from looper.agents.message import MANAGER_ADDRESS, TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType
 from looper.agents.session_routing import SessionKey, SessionKind
-from looper.agents.tiers.manager_routing import (ARCHIVED_ORIGIN_NOTE, OPERATOR_ARCHIVED_REPLY, CompletionFallback,
-                                                 SessionRouter)
+from looper.agents.tiers.manager_routing import (ARCHIVED_ORIGIN_NOTE, OPERATOR_ARCHIVED_REPLY,
+                                                 REGISTRY_READ_ATTEMPTS, CompletionFallback, SessionRouter)
 from looper.db import manager_sessions, operator_sessions, projects, tasks
 from tests.db_support import DSN, until
 from tests.lark_cli_stand_in import OPEN_ID, OTHER
@@ -110,6 +110,36 @@ def test_a_thread_archived_between_send_and_dispatch_is_answered_by_the_router_a
                            THREAD_A)
         assert await rig.reply(await _sent(rig, pool, _on("again", THREAD_A))) == "sess-op-a 回复 1"
         assert rig.main.turns == []
+
+    _run(test, mode, tmp_path)
+
+
+def test_items_queued_before_the_archive_do_not_start_the_process(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The row is read again when the worker takes an item: a message queued while the session was active is
+    answered with the archived reply, a completion is told in main, and no process starts."""
+    mode.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+    original = SessionRouter._archived_while_queued
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        async def archive_first(self: SessionRouter, item: Any) -> bool:
+            # The archive lands after the item was queued and before the worker takes it.
+            await pool.execute("UPDATE operator_sessions SET state = 'archived', archived_at = now() "
+                               "WHERE thread_id = $1 AND state = 'active'", THREAD_A)
+            return await original(self, item)
+
+        mode.setattr(SessionRouter, "_archived_while_queued", archive_first)
+        await _register(pool, THREAD_A)
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        assert await rig.reply(await _sent(rig, pool, _on("queued, then archived", THREAD_A))) == OPERATOR_ARCHIVED_REPLY
+        assert a.turns == [] and not a.started and rig.main.turns == []
+        # A completion queued for the active session, archived before its turn.
+        await pool.execute("UPDATE operator_sessions SET state = 'active', archived_at = NULL WHERE thread_id = $1",
+                           THREAD_A)
+        await _task(pool, tmp_path, THREAD_A)
+        reply = await _complete(rig, THREAD_A)
+        assert reply.payload["chat_session_id"] == THREAD_A
+        assert a.turns == [] and not a.started
+        assert len(rig.main.turns) == 1 and rig.main.turns[0].count(ARCHIVED_ORIGIN_NOTE) == 1
 
     _run(test, mode, tmp_path)
 
@@ -278,6 +308,63 @@ def test_a_completion_of_an_archived_thread_is_told_in_main_with_the_one_line_no
         assert len(rig.main.turns) == 1 and "[COMPLETION]" in rig.main.turns[0]
         assert rig.main.turns[0].count(ARCHIVED_ORIGIN_NOTE) == 1
         assert "Secret archived name" not in rig.main.turns[0]  # the note names no session
+
+    _run(test, mode, tmp_path)
+
+
+def _failing_registry(mode: pytest.MonkeyPatch, failures: int) -> list[str]:
+    """Make the next ``failures`` registry reads raise; the list holds every read's thread."""
+    reads: list[str] = []
+    read = operator_sessions.get
+
+    async def flaky(manager_id: str, thread_id: str, **kwargs: Any) -> Any:
+        reads.append(thread_id)
+        if len(reads) <= failures:
+            raise ConnectionError("synthetic registry outage")
+        return await read(manager_id, thread_id, **kwargs)
+
+    mode.setattr(operator_sessions, "get", flaky)
+    mode.setattr(completion_events, "RETRY_SECONDS", 0.0)
+    return reads
+
+
+def test_a_completion_survives_a_short_registry_outage(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    mode.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _register(pool, THREAD_A)
+        await _task(pool, tmp_path, THREAD_A)
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        reads = _failing_registry(mode, REGISTRY_READ_ATTEMPTS - 1)
+        reply = await _complete(rig, THREAD_A)
+        assert reply.payload["chat_session_id"] == THREAD_A
+        assert len(a.turns) == 1 and rig.main.turns == []
+        assert len(reads) > REGISTRY_READ_ATTEMPTS - 1
+
+    _run(test, mode, tmp_path)
+
+
+def test_a_completion_gives_up_on_an_unreadable_registry_without_telling_main(mode: pytest.MonkeyPatch,
+                                                                             tmp_path: Path) -> None:
+    """The reads are bounded: after ``REGISTRY_READ_ATTEMPTS`` the claimed events fall back to their notices (no
+    session turn, nothing in main) and the task's activity says why."""
+    mode.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _register(pool, THREAD_A)
+        await _task(pool, tmp_path, THREAD_A)
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        reads = _failing_registry(mode, 50)  # an unbounded loop would outlast the outage and tell the session
+        reply = await _complete(rig, THREAD_A)
+        assert reply.payload["chat_session_id"] == THREAD_A  # the recorded notice reaches the thread
+        assert a.turns == [] and rig.main.turns == []
+        assert len(reads) == REGISTRY_READ_ATTEMPTS
+        states = await pool.fetch("SELECT state, reason FROM manager_events WHERE task_id = 'op-task'")
+        assert [(r["state"], r["reason"]) for r in states] == [("fallback", "turn_failed")]
+        activity = await pool.fetchval(
+            "SELECT count(*) FROM activity WHERE task_id = 'op-task' AND metadata->>'reason' = "
+            "'operator_session_registry_unavailable'")
+        assert activity == 1
 
     _run(test, mode, tmp_path)
 

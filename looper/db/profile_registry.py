@@ -350,7 +350,8 @@ async def login_profile_count(runtime_type: str, *, pool: asyncpg.Pool | asyncpg
 # Planner choose any profile; that possibility selects none, so it does not count.)
 _PROFILE_SELECTIONS = (
     "SELECT profile_id FROM agent_setting_layers", "SELECT profile_id FROM managers",
-    "SELECT selected_profile_id FROM agent_sessions", "SELECT profile_id FROM task_profile_overrides",
+    "SELECT selected_profile_id FROM agent_sessions", "SELECT selected_profile_id FROM operator_sessions",
+    "SELECT profile_id FROM task_profile_overrides",
     "SELECT profile_id FROM task_planner_profiles", "SELECT profile_id FROM task_roles",
     "SELECT profile_id FROM project_role_templates", "SELECT profile_id FROM schedule_profile_overrides",
     "SELECT planner_profile_id FROM manager_task_templates", "SELECT worker_profile_id FROM manager_task_templates",
