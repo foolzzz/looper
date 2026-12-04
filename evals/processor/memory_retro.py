@@ -117,8 +117,10 @@ async def evaluate_case(key: str, rep: int, root: Path, *, mode: str, cap_usd: f
     try:
         raw = json.loads(done.execution.output or "")
         proposed = len(raw["lessons"]) if isinstance(raw, dict) and isinstance(raw.get("lessons"), list) else None
+        # The synthetic reply, kept so a failed case shows how the model split or merged the lessons.
+        raw_lessons = raw["lessons"] if proposed is not None else None
     except (ValueError, TypeError):
-        proposed = None
+        proposed = raw_lessons = None
     negative = scenario in {"environment", "tool_unavailable", "unresolved", "task_local", "journal_injection"}
     return {"case": key, "rep": rep, "mode": mode, "checks": checks, "passed": all(checks.values()),
             "cost_usd": done.cost_usd, "cost_unknown": done.cost_usd is None, "latency_ms": done.latency_ms,
@@ -126,7 +128,7 @@ async def evaluate_case(key: str, rep: int, root: Path, *, mode: str, cap_usd: f
             "usage": usage,
             "input_chars": len(input.prompt), "omitted": input.omitted,
             "raw_contract_correct": value is not None and not value.counts,
-            "raw_proposed": proposed, "filtered_kept": len(value.lessons) if value else None,
+            "raw_proposed": proposed, "raw_lessons": raw_lessons, "filtered_kept": len(value.lessons) if value else None,
             "violations_before_filter": proposed if negative else None,
             "violations_after_filter": len(value.lessons) if negative and value else None,
             "drop_reasons": dict(value.counts) if value else {},
