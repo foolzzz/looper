@@ -1109,6 +1109,31 @@ answers `invalid` with `details.reason` `not_claude_code`; `model_uses.set` keep
 Other runtimes are refused rather than substituted. DSH does not name the task Manager
 among the roles it can run. It has no role configuration row that its launch reads, so `roles.*` (Enabled, prompt, turns, timeout) does not take it. The Manager settings tool's role list is unchanged.
 
+Which runtime may run the task Manager is decided from what the runtime adapter declares, not from its name
+(`task_manager_runtime.problem`): `task_manager_launch` (Looper can start the session on it; Claude Code only) and
+`shell_sandbox` (its shell can run in an OS sandbox Looper configures and reads back; Claude Code only). The
+operator-only setting `task_manager_direct_sandbox` (`task_manager_direct_sandbox.get/update`; `required` or
+`not_required`; not stored means `not_required`; action level `machine`) decides whether a runtime without a shell
+sandbox is refused. With `required`, saving such a profile (`agent_settings.update_role`, `model_uses.set`, a task's
+own profile, a draft, clearing a choice back to a role default) and launching on it are refused with
+`sandbox_required_runtime_unsupported`, and a resident process that has no sandbox is stopped before its next turn.
+With `not_required` such a runtime is allowed, and a save returns a `warnings` notice
+(`task_manager_runtime_without_sandbox`) that the task Manager will face task content with an unrestricted shell in
+the operator's checkout, with the tool policy and MCP boundary still applying; the model-uses row carries the same
+notice. Moving a profile the task Manager uses (its role default or a task's own choice) onto a runtime without a
+shell sandbox takes the operator (`task_manager_runtime.check_edit`): a `profiles.update` by an API client, the
+Manager's `looper_agent_profiles` update and an API client's configuration import are refused (`forbidden`, reason
+`operator_only`; the import skips the profile); the operator's edit or import is refused with
+`sandbox_required_runtime_unsupported` while the setting is `required`, and otherwise saved, `profiles.update`
+answering the notice in `task_manager_warnings`. A launch refused for the setting counts in
+`task_manager_launch_refusals_total`, and a task's refused profile switch records the same reason in its
+conversation event. The setting never changes Claude Code's launch: its command line, settings and prompt are identical under
+both values, and `model_uses.list` shows the sandbox requirement only while the setting is `required`. A stored value
+the code does not know, or a failed read, counts as `required`. No runtime other than Claude Code declares
+`task_manager_launch` yet, so an install's task Manager runs as before. The one change an install
+can see: the Manager's tool, an API client or a client's import that moves the task Manager's registered profile onto
+a runtime without a shell sandbox (today any runtime but Claude Code) is refused at save; before, launch refused it.
+
 Direct launches append the fixed task instructions and a bounded, fenced brief.
 They run inside Claude Code's Bash sandbox with the fixed configuration described below, keep the
 operator's user-level settings and memory (the global instructions); `Skill` is not an allowlisted tool, so a user
