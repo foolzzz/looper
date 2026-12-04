@@ -10819,10 +10819,29 @@ dependency sync (`FULL` and `CONTROL_PLANE`) first runs the same `uv sync` for
 the target tree, exported from the target commit, into a throwaway environment.
 It proves that the target installs, including building the package itself, and
 leaves every wheel and the build backend in the uv cache; a failure leaves the
-service running and the checkout unchanged. The stopped interval then contains
-the fast-forward merge, the dependency sync of the real environment with
-`UV_OFFLINE=1` (it cannot depend on the network) and publication of the prepared
-dashboard by atomic directory swap. If that sync still fails, the checkout is
+service running and the checkout unchanged. Still before the drain, the upgrade
+decides whether the sync after the stop would change anything but looper's own
+editable install. Only an exact match leaves it out of the stopped interval: the
+lock preparation resolved for the target equals the checkout's local `uv.lock`
+apart from looper's own version (every dependency's version, source, hashes,
+markers and extras), every dependency comes from a package index (a lock does not
+pin the content of a path, a directory or another editable), `pyproject.toml`
+apart from its version and the directory layout under `looper/` are unchanged,
+the environment's `looper` is the editable install of this checkout, and
+`uv sync --check --dry-run --frozen --no-install-project` reports the real
+environment in sync with the target's lock. Any difference, unreadable input or
+error keeps the sync. The stopped interval then contains the fast-forward merge,
+the dependency sync of the real environment with `UV_OFFLINE=1` (it cannot
+depend on the network) or, on the exact match, only a comparison of the
+environment's distribution records (a listing and a stat each) with the ones the
+check saw, and publication of the prepared dashboard by atomic directory swap.
+On the exact match the same offline sync runs once the target serves and is
+verified, to refresh looper's editable install metadata. It never fails the
+upgrade: afterwards the service's interpreter must still import `looper` from
+the checkout, the sync runs once more if it does not, and a failure becomes an
+alert in the command's output. The report's `dependency_sync` says which path ran
+and why, and `editable_refresh` how the refresh ended. If the sync inside the
+stopped interval fails, the checkout is
 reset to the commit it had before the merge, its local `uv.lock` is restored,
 the previous environment is re-synced from the cache, the previous version is
 restarted and the command fails naming the step; the target is never started on
