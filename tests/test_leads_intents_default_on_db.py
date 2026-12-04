@@ -236,3 +236,62 @@ def test_explicit_off_hides_on_request_recognition(monkeypatch: pytest.MonkeyPat
         assert await intents_recognize.enabled() is True
 
     run_db(check, monkeypatch)
+
+
+def _capture_notices(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str | None]]:
+    from looper.agents import admission_notices, gate_service
+
+    sent: list[tuple[str, str | None]] = []
+
+    async def send(_channel, _chat, text, *, group=False, idempotency_key=None):
+        sent.append((text, idempotency_key))
+        return True, None
+
+    async def target():
+        return SimpleNamespace(channel_id="synthetic-channel", target=SimpleNamespace(id="synthetic-chat", group=False))
+
+    monkeypatch.setattr(admission_notices, "_sender", send)
+    monkeypatch.setattr(gate_service, "dashboard_target", target)
+    return sent
+
+
+@pytest.mark.parametrize("kind", ["leads", "intents"])
+def test_an_upgraded_install_with_a_confirmed_subscription_and_no_switch_row_extracts_and_says_so_once(
+        monkeypatch: pytest.MonkeyPatch, tmp_path, kind: str) -> None:
+    from looper.agents import message_parts as parts
+    from tests.test_extraction_db import cursor, extractor, fire, scenario, switch
+
+    sent = _capture_notices(monkeypatch)
+
+    async def check(env, poster, fake) -> None:
+        sid = await extractor(env, kind)  # created and confirmed while the switch was set
+        # The stored state before switches defaulted to on: a confirmed, enabled subscription and no switch row.
+        await env.pool.execute("DELETE FROM system_settings WHERE key = $1", f"{kind}.enabled")
+        assert (await parts.extraction_state(env.pool)).present
+        await stream.add(env.pool, "please look at this", chat_id="oc_dm", kind="p2p", sent_at=stream.minutes_ago(env, 5))
+        before = await cursor(env, sid)
+        assert (await fire(env, sid))["status"] == "completed" and len(fake.calls) == 1
+        assert await cursor(env, sid) > before
+        [(text, key)] = sent
+        assert "settings-put --no-enabled" in text
+        assert key == f"message_default_on_notice:{kind}"
+        await stream.add(env.pool, "and this too", chat_id="oc_dm", kind="p2p", sent_at=stream.minutes_ago(env, 3))
+        assert (await fire(env, sid))["status"] == "completed" and len(fake.calls) == 2
+        assert len(sent) == 1  # once
+
+    scenario(check, monkeypatch, tmp_path, reply="NONE")
+
+
+@pytest.mark.parametrize("kind", ["leads", "intents"])
+def test_a_stored_switch_value_means_no_default_on_notice(monkeypatch: pytest.MonkeyPatch, tmp_path, kind: str) -> None:
+    from tests.test_extraction_db import extractor, fire, scenario
+
+    sent = _capture_notices(monkeypatch)
+
+    async def check(env, poster, fake) -> None:
+        sid = await extractor(env, kind)  # the switch is stored as true
+        await stream.add(env.pool, "please look at this", chat_id="oc_dm", kind="p2p", sent_at=stream.minutes_ago(env, 5))
+        assert (await fire(env, sid))["status"] == "completed" and len(fake.calls) == 1
+        assert sent == []
+
+    scenario(check, monkeypatch, tmp_path, reply="NONE")
