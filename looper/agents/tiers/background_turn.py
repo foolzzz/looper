@@ -215,7 +215,7 @@ async def end_late(self: ManagerAgent, run: asyncio.Task[str], label: object, st
     self._track_runtime_cleanup(late)
 
 
-async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID) -> None:
+async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID, *, note: str | None = None) -> None:
     """Run the completion turn of the claimed events (``batch``) within ``TURN_SECONDS``: its reply, with the
     tasks' links code adds, goes to their chat (``delivered``); anything else sends their notices
     (``fallback``). At the deadline the notices go at once, and a runtime that can be interrupted is stopped
@@ -234,7 +234,7 @@ async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID) -
     assert self._bus is not None
     started = time.monotonic()
     logger.info("completion turn started batch=%s manager=%s events=%d", batch, self.agent_id, len(rows))
-    state: dict[str, Any] = {"rows": rows}
+    state: dict[str, Any] = {"rows": rows, **({"note": note} if note else {})}
     async def fallback(reason: str) -> None:
         await self._fall_back_completion(batch, reason, state)
 
@@ -356,7 +356,8 @@ async def completion_turn(self, rows: list[dict[str, Any]], batch: uuid.UUID, st
 
     async def message(token: TurnToken, context: MessageEnvelope) -> str:
         more = await token.step("task_facts", completion_events.task_facts([row["task_id"] for row in rows]))
-        return completion_events.completion_message(rows, channel_line=channel_line(context), more=more)
+        return completion_events.completion_message(rows, channel_line=channel_line(context), more=more,
+                                                    **({"note": state["note"]} if state.get("note") else {}))
 
     return await turn(self, origin_kind=TurnOrigin.COMPLETION, message=message,
         metadata={"completion": {"batch": str(batch), "event_ids": [row["id"] for row in rows],
