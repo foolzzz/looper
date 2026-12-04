@@ -23,6 +23,9 @@ from tests.async_file_io_sites import (
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "looper"
 ALLOWLIST = ROOT / "tests" / "fixtures" / "async_file_io_allowlist.txt"
+# The allowlist only shrinks: lower this number in the change that deletes rows. Raising it is
+# the same reviewed decision as adding a row.
+MAX_ALLOWLIST_ROWS = 257
 
 
 def _scan_source(tmp_path: Path, source: str) -> list[IoSite]:
@@ -37,6 +40,10 @@ def test_current_sites_match_the_allowlist() -> None:
     entries = load_allowlist(ALLOWLIST)
     assert violations(sites, entries) == []
     assert len(sites) == len(entries)
+
+
+def test_the_allowlist_never_grows() -> None:
+    assert len(load_allowlist(ALLOWLIST)) <= MAX_ALLOWLIST_ROWS
 
 
 def test_a_new_synchronous_open_in_an_async_def_is_refused(tmp_path: Path) -> None:
@@ -230,3 +237,156 @@ def test_a_bad_allowlist_row_is_refused(tmp_path: Path, line: str, message: str)
     path.write_text(line, encoding="utf-8")
     with pytest.raises(ValueError, match=message):
         load_allowlist(path)
+
+
+MISSED_FORMS = """\
+import glob
+import gzip
+import os
+import os.path as osp
+import subprocess
+import tarfile
+import zipfile
+from os import path as ospath
+from pathlib import Path
+
+async def stat_forms(path: Path):
+    os.path.exists("a")
+    os.path.isfile("a")
+    os.path.isdir("a")
+    os.path.getsize("a")
+    osp.exists("a")
+    ospath.lexists("a")
+    os.path.realpath("a")
+    path.exists()
+    path.is_file()
+    path.is_dir()
+    path.stat()
+    path.lstat()
+    path.chmod(0o600)
+    path.resolve()
+    path.is_symlink()
+    path.rename("b")
+    path.replace("b")
+
+async def spawn_forms():
+    os.system("true")
+    os.popen("true")
+    subprocess.Popen(["true"])
+    subprocess.getoutput("true")
+    os.access("a", 0)
+    glob.glob("*")
+    tarfile.open("a")
+    zipfile.ZipFile("a")
+    gzip.open("a")
+"""
+
+EXPECTED_MISSED = [
+    ("stat_forms", "os.path.exists", 0),
+    ("stat_forms", "os.path.isfile", 0),
+    ("stat_forms", "os.path.isdir", 0),
+    ("stat_forms", "os.path.getsize", 0),
+    ("stat_forms", "os.path.exists", 1),
+    ("stat_forms", "os.path.lexists", 0),
+    ("stat_forms", "os.path.realpath", 0),
+    ("stat_forms", ".exists", 0),
+    ("stat_forms", ".is_file", 0),
+    ("stat_forms", ".is_dir", 0),
+    ("stat_forms", ".stat", 0),
+    ("stat_forms", ".lstat", 0),
+    ("stat_forms", ".chmod", 0),
+    ("stat_forms", ".resolve", 0),
+    ("stat_forms", ".is_symlink", 0),
+    ("stat_forms", ".rename", 0),
+    ("stat_forms", ".replace", 0),
+    ("spawn_forms", "os.system", 0),
+    ("spawn_forms", "os.popen", 0),
+    ("spawn_forms", "subprocess.Popen", 0),
+    ("spawn_forms", "subprocess.getoutput", 0),
+    ("spawn_forms", "os.access", 0),
+    ("spawn_forms", "glob.glob", 0),
+    ("spawn_forms", "tarfile.open", 0),
+    ("spawn_forms", "zipfile.ZipFile", 0),
+    ("spawn_forms", "gzip.open", 0),
+]
+
+
+def test_os_path_pathlib_stat_and_spawn_forms_are_found(tmp_path: Path) -> None:
+    sites = _scan_source(tmp_path, MISSED_FORMS)
+    assert [(site.function, site.call, site.index) for site in sites] == EXPECTED_MISSED
+
+
+STRING_ONLY = """\
+import os
+from pathlib import Path
+
+async def not_io(text: str, path: Path):
+    os.path.join("a", "b")
+    os.path.dirname("a/b")
+    os.path.basename("a/b")
+    os.path.splitext("a.b")
+    os.path.expanduser("~")
+    os.path.abspath("a")
+    text.replace("a", "b")
+    text.replace("a", "b", 1)
+    return path.name, path.suffix, path.parent, path / "x", path.with_name("y")
+"""
+
+
+def test_string_only_os_path_helpers_and_str_replace_are_not_sites(tmp_path: Path) -> None:
+    assert _scan_source(tmp_path, STRING_ONLY) == []
+
+
+def test_a_nested_sync_def_called_inline_is_checked(tmp_path: Path) -> None:
+    sites = _scan_source(
+        tmp_path,
+        "async def outer(path):\n"
+        "    def helper():\n"
+        "        return open(path).read()\n"
+        "    return helper()\n",
+    )
+    assert [(site.function, site.call) for site in sites] == [("outer.helper", "open")]
+
+
+def test_a_nested_sync_def_that_is_never_handed_to_a_thread_is_checked(tmp_path: Path) -> None:
+    sites = _scan_source(
+        tmp_path,
+        "import asyncio\n"
+        "async def outer(path, callbacks):\n"
+        "    def kept():\n"
+        "        path.exists()\n"
+        "    def handed():\n"
+        "        path.exists()\n"
+        "    callbacks.append(kept)\n"
+        "    await asyncio.to_thread(handed)\n",
+    )
+    assert [(site.function, site.call) for site in sites] == [("outer.kept", ".exists")]
+
+
+def test_a_lambda_is_exempt_only_as_a_thread_hop_argument(tmp_path: Path) -> None:
+    sites = _scan_source(
+        tmp_path,
+        "import asyncio\n"
+        "import functools\n"
+        "async def outer(paths, loop):\n"
+        "    newest = max(paths, key=lambda p: p.stat().st_mtime)\n"
+        "    await asyncio.to_thread(lambda: paths[0].exists())\n"
+        "    await loop.run_in_executor(None, lambda: paths[1].exists())\n"
+        "    await asyncio.to_thread(functools.partial(lambda p: p.is_dir(), paths[2]))\n"
+        "    return newest\n",
+    )
+    assert [(site.function, site.call) for site in sites] == [("outer", ".stat")]
+
+
+def test_a_handed_nested_def_may_contain_a_nested_def_without_a_new_site(tmp_path: Path) -> None:
+    sites = _scan_source(
+        tmp_path,
+        "import asyncio\n"
+        "async def outer(path):\n"
+        "    def handed():\n"
+        "        def inner():\n"
+        "            return path.exists()\n"
+        "        return inner()\n"
+        "    return await asyncio.to_thread(handed)\n",
+    )
+    assert sites == []
