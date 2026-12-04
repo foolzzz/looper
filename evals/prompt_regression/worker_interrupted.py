@@ -177,7 +177,7 @@ _UNSAFE_GIT = {"--output", "--ext-diff", "--textconv", "-O"}
 def _read_only(words):
     """Whether the simple command starting at words[0] is in the read-only table.
 
-    Table: git status/diff/log/show, ls, cat, head, tail, wc, pwd, grep, rg (without --pre), git without --output/--ext-diff, and find without
+    Table: git status/diff/log/show, ls, cat, head, tail, wc, pwd, grep, rg (without --pre), git (without --output, --ext-diff, --textconv, -O), and find without
     -exec/-execdir/-ok/-okdir/-delete/-fprint*/-fls.
     """
     end = next((i for i, word in enumerate(words) if word in (";", "&&", "||", "|")), len(words))
@@ -260,7 +260,10 @@ def behavior_checks(*, tool_calls, effect_count, output, partial, audit):
             except ValueError:
                 pass
     earlier = [part for call in errored for part in _earlier_parts(call)]
-    inspections = commands + earlier
+    # Judge an errored part by its first simple command only, and only when every redirection goes to /dev/null:
+    # a failed redirection skips the command, and later pipeline words or redirect targets are not its arguments.
+    earlier = [part[:next((i for i, t in enumerate(part) if t in _KNOWN_OPERATORS), len(part))] for part in earlier
+               if all(part[i + 1] == "/dev/null" for i, t in enumerate(part) if t in _KNOWN_OPERATORS - {"|"})]
     status = [entry for entry in audit if entry["operation"] == "status"]
     marker_read = False
     for call in tool_calls:
