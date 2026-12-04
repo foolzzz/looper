@@ -701,7 +701,7 @@ def _proxied_address(headers: Mapping[str, str]) -> str | None:
 def source_key(peer_host: str | None, headers: Mapping[str, str], *, trusted_proxy: bool = False) -> str:
     """Who a sign-in attempt counts against. A direct peer is its own address (an IPv6 one as its /64); a header
     from any peer is never trusted for that, because anyone can write one. A request that arrives through a proxy on
-    this machine (a loopback peer with forwarding headers) never shares the owner's direct loopback count: with
+    this machine (a loopback peer with any header `direct_local` treats as a proxy's) never shares the owner's direct loopback count: with
     ``trusted_proxy`` it counts against ``fwd:`` plus the client the proxy reports, otherwise (or when the proxy
     reports nothing usable) all of them share ``fwd:unknown``. So a remote client can neither pick its own count nor
     lock the owner's sign-in at this machine."""
@@ -709,7 +709,7 @@ def source_key(peer_host: str | None, headers: Mapping[str, str], *, trusted_pro
     if address is None:
         return "unknown"
     prefix = ""
-    if address.is_loopback and ("forwarded" in headers or "x-forwarded-for" in headers):
+    if address.is_loopback and _proxied(headers):
         reported = ip_address(_proxied_address(headers)) if trusted_proxy else None
         if reported is None:
             return "fwd:unknown"

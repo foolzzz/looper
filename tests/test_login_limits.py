@@ -145,6 +145,10 @@ def test_without_a_runtime_root_the_counts_are_in_memory() -> None:
     ("127.0.0.1", {"x-forwarded-for": "198.51.100.1"}, "fwd:unknown"),
     ("127.0.0.1", {"x-forwarded-for": "127.0.0.1"}, "fwd:unknown"),
     ("127.0.0.1", {"forwarded": "for=198.51.100.1"}, "fwd:unknown"),
+    ("127.0.0.1", {"x-real-ip": "198.51.100.1"}, "fwd:unknown"),
+    ("127.0.0.1", {"via": "1.1 proxy"}, "fwd:unknown"),
+    ("127.0.0.1", {"x-forwarded-proto": "https"}, "fwd:unknown"),
+    ("127.0.0.1", {"x-forwarded-host": "example.test"}, "fwd:unknown"),
 ])
 def test_source_key(peer, headers, expected) -> None:
     assert operator_auth.source_key(peer, headers) == expected
@@ -160,6 +164,10 @@ def test_source_key(peer, headers, expected) -> None:
     ("127.0.0.1", {"x-forwarded-for": "127.0.0.1"}, "fwd:127.0.0.1"),               # never the direct loopback count
     ("127.0.0.1", {"x-forwarded-for": "unknown"}, "fwd:unknown"),                   # not an address
     ("127.0.0.1", {"x-forwarded-for": ""}, "fwd:unknown"),
+    ("127.0.0.1", {"x-real-ip": "198.51.100.1"}, "fwd:unknown"),
+    ("127.0.0.1", {"via": "1.1 proxy"}, "fwd:unknown"),
+    ("127.0.0.1", {"x-forwarded-proto": "https"}, "fwd:unknown"),
+    ("127.0.0.1", {"x-forwarded-host": "example.test"}, "fwd:unknown"),
     ("127.0.0.1", {}, "127.0.0.1"),
 ])
 def test_source_key_with_a_trusted_proxy(peer, headers, expected) -> None:
