@@ -1548,8 +1548,24 @@ async def update_role(role: str, data: Any, *,
     agent = _role(role)
     values = layer_update(data, Layer.ROLE, agent)
     await _check_profile(values, [agent])
+    # A save that sets or clears the processor's profile says which provider the subscriptions' next runs go to.
+    before = await _provider_snapshot() if agent is AgentType.PROCESSOR and "profile_id" in values else None
     await agent_setting_layers.put_layer(Layer.ROLE.value, agent.value, None, values, expected_env=expected_env)
-    return await settings_view()
+    return {**await settings_view(), **await _provider_notices(before)}
+
+
+async def _provider_snapshot(project_id: str | None = None) -> Any:
+    from .processor_provider_notice import snapshot
+
+    return await snapshot(project_id=project_id)
+
+
+async def _provider_notices(before: Any, project_id: str | None = None) -> dict[str, Any]:
+    if before is None:
+        return {}
+    from .processor_provider_notice import notices
+
+    return await notices(before, project_id=project_id)
 
 
 async def update_project(project_id: str, data: Any, role: str | None = None, *,
@@ -1574,12 +1590,14 @@ async def update_project(project_id: str, data: Any, role: str | None = None, *,
             await check_plugin_room(values["profile_id"], ProjectExecution.from_row(project).room_on)
         except RegistryError as exc:
             raise SettingsError(str(exc)) from None
+    before = (await _provider_snapshot(project_id)
+              if agent is AgentType.PROCESSOR and "profile_id" in values else None)
     try:
         await agent_setting_layers.put_layer(scope.value, agent.value if agent else None, project_id, values,
                                              expected_env=expected_env)
     except asyncpg.ForeignKeyViolationError:  # deleted meanwhile
         raise SettingsNotFound(f"project {project_id!r} not found") from None
-    return await project_settings_view(project_id)
+    return {**await project_settings_view(project_id), **await _provider_notices(before, project_id)}
 
 
 _MOVED_ROLE_FIELDS = ("harness_prompt", "model", "max_concurrency")

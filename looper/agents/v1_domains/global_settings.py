@@ -55,17 +55,27 @@ SETTING_LIMITS = _object({
     "budget_max_usd": {"type": "number"}, "concurrency_max": _INT,
 }, closed=True)
 LAYER_STATE = _object({"values": LAYER_VALUES, "effective": EFFECTIVE_SETTINGS}, closed=True)
+# What a save of the processor's profile adds when a subscription's next run goes to another provider.
+PROVIDER_NOTICES = {
+    "notices": _array(_object({
+        "kind": {"const": "processor_provider_change"}, "provider_id": _STR, "provider": _STR,
+        "previous_provider": _NULL_STR, "schedule_id": _STR, "schedule_name": _STR, "project_id": _STR,
+        "max_events": _INT, "max_age_minutes": _INT}, closed=True)),
+    "notices_omitted": _INT,
+}
 AGENT_SETTINGS = _object({
     "limits": SETTING_LIMITS,
     "system": _object({**LAYER_STATE["properties"], "boundaries": _object({
         "value": _STR, "source": {"enum": ["builtin", "system"]}}, closed=True)}, closed=True),
     "roles": _object({role: LAYER_STATE for role in GLOBAL_ROLE["enum"]}, closed=True),
-}, closed=True)
+    **PROVIDER_NOTICES,
+}, ["limits", "system", "roles"], closed=True)
 PROJECT_AGENT_SETTINGS = _object({
     "project_id": _STR, "limits": SETTING_LIMITS,
     "project": _object({"values": LAYER_VALUES}, closed=True),
     "roles": _object({role.value: LAYER_STATE for role in agent_settings.PROJECT_ROLES}, closed=True),
-}, closed=True)
+    **PROVIDER_NOTICES,
+}, ["project_id", "limits", "project", "roles"], closed=True)
 ROLE_CONFIG_PATCH = _object({
     "display_name": _STR, "enabled": _BOOL, "system_prompt": _STR, "max_turns": _INT,
     "timeout_seconds": _INT, "extra_args": _NULL_OBJ, "metadata": _NULL_OBJ,
@@ -85,6 +95,7 @@ RESULTS = {"settings.set": _object({
     "manager_session": _object({"selected": {"anyOf": [
         _object({"profile_id": _STR, "name": _STR}, closed=True), {"type": "null"}]}}, closed=True),
     "note": _STR,
+    **PROVIDER_NOTICES,
 }, ["layer", "changes", "effective"], closed=True)}
 
 
