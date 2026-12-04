@@ -345,7 +345,8 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   const [input, setInputState] = useState(() => readDraft(MANAGER_TARGET.id, sessionId));
   const inputRef = useRef(input);
   const [notice, setNotice] = useState("");
-  const pendingNoticeRef = useRef("");
+  // Shown after an archived session fell back to main; the next switch or send clears it.
+  const [fallbackNotice, setFallbackNotice] = useState("");
   const [staged, setStagedState] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
   // The id of the message this page's own reply stream answers.
@@ -681,6 +682,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     if (!operatorThreadId) mainThreadRef.current = sessionId;
   }, [operatorThreadId, sessionId]);
   const selectOperatorSession = (id: string | null) => {
+    setFallbackNotice("");
     if (id === null) {
       setOperatorThreadId(null);
       localStorage.removeItem(OPERATOR_SESSION_KEY);
@@ -709,8 +711,8 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     listManagerSessions().then((list) => {
       const row = list.sessions.filter(isOperatorRow).find((r) => r.session_id === id);
       if (row?.state !== "archived") return;
-      pendingNoticeRef.current = `"${row.name}" was archived, so the main session is open. Restore it from the session switcher to continue there.`;
       selectOperatorSession(null);
+      setFallbackNotice(`"${row.name}" was archived, so the main session is open. Restore it from the session switcher to continue there.`);
     }).catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -990,9 +992,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   useEffect(() => {
     stagedRef.current = readStaged(sessionId);
     setStagedState(stagedRef.current);
-    // Opening a thread clears the notice, except one the switch itself queued (an archived session fell back to main).
-    setNotice(pendingNoticeRef.current);
-    pendingNoticeRef.current = "";
+    setNotice("");
     stopPoll();
     setServerTurn(null);
     // A Manager's turn is followed only on a thread confirmed as its own.
@@ -1072,6 +1072,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     const steerId = randomId();
     const replyId = `${steerId}:reply`;
     setNotice("");
+    setFallbackNotice("");
     setMessages((prev) => [
       ...prev,
       { id: steerId, role: "user", content: text, timestamp: Date.now(), steerState: "merging" },
@@ -1200,6 +1201,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     stopPoll();
     setServerTurn(null);
     setNotice("");
+    setFallbackNotice("");
     setSending(true);
     const changesProfile = text.toLowerCase() === NEW_SESSION_COMMAND || /^\/profile(\s|$)/i.test(text);
     setPhase("");
@@ -1773,7 +1775,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
             void handleSend(text);
           }}
           onStop={() => void handleStop()}
-          notice={notice || undefined}
+          notice={notice || fallbackNotice || undefined}
         />
         )}
       </div>
