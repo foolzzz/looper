@@ -23,7 +23,7 @@ _CATCHUP_WINDOW = _object({
     "chat_id": _STR, "start": {"type": "number"}, "end": {"type": "number"},
     "state": {"type": "string", "enum": ["pending", "dropped"]}, "attempts": _INT,
     "reason": {"enum": [None, *(reason.value for reason in CatchupDropReason)]},
-    "recorded_at": {"type": "number"}, "thread_id": _STR,
+    "recorded_at": {"type": "number"}, "thread_id": _STR, "note": _STR,
 }, ["chat_id", "start", "end", "state", "attempts", "reason"])
 _CHANNELS = _object({"web": _object({"channel": {"const": "web"}, "healthy": _BOOL,
                                    "active_sse_streams": _INT})})

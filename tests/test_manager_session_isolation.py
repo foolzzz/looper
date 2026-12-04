@@ -16,7 +16,7 @@ from looper.agents.profile_registry import builtin_resolved_profile
 from looper.agents.ops.service import ManagerOps, Platform
 from looper.agents.library import AgentLibrary
 from looper.agents.runtimes import CLAUDE_CODE
-from looper.agents.session_routing import SessionKey, SessionKind
+from looper.agents.session_routing import RestrictionReason, SessionKey, SessionKind
 from looper.agents.tiers import manager as manager_module
 from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
 from tests.db_support import DSN, run_db
@@ -92,8 +92,13 @@ def test_unverified_tool_restriction_refuses_routed_turn_without_fallback(monkey
         group = rig.group(GROUP_A, CapturedResident("group"))
         await rig.start()
         try:
-            reply = await rig.reply(await _published(rig, _lark("hello", GROUP_A, OTHER, group=True)))
-            assert "尚不支持" in reply
+            message = await _published(rig, _lark("hello", GROUP_A, OTHER, group=True))
+            reply = await rig.reply(message)
+            # Routing is on, so the refusal names routing and carries that typed cause; the old fixed text is gone.
+            assert "会话路由" in reply and "这个群聊" in reply
+            assert "尚不支持" not in reply and "路由会话" not in reply
+            envelope = rig.replies[message.message_id][-1]
+            assert envelope.payload["details"] == {"reason": RestrictionReason.SESSION_ROUTING.value}
             assert group.starts == rig.main.starts == []
             from tests.test_manager_session_routing_db import _web
 
