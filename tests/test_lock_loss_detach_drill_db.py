@@ -60,6 +60,26 @@ control_plane._fresh_holder_pid = _fresh_holder_pid
 # The pool host's load is not this drill's subject: the delayed resume does not wait for it.
 _wait = overload_recovery.wait_for_recovery
 overload_recovery.wait_for_recovery = lambda **kwargs: _wait(load=lambda: 0.0, **kwargs)
+# Evidence for a failed drill: a ``dump-<pid>`` flag prints every asyncio task's stack to the server's log.
+import io, threading, time
+_loops = []
+_run_forever = asyncio.BaseEventLoop.run_forever
+def _capture(self):
+    _loops.append(self)
+    return _run_forever(self)
+asyncio.BaseEventLoop.run_forever = _capture
+def _dump():
+    for task in asyncio.all_tasks():
+        out = io.StringIO()
+        task.print_stack(limit=12, file=out)
+        print("TASKDUMP", out.getvalue().replace("\\n", " | ")[:3000], flush=True)
+def _dumper():
+    while True:
+        time.sleep(1)
+        if _loops and _flag("dump"):
+            (_root / f"dump-{os.getpid()}").unlink()
+            _loops[-1].call_soon_threadsafe(_dump)
+threading.Thread(target=_dumper, daemon=True).start()
 '''
 
 
@@ -91,10 +111,21 @@ _EVIDENCE = ("kept runs at start", "adopt", "candidate", "resum", "delayed", "de
 def _evidence(root) -> str:
     parts = []
     for log in sorted(root.glob("*.log")):
-        lines = [line[:400] for line in log.read_text(errors="replace").splitlines()
+        text = log.read_text(errors="replace").splitlines()
+        lines = [line[:400] for line in text
                  if any(word in line for word in _EVIDENCE) and "/api/v1/system/status" not in line]
         parts.append(f"--- {log.name} ({len(lines)} matching lines, last 80)\n" + "\n".join(lines[-80:]))
+        dumps = [line[:3000] for line in text if line.startswith("TASKDUMP")]
+        parts.append(f"--- {log.name} task stacks ({len(dumps)})\n" + "\n".join(dumps[-60:]))
+        tail = [line[:300] for line in text if "/api/v1/system/status" not in line]
+        parts.append(f"--- {log.name} last 30 lines\n" + "\n".join(tail[-30:]))
     return "\n".join(parts)
+
+
+def _dump_tasks(server, url):
+    """Have the running server print its asyncio tasks' stacks into its log (see the preamble)."""
+    _flag(server, "dump", _serve_pid(url)).touch()
+    time.sleep(4)
 
 
 def _flag(server, name: str, pid: int):
@@ -151,6 +182,7 @@ def test_lock_loss_drill_an_unconfirmed_exit_hands_the_run_to_the_next_start(mon
             try:
                 status = _adopted(api)
             except AssertionError as exc:
+                _dump_tasks(server, url)
                 keepers = api.post("/api/v1/system/status", {})["result"].get("keepers")
                 raise AssertionError(f"{exc}\nkeepers={keepers}\nstep={_step(url, task)}") from exc
             assert status["ended_at_start"] == {} and status["candidates_at_start"] == 1
