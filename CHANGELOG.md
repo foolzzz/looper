@@ -22,6 +22,34 @@ How the agent system works today is described in
 
 - **Secure by default.** A new installation now gets a random dashboard user name and password on its first start; "looper service install" shows them once ("looper auth show-password" shows them again until you change the password; the stored copy, a 0600 file in the runtime root, is deleted when you do) and sets up loopercli with its own API client token ("loopercli login --local"). Existing installations are not forced: a server on 127.0.0.1 without a password keeps working and says so once. A server that listens on any other address (0.0.0.0, a LAN or public IP) now refuses to start without a password, and "looper service install", "restart" and "upgrade" refuse before they stop the running service. Before upgrading such a server, run "looper auth set-password" (available in your current version); an upgrade started by a version that predates this check does not see it. Without https in front (`public_url = "https://…"`), a server that listens beyond this machine and has a password warns at every start. The login page no longer pre-fills a user name. Telegram and Lark are unchanged.
 
+## [2.15.57] - 2026-12-04
+
+Frozen at `96f53f13c` (the merge of [#2108](https://github.com/foolzzz/looper/pull/2108)): everything merged to main after the v2.15.56 cut `af1762628` except the v2.15.56 release merge ([#2088](https://github.com/foolzzz/looper/pull/2088)): [#2039](https://github.com/foolzzz/looper/pull/2039), [#2045](https://github.com/foolzzz/looper/pull/2045), [#2056](https://github.com/foolzzz/looper/pull/2056), [#2066](https://github.com/foolzzz/looper/pull/2066), [#2069](https://github.com/foolzzz/looper/pull/2069), [#2070](https://github.com/foolzzz/looper/pull/2070), [#2071](https://github.com/foolzzz/looper/pull/2071), [#2074](https://github.com/foolzzz/looper/pull/2074), [#2080](https://github.com/foolzzz/looper/pull/2080), [#2081](https://github.com/foolzzz/looper/pull/2081), [#2083](https://github.com/foolzzz/looper/pull/2083), [#2084](https://github.com/foolzzz/looper/pull/2084), [#2085](https://github.com/foolzzz/looper/pull/2085); the CI and test-tooling pull requests [#2107](https://github.com/foolzzz/looper/pull/2107) and [#2108](https://github.com/foolzzz/looper/pull/2108) and the documentation-only [#2093](https://github.com/foolzzz/looper/pull/2093) and [#2097](https://github.com/foolzzz/looper/pull/2097) have no entry. The release body is [docs/releases/v2.15.57.md](docs/releases/v2.15.57.md). Two database migrations (orders 2320 and 2330) and no dependency change.
+
+### Fixed
+
+- **Codex transport failures open the network pause** ([#2069](https://github.com/foolzzz/looper/pull/2069)): `stream disconnected before completion`, `workspace routing discovery timed out` and `error sending request` classify as a typed connection failure when they arrive in Codex's error envelope (the failed result's `errors[]` or a `codex_error` system event), so a task with the network pause policy on waits for connectivity instead of retrying at once. The same words in tool output or in the model's reply, and the other Codex text rules, still open nothing; with the policy off nothing changes.
+
+- **A slow control-plane lock no longer ends the server while the database still shows it as ours** ([#2084](https://github.com/foolzzz/looper/pull/2084)): the server degrades (spawns, run output and writes held, loss proven by the database still exits at once) and the delayed resume after an unconfirmed exit reads the stored step columns.
+- **Closing a runner is bounded** ([#2080](https://github.com/foolzzz/looper/pull/2080)): in-flight tool calls are waited for at most 30 s (2 s on a service stop); abandoned calls are reported as unknown outcome and never retried.
+
+### Changed
+
+- **The task Manager's sandbox cannot read `~/Library/Application Support/antigravity`** ([#2074](https://github.com/foolzzz/looper/pull/2074)): one more entry in the read-deny list of every installation.
+- **The sdk gateway key-isolation probe works on Linux** ([#2083](https://github.com/foolzzz/looper/pull/2083)): tests only; unreadable process environments in the probe shell's ancestor chain now fail the isolation tests with a named reason.
+- **A typed Manager session kind and full-capability decision** ([#2081](https://github.com/foolzzz/looper/pull/2081)): refactor; `ManagerSession.route` is required and must equal the key's text. No existing session kind decides differently and nothing creates an operator session yet.
+- **CI only: agent test shards can run on a self-hosted runner pool** ([#2056](https://github.com/foolzzz/looper/pull/2056)); no product change.
+- **A ratchet against new synchronous file IO in async code** ([#2071](https://github.com/foolzzz/looper/pull/2071)): tests only; the existing sites are listed and the list can only shrink.
+- **A shared bounded file-IO helper for async code** ([#2066](https://github.com/foolzzz/looper/pull/2066)): new module `looper/agents/file_io.py` with a dedicated 8-thread pool; no call site uses it yet.
+
+- **Completion turns are on by default** ([#2039](https://github.com/foolzzz/looper/pull/2039)): direct chats and the dashboard console get the Manager's read-only completion turn when a task a person started ends, unless `manager.completion_turns` is `off`; scheduled runs keep the code notice unless `dm_only` is stored. Cost: about $0.011 for a short session, up to roughly $0.8 on long cold-cache sessions.
+- **Event-loop blocks from 0.25 s are counted and summarised once a minute** ([#2070](https://github.com/foolzzz/looper/pull/2070)), with ops-file keys `[server] loop_stack_seconds` and `loop_count_seconds`.
+- **Operator sessions, storage and routing** ([#2085](https://github.com/foolzzz/looper/pull/2085)): migrations 2320 and 2330; nothing creates a session yet.
+- **CI only: dependency download caches** ([#2045](https://github.com/foolzzz/looper/pull/2045)).
+### Added
+
+- **Optional `agy` runtime, second part** ([#2074](https://github.com/foolzzz/looper/pull/2074)): with `LOOPER_AGY_RUNTIME` set, the login check (`agy models`), quota windows from `agy usage --json` (with `engine.limit_signals.enabled`), 429 and sign-in failure typing, and a refusal to start in a workspace that carries `.agents/hooks.json` or `.agents/agents`. No Agent Profile can run agy yet; with the switch unset nothing changes.
+
 ## [2.15.56] - 2026-12-03
 
 Frozen at `af1762628` (the merge of [#2054](https://github.com/foolzzz/looper/pull/2054)): everything merged to main after the v2.15.55 scope freeze `6cd3696d1` except [#2075](https://github.com/foolzzz/looper/pull/2075), which shipped in v2.15.55, and the v2.15.55 release merge ([#2082](https://github.com/foolzzz/looper/pull/2082)), three pull requests. The release body is [docs/releases/v2.15.56.md](docs/releases/v2.15.56.md). No database migration and no dependency change.
