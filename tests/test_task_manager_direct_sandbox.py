@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -20,7 +21,7 @@ from looper.agents.ops import ErrorCode, OpError
 from looper.agents.runtimes import ADAPTERS, CLAUDE_CODE, adapter
 from looper.agents.tiers import task_manager as tm
 from looper.agents.v1_domains import task_manager_direct_sandbox as direct_api
-from looper.db import projects, tasks
+from looper.db import chat, projects, tasks
 from tests.db_support import run_db
 from tests.test_task_manager_launch import launch
 from tests.task_manager_support import NativeTaskManager, Sink
@@ -91,6 +92,19 @@ def test_stored_values_load_and_an_unknown_value_never_relaxes(monkeypatch):
     chat_settings._load_task_manager_direct_sandbox("not_required")
     assert chat_settings.task_manager_direct_sandbox() == "not_required"
     chat_settings._load_task_manager_direct_sandbox("garbage")
+    assert chat_settings.task_manager_direct_sandbox() == "required"
+
+
+def test_a_failed_read_at_load_leaves_the_sandbox_required(monkeypatch):
+    from looper.agents.browser import browser_settings
+
+    async def unreadable(keys):
+        raise OSError("settings unreadable")
+
+    monkeypatch.setattr(chat_settings.db_settings, "get_settings", unreadable)
+    monkeypatch.setattr(browser_settings, "note_unreadable", lambda exc: None)
+    with pytest.raises(OSError):
+        asyncio.run(chat_settings.load())
     assert chat_settings.task_manager_direct_sandbox() == "required"
 
 
@@ -199,6 +213,9 @@ def test_required_refuses_a_sandboxless_runtime_at_every_entry(monkeypatch, sand
             await settings.set_task_manager_profile(task_id, codex)
         assert refused.value.code is ErrorCode.TASK_MANAGER_RUNTIME_UNSUPPORTED
         assert refused.value.details["reason"] == REASON and "task_manager_direct_sandbox" in str(refused.value)
+        event = json.loads(await pool.fetchval(
+            "SELECT content FROM chat_messages WHERE session_id = $1 AND role = 'event'", chat.task_thread(task_id)))
+        assert event == {"kind": "model_switch_rejected", "profile_id": codex, "reason": REASON}
         # 4 creating a draft validates the same profile
         with pytest.raises(OpError) as refused:
             await settings.validate_task_manager_profile(codex)
@@ -285,9 +302,12 @@ def test_launch_refuses_and_stops_a_sandboxless_process_once_the_sandbox_is_requ
             # (which stops only a process that never started) does not run, so only the launch check's stop can.
             monkeypatch.setattr(type(resident), "started", property(lambda self: True))
             _set(monkeypatch, "required")
+            counts = Counter()
+            monkeypatch.setattr(tm.task_manager_safety, "refusal_counts", counts)
             sink = Sink()
             result = await pool.submit(task_id, "reply", message_id="message-one", sink=sink)
             assert result.state == "refused" and result.reason.value == REASON
+            assert sum(n for (reason, _, _), n in counts.items() if reason == REASON) == 1, counts
             await sink.done()
             assert "task_manager_direct_sandbox" in sink.finals[0][0]
             stop.assert_any_await(kill=True)
