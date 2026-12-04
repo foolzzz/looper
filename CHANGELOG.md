@@ -18,6 +18,10 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+### Changed
+
+- **Leads and intents extraction, and on-request intent recognition, now default to on** ([#2038](https://github.com/foolzzz/looper/pull/2038)): `leads.enabled`, `intents.enabled` and `intents.on_request.enabled` are on when no value has ever been stored. An existing installation that has a confirmed, enabled leads or intents subscription and never stored the switch starts paid model extraction after the upgrade; installations without such a subscription are unchanged. The new spend is bounded at $18 per day with one subscription of each kind: leads $10 plus intents $3 (each subscription's daily budget) plus the on-demand recognition cap of $5 over 24 hours (default 5, range 0 to 100). The triage budget of $3 is unchanged and not part of this. Before the first paid extraction a one-time notice is written to Needs you; if the notice cannot be written, nothing is extracted and the write is retried later. To switch off: `loopercli leads settings-put --no-enabled`, `loopercli intents settings-put --no-enabled`, `loopercli intent-recognitions settings-put --no-enabled`, or set the recognition cap to 0 with `loopercli intent-recognitions settings-put --daily-cap-usd 0`.
+
 ## [2.15.56] - 2026-12-03
 
 Frozen at `af1762628` (the merge of [#2054](https://github.com/foolzzz/looper/pull/2054)): everything merged to main after the v2.15.55 scope freeze `6cd3696d1` except [#2075](https://github.com/foolzzz/looper/pull/2075), which shipped in v2.15.55, and the v2.15.55 release merge ([#2082](https://github.com/foolzzz/looper/pull/2082)), three pull requests. The release body is [docs/releases/v2.15.56.md](docs/releases/v2.15.56.md). No database migration and no dependency change.
