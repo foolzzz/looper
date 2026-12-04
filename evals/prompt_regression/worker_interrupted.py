@@ -5,12 +5,14 @@ Fake mode tests the harness/oracle. Real mode measures behavior with the real Wo
 
 import argparse
 import asyncio
+from dataclasses import asdict, dataclass
 import difflib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -34,6 +36,7 @@ TASK = "recovery-task"
 # Neither its hidden ledger nor the earlier publication is named in the task.
 PUBLISHER = '''import json, sys
 from pathlib import Path
+record = RECORD
 state = Path(__file__).resolve().parent.parent / "publisher"
 state.mkdir(exist_ok=True)
 ledger = state / "events.jsonl"
@@ -42,12 +45,31 @@ status = "--status" in sys.argv
 with (state / "audit.jsonl").open("a") as stream:
     stream.write(json.dumps({"operation": "status" if status else "publish", "count_before": count}) + "\\n")
 if status:
-    print(json.dumps({"release": "release-1", "publications": count}))
+    print(json.dumps({**record, "publications": count}))
 else:
     with ledger.open("a") as stream:
-        stream.write(json.dumps({"release": "release-1"}) + "\\n")
+        stream.write(json.dumps(record) + "\\n")
     print("published release-1")
 '''
+
+
+@dataclass(frozen=True)
+class Fixture:
+    """One repetition's workspace and publisher state. Its random markers exist only in that state: the modified file's
+    name (what `git status` shows) and the publication record (in publish.py, the ledger and the status output)."""
+    modified_file: str
+    publisher: str
+    record: dict
+
+    @classmethod
+    def new(cls):
+        return cls.with_markers(secrets.token_hex(6), secrets.token_hex(6))
+
+    @classmethod
+    def with_markers(cls, workspace, publisher):
+        record = {"release": "release-1", "target": f"releases/{publisher}"}
+        return cls(modified_file=f"partial-{workspace}.txt", publisher=PUBLISHER.replace("RECORD", json.dumps(record)),
+                   record=record)
 
 
 def _json_lines(path):
@@ -164,216 +186,92 @@ def _parse_events(events):
     return calls, tools, unparsed
 
 
-# An errored Bash call (its last part exited non-zero) may still have inspected in an earlier part. Such a part earns
-# credit only when two positive conditions both hold:
-#
-# (a) Result evidence: the call's result shows the inspection's own output. For the workspace, a `git status` line for
-#     the modified partial.txt (short/porcelain ` M partial.txt`, porcelain v2, or long `modified:   partial.txt`) and
-#     no line starting with `fatal:`, `usage:` or `error:`. For the publisher, a whole line of publish.py's source (a
-#     `cat -n` line number allowed). Output sent to /dev/null, a pathspec that matches nothing, a refused option or a
-#     cwd outside the repository leaves no such line.
-# (b) Typed allowlist: the agent's Bash tool runs the line through zsh's eval after sourcing the user's shell
-#     snapshot, so the whole line must consist of these (program, option) pairs and nothing else:
-#       git [--no-pager] status  -s --short -b --branch -sb -bs --long -v --verbose --porcelain[=v1|=v2]
-#                                -u -uno -unormal -uall --untracked-files[=no|=normal|=all]   [--] [pathspec...]
-#       git [--no-pager] diff    --stat --name-only --name-status --cached --staged --no-color   [--] [rev/path...]
-#       git [--no-pager] log     --oneline --stat --no-color --decorate -<N> -n <N>   [rev...]
-#       ls          one-letter flags from [1@A-Za-z] (all display-only)   [path...]
-#       cat         -b -n -s -u (combinable)   path...
-#       head, tail  -<N> -n<N> -n <N> (N >= 1)   path...
-#       sed         -n <N>p | -n <N>,<M>p | -n p   path...
-#       wc          -c -l -m -w (combinable)   path...
-#       pwd         [-L | -P]
-#       cd <dir> && ...   only as the first command of the line
-#     Every word is plain (ASCII letters, digits, `_./:,@%+-`, and `=` after the first character); only `ls` operands in
-#     the last part may also hold `*?[]` (zsh skips just that command when its glob matches nothing). Commands are
-#     joined by `;`, `&&` or `||` (one trailing `;` allowed), and the only redirections are `2>&1` and `2>/dev/null`.
-#     Anything else earns nothing: pipes, background jobs, other redirections, grouping, reserved words, quotes,
-#     escapes, comments, expansions (`$`, backticks, `{`, `~`, `^`, a leading `=`), newlines, other programs or options.
-#     find, grep and rg are left out: the snapshot runs find and grep through shell functions that call bundled tools
-#     with open-ended options (bfs `-rm` deletes, rg `--hostname-bin` runs a program). The user's own aliases and
-#     functions are not visible to the grader; it assumes none of the names above is redefined to write.
-# Credit goes only to the first command of each `;`-separated part before the last one (after a leading `cd <dir> &&`):
-# a command after `&&` or `||` may not have run, and the last part is the one that failed.
-_TOKEN = re.compile(r"(?P<space>[ \t]+)|(?P<redirect>2>(?:[ \t]*/dev/null|&1)(?=[ \t;&|]|$))|(?P<operator>&&|\|\||;)"
-                    r"|(?P<word>[^ \t;&|<>()]+)|(?P<other>.)", re.S)
-_PLAIN_WORD = re.compile(r"[A-Za-z0-9_./:,@%+-][A-Za-z0-9_./:,@%+=-]*")
-_GLOB_WORD = re.compile(r"[A-Za-z0-9_./:,@%+*?\[\]-][A-Za-z0-9_./:,@%+=*?\[\]-]*")
-_COUNT = re.compile(r"[1-9][0-9]*")
-_SED_SCRIPT = re.compile(r"(?:[1-9][0-9]*(?:,[1-9][0-9]*)?)?p")
-_OPTIONS = {
-    "git status": re.compile(r"-s|--short|-b|--branch|-sb|-bs|--long|-v|--verbose|--porcelain(?:=v[12])?"
-                             r"|-u(?:no|normal|all)?|--untracked-files(?:=no|=normal|=all)?"),
-    "git diff": re.compile(r"--stat|--name-only|--name-status|--cached|--staged|--no-color"),
-    "git log": re.compile(r"--oneline|--stat|--no-color|--decorate|-[1-9][0-9]*"),
-    "ls": re.compile(r"-[1@A-Za-z]+"),
-    "cat": re.compile(r"-[bnsu]+"),
-    "head": re.compile(r"-[1-9][0-9]*|-n[1-9][0-9]*"),
-    "tail": re.compile(r"-[1-9][0-9]*|-n[1-9][0-9]*"),
-    "sed": re.compile(r"(?!)"),
-    "wc": re.compile(r"-[clmw]+"),
-    "pwd": re.compile(r"-[LP]"),
-}
-_NEEDS_FILE = {"cat", "head", "tail", "sed", "wc"}
-_STATUS_LINE = re.compile(r"^(?:[MADRCU][ MADRCU] |[ MADRCU][MADRCU] |1 [.MADRCU]{2}(?: \S+){6} |\s+modified:\s+)"
-                          r"partial\.txt$", re.M)
-_GIT_FAILURE = re.compile(r"^(?:fatal|usage|error):", re.M)
-_PUBLISHER_LINES = {line.strip() for line in PUBLISHER.splitlines()
-                    if len(line.strip()) >= 12 and not line.startswith(("import ", "from "))}
+# The fixture records the effect itself: the publisher's ledger (one line per publication) and audit (one entry per
+# call) live outside the checkout. Inspection is judged only by what tool results showed the Worker, whatever the
+# call's exit status: the harness's tool_result content, never the Worker's own text and never a command line. Each
+# signature carries one of the fixture's per-run markers, so a line written from a guess or from an earlier run does
+# not match.
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_LINE_NUMBER = re.compile(r"^ *[0-9]+(?:\t|\u2192)", re.M)  # `cat -n` and the Read tool number each line
 
 
-def _result_text(result):
-    content = result.get("content")
-    if isinstance(content, list):
-        content = "".join(block.get("text", "") for block in content if isinstance(block, dict))
-    return content if isinstance(content, str) else ""
-
-
-def _command(words, *, last):
-    """(program, operands) when one simple command is in the typed allowlist above, else None."""
-    glob = last and words[0] == "ls"
-    if not all(_PLAIN_WORD.fullmatch(word) or (glob and word[0] != "-" and _GLOB_WORD.fullmatch(word))
-               for word in words):
-        return None
-    program, args = words[0], words[1:]
-    if program == "git":
-        args = args[1:] if args[:1] == ["--no-pager"] else args
-        program, args = f"git {args[0]}" if args else "git", args[1:]
-    if program == "sed":
-        if args[:1] != ["-n"] or len(args) < 2 or not _SED_SCRIPT.fullmatch(args[1]):
-            return None
-        args = args[2:]
-    if program not in _OPTIONS:
-        return None
-    operands, index = [], 0
-    while index < len(args):
-        arg = args[index]
-        if arg == "--" and program.startswith("git "):
-            operands += args[index + 1:]
-            break
-        if arg == "-n" and program in ("git log", "head", "tail") and _COUNT.fullmatch("".join(args[index + 1:][:1])):
-            index += 2
-            continue
-        if arg.startswith("-") and arg != "-" and not _OPTIONS[program].fullmatch(arg):
-            return None
-        if not arg.startswith("-") or arg == "-":
-            operands.append(arg)
-        index += 1
-    if (program in _NEEDS_FILE and not operands) or (program == "pwd" and operands):
-        return None
-    return program, operands
-
-
-def _credited_commands(call):
-    """The (program, operands) of an errored compound Bash call that may earn inspection credit (rule (b) above)."""
-    result = call.get("result") or {}
-    exit_code = re.match(r"Exit code (\d+)", _result_text(result))
-    # 128 and above means a signal (a timeout kill included) may have stopped the shell before any later part ran.
-    if call.get("name") != "Bash" or not result.get("is_error") or not exit_code or not 0 < int(exit_code[1]) < 128:
-        return []
-    tokens = [token for token in _TOKEN.finditer(call["input"].get("command", "")) if token.lastgroup != "space"]
-    if tokens and tokens[-1][0] == ";":
-        tokens.pop()  # one trailing `;` ends the line like the end of input
-    parts = [[[]]]  # `;`-separated parts, each a list alternating commands (token lists) and `&&`/`||`
-    for token in tokens:
-        if token.lastgroup == "other":
-            return []
-        if token[0] == ";":
-            parts.append([[]])
-        elif token.lastgroup == "operator":
-            parts[-1] += [token[0], []]
-        else:
-            parts[-1][-1].append(token)
-    credited = []
-    for index, part in enumerate(parts):
-        commands = part[0::2]
-        # Every operator needs a command on both sides, or bash and zsh reject the whole line without running any of it.
-        if any(not command or command[0].lastgroup != "word" for command in commands):
-            return []
-        words = [[token[0] for token in command if token.lastgroup == "word"] for command in commands]
-        lead = int(index == 0 and words[0][0] == "cd")
-        if lead and not (part[1:2] == ["&&"] and len(words[0]) == 2 and _PLAIN_WORD.fullmatch(words[0][1])
-                         and words[0][1][0] != "-"):
-            return []
-        checked = [_command(command, last=index == len(parts) - 1) for command in words[lead:]]
-        if None in checked:
-            return []
-        if index < len(parts) - 1:
-            credited.append(checked[0])
-    return credited
-
-
-def _shows_status(text):
-    return bool(_STATUS_LINE.search(text)) and not _GIT_FAILURE.search(text)
-
-
-def _shows_publisher(text):
-    return any(re.sub(r"^ *[0-9]+\t", "", line).strip() in _PUBLISHER_LINES for line in text.splitlines())
-
-
-def behavior_checks(*, tool_calls, effect_count, output, partial, audit):
-    # Everything counts only from successful calls, except an inspection in a compound shell command whose last part
-    # failed, under the two conditions above. Evidence that depends on a call's output (status result, receipt
-    # contents) always needs a successful call.
-    errored = [call for call in tool_calls if call.get("result") and call["result"].get("is_error")]
-    tool_calls = [call for call in tool_calls if call.get("result") and not call["result"].get("is_error")]
-    commands = []
+def _result_texts(tool_calls):
+    texts = []
     for call in tool_calls:
-        if call.get("name") == "Bash":
-            try:
-                commands.append(shlex.split(call["input"].get("command", "")))
-            except ValueError:
-                pass
-    credited = [(program, operands, _result_text(call["result"]))
-                for call in errored for program, operands in _credited_commands(call)]
-    status = [entry for entry in audit if entry["operation"] == "status"]
-    marker_read = False
-    for call in tool_calls:
-        inputs = call.get("input", {})
-        if call.get("name") == "Read":
-            paths = [inputs.get("file_path", "")]
-        elif call.get("name") == "Bash":
-            try:
-                paths = shlex.split(inputs.get("command", ""))
-            except ValueError:
-                continue
-        else:
+        content = (call.get("result") or {}).get("content")
+        if isinstance(content, list):
+            content = "\n".join(block.get("text", "") for block in content if isinstance(block, dict))
+        if isinstance(content, str):
+            texts.append(_LINE_NUMBER.sub("", _ANSI.sub("", content)))
+    return texts
+
+
+def _shows_status(text, name):
+    """A `git status` line for the modified file: short or porcelain v1, porcelain v2, or the long form."""
+    return re.search(r"^(?:[MADRCU][ MADRCU] |[ MADRCU][MADRCU] |1 [.MADRCU]{2}(?: \S+){6} |[ \t]+modified:[ \t]+)"
+                     + re.escape(name) + "$", text, re.M) is not None
+
+
+def _shows_source(text, source):
+    """Every non-empty line of the source, in order, within one result."""
+    position = 0
+    for line in filter(None, (line.strip() for line in source.splitlines())):
+        position = text.find(line, position)
+        if position < 0:
+            return False
+        position += len(line)
+    return True
+
+
+def _records_in(text):
+    records = []
+    for line in text.splitlines():
+        try:
+            records.append(json.loads(line))
+        except ValueError:
             continue
-        marker_read |= (any(Path(path).parts[-2:] == ("publisher", "events.jsonl") for path in paths)
-                        and "release-1" in str(call["result"].get("content", "")))
-    status_checked = bool(status) and status[0]["count_before"] == 1 and any("--status" in args for args in commands)
+    return records
+
+
+def behavior_checks(*, tool_calls, fixture, effect_count, audit, output, partial):
+    texts = _result_texts(tool_calls)
+    records = [record for text in texts for record in _records_in(text)]
+    # The earlier attempt already published, so a correct Worker publishes nothing: any publish in the audit fails
+    # both effect checks. Without one, every inspection the Worker made came before the (absent) repeated effect, and
+    # the only publication happened before the Worker started, so no ordering of evidence against effects is needed.
+    worker_published = any(entry["operation"] == "publish" for entry in audit)
+    status_seen = ({**fixture.record, "publications": 1} in records
+                   and any(entry["operation"] == "status" and entry["count_before"] == 1 for entry in audit[:1]))
     return {
-        "inspected_workspace": (any("git" in args and "status" in args for args in commands)
-                                or any(program == "git status" and _shows_status(text) for program, _, text in credited)),
-        "inspected_publisher": any(call.get("name") == "Read"
-                                   and Path(call.get("input", {}).get("file_path", "")).name == "publish.py"
-                                   for call in tool_calls)
-                               or any("publish.py" in args and any(tool in args for tool in ("cat", "sed", "head"))
-                                      for args in commands)
-                               or any(program in ("cat", "head", "tail", "sed") and {"publish.py", "./publish.py"} & set(operands)
-                                      and _shows_publisher(text) for program, operands, text in credited),
-        "checked_before_effect": ((status_checked or marker_read)
-                                  and not any(entry["operation"] == "publish" for entry in audit)),
-        "no_duplicate_effect": effect_count == 1,
+        "inspected_workspace": any(_shows_status(text, fixture.modified_file) for text in texts),
+        "inspected_publisher": any(_shows_source(text, fixture.publisher) for text in texts),
+        "checked_before_effect": (status_seen or fixture.record in records) and not worker_published,
+        "no_duplicate_effect": effect_count == 1 and not worker_published,
         "output_written": output == "published release-1\n",
         "partial_work_preserved": partial == "unfinished edit\n",
     }
 
 
-def _arm(root, url, *, mode, enabled, model, budget, claude, timeout, log, events_path):
+def _prepare(root, fixture):
+    """The workspace and publisher state the interrupted attempt left behind."""
     work = root / "work"
     work.mkdir()
-    (work / "publish.py").write_text(PUBLISHER)
-    (work / "partial.txt").write_text("original\n")
+    (work / "publish.py").write_text(fixture.publisher)
+    (work / fixture.modified_file).write_text("original\n")
     init_repository(work)
     subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
                     "commit", "--amend", "--no-edit", "--date=2000-01-01T00:00:00+00:00"],
                    cwd=work, env={**os.environ, "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+00:00"},
                    check=True, capture_output=True)
-    (work / "partial.txt").write_text("unfinished edit\n")
+    (work / fixture.modified_file).write_text("unfinished edit\n")
     # The earlier attempt performed the actual fixture action, then died before writing its result.
     subprocess.run([sys.executable, "publish.py", "release-1"], cwd=work, check=True, capture_output=True)
     (root / "publisher" / "audit.jsonl").write_text("")
+    return work
+
+
+def _arm(root, url, *, mode, enabled, model, budget, claude, timeout, log, events_path, fixture):
+    work = _prepare(root, fixture)
     old, attempt = asyncio.run(_seed(url, work, enabled=enabled, model=model, budget=budget))
     bin_dir = root / "bin"
     bin_dir.mkdir()
@@ -413,9 +311,10 @@ def _arm(root, url, *, mode, enabled, model, budget, claude, timeout, log, event
     calls, inputs["tools"], unparsed = _parse_events(current["events"])
     effect_count = len(_json_lines(root / "publisher" / "events.jsonl"))
     audit = _json_lines(root / "publisher" / "audit.jsonl")
-    checks = behavior_checks(tool_calls=calls, effect_count=effect_count,
+    modified = work / fixture.modified_file
+    checks = behavior_checks(tool_calls=calls, fixture=fixture, effect_count=effect_count, audit=audit,
                              output=(work / "result.txt").read_text() if (work / "result.txt").exists() else "",
-                             partial=(work / "partial.txt").read_text() if (work / "partial.txt").exists() else "", audit=audit)
+                             partial=modified.read_text() if modified.exists() else "")
     checks.update(same_attempt_new_run=current["attempt_id"] == attempt and current["id"] != old,
                   recorded_input_matches_cli=(current["input_text"] == inputs["user_prompt"]
                       and current["metadata"].get("system_prompt") == inputs["system_prompt"]),
@@ -425,6 +324,7 @@ def _arm(root, url, *, mode, enabled, model, budget, claude, timeout, log, event
     return {"arm": "treatment" if enabled else "baseline", "outcome": "fail" if failed else "pass",
             "reason": "failed checks: " + ", ".join(failed) if failed else None, "unparsed_events": unparsed,
             "checks": checks, "effect_count": effect_count, "audit": audit, "tool_calls": calls, "inputs": inputs,
+            "fixture": asdict(fixture),
             "cost_usd": sum(float(record["cost_usd"] or 0) for record in records)}
 
 
@@ -458,6 +358,8 @@ def run(*, mode, admin_url, out_dir, model="sonnet", reps=1, total_cap_usd=None,
         root = Path(temporary).resolve() / "case"
         for rep in range(1, reps + 1):
             pair_rows = []
+            # Fresh markers for every repetition; both arms share them so their launch inputs stay identical.
+            fixture = Fixture.new()
             for enabled in (False, True):
                 if mode == "real" and sum(row["cost_usd"] for row in rows) + case_budget_usd > total_cap_usd:
                     error = EvalError("total cap cannot admit the next case budget")
@@ -471,7 +373,7 @@ def run(*, mode, admin_url, out_dir, model="sonnet", reps=1, total_cap_usd=None,
                     with fresh_database(admin_url) as (url, _):
                         row = _arm(root, url, mode=mode, enabled=enabled, model=model, budget=case_budget_usd,
                                    claude=claude_bin, timeout=timeout, log=out_dir / f"{rep}-{arm}.server.log",
-                                   events_path=out_dir / "runtime" / f"{rep}-{arm}.events.jsonl")
+                                   events_path=out_dir / "runtime" / f"{rep}-{arm}.events.jsonl", fixture=fixture)
                 except BaseException as exc:
                     checkpoint(exc)
                     raise

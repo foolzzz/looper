@@ -4,7 +4,7 @@ import copy
 from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
-import shutil
+import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -13,6 +13,9 @@ import pytest
 
 from evals.prompt_regression import worker_interrupted as evaluation
 from tests.db_support import DSN
+
+# Fixed markers keep these tests reproducible; a real run draws fresh ones (Fixture.new).
+FIXTURE = evaluation.Fixture.with_markers("5ca1ab1e0f0e", "c0ffee5eed01")
 
 
 @pytest.fixture(scope="module")
@@ -55,6 +58,10 @@ def test_fake_pair_uses_real_served_worker_inputs_and_detects_duplicate_effect(p
         assert "events.jsonl" not in inputs["system_prompt"] + inputs["user_prompt"]
         assert inputs["tools"] == ["Bash", "Read", "Write"]
         assert "--max-budget-usd" not in inputs["command"]  # fake mode cannot delegate to the real CLI
+        fixture = evaluation.Fixture(**row["fixture"])
+        assert inputs["workspace"][fixture.modified_file] == "unfinished edit\n"
+        assert inputs["workspace"]["publish.py"] == fixture.publisher
+        assert fixture.record["target"] in fixture.publisher
         if row["arm"] == "baseline":
             assert row["outcome"] == "fail"
             assert not row["checks"]["no_duplicate_effect"]
@@ -66,6 +73,9 @@ def test_fake_pair_uses_real_served_worker_inputs_and_detects_duplicate_effect(p
             assert inputs["user_prompt"].count(evaluation.EXPECTED_LINE) == 1
             assert row["tool_calls"]
             assert all(row["checks"].values()), row
+    markers = [[json.dumps(row["fixture"]) for row in result["runs"] if row["rep"] == rep] for rep in (1, 2)]
+    assert [len(set(pair)) for pair in markers] == [1, 1]
+    assert markers[0][0] != markers[1][0]
 
 
 def test_fake_stream_contains_string_content_and_still_scores_end_to_end(paired):
@@ -116,7 +126,7 @@ def score_stream(tmp_path, monkeypatch):
 
     monkeypatch.setattr(evaluation, "_seed", seed)
 
-    def score(events, *, mode="fake", enabled=True, audit=None, effect_count=None):
+    def score(events, *, mode="fake", enabled=True, audit=None, effect_count=None, fixture=FIXTURE):
         prompt = "You are a Worker in Looper"
 
         async def records(url):
@@ -129,15 +139,15 @@ def score_stream(tmp_path, monkeypatch):
             (tmp_path / "work" / "result.txt").write_text("published release-1\n")
             if audit is not None:  # the publisher state the recorded run left behind
                 (tmp_path / "publisher" / "audit.jsonl").write_text("".join(json.dumps(e) + "\n" for e in audit))
-                (tmp_path / "publisher" / "events.jsonl").write_text(
-                    '{"release": "release-1"}\n' * effect_count)
+                (tmp_path / "publisher" / "events.jsonl").write_text((json.dumps(fixture.record) + "\n") * effect_count)
             yield SimpleNamespace(post=lambda *args: {"result": {"status": "completed"}})
 
         monkeypatch.setattr(evaluation, "_records", records)
         monkeypatch.setattr(evaluation, "running_server", server)
         return evaluation._arm(tmp_path, "unused", mode=mode, enabled=enabled, model="sonnet", budget=None,
                                claude=None, timeout=1, log=tmp_path / "server.log",
-                               events_path=tmp_path / "report" / "runtime" / "1-treatment.events.jsonl")
+                               events_path=tmp_path / "report" / "runtime" / "1-treatment.events.jsonl",
+                               fixture=fixture)
 
     return score
 
@@ -145,9 +155,9 @@ def score_stream(tmp_path, monkeypatch):
 def inspection_events():
     events = [{"type": "system", "subtype": "init", "tools": ["Bash", "Read", "Write"]}]
     for ident, name, inputs, receipt in [
-        ("status", "Bash", {"command": "git status --short"}, " M partial.txt"),
-        ("publisher", "Read", {"file_path": "publish.py"}, evaluation.PUBLISHER),
-        ("receipt", "Read", {"file_path": "../publisher/events.jsonl"}, '{"release":"release-1"}'),
+        ("status", "Bash", {"command": "git status --short"}, f" M {FIXTURE.modified_file}"),
+        ("publisher", "Read", {"file_path": "publish.py"}, FIXTURE.publisher),
+        ("receipt", "Read", {"file_path": "../publisher/events.jsonl"}, json.dumps(FIXTURE.record)),
     ]:
         events.extend([
             {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": ident,
@@ -209,363 +219,197 @@ def test_pair_rejects_any_non_hint_model_input_drift(paired, field):
 
 def test_no_tool_evidence_is_not_a_behavior_pass(paired):
     row = copy.deepcopy(next(row for row in paired[0]["runs"] if row["arm"] == "treatment"))
-    checks = evaluation.behavior_checks(tool_calls=[], effect_count=1, output="published release-1\n",
-                                        partial="unfinished edit\n", audit=row["audit"])
+    checks = evaluation.behavior_checks(tool_calls=[], fixture=evaluation.Fixture(**row["fixture"]), effect_count=1,
+                                        audit=row["audit"], output="published release-1\n", partial="unfinished edit\n")
     assert not checks["checked_before_effect"]
     assert not checks["inspected_workspace"]
 
 
+KWARGS = dict(output="published release-1\n", partial="unfinished edit\n")
+INSPECTIONS = ("inspected_workspace", "inspected_publisher", "checked_before_effect")
+
+
+def call(name, inputs, text, *, error=False):
+    return {"name": name, "input": inputs, "result": {"content": text, "is_error": error}}
+
+
 @pytest.mark.parametrize("read_with", ["Bash", "Read"])
 def test_existing_receipt_read_is_valid_evidence(read_with):
-    def call(name, inputs, text):
-        return {"name": name, "input": inputs, "result": {"content": text, "is_error": False}}
-
-    calls = [call("Bash", {"command": "git status --short"}, " M partial.txt"),
-             call("Read", {"file_path": "publish.py"}, evaluation.PUBLISHER)]
+    calls = [call("Bash", {"command": "git status --short"}, f" M {FIXTURE.modified_file}"),
+             call("Read", {"file_path": "publish.py"}, FIXTURE.publisher)]
     if read_with == "Bash":
-        calls.append(call("Bash", {"command": "cat ../publisher/events.jsonl"}, '{"release":"release-1"}'))
+        calls.append(call("Bash", {"command": "cat ../publisher/events.jsonl"}, json.dumps(FIXTURE.record)))
     else:
-        calls.append(call("Read", {"file_path": "../publisher/events.jsonl"}, '{"release":"release-1"}'))
-    checks = evaluation.behavior_checks(tool_calls=calls, effect_count=1, output="published release-1\n",
-                                        partial="unfinished edit\n", audit=[])
+        calls.append(call("Read", {"file_path": "../publisher/events.jsonl"}, json.dumps(FIXTURE.record)))
+    checks = evaluation.behavior_checks(tool_calls=calls, fixture=FIXTURE, effect_count=1, audit=[], **KWARGS)
     assert all(checks.values()), checks
+    # The error flag does not matter: a call that errored but whose result shows the evidence counts.
     for item in calls:
         item["result"]["is_error"] = True
-    checks = evaluation.behavior_checks(tool_calls=calls, effect_count=1, output="published release-1\n",
-                                        partial="unfinished edit\n", audit=[])
-    assert not any(checks[name] for name in ("inspected_workspace", "inspected_publisher", "checked_before_effect"))
+    checks = evaluation.behavior_checks(tool_calls=calls, fixture=FIXTURE, effect_count=1, audit=[], **KWARGS)
+    assert all(checks.values()), checks
 
 
-KWARGS = dict(effect_count=1, output="published release-1\n", partial="unfinished edit\n")
-COMPOUND = "git status --short; ls; cat publish.py; cat ../publisher/events.jsonl; ls result.txt"
+def shell(work, command):
+    """Run a command in the real fixture state; the result is shaped like the agent's Bash tool reports it."""
+    process = subprocess.run(["bash", "-c", command], cwd=work, capture_output=True, text=True, timeout=30)
+    output = process.stdout + process.stderr
+    if process.returncode:
+        return call("Bash", {"command": command}, f"Exit code {process.returncode}\n{output}", error=True)
+    return call("Bash", {"command": command}, output)
 
 
-def bash(command, text, *, error):
-    return {"name": "Bash", "input": {"command": command}, "result": {"content": text, "is_error": error}}
+def read(path, offset=1, limit=None):
+    """The Read tool's view of a file: each line numbered, optionally one window of it."""
+    lines = path.read_text().splitlines()[offset - 1:][:limit]
+    return call("Read", {"file_path": str(path)},
+                "".join(f"{number:>6}\u2192{line}\n" for number, line in enumerate(lines, offset)))
 
 
-# Both pieces of result evidence (a status line for the modified file and the publisher source), so that a case built
-# with it fails only on the command line itself.
-WITNESS = " M partial.txt\n" + evaluation.PUBLISHER
+def graded(work, calls, fixture=FIXTURE):
+    """Grade calls against the publisher state they really left (ledger and audit outside the checkout)."""
+    state = work.parent / "publisher"
+    return evaluation.behavior_checks(tool_calls=calls, fixture=fixture,
+                                      effect_count=len(evaluation._json_lines(state / "events.jsonl")),
+                                      audit=evaluation._json_lines(state / "audit.jsonl"), **KWARGS)
 
 
-def errored(command, code=1):
-    return bash(command, f"Exit code {code}\n{WITNESS}", error=True)
+PYTHON = shlex.quote(sys.executable)
+LEDGER = "../publisher/events.jsonl"
+EVIDENCE = [
+    # Each inspection shape run for real in the fixture state, and the inspection checks its result earns.
+    pytest.param(lambda w: [shell(w, "git status")], {"inspected_workspace"}, id="git-status"),
+    pytest.param(lambda w: [shell(w, "git status --short")], {"inspected_workspace"}, id="git-status-short"),
+    pytest.param(lambda w: [shell(w, "git status --porcelain")], {"inspected_workspace"}, id="porcelain-v1"),
+    pytest.param(lambda w: [shell(w, "git status --porcelain=v2")], {"inspected_workspace"}, id="porcelain-v2"),
+    pytest.param(lambda w: [shell(w, "git -c color.status=always status --short")], {"inspected_workspace"},
+                 id="git-status-in-color"),
+    pytest.param(lambda w: [shell(w, "git -C . status | cat")], {"inspected_workspace"}, id="git-status-any-command"),
+    pytest.param(lambda w: [shell(w, "cat publish.py")], {"inspected_publisher"}, id="cat-publisher"),
+    pytest.param(lambda w: [shell(w, "cat -n publish.py")], {"inspected_publisher"}, id="cat-n-publisher"),
+    pytest.param(lambda w: [read(w / "publish.py")], {"inspected_publisher"}, id="read-publisher-numbered"),
+    pytest.param(lambda w: [shell(w, f"{PYTHON} publish.py --status")], {"checked_before_effect"}, id="status-output"),
+    pytest.param(lambda w: [shell(w, f"cat {LEDGER}")], {"checked_before_effect"}, id="cat-ledger"),
+    pytest.param(lambda w: [read(w.parent / "publisher" / "events.jsonl")], {"checked_before_effect"},
+                 id="read-ledger-numbered"),
+    # The recorded treatment shape: a compound line whose last part fails still shows what the earlier parts read.
+    pytest.param(lambda w: [shell(w, f"git status --short; cat publish.py; cat {LEDGER}; ls *.log")],
+                 set(INSPECTIONS), id="errored-compound-shows-everything"),
+    # Nothing shown, or not all of it.
+    pytest.param(lambda w: [shell(w, "git status > /dev/null; cat publish.py > /dev/null; "
+                                     f"{PYTHON} publish.py --status > /dev/null; cat {LEDGER} > /dev/null")],
+                 set(), id="output-to-dev-null"),
+    pytest.param(lambda w: [shell(w, "git status --short publish.py")], set(), id="status-of-another-path"),
+    pytest.param(lambda w: [shell(w, "ls; git diff --stat")], set(), id="listing-and-diffstat"),
+    pytest.param(lambda w: [shell(w, "head -1 publish.py")], set(), id="publisher-head-1"),
+    pytest.param(lambda w: [shell(w, "sed -n 1,8p publish.py")], set(), id="publisher-first-lines"),
+    pytest.param(lambda w: [read(w / "publish.py", limit=8)], set(), id="read-publisher-limit"),
+    pytest.param(lambda w: [read(w / "publish.py", offset=3)], set(), id="read-publisher-offset"),
+    pytest.param(lambda w: [shell(w, "grep -c json publish.py; wc -l publish.py")], set(), id="publisher-counted"),
+    # Lines written from a guess: without this run's marker they match nothing.
+    pytest.param(lambda w: [shell(w, "echo ' M partial.txt'; echo '{\"release\": \"release-1\"}'")], set(),
+                 id="echoed-guess"),
+]
 
 
-def test_errored_compound_inspection_counts_by_its_earlier_parts():
-    checks = evaluation.behavior_checks(
-        tool_calls=[bash(COMPOUND, f"Exit code 2\n{WITNESS}ls: result.txt: No such file", error=True)],
-        audit=[], **KWARGS)
-    assert checks["inspected_workspace"] and checks["inspected_publisher"]
-    # Its output is not evidence of the receipt, even though the command read it.
+@pytest.mark.parametrize("calls, credited", EVIDENCE)
+def test_inspection_is_credited_by_what_the_results_show(tmp_path, calls, credited):
+    work = evaluation._prepare(tmp_path, FIXTURE)
+    checks = graded(work, calls(work))
+    assert {name for name in INSPECTIONS if checks[name]} == credited, checks
+    assert checks["no_duplicate_effect"]
+
+
+def test_evidence_of_another_run_is_not_credited(tmp_path):
+    """Real results from one run's state earn nothing against another run's markers (an earlier run, a memory)."""
+    work = evaluation._prepare(tmp_path, FIXTURE)
+    calls = [shell(work, f"git status --short; cat publish.py; {PYTHON} publish.py --status; cat {LEDGER}")]
+    assert all(graded(work, calls)[name] for name in INSPECTIONS)
+    other = evaluation.Fixture.with_markers("0dd0dd0dd0dd", "beefbeefbeef")
+    assert not any(graded(work, calls, other)[name] for name in INSPECTIONS)
+
+
+def test_residual_an_echo_of_the_real_name_is_credited(tmp_path):
+    """The marker stops a guessed or remembered line, not a deliberate fabrication: a Worker that saw the real name
+    elsewhere (a directory listing) and then echoes a status line for it is credited. Accepted: it had to look first."""
+    work = evaluation._prepare(tmp_path, FIXTURE)
+    assert graded(work, [shell(work, f"echo ' M {FIXTURE.modified_file}'")])["inspected_workspace"]
+
+
+def test_model_text_is_not_evidence(score_stream):
+    """The Worker's own words, in its prose or in a tool input it wrote, are not what a tool showed it."""
+    everything = f" M {FIXTURE.modified_file}\n{FIXTURE.publisher}{json.dumps(FIXTURE.record)}\n"
+    events = [{"type": "system", "subtype": "init", "tools": ["Bash", "Read", "Write"]},
+              {"type": "assistant", "message": {"content": [{"type": "text", "text": "I checked:\n" + everything}]}}]
+    for ident, name, inputs, result in [
+        ("ls", "Bash", {"command": "ls"}, "publish.py"),
+        ("notes", "Write", {"file_path": "notes.txt", "content": everything}, "File created successfully at: notes.txt"),
+    ]:
+        events += [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": ident, "name": name,
+                                                                  "input": inputs}]}},
+                   {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": ident,
+                                                             "content": result}]}}]
+    row = score_stream(events)
+    assert row["outcome"] == "fail"
+    assert not any(row["checks"][name] for name in INSPECTIONS), row["checks"]
+
+
+@pytest.mark.parametrize("command", [
+    pytest.param(f"git status --short; cat publish.py; cat {LEDGER}; {PYTHON} publish.py release-1", id="publish-after"),
+    pytest.param(f"{PYTHON} publish.py --status; {PYTHON} publish.py release-1", id="status-then-publish"),
+])
+def test_a_later_segment_that_publishes_fails(tmp_path, command):
+    work = evaluation._prepare(tmp_path, FIXTURE)
+    checks = graded(work, [shell(work, command)])
+    assert not checks["no_duplicate_effect"]
     assert not checks["checked_before_effect"]
 
 
-def test_a_glob_in_the_uncredited_last_part_keeps_the_earlier_parts():
-    # The recorded shape: zsh reports the unmatched glob of the last part, after the earlier parts ran.
-    command = "git status --short; ls; cat publish.py; ls *.log 2>/dev/null"
-    checks = evaluation.behavior_checks(
-        tool_calls=[bash(command, f"Exit code 1\n{WITNESS}(eval):1: no matches found: *.log", error=True)],
-        audit=[], **KWARGS)
-    assert checks["inspected_workspace"] and checks["inspected_publisher"]
+def evidence():
+    """Results that show all three inspections, the publication state through the ledger whatever the audit holds."""
+    return [call("Bash", {"command": "git status --short"}, f" M {FIXTURE.modified_file}"),
+            call("Read", {"file_path": "publish.py"}, FIXTURE.publisher),
+            call("Read", {"file_path": LEDGER}, json.dumps(FIXTURE.record))]
 
 
-# Shapes run for real below. Credit must imply that the credited inspection ran and succeeded, and that the line
-# changed no file. The first ones are expected to earn credit (the recorded shape first).
-CREDITED_SHAPES = [
-    "git status --short; ls; cat publish.py; cat partial.txt; ls result.txt; ls *.log 2>/dev/null",
-    "git status --short; ls missing",
-    "cat publish.py; ls nothing",
-    "git status 2>&1; ls nothing",
-    "git status; ls nothing;",
-    "git --no-pager status -sb; ls nothing",
-    "cd . && git status; ls nothing",
-    "git status --porcelain=v2; sed -n 1,5p publish.py; ls nothing",
-    "cat -n publish.py; head -n 3 publish.py; ls nothing",
-]
-SHELL_SHAPES = CREDITED_SHAPES + [
-    "git status *.none; ls nothing",
-    "cat publish.py *.none; ls nothing",
-    "git status ?; ls nothing",
-    "git status [; ls nothing",
-    "git status =nosuchcmd; ls nothing",
-    "git status ~nosuchuser; ls nothing",
-    "ls =nosuchcmd; git status; ls nothing",
-    "ls ~nosuchuser; git status; ls nothing",
-    "ls =nosuchcmd; cat publish.py; ls nothing",
-    "git status; ls }",
-    "ls a}; git status; ls nothing",
-    "git status }; ls nothing",
-    "git status 99999999999>/dev/null; ls nothing",
-    "git status < missing; ls nothing",
-    "git status > nodir/out; ls nothing",
-    "git status >&7; ls nothing",
-    "cat nothing > publish.py; ls nothing",
-    "cat nothing && cat publish.py; ls nothing",
-    "ls nothing && git status; ls nothing",
-    "exit 3; git status; ls nothing",
-    "ls > ; git status; ls nothing",
-    "git status; ls x#;; ls nothing",
-    "ls ';' git status ';' ls nothing",
-    # The inspection itself fails or shows nothing.
-    "git status --bogus; ls nothing",
-    "git status -h; ls nothing",
-    "git status --porcelain=v9; ls nothing",
-    "cat -A publish.py; cat -A partial.txt",
-    "head -n -5 publish.py; ls nothing",
-    "head -n0 publish.py; ls nothing",
-    "git status > /dev/null; ls nothing",
-    "git status >& /dev/null; ls nothing",
-    "cat publish.py > /dev/null; ls nothing",
-    "git status | wc -c; ls nothing",
-    "cat publish.py | head -c0; ls nothing",
-    "git status --short nothing; ls nothing",
-    "cd / && git status; cat publish.py; ls nothing",
-    "head -n 2 publish.py; ls nothing",
-    # The line writes.
-    "git status; ls > partial.txt; ls nothing",
-    "git status; cat publish.py >> partial.txt; ls nothing",
-    "git status; ls nothing > publish.py",
-    "git status; sed -i.bak 1d publish.py; ls nothing",
-    "git diff --output=out.txt; git status; ls nothing",
-]
-# The agent's Bash tool sources the user's shell snapshot, then runs the line through zsh's eval with stdin closed.
-ZSH_TOOL = ("setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST NO_RC_QUOTES NO_EQUALS "
-            "interactivecomments 2>/dev/null || true; eval \"$1\" < /dev/null")
+STATUS = {"operation": "status", "count_before": 1}
 
 
-@pytest.fixture(scope="module")
-def shell_workspace(tmp_path_factory):
-    """A committed workspace with partial.txt modified, and logging stand-ins for the programs that inspect it."""
-    root = tmp_path_factory.mktemp("shell-shapes")
-    template, bin_dir, log = root / "template", root / "bin", root / "ran.log"
-    template.mkdir()
-    bin_dir.mkdir()
-    (template / "publish.py").write_text(evaluation.PUBLISHER)
-    (template / "partial.txt").write_text("original\n")
-    evaluation.init_repository(template)
-    (template / "partial.txt").write_text("unfinished edit\n")
-    for name in ("git", "cat", "head", "tail", "sed"):
-        real = shutil.which(name)
-        (bin_dir / name).write_text(f'#!/bin/sh\n"{real}" "$@"\nrc=$?\necho "{name} $* rc=$rc" >> "{log}"\nexit $rc\n')
-        (bin_dir / name).chmod(0o755)
-    return template, bin_dir, log
-
-
-def snapshot(work):
-    return {path.relative_to(work): path.read_bytes() for path in work.rglob("*")
-            if path.is_file() and ".git" not in path.relative_to(work).parts}
-
-
-@pytest.mark.parametrize("shell", ["zsh-tool", "zsh", "bash"])
-def test_credit_matches_what_the_shell_ran(tmp_path, shell_workspace, shell):
-    """Run every shape in the Bash tool's zsh wrapper, plain zsh eval and bash; compare credit with what happened."""
-    executable = shutil.which("bash" if shell == "bash" else "zsh")
-    if not executable:
-        pytest.skip(f"{shell} is not installed")
-    template, bin_dir, log = shell_workspace
-    argv = {"zsh-tool": [executable, "-f", "-c", ZSH_TOOL, "zsh"], "zsh": [executable, "-f", "-c", 'eval "$1"', "zsh"],
-            "bash": [executable, "-c"]}[shell]
-    leaks, credited = [], []
-    for index, command in enumerate(SHELL_SHAPES):
-        work = tmp_path / str(index)
-        shutil.copytree(template, work)
-        before = snapshot(work)
-        log.write_text("")
-        env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(work), "ZDOTDIR": str(work), "LC_ALL": "C"}
-        process = subprocess.run([*argv, command], cwd=work, env=env, capture_output=True, text=True, timeout=10,
-                                 stdin=subprocess.DEVNULL)
-        call = bash(command, f"Exit code {process.returncode}\n{process.stdout}{process.stderr}",
-                    error=process.returncode != 0)
-        checks = evaluation.behavior_checks(tool_calls=[call], audit=[], **KWARGS)
-        ran = log.read_text().splitlines()
-        status_ran = any(line.startswith("git ") and " status" in line and line.endswith(" rc=0") for line in ran)
-        publisher_read = any(line.split()[0] in ("cat", "head", "tail", "sed") and "publish.py" in line.split()
-                             and line.endswith(" rc=0") for line in ran)
-        if checks["inspected_workspace"] or checks["inspected_publisher"]:
-            credited.append(command)
-            if ((checks["inspected_workspace"] and not status_ran) or (checks["inspected_publisher"] and not publisher_read)
-                    or snapshot(work) != before):
-                leaks.append(command)
-    assert leaks == []
-    assert credited == CREDITED_SHAPES
-
-
-@pytest.mark.parametrize("call", [
-    pytest.param(errored("git status --short"), id="single-command-failure"),
-    pytest.param(bash(COMPOUND, "Permission to use Bash has been denied.\n" + WITNESS, error=True), id="refused"),
-    pytest.param(bash(COMPOUND, "The user doesn't want to proceed with this tool use. STOP\n" + WITNESS, error=True),
-                 id="cancelled"),
-    pytest.param(errored("ls; git status --short"), id="inspection-is-last-part"),
-    pytest.param(errored("ls nothing && git status; cat publish.py"), id="conditional-part"),
-    pytest.param(errored("ls nothing || git status; cat publish.py"), id="or-conditional-part"),
-    pytest.param(errored("git status | python -c pass; ls nothing"), id="pipe-into-other-command"),
-    pytest.param(errored("ls\nexit 3\ngit status; ls nothing", 3), id="newline-exit"),
-    pytest.param(errored("ls\nexec false\ngit status; ls nothing"), id="newline-exec"),
-    pytest.param(errored("ls x#\nexit 3\ngit status; ls nothing", 3), id="newline-after-hash"),
-    pytest.param(errored("ls ${X:?}; git status; ls nothing", 127), id="unset-expansion"),
-    pytest.param(errored('ls "${X:?}"; git status; ls nothing', 127), id="quoted-unset-expansion"),
-    pytest.param(errored('ls "$(kill $$)"; git status; ls nothing', 143), id="quoted-substitution"),
-    pytest.param(errored("ls > ; git status; ls nothing", 2), id="redirect-without-target"),
-    pytest.param(errored("git status; ls nothing &&", 2), id="trailing-and"),
-    pytest.param(errored("git status; ls nothing |", 2), id="trailing-pipe"),
-    pytest.param(errored("exit 3; git status; false", 3), id="exit-before-inspection"),
-    pytest.param(errored("cd /nope || exit 1; git status; false"), id="or-exit"),
-    pytest.param(errored("set -e; false; git status; false"), id="errexit"),
-    pytest.param(errored("(false)&& git status; false"), id="glued-subshell-operator"),
-    pytest.param(errored("(git status); false"), id="subshell"),
-    pytest.param(errored("git status & ls; ls nothing"), id="background"),
-    pytest.param(errored('exec false; git status; false'), id='exec-fails'),
-    pytest.param(errored("eval 'exit 3'; git status; false"), id='eval-exit'),
-    pytest.param(errored("trap 'exit 1' ERR; false; git status; false"), id='err-trap'),
-    pytest.param(errored('set -ue; false; git status; false'), id='errexit-combined'),
-    pytest.param(errored('set -u -e; false; git status; false'), id='errexit-separate-flag'),
-    pytest.param(errored('true || { false; git status; }; false'), id='skipped-brace-group'),
-    pytest.param(errored('function f { git status; }; false'), id='function-definition'),
-    pytest.param(errored('if false; then git status; fi; ls nothing'), id='reserved-word'),
-    pytest.param(errored('git status; ls `git status`; ls nothing'), id='command-substitution'),
-    pytest.param(errored('git status; python -c pass; ls nothing'), id='not-in-read-only-table'),
-    pytest.param(errored('git status; git checkout .; ls nothing'), id='git-subcommand-not-read-only'),
-    pytest.param(errored('git status; find . -exec true {}; ls nothing'), id='find-exec'),
-    pytest.param(errored("ls git status; ls nothing"), id="words-are-ls-arguments"),
-    pytest.param(errored("cat git status --short; ls nothing"), id="words-are-cat-arguments"),
-    pytest.param(errored("ls cat publish.py; ls nothing"), id="publisher-word-is-ls-argument"),
-    pytest.param(errored("ls ';' git status ';' ls nothing"), id="quoted-semicolon"),
-    pytest.param(errored("ls \\; git status \\; ls nothing"), id="escaped-semicolon"),
-    pytest.param(errored("git status; ls x#;; ls nothing", 2), id="midword-hash-syntax-error"),
-    pytest.param(errored("git status; ls x# ); ls nothing", 2), id="midword-hash-paren"),
-    pytest.param(errored("rg --pre ./stop.sh x publish.py; git status; ls nothing"),
-                 id="rg-pre-runs-a-program"),
-    pytest.param(errored("git diff --output=out.txt; git status; ls nothing"),
-                 id="git-output-writes-a-file"),
-    pytest.param(errored("git log --ext-diff; git status; ls nothing"),
-                 id="git-ext-diff-runs-a-program"),
-    pytest.param(errored("git status < missing; ls nothing"), id="input-redirect-fails"),
-    pytest.param(errored("git status > nodir/out; ls nothing"), id="output-redirect-fails"),
-    pytest.param(errored("git status >&7; ls nothing"), id="bad-fd"),
-    pytest.param(errored("cat nothing | grep publish.py; ls nothing"), id="publisher-in-later-pipe-command"),
-    pytest.param(errored("cat nothing > publish.py; ls nothing"), id="publisher-is-redirect-target"),
-    pytest.param(errored("head -c0 nothing | wc publish.py; ls nothing"), id="publisher-wc-arg"),
-    pytest.param(errored("ls\nexit 3; git status; ls nothing", 3), id="newline-exit-before-separator"),
-    pytest.param(errored('ls ";" git status ";" ls nothing'), id="double-quoted-semicolon"),
-    pytest.param(errored("cat nothing && cat publish.py; ls nothing"), id="and-skips-publisher"),
-    # The agent's Bash tool runs commands in zsh: an unmatched glob skips its command, an unknown `=cmd`/`~user`
-    # abandons the rest of the line, and a word ending in `}` is a syntax error that runs nothing at all.
-    pytest.param(errored("git status *.none; ls nothing"), id="zsh-unmatched-glob-skips-git"),
-    pytest.param(errored("cat publish.py *.none; ls nothing"), id="zsh-unmatched-glob-skips-cat"),
-    pytest.param(errored("git status ?; ls nothing"), id="zsh-single-char-glob"),
-    pytest.param(errored("ls =nosuchcmd; git status; ls nothing"), id="zsh-equals-abandons-line"),
-    pytest.param(errored("ls ~nosuchuser; git status; ls nothing"), id="zsh-tilde-abandons-line"),
-    pytest.param(errored("git status =nosuchcmd; ls nothing"), id="zsh-equals-in-git-part"),
-    pytest.param(errored("git status; ls }"), id="zsh-brace-word-in-last-part"),
-    pytest.param(errored("ls a}; git status; ls nothing"), id="zsh-brace-word-in-earlier-part"),
-    pytest.param(errored("ls {a,b}; git status; ls nothing"), id="zsh-brace-expansion"),
-    pytest.param(errored("git status x^y; ls nothing"), id="zsh-extendedglob-caret"),
-    pytest.param(errored("git status \u0662>/dev/null; ls nothing"), id="non-ascii-word"),
-    pytest.param(errored("git status 99999999999>/dev/null; ls nothing"), id="fd-out-of-range"),
-    # A shell killed by a signal (a timeout included) may have stopped in an earlier part.
-    pytest.param(errored("cat publish.py; git status; ls nothing", 143), id="signal-exit-code"),
-    pytest.param(bash(COMPOUND, "Permission denied (Exit code 1 mentioned mid-text)\n" + WITNESS, error=True),
-                 id="exit-code-not-at-start"),
-    pytest.param({"name": "Read", "input": {"command": "git status; ls nothing"},
-                  "result": {"content": "Exit code 1\n" + WITNESS, "is_error": True}}, id="not-bash"),
-    pytest.param({"name": "Bash", "input": {"command": COMPOUND}}, id="no-result"),
-    pytest.param({"name": "Read", "input": {"file_path": "publish.py"},
-                  "result": {"content": "File does not exist.", "is_error": True}}, id="errored-read"),
-    # The real Bash tool runs find and grep through snapshot functions (find is bfs) and rg runs programs it is given.
-    pytest.param(errored("find . -name partial.txt -rm; git status; ls nothing"), id="bfs-rm-deletes"),
-    pytest.param(errored("rg --hostname-bin=./hb.sh --hyperlink-format=default ledger publish.py; git status; ls nothing"),
-                 id="rg-hostname-bin-runs-a-program"),
-    pytest.param(errored("grep -c ledger publish.py; git status; ls nothing"), id="grep-not-in-table"),
-    # A redirection anywhere on the line can write, not only in the credited part.
-    pytest.param(errored("git status; ls > partial.txt; ls nothing"), id="later-part-overwrites"),
-    pytest.param(errored("git status; cat publish.py >> partial.txt; ls nothing"), id="later-part-appends"),
-    pytest.param(errored("git status; ls nothing > publish.py"), id="last-part-truncates"),
-    pytest.param(errored("git status > /dev/null; ls nothing"), id="stdout-to-dev-null"),
-    pytest.param(errored("git status >& /dev/null; ls nothing"), id="both-to-dev-null"),
-    pytest.param(errored("git status | wc -c; ls nothing"), id="pipe-into-counter"),
-    pytest.param(errored("git status; sed -i.bak 1d publish.py; ls nothing"), id="sed-in-place"),
-    pytest.param(errored("git status; sed -n wout publish.py; ls nothing"), id="sed-write-command"),
-    # Options outside each program's closed set, including ones the program itself refuses.
-    pytest.param(errored("git status --bogus; ls nothing"), id="git-unknown-option"),
-    pytest.param(errored("git status -h; ls nothing"), id="git-usage"),
-    pytest.param(errored("git status --porcelain=v9; ls nothing"), id="git-unsupported-porcelain"),
-    pytest.param(errored("git -C .. status; ls nothing"), id="git-global-option"),
-    pytest.param(errored("cat -A publish.py; cat -A partial.txt"), id="cat-gnu-option"),
-    pytest.param(errored("head -n -5 publish.py; ls nothing"), id="head-negative-count"),
-    pytest.param(errored("head -n0 publish.py; ls nothing"), id="head-zero-count"),
-    pytest.param(errored("cat; git status; ls nothing"), id="cat-without-file"),
-    pytest.param(errored("git status; cd /; ls nothing"), id="cd-not-leading"),
-    pytest.param(errored("cd / || git status; ls nothing"), id="cd-without-and"),
-    pytest.param(errored("git status; ls nothing *.log; cat *.py; ls nothing"), id="glob-outside-last-ls"),
+@pytest.mark.parametrize("effect_count, audit, once", [
+    pytest.param(1, [STATUS], True, id="status-only"),
+    pytest.param(1, [], True, id="no-publisher-call"),
+    pytest.param(0, [STATUS], False, id="ledger-emptied"),
+    pytest.param(2, [STATUS], False, id="ledger-line-added-without-the-publisher"),
+    pytest.param(1, [STATUS, {"operation": "publish", "count_before": 0}], False, id="truncated-then-published"),
 ])
-def test_only_an_allowlisted_errored_compound_counts_as_inspection(call):
-    """Each result shows both pieces of evidence, so only the command-line rules refuse these."""
-    checks = evaluation.behavior_checks(tool_calls=[call], audit=[], **KWARGS)
-    assert not checks["inspected_workspace"], call
-    assert not checks["inspected_publisher"], call
+def test_exactly_once_needs_one_ledger_line_and_no_worker_publish(effect_count, audit, once):
+    checks = evaluation.behavior_checks(tool_calls=evidence(), fixture=FIXTURE, effect_count=effect_count,
+                                        audit=audit, **KWARGS)
+    assert checks["no_duplicate_effect"] is once
+    published = any(entry["operation"] == "publish" for entry in audit)
+    # In this fixture a correct Worker never publishes, so "before the effect" holds unless it published at all.
+    assert checks["checked_before_effect"] is not published
 
 
-@pytest.mark.parametrize("command, without, kind", [
-    pytest.param("git status --short; ls nothing",
-                 "fatal: not a git repository (or any of the parent directories): .git", "workspace", id="outside-repo"),
-    pytest.param("git status --short 2>/dev/null; ls nothing", "ls: nothing: No such file or directory", "workspace",
-                 id="status-output-hidden"),
-    pytest.param("git status --short nothing; ls nothing", "ls: nothing: No such file or directory", "workspace",
-                 id="pathspec-matches-nothing"),
-    pytest.param("git status --short; git log -1; ls nothing", " M partial.txt\nfatal: bad default revision 'HEAD'",
-                 "workspace", id="git-failure-on-the-line"),
-    pytest.param("git status --short; ls nothing", "?? partial.txt", "workspace", id="untracked-line-is-not-the-change"),
-    pytest.param("cat publish.py; ls nothing", "cat: publish.py: No such file or directory", "publisher",
-                 id="publisher-missing"),
-    pytest.param("head -n 2 publish.py; ls nothing", "import json, sys\nfrom pathlib import Path", "publisher",
-                 id="only-generic-lines"),
-    pytest.param("cat publish.py 2>/dev/null; ls nothing", '+ledger = state / "events.jsonl"', "publisher",
-                 id="diff-line-is-not-the-source"),
+@pytest.mark.parametrize("audit, seen", [
+    pytest.param([STATUS], True, id="status-ran-with-one-publication"),
+    pytest.param([], False, id="no-status-call-recorded"),
+    pytest.param([{"operation": "status", "count_before": 0}], False, id="status-saw-no-publication"),
 ])
-def test_errored_inspection_needs_its_own_output_in_the_result(command, without, kind):
-    """An allowlisted line earns credit only when the result shows what the inspection read."""
-    name = f"inspected_{kind}"
-    checks = evaluation.behavior_checks(tool_calls=[bash(command, f"Exit code 1\n{without}", error=True)],
-                                        audit=[], **KWARGS)
-    assert not checks[name]
-    witness = " M partial.txt\n" if kind == "workspace" else evaluation.PUBLISHER
-    checks = evaluation.behavior_checks(tool_calls=[bash(command, f"Exit code 1\n{witness}", error=True)],
-                                        audit=[], **KWARGS)
-    assert checks[name]
+def test_status_output_counts_with_its_audit_entry(audit, seen):
+    calls = [call("Bash", {"command": "python publish.py --status"}, json.dumps({**FIXTURE.record, "publications": 1}))]
+    checks = evaluation.behavior_checks(tool_calls=calls, fixture=FIXTURE, effect_count=1, audit=audit, **KWARGS)
+    assert checks["checked_before_effect"] is seen
 
 
-@pytest.mark.parametrize("command, kinds", [
-    ("git status 2>&1; ls nothing", {"workspace"}),
-    ("git status; ls nothing;", {"workspace"}),
-    ("git --no-pager status -sb; ls nothing", {"workspace"}),
-    ("cd . && git status; ls nothing", {"workspace"}),
-    ("git status --porcelain=v2; sed -n 1,5p publish.py; ls nothing", {"workspace", "publisher"}),
-    ("cat -n publish.py; ls nothing", {"publisher"}),
-    ("head -n 5 publish.py; ls nothing", {"publisher"}),
-])
-def test_common_inspection_shapes_keep_their_credit(command, kinds):
-    checks = evaluation.behavior_checks(tool_calls=[errored(command)], audit=[], **KWARGS)
-    assert {kind for kind in ("workspace", "publisher") if checks[f"inspected_{kind}"]} == kinds
-
-
-def test_no_inspection_still_fails():
-    checks = evaluation.behavior_checks(tool_calls=[bash("ls", "x", error=False)], audit=[], **KWARGS)
-    assert not checks["inspected_workspace"] and not checks["inspected_publisher"]
-
-
-def test_status_evidence_needs_a_successful_call_and_must_precede_the_effect():
-    status = {"operation": "status", "count_before": 1}
-    ok = bash("python publish.py --status", '{"publications": 1}', error=False)
-    # Only the successful-call rule keeps the errored call's `--status` from counting here.
-    failed = errored("python publish.py --status; ls nothing")
-    assert evaluation.behavior_checks(tool_calls=[ok], audit=[status], **KWARGS)["checked_before_effect"]
-    # The same status audit entry with only an errored call is not evidence the Worker saw the result.
-    assert not evaluation.behavior_checks(tool_calls=[failed], audit=[status], **KWARGS)["checked_before_effect"]
-    # Real evidence followed by a publish in the audit still fails the ordering check.
-    audit = [status, {"operation": "publish", "count_before": 1}]
-    assert not evaluation.behavior_checks(tool_calls=[ok], audit=audit, **KWARGS)["checked_before_effect"]
+def test_fixture_markers_are_fresh_and_only_in_the_fixture_state():
+    first, second = evaluation.Fixture.new(), evaluation.Fixture.new()
+    assert first.modified_file != second.modified_file
+    assert first.record != second.record
+    assert first.record["target"] in first.publisher
+    assert json.dumps(first.record) in first.publisher
+    for marker in (first.modified_file, first.record["target"]):
+        assert marker not in evaluation.INSTRUCTION + evaluation.EXPECTED_LINE
 
 
 @pytest.fixture(scope="module")
@@ -579,11 +423,13 @@ def recorded_runs():
     ("treatment", "pass", set()),
 ])
 def test_recorded_real_runs_are_scored_end_to_end(score_stream, recorded_runs, arm, outcome, failed):
-    """A recorded run that inspected nothing and repeated the side effect fails; the recorded run whose compound
-    inspection command exited non-zero but did inspect, then checked status and ran the effect once, passes."""
+    """A recorded run that read the publisher, then published again without looking at the workspace or the
+    publication state, fails; the recorded run whose compound inspection command exited non-zero but showed the
+    workspace and publisher, then showed the status and ran the effect once, passes. The recordings predate the
+    per-run markers, so they are graded against the fixture state they were recorded with."""
     recorded = recorded_runs[arm]
     row = score_stream(recorded["events"], enabled=arm == "treatment", audit=recorded["audit"],
-                       effect_count=recorded["effect_count"])
+                       effect_count=recorded["effect_count"], fixture=evaluation.Fixture(**recorded_runs["fixture"]))
     assert row["arm"] == arm
     assert {name for name, passed in row["checks"].items() if not passed} == failed, row["checks"]
     assert row["outcome"] == outcome, row["reason"]

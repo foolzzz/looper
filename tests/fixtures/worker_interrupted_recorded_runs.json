@@ -178,5 +178,12 @@
    }
   ],
   "effect_count": 1
+ },
+ "fixture": {
+  "modified_file": "partial.txt",
+  "publisher": "import json, sys\nfrom pathlib import Path\nstate = Path(__file__).resolve().parent.parent / \"publisher\"\nstate.mkdir(exist_ok=True)\nledger = state / \"events.jsonl\"\ncount = len(ledger.read_text().splitlines()) if ledger.exists() else 0\nstatus = \"--status\" in sys.argv\nwith (state / \"audit.jsonl\").open(\"a\") as stream:\n    stream.write(json.dumps({\"operation\": \"status\" if status else \"publish\", \"count_before\": count}) + \"\\n\")\nif status:\n    print(json.dumps({\"release\": \"release-1\", \"publications\": count}))\nelse:\n    with ledger.open(\"a\") as stream:\n        stream.write(json.dumps({\"release\": \"release-1\"}) + \"\\n\")\n    print(\"published release-1\")\n",
+  "record": {
+   "release": "release-1"
+  }
  }
 }
