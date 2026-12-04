@@ -1617,8 +1617,8 @@ def _exposure_gate(ops: OpsConfig) -> None:
                 logger.warning("%s", verdict.message)
         except (operator_auth.OperatorTokenError, OSError) as exc:
             logger.warning("%s (could not record that this was shown: %s)", verdict.message, exc)
-        _exposure_check = self_check.Check("exposure", "Dashboard sign-in", self_check.WARN, verdict.message,
-                                           exposure.SET_PASSWORD_COMMAND)
+        # The notice is the log line above and nothing more: a self-check line would repeat it on every start
+        # (self_check.log_problems logs every WARN) and keep `looper service status` reporting a problem.
 
 
 def _pending_advisory_checks() -> list[list[self_check.Check]]:

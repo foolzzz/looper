@@ -126,11 +126,27 @@ def test_the_exposure_self_check_exists_only_when_there_is_something_to_say(
     monkeypatch.setattr(serve, "_exposure_check", None)
     assert "exposure" not in ids()
     root = _existing_install(tmp_path)
-    ops = ops_config.OpsConfig(runtime_root=root, path=root / ops_config.FILE)
-    monkeypatch.setattr(serve, "_exposure_check", None)
+    ops = ops_config.OpsConfig(runtime_root=root, path=root / ops_config.FILE, host="0.0.0.0")
+    # An exposed bind that has a password still warns on every start, as a self-check line.
+    operator_auth.set_password(root, "admin", "a long private password")
     serve._exposure_gate(ops)
     assert isinstance(serve._exposure_check, self_check.Check) and serve._exposure_check.id == "exposure"
     assert "exposure" in ids()
-    operator_auth.set_password(root, "admin", "a long private password")
+    ops = ops_config.OpsConfig(runtime_root=root, path=root / ops_config.FILE)
     serve._exposure_gate(ops)
     assert serve._exposure_check is None and "exposure" not in ids()
+
+
+def test_the_loopback_notice_is_logged_once_across_starts_and_leaves_no_self_check_line(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """The start that takes the marker logs the notice; no later start logs it, in the log line or through
+    ``self_check.log_problems`` (which logs every WARN check, including its detail)."""
+    root = _existing_install(tmp_path)
+    ops = ops_config.OpsConfig(runtime_root=root, path=root / ops_config.FILE)
+    for _ in range(3):
+        monkeypatch.setattr(serve, "_exposure_check", None)
+        serve._exposure_gate(ops)
+        checks = [check for group in serve._pending_advisory_checks() for check in group if check.id == "exposure"]
+        self_check.log_problems(checks)
+    assert "SELF-CHECK" not in caplog.text
+    assert caplog.text.count(exposure.NOTICE) == 1

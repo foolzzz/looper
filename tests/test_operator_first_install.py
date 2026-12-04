@@ -146,3 +146,21 @@ def test_the_notice_is_taken_once_per_root(root: Path, tmp_path: Path) -> None:
     other = tmp_path / "other"
     other.mkdir(mode=0o700)
     assert operator_auth.take_notice(other) is True
+
+
+def test_a_crash_between_the_two_writes_leaves_a_root_that_still_counts_as_new(
+        root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The clear-text sign-in is written before the hash: a crash must not leave a password nobody was shown."""
+    def crash(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(operator_auth, "_write_password", crash)
+    with pytest.raises(KeyboardInterrupt):
+        operator_auth.bootstrap(root)
+    assert not (root / operator_auth.PASSWORD_FILE).exists() and not (root / operator_auth.TOKEN_FILE).exists()
+    monkeypatch.undo()
+    assert operator_auth.bootstrap(root) is True  # the next start generates a whole new pair and shows it
+    credentials = operator_auth.read_credentials(root)
+    assert credentials is not None
+    record = operator_auth.load_password(root)
+    assert record is not None and record.user == credentials.user

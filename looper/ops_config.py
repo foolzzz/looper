@@ -56,8 +56,10 @@ import os
 import re
 import shlex
 import stat
+import sys
 import tempfile
 import tomllib
+import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -372,6 +374,36 @@ def config_path(flag: str | Path | None, root: Path) -> Path:
 
 def read_file(path: Path, *, required: bool = False) -> dict[str, Any]:
     """The settings ``path`` holds, by ``OpsConfig`` field, checked; {} when there is no file and none is required."""
+    values = _read_file(path, required=required)
+    _refuse_for_older_upgrade_check(path, values)
+    return values
+
+
+def _refuse_for_older_upgrade_check(path: Path, values: dict[str, Any]) -> None:
+    """Make an upgrade driven by v2.15.56/57 refuse, before it stops anything, an exposed install with no password.
+
+    Those releases' ``looper service upgrade`` imports this module in a private ``-I`` child, calls ``read_file`` on
+    the service's ops file from the top level of a ``-c`` script and aborts on ``OpsConfigError``; they know nothing
+    of passwords. Only that script is recognised: its top level defines ``done`` and ``sources``, holds this very
+    path as ``ops_file`` and has no ``runtime_root`` (newer scripts do the exposure check themselves). Every other
+    caller (``looper serve``, ``auth``, ``service status``/``stop``, tests) is unaffected, so the refusal never
+    blocks the fix: ``looper auth set-password`` does not read the ops file this way.
+    """
+    caller = sys._getframe(2).f_globals  # read_file's caller
+    if (caller.get("__name__") != "__main__" or not callable(caller.get("done"))
+            or not isinstance(caller.get("sources"), str) or caller.get("ops_file") != str(path)
+            or "runtime_root" in caller):
+        return
+    from .agents import exposure
+
+    root = path.parent.parent if path.parent.name == "ops" and path.name == "server.toml" else runtime_root()[0]
+    verdict = exposure.preflight(types.SimpleNamespace(host=values.get("host", DEFAULT_HOST),
+                                                       public_url=values.get("public_url", ""), runtime_root=root))
+    if verdict.kind is exposure.Kind.REFUSE:
+        raise OpsConfigError(verdict.message)
+
+
+def _read_file(path: Path, *, required: bool = False) -> dict[str, Any]:
     try:
         found = os.lstat(path)
     except FileNotFoundError:

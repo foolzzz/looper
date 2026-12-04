@@ -303,15 +303,25 @@ class Credentials:
     password: str = field(repr=False)
 
 
-def _generate(fd: int, runtime_root: Path, user: str | None) -> Credentials:
+def _generate(fd: int, runtime_root: Path, user: str | None, *, clear_text_first: bool = False) -> Credentials:
+    """``clear_text_first`` is for a root with no password yet: a crash between the two writes then leaves a
+    clear-text sign-in nobody can use, which the next start replaces, instead of a password nobody was shown."""
     credentials = Credentials(user or f"looper-{secrets.token_hex(4)}", secrets.token_urlsafe(18))
+    if clear_text_first:
+        _check_input(credentials.user, credentials.password)
+        _write_clear_text(fd, runtime_root, credentials)
     _write_password(fd, runtime_root, credentials.user, credentials.password)
+    if not clear_text_first:
+        _write_clear_text(fd, runtime_root, credentials)
+    return credentials
+
+
+def _write_clear_text(fd: int, runtime_root: Path, credentials: Credentials) -> None:
     try:
         _write_private(fd, CREDENTIALS_FILE, (json.dumps({"user": credentials.user,
                                                           "password": credentials.password}) + "\n").encode())
     except OSError as exc:
         raise OperatorTokenError(f"cannot write {runtime_root / CREDENTIALS_FILE}: {exc}") from None
-    return credentials
 
 
 def generate_password(runtime_root: Path, user: str | None = None) -> Credentials:
@@ -350,7 +360,8 @@ def bootstrap(runtime_root: Path) -> bool:
             return False
         generated = not os.path.lexists(runtime_root / PASSWORD_FILE)
         if generated:
-            _generate(fd, runtime_root, None)  # Before the token: a crash leaves a root that is still "new".
+            # Before the token: a crash leaves a root that is still "new".
+            _generate(fd, runtime_root, None, clear_text_first=True)
         ensure_token(runtime_root)
         return generated
 
