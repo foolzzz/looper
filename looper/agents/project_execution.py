@@ -330,7 +330,7 @@ class ProjectExecution:
     acceptance_checks: AcceptanceChecksMode = AcceptanceChecksMode.OFF
     # Operator-only escalation ladder settings (their own v1 operations, not agent-writable execution fields);
     # NULL/empty inherit the defaults and stay absent from every view while the ladder is off.
-    ladder: LadderMode | None = None
+    ladder: LadderMode = LadderMode.OFF
     ladder_strong_profile: str | None = None
     ladder_repeat: int | None = None
     # Operator-only platform sub-agents switch (``projects.subagents``); not an execution field, so never in a view.
