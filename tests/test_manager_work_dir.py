@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from looper.agents.session_routing import SessionKey, SessionKind
 from looper import ops_config as ops
 from looper.agents import manager_work_dir
 from looper.agents.agent_settings import resolve
@@ -232,7 +233,8 @@ def test_set_a_routed_chat_session_keeps_its_own_directory(tmp_path: Path) -> No
     base = tmp_path / "base"
     base.mkdir()
     agent = _agent(tmp_path, work_dir_base=base)
-    session = dataclasses.replace(agent._sessions["main"], key="chat:abc")
+    route = SessionKey(SessionKind.GROUP, "lark", "abc")
+    session = dataclasses.replace(agent._sessions["main"], key=route.text, route=route)
     token = agent._current.set(session)
     try:
         path = agent._session_work_dir()

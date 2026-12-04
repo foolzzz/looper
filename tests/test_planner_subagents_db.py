@@ -308,6 +308,9 @@ def test_planner_api_passes_the_bridge_call_id():
         def authorized(self, header):
             return True
 
+        async def works(self, header):
+            return True
+
         async def call(self, header, name, arguments, *, call_id=None):
             calls.append((name, arguments, call_id))
             return {"status": "ok"}

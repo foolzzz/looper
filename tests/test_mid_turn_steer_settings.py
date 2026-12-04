@@ -79,8 +79,8 @@ def test_failed_persistence_does_not_turn_it_on(monkeypatch, settings):
 def test_chat_settings_view_does_not_gain_the_key(settings):
     async def check():
         await chat_settings.load()
-        assert set(await chat_settings.settings_view()) == {"stop_enabled", "completion_turns", "research_order",
-                                                            "ledger_enabled"}
+        assert set(await chat_settings.settings_view()) == {"stop_enabled", "completion_turns", "completion_turns_is_default",
+                                                            "research_order", "ledger_enabled"}
         with pytest.raises(ValueError, match="unknown setting"):
             await chat_settings.update({"mid_turn_on_demand": True})
     asyncio.run(check())

@@ -1025,8 +1025,8 @@ class ManagerAgent:
         self._current: contextvars.ContextVar[ManagerSession | None] = contextvars.ContextVar(
             f"manager_session:{self.agent_id}", default=None)
         self._sessions: dict[str, ManagerSession] = {MAIN_SESSION: ManagerSession(
-            key=MAIN_SESSION, claude=CLAUDE_CODE.resident_session(self.agent_id), claude_runtime=CLAUDE_CODE,
-            last_activity=clock())}
+            key=MAIN_SESSION, route=session_routing.MAIN_KEY, claude=CLAUDE_CODE.resident_session(self.agent_id),
+            claude_runtime=CLAUDE_CODE, last_activity=clock())}
         self._clock = clock
         self._idle_started_at = clock()
         self._mid_turn = MidTurnInputs(self)
@@ -1101,7 +1101,8 @@ class ManagerAgent:
 
     def _session_work_dir(self) -> Path:
         session = self._session_now()
-        if session.key == MAIN_SESSION or (session.scope is not None and session.scope.mode is LaunchMode.FULL):
+        if session_routing.full_capability(session.route) or (
+                session.scope is not None and session.scope.mode is LaunchMode.FULL):
             return self._main_work_dir()
         path = self._session_root() / "work"
         path.mkdir(mode=0o700, exist_ok=True)
@@ -1110,7 +1111,8 @@ class ManagerAgent:
     def _session_environment(self, launch: Launch) -> dict[str, str]:
         env = launch.environment()
         session = self._session_now()
-        if session.key == MAIN_SESSION or (session.scope is not None and session.scope.mode is LaunchMode.FULL):
+        if session_routing.full_capability(session.route) or (
+                session.scope is not None and session.scope.mode is LaunchMode.FULL):
             return env
         root = self._session_root()
         original_home = Path(env.get("HOME", str(Path.home())))
@@ -1192,7 +1194,7 @@ class ManagerAgent:
 
             chat_scope_metrics.session_opened(self.agent_id, "first")
         if saved:
-            if (policy := session_visibility.for_session(session.key, manager_id=self.agent_id)) is not None and (
+            if (policy := session_visibility.for_session(session.route, manager_id=self.agent_id)) is not None and (
                     saved.get("context_policy_version", 0) != policy.version):
                 session.session_id = None
                 session.pending_handoff = session.pending_switch = None
@@ -1216,7 +1218,7 @@ class ManagerAgent:
         if session.key != MAIN_SESSION:
             route = session.route
             scope = session.scope
-            policy = session_visibility.for_session(session.key, manager_id=self.agent_id)
+            policy = session_visibility.for_session(session.route, manager_id=self.agent_id)
             if scope is not None and scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
                 policy = session_visibility.inputs_for(scope)  # the operator group session's input allowlist
             await db_manager_sessions.save({
@@ -1971,7 +1973,7 @@ class ManagerAgent:
         comes back as an ``action``), stored, the tools probed, then the Manager's role, session, agent settings,
         library, prompt and the message Claude is sent. With ``ask`` (the resume retry, or a caller without a chat
         message) only the second half runs."""
-        restricted = session_visibility.for_session(self._session_now().key, manager_id=self.agent_id) is not None
+        restricted = session_visibility.for_session(self._session_now().route, manager_id=self.agent_id) is not None
         activity = list(ask.activity) if ask is not None else []
         activity_cursor = None
         if restricted and ask is not None and ask.turn is not None and (
@@ -1988,7 +1990,7 @@ class ManagerAgent:
                 self._acting(token)
                 return Prepared(action=lambda: self._send_reply(envelope, chat_commands.help_text()))
             gate = NOT_A_REPLY
-            if session_visibility.for_session(self._session_now().key, manager_id=self.agent_id) is not None:
+            if session_visibility.for_session(self._session_now().route, manager_id=self.agent_id) is not None:
                 if (command := parse_profile_command(text)) is not None:
                     await token.keep("persist_user_message", self._persist_user(envelope, text), 10)
                     self._acting(token)
@@ -1997,7 +1999,7 @@ class ManagerAgent:
                     self._acting(token)
                     return Prepared(action=lambda: self._send_reply(
                         envelope, "此会话无法读取任务或待办，请操作员在自己的会话中查看。"))
-            if session_visibility.for_session(self._session_now().key, manager_id=self.agent_id) is None:
+            if session_visibility.for_session(self._session_now().route, manager_id=self.agent_id) is None:
                 # /todo while the "needs you" summary is on: answered by code, never by the model (off: a message).
                 if attention.is_command(text) and await token.step("attention_enabled", attention.enabled()):
                     await token.keep("persist_user_message", self._persist_user(envelope, text), 10)
@@ -2138,7 +2140,7 @@ class ManagerAgent:
             raise ProfileUnavailable(agent_settings.profile_error, agent_settings.profile_source)
         scope = self._session_now().scope
         restricted = (scope.mode is LaunchMode.PLATFORM_TOOLS if scope is not None
-                      else self.agent_id == DEFAULT_MANAGER_ID and self._session_now().key != MAIN_SESSION)
+                      else self.agent_id == DEFAULT_MANAGER_ID and not session_routing.full_capability(self._session_now().route))
         if not restricted:
             await token.step("templates", self._read_templates())
         library = EMPTY_LIBRARY if restricted else await token.step("library", load_installed(
@@ -2171,7 +2173,7 @@ class ManagerAgent:
                                                                    launch.library, session_key=self._session_now().key))
         launch = await token.step("llmrec_attach", llmrec.attach(
             launch, agent_id=self.agent_id, task_id=None, reuse=True, cwd=self._session_work_dir()))
-        if manager_shell_sandbox.applies(self.agent_id, main_session=self._session_now().key == MAIN_SESSION):
+        if manager_shell_sandbox.applies(self.agent_id, key=self._session_now().route):
             if problem := manager_shell_sandbox.unsupported(launch):
                 refusal = manager_shell_sandbox.SandboxRefused(
                     manager_shell_sandbox.RefusalReason.RUNTIME_UNSUPPORTED, problem)
@@ -2829,7 +2831,11 @@ class ManagerAgent:
             await self._bus.publish(completion_events.wake(self.agent_address, target))
             return
         if rows:
-            if routed or lanes_settings.enabled() or admission.enabled():
+            named = await self._router.operator_completion(rows[0], batch)  # None unless an operator thread's task
+            if named is not None:
+                self._router.dispatch_completion(envelope, rows, batch, operator, key=named.key,
+                                                 fallback=named.fallback)
+            elif routed or lanes_settings.enabled() or admission.enabled():
                 self._router.dispatch_completion(envelope, rows, batch, operator, key=key)
             else:
                 await self._tell_completion(rows, batch)
@@ -2848,8 +2854,8 @@ class ManagerAgent:
             logger.exception("%s: cannot reconcile scope configuration; the next message will retry", self._log)
 
     @manager_budget.after_reply
-    async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID) -> None:
-        await background_turn._tell_completion(self, rows, batch)
+    async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID, *, note: str | None = None) -> None:
+        await background_turn._tell_completion(self, rows, batch, note=note)
 
     async def _end_late_completion(self, run: asyncio.Task[str], batch: uuid.UUID, state: dict[str, Any]) -> None:
         await background_turn.end_late(self, run, batch, state, origin=TurnOrigin.COMPLETION,
@@ -2935,7 +2941,7 @@ class ManagerAgent:
 
     def _composed_prompt(self, agent_settings: AgentSettings) -> SystemPrompt:
         """The Manager's harness, its role prompt, then how to use Looper's tools (no project, no task)."""
-        policy = session_visibility.for_session(self._session_now().key, manager_id=self.agent_id)
+        policy = session_visibility.for_session(self._session_now().route, manager_id=self.agent_id)
         if policy is session_visibility.CLIENT_ALLOWLIST:
             # An API client's session: its own contract and nothing of the operator's layers (harness, profile
             # prompt, role prompt) or of the optional contracts (leads, vault, memory, recognition, research order,
@@ -3001,7 +3007,7 @@ class ManagerAgent:
             contract_name += "+TURN_CONTEXT_CONTRACT"
             contract += "\n" + TURN_CONTEXT_CONTRACT
         if self._config.source_dir is not None and (
-                self._session_now().key == MAIN_SESSION
+                session_routing.full_capability(self._session_now().route)
                 or (scope is not None and scope.mode is LaunchMode.FULL)):
             contract_name += "+SOURCE_LOCATION"
             contract += "\n" + manager_work_dir.source_note(self._config.source_dir)
@@ -3819,8 +3825,9 @@ class ManagerAgent:
         switch, handoff = self._pending_switch, self._pending_handoff
         # A group's or another sender's chat: only its own (``group_session``). An API client's session keeps main's
         # brief, over the client's own chats only (``_recent_conversations``).
-        if session.key != MAIN_SESSION and session.route.kind is not session_routing.SessionKind.CLIENT:
-            policy = session_visibility.for_session(session.key, manager_id=self.agent_id)
+        if session.key != MAIN_SESSION and session.route.kind not in (session_routing.SessionKind.CLIENT,
+                                                                      session_routing.SessionKind.OPERATOR):
+            policy = session_visibility.for_session(session.route, manager_id=self.agent_id)
             if session.scope is not None and session.scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
                 policy = session_visibility.inputs_for(session.scope)
             if policy is not None and SessionInput.CHAT_OPENING not in policy.inputs:
@@ -3853,6 +3860,9 @@ class ManagerAgent:
         active chats first, each its last messages oldest first, without the message this turn answers; at most
         ``CONVERSATION_MAX_CHARS``. Nothing when none is stored or they cannot be read."""
         # An API client's session reads its own client's chats and no other; main's brief leaves the clients' chats out.
+        # An operator's named session starts empty: it never reads the other dashboard threads.
+        if self._session_now().route.kind is session_routing.SessionKind.OPERATOR:
+            return []
         client = {"client_id": _message_client(envelope)[0]} \
             if self._session_now().route.kind is session_routing.SessionKind.CLIENT else {}
         try:
@@ -4017,7 +4027,7 @@ class ManagerAgent:
         """The resident process's command (``RuntimeAdapter.resident_command``), resuming the saved session."""
         session = self._session_now()
         runtime = launch.runtime
-        if session.key == MAIN_SESSION:
+        if session_routing.full_capability(session.route):
             command = runtime.resident_command(launch.executable(self._config.claude_bin), cwd=self._main_work_dir(),
                                                prompt_file=prompt_file, launch=launch)
         else:
@@ -4040,7 +4050,7 @@ class ManagerAgent:
                                   persona_scope: manager_persona_context.Scope | None = None,
                                   activity: Sequence[str] = ()) -> str:
         scope = self._session_now().scope
-        policy = session_visibility.for_session(self._session_now().key, manager_id=self.agent_id)
+        policy = session_visibility.for_session(self._session_now().route, manager_id=self.agent_id)
         if scope is not None and scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
             policy = session_visibility.inputs_for(scope)
         def allowed(item: SessionInput) -> bool:
@@ -4092,7 +4102,7 @@ class ManagerAgent:
                         persona_scope: manager_persona_context.Scope | None = None) -> list[str]:
         """What every user turn starts with: persona, operator profile, projects, task templates, workflows, ready tasks, open gates
         and active goals, each section ending with a blank line."""
-        if (policy := session_visibility.for_session(self._session_now().key, manager_id=self.agent_id)) is not None:
+        if (policy := session_visibility.for_session(self._session_now().route, manager_id=self.agent_id)) is not None:
             parts = (manager_persona_context.section(self.agent_id, manager_persona_context.Scope.NAME)
                      if SessionInput.PERSONA_NAME in policy.inputs else [])
             if policy is session_visibility.CLIENT_ALLOWLIST:
