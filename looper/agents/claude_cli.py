@@ -22,7 +22,7 @@ from uuid import uuid4
 
 from . import failures, live_runs, output_gate, proc_tree
 from .live_runs import LiveRun
-from .run_usage import CostStatus, Price, Usage, compaction, reported_totals, request_context, request_tokens, run_usage
+from .run_usage import CostStatus, Price, Usage, compaction, reported_totals, request_context, request_tokens, run_usage, turn_tokens
 from .system_prompt_mode import SystemPromptMode
 
 if TYPE_CHECKING:
@@ -37,6 +37,11 @@ if TYPE_CHECKING:
     from .system_prompt import SystemPrompt
 
 logger = logging.getLogger(__name__)
+
+# A resumed session's totals fell and the turn's own output is this small a part of the reported total: see
+# ``ResidentClaude._reset_usage``.
+_RESET_OUTPUT_FACTOR = 4
+_RESET_OUTPUT_MARGIN = 2000
 
 
 # --- What an agent's Claude Code loads ---
@@ -1648,8 +1653,43 @@ class ResidentClaude:
         """A turn's own cost and tokens: its result's running totals less the previous ones."""
         own = run_usage(result_event, before=self._totals, price=self._price)
         if result_event is not None:
-            self._totals = self._totals.updated(reported_totals(result_event, self._price))
+            reported = reported_totals(result_event, self._price)
+            if (reset := self._reset_usage(result_event, reported)) is not None:
+                own = reset
+            self._totals = self._totals.updated(reported)
         return own
+
+    def _reset_usage(self, result_event: dict[str, Any], reported: Usage) -> Usage | None:
+        """The turn's own usage when a resumed session reported totals below the previous ones, else None.
+
+        ``Usage.since`` reads a lower total as "counted from zero again", which holds for a fresh session but not for
+        a resume that brought back only part of the history: the whole total would be billed to this turn. A reset
+        is: some reported total field below its previous value, and the reported output more than
+        ``_RESET_OUTPUT_FACTOR`` times the turn's own ``result.usage`` output and ``_RESET_OUTPUT_MARGIN`` above it
+        (a fresh session's first turn reports about its own output). Then the turn is its own main-loop tokens priced
+        as the single model of ``modelUsage``; sub-agent and compaction spend inside the turn is therefore
+        under-counted, and ``cost_reset`` on the result keeps the reported numbers. With several models, no price or
+        no own usage, nothing is changed.
+        """
+        before = self._totals
+        models = result_event.get("modelUsage")
+        own = turn_tokens(result_event)
+        if (self._price is None or not isinstance(models, dict) or len(models) != 1 or own.output_tokens is None
+                or reported.output_tokens is None or not before.output_tokens):
+            return None
+        fell = any(now is not None and prev and now < prev for prev, now in (
+            (getattr(before, name), getattr(reported, name)) for name in
+            ("cost_usd", "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")))
+        if not (fell and reported.output_tokens > _RESET_OUTPUT_FACTOR * own.output_tokens
+                and reported.output_tokens - own.output_tokens > _RESET_OUTPUT_MARGIN):
+            return None
+        cost = self._price(str(next(iter(models))), own)
+        if cost is None:
+            return None
+        result_event["cost_reset"] = {"reported_total": reported.cost_usd, "previous_total": before.cost_usd}
+        logger.warning("%s: the session's reported totals fell (cost %s -> %s); recording the turn's own usage",
+                       self.label, before.cost_usd, reported.cost_usd)
+        return replace(own, cost_usd=cost)
 
     def _on_stop(self) -> None:
         """The running turn's cancel was requested: interrupt it (once). The turn is ``run_turn``'s until it returns,
@@ -2466,6 +2506,8 @@ class ClaudeRunRecorder:
         if denials := self._runtime().permission_denials(result_event):
             notes["permission_denials"] = denials
         notes.update(self._runtime().result_notes(result_event))
+        if isinstance(reset := result.get("cost_reset"), dict):
+            notes["cost_reset"] = reset  # set by ResidentClaude.turn_usage: the turn's usage is not the reported total
         await self._close(
             status or (RecordStatus.COMPLETED if succeeded else RecordStatus.FAILED),
             output_text=output_text, session_id=result.get("session_id"), usage=usage,
