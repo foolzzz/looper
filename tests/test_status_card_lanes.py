@@ -15,7 +15,9 @@ NOW = datetime(2026, 11, 23, tzinfo=timezone.utc)
 
 
 def _agent() -> SimpleNamespace:
-    sessions = {key: ManagerSession(key=key, claude=SimpleNamespace(), claude_runtime=SimpleNamespace(),
+    routes = {MAIN_SESSION: session_routing.MAIN_KEY,
+              "dm:bot:chat": session_routing.SessionKey(session_routing.SessionKind.DM, "bot", "chat")}
+    sessions = {key: ManagerSession(key=key, route=routes[key], claude=SimpleNamespace(), claude_runtime=SimpleNamespace(),
                                     last_activity=0) for key in (MAIN_SESSION, "dm:bot:chat")}
     counts = {MAIN_SESSION: (2, 1), "dm:bot:chat": (0, 4)}
 

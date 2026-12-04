@@ -13,7 +13,7 @@ from enum import Enum
 from . import operator_identity, persona
 from .managers_api import DEFAULT_MANAGER_ID
 from .message import BOT_CHANNEL_TYPES, MessageEnvelope
-from .session_routing import SessionKey, SessionKind
+from .session_routing import SessionKey, full_capability
 
 logger = logging.getLogger(__name__)
 HEADING = "Persona (set by the operator: your name and tone; Looper's rules still apply):"
@@ -59,7 +59,7 @@ async def scope(manager_id: str, route: SessionKey, envelope: MessageEnvelope | 
     had_persona = bool(shown and shown[0] == HEADING)
     if manager_id != DEFAULT_MANAGER_ID or not (value.name or value.tone or value.notes or had_persona or private):
         return Scope.FULL  # off: no identity read or change to the stable block
-    if route.kind is not SessionKind.MAIN:
+    if not full_capability(route):
         return Scope.NAME
     if envelope is None:
         return Scope.FULL

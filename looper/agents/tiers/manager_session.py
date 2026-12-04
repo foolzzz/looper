@@ -16,7 +16,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from ..run_usage import Usage
-from ..session_routing import MAIN_KEY, SessionKey
+from ..session_routing import SessionKey
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -79,7 +79,9 @@ class ManagerSession:
     and the turn holding it, and what the next turn is told."""
 
     key: str
-    route: SessionKey = MAIN_KEY  # the conversation it holds (``session_routing.session_key_for``); key is its text
+    # The conversation it holds (``session_routing.session_key_for``); ``key`` is its text. No default: a session
+    # built without one must not become the main session's capability.
+    route: SessionKey
     scope: SessionScope | None = None
     retired: Retirement | None = None
     activity_cursor: int | None = None
@@ -132,6 +134,10 @@ class ManagerSession:
     last_activity: float
     turn_ended_at: float | None = None  # this session's own worker/loop end, for main's idle-check clock
     budget: BudgetTurn | None = None  # enabled turn only; retained through reply and session maintenance
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.route, SessionKey) or self.route.text != self.key:
+            raise ValueError("a Manager session's key is the text of its route")
 
     def __setattr__(self, name: str, value: Any) -> None:
         # The one primitive every reset path goes through: a saved session cleared or replaced by another.
