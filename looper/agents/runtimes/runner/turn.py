@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal, TypedDict, get_args
 
+from ... import output_gate
 from ...run_usage import Price, Usage
 from .. import pricing
 from ..api.loop import ToolCall, ToolOutcome, TurnTools
@@ -168,6 +169,10 @@ class RunnerTurn:
 
     async def authorize(self, params: Mapping[str, Any]) -> dict[str, Any]:
         self._trace(params)
+        # No new model request while run output is not being stored (output_gate): the channel's consumer is held
+        # at its write, so this bounds what queues up in memory to the rest of the request under way. Waited for
+        # outside the lock, which request_end (the bridge's update worker) also takes.
+        await output_gate.wait_open()
         async with self._lock:
             if not self._active:
                 return self._reply(allow=False, reason="stopped")
