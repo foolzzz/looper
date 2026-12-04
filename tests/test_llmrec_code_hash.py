@@ -66,16 +66,24 @@ def loop_tick_attempts(env=None):
     against the 0.25 s bound) can fail a run that passes alone and on hosted runners. A code read that really blocks
     the loop stalls it for the whole 0.5 s read in every attempt, so a retry cannot hide that regression.
     """
-    raw = (os.environ if env is None else env).get('LOOPER_TEST_LOOP_TICK_ATTEMPTS', '')
-    try:
-        return min(max(int(raw), 1), 3)
-    except ValueError:
+    raw = (os.environ if env is None else env).get('LOOPER_TEST_LOOP_TICK_ATTEMPTS')
+    if raw is None:
         return 1
+    # Strict: a set but invalid or out-of-range value is a CI configuration error, never a silent default.
+    if not raw.isdigit() or not 1 <= int(raw) <= 3:
+        raise ValueError(f'LOOPER_TEST_LOOP_TICK_ATTEMPTS must be 1, 2 or 3, got {raw!r}')
+    return int(raw)
 
 
-@pytest.mark.parametrize('raw, expected', [(None, 1), ('', 1), ('x', 1), ('0', 1), ('-2', 1), ('2', 2), ('9', 3)])
+@pytest.mark.parametrize('raw, expected', [(None, 1), ('1', 1), ('2', 2), ('3', 3)])
 def test_loop_tick_attempts_parsing(raw, expected):
     assert loop_tick_attempts({} if raw is None else {'LOOPER_TEST_LOOP_TICK_ATTEMPTS': raw}) == expected
+
+
+@pytest.mark.parametrize('raw', ['', 'x', '0', '-2', '4', '9', ' 2', '2.0'])
+def test_loop_tick_attempts_refuses_invalid_values(raw):
+    with pytest.raises(ValueError, match='LOOPER_TEST_LOOP_TICK_ATTEMPTS'):
+        loop_tick_attempts({'LOOPER_TEST_LOOP_TICK_ATTEMPTS': raw})
 
 
 def test_slow_code_reads_leave_loop_ticking_during_startup_and_health(tmp_path, monkeypatch, healthy_proxy):
