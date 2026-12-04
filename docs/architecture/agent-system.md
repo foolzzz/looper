@@ -11376,6 +11376,28 @@ separate tokens and is not exported to API clients. No unversioned operator rout
   only for the same client and the same session, within 10 minutes. This is the client confirming its own request, not an operator approval: the client that sends the request also sends the confirmation, and Looper does not check that a person saw it (the Manager's chat is different: there only the operator confirms). Pending confirmations live in memory and are lost
   when the server restarts. Operators execute high operations in one request; the dashboard keeps its existing
   confirmation dialogs and never silently confirms a client confirmation.
+- **API client: requests only the operator confirms.** An operation can declare that a client's call waits for the
+  operator (`Operation.client_confirm`, or `ops.TOOL_CLIENT_CONFIRM` by tool name; `OPERATOR(*fields)` limits it to
+  calls that carry one of the fields at any depth, `x-looper-client-confirm` in the OpenAPI document). Such a call
+  from a client is not run: Looper reads the impact and the snapshot the operation's `escalate` gives (it only
+  reads), stores a request in `client_confirm_requests` and answers 202 `pending_operator` with a `request_id`
+  (`cr-<24 hex>`), `expires_at` and the lines the operator will read. The operator's own call is not affected. The
+  client cannot confirm it: `POST /api/v1/confirm` only knows the `c-` ids of the client's own confirmations, and
+  `client_requests.list`, `confirm` and `decline` are operator only. `client_requests.confirm` is a high operation
+  (the CLI shows the request first, then `confirm`); it claims the request with one conditional update (`pending`,
+  not expired, client not revoked), so a request applies at most once, runs it as its client with the stored snapshot
+  and without asking again, and records the result (`applied`, or `failed` with the error code, `stale` when the
+  operation no longer exists). A request left claimed by a process that stopped becomes `interrupted` at the first
+  use after the next start and is never run again: the operator checks what happened. Requests expire after 24 hours;
+  a client has at most 20 pending requests and Looper at most 200 (`rate_limited`); decided requests are kept 30
+  days; `manager_actions` has a `needs_confirmation` row with the `cr-` id when it is stored and an `ok` or `error`
+  row when it runs. The client reads its own request with `client_requests.status` (any other id is `not_found`).
+  `agents/client_requests.py`'s `render` is the one text the operator reads: Looper's own header line, a mark that the rest is
+  unverified, names as one plain line and long text quoted line by line with a cap. A client that does not know
+  `pending_operator` sees an unknown status and stops; nothing was applied. Residual risk: a process running as the
+  same system user can read the operator token and confirm as the operator; this flow does not defend against that.
+  Only operations that stay inside Looper's own state may carry the rule, because a stored request runs without the
+  outbound review (`tests/test_client_confirm_catalog.py`). No real operation carries it yet.
 - **Credentials are the operator's.** `auth.set_password`, `auth.clear_password` and `auth.sign_out_everywhere`
   accept only an operator token, cookie or password session; a client token gets 403 `forbidden`, without any
   credential change. API client
