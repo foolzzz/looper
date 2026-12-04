@@ -7494,20 +7494,29 @@ API clients run the same catalog. `ClientOps` wraps it for an API client: a requ
 
 <a id="api-client-write-policy"></a>**What an API client may change** (`looper/agents/ops/client_policy.py`; changes to
 it need review). A client reads what it could read before; its writes are refused (`forbidden`, "This change needs
-the operator: use the dashboard, or the CLI with the operator token.") unless the typed allowlist `ALLOWED` names
-them, each with its reason, the arguments it may carry and whether it acts on the client's own task: creating a task
-in an existing project from its own requirement (no project fields, Agent Profile choice or task configuration),
-a supplement, start, stop, restart, start over or cancel, and a user gate's reply or end, each only for a task whose
-`client_id` is the caller's; its own conversation (`chat/send`) and confirmation (`/api/v1/confirm`, which runs only a
-call the policy let through); `runtimes.probe` and `schedule_admin.reset_planner_session`. Every other client write is
-classified in `REFUSED` (`later`: the operator's change, which a request-and-confirm flow may cover; `never`: provider
-endpoints and environment, gateway aliases, model routing and schedules, which carry commands). One decision,
+the operator: use the dashboard, or the CLI with the operator token.") unless the one typed table `POLICY` allows
+them. Each entry has one of four classes, its reason and, where it applies, the arguments it may carry:
+`ALLOW_OWN` — creating a task in an existing project with a requirement and a title only (a directory, Agent
+Profiles, a workflow, task configuration, a new project or any project field are refused), and a supplement, start,
+stop, restart, start over or cancel, and a user gate's reply or end, each only for a task whose `client_id` is exactly
+the caller's (a task without one, older or the operator's, is not); `ALLOW` — its own conversation (`chat/send`),
+its confirmation (`/api/v1/confirm`, which runs only a call the policy let through), `runtimes.probe` and
+`schedule_admin.reset_planner_session` with its schedule id only; `AWAIT_REQUEST` — the operator's change, refused
+today, which the request-and-confirm flow for clients derives from this table (`client_policy.requestable`);
+`NEVER` — the operator's alone, never requestable: configuration export and import, the system check, provider
+endpoints and environment, gateway aliases, model ids and routing, concurrency, discarding a workspace, and the
+Manager's chat-only gate reply and confirmation. An `AWAIT_REQUEST` entry lists the `NEVER` fields a call of it may
+carry (a profile's model, runtime or fallback, an agent-settings layer's profile, environment or concurrency, a
+schedule's command, gate command, environment or environment file, a project's wait commands, a role's extra
+arguments, a schedule cursor's `after`); a call carrying any of them is refused whole, whatever its other fields
+are. A `NEVER` refusal names the class of what caused it ("Not available to API clients (model routing): …"), so the
+caller does not retry blindly. One decision,
 `client_policy.refusal`, is asked before arguments are validated, a body is read, an impact is asked or a pending
 confirmation is registered: by the `/api/v1` dispatch for every domain, tool, online and hand operation and the
 configuration upload (`http_server._respond_v1`; an operation's risk says whether it writes, with the exceptions the
 policy lists), by the client's chat session for every tool call (`ManagerOps.call`), and by a client's configuration
-import for every section (`config_imports.authorize`). `tests/test_client_policy.py` enumerates the operations, the
-Manager's tools, the client session's tools and the import sections, and fails until a new write is classified.
+import (`config_imports.authorize`, never a client's). `tests/test_client_policy.py` enumerates the operations, the
+Manager's tools, the client session's tools and the import sections, and fails until a new write is in `POLICY`.
 Operators are not affected.
 
 Attribution is kept: `client_id` on the
