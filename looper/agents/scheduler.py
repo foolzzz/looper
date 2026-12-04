@@ -478,6 +478,8 @@ class Scheduler:
         self._message_backup_not_before: datetime | None = None
         self._message_backup_running = False
         self._adopted: set[str] = set()
+        # Agent runs whose task waited on a paused background lane: (held since, or None; time held before).
+        self._usage_paused: dict[str, tuple[datetime | None, timedelta]] = {}
         # Gates and messages under way; stopping cancels them.
         self._background: set[asyncio.Task[Any]] = set()
         # The one notice-retry task. The loop does not wait for it.
@@ -1565,6 +1567,8 @@ class Scheduler:
         if self._commands is not None:
             self._commands.reap()
         rows = await db_schedules.running_runs()
+        for run_id in set(self._usage_paused) - {run["id"] for run in rows}:
+            del self._usage_paused[run_id]
         commands = [run for run in rows if run["kind"] == "command"]
         observations = (await asyncio.to_thread(self._commands.inspect, commands, now)
                         if self._commands is not None else
@@ -1635,6 +1639,25 @@ class Scheduler:
         self._spawn(self._notifier.run_ended(run_id))
         await self._start_queued(run["schedule_id"])
 
+    def _usage_paused_for(self, run: Mapping[str, Any], now: datetime) -> timedelta:
+        """How long the run's timeout clock has stood still: while a turn of its task waits on a paused background
+        lane whose reset is known (``admission.task_hold``), the clock does not advance. Kept in memory; a restart
+        starts the count again. A frozen account keeps its own bounds (failure handling's quota deadline)."""
+        from . import admission, usage_windows
+
+        hold = admission.task_hold(run["task_id"])
+        paused = hold is not None and hold.reason == usage_windows.HoldReason.HIGH_UTILIZATION.value and hold.reset_known
+        since, before = self._usage_paused.get(run["id"], (None, timedelta(0)))
+        if paused and since is None:
+            since = now
+            logger.info("schedule %s: run %s waits on a paused background lane; its timeout clock stands still",
+                        run["schedule_id"], run["id"])
+        elif not paused and since is not None:
+            since, before = None, before + (now - since)
+        if since is not None or before:
+            self._usage_paused[run["id"]] = (since, before)
+        return before + (now - since if since is not None else timedelta(0))
+
     async def _settle(self, run: dict[str, Any], now: datetime) -> None:
         task_status = run["task_status"]
         if run["task_id"] is None or task_status is None:
@@ -1655,7 +1678,7 @@ class Scheduler:
         timeout = run["run_timeout_seconds"]
         # Only a start actually deferred by a drain excludes the wait before TASK_START.
         timeout_from = run["started_at"] if run["deferred_by_drain"] else run["fired_at"]
-        if timeout and timeout_from and now - timeout_from >= timedelta(seconds=timeout):
+        if timeout and timeout_from and now - timeout_from - self._usage_paused_for(run, now) >= timedelta(seconds=timeout):
             cost = (await db_llm_records.task_costs([run["task_id"]]))[run["task_id"]]["cost_usd"]
             async with db_connection.transaction() as conn:
                 finished = await db_schedules.finish_run(

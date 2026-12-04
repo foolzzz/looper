@@ -172,6 +172,23 @@ class PauseEpisode:
     deferred: set[str] = field(default_factory=set)  # schedules whose firing waits for this pause
 
 
+@dataclass(frozen=True)
+class WaitHold:
+    """A waiter's typed usage hold, next to its status text: the reason (a ``usage_windows.HoldReason`` value, as
+    a held firing's ``usage_hold`` has), the window and its utilization (a pause), and ``until``: the reset, or
+    a frozen account's backoff end when its reset is unknown (``reset_known`` false); None when nothing is known."""
+
+    reason: str
+    window: str | None
+    utilization: float | None
+    until: datetime | None
+    reset_known: bool
+
+    def view(self) -> dict[str, Any]:
+        return {"reason": self.reason, "until": self.until.isoformat() if self.until is not None else None,
+                "reset_known": self.reset_known, "window": self.window, "utilization": self.utilization}
+
+
 @dataclass
 class Lending:
     parent: Grant
@@ -194,6 +211,8 @@ class Waiter:
     on_frozen: Callable[[Frozen], Awaitable[None]] | None = None
     frozen_told: bool = False
     user_message: bool = False
+    task_id: str | None = None  # the task whose turn waits, for its status and its run's timeout clock
+    usage_hold: WaitHold | None = None  # set while a frozen account or a paused lane holds it
 
 
 def effective_lane(lane: Lane, waited_seconds: float) -> Lane:
@@ -233,6 +252,13 @@ async def _freeze_alert(provider_id: str, event_id: int, **kwargs) -> None:
     from .admission_notices import freeze_alert
 
     await freeze_alert(provider_id, event_id, **kwargs)
+
+
+def _frozen_until(account: Account, now: datetime) -> datetime:
+    """A frozen account's reset as a hold shows it. Admission keeps the freeze 60 s past the reset; in that minute
+    the freeze's own end is shown instead, so a held ``until`` is never in the past."""
+    reset = account.until - timedelta(seconds=60)
+    return reset if reset > now else account.until
 
 
 async def _pause_alert(provider_id: str, **kwargs) -> None:
@@ -531,7 +557,8 @@ class Controller:
         """What a scheduled firing on ``provider_id`` would wait for in admission, as a usage-window hold, or None.
 
         A frozen account holds it until its reset (or backoff); a paused background lane until the window resets,
-        counting the schedule in the pause. Not started, the firing holds no Planner and no run timeout."""
+        counting the schedule in the pause. Not started, the firing holds no Planner and no run timeout.
+        The windows are read outside the admission lock; the account's state is checked again under it."""
         from .usage_windows import COOLDOWN, Hold as UsageHold, HoldReason
 
         if not self.active:
@@ -541,11 +568,14 @@ class Controller:
             now = self.now()
             if account.state is AdmissionState.FROZEN and account.until is not None and now < account.until:
                 if account.until_known:
-                    return UsageHold(account.until - timedelta(seconds=60), HoldReason.QUOTA_FAILURE, True, None)
+                    return UsageHold(_frozen_until(account, now), HoldReason.QUOTA_FAILURE, True, None)
                 return UsageHold(account.until, HoldReason.QUOTA_COOLDOWN, False, None)
             if account.state is not AdmissionState.OPEN:
                 return None  # a due reset or a probe: the run may be what admission tries next
-            pause = await self._pause(provider_id)
+        pause = await self._pause(provider_id)
+        async with self.lock:
+            if self._state(provider_id).state is not AdmissionState.OPEN:
+                return None  # frozen meanwhile: the next pass holds the firing for the freeze
             self._track_pause(provider_id, pause)
             if pause is None:
                 return None
@@ -684,13 +714,20 @@ class Controller:
         await self._notify_waiters(provider_id, provider, pause)
 
     async def _notify_waiters(self, provider_id: str, provider: dict, pause: Pause | None = None) -> None:
+        from .usage_windows import HoldReason
+
         account = self._state(provider_id)
         limit = provider.get("max_concurrency")
         waiting = [w for w in self.waiters if w.provider_id == provider_id]
+        now = self.now()
         for waiter in waiting:
             if waiter not in self.waiters:
                 continue
             if account.state is AdmissionState.FROZEN:
+                waiter.usage_hold = (
+                    WaitHold(HoldReason.QUOTA_FAILURE.value, None, None, _frozen_until(account, now), True)
+                    if account.until_known and account.until is not None
+                    else WaitHold(HoldReason.QUOTA_COOLDOWN.value, None, None, account.until, False))
                 if waiter.on_frozen is not None and not waiter.frozen_told:
                     waiter.frozen_told = True
                     try:
@@ -714,11 +751,14 @@ class Controller:
                 )
                 message = f"{provider['name']} is out of quota; resets at {reset}, continues then"
             elif pause is not None and waiter.lane is Lane.BACKGROUND:
+                waiter.usage_hold = WaitHold(HoldReason.HIGH_UTILIZATION.value, pause.window, pause.utilization,
+                                             pause.resets_at, pause.resets_at is not None)
                 reset = (pause.resets_at.astimezone().strftime("%Y-%m-%d %H:%M %Z")
                          if pause.resets_at is not None else "unknown")
                 message = (f"{provider['name']}'s background work is paused: its {pause.window or 'usage'} window "
                            f"is {pause.utilization:.0%} used; resets at {reset}, continues then")
             else:
+                waiter.usage_hold = None
                 count = sum(g.provider_id == provider_id for g in self.running.values())
                 message = f"Waits for {provider['name']}'s slot ({count} running, limit {limit if limit is not None else 'unlimited'})"
             if waiter.on_wait is not None and message != waiter.last_message:
@@ -736,6 +776,7 @@ class Controller:
         on_frozen: Callable[[Frozen], Awaitable[None]] | None = None,
         draining=None,
         user_message: bool = False,
+        task_id: str | None = None,
         _original: Grant | None = None,
     ) -> Grant:
         if not self.active:
@@ -766,6 +807,7 @@ class Controller:
                     on_wait,
                     on_frozen=on_frozen,
                     user_message=user_message,
+                    task_id=task_id,
                 )
                 self.waiters.append(waiter)
                 while not waiter.ready.done():
@@ -805,13 +847,14 @@ class Controller:
         on_frozen: Callable[[Frozen], Awaitable[None]] | None = None,
         draining=None,
         user_message: bool = False,
+        task_id: str | None = None,
     ):
         if not self.active:
             yield Grant(provider_id, owner, lane)
             return
         grant = await self.acquire(
             provider_id, lane, owner, parent=parent, on_wait=on_wait,
-            on_frozen=on_frozen, draining=draining, user_message=user_message
+            on_frozen=on_frozen, draining=draining, user_message=user_message, task_id=task_id
         )
         token = _current_owner.set(owner)
         failed = False
@@ -1287,3 +1330,18 @@ async def recheck_pauses() -> None:
 def waiting(owner: str) -> bool:
     """An unstarted turn waiting for its account does not hold a service drain."""
     return enabled() and any(waiter.owner == owner for waiter in _controller.waiters)
+
+
+def wait_metadata(owner: str) -> dict[str, Any] | None:
+    """The activity metadata next to ``owner``'s wait text: ``{"usage_hold": WaitHold.view()}`` while a frozen
+    account or a paused lane holds it, else None (a slot wait, or admission off)."""
+    found = next((w.usage_hold for w in _controller.waiters if w.owner == owner and w.usage_hold), None)
+    return {"usage_hold": found.view()} if found is not None and enabled() else None
+
+
+def task_hold(task_id: str) -> WaitHold | None:
+    """The usage hold on a turn of ``task_id`` waiting now (the paused lane's first), or None. Memory only."""
+    if not task_id or not enabled():
+        return None
+    holds = [w.usage_hold for w in _controller.waiters if w.task_id == task_id and w.usage_hold is not None]
+    return min(holds, key=lambda h: h.reason != "high_utilization") if holds else None
