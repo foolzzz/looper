@@ -50,7 +50,7 @@ def assert_default_prompts_and_tools() -> None:
     }
     for name, tools in catalogs.items():
         frozen = baseline["tools"][name]
-        current = {tool.name: _sha({"name": tool.name, "description": tool.description, "schema": tool.schema})
+        current = {tool.name: _sha({"name": tool.name, "description": tool.description, "schema": tool.listing()["inputSchema"]})
                    for tool in tools}
         assert [tool.name for tool in tools if tool.name in frozen["each"]] == frozen["order"], name
         assert {key: current.get(key) for key in frozen["each"]} == frozen["each"], name
