@@ -167,6 +167,27 @@ def _parse_events(events):
 _KNOWN_OPERATORS = {";", "&&", "||", "|", ">", ">>", "<", ">&", "2>"}
 
 
+_RESERVED = {"{", "}", "!", "[[", "]]", "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done",
+             "case", "esac", "in", "select", "function", "time", "coproc"}
+_READ_ONLY_GIT = {"status", "diff", "log", "show"}
+_UNSAFE_FIND = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}
+
+
+def _read_only(words):
+    """Whether the simple command starting at words[0] is in the read-only table.
+
+    Table: git status/diff/log/show, ls, cat, head, tail, wc, pwd, grep, rg, and find without
+    -exec/-execdir/-ok/-okdir/-delete/-fprint*/-fls.
+    """
+    end = next((i for i, word in enumerate(words) if word in (";", "&&", "||", "|")), len(words))
+    command, args = words[0], words[1:end]
+    if command == "git":
+        return bool(args) and args[0] in _READ_ONLY_GIT
+    if command == "find":
+        return not _UNSAFE_FIND.intersection(args)
+    return command in ("ls", "cat", "head", "tail", "wc", "pwd", "grep", "rg")
+
+
 def _earlier_parts(call):
     """Parts of an errored compound shell command that ran before its last part exited non-zero.
 
@@ -186,14 +207,19 @@ def _earlier_parts(call):
         tokens = list(lexer)
     except ValueError:
         return []
-    # Fail closed: any grouping, subshell, background or other operator the splitter cannot follow, or any
-    # exit/return/errexit, means we cannot prove the earlier parts ran.
+    # Fail closed (whitelist): credit only a line made of known read-only simple commands joined by known
+    # operators. Anything the splitter cannot follow (grouping, subshells, background, braces, reserved words,
+    # command substitution) or any other command (exit, exec, eval, trap, set, function definitions, ...) means
+    # we cannot prove the earlier parts ran, so nothing counts.
     if any(set(token) <= set("();<>|&") and token not in _KNOWN_OPERATORS for token in tokens):
         return []
-    if any(token in ("exit", "return", "errexit") or (token == "set" and i + 1 < len(tokens) and
-                                                      tokens[i + 1].startswith(("-e", "-o", "-x", "-E")))
-           for i, token in enumerate(tokens)):
+    if any(token in _RESERVED or "`" in token or "$(" in token for token in tokens):
         return []
+    at_start = True
+    for index, token in enumerate(tokens):
+        if at_start and not _read_only(tokens[index:]):
+            return []
+        at_start = token in (";", "&&", "||", "|")
     parts = [[]]
     for token in tokens:
         if token == ";":
