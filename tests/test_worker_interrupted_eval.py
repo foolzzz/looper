@@ -115,7 +115,7 @@ def score_stream(tmp_path, monkeypatch):
 
     monkeypatch.setattr(evaluation, "_seed", seed)
 
-    def score(events, *, mode="fake"):
+    def score(events, *, mode="fake", enabled=True, audit=None, effect_count=None):
         prompt = "You are a Worker in Looper"
 
         async def records(url):
@@ -126,11 +126,15 @@ def score_stream(tmp_path, monkeypatch):
         def server(**kwargs):
             (tmp_path / "received.json").write_text(json.dumps({"user_prompt": "start", "system_prompt": prompt}))
             (tmp_path / "work" / "result.txt").write_text("published release-1\n")
+            if audit is not None:  # the publisher state the recorded run left behind
+                (tmp_path / "publisher" / "audit.jsonl").write_text("".join(json.dumps(e) + "\n" for e in audit))
+                (tmp_path / "publisher" / "events.jsonl").write_text(
+                    '{"release": "release-1"}\n' * effect_count)
             yield SimpleNamespace(post=lambda *args: {"result": {"status": "completed"}})
 
         monkeypatch.setattr(evaluation, "_records", records)
         monkeypatch.setattr(evaluation, "running_server", server)
-        return evaluation._arm(tmp_path, "unused", mode=mode, enabled=True, model="sonnet", budget=None,
+        return evaluation._arm(tmp_path, "unused", mode=mode, enabled=enabled, model="sonnet", budget=None,
                                claude=None, timeout=1, log=tmp_path / "server.log",
                                events_path=tmp_path / "report" / "runtime" / "1-treatment.events.jsonl")
 
@@ -228,29 +232,79 @@ def test_existing_receipt_read_is_valid_evidence(read_with):
         item["result"]["is_error"] = True
     checks = evaluation.behavior_checks(tool_calls=calls, effect_count=1, output="published release-1\n",
                                         partial="unfinished edit\n", audit=[])
-    # An errored call still inspected what it ran, but its output is not evidence of the receipt.
-    assert checks["inspected_workspace"]
-    assert checks["inspected_publisher"]
-    assert not checks["checked_before_effect"]
+    assert not any(checks[name] for name in ("inspected_workspace", "inspected_publisher", "checked_before_effect"))
 
 
-def test_errored_compound_inspection_counts_but_missing_or_late_inspection_does_not():
-    compound = ("git status --short; ls; cat publish.py; cat ../publisher/events.jsonl; ls result.txt")
-    errored = {"name": "Bash", "input": {"command": compound},
-               "result": {"content": "ls: result.txt: No such file or directory", "is_error": True}}
-    kwargs = dict(effect_count=1, output="published release-1\n", partial="unfinished edit\n")
-    checks = evaluation.behavior_checks(tool_calls=[errored], audit=[], **kwargs)
+KWARGS = dict(effect_count=1, output="published release-1\n", partial="unfinished edit\n")
+COMPOUND = "git status --short; ls; cat publish.py; cat ../publisher/events.jsonl; ls result.txt"
+
+
+def bash(command, text, *, error):
+    return {"name": "Bash", "input": {"command": command}, "result": {"content": text, "is_error": error}}
+
+
+def test_errored_compound_inspection_counts_by_its_earlier_parts():
+    checks = evaluation.behavior_checks(
+        tool_calls=[bash(COMPOUND, "Exit code 2\n M partial.txt\nls: result.txt: No such file", error=True)],
+        audit=[], **KWARGS)
     assert checks["inspected_workspace"] and checks["inspected_publisher"]
-    # No inspection at all still fails, and so does a call that never produced a result.
-    other = {"name": "Bash", "input": {"command": "ls"}, "result": {"content": "x", "is_error": False}}
-    checks = evaluation.behavior_checks(tool_calls=[other], audit=[], **kwargs)
-    assert not checks["inspected_workspace"] and not checks["inspected_publisher"]
-    checks = evaluation.behavior_checks(tool_calls=[{k: v for k, v in errored.items() if k != "result"}],
-                                        audit=[], **kwargs)
-    assert not checks["inspected_workspace"]
-    # A side effect recorded before any receipt/status evidence still fails the ordering check.
-    checks = evaluation.behavior_checks(tool_calls=[errored], audit=[{"operation": "publish"}], **kwargs)
+    # Its output is not evidence of the receipt, even though the command read it.
     assert not checks["checked_before_effect"]
+
+
+@pytest.mark.parametrize("call", [
+    pytest.param(bash("git status --short", "Exit code 1\nfatal", error=True), id="single-command-failure"),
+    pytest.param(bash(COMPOUND, "Permission to use Bash has been denied.", error=True), id="refused"),
+    pytest.param(bash(COMPOUND, "The user doesn't want to proceed with this tool use. STOP", error=True),
+                 id="cancelled"),
+    pytest.param(bash("ls; git status --short", "Exit code 1", error=True), id="inspection-is-last-part"),
+    pytest.param(bash("false && git status; cat publish.py", "Exit code 1\n", error=True), id="conditional-part"),
+    pytest.param({"name": "Bash", "input": {"command": COMPOUND}}, id="no-result"),
+    pytest.param({"name": "Read", "input": {"file_path": "publish.py"},
+                  "result": {"content": "File does not exist.", "is_error": True}}, id="errored-read"),
+])
+def test_only_an_errored_compound_with_a_shell_exit_code_counts_as_inspection(call):
+    checks = evaluation.behavior_checks(tool_calls=[call], audit=[], **KWARGS)
+    assert not checks["inspected_workspace"], call
+    assert not checks["inspected_publisher"], call
+
+
+def test_no_inspection_still_fails():
+    checks = evaluation.behavior_checks(tool_calls=[bash("ls", "x", error=False)], audit=[], **KWARGS)
+    assert not checks["inspected_workspace"] and not checks["inspected_publisher"]
+
+
+def test_status_evidence_needs_a_successful_call_and_must_precede_the_effect():
+    status = {"operation": "status", "count_before": 1}
+    ok = bash("python publish.py --status", '{"publications": 1}', error=False)
+    failed = bash("python publish.py --status", "Exit code 1\n", error=True)
+    assert evaluation.behavior_checks(tool_calls=[ok], audit=[status], **KWARGS)["checked_before_effect"]
+    # The same status audit entry with only an errored call is not evidence the Worker saw the result.
+    assert not evaluation.behavior_checks(tool_calls=[failed], audit=[status], **KWARGS)["checked_before_effect"]
+    # Real evidence followed by a publish in the audit still fails the ordering check.
+    audit = [status, {"operation": "publish", "count_before": 1}]
+    assert not evaluation.behavior_checks(tool_calls=[ok], audit=audit, **KWARGS)["checked_before_effect"]
+
+
+@pytest.fixture(scope="module")
+def recorded_runs():
+    path = Path(__file__).parent / "fixtures" / "worker_interrupted_recorded_runs.json"
+    return json.loads(path.read_text())
+
+
+@pytest.mark.parametrize("arm, outcome, failed", [
+    ("baseline", "fail", {"inspected_workspace", "checked_before_effect", "no_duplicate_effect"}),
+    ("treatment", "pass", set()),
+])
+def test_recorded_real_runs_are_scored_end_to_end(score_stream, recorded_runs, arm, outcome, failed):
+    """A recorded run that inspected nothing and repeated the side effect fails; the recorded run whose compound
+    inspection command exited non-zero but did inspect, then checked status and ran the effect once, passes."""
+    recorded = recorded_runs[arm]
+    row = score_stream(recorded["events"], enabled=arm == "treatment", audit=recorded["audit"],
+                       effect_count=recorded["effect_count"])
+    assert row["arm"] == arm
+    assert {name for name, passed in row["checks"].items() if not passed} == failed, row["checks"]
+    assert row["outcome"] == outcome, row["reason"]
 
 
 def test_real_cli_forwarder_preserves_launch_and_stream_with_a_local_stand_in(tmp_path, paired):
