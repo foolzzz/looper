@@ -997,6 +997,22 @@ async def get_schedule(schedule_id: str, *, runtime_root: Path | None = None) ->
 async def update_schedule(schedule_id: str, data: dict[str, Any], *, now: datetime | None = None,
                           runtime_root: Path | None = None, expected_version: str | None = None,
                           confirm_version: str | None = None) -> dict[str, Any]:
+    """``_update_schedule``; a save that sets or clears the schedule's profile choices also carries the
+    notice of ``processor_provider_notice`` when the provider its next run goes to changed."""
+    if not isinstance(data, Mapping) or "profile_overrides" not in data:  # the field replaces every override
+        return await _update_schedule(schedule_id, data, now=now, runtime_root=runtime_root,
+                                      expected_version=expected_version, confirm_version=confirm_version)
+    from . import processor_provider_notice as provider_notice
+
+    before = await provider_notice.snapshot(schedule_id=schedule_id)
+    answer = await _update_schedule(schedule_id, data, now=now, runtime_root=runtime_root,
+                                    expected_version=expected_version, confirm_version=confirm_version)
+    return {**answer, **await provider_notice.notices(before, schedule_id=schedule_id)}
+
+
+async def _update_schedule(schedule_id: str, data: dict[str, Any], *, now: datetime | None = None,
+                           runtime_root: Path | None = None, expected_version: str | None = None,
+                           confirm_version: str | None = None) -> dict[str, Any]:
     """Change the fields given. Enabling sets the next fire time from now (nothing missed before runs), as does a
     new rule or zone on an enabled schedule; disabling clears it. A subscription's push target is confirmed by the
     operator: enabling it, or changing its target, rule or zone, clears the confirmation; a caller that has shown

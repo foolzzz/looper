@@ -208,6 +208,15 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     dashboard and generated CLI use these operations; `chat_settings` keeps
     only reply stopping, completion turns, research order and the ledger.
     Lark and Telegram need no new configuration command.
+  - The runtime gap is visible at configuration time, before the first restricted turn. When routing or the
+    operator profile makes a platform-tools-only session possible, the Manager's `model_uses.list` row gains a
+    conditional `PLATFORM_TOOLS` requirement and, when the chosen profile's runtime adapter does not declare that
+    launch mode, the typed `restricted_sessions_unsupported` problem. It is never part of a use's static
+    requirements or its hard incompatibility list, so a save is warned, never refused. Turning routing or the
+    profile on, and saving the default Manager's Agent Profile (`agent_settings.update_role`, `model_uses.set`),
+    return a typed `warnings` entry with the same reason and the fixes: set the bot's operator id, or choose a
+    profile whose runtime declares the mode. The dashboard and the generated CLI print it; while no restricted
+    session can occur, every view stays unchanged.
   - Group turns of the default Manager never run in a main session that holds the operator
     profile (`session_routing.group_isolation`). That is so while the profile is on
     (`manager.profile.enabled`) and, after it goes off, while main's current session still holds
@@ -343,8 +352,18 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     when the operator speaks in a group. Runtimes declare their supported launch
     modes (`platform_tools`, `restricted_read`, `full`); a non-main turn requires
     the `platform_tools` mode and is refused otherwise, without falling back to
-    main. Claude Code and the in-process API runtime declare that mode; the other
-    runtimes do not. Main's launch is unchanged.
+    main. Claude Code, the in-process API runtime and the DSH runner pool
+    (`[runtimes] dsh = "runner"`, the default) declare that mode. When the
+    runner's Node/DSH prerequisites are missing there is no CLI fallback: the
+    installed adapter still declares `platform_tools`, and every launch fails
+    at start with a hint to set `dsh = "cli"` in the ops file by hand. The
+    one-shot CLI path (`dsh = "cli"`) declares only the full mode, and so does
+    the `dsh = "sdk"` transport while its experimental worker is off
+    (`SdkBoundRuntime` extends the CLI adapter), so their non-main turns are
+    refused. With `dsh_sdk_worker = "on"` the sdk Worker adapter extends the
+    runner adapter and keeps `platform_tools`. The other runtimes (Codex, Coco,
+    OMP, Grok, Cursor Agent, pi and the ACP reviewer) also declare only the
+    full mode. Main's launch is unchanged.
     Claude Code shares only its CLI login with the operator (the original
     keychain namespace on macOS), keeping settings and histories separate.
     A default macOS keychain login retains the original `HOME` so its native
@@ -1079,9 +1098,16 @@ is already resident or inside a turn (that turn finishes, and the process is
 reclaimed by the idle ticker or by closing the task). The tool tokens it holds
 (`ops/task_manager.py`) check both switches, so once it is off the running turn's
 further tool calls are refused with the token's usual rejection.
-The independent `task_manager` role defaults to Sonnet; task profile overrides take
-precedence over that role and never inherit the owning Manager's profile. Other
-runtimes are refused rather than substituted.
+The independent `task_manager` role defaults to Sonnet. Its global default is the role
+layer, set through Settings → Roles, as a profile layer only (`agent_settings.update_role`) and `model_uses.set`,
+and read back from `agent_settings.get` and `model_uses.list`. A task profile override
+still takes precedence and does not rewrite that role layer. The role never inherits
+the owning Manager's profile or the shared default's profile. Saving a profile whose
+runtime is not Claude Code is refused at save time: `agent_settings.update_role`
+answers `invalid` with `details.reason` `not_claude_code`; `model_uses.set` keeps
+`details.reason` `incompatible_profile` and lists `not_claude_code` in `details.reasons`.
+Other runtimes are refused rather than substituted. DSH does not name the task Manager
+among the roles it can run. It has no role configuration row that its launch reads, so `roles.*` (Enabled, prompt, turns, timeout) does not take it. The Manager settings tool's role list is unchanged.
 
 Direct launches append the fixed task instructions and a bounded, fenced brief.
 They run inside Claude Code's Bash sandbox with the fixed configuration described below, keep the
@@ -2849,18 +2875,25 @@ Manager tools.
 
   The adapter can also build a tool-less launch (`Launch.no_tools`), always on
   that CLI path (the runner mode delegates it) and only for the pinned version.
-  Five roles select it: the advisor and its judge (`advice_check`), the
-  outbound check and the two memory roles (`memory_draft`, `memory_retro`);
-  each runs as a spawned run through the one-shot CLI path and reads only its
-  final text reply. A runtime serves a role when its capabilities cover what
-  the role needs (`ROLE_CAPABILITIES`) and, when it declares
-  `RuntimeAdapter.result_shapes`, the role's `ROLE_RESULT_SHAPES` entry is among
-  them (`runtimes.serves_role`, checked by `check_roles`, `spawn` and the
-  processor). DSH declares every shape it served before and the spawned text
-  reply, not the extraction shape of the processor and the leads check: a DSH
-  profile is refused for those two, where it is chosen and again where the run
-  launches. The roles it served before keep working, the task Manager
-  included. The outbound check's verdict gates a message the same way on DSH as
+  Seven roles select it: the advisor and its judge (`advice_check`), the
+  outbound check, the two memory roles (`memory_draft`, `memory_retro`), the
+  processor (its four uses: subscription, extraction, intent recognition, leads
+  backfill) and the leads check. The first five run as spawned runs and read
+  only their final text reply; the processor and the leads check run through
+  `processor.run`, the same one-shot CLI path, and their code parses the reply
+  (a failed, empty or unreadable run behaves as on any runtime, and its cost is
+  checked by the processor's own path). A runtime serves a role when its
+  capabilities cover what the role needs (`ROLE_CAPABILITIES`) and, when it
+  declares `RuntimeAdapter.result_shapes`, the role's `ROLE_RESULT_SHAPES` entry
+  is among them (`runtimes.serves_role`, checked by `check_roles`, `spawn` and
+  the processor). DSH declares every shape, so every role whose launch has no
+  tool is served; a stored DSH runtime without `no_tools` is still refused. The
+  roles it served before keep working, except the task Manager: it needs a Claude Code sandbox, so DSH does not declare its result shape and a DSH profile is refused for it. The processor runs on DSH only when a DSH profile is chosen for it
+  (its role layer, its role in a project, or its schedule): a DSH profile it
+  merely inherits from the shared or the project default is refused with the
+  runtime's earlier reason (`agent_settings._inherited_processor_problem`),
+  because those layers are not checked for the processor when saved and chat
+  messages must not move to another provider without that choice. The outbound check's verdict gates a message the same way on DSH as
   elsewhere: a timeout, a crash, an empty or an unparseable reply blocks it. Only this launch replaces the system prompt
   (`replaces_prompt_without_tools`, read through `runtimes.can_replace_for`):
   Looper's text is then the whole system prompt and DSH adds no section. The
@@ -2983,8 +3016,24 @@ Manager tools.
   model process starts), the stored trees are referenced read-only from a fresh per-launch DSH home, the guard
   allowlist is extended by exactly the tools recorded at registration, and the launch manifest (plugin names,
   versions, fingerprints, config hashes, patch hash) is added to the step's run record. A refusal is a typed
-  step failure (`plugin_launch_refused`). Platform tools, steering, agent rooms and
-  read-only runs are not on this path yet.
+  step failure (`plugin_launch_refused`).
+  The composition can also carry the role's
+  platform tools: a Looper-shipped plugin (`looper-dsh-platform`, loaded from the package and fingerprinted
+  like the guard, shell and gateway plugins) registers the `looper_*` tools it is given and forwards each call to the
+  serve's agent API with the run's own bearer token, DSH's call id (`X-Looper-Call`) and, when set, the turn
+  (`X-Looper-Turn`). The serve still decides which tools the token may use, at which action level and with which
+  confirmation; the guard's allowlist is the role's tools plus exactly those names, and those names are part of the
+  composition's tool list, so the launch's gateway grant (which admits exactly that list) lets a `looper_*` call
+  through while any name the launch did not declare is refused. Two different tokens are involved: the run's
+  platform token authenticates the platform calls to the serve's agent API, the gateway token authenticates the model
+  requests to the gateway. Neither is in the patch file or in a process environment (the process table shows an
+  environment to the model's shell): the platform token waits in a private file in the launch's control directory
+  whose path is the only thing passed, and the plugin reads and removes the file before any tool runs; the gateway
+  token arrives over an inherited descriptor as described above. The turn is a launch-time constant, so a role that
+  spans several turns must take it from Looper's channel per call before it uses this plugin. A user plugin cannot
+  register `looper_*` tools. Answers are bounded to 100 KB as on the runner path. The Worker adapter does not hand
+  the plugin platform tools yet: a run that has a token also keeps a session, which this path refuses. Per-request
+  steering, agent rooms and read-only runs are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
   `cost` is the largest measured RSS of a running session's process tree, or the
@@ -3276,6 +3325,84 @@ Manager tools.
   `userInfo` contents are never retained or shown. The suggested models
   are `auto`, `gpt-5.3-codex`, `gpt-5.6-sol-high`, `composer-2.5` and
   `gemini-3.7-flash-high`, without built-in prices.
+- **Agy (skeleton)** (`looper/agents/runtimes/agy.py` and `agy_channel.py`,
+  the `agy` CLI, verified against 1.5.22) is off unless the server's
+  environment sets `LOOPER_AGY_RUNTIME`: without it the type is not in
+  `ADAPTERS`, so no runtime row is registered, probed or listed. It serves
+  Worker and Reviewer runs only (`run`, `mcp`, `add_dirs`); read-only and
+  explore launches are refused with a typed reason (`read_only` is `check`:
+  the web tools cannot be turned off and workspace hooks run commands without
+  a permission request). No steering, resident session, resume, mid-turn input, no-tool launch, plugin
+  or cost report. A run is one `agy acp --gemini-dir <private>
+  --disable-telemetry` process, ACP v1 on stdio, one session and one prompt:
+  Looper's prompt file and the task as two text parts, the model by
+  `session/set_model`, the run's MCP servers and extra directories in
+  `session/new` (never in a file). A refusal of the model or of a directory
+  ends the run before the prompt. The argv is fixed in code and never carries
+  the remote-agent, remote-control, skip-permissions or IDE flags; print mode
+  is not used, since it has no permission gate and no cancel.
+  **Isolation:** `--gemini-dir` points agy at a per-run directory of Looper's
+  (owner-only, MCP configuration empty, idle ones removed after a day)
+  instead of the operator's `~/.gemini`; measured, the operator's MCP
+  servers (the knowledge vault's among them), rules and skills do not load.
+  No `OBS_*` variable and none of the key variables agy would take instead of
+  its login (`CREDENTIAL_VARS`) reach it. The project's own `AGENTS.md`,
+  `.agents/skills` and `.agents/hooks.json` do load from the work directory,
+  and the hooks run commands. agy has no switch that turns workspace hooks
+  off (`--sandbox` and `--disable-slash-commands` leave them running), so a
+  repository that carries them can run arbitrary commands with the operator's
+  rights. Looper therefore refuses to start a run when the work directory,
+  an added directory or any parent of them up to the repository root holds
+  `.agents/hooks.json` or `.agents/agents` (symlinks resolved, a dangling
+  link counts); the refusal names the file and the run fails as a refused
+  launch, so the Agent Profile has to use another runtime for that
+  repository or the file has to go. Without a repository the check stops
+  below the operator's `HOME`. `AGENTS.md` and `.agents/skills` still load.
+  **Login:** agy keeps its login in the macOS login keychain, found through
+  `HOME`, so a run keeps the operator's real `HOME`; Looper never reads,
+  copies or passes the token, and never opens a login page. **Login check:**
+  `agy models` (no model call), run with the Profile's absolute executable
+  and never through `PATH`, 10 s timeout, answer cached for 30 s, is the
+  runtime's `login_problem`. Exit 1 with "Please sign in" is signed out: the
+  launch is refused and the `agy_login` check fails, which Needs-you shows
+  under `logins` as "agy 登录失效，请在终端运行 agy 重新登录". A timeout or any
+  other answer is a separate, unknown state (a warning, never reported as
+  signed out). An authentication error during a run (recognised by the CLI's
+  sign-in wording in the error text; no typed code for it is known) makes
+  the login suspect, not refused: the run's error starts with the notice,
+  the failure is typed `login`, the notice shows at once, and the probe cache
+  is dropped, so the next launch asks `agy models` again and the answer
+  decides (signed in: it starts; signed out: the notice). A successful run
+  ends the suspicion. The probe and the usage poll run in a neutral working
+  directory, and the probe subprocess never runs under a lock the server's
+  event loop takes; callers share one probe in flight. The Agent Profile's
+  executable must be an absolute path (a command name is refused when the
+  Profile is checked). The hooks check runs once, when the launch command is
+  built: a hooks file created during a run is seen at the next launch.
+  The check runs only when
+  the runtime is switched on and an Agent Profile uses agy (the provider type
+  for it comes with the Profile form change). **Limits:** after a run,
+  `agy usage --json` is read at most once a minute per server process
+  (`agy_usage`), only while `engine.limit_signals.enabled` is on, and stores
+  the used share, reset time and window length of each quota group's
+  five-hour and weekly windows as `agy_<group>_5h` and `agy_<group>_weekly`.
+  The JSON shape is an assumption until it is confirmed against real output;
+  a different shape, a missing or out-of-range field stores nothing for that
+  window (and logs a debug line), never a made-up value. A 429 JSON-RPC
+  error (code or status) or an error message with rate-limit or quota words
+  fails the run as `rate_limit` (typed for the status, text for the words).
+  **Sandbox:** a task Manager's shell cannot read `~/.gemini` (sessions,
+  MCP configuration with its keys, hooks), `~/Library/Application
+  Support/antigravity` or `~/Library/Keychains` (the login item).
+  **Permissions:** every permission request is answered by the
+  run's access (a read-only gate of `read` and `search` stays in the channel as
+  a second line, though no read-only launch reaches it): a full
+  run `read`, `search`, `edit`, `delete`, `move`, `execute`, `fetch`
+  (agy's web tools cannot be turned off, and a Profile's `web_search: false` is Grok only) and `other` (its MCP tools); an unknown kind, a missing
+  kind, another session's request and every client file or terminal request
+  are refused and reported as permission denials. Tokens come from the end of
+  the prompt (`usage`, thinking counted as output); agy reports no money, so a
+  cost needs a price set for the model.
 - **Coco (TRAE CLI)** (`looper/agents/runtimes/coco.py`, the `coco` CLI)
   runs Manager and Planner through the Codex adapter's `exec --json` path.
   Workers and Reviewers use `coco app-server` and the shared `CodexChannel`
@@ -6581,7 +6708,10 @@ used-up window). `record` leaves the task's existing control flow unchanged; `ac
   - Codex: the app-server's `codexErrorInfo`, which its `codex_error` events and failed result now carry as
     `codex_error_info` (with `will_retry`; a retried error is not the run's failure), only when Codex sends one. Codex
     exec reports messages only, matched against codex-cli 0.169.0's texts for a used-up limit, a rate limit, a model
-    at capacity and a broken stream (`signal: text`).
+    at capacity and a broken stream (`signal: text`). Its own transport-layer messages (`stream disconnected before
+    completion`, `workspace routing discovery timed out`, `error sending request`) are the exception: they appear only
+    in Codex's error envelope (the failed result's `errors[]` or a `codex_error` system event, never tool output or
+    model prose), so they classify as a typed `connection_failed`.
   - The API runtime: its loop's error kind, which a failed result now carries (`error_kind`, `error_status`).
   - Other runtimes give no signal yet: their failures are `unknown`.
 - **Settings.** `engine_settings.get` and `engine_settings.update` (`{"failure_typing": "off" | "record" | "act" | null}`,
@@ -6652,9 +6782,14 @@ when structured runtime evidence identifies a model API connection failure.
 The existing typed connection classifier is reused, alongside exact API error
 codes `ENOTFOUND`, `ECONNRESET`, `EAI_AGAIN` and `ECONNREFUSED`. Tool output,
 free text, authentication failures, quota errors and HTTP server errors do not
-qualify. This policy works with failure typing off and takes precedence over
-its transient retries when both policies are enabled. The runtime's own
-internal retries still finish before Looper receives the final failure.
+qualify. The one text-based exception is Codex's own transport-layer messages
+(`stream disconnected before completion`, `workspace routing discovery timed
+out`, `error sending request`): they pause the task only when Codex reports
+them in its error envelope, the failed result's `errors[]` or a `codex_error`
+system event; the same words inside tool output or the model's reply never do.
+This policy works with failure typing off and takes precedence over its
+transient retries when both policies are enabled. The runtime's own internal
+retries still finish before Looper receives the final failure.
 
 The task projects `waiting`, retains its plan, workspace and Planner session,
 and starts no new model executions while paused. Already running parallel
@@ -8943,10 +9078,45 @@ the list) and `/todo 撤销` (the newest batch); a group, another sender and an 
 With nothing acknowledged the `/todo` and morning-brief text is unchanged; with acknowledgements one line is added
 at the end (「另有 N 项已确认（在 Needs you 页或用 /todo 撤销 可撤回）」).
 
+The Needs you page calls the same operations. An acknowledgeable item has 「知道了」 (a single delivery says 「已核对」).
+A section has 「全部知道了（N）」, which lists the titles on the page and sends `filter` `{kinds: [that kind]}` with
+`expect_count` equal to the pending count; a conflict says the count changed and reads the summary again. A collapsed
+「已确认（N）」 lists acknowledged items, each with 「撤销」 (`attention.undo` of that key). Intents also offer 「建任务」
+(`intents.build`), 「拒绝」 (`intents.reject`) and 「全部拒绝（N）」 (`attention.intents_reject`). A ledger item offers
+「完成」 (`ledger.action` close). A failing schedule offers 「停用」 (`schedule_admin.update` with `enabled` false).
+Gates, confirmations, spend holds and failure holds keep only the action they already had. The three labels are not
+interchangeable: 「知道了」 stops the reminder and leaves the item unchanged, 「拒绝」 rejects the intent, and 「完成」
+closes the ledger item.
+
 An acknowledged schedule's failure messages and alerts go to the dashboard only while the acknowledgement is
 less than 24 hours old and the alert kind is one it already named; a new kind of alert, an undone acknowledgement and
 a lapsed one send as before. Housekeeping notes items their source no longer lists (`missing_since`, cleared if they
 return) and deletes rows undone, or missing, for 30 days; a source that cannot be read is left alone.
+
+#### The Manager's acknowledgement tools
+
+`looper_attention_ack` (actions `preview`, `acknowledge`, `reject`) and `looper_attention_undo` are the default
+Manager's, behind their own switch `attention.manager_ack.enabled` (operator only: `attention.manager_ack_get` /
+`attention.manager_ack_update`, default off, and in effect only while `attention.enabled` is on). Off, the tool list
+and the system prompt are byte-identical to before. They are `RestrictedTool(Audience.OPERATOR)` mounted in
+`_with_operator_tools`, so they are not in `MANAGER_TOOLS` (and so not an API client's tools), they are in
+`OPERATOR_GROUP_DENIED_TOOLS` (the operator's group session does not list them), and each call, and each
+confirmation, checks again that the turn is the operator's own: not autonomous, not a group, `operator_call`.
+
+They add no rule of their own: acknowledging goes through `attention_acks.acknowledge` (so the same count check, the
+same refusal of gates, confirmations, spend holds and failure holds with the operation to use, the same "shows again"
+rules), undo through `attention_acks.undo`, and `reject` (intents only) through `attention_acks.reject_intents`, that
+is `intents.reject`. The tool description says the difference in one line: acknowledging stops the reminders and the
+intent stays pending until it expires; rejecting closes it and the same request is not proposed again for 30 days.
+`preview` lists what a kinds filter holds (key, kind, title; at most 20) and changes nothing; the model acts on that
+list with keys or with kinds and `expect_count`.
+
+A turn that holds outside content (`Call.outside`: leads the turn's search found, a session that found leads,
+another person's message, a session mark that cannot be read) does not run an acknowledge or a reject: the tool
+returns a confirmation whose page is generated by the server from its own read (the titles, quoted), and the
+confirmation covers exactly that list; a rejection confirmed after the pending intents changed is refused. Forwarded
+messages and attachments carry no mark on main, so a turn that only read those is a clean turn to this check; a
+`Turn.untrusted` mark would close that. The audit trail keeps the counts and keys of a call, never the titles.
 
 ### Morning brief
 
@@ -10624,6 +10794,22 @@ upgrade refuses. With keeper mode off, previews and full-drain reports retain
 their existing behavior. The upgrade refuses unless it runs with the service's
 own `looper` and checkout.
 
+Before anything is read from the service, drained, stopped or installed (and
+also in `--dry-run`), the upgrade checks the service's ops file with the
+target's own reader. It exports the target's `looper/**/*.py` from the Git ref
+or wheel into a temporary directory, imports that copy's `looper.ops_config` in
+a child interpreter started with `-I`, and calls its `read_file` on the ops
+file named by the unit's `--config`. A section or key the target does not know
+(for example a rollback to a version older than a `[manager]` section) raises
+the target's own `OpsConfigError`; the upgrade then fails with a
+`TargetOpsFileError` that names the target version, quotes that message and
+says what to remove, and nothing on the host changes. A target that has no
+`read_file`, no `ops_config.py`, or does not load is refused the same way,
+unless `--skip-ops-check` (default off) is given. A unit without `--config` has
+no ops file and skips the check. The check runs in the upgrade code of the
+installed version, so it protects rollbacks that start from a version that
+contains it; it cannot protect a rollback started from an older one.
+
 For source checkouts, an upgrade that changes the dashboard exports the target
 commit's web sources and fingerprint hook into a temporary directory, installs
 the npm dependencies and builds the dashboard before draining or stopping the
@@ -10918,9 +11104,9 @@ notify a channel, or call the task-end listener. A task the background is workin
 | `/api/v1/resident_limits/{get,update}` | POST | `resident_limits.{get,update}` |
 | `/api/v1/clients/{list,create,revoke}` | POST | `clients.{list,create,revoke}` |
 | `/api/v1/roles/{list,get,update,reset_prompt}` | POST | `roles.{list,get,update,reset_prompt}` |
-| `/api/v1/agent_settings/{get,update_system,update_role}` | POST | `agent_settings.{get,update_system,update_role}`. `update_system` refuses a shared default that a use inheriting it could not run (the processor's four uses, while the processor has no role-layer profile), answering `invalid` with `details.reason` `default_cannot_run_uses` and `details.affected_uses`; before this it saved and the processor's launch failed. |
-| `/api/v1/model_uses/list` | POST | `model_uses.list`. `problem` is null only when the evaluated checks pass: profile compatibility, whether an API-key provider has a stored key (the value is not read), and the unrecorded-run and price checks the launch itself calls, including explorer. Null does not mean a launch will succeed. Not evaluated: whether the runtime is signed in, whether the runtime is available on this machine, whether the role is turned off, and whether the runtime accepts consult. |
-| `/api/v1/model_uses/set` | POST | `model_uses.set`. Sets the global (role-layer) Agent Profile of one use through `agent_settings.update_role`, the same write Settings → Roles makes. Refusals are typed in `details.reason`: `unknown_use`, `follows_other_use` (manager.background, manager.handoff, consult and gate have no setting of their own), `unknown_profile`, `incompatible_profile` (with `details.reasons`). The processor's four uses share one role layer, so a profile has to run all four. `outbound_check` needs the operator. A change that would make confirmed subscriptions stale (processor, and the leads check for extractions that check items) answers `needs_acknowledgement` with `affected_subscriptions` and writes nothing until `acknowledge_invalidation` is true. `task_manager` takes Claude Code profiles only. Runs already started keep the profile they started with. |
+| `/api/v1/agent_settings/{get,update_system,update_role}` | POST | `agent_settings.{get,update_system,update_role}`. `update_system` refuses a shared default that a use inheriting it could not run (the processor's four uses, while the processor has no role-layer profile), answering `invalid` with `details.reason` `default_cannot_run_uses` and `details.affected_uses`; before this it saved and the processor's launch failed. `update_role` for `task_manager` refuses a profile that is not Claude Code at save time with `details.reason` `not_claude_code` and writes nothing. |
+| `/api/v1/model_uses/list` | POST | `model_uses.list`. `problem` is null only when the evaluated checks pass: profile compatibility, whether an API-key provider has a stored key (the value is not read), and the unrecorded-run and price checks the launch itself calls, including explorer. Null does not mean a launch will succeed. Not evaluated: whether the runtime is signed in, whether the runtime is available on this machine, whether the role is turned off, and whether the runtime accepts consult. While routing or the operator profile makes a platform-tools-only session possible, the Manager row also lists a conditional `PLATFORM_TOOLS` requirement and, for a runtime whose adapter lacks that launch mode, the typed `restricted_sessions_unsupported` problem; the row is unchanged when no restricted session can occur. |
+| `/api/v1/model_uses/set` | POST | `model_uses.set`. Sets the global (role-layer) Agent Profile of one use through `agent_settings.update_role`, the same write Settings → Roles makes. Refusals are typed in `details.reason`: `unknown_use`, `follows_other_use` (manager.background, manager.handoff, consult and gate have no setting of their own), `unknown_profile`, `incompatible_profile` (with `details.reasons`). The processor's four uses share one role layer, so a profile has to run all four. `outbound_check` needs the operator. A change that would make confirmed subscriptions stale (processor, and the leads check for extractions that check items) answers `needs_acknowledgement` with `affected_subscriptions` and writes nothing until `acknowledge_invalidation` is true. `task_manager` takes Claude Code profiles only. Runs already started keep the profile they started with. The restricted-session check is advisory, never a refusal: while such sessions are possible and the chosen runtime lacks the platform-tools mode, the response carries a typed `warnings` entry (`reason` `restricted_sessions_unsupported`, with a message and fixes). |
 | `/api/v1/model_uses/clear` | POST | `model_uses.clear`. Removes the use's role-layer choice, with the same refusals, operator requirement and acknowledgement as `model_uses.set`. A use with no built-in profile (`memory_retro`) then shows its `problem` and does not run. |
 | `/api/v1/models/{get,add_many}` | POST | `models.{get,add_many}` |
 | `/api/v1/profiles/{create,update,delete,prompt_preview}` | POST | `profiles.{create,update,delete,prompt_preview}` |
@@ -11239,6 +11425,45 @@ goes through the API and `loopercli`. `looper config export` / `import` have bee
 `loopercli config export` / `import` replacements require the running service. The dashboard, Telegram and Lark
 keep their existing entry points and share the same configuration core.
 
+## Running review tests on the runner pool
+
+A reviewer who owes a test run, or a mutation check, can run it on the self-hosted runner pool instead of a laptop
+with the manually dispatched `Review tests` workflow (`.github/workflows/review-tests.yml`). It is dispatch-only (no
+pull request, push or schedule trigger), has a read-only token and no secrets, and only checks out an existing
+branch of this repository. Its inputs reach the shell through environment variables after a regex check, never
+through script text. The job sets `AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache` and checks that Python starts without
+`LD_LIBRARY_PATH`, so child processes started with a clean environment can load Python's shared library on the pool
+(see the runner pool doc's "Python's shared library" section once it lands).
+
+### How a reviewer uses it
+
+Dispatch it for the branch under review. `gh workflow run` prints the URL of the run it created; follow and
+download exactly that run. Do not look the run up with `gh run list --limit 1`: another dispatch, yours or another
+reviewer's, can be listed first, and the result you record would belong to a different run.
+
+```bash
+gh workflow run review-tests.yml --ref main -f ref=<branch> -f pytest_args="tests/test_x.py -k name" -f expect=pass
+# prints: https://github.com/<owner>/<repo>/actions/runs/<run-id>
+gh run watch <run-id> --exit-status
+gh run download <run-id> -n review-tests
+```
+
+The step summary of the run lists the branch, the checked-out commit SHA, `pytest_args` and `expect`. Compare the
+SHA with the head of the pull request (or with the single mutation commit's parent) before you record a verdict.
+
+For a mutation check, a reviewer never pushes to the implementer's branch. Push a throwaway branch
+`review/<pr>-<mutation>` that holds only the mutation commit on top of the PR head and dispatch with `expect=fail`.
+The job succeeds only when the selected tests fail: pytest exits non-zero and the junit file shows at least one
+failure and no errors. A collection error or a missing junit file is not a caught mutation and fails the job.
+`expect=fail` is accepted only for refs under the fixed prefix `review/`; any other branch with `expect=fail` is
+refused before checkout. A `review/<pr>-<mutation>` branch holds only the mutation commit, is deleted right after the
+run (`git push origin --delete review/<pr>-<mutation>`), and never gets a pull request: a pull request would run
+regular CI on mutated code and could be merged by mistake.
+With `expect=pass` (the default) the job succeeds only when pytest exits 0.
+
+The run uses the same PostgreSQL service and Python version as the CI shards. `pytest_args` accepts only plain
+characters (letters, digits and `_ . / : = , @ [ ] - ` and space).
+
 ## Configuration
 
 Agent behavior is configured via the `role_configs` table (Settings → Roles); the harness, Agent Profile
@@ -11511,7 +11736,19 @@ implementation supplies it and is retested.
   (`app_id_env` and `app_secret_env`, from before, are dropped from the row at
   startup, and from an imported file; a row without `profile` gets an empty
   one, so Settings shows the field). It receives with `lark-cli event
-  consume im.message.receive_v1 --as bot`, one flat JSON event per line. It
+  consume im.message.receive_v1 --as bot`, one flat JSON event per line.
+  It reads lines up to a cap of 4 MiB by default (an assumption: no official
+  figure was found; the channel's optional `max_event_bytes`, an integer from
+  65536 to 67108864, changes it, and a value outside that range is ignored
+  with one warning). A longer line is never buffered whole and never stops the
+  stream: the message id and chat are read from its first bytes, and the
+  message is fetched by id and handled like any other event (same dedup,
+  allowlist and attachment handling). When that fails, or the fetched message
+  is still over the cap, an allowlisted sender in a direct chat (or in a group,
+  when the fetched message @-mentions the bot) gets one short reply per message
+  id, and a `too_large` record (chat, time, message id and size, never the
+  content) appears with the catch-up records in system status and the
+  attention list. It
   handles direct messages (`chat_type` `p2p`) and, in a group chat (`group`),
   only a message that @-mentions the bot: one whose `mentions` hold the bot's
   own open_id (from the bot's info at startup; never a match on names).

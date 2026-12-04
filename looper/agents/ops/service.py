@@ -72,7 +72,7 @@ from ..turn_context import SpeakerKind
 from . import (API_CHANNEL, Audience, Call, ErrorCode, OpError, QuotingBlock, RestrictedTool, Risk, Tool, Turn, TurnState,
                check_arguments)
 from .concurrency import TOOLS as CONCURRENCY_TOOLS
-from . import intents_recognize, prompt_fields
+from . import attention_ack as attention_ack_tools, intents_recognize, prompt_fields
 from . import ledger as ledger_tools
 from . import reminders as reminder_tools
 from . import skill_proposals as skill_proposal_tools
@@ -175,10 +175,11 @@ READ_ONLY_TASKS = frozenset({"looper_projects"})
 # (``ManagerOps._with_operator_tools``).
 _MANAGER_TOOL_NAMES = {tool.name: tool for tool in (*MANAGER_TOOLS, LEADS_SEARCH, *VAULT_READ_TOOLS, SESSION_SEARCH,
                                                     *reminder_tools.TOOLS, intents_recognize.TOOL,
-                                                    skill_proposal_tools.TOOL, memory_tools.TOOL, task_hold_tools.TOOL)}
+                                                    skill_proposal_tools.TOOL, memory_tools.TOOL, task_hold_tools.TOOL,
+                                                    *attention_ack_tools.TOOLS)}
 # The default Manager's tools that only the user's own turns run, each behind its own switch.
 _OPERATOR_TOOLS = {tool.name: tool for tool in (LEADS_SEARCH, *VAULT_READ_TOOLS, SESSION_SEARCH, *reminder_tools.TOOLS,
-                                              intents_recognize.TOOL, task_hold_tools.TOOL)}
+                                              intents_recognize.TOOL, task_hold_tools.TOOL, *attention_ack_tools.TOOLS)}
 _LEDGER_TOOLS = {tool.name: tool for tool in ledger_tools.TOOLS}
 
 
@@ -429,7 +430,8 @@ class ManagerOps:
                   *((SESSION_SEARCH,) if await session_search_on() else ()),
                   *(reminder_tools.TOOLS if await reminders_on() else ()),
                   *((intents_recognize.TOOL,) if await intents_recognize.enabled() else ()),
-                  *((task_hold_tools.TOOL,) if act and scope.tool_scope is ManagerTools.ALL else ())]
+                  *((task_hold_tools.TOOL,) if act and scope.tool_scope is ManagerTools.ALL else ()),
+                  *(attention_ack_tools.TOOLS if await attention_ack_tools.enabled() else ())]
         current = [tool for tool in scope.tools.values() if tool.name in _OPERATOR_TOOLS]
         if len(wanted) == len(current) and all(new is old for new, old in zip(wanted, current)):
             return scope
@@ -652,7 +654,8 @@ class ManagerOps:
             if risk is not Risk.READ and (blocked := await self._outbound_check(tool, arguments, turn, risk)):
                 return blocked
             outside = (await self._outside_content(turn)
-                       if risk is not Risk.READ and tool.name in PROMPT_TEXT_TOOLS else ())
+                       if risk is not Risk.READ and (tool.name in PROMPT_TEXT_TOOLS or tool.name == attention_ack_tools.ACK_TOOL)
+                       else ())
             call = Call(arguments, turn, self._platform, scope=scope, outside=outside, mark_task=self._mark_task)
             impact = await receipts.escalate(tool, call, watch)
             _check_answering(turn)  # stopped while escalate read: nothing runs and the user is asked nothing
@@ -676,6 +679,10 @@ class ManagerOps:
                 # What the outbound review of a later call in this turn sees came from the leads; and the session
                 # that found them marks the tasks it creates or adds to (RFC section 6.3).
                 turn.outside.append(("leads", json.dumps(result["leads"], ensure_ascii=False)))
+                await self._found_leads()
+            elif tool.name in attention_ack_tools.TOOL_NAMES and (titles := attention_ack_tools.outside_titles(result)):
+                # Titles of items other people wrote reach the model: the turn holds outside content from here on.
+                turn.outside.append(("leads", json.dumps(titles, ensure_ascii=False)))
                 await self._found_leads()
             elif tool.name in TAINTING_TOOLS and (tool.name != "looper_task_update" or "requirement" in arguments):
                 await self._mark_task(tool.task_id(arguments) or _created_task(result))
@@ -816,9 +823,11 @@ class ManagerOps:
             except OpError:
                 raise OpError(ErrorCode.FORBIDDEN, "the operation was not run: this Manager may no longer do "
                                                    "it") from None
-            result = _plain(await self._run_tool(tool, Call(pending.arguments, turn, self._platform, scope=scope,
-                                                          confirmation=pending.confirmation,
-                                                          mark_task=self._mark_task), watch))
+            answer = await self._run_tool(tool, Call(pending.arguments, turn, self._platform, scope=scope,
+                                                     confirmation=pending.confirmation, mark_task=self._mark_task), watch)
+            result = _plain(answer)
+            audited = isinstance(tool, RestrictedTool) and tool.audit_result is not None
+            audit = tool.audit_result(answer) if audited else None  # type: ignore[union-attr]
         except Exception as exc:
             if isinstance(exc, OpError):
                 error = exc
@@ -834,8 +843,8 @@ class ManagerOps:
             raise _Recorded(error, watch.shown) from None
         if tool.name in TAINTING_TOOLS and (tool.name != "looper_task_update" or "requirement" in pending.arguments):
             await self._mark_task(tool.task_id(pending.arguments) or _created_task(result))
-        await self._record(turn, tool, pending.arguments, Risk.HIGH, "ok", result=result, confirmation_id=pending.id,
-                           watch=watch, initiator=pending.asker)
+        await self._record(turn, tool, pending.arguments, Risk.HIGH, "ok", result=audit if audited else result,
+                           confirmation_id=pending.id, watch=watch, initiator=pending.asker)
         return result
 
     # --- Confirmation cards (``card_actions``) ---

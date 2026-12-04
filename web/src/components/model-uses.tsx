@@ -76,6 +76,7 @@ const REQUIREMENT_LABELS: Record<string, string> = {
   READ_ONLY_ENFORCED: "需强制只读",
   CLAUDE_CODE_SANDBOX: "仅限 Claude Code 沙箱",
   NOT_GATEWAY_TRANSLATED: "禁止网关翻译",
+  PLATFORM_TOOLS: "需平台工具模式",
 };
 
 const SIDE_EFFECT_LABELS: Record<string, string> = {
@@ -97,6 +98,7 @@ const INCOMPATIBILITY_LABELS: Record<string, string> = {
   provider_disabled: "Provider 已停用",
   api_key_missing: "Provider 未配置 API Key",
   price_blocks_cap: "模型缺少完整价格，无法执行费用上限",
+  restricted_sessions_unsupported: "运行时不支持受限会话（仅平台工具）",
 };
 
 const OVERRIDE_LAYERS: readonly {
@@ -136,7 +138,16 @@ function overrideTotal(overrides: ModelUseOverrides): number {
 
 function problemText(problem: string): string {
   const translated = INCOMPATIBILITY_LABELS[problem];
-  return translated ? `${translated}（${problem}）` : problem;
+  if (translated) return `${translated}（${problem}）`;
+  // The server can also phrase the check as a sentence ending in one or more typed reason codes.
+  const prefix = "the profile is incompatible with this use: ";
+  if (problem.startsWith(prefix)) {
+    const codes = problem.slice(prefix.length).split(", ");
+    if (codes.every((code) => code in INCOMPATIBILITY_LABELS)) {
+      return prefix + codes.map((code) => `${INCOMPATIBILITY_LABELS[code]}（${code}）`).join(", ");
+    }
+  }
+  return problem;
 }
 
 function groupUses(uses: ModelUseItem[]): { id: string; uses: ModelUseItem[] }[] {

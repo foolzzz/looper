@@ -38,7 +38,9 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
+import uuid
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from functools import lru_cache
@@ -548,8 +550,51 @@ def _write_record(
         record["run_dir"] = str(run_dir)
     if tree is not None:
         record["tree"] = [{"pid": p, "started": s} for p, s in tree.items()]
-    path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    _replace_atomically(path, json.dumps(record) + "\n")
     return path
+
+
+def _replace_atomically(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` so a reader sees the old or the new content, never an empty or partial file.
+
+    The text goes to a uniquely named temp file in the same directory (same
+    file system, so ``os.replace`` is atomic; the name does not end in
+    ``.json``, so a sweep never takes it for a record), then replaces the
+    record. No fsync: a record only has to survive a process crash, not power
+    loss; after power loss the agents it names are gone too. A failed write
+    leaves no temp file behind. An existing record keeps its permissions and
+    its owner and group; when the owner cannot be set, that record is rewritten
+    in place (the owner stays, atomicity is given up). The mode semantics match
+    ``file_io._write_atomic`` with ``mode=None``, the function this one is to be
+    unified with.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp")
+    try:
+        # 0o666 before the umask, as write_text creates the file.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        in_place = False
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            try:  # the replacement is a new inode: carry the existing record's mode and owner over
+                original = os.stat(path)
+            except FileNotFoundError:
+                original = None  # a new record keeps the mode and owner a plain write gives it
+            if original is not None:
+                os.fchmod(handle.fileno(), original.st_mode & 0o7777)
+                created = os.fstat(handle.fileno())
+                if (created.st_uid, created.st_gid) != (original.st_uid, original.st_gid):
+                    try:
+                        os.fchown(handle.fileno(), original.st_uid, original.st_gid)
+                    except PermissionError:
+                        in_place = True  # may not set the owner: keep the owner, give up atomicity
+        if in_place:
+            logger.warning("cannot keep the owner of agent record %s on an atomic replace; rewriting it in place", path)
+            path.write_text(text, encoding="utf-8")
+        else:
+            os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _drop_record(path: Path, started: str | None) -> None:
@@ -645,6 +690,20 @@ def own_records(runtime_root: Path, *, run_dir: Path | None = None) -> None:
     _owner_run_dir = run_dir.resolve() if run_dir is not None else None
 
 
+_REREAD_DELAY_SEC = 0.2
+# A temp file older than this belongs to a writer that died between write and replace.
+_STALE_TMP_SEC = 300.0
+
+
+def _parse_record(path: Path) -> dict[str, Any] | None:
+    """The record at ``path``, or None when it is empty, not JSON or not an object; a missing file raises."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+    return record if isinstance(record, dict) else None
+
+
 async def sweep(runtime_root: Path) -> None:
     """End what agents of a previous server on ``runtime_root`` left running, then record this server's agents.
 
@@ -669,11 +728,24 @@ async def sweep(runtime_root: Path) -> None:
     orphans: list[int] = []
     ends: dict[Path, list[tuple[_Orphan, str]]] = {}
     keep: set[Path] = set()
+    for leftover in directory.glob(".*.tmp"):
+        try:
+            if time.time() - leftover.stat().st_mtime > _STALE_TMP_SEC:
+                leftover.unlink(missing_ok=True)
+        except OSError:
+            pass
     for path in sorted(directory.glob("*.json")):
         try:
-            record = json.loads(path.read_text(encoding="utf-8"))
+            record = _parse_record(path)
+            if record is None:  # unreadable: a writer may be replacing it, so look once more before judging
+                await asyncio.sleep(_REREAD_DELAY_SEC)
+                record = _parse_record(path)
+            if record is None:
+                raise ValueError("unreadable")
             pid, started = int(record["pid"]), str(record["started"])
             server = (int(record["server_pid"]), str(record["server_started"]))
+        except FileNotFoundError:
+            continue  # removed meanwhile
         except (OSError, ValueError, KeyError, TypeError):
             logger.warning("removing the unreadable agent record %s", path.name)
             path.unlink(missing_ok=True)

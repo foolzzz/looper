@@ -272,6 +272,8 @@ def read_deny_entries(environment: Mapping[str, str], runtime_root: Path,
         home / ".gnupg",  # GPG keys
         home / "Library" / "Keychains",  # the login keychain: the CLI sandbox lets `security` reach it (Claude Code's
         # own login, git hosting tokens), and a sandboxed Bash can read an item whose ACL trusts /usr/bin/security
+        # The agy CLI's own state beside the keychain item that holds its login (its ``~/.gemini`` is in ``logins``).
+        home / "Library" / "Application Support" / "antigravity",
         *(home / name for name in (*HOME_CREDENTIAL_FILES, *HOME_CREDENTIAL_DIRS, *HOME_HISTORY_FILES,
                                    *HOME_BROWSER_PATHS)),
         *(config_home / name for name in (*CONFIG_CREDENTIAL_DIRS, *CONFIG_CREDENTIAL_FILES)),  # CLI credential stores

@@ -358,10 +358,12 @@ class DshRuntime(RuntimeAdapter):
     capabilities = frozenset({Capability.RUN, Capability.MCP, Capability.RESIDENT_SESSION, Capability.RESUME,
                               Capability.NO_TOOLS})
     # What it serves: every shape it served before its tool-less launch, then the final text reply of a spawned
-    # tool-less run (the advisor, its judge, the outbound check and the memory roles). The processor's extraction
-    # stays refused.
-    result_shapes = frozenset({ResultShape.MANAGER_TURNS, ResultShape.TASK_MANAGER_TURNS, ResultShape.PLANNER_TURNS,
-                               ResultShape.WORK_RUN, ResultShape.REVIEW_RUN, ResultShape.REPLY_TEXT})
+    # tool-less run (the advisor, its judge, the outbound check and the memory roles) and the processor's run over a
+    # batch of messages (its uses and the leads check): every role whose launch has no tool. TASK_MANAGER_TURNS is
+    # not declared: the task Manager needs a Claude Code sandbox and DSH was not verified for that result shape.
+    result_shapes = frozenset({ResultShape.MANAGER_TURNS, ResultShape.PLANNER_TURNS,
+                               ResultShape.WORK_RUN, ResultShape.REVIEW_RUN, ResultShape.REPLY_TEXT,
+                               ResultShape.EXTRACTION})
     protocols = frozenset({ApiProtocol.ANTHROPIC_MESSAGES})
     auth_kinds = frozenset({AuthKind.API_KEY})
     effort_levels = EFFORT_LEVELS

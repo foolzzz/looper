@@ -2,8 +2,8 @@
 
 ``BEFORE`` is the table as it stood before DSH opened the outbound check and the two memory roles, recorded from
 the code of that time (what ``servable_roles``, ``check_roles`` and the model-use check answered for each runtime
-and each role). Every cell must still be what it was, except DSH x {outbound_check, memory_draft, memory_retro},
-which become accepted. A refusal's text lists the roles the runtime runs, so DSH's listing is compared with that
+and each role). Every cell must still be what it was, except DSH x {outbound_check, memory_draft, memory_retro,
+processor, leads_check}, which become accepted. A refusal's text lists the roles the runtime runs, so DSH's listing is compared with that
 list masked.
 """
 
@@ -19,10 +19,11 @@ from looper.agents.agent_settings import AgentType
 from looper.agents.model_uses import _role_reasons
 from looper.agents.profile_registry import RegistryError, check_roles, servable_roles
 
-OPENED_ON_DSH = {"outbound_check", "memory_draft", "memory_retro"}
-# Refused on DSH in this change and explicitly: their result is read as extracted items, a shape DSH was not
-# verified for.
-STILL_REFUSED_ON_DSH = {"processor", "leads_check"}
+OPENED_ON_DSH = {"outbound_check", "memory_draft", "memory_retro", "processor", "leads_check"}
+# The second exception: DSH no longer serves the task Manager (it needs a Claude Code sandbox).
+CLOSED_ON_DSH = {"task_manager"}
+# The two roles whose result is read as extracted items (the processor's four uses and the leads check).
+EXTRACTION_ROLES = {"processor", "leads_check"}
 
 BEFORE = {
     "acp": {
@@ -212,14 +213,19 @@ def test_the_table_has_a_row_for_every_runtime_and_a_cell_for_every_role():
 
 @pytest.mark.parametrize("runtime_type", sorted(BEFORE))
 @pytest.mark.parametrize("role", ROLES)
-def test_every_cell_is_what_it_was_except_the_three_roles_dsh_now_serves(runtime_type, role):
+def test_every_cell_is_what_it_was_except_the_five_roles_dsh_now_serves(runtime_type, role):
     message, reasons = BEFORE[runtime_type][role]
     opened = runtime_type == "dsh" and role in OPENED_ON_DSH
+    closed = runtime_type == "dsh" and role in CLOSED_ON_DSH
     now_reasons = [reason.value for reason in _role_reasons(_profile(runtime_type), AgentType(role))]
     now_message = _check(runtime_type, role)
     if opened:
         assert message is not None and "runtime_excludes_role" in reasons  # it was refused for being excluded
         assert now_message is None and now_reasons == []
+    elif closed:
+        assert message is None  # it was accepted
+        assert "runtime_excludes_role" in now_reasons and now_message is not None
+        assert "task_manager" not in now_message.split("runs only the ", 1)[1]
     else:
         assert now_reasons == reasons
         mask = lambda text: _LIST.sub("runs only the <roles>", text) if text else text
@@ -227,7 +233,7 @@ def test_every_cell_is_what_it_was_except_the_three_roles_dsh_now_serves(runtime
 
 
 @pytest.mark.parametrize("runtime_type", sorted(BEFORE))
-def test_the_roles_a_runtime_serves_are_what_they_were_except_dsh_gaining_the_three(runtime_type):
+def test_the_roles_a_runtime_serves_are_what_they_were_except_dsh_gaining_the_five(runtime_type):
     adapter = runtimes.ADAPTERS[runtime_type]
     now = servable_roles(adapter.capabilities, runtime_type)
     expected = [role for role in BEFORE[runtime_type]["servable"]]
@@ -236,14 +242,14 @@ def test_the_roles_a_runtime_serves_are_what_they_were_except_dsh_gaining_the_th
     assert now == expected
 
 
-def test_the_processor_and_the_leads_check_stay_refused_on_dsh_by_their_result_shape():
+def test_the_processor_and_the_leads_check_are_served_on_dsh_by_their_result_shape():
     dsh = runtimes.ADAPTERS["dsh"]
-    for role in STILL_REFUSED_ON_DSH:
+    for role in EXTRACTION_ROLES:
         assert runtimes.ROLE_RESULT_SHAPES[role] is runtimes.ResultShape.EXTRACTION
-        assert not runtimes.serves_role(dsh, role)
-        assert "runtime_excludes_role" in [r.value for r in _role_reasons(_profile("dsh"), AgentType(role))]
-        assert _check("dsh", role) is not None
-    assert runtimes.ResultShape.EXTRACTION not in dsh.result_shapes
+        assert runtimes.serves_role(dsh, role)
+        assert [r.value for r in _role_reasons(_profile("dsh"), AgentType(role))] == []
+        assert _check("dsh", role) is None
+    assert runtimes.ResultShape.EXTRACTION in dsh.result_shapes
 
 
 def test_every_role_names_the_shape_it_needs():
