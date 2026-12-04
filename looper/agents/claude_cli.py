@@ -2253,9 +2253,13 @@ class ClaudeRunRecorder:
             self._compactions.append(compacted)
 
     async def persist(self, event: dict[str, Any]) -> None:
-        """Write ``event``, once ``account`` has taken it, to the run's record."""
+        """Write ``event``, once ``account`` has taken it, to the run's record.
+
+        Every runtime's consumer writes run output here, so this is where it waits while the control plane cannot
+        confirm its lock (``output_gate``): the consumer stops taking events, and nothing it read is dropped."""
         from . import limit_signals
 
+        await output_gate.wait_open()
         if event.get("type") in ("rate_limit_event", limit_signals.CODEX_EVENT):
             await limit_signals.observe(event, self._provider().id, self._record_id)
         if event.get("type") == limit_signals.CODEX_EVENT:
@@ -2265,18 +2269,24 @@ class ClaudeRunRecorder:
             return
         if self._keep is not None and (event := self._keep(event)) is None:
             return
+        from asyncpg import UniqueViolationError
+
         from ..db import llm_records
 
         compact = _compact_event(event)
         thinking = _is_thinking_progress(event)
+        record_id, seq = self._record_id, self._seq
         try:
-            if thinking and self._thinking_seq is not None and self._thinking_seq == self._seq:
+            if thinking and self._thinking_seq is not None and self._thinking_seq == seq:
                 # One row per thinking phase: keep its latest token estimate.
-                await llm_records.update_event(self._record_id, self._seq, compact)
+                await output_gate.durable(lambda: llm_records.update_event(record_id, seq, compact))
                 return
-            self._seq += 1
-            self._thinking_seq = self._seq if thinking else None
-            await llm_records.append_events(self._record_id, [(self._seq, compact)])
+            self._seq = seq = seq + 1
+            self._thinking_seq = seq if thinking else None
+            # Retried with the same seq if the degraded state began while it was under way; a key conflict on
+            # the retry means the first attempt committed before its connection was ended.
+            await output_gate.durable(lambda: llm_records.append_events(record_id, [(seq, compact)]),
+                                      stored_if=UniqueViolationError)
         except Exception:
             logger.warning("could not record event for %s", self._agent_id, exc_info=True)
             if self.on_persist_failure is not None:
@@ -2372,8 +2382,9 @@ class ClaudeRunRecorder:
         self._last_heartbeat = now
         from ..db import llm_records
 
+        record_id = self._record_id
         try:
-            await llm_records.touch_record(self._record_id)
+            await output_gate.durable(lambda: llm_records.touch_record(record_id))
         except Exception:
             logger.warning("could not record heartbeat for %s", self._agent_id, exc_info=True)
             if self.on_persist_failure is not None:
@@ -2407,8 +2418,9 @@ class ClaudeRunRecorder:
         bill = self._interrupted_bill()
         if bill.usage == Usage():
             return
+        record_id = self._record_id
         try:
-            await llm_records.checkpoint_usage(self._record_id, bill.usage, bill.source.value)
+            await output_gate.durable(lambda: llm_records.checkpoint_usage(record_id, bill.usage, bill.source.value))
         except Exception:
             logger.warning("could not checkpoint llm usage for %s", self._agent_id, exc_info=True)
 

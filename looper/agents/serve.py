@@ -716,7 +716,7 @@ class Fence:
         proc_tree.fence_spawns()
         if self.lease is not None and self.lease.loss_kind is not None and self.runtime_root is not None:
             overload_recovery.write(self.runtime_root, self.lease.loss_kind.value,
-                                    streams_paused_seconds=output_gate.paused_seconds())
+                                    streams_paused_seconds=output_gate.current_pause_seconds())
         loop = asyncio.get_running_loop()
         if self._backstop is None:
             self._backstop = loop.call_later(SHUTDOWN_DEADLINE_SEC, self.exit, EXIT_LOCK_LOST)
@@ -766,7 +766,7 @@ class Fence:
         proc_tree.fence_spawns()
         if self.runtime_root is not None:
             overload_recovery.write(self.runtime_root, overload_recovery.DEGRADED_RESTART,
-                                    streams_paused_seconds=output_gate.paused_seconds())
+                                    streams_paused_seconds=output_gate.current_pause_seconds())
         loop = asyncio.get_running_loop()
         self._backstop = loop.call_later(SHUTDOWN_DEADLINE_SEC, self.exit, EXIT_LOCK_LOST)
         if self.http_server is not None:
@@ -1482,13 +1482,21 @@ async def _run_agent_system_watched(
             expiry = worker_pool.schedule_candidate_expiry if lease is not None else None
             delayed = overload_exit is not None and overload_exit.kind in (LossKind.UNCONFIRMED.value,
                                                                            overload_recovery.DEGRADED_RESTART)
+
+            def after_delayed_resume() -> None:
+                # The exit record goes only once the delayed resume ran: a server that exits again while it
+                # waits leaves the record, so the next start delays too.
+                overload_recovery.clear(runtime_root)
+                if expiry is not None:
+                    expiry()
+
             await carry_on_tasks(task_router, left_running,
                                  after_overload=delayed_carry_on if delayed else None,
-                                 after_resume=expiry if delayed else None,
+                                 after_resume=after_delayed_resume if delayed else None,
                                  streams_paused_seconds=overload_exit.streams_paused_seconds if delayed else 0.0)
             if overload_exit is not None and not delayed:  # proven loss: resumed at once, the operator still told
                 await note_proven_exit(left_running, overload_exit.streams_paused_seconds)
-            if overload_exit is not None:
+            if overload_exit is not None and not delayed:
                 overload_recovery.clear(runtime_root)
             await failure_service.restore()
             if expiry is not None and not delayed:
