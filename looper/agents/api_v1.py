@@ -18,7 +18,7 @@ from typing import Any, Literal
 import looper
 from .action_levels import ActionLevel
 
-from .ops import ErrorCode, ErrorDetails, OpError, Tool
+from .ops import SELF, TOOL_CLIENT_CONFIRM, ClientConfirm, ClientConfirmRule, ErrorCode, ErrorDetails, OpError, Tool
 
 API_VERSION = 1
 
@@ -79,7 +79,7 @@ def answer_status(answer: Mapping[str, Any]) -> str:
     status = answer.get("status")
     if status == "ok":
         return OK
-    if status == "needs_confirmation":
+    if status in ("needs_confirmation", "pending_operator"):
         return ACCEPTED
     return STATUS.get(ErrorCode(answer["error"]["code"]), _DEFAULT_STATUS)
 
@@ -123,6 +123,9 @@ class Operation:
     # decide it. Not in the OpenAPI document.
     level: ActionLevel = ActionLevel.INSIDE
     level_of: Callable[[Mapping[str, Any]], Awaitable[ActionLevel]] | None = None
+    # Who confirms a client's call (``ops.ClientConfirmRule``): by default the client itself; ``OPERATOR(...)`` stores
+    # the call as a request that only the operator confirms (``agents/client_requests.py``).
+    client_confirm: ClientConfirmRule = SELF
 
 
 def _summary(description: str) -> str:
@@ -311,7 +314,8 @@ def tool_operations(tools: Sequence[Tool]) -> list[Operation]:
                 operation_id=base, method="POST", path=f"{PREFIX}/ops/{base}", summary=_summary(description),
                 description=description, request=copy.deepcopy(dict(tool.schema)),
                 result=results[base], tool=tool.name, risk=tool.risk.value,
-                confirms=tool.risk.value != "read" or tool.escalate is not None))
+                confirms=tool.risk.value != "read" or tool.escalate is not None,
+                client_confirm=TOOL_CLIENT_CONFIRM.get(tool.name, SELF)))
             continue
         for action in actions:
             request = copy.deepcopy(dict(tool.schema))
@@ -327,7 +331,8 @@ def tool_operations(tools: Sequence[Tool]) -> list[Operation]:
                 operation_id=operation_id, method="POST", path=f"{PREFIX}/ops/{base}/{action}",
                 summary=_summary(description), description=description, request=request,
                 result=results[operation_id], tool=tool.name, action=action, risk=risk,
-                confirms=risk != "read" or tool.escalate is not None))
+                confirms=risk != "read" or tool.escalate is not None,
+                client_confirm=TOOL_CLIENT_CONFIRM.get(tool.name, SELF)))
     return operations
 
 
@@ -523,6 +528,14 @@ def _responses(operation: Operation) -> dict[str, Any]:
                                             "and the confirmation_id; this is not an operator approval",
                             "content": {"application/json": {"schema": {
                                 "$ref": "#/components/schemas/OpNeedsConfirmation"}}}}
+    if operation.client_confirm.who is ClientConfirm.OPERATOR:
+        responses["202"] = {"description": "needs_confirmation, or pending_operator when the call carries what only "
+                                           "the operator confirms: nothing was applied; the operator confirms it, "
+                                           "and the client reads the outcome with client_requests.status",
+                            "content": {"application/json": {"schema": {"oneOf": [
+                                {"$ref": "#/components/schemas/OpNeedsConfirmation"},
+                                _object({"status": {"const": "pending_operator"}, "request_id": _STR,
+                                         "expires_at": _STR, "shown": _array(_STR)}, closed=True)]}}}}
     responses["default"] = {"description": "error", "content": {"application/json": {"schema": {
         "$ref": "#/components/schemas/OpError"}}}}
     return responses
@@ -541,6 +554,8 @@ def _path_item(operation: Operation) -> dict[str, Any]:
         item["x-looper-cli"] = False
     if operation.operator_only:
         item["x-looper-operator-only"] = True
+    if operation.client_confirm.who is ClientConfirm.OPERATOR:
+        item["x-looper-client-confirm"] = {"who": "operator", "fields": sorted(operation.client_confirm.fields)}
     if operation.method == "POST":
         item["parameters"] = [{"name": "X-Looper-Session", "in": "header", "required": False,
                                "description": "Confirmations belong to this session of the client (default: "
