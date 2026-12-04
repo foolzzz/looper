@@ -1421,3 +1421,13 @@ def _temporary_vault_worktrees(monkeypatch, tmp_path):
     """Filesystem transaction defaults in tests must never create real home worktrees."""
     from looper.agents import vault_commit
     monkeypatch.setattr(vault_commit, "default_worktree_root", lambda: tmp_path.parent / f"{tmp_path.name}-vault-worktrees")
+
+
+@pytest.fixture(autouse=True)
+def _runner_join_bound_is_normal():
+    """A service stop shortens the tool-join bound process-wide; no test may inherit that."""
+    from looper.agents.runtimes.runner import turn
+
+    turn.reset_service_shutdown()
+    yield
+    turn.reset_service_shutdown()
