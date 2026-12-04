@@ -411,10 +411,8 @@ class RunnerBridge:
         entry.settled = asyncio.get_running_loop().create_future()
         entry.worker = asyncio.create_task(self._updates(entry))
         try:
-            accepted = await self.request("session/prompt", {"session_id": session_id, "trace_id": trace_id,
+            return await self.request("session/prompt", {"session_id": session_id, "trace_id": trace_id,
                 "text": text, "tools": tools or []}, _entry=entry)
-            entry.turn_tools = accepted.get("tools") if isinstance(accepted, dict) else None
-            return accepted
         except (RpcFailure, p.ProtocolError) as error:
             if not isinstance(error, RpcFailure) and entry.prompt_sent:
                 self._fail(ConnectionLost("runner protocol-error: prompt rejected"))
@@ -564,6 +562,8 @@ class RunnerBridge:
                         result = p.decode_result(pending.method, message.result, pending.params)
                         if pending.entry is not None:
                             pending.entry.accepted = pending.entry.session_started = True
+                            # Before ``ready``: the turn's first event is delivered after the host saw what the runner admits.
+                            pending.entry.turn_tools = result.get("tools")
                             pending.entry.ready.set()
                         pending.future.set_result(result)
                 elif isinstance(message, p.Request):

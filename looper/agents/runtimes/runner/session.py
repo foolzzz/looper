@@ -133,6 +133,13 @@ class RunnerSession:
         self._done: asyncio.Event | None = None
         self._closing = False
         self._resume_lost = False
+        self._turn_check: Callable[[list[str] | None], str | None] | None = None
+        self.turn_mismatch: str | None = None  # why the last turn's check refused it (the turn was stopped)
+
+    @property
+    def resume_lost(self) -> bool:
+        """The saved session this one was asked to load is gone: the next turn has nothing to continue."""
+        return self._resume_lost
 
     @property
     def startup_report(self) -> dict | None:
@@ -228,6 +235,11 @@ class RunnerSession:
     def set_turn_tools(self, tools: TurnTools) -> None:
         self._tools = tools
 
+    def set_turn_check(self, check: Callable[[list[str] | None], str | None]) -> None:
+        """For the next turn: ``check(tools the runner admitted for the prompt)`` returns why the turn must not run
+        (None: fine). A refused turn is cancelled and none of its events is delivered; ``turn_mismatch`` says why."""
+        self._turn_check = check
+
     def set_turn_budget(self, *, provider_id: str, model: str, price: Price | None,
                         limits: Callable[[], Awaitable[TurnLimits]], max_requests: int = 30) -> None:
         self._budget = dict(provider_id=provider_id, model=model, price=price, limits=limits,
@@ -266,6 +278,7 @@ class RunnerSession:
             raise ProtocolError(ErrorCode.SESSION_BUSY)
         self._done, self._cancel = asyncio.Event(), cancel or TurnCancel.never()
         trace = str(uuid4())
+        self.turn_mismatch = None
         def unregister():
             pass
         entry = None
@@ -309,8 +322,18 @@ class RunnerSession:
 
             self._turn = RunnerTurn(session_id=sid, trace_id=trace, role=descriptor.role, tools=tools,
                 prior_totals=self._totals, prior_model_usage=self._models, cancel=capped, **budget)
+            checked = False
+
             async def emit(event):
-                nonlocal initialized
+                nonlocal initialized, checked
+                if self._turn_check is not None and not checked:
+                    # The first event follows the prompt's acceptance, whose result carries the admitted tools.
+                    checked = True
+                    self.turn_mismatch = self._turn_check(bridge.sessions[sid].turn_tools)
+                    if self.turn_mismatch is not None:
+                        self._request_cancel()
+                if self.turn_mismatch is not None and event.get("type") != "result":
+                    return
                 # An opened session owns the resume brief only after accepting this prompt.
                 event["session_started"] = bridge.sessions[sid].session_started
                 if event.get("type") == "system" and event.get("subtype") == "init":
@@ -383,7 +406,7 @@ class RunnerSession:
             finally:
                 logger.info("runner turn end runner_id=%s session_id=%s trace_id=%s outcome=%s",
                     self.runner_id, self._lease.session_id if self._lease else None, trace, outcome)
-                self._tools = self._budget = self._turn = self._cancel = self._cancelling = None
+                self._tools = self._budget = self._turn = self._cancel = self._cancelling = self._turn_check = None
                 done, self._done = self._done, None
                 done.set()
 
