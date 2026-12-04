@@ -48,6 +48,41 @@ def problem(runtime_type: str) -> Problem | None:
     return None
 
 
+OPERATOR_ONLY_REASON = "operator_only"
+
+
+def edit_refusal(profile_name: str, runtime_type: str, *, operator: bool) -> tuple[str, str] | None:
+    """Why an edit may not move a profile the task Manager uses onto ``runtime_type``: ``(reason, message)``, or None.
+
+    Losing the shell sandbox takes an operator act: any other caller (a Manager tool, an API client, a client's
+    configuration import) is refused for a runtime without one. The operator is refused only while the setting
+    requires a sandbox; otherwise the save carries the notice. A runtime Looper cannot start the task Manager on is
+    left to the checks it had before (launch refuses it).
+    """
+    adapter = _adapter(runtime_type)
+    if adapter is not None and adapter.shell_sandbox:
+        return None
+    if not operator:
+        return OPERATOR_ONLY_REASON, (
+            f"Agent Profile {profile_name!r} is selected for the task Manager: moving it to a runtime without a "
+            "shell sandbox needs the operator (the dashboard or the operator credential)")
+    if problem(runtime_type) is Problem.SANDBOX_REQUIRED:
+        return SANDBOX_REQUIRED_REASON, sandbox_required_text(profile_name)
+    return None
+
+
+def check_edit(profile_name: str, runtime_type: str, *, operator: bool) -> None:
+    """``edit_refusal`` as the typed refusal of a profile edit (``OpError``: forbidden or invalid)."""
+    from .ops import ErrorCode, OpError
+
+    found = edit_refusal(profile_name, runtime_type, operator=operator)
+    if found is None:
+        return
+    reason, message = found
+    raise OpError(ErrorCode.FORBIDDEN if reason == OPERATOR_ONLY_REASON else ErrorCode.INVALID, message,
+                  details={"reason": reason})
+
+
 def sandbox_required_text(profile_name: str) -> str:
     return (f"Profile {profile_name}: its runtime has no shell sandbox and {SETTING} is required; "
             f"an operator can set {SETTING} to not_required.")

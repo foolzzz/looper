@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from ...db import llm_records as db_llm_records, projects as db_projects, managers as db_managers
-from .. import catalog, profile_registry, projects, task_manager_runtime
+from .. import catalog, profile_registry, projects
 from ..agent_settings import SettingsError, SettingsNotFound
 from ..model_names import MODEL_NAME_SCHEMA
 from ..run_usage import CostStatus
@@ -453,12 +453,8 @@ async def _profiles(call: Call) -> dict[str, Any]:
         manager_id = call.manager_id if call.scoped else None
         if action == "create":
             return _profile_answer(await answered(profile_registry.create_profile(fields, manager_id=manager_id)), registry)
-        answer = _profile_answer(await answered(profile_registry.update_profile(
-            profile["profile_id"], fields, manager_id=manager_id)), registry)
-        # Changing the runtime of a profile the task Manager uses: the factual notice rides in the warnings.
-        if found := await task_manager_runtime.in_use_notice(profile["profile_id"]):
-            answer["warnings"] = [*answer["warnings"], found["message"]]
-        return answer
+        return _profile_answer(await answered(profile_registry.update_profile(profile["profile_id"], fields,
+                                                                              manager_id=manager_id)), registry)
     await _unshared(call, profile_registry.delete_profile(profile["profile_id"]), profile)
     return {"deleted": profile["name"]}
 

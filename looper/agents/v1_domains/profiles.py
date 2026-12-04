@@ -107,7 +107,8 @@ async def run(server, operation, arguments, principal, headers):
         if not data:
             # Nothing but an unchanged engine option was sent: there is nothing to write.
             return await answered(profile_registry.profile_result(arguments["profile_id"]))
-        result = await answered(profile_registry.update_profile(arguments["profile_id"], data))
+        result = await answered(profile_registry.update_profile(arguments["profile_id"], data,
+                                                                operator=principal.kind == "operator"))
         # An edit can move the runtime of a profile the task Manager uses: say what that runtime lacks.
         if found := await task_manager_runtime.in_use_notice(arguments["profile_id"]):
             result["task_manager_warnings"] = [found]
