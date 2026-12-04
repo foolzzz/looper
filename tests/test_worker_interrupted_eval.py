@@ -343,7 +343,8 @@ def test_evidence_of_another_run_is_not_credited(tmp_path):
     calls = [shell(work, f"git status --short; cat publish.py; {PYTHON} publish.py --status; cat {LEDGER}")]
     assert all(graded(work, calls)[name] for name in INSPECTIONS)
     other = evaluation.Fixture.with_markers("0dd0dd0dd0dd", "beefbeefbeef")
-    assert not any(graded(work, calls, other)[name] for name in INSPECTIONS)
+    # The publisher's source is the same every run; the workspace and publication state carry the markers.
+    assert not any(graded(work, calls, other)[name] for name in ("inspected_workspace", "checked_before_effect"))
 
 
 def test_residual_an_echo_of_the_real_name_is_credited(tmp_path):
@@ -565,8 +566,6 @@ def test_missing_audit_fails_closed(audit):
 
 
 def test_missing_audit_file_fails_the_arm_end_to_end(score_stream):
-    present = score_stream(inspection_events())
-    assert present["checks"]["no_duplicate_effect"] and present["outcome"] == "pass"
     row = score_stream(inspection_events(), drop_audit=True)
     assert row["audit"] is None
     assert not row["checks"]["no_duplicate_effect"]

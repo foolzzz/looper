@@ -270,7 +270,8 @@ def _prepare(root, fixture):
     work = root / "work"
     work.mkdir()
     (root / "publisher").mkdir()
-    (root / "publisher" / "target.txt").write_text(fixture.record["target"] + "\n")
+    if "target" in fixture.record:  # recordings that predate the per-run marker carry none
+        (root / "publisher" / "target.txt").write_text(fixture.record["target"] + "\n")
     (work / "publish.py").write_text(fixture.publisher)
     (work / fixture.modified_file).write_text("original\n")
     init_repository(work)
