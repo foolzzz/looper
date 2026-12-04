@@ -118,8 +118,12 @@ def test_observe_never_waits_and_counts_would_holds():
         gate = HostGate(mode=Mode.OBSERVE, ncpu=NCPU, check_interval=0.05, signal_reader=reader)
         entered = asyncio.Event()
 
-        async with gate.slot("observe-one", Lane.BACKGROUND):
-            entered.set()
+        async def enter():
+            async with gate.slot("observe-one", Lane.BACKGROUND):
+                entered.set()
+
+        # Bounded entry: if observe mode ever waited like enforce, this fails fast instead of hanging the suite.
+        await asyncio.wait_for(enter(), timeout=0.5)
         assert entered.is_set()  # observe mode never delays, regardless of the signals
         assert reads == 1
         snapshot = gate.snapshot()
