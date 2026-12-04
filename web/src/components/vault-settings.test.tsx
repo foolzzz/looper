@@ -26,14 +26,20 @@ describe("Knowledge vault settings", () => {
   let settings: VaultSettings;
   let put: (body: unknown) => Promise<Response>;
   let fetchMock: ReturnType<typeof vi.fn>;
+  let profileWarning: Record<string, unknown> | null;
 
   beforeEach(() => {
     settings = { ...EMPTY };
     put = async () => Response.json({ status: "ok", result: CONFIGURED });
+    profileWarning = null;
     fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method !== "POST") throw new Error(`Unexpected method: ${init?.method}`);
       if (String(input) === "/api/v1/profile_settings/get") return Response.json({ status: "ok", result: { enabled: false } });
-      if (String(input) === "/api/v1/profile_settings/update") return Response.json({ status: "ok", result: JSON.parse(String(init.body)) });
+      if (String(input) === "/api/v1/profile_settings/update") {
+        const body = JSON.parse(String(init.body));
+        return Response.json({ status: "ok", result: { ...body,
+          ...(body.enabled && profileWarning ? { warnings: [profileWarning] } : {}) } });
+      }
       if (String(input) === "/api/v1/knowledge_vault/update") return put(JSON.parse(String(init.body)));
       if (String(input) === "/api/v1/knowledge_vault/get") return Response.json({ status: "ok", result: settings });
       throw new Error(`Unexpected request: ${input}`);
@@ -188,6 +194,13 @@ describe("Knowledge vault settings", () => {
     expect(JSON.parse(String(sent().body))).toMatchObject({ obs_srv_root: null, obs_srv_scope: "whole_vault" });
   });
 
+  it("does not send the admin address, so the server keeps the stored one", async () => {
+    settings = { ...OBS, obs_srv_admin_url: "http://127.0.0.1:19090" };
+    await render();
+    await submit();
+    expect(JSON.parse(String(sent().body))).not.toHaveProperty("obs_srv_admin_url");
+  });
+
   it("sends the token file when that is what is filled in", async () => {
     settings = { ...OBS, obs_srv_token_file: "/etc/obs/token" };
     await render();
@@ -326,6 +339,29 @@ describe("Knowledge vault settings", () => {
     expect(missingNotice()!.textContent).toContain("Example Lark");
     await act(async () => toggle.click());
     expect(missingNotice()).toBeUndefined();
+  });
+
+  it("shows the restricted-session warning on the resident profile switch and clears it when turned off", async () => {
+    profileWarning = {
+      reason: "restricted_sessions_unsupported",
+      message: "Restricted sessions can occur now, but this runtime does not declare the platform-tools launch mode.",
+      fixes: ["Set the bot's operator id in Settings → Channels (My ID).",
+              "Choose an Agent Profile whose runtime declares the platform-tools launch mode."],
+    };
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    await render();
+    const toggle = container.querySelector<HTMLButtonElement>('[role="switch"][aria-label="管家常驻画像"]')!;
+    expect(container.querySelector("[data-setting-warnings]")).toBeNull();
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    const warning = container.querySelector("[data-setting-warnings]") as HTMLElement;
+    expect(warning).not.toBeNull();
+    expect(warning.textContent).toContain("运行时不支持受限会话（仅平台工具）");
+    expect(warning.querySelectorAll("li")).toHaveLength(2);
+    // Switching it off clears the warning; the off response carries none.
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(container.querySelector("[data-setting-warnings]")).toBeNull();
   });
 
   it("turns off the vault with only path=null and clears the form", async () => {

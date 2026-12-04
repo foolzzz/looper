@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { AgentProfileSelect } from "@/components/agent-profiles";
 import { CollapsibleRow } from "@/components/collapsible-row";
+import { ProviderNotices } from "@/components/provider-notices";
 import { LABEL, SELECT } from "@/components/registry-ui";
 import {
   confirmSubscriptionTarget,
@@ -27,6 +28,7 @@ import {
   type ScheduleCreate,
   type ScheduleCatchUp,
   type ScheduleFields,
+  type ProviderNotice,
   type ScheduleInfo,
   type ScheduleKind,
   type ScheduleLimits,
@@ -1620,6 +1622,7 @@ function SubscriptionForm({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
+  const [providerNotices, setProviderNotices] = useState<ProviderNotice[] | undefined>();
   const set = <K extends keyof SubDraft>(key: K, value: SubDraft[K]) => { setDraft((d) => ({ ...d, [key]: value })); setSaved(false); };
   const toggle = <T extends string>(list: T[], value: T): T[] => list.includes(value) ? list.filter((v) => v !== value) : [...list, value];
   const fields = subFieldsOf(draft, limits);
@@ -1673,6 +1676,7 @@ function SubscriptionForm({
           ...(daily_budget_equivalent_usd != null ? { daily_budget_equivalent_usd } : {}), ...(notify_target ? { notify_target } : {}),
         });
       if (schedule) { setDraft(subDraftOf(next, limits)); setSaved(true); }
+      setProviderNotices(next.notices);
       onSaved(next);
     } catch (err) {
       setError(errorText(err));
@@ -1827,6 +1831,7 @@ function SubscriptionForm({
           ]} />
       </fieldset>
 
+      {!dirty && <ProviderNotices notices={providerNotices} />}
       {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
       <div className="flex flex-wrap items-center justify-end gap-2">
         {schedule && <DeleteSchedule schedule={schedule} onDeleted={() => onDeleted?.()} className="mr-auto" />}

@@ -677,6 +677,13 @@ export interface ChatSettingsUpdate {
   ledger_enabled?: boolean | null;
 }
 
+/** A typed, non-blocking warning returned next to a successful settings save. */
+export interface SettingWarning {
+  reason: string;
+  message: string;
+  fixes: string[];
+}
+
 /** Operator-only session routing controls, independent of client chat settings. */
 export interface SessionRoutingSettings {
   /** Whether the default Manager gives each group and each other sender's direct chat a session of its own. Off by default. */
@@ -685,6 +692,8 @@ export interface SessionRoutingSettings {
   max_resident: number;
   /** Present when an update turns session routing on: bots with no operator id. Empty when every bot has one. */
   missing_operator_ids?: MissingOperatorBot[];
+  /** Present when an update enables a setting whose restricted sessions the current runtime cannot start. */
+  warnings?: SettingWarning[];
 }
 
 export interface SessionRoutingSettingsUpdate {
@@ -1599,6 +1608,8 @@ export interface ScheduleRunInfo {
 }
 
 export interface ScheduleInfo {
+  /** Only the answer of a save that moved the processor to another provider. */
+  notices?: ProviderNotice[];
   kind: ScheduleKind;
   /** A subscription schedule's stream. */
   subscription?: SubscriptionInfo;
@@ -1833,10 +1844,10 @@ export async function fetchSchedule(scheduleId: string): Promise<ScheduleInfo> {
 
 /** Send only the fields to change; enabling sets the next fire time from now, disabling clears it. */
 export async function updateSchedule(scheduleId: string, fields: ScheduleUpdate): Promise<ScheduleInfo> {
-  const result = await callV1<{ schedule: ScheduleInfo }>(
+  const result = await callV1<{ schedule: ScheduleInfo; notices?: ProviderNotice[] }>(
     "/api/v1/schedule_admin/update", { schedule_id: scheduleId, fields });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
-  return result.schedule;
+  return result.notices ? { ...result.schedule, notices: result.notices } : result.schedule;
 }
 
 /** The operator's word on a subscription's push target as it is now (they were shown `subscription.confirmation`). */
@@ -4675,15 +4686,36 @@ export interface LayerState {
 }
 
 /** Settings (the system layer) and each role's layer, with what applies to each role outside any project. */
+/** A save of the processor's Agent Profile moved a subscription's next run to another provider (a fact, not a
+ * warning): its pending messages, at most `max_events` of the last `max_age_minutes`, go to `provider`. */
+export interface ProviderNotice {
+  kind: "processor_provider_change";
+  provider_id: string;
+  provider: string;
+  previous_provider: string | null;
+  schedule_id: string;
+  schedule_name: string;
+  project_id: string;
+  max_events: number;
+  max_age_minutes: number;
+}
+
 export interface AgentSettings {
+  /** Only a save of the processor's profile carries these, and only when a provider changed. */
+  notices?: ProviderNotice[];
+  notices_omitted?: number;
   limits: SettingLimits;
   /** `boundaries`: what the runs of roles a task's Planner defines end with, and where it comes from. */
   system: LayerState & { boundaries: { value: string; source: "builtin" | "system" } };
   roles: Record<AgentRole, LayerState>;
+  /** Present when a role-layer save would start restricted sessions the chosen runtime cannot run. */
+  warnings?: SettingWarning[];
 }
 
 /** A project's layer and its roles' layers, with what applies to each role in the project. */
 export interface ProjectAgentSettings {
+  notices?: ProviderNotice[];
+  notices_omitted?: number;
   project_id: string;
   limits: SettingLimits;
   project: { values: LayerValues };
@@ -4707,8 +4739,8 @@ export async function updateSystemSettings(fields: LayerUpdate): Promise<AgentSe
   return result;
 }
 
-/** A role's layer (Settings → Roles). */
-export async function updateRoleSettings(role: AgentRole, fields: LayerUpdate): Promise<AgentSettings> {
+/** A role's layer (Settings → Roles). ``role`` is the server's role id, including the task Manager. */
+export async function updateRoleSettings(role: string, fields: LayerUpdate): Promise<AgentSettings> {
   const result = await callV1<AgentSettings>("/api/v1/agent_settings/update_role", { role, values: fields });
   if ("status" in result) throw new V1Error(202, "unavailable", "Settings update needs explicit confirmation.");
   return result;
@@ -5334,6 +5366,8 @@ export interface VaultSettings {
   token_configured?: boolean;
   obs_srv_token_file?: string | null;
   obs_srv_vault?: string | null;
+  /** The vault server's admin address, when the setting names one (the settings page does not edit it). */
+  obs_srv_admin_url?: string | null;
   /** The folder the obs-srv backend is confined to, and the scope in force (null: not configured, refused for use). */
   obs_srv_root?: string | null;
   obs_srv_scope?: "root" | "whole_vault" | null;
@@ -5373,6 +5407,8 @@ export interface ResidentProfileSettings {
   group_isolation_reason: "routing" | "profile_on" | "main_holds_profile" | null;
   /** Present only while the stored switch is on: enabled bots with no operator id. */
   missing_operator_ids?: MissingOperatorBot[];
+  /** Present when turning the profile on would start restricted sessions the current runtime cannot run. */
+  warnings?: SettingWarning[];
 }
 
 export async function fetchResidentProfileSettings(): Promise<ResidentProfileSettings> {
