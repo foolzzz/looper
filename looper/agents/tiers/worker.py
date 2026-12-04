@@ -1372,7 +1372,12 @@ class WorkerPool:
             if isinstance(wp.handle, KeptRun):
                 wp.handle.fence()
 
-    async def detach_kept(self, *, epoch: int, timeout: float = 3.0) -> dict[DetachKind, list[str]]:
+    async def detach_kept(self, *, epoch: int, timeout: float = 3.0,
+                          guarded: bool = False) -> dict[DetachKind, list[str]]:
+        """Hand every clean kept run to the next controller (``KeptRun.detach``); the others are left to the caller.
+        ``guarded``: the control plane is giving up its lock without a planned stop (a lock it can no longer confirm,
+        or a restart out of a long degraded state): records are written only under ``KeptRun.detach``'s guard, and
+        launches still starting are not waited for (the exit's own deadline bounds the whole step)."""
         self._detaching_kept = True
         starting = []
         for wid, wp in list(self._active.items()):
@@ -1386,7 +1391,10 @@ class WorkerPool:
             elif wp.handle.state is KeptRunState.STARTING:
                 # No launch has begun: cancellation leaves the persisted step for re-dispatch.
                 self._tasks[wid].cancel()
-        if starting:
+        if guarded:
+            for waiting in starting:
+                waiting.cancel()  # only the wait: the launch goes on, and the next start ends the run it made
+        elif starting:
             # Launch and channel.start have their own timeouts. Never cancel a launch that may
             # already have spawned its child just because the detach transport budget expired.
             await asyncio.gather(*starting)
@@ -1404,8 +1412,8 @@ class WorkerPool:
                 if isinstance(wp.handle, KeptRun) and wp.handle.state is KeptRunState.ATTACHED
                 and wid in self._tasks]
 
-        detaching = [asyncio.create_task(handle.detach(epoch=epoch, timeout=timeout)) if recorder is not None
-                     else None for _, handle, _, recorder in runs]
+        detaching = [asyncio.create_task(handle.detach(epoch=epoch, timeout=timeout, guarded=guarded))
+                     if recorder is not None else None for _, handle, _, recorder in runs]
         active = [task for task in detaching if task is not None]
         if active:
             _, pending = await asyncio.wait(active, timeout=remaining())

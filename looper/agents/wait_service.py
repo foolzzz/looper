@@ -32,7 +32,7 @@ from typing import Any
 
 from .. import child_env
 from ..db import activity as db_activity, projects as db_projects, tasks as db_tasks, waits as db_waits
-from . import host_admission, proc_tree, waits
+from . import host_admission, proc_tree, thread_spawn, waits
 from .lanes import Lane
 from .supervisor import RECANCEL_SEC, cancel_tasks
 from .bus import MessageBus
@@ -343,7 +343,7 @@ async def run_github_pr(check: GithubPrCheck, baseline: Mapping[str, Any] | None
                         work_dir: str | None = None) -> Outcome:
     """View ``check`` with ``gh`` and say whether it is ready. ``baseline`` is the previous ``{head, comments}``."""
     try:
-        process = await asyncio.create_subprocess_exec(
+        process = await thread_spawn.start(
             gh, "pr", "view", str(check.number), "--repo", check.repo, "--json", _JSON_FIELDS,
             cwd=work_dir, env=child_env.inherited(), stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)

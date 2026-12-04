@@ -34,6 +34,10 @@ MAX_UNCERTAIN_SECONDS = 120.0
 RECHECK_INTERVAL_SECONDS = 1.0
 HOLDER_CHECK_TIMEOUT_SECONDS = 30.0
 HOLDER_RECHECK_SECONDS = 30.0
+# Degraded this long although a fresh connection still shows this server as the holder, the server restarts the
+# planned way (``on_restart``): it hands its clean kept runs over while the lock is still its own, then releases it.
+# Every write and spawn is refused while degraded, and only a new lock connection ends that state.
+DEGRADED_RESTART_SECONDS = 600.0
 EXIT_LOCK_LOST = 75
 EPOCH_KEY = "control_plane_epoch"
 
@@ -108,6 +112,9 @@ class ControlPlaneLease:
         # Called with (seconds uncertain, seconds run output was paused) when a degraded episode ends in
         # confirmation: the database was read-only during it, so whatever tells the operator runs now.
         self.on_recovered: Callable[[float, float], None] | None = None
+        # Called once when the lease has been degraded for DEGRADED_RESTART_SECONDS with a fresh connection still
+        # showing this server as the holder; the health checks stop and the lease stays degraded until released.
+        self.on_restart: Callable[[], None] | None = None
         self._paused_at_entry = 0.0
         self._conn = conn
         self._on_lost = on_lost
@@ -251,9 +258,15 @@ class ControlPlaneLease:
                                   "server as the holder", LossKind.UNCONFIRMED)
                         return
                     verified, verify_at = True, time.monotonic() + HOLDER_RECHECK_SECONDS
+                    uncertain = time.monotonic() - entered
+                    if self.on_restart is not None and uncertain >= DEGRADED_RESTART_SECONDS:
+                        logger.error("control plane lock is unconfirmed on the lock connection for %.0f s while a "
+                                     "fresh connection shows this server as the holder; restarting the planned way",
+                                     uncertain)
+                        self.on_restart()
+                        return
                     logger.error("control plane lock is unconfirmed on the lock connection but a fresh connection "
-                                 "shows this server as the holder; staying degraded (%.0f s uncertain)",
-                                 time.monotonic() - entered)
+                                 "shows this server as the holder; staying degraded (%.0f s uncertain)", uncertain)
 
     async def bump_epoch(self) -> int:
         async with self._query_lock:
@@ -272,7 +285,7 @@ class ControlPlaneLease:
             return
         self.state = LeaseState.LOST
         self.loss_kind = kind
-        logger.error("control plane lock lost reason=%s; exiting without touching runs", reason)
+        logger.error("control plane lock lost reason=%s kind=%s; exiting", reason, kind.value)
         self._on_lost(reason)
 
     async def release(self) -> None:

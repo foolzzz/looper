@@ -17,7 +17,8 @@ The sections, in this order (``KINDS``):
 - ``ledger``: the ledger's own open items that wait for the user (a to-do, a decision to confirm, anything overdue),
   while the ledger is on;
 - ``deliveries``: messages of the last ``DELIVERY_WINDOW`` that may not have arrived (``uncertain``: never sent
-  again, so the operator checks), and persisted dropped Lark catch-up windows;
+  again, so the operator checks), persisted dropped Lark catch-up windows, and the stored notice that message leads
+  or intents started paid extraction because their switch defaults to on (``message_parts.default_on_notice``);
 - ``cost``: pending spend holds, while the cost guard enforces limits;
 - ``failure_holds``: environment and breaker holds, while failure handling is in act mode;
 - ``reminders``: terminal not-delivered reminders, until cancelled or seven days after settlement;
@@ -266,13 +267,25 @@ def _delivery_item(row: Mapping[str, Any]) -> dict[str, Any]:
                  **({"reason": row["reason"]} if row.get("reason") else {}))
 
 
+async def _default_on_items() -> list[dict[str, Any]]:
+    """The stored notices that leads or intents spend because their switch defaults to on; until acknowledged."""
+    from . import message_parts
+
+    return [_item(f"message_default_on:{row['kind']}", f"{row['name']}默认开启，已开始付费抽取", since=row["since"],
+                  href=f"#schedules/{row['schedule_id']}" if row["schedule_id"] else None,
+                  source="message_default_on", reason="default_on", fix=row["text"])
+            for row in await message_parts.notices()]
+
+
 async def _deliveries(_: Any, limit: int = SHOWN) -> Read:
     since = datetime.now(timezone.utc) - DELIVERY_WINDOW
     rows, count = (await store.uncertain_deliveries(since, limit, rules_on=True)
                    if await leads_model.rules_enabled() else await store.uncertain_deliveries(since, limit))
     catchup = await _catchup_items()
+    notices = await _default_on_items()
     source_items, source_count = await _source_stream_items(limit)
-    return [*catchup, *source_items, *(_delivery_item(row) for row in rows)][:limit], count + len(catchup) + source_count
+    return ([*catchup, *notices, *source_items, *(_delivery_item(row) for row in rows)][:limit],
+            count + len(catchup) + len(notices) + source_count)
 
 
 def _reminder_item(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -430,7 +443,7 @@ async def _earliest_deliveries(_: Any) -> dict[str, Any] | None:
            if await leads_model.rules_enabled() else await store.earliest_uncertain_delivery(since))
     source = await earliest_active(since=since)
     return _oldest([*([] if row is None else [_delivery_item(row)]), *await _catchup_items(),
-                    *([] if source is None else [source])])
+                    *await _default_on_items(), *([] if source is None else [source])])
 
 
 async def _failure_holds(_: Any) -> Read:

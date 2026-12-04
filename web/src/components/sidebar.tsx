@@ -17,6 +17,8 @@ import {
   Sliders,
   Folder,
   Loader2,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   X,
 } from "lucide-react";
@@ -60,11 +62,22 @@ interface SidebarProps {
   /** Below the lg breakpoint the sidebar is a drawer: shown only while open. */
   open: boolean;
   onClose: () => void;
+  /** Hidden while another surface (e.g. Work conversation full screen) owns the whole viewport. */
+  hidden?: boolean;
   /** `null` until the conversations switch has been read. Off, or a failed read, is false. */
   onWorkEnabled?: (enabled: boolean | null) => void;
 }
 
 export const SIDEBAR_ID = "app-sidebar";
+const COLLAPSED_KEY = "looper.sidebar.collapsed";
+
+function storedCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(COLLAPSED_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
 
 export function Sidebar({
   activePage,
@@ -75,8 +88,21 @@ export function Sidebar({
   onOpenSettings,
   open,
   onClose,
+  hidden = false,
   onWorkEnabled,
 }: SidebarProps) {
+  const [collapsed, setCollapsed] = useState(storedCollapsed);
+  const toggleCollapsed = () => {
+    setCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(COLLAPSED_KEY, String(next));
+      } catch {
+        // Without storage the sidebar still toggles for this session.
+      }
+      return next;
+    });
+  };
   const waitingGates = useWaitingGates();
   const ledger = useLedger();
   const [version, setVersion] = useState<string | null>(null);
@@ -143,27 +169,50 @@ export function Sidebar({
     };
   }, []);
 
+  const cornerBadge = collapsed
+    ? "lg:absolute lg:right-0.5 lg:top-0.5 lg:ml-0 lg:h-4 lg:min-w-4 lg:justify-center lg:px-1 lg:py-0 lg:text-[10px] lg:leading-none"
+    : undefined;
+  const cornerUnknown = collapsed
+    ? "lg:absolute lg:right-1 lg:top-0.5 lg:ml-0 lg:text-[10px] lg:leading-tight"
+    : undefined;
+
   return (
     <aside
       id={SIDEBAR_ID}
       aria-label="Navigation"
+      hidden={hidden || undefined}
+      inert={hidden || undefined}
+      data-collapsed={collapsed ? "true" : undefined}
       className={cn(
         // The whole column scrolls when it is taller than the screen (a phone on its side, Settings open).
         "fixed inset-y-0 left-0 z-40 flex h-dvh w-56 flex-col overflow-y-auto overscroll-contain border-r border-border bg-card",
-        "transition-[transform,visibility] duration-200 motion-reduce:transition-none",
+        "transition-[transform,visibility,width] duration-200 motion-reduce:transition-none",
         "lg:visible lg:static lg:z-auto lg:translate-x-0",
         open ? "visible translate-x-0" : "invisible -translate-x-full",
+        collapsed && "lg:w-16 lg:overflow-x-hidden",
+        hidden && "hidden lg:hidden",
       )}
     >
-      <div className="flex h-14 shrink-0 items-center gap-2 px-4 border-b border-border">
-        <Bot className="h-6 w-6 text-primary" />
-        <span className="text-lg font-semibold tracking-tight">Looper</span>
+      <div className={cn("flex h-14 shrink-0 items-center gap-2 px-4 border-b border-border", collapsed && "lg:justify-center lg:px-2")}>
+        <Bot className={cn("h-6 w-6 text-primary", collapsed && "lg:hidden")} />
+        <span className={cn("text-lg font-semibold tracking-tight", collapsed && "lg:hidden")}>Looper</span>
         {version && (
-          <span title={version} className="whitespace-nowrap text-xs text-muted-foreground">
+          <span title={version} className={cn("whitespace-nowrap text-xs text-muted-foreground", collapsed && "lg:hidden")}>
             v{version}
           </span>
         )}
-        <span className="flex-1" />
+        <span className={cn("flex-1", collapsed && "lg:hidden")} />
+        <button
+          type="button"
+          data-sidebar-collapse=""
+          onClick={toggleCollapsed}
+          aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+          title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+          aria-expanded={!collapsed}
+          className="hidden lg:flex h-8 w-8 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          {collapsed ? <PanelLeftOpen className="h-4 w-4" aria-hidden="true" /> : <PanelLeftClose className="h-4 w-4" aria-hidden="true" />}
+        </button>
         <button
           type="button"
           onClick={onClose}
@@ -175,59 +224,72 @@ export function Sidebar({
       </div>
 
       <nav className="shrink-0 px-2 py-3 space-y-0.5">
-        {navItems.map(({ page, label, icon: Icon }) => (
-          <button
-            key={page}
-            type="button"
-            onClick={() => onNavigate(page)}
-            className={cn(
-              "flex w-full items-center gap-3 rounded-md px-3 py-2 pointer-coarse:py-3 text-sm font-medium transition-colors",
-              page === "work" && "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-              activePage === page
-                ? "bg-primary/10 text-primary"
-                : "text-muted-foreground hover:bg-accent hover:text-foreground"
-            )}
-          >
-            <Icon className="h-4 w-4" />
-            <span className="min-w-0 text-left">{label}
-              {page === "ledger" && ledger.stale && <span className="block text-xs">暂无法刷新</span>}
-            </span>
-            {page === "todo" && todoCount === null && (
-              <span className="ml-auto" aria-label="待处理数量未知">?</span>
-            )}
-            {page === "todo" && todoCount !== null && todoCount > 0 && (
-              <Badge variant="warning" aria-label={`${todoCount} 项待你处理`} className="ml-auto tabular-nums">
-                {todoCount > 99 ? "99+" : todoCount}
-              </Badge>
-            )}
-            {page === "ledger" && ledger.count === null && (
-              <span className="ml-auto" aria-label="待处理数量未知">?</span>
-            )}
-            {page === "ledger" && ledger.count !== null && ledger.count > 0 && (
-              <Badge variant="warning" aria-label={`${ledger.count} 项待你处理`} className="ml-auto tabular-nums">
-                {ledger.count > 99 ? "99+" : ledger.count}
-              </Badge>
-            )}
-            {page === "gates" && waitingGates !== null && waitingGates > 0 && (
-              <Badge
-                variant="warning"
-                aria-label={`${waitingGates} ${waitingGates === 1 ? "gate" : "gates"} waiting for you`}
-                className="ml-auto tabular-nums"
-              >
-                {waitingGates > 99 ? "99+" : waitingGates}
-              </Badge>
-            )}
-          </button>
-        ))}
+        {navItems.map(({ page, label, icon: Icon }) => {
+          const badgeNote = page === "todo"
+            ? (todoCount === null ? "待处理数量未知" : todoCount > 0 ? `${todoCount} 项待你处理` : "")
+            : page === "ledger"
+              ? (ledger.count === null ? "待处理数量未知" : ledger.count > 0 ? `${ledger.count} 项待你处理` : "")
+              : page === "gates" && waitingGates !== null && waitingGates > 0
+                ? `${waitingGates} ${waitingGates === 1 ? "gate" : "gates"} waiting for you`
+                : "";
+          return (
+            <button
+              key={page}
+              type="button"
+              onClick={() => onNavigate(page)}
+              title={collapsed ? label : undefined}
+              aria-label={collapsed ? (badgeNote ? `${label}, ${badgeNote}` : label) : undefined}
+              aria-current={collapsed && activePage === page ? "page" : undefined}
+              className={cn(
+                "flex w-full items-center gap-3 rounded-md px-3 py-2 pointer-coarse:py-3 text-sm font-medium transition-colors",
+                page === "work" && "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                collapsed && "relative lg:justify-center lg:px-0 lg:py-2.5 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                activePage === page
+                  ? cn("bg-primary/10 text-primary", collapsed && "lg:ring-1 lg:ring-primary/30")
+                  : "text-muted-foreground hover:bg-accent hover:text-foreground"
+              )}
+            >
+              <Icon className="h-4 w-4" />
+              <span className={cn("min-w-0 text-left", collapsed && "lg:hidden")}>{label}
+                {page === "ledger" && ledger.stale && <span className="block text-xs">暂无法刷新</span>}
+              </span>
+              {page === "todo" && todoCount === null && (
+                <span className={cn("ml-auto", cornerUnknown)} aria-label="待处理数量未知">?</span>
+              )}
+              {page === "todo" && todoCount !== null && todoCount > 0 && (
+                <Badge variant="warning" aria-label={`${todoCount} 项待你处理`} className={cn("ml-auto tabular-nums", cornerBadge)}>
+                  {todoCount > 99 ? "99+" : todoCount}
+                </Badge>
+              )}
+              {page === "ledger" && ledger.count === null && (
+                <span className={cn("ml-auto", cornerUnknown)} aria-label="待处理数量未知">?</span>
+              )}
+              {page === "ledger" && ledger.count !== null && ledger.count > 0 && (
+                <Badge variant="warning" aria-label={`${ledger.count} 项待你处理`} className={cn("ml-auto tabular-nums", cornerBadge)}>
+                  {ledger.count > 99 ? "99+" : ledger.count}
+                </Badge>
+              )}
+              {page === "gates" && waitingGates !== null && waitingGates > 0 && (
+                <Badge
+                  variant="warning"
+                  aria-label={`${waitingGates} ${waitingGates === 1 ? "gate" : "gates"} waiting for you`}
+                  className={cn("ml-auto tabular-nums", cornerBadge)}
+                >
+                  {waitingGates > 99 ? "99+" : waitingGates}
+                </Badge>
+              )}
+            </button>
+          );
+        })}
       </nav>
 
-      <ProjectsSection activeProjectId={activeProjectId} onOpenProject={onOpenProject} />
+      <ProjectsSection activeProjectId={activeProjectId} onOpenProject={onOpenProject} collapsed={collapsed} />
 
-      <SettingsGroup activePage={activeSettingsPage} onOpen={onOpenSettings} />
+      <SettingsGroup activePage={activeSettingsPage} onOpen={onOpenSettings} collapsed={collapsed} />
 
       <div className="shrink-0 space-y-1 border-t border-border px-2 py-3">
-        <SignOut />
-        <p className="px-2 text-xs text-muted-foreground">Looper Agent System</p>
+        <SignOut collapsed={collapsed} />
+        <p className={cn("px-2 text-xs text-muted-foreground", collapsed && "lg:hidden")}>Looper Agent System</p>
       </div>
     </aside>
   );
@@ -249,9 +311,11 @@ function storedOpen(): boolean | null {
 function SettingsGroup({
   activePage,
   onOpen,
+  collapsed = false,
 }: {
   activePage: SettingsPageId | null;
   onOpen: (page: SettingsPageId) => void;
+  collapsed?: boolean;
 }) {
   const [expanded, setExpanded] = useState(() => storedOpen() ?? activePage !== null);
   // Opening a Settings page (from a link too) opens the group, so the page's item shows.
@@ -277,18 +341,21 @@ function SettingsGroup({
         onClick={toggle}
         aria-expanded={expanded}
         aria-controls={SETTINGS_LIST_ID}
+        title={collapsed ? "Settings" : undefined}
+        aria-label={collapsed ? "Settings" : undefined}
         className={cn(
           "flex w-full items-center gap-3 rounded-md px-3 py-2 pointer-coarse:py-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          collapsed && "lg:justify-center lg:px-0 lg:py-2.5",
           activePage !== null && !expanded
-            ? "bg-primary/10 text-primary"
+            ? cn("bg-primary/10 text-primary", collapsed && "lg:ring-1 lg:ring-primary/30")
             : "text-muted-foreground hover:bg-accent hover:text-foreground",
         )}
       >
         <Sliders className="h-4 w-4" />
-        <span className="flex-1 text-left">Settings</span>
+        <span className={cn("flex-1 text-left", collapsed && "lg:hidden")}>Settings</span>
         <ChevronDown
           aria-hidden="true"
-          className={cn("h-4 w-4 transition-transform duration-150 motion-reduce:transition-none", !expanded && "-rotate-90")}
+          className={cn("h-4 w-4 transition-transform duration-150 motion-reduce:transition-none", !expanded && "-rotate-90", collapsed && "lg:hidden")}
         />
       </button>
       <ul id={SETTINGS_LIST_ID} hidden={!expanded} className="mt-0.5 space-y-0.5">
@@ -300,13 +367,16 @@ function SettingsGroup({
                 type="button"
                 onClick={() => onOpen(id)}
                 aria-current={active ? "page" : undefined}
+                title={collapsed ? label : undefined}
+                aria-label={collapsed ? label : undefined}
                 className={cn(
                   "flex w-full items-center gap-2.5 rounded-md py-1.5 pointer-coarse:py-3 pl-9 pr-3 text-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                  active ? "bg-primary/10 text-primary" : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                  collapsed && "lg:justify-center lg:px-0 lg:py-2",
+                  active ? cn("bg-primary/10 text-primary", collapsed && "lg:ring-1 lg:ring-primary/30") : "text-muted-foreground hover:bg-accent hover:text-foreground",
                 )}
               >
                 <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="truncate">{label}</span>
+                <span className={cn("truncate", collapsed && "lg:hidden")}>{label}</span>
               </button>
             </li>
           );
@@ -319,9 +389,11 @@ function SettingsGroup({
 function ProjectsSection({
   activeProjectId,
   onOpenProject,
+  collapsed = false,
 }: {
   activeProjectId: string | null;
   onOpenProject: (projectId: string) => void;
+  collapsed?: boolean;
 }) {
   const { projects, projectsRoot, error } = useProjects();
   const [creating, setCreating] = useState(false);
@@ -330,8 +402,8 @@ function ProjectsSection({
     // Below lg the list grows with its projects and the drawer scrolls; from lg up it scrolls on its own, and keeps
     // a few rows when the window is short.
     <section aria-label="Projects" className="flex flex-1 flex-col border-t border-border lg:min-h-32">
-      <div className="flex shrink-0 items-center justify-between pl-5 pr-3 pt-3 pb-1">
-        <span className="font-mono text-xs font-medium uppercase tracking-wider text-muted-foreground">
+      <div className={cn("flex shrink-0 items-center justify-between pl-5 pr-3 pt-3 pb-1", collapsed && "lg:justify-center lg:px-0 lg:py-2")}>
+        <span className={cn("font-mono text-xs font-medium uppercase tracking-wider text-muted-foreground", collapsed && "lg:hidden")}>
           Projects
         </span>
         <button
@@ -347,9 +419,9 @@ function ProjectsSection({
 
       <div className="space-y-0.5 px-2 pb-3 lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:overscroll-contain">
         {projects === null ? (
-          error && <p className="px-3 py-1.5 text-xs text-destructive">{error}</p>
+          error && <p className={cn("px-3 py-1.5 text-xs text-destructive", collapsed && "lg:hidden")}>{error}</p>
         ) : projects.length === 0 ? (
-          <p className="px-3 py-1.5 text-xs text-muted-foreground">No projects yet</p>
+          <p className={cn("px-3 py-1.5 text-xs text-muted-foreground", collapsed && "lg:hidden")}>No projects yet</p>
         ) : (
           projects.map((p) => {
             const active = p.project_id === activeProjectId;
@@ -359,24 +431,26 @@ function ProjectsSection({
                 type="button"
                 onClick={() => onOpenProject(p.project_id)}
                 aria-current={active ? "page" : undefined}
+                aria-label={collapsed ? p.name : undefined}
                 title={`${p.name}${p.work_dir ? ` — ${p.work_dir}` : ""}\n${p.task_count} ${p.task_count === 1 ? "task" : "tasks"}, ${p.active_count} active`}
                 className={cn(
                   "flex w-full items-center gap-2 rounded-md px-3 py-1.5 pointer-coarse:py-3 text-sm transition-colors",
+                  collapsed && "relative lg:justify-center lg:px-0 lg:py-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                   active
-                    ? "bg-primary/10 text-primary"
+                    ? cn("bg-primary/10 text-primary", collapsed && "lg:ring-1 lg:ring-primary/30")
                     : "text-muted-foreground hover:bg-accent hover:text-foreground",
                 )}
               >
                 <Folder className="h-4 w-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate text-left">{p.name}</span>
+                <span className={cn("min-w-0 flex-1 truncate text-left", collapsed && "lg:hidden")}>{p.name}</span>
                 {p.active_count > 0 ? (
-                  <span className="flex shrink-0 items-center gap-1 text-xs tabular-nums text-primary">
-                    <Loader2 className="h-3 w-3 motion-safe:animate-spin" />
+                  <span className={cn("flex shrink-0 items-center gap-1 text-xs tabular-nums text-primary", collapsed && "lg:absolute lg:right-0.5 lg:top-0.5 lg:gap-0 lg:rounded-full lg:bg-primary/15 lg:px-1 lg:text-[10px] lg:leading-tight")}>
+                    <Loader2 className={cn("h-3 w-3 motion-safe:animate-spin", collapsed && "lg:hidden")} />
                     {p.active_count}
                     <span className="sr-only"> active</span>
                   </span>
                 ) : (
-                  <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                  <span className={cn("shrink-0 text-xs tabular-nums text-muted-foreground", collapsed && "lg:hidden")}>
                     {p.task_count}
                     <span className="sr-only">{p.task_count === 1 ? " task" : " tasks"}</span>
                   </span>
