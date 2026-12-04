@@ -634,11 +634,20 @@ async def enabled() -> bool:
 
 async def settings_view() -> dict[str, Any]:
     from . import session_routing
+    from .channels.operator_ids import missing
     from .managers_api import DEFAULT_MANAGER_ID
 
+    is_on = await enabled()
     reason = session_routing.isolation_reason(DEFAULT_MANAGER_ID)
-    return {"enabled": await enabled(), "group_turns_isolated": reason is not None,
-            "group_isolation_reason": None if reason is None else reason.value}
+    view: dict[str, Any] = {"enabled": is_on, "group_turns_isolated": reason is not None,
+                            "group_isolation_reason": None if reason is None else reason.value}
+    if is_on:
+        # Only while the stored switch is on: the dashboard notice names bots whose group turns cannot tell the
+        # operator apart. With the switch off the view stays byte-identical to the old contract.
+        view["missing_operator_ids"] = [
+            {"channel_id": bot.channel_id, "channel_type": bot.channel_type, "name": bot.name}
+            for bot in await missing()]
+    return view
 
 
 async def update_enabled(value: bool | None) -> dict[str, Any]:
@@ -670,7 +679,15 @@ async def update_enabled(value: bool | None) -> dict[str, Any]:
     session_routing.set_profile_isolation(value is True)
     if value is True:
         session_routing.set_main_holds_profile(True)
-    return await settings_view()
+    view = await settings_view()
+    if value is True:
+        # Advisory only: the switch is already stored. A runtime without the platform-tools mode would refuse
+        # the isolated group sessions this switch creates, so name the fixes next to the confirmation.
+        from .model_uses import manager_restricted_session_warning
+
+        if warning := await manager_restricted_session_warning():
+            view["warnings"] = [warning]
+    return view
 
 
 async def backfill_held(stored: Mapping[str, str]) -> None:

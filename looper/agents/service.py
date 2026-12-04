@@ -1191,6 +1191,104 @@ def _sync_command(host: Host, project: Path) -> list[str]:
     return ["uv", "sync", "--project", str(project), "--python", host.executable, "--extra", "test", "--inexact"]
 
 
+class TargetOpsFileError(ServiceError):
+    """The upgrade target cannot read (or cannot check) the service's ops file; nothing was stopped or installed."""
+
+
+# Runs in a child interpreter started with -I against a private copy of the target's looper sources:
+# the target's own ``ops_config.read_file`` decides whether the target can start on this ops file.
+_TARGET_OPS_CHECK = r"""
+import importlib, json, sys
+from pathlib import Path
+sources, ops_file = sys.argv[1], sys.argv[2]
+def done(**answer):
+    print(json.dumps(answer))
+    raise SystemExit(0)
+sys.path.insert(0, sources)
+try:
+    module = importlib.import_module("looper.ops_config")
+except BaseException as exc:
+    done(status="load-failed", message=f"{type(exc).__name__}: {exc}")
+if not str(getattr(module, "__file__", "")).startswith(sources):
+    done(status="load-failed", message="the target's ops_config did not load from its own sources")
+read_file = getattr(module, "read_file", None)
+if not callable(read_file):
+    done(status="no-read-file", message="ops_config has no read_file")
+try:
+    read_file(Path(ops_file))
+except BaseException as exc:
+    if type(exc).__name__ == "OpsConfigError":
+        done(status="refused", message=str(exc))
+    done(status="load-failed", message=f"{type(exc).__name__}: {exc}")
+done(status="ok", message="")
+"""
+
+
+def _check_target_ops_file(host: Host, source: str, *, wheel: bool, ops_path: Path | None, version: str,
+                           skip: bool = False) -> None:
+    """Refuse, before anything stops, a target whose own ops-file reader rejects the service's ops file.
+
+    A rollback to a version older than the ops file (a newer section or key) would otherwise install,
+    stop the service and only then fail to start. Without an ops file (no ``--config``) there is nothing to check."""
+    if ops_path is None or skip:
+        return
+    cannot = (f"the target {version} cannot check the ops file {ops_path} (add --skip-ops-check to upgrade "
+              "without this check; nothing was stopped or installed)")
+    with tempfile.TemporaryDirectory(prefix="looper-ops-check-") as directory:
+        sources = Path(directory) / "sources"
+        sources.mkdir()
+        try:
+            if wheel:
+                with zipfile.ZipFile(source) as archive:
+                    members = [entry for entry in archive.infolist()
+                               if entry.filename.startswith("looper/") and entry.filename.endswith(".py")
+                               and not entry.is_dir()]
+                    for entry in members:
+                        relative = Path(entry.filename)
+                        if relative.is_absolute() or ".." in relative.parts:
+                            raise TargetOpsFileError(f"{cannot}: the wheel contains an unsafe path")
+                        (sources / relative).parent.mkdir(parents=True, exist_ok=True)
+                        (sources / relative).write_bytes(archive.read(entry))
+            else:
+                archive_path = Path(directory) / "looper.tar"
+                _checked(host, ["git", "-C", str(host.cwd), "archive", "--format=tar", "--output", str(archive_path),
+                                source, "--", "looper"])
+                with tarfile.open(archive_path) as bundle:
+                    members = [m for m in bundle.getmembers() if m.isfile() and m.name.endswith(".py")]
+                    bundle.extractall(sources, members=members, filter="data")
+        except ServiceError as exc:
+            if isinstance(exc, TargetOpsFileError):
+                raise
+            raise TargetOpsFileError(f"{cannot}: {exc}") from None
+        except (OSError, tarfile.TarError, zipfile.BadZipFile) as exc:
+            raise TargetOpsFileError(f"{cannot}: {exc}") from None
+        if not (sources / "looper/ops_config.py").is_file():
+            raise TargetOpsFileError(f"{cannot}: it has no looper/ops_config.py")
+        result = host.run([host.executable, "-I", "-c", _TARGET_OPS_CHECK, str(sources), str(ops_path)])
+        try:
+            answer = json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode == 0 else {}
+        except (ValueError, IndexError):
+            answer = {}
+        status, message = answer.get("status"), str(answer.get("message", ""))
+        if status == "ok":
+            return
+        if status == "refused":
+            hint = ""
+            found = re.search(r"unknown section \[([^\]]+)\]", message)
+            if found:
+                hint = f"remove [{found.group(1)}] from {ops_path} (it is not known to {version}), then run the command again"
+            else:
+                found = re.search(r"unknown key (\S+?);", message)
+                if found:
+                    hint = f"remove {found.group(1)} from {ops_path} (it is not known to {version}), then run the command again"
+                else:
+                    hint = f"change {ops_path} so {version} accepts it, then run the command again"
+            raise TargetOpsFileError(f"the target {version} cannot read the service's ops file; its own message: "
+                                     f"{message}. Nothing was stopped or installed. Next step: {hint}")
+        detail = message or (result.stderr or result.stdout).strip() or "its ops-file reader did not answer"
+        raise TargetOpsFileError(f"{cannot}: {detail}")
+
+
 def _prepare_checkout_dependencies(host: Host, source: str) -> None:
     """Install the target's dependency set into a throwaway environment before the drain.
 
@@ -1763,7 +1861,8 @@ def _checkout_sync_environment(host: Host) -> Path:
 
 def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dry_run: bool = False,
             timeout: float = DEFAULT_START_TIMEOUT_SECONDS, drain_timeout: float = 1200, turns_timeout: float = 180,
-            no_force: bool = False, preflight_wait: float = 0, backup_before_stop: bool = False) -> str:
+            no_force: bool = False, preflight_wait: float = 0, backup_before_stop: bool = False,
+            skip_ops_check: bool = False) -> str:
     """Compute a plan before mutating files; stop the old interpreter before a full install."""
     from .. import components
     from ..upgrade import UpgradeKind, UpgradePlan, decide, scan_keepers
@@ -1818,6 +1917,9 @@ def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dr
                                      "--end-of-options", source + "^{commit}"])
         target = (components.manifest_from_wheel(Path(source)) if wheel
                   else components.manifest_from_git(host.cwd, source))
+        # Before anything is drained, stopped or installed (and in --dry-run too).
+        _check_target_ops_file(host, source, wheel=wheel, ops_path=ops.path if ops else None,
+                               version=target.version, skip=skip_ops_check)
         token = operator_auth.read_token(root)
         if not token:
             raise ServiceError("the service operator token is missing")

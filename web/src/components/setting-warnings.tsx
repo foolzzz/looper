@@ -1,0 +1,26 @@
+import type { SettingWarning } from "@/lib/api";
+
+const REASON_LABELS: Record<string, string> = {
+  restricted_sessions_unsupported: "运行时不支持受限会话（仅平台工具）",
+};
+
+/** A non-blocking warning returned with a successful settings save: the value was stored, with fixes to apply. */
+export function SettingWarnings({ warnings }: { warnings: SettingWarning[] }) {
+  if (warnings.length === 0) return null;
+  return (
+    <div role="status" data-setting-warnings="true"
+         className="space-y-2 rounded-md border border-warning/50 bg-warning/10 px-3 py-2 text-sm text-foreground">
+      {warnings.map((warning) => (
+        <div key={warning.reason} className="space-y-1">
+          <p className="font-medium">{REASON_LABELS[warning.reason] ?? warning.reason}</p>
+          <p className="text-xs text-muted-foreground">{warning.message}</p>
+          {warning.fixes.length > 0 && (
+            <ul className="list-disc pl-5 text-xs">
+              {warning.fixes.map((fix, index) => <li key={index}>{fix}</li>)}
+            </ul>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}

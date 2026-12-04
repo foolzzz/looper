@@ -14,6 +14,12 @@ const SUMMARY = {
 
 const ROUTING_NOTICE = "这些机器人的私聊暂时留在主会话里，直到你在 Settings → Channels 填上『我的 ID』";
 const LEDGER_NOTICE = "这些机器人的私聊里，你做的决定会记成转述，直到你在 Settings → Channels 填上『我的 ID』";
+const RESTRICTED_WARNING = {
+  reason: "restricted_sessions_unsupported",
+  message: "Restricted sessions can occur now, but this runtime does not declare the platform-tools launch mode.",
+  fixes: ["Set the bot's operator id in Settings → Channels (My ID).",
+          "Choose an Agent Profile whose runtime declares the platform-tools launch mode."],
+};
 
 describe("Chat settings", () => {
   let container: HTMLDivElement;
@@ -24,6 +30,7 @@ describe("Chat settings", () => {
   let stored: Record<string, unknown>;
   let routing: Record<string, unknown>;
   let routingPuts: unknown[];
+  let routingWarning: Record<string, unknown> | null;
   let context: Record<string, unknown>;
   let missing: { channel_id: string; channel_type: string; name: string }[];
   let summary: Record<string, unknown> | null;
@@ -40,6 +47,7 @@ describe("Chat settings", () => {
     };
     routing = { session_routing_enabled: false, max_resident: 2 };
     routingPuts = [];
+    routingWarning = null;
     context = { turn_context_enabled: false, timezone: null, server_timezone: "America/Los_Angeles",
       reply_language: "zh-CN", missing_operator_ids: [] };
     missing = [];
@@ -112,7 +120,8 @@ describe("Chat settings", () => {
             max_resident: body.max_resident === undefined ? routing.max_resident : body.max_resident ?? 2 };
         }
         return Response.json({ status: "ok", result: { ...routing,
-          ...(body.session_routing_enabled === true ? { missing_operator_ids: missing } : {}) } });
+          ...(body.session_routing_enabled === true ? { missing_operator_ids: missing } : {}),
+          ...(body.session_routing_enabled === true && routingWarning ? { warnings: [routingWarning] } : {}) } });
       }
       if (!["/api/v1/chat_settings/get", "/api/v1/chat_settings/update"].includes(path)) {
         throw new Error(`Unexpected request: ${input}`);
@@ -441,6 +450,25 @@ describe("Chat settings", () => {
     expect(notice.querySelector("a")?.getAttribute("href")).toBe("#settings/channels");
     expect(notice.querySelector("li")?.textContent).toBe("Example Lark");
     expect(container.querySelector("input[type=number]")).not.toBeNull();
+  });
+
+  it("shows the restricted-session warning when routing turns on, and clears it when routing turns off", async () => {
+    routingWarning = RESTRICTED_WARNING;
+    await act(async () => root.render(<ChatSettingsSection />));
+    const routingBox = container.querySelectorAll("input[type=checkbox]")[2] as HTMLInputElement;
+    expect(routingBox.checked).toBe(false);
+    expect(container.querySelector("[data-setting-warnings]")).toBeNull();
+    await act(async () => routingBox.click());
+    expect(routingPuts).toEqual([{ session_routing_enabled: true }]);
+    const warning = container.querySelector("[data-setting-warnings]") as HTMLElement;
+    expect(warning).not.toBeNull();
+    expect(warning.textContent).toContain("运行时不支持受限会话（仅平台工具）");
+    expect(warning.textContent).toContain(RESTRICTED_WARNING.message);
+    expect(warning.querySelectorAll("li")).toHaveLength(2);
+    // Turning routing off clears the client-side warning even though the switch value was stored.
+    await act(async () => routingBox.click());
+    expect(routingPuts.at(-1)).toEqual({ session_routing_enabled: false });
+    expect(container.querySelector("[data-setting-warnings]")).toBeNull();
   });
 
   it("sends max_resident as an integer, rejects out-of-range values and restores the default with null", async () => {

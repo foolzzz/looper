@@ -248,3 +248,23 @@ def test_credential_warning_names_the_variables_and_never_the_values():
     assert "ANTHROPIC_API_KEY" in warning and "ANTHROPIC_AUTH_TOKEN" in warning and "sandboxed Bash" in warning
     assert secret not in warning and "tok-secret" not in warning
     assert sandbox.credential_warning({"PATH": "/bin", "ANTHROPIC_MODEL": "m", "ANTHROPIC_API_KEY": ""}) is None
+
+
+def test_agy_state_and_its_keychain_are_denied_and_near_misses_are_not(tmp_path):
+    # agy keeps its sessions, MCP configuration (with bearer keys) and hooks in ~/.gemini, a credential marker under
+    # Application Support, and its login in the login keychain item: a Manager's shell must read none of them.
+    home, runtime = tmp_path / "home", tmp_path / "runtime"
+    real = os.path.realpath
+    found = sandbox.read_deny_classes({"HOME": str(home)}, runtime)
+    for denied in (home / ".gemini", home / "Library" / "Application Support" / "antigravity",
+                   home / "Library" / "Keychains"):
+        assert real(denied) in found, denied
+    assert found[real(home / ".gemini")] is sandbox.DenyClass.AGENT_STATE
+    assert found[real(home / "Library" / "Application Support" / "antigravity")] is sandbox.DenyClass.CREDENTIAL
+    # The deny list reaches the CLI's settings as denyRead; a sibling of each entry stays readable.
+    content = sandbox.settings_content(tmp_path, write_deny=(), read_deny=tuple(found))
+    deny_read = content["sandbox"]["filesystem"]["denyRead"]
+    assert real(home / ".gemini") in deny_read
+    for near in (home / ".gemini-notes", home / "Library" / "Application Support" / "antigravity-notes",
+                 home / "Library" / "Application Support", home / ".gemin"):
+        assert real(near) not in deny_read, near
