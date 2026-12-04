@@ -36,7 +36,8 @@ jobs:
     timeout-minutes: 45
     services:
       postgres:
-        image: postgres:16
+        # Same image as the pool shards (python-tests.yml): Docker Hub's mirror, not anonymous Docker Hub pulls.
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_PASSWORD: postgres
         ports:

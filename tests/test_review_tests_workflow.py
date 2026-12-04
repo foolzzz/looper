@@ -45,7 +45,7 @@ def test_it_has_a_read_only_token_and_no_secrets() -> None:
 def test_it_runs_on_the_pool_with_the_same_database_service_as_the_shards() -> None:
     job = _doc()["jobs"]["review"]
     assert job["runs-on"] == "phy-looper"
-    assert job["services"]["postgres"]["image"] == "postgres:16"
+    assert job["services"]["postgres"]["image"] == "mirror.gcr.io/library/postgres:16"
     assert job["env"]["LOOPER_TEST_DATABASE_URL"].startswith("postgresql://postgres:postgres@localhost:5432/")
 
 
