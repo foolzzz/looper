@@ -439,8 +439,9 @@ def test_release_file_checks_and_summary_stay_on_the_verified_path(workflow):
         assert jobs[name]["if"] == "needs.changes.outputs.verified_tree == 'true'"
         assert name in jobs["agent-system-result"]["needs"]
     # A skipped release job is fine only because its own condition is the verified-tree output; a failure is red.
-    assert 'for result in "$PG18_RESULT"' in yaml.dump(jobs["agent-system-result"]) and "RELEASE_DOCS_RESULT" in yaml.dump(
-        jobs["agent-system-result"])
+    step, = jobs["agent-system-result"]["steps"]
+    assert {"RELEASE_DOCS_RESULT", "RELEASE_WHEEL_RESULT"} <= set(step["env"])
+    assert '"$RELEASE_DOCS_RESULT" "$RELEASE_WHEEL_RESULT"' in step["run"]
     assert "verified_summary" in yaml.dump(jobs["agent-system"])
     assert "check-version" in yaml.dump(jobs["release-docs-gate"])
     # The release-specific jobs that already ran on release branches are untouched.
