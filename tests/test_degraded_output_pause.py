@@ -150,11 +150,33 @@ def _attached(clean: bool) -> KeptRun:
     return run
 
 
-def test_a_dirty_handle_cannot_detach():
+def _detachable(clean: bool, run_dir) -> KeptRun:
+    """An attached handle that ``detach`` would detach: idle stream, no input in flight."""
+    run = _attached(clean)
+    idle = asyncio.Event()
+    idle.set()
+    stdout = SimpleNamespace(pause=Mock(), resume=Mock(), eof_delivered=False, idle=idle, _eof=False,
+                             delivered=7, replay_until=None)
+    run._process = SimpleNamespace(stdout=stdout, stdin=SimpleNamespace(inflight=None, offset=0))
+    run.run_dir = run_dir
+    run._client = SimpleNamespace(close=AsyncMock(), wait_closed=AsyncMock())
+    return run
+
+
+@pytest.mark.parametrize("clean", [True, False])
+def test_a_dirty_handle_cannot_detach(tmp_path, clean):
+    from looper.agents import keeper
+
     async def run():
-        outcome = await _attached(False).detach(epoch=1, timeout=0.1)
+        handle = _detachable(clean, tmp_path)
+        outcome = await handle.detach(epoch=1, timeout=0.1)
+        return handle, outcome
+    handle, outcome = asyncio.run(run())
+    if clean:  # the same handle, clean, detaches: the dirty case is refused by the rule, not by the stand-in
+        assert outcome.kind is DetachKind.DETACHED and (tmp_path / keeper.DETACH).exists()
+    else:
         assert outcome.kind is DetachKind.BUSY
-    asyncio.run(run())
+        assert handle.state is KeptRunState.ATTACHED and not (tmp_path / keeper.DETACH).exists()
 
 
 def test_a_handle_starts_clean_and_mark_dirty_clears_it():
@@ -235,7 +257,9 @@ def test_the_exit_writes_the_paused_seconds(monkeypatch, tmp_path):
         monkeypatch.setattr(proc_tree, "_spawns_fenced", False)
         monkeypatch.setattr(connection, "fence", lambda: None)
         monkeypatch.setattr(proc_tree, "end_owned", AsyncMock())
-        monkeypatch.setattr(output_gate, "paused_seconds", lambda: 42.0)
+        # The pause of this episode, not the process total that includes earlier, recovered ones.
+        monkeypatch.setattr(output_gate, "paused_seconds", lambda: 500.0)
+        monkeypatch.setattr(output_gate, "current_pause_seconds", lambda: 42.0)
         fence = serve.Fence(exit_now=lambda code: None, runtime_root=tmp_path,
                             lease=SimpleNamespace(loss_kind=control.LossKind.UNCONFIRMED))
         fence.lost("lost")
@@ -357,4 +381,176 @@ def test_a_kept_run_holds_its_keeper_clients_callbacks_with_the_gate(tmp_path):
                          on_stale=lambda reason: None)
         assert handle._client.hold is output_gate.wait_open
         assert handle.clean
+    asyncio.run(run())
+
+
+# The write funnel: every runtime's consumer writes run output through ClaudeRunRecorder.persist, whatever it reads.
+
+def test_a_queue_fed_consumer_is_held_at_the_write_and_stores_every_event_in_order_after(monkeypatch, tmp_path):
+    """Channels that hand events over through an in-memory queue (SDK runner, Codex app-server, DSH SDK) are not
+    paused where they read: the consumer stops at its write, so the queue keeps the events until the gate opens."""
+    from looper.db import llm_records
+
+    async def run():
+        stored: list[int] = []
+
+        async def append(record_id, events, **kwargs):
+            stored.extend(seq for seq, _ in events)
+
+        monkeypatch.setattr(llm_records, "append_events", append)
+        monkeypatch.setattr(llm_records, "touch_record", AsyncMock())
+        recorder = claude_cli.ClaudeRunRecorder(agent_id="w", task_id=None, command=["pi"], cwd=str(tmp_path),
+                                                input_text="synthetic")
+        recorder._record_id = 7
+        queue: asyncio.Queue = asyncio.Queue()
+
+        async def consume():
+            while (event := await queue.get()) is not None:
+                await recorder.record(event)
+
+        consumer = asyncio.create_task(consume())
+        for n in range(3):
+            queue.put_nowait({"type": "assistant", "message": {"content": [{"type": "text", "text": f"e{n}"}]}})
+        await asyncio.sleep(0.05)
+        output_gate.pause()
+        for n in range(3, 8):
+            queue.put_nowait({"type": "assistant", "message": {"content": [{"type": "text", "text": f"e{n}"}]}})
+        queue.put_nowait(None)
+        await asyncio.sleep(0.1)
+        assert stored == [1, 2, 3]  # nothing written while closed
+        assert queue.qsize() >= 4  # the consumer holds one event at its write; the rest wait in the queue
+        output_gate.resume()
+        await asyncio.wait_for(consumer, 5)
+        assert stored == [1, 2, 3, 4, 5, 6, 7, 8]
+    asyncio.run(run())
+
+
+def test_a_write_interrupted_by_the_degrade_is_written_again_after_with_the_same_seq(monkeypatch, tmp_path):
+    from looper.db import llm_records
+
+    async def run():
+        calls: list[int] = []
+
+        async def append(record_id, events, **kwargs):
+            seq = events[0][0]
+            calls.append(seq)
+            if len(calls) == 1:  # the degraded state begins while this write is under way: its connection ends
+                output_gate.pause()
+                raise ConnectionError("connection was closed in the middle of operation")
+
+        monkeypatch.setattr(llm_records, "append_events", append)
+        monkeypatch.setattr(llm_records, "touch_record", AsyncMock())
+        recorder = claude_cli.ClaudeRunRecorder(agent_id="w", task_id=None, command=["claude"], cwd=str(tmp_path),
+                                                input_text="synthetic")
+        recorder._record_id = 7
+        failures: list[int] = []
+        recorder.on_persist_failure = lambda: failures.append(1)
+        write = asyncio.create_task(recorder.persist({"type": "assistant", "message": {"content": []}}))
+        await asyncio.sleep(0.05)
+        assert calls == [1] and not write.done()  # held until writes are allowed again
+        output_gate.resume()
+        await asyncio.wait_for(write, 5)
+        assert calls == [1, 1] and failures == []
+        await recorder.persist({"type": "assistant", "message": {"content": []}})
+        assert calls == [1, 1, 2]  # the next event follows it
+    asyncio.run(run())
+
+
+def test_a_key_conflict_on_the_retry_means_the_first_attempt_was_stored():
+    class Conflict(Exception):
+        pass
+
+    async def run():
+        calls = []
+
+        async def write():
+            calls.append(1)
+            if len(calls) == 1:
+                output_gate.pause()
+                raise ConnectionError("terminated")
+            raise Conflict("duplicate key value violates unique constraint")
+
+        task = asyncio.create_task(output_gate.durable(write, stored_if=Conflict))
+        await asyncio.sleep(0.02)
+        output_gate.resume()
+        assert await asyncio.wait_for(task, 5) is None and len(calls) == 2
+    asyncio.run(run())
+
+
+def test_a_write_that_fails_with_the_gate_open_is_not_retried():
+    """Only a failure the degrade caused is retried; any other one is raised to the caller (logged, run dirty)."""
+    async def run():
+        calls = []
+
+        async def write():
+            calls.append(1)
+            raise RuntimeError("violates check constraint")
+
+        with pytest.raises(RuntimeError):
+            await output_gate.durable(write)
+        assert calls == [1]
+
+        async def conflict():
+            calls.append(2)
+            raise KeyError("first attempt")
+
+        with pytest.raises(KeyError):  # a key conflict on a first attempt is not taken as stored
+            await output_gate.durable(conflict, stored_if=KeyError)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("write", ["heartbeat", "activity", "delivery"])
+def test_other_output_driven_writes_are_held_and_retried(monkeypatch, tmp_path, write):
+    from looper.db import activity, llm_records
+
+    async def run():
+        calls: list[int] = []
+
+        async def flaky(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                output_gate.pause()
+                raise ConnectionError("terminated")
+
+        pool, handle = _pool_with_run()
+        if write == "heartbeat":
+            monkeypatch.setattr(llm_records, "touch_record", flaky)
+            recorder = claude_cli.ClaudeRunRecorder(agent_id="w", task_id=None, command=["claude"],
+                                                    cwd=str(tmp_path), input_text="synthetic")
+            recorder._record_id = 7
+            job = recorder._heartbeat()
+        elif write == "activity":
+            monkeypatch.setattr(activity, "insert_activity", flaky)
+            job = pool._activity("t", "w1", "phase", "x", category=activity.ActivityCategory.PROGRESS)
+        else:
+            job = pool._confirm_delivery("w1", _Reminders(confirm=flaky), 3)
+        task = asyncio.create_task(job)
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        output_gate.resume()
+        await asyncio.wait_for(task, 5)
+        assert len(calls) == 2 and handle.clean
+    asyncio.run(run())
+
+
+def test_a_runner_turn_authorizes_no_model_request_while_the_gate_is_closed():
+    """This bounds the runner channel's queue while the consumer is held: the runner finishes the request under
+    way, then waits for the next one's authorization."""
+    from looper.agents.runtimes.runner.turn import RunnerTurn
+
+    async def limits():
+        return {"run_cap": None, "task_cap": None, "task_spent": 0}
+
+    async def run():
+        turn = RunnerTurn(session_id="s", trace_id="t", role="worker", tools=SimpleNamespace(),
+                          provider_id="account", model="m", price=None, limits=limits)
+        params = {"session_id": "s", "trace_id": "t", "request_id": "r1", "kind": "turn", "provider": "account",
+                  "model": "m", "estimated_input_tokens": 10, "max_output_tokens": 10}
+        output_gate.pause()
+        reply = asyncio.create_task(turn.authorize(params))
+        await asyncio.sleep(0.05)
+        assert not reply.done()
+        assert not turn._lock.locked()  # request_end of the request under way is not blocked behind it
+        output_gate.resume()
+        assert (await asyncio.wait_for(reply, 5))["allow"] is True
     asyncio.run(run())
