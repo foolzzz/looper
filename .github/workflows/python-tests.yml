@@ -287,7 +287,7 @@ jobs:
     # they have all finished, so slow hosted jobs neither hold it nor turn a healthy run red.
     name: Pool watchdog
     needs: [route, changes]
-    if: ${{ !cancelled() && needs.route.outputs.pool == 'true' && needs.changes.result == 'success' }}
+    if: false  # throwaway pre-merge pool run: hosted-only job skipped
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     permissions:
@@ -306,7 +306,7 @@ jobs:
   bridge-schema-pg18:
     name: PostgreSQL 18 bridge upgrades and restarts
     needs: changes
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/release-'))
+    if: false  # throwaway pre-merge pool run: hosted-only job skipped
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     services:
@@ -362,7 +362,7 @@ jobs:
     # them; they run in dispatch canaries and on release pull requests.
     name: Pinned-baseline provenance tests
     needs: changes
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/release-'))
+    if: false  # throwaway pre-merge pool run: hosted-only job skipped
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     services:
@@ -483,7 +483,7 @@ jobs:
     name: Dashboard tests
     needs: changes
     if: needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.web == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/release-')))
-    runs-on: ubuntu-latest
+    runs-on: phy-looper
     timeout-minutes: 10
     defaults:
       run:
