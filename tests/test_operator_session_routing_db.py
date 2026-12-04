@@ -16,7 +16,7 @@ import pytest
 
 from looper.agents import chat_settings, operator_identity, session_routing
 from looper.agents.completion_service import CompletionService
-from looper.agents.message import MANAGER_ADDRESS, TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType, channel_address
+from looper.agents.message import MANAGER_ADDRESS, TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType
 from looper.agents.session_routing import SessionKey, SessionKind
 from looper.agents.tiers.manager_routing import (ARCHIVED_ORIGIN_NOTE, OPERATOR_ARCHIVED_REPLY, CompletionFallback,
                                                  SessionRouter)
@@ -24,12 +24,11 @@ from looper.db import manager_sessions, operator_sessions, projects, tasks
 from tests.db_support import DSN, until
 from tests.lark_cli_stand_in import OPEN_ID, OTHER
 from tests.test_manager_client_sessions_db import _client, _client_resident, _run, _sent, _thread
-from tests.test_manager_session_routing_db import LARK, WEB, _replies, _Resident, _Rig, _web
+from tests.test_manager_session_routing_db import LARK, WEB, _Resident, _Rig, _web
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
 THREAD_A, THREAD_B, THREAD_C = ("op-" + c * 32 for c in "abc")
-TELEGRAM = channel_address("telegram", "channel-telegram")
 OPERATOR_MARKER = "MARKER_OPERATOR_SESSION_c41e"
 
 
@@ -125,7 +124,7 @@ def test_no_other_entry_point_reaches_a_registered_thread_s_session(mode: pytest
         client = _client_resident(rig, "client-a", _Resident("sess-client"))
         assert await rig.reply(await _sent(
             rig, pool, _client("from a client", "client-a", THREAD_A))) == "sess-client 回复 1"
-        # Lark direct chat of the operator, a group, another sender's direct chat; Telegram direct chat.
+        # Lark direct chat of the operator, a group, another sender's direct chat.
         rig.group(THREAD_A, _Resident("sess-group"))
         rig.manager._router.session(SessionKey(SessionKind.DM, LARK.agent_id, THREAD_A)).claude = _Resident("sess-dm")
         for message in (_on("lark dm", THREAD_A, source=LARK, sender=OPEN_ID),
@@ -133,10 +132,18 @@ def test_no_other_entry_point_reaches_a_registered_thread_s_session(mode: pytest
                         _on("lark other dm", THREAD_A, source=LARK, sender=OTHER)):
             await rig.bus.publish(message)
             await rig.reply(message)
-        telegram = _on("telegram dm", THREAD_A, source=TELEGRAM, sender="1001")
-        await rig.bus.publish(telegram)
-        answered: list[Any] = []
-        await until(lambda: bool(answered.extend(_replies(rig.bus, TELEGRAM)) or answered), timeout=20)
+        # A Telegram chat id is numeric, so it cannot equal a thread id; the router's lookup is still shut for the channel.
+        reads: list[str] = []
+        read = operator_sessions.get
+
+        async def spy(manager_id: str, thread_id: str, **kwargs: Any) -> Any:
+            reads.append(thread_id)
+            return await read(manager_id, thread_id, **kwargs)
+
+        mode.setattr(operator_sessions, "get", spy)
+        for channel in ("telegram", "lark", "lark_bot", "api"):
+            assert await rig.manager._router._operator_row(_origin(THREAD_A, channel=channel)) is None
+        assert reads == []
         assert operator.turns == [] and not operator.started
         assert await manager_sessions.get("manager", _operator_text(THREAD_A)) is None
         assert len(client.turns) == 1
