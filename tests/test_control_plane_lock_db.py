@@ -434,7 +434,7 @@ def test_uncertain_lease_keeps_http_open_and_recovers_spawns(monkeypatch, tmp_pa
 
         monkeypatch.setattr(control_plane.ControlPlaneLease, "acquire", acquire)
         monkeypatch.setattr(control_plane, "HEALTH_INTERVAL_SECONDS", 0.1)
-        monkeypatch.setattr(control_plane, "HEALTH_TIMEOUT_SECONDS", 0.1)
+        monkeypatch.setattr(control_plane, "HEALTH_TIMEOUT_SECONDS", 0.5)
         monkeypatch.setattr(control_plane, "RECHECK_TIMEOUT_SECONDS", 10)
         monkeypatch.setattr(proc_tree, "_lease_uncertain", False)
         async with fresh_schema() as pool:

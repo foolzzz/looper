@@ -17,7 +17,7 @@ function Probe() {
   </output><button onClick={state.changed}>写成功</button><button onClick={state.refresh}>刷新</button></>;
 }
 const result = (n: number) => ({ attention_count: n } as LedgerPageResult);
-const settings = (enabled: boolean) => ({ ledger_enabled: enabled, stop_enabled: false, completion_turns: "off" as const });
+const settings = (enabled: boolean) => ({ ledger_enabled: enabled, stop_enabled: false, completion_turns: "off" as const, completion_turns_is_default: false });
 async function mount() {
   await act(async () => {
     root.render(<LedgerProvider>

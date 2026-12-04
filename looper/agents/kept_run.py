@@ -15,7 +15,7 @@ from enum import StrEnum
 from pathlib import Path
 
 import looper
-from . import keeper, proc_tree, thread_spawn
+from . import keeper, output_gate, proc_tree, thread_spawn
 from .agent_settings import AgentType
 from .keeper.client import KeeperClient, KeeperGone
 from .keeper.protocol import ErrorCode, KeeperError, MAX_STDIN_BYTES, Stream
@@ -265,7 +265,11 @@ class KeptRun:
         self._epoch, self._on_stale = epoch, on_stale
         self._grant = grant
         self.state = KeptRunState.STARTING
+        # False once a write of what this run's output produced failed and was dropped: the delivered offset then
+        # runs ahead of what is stored, so ``detach`` must not record it.
+        self.clean = True
         self._client = KeeperClient()
+        self._client.hold = output_gate.wait_open
         self._process = KeptProcess(self)
         self._keeper_process = self._channel = None
         self._finished = asyncio.Event()
@@ -589,10 +593,13 @@ class KeptRun:
             if record.get("started") == state["child_started"]:
                 path.unlink(missing_ok=True)
 
+    def mark_dirty(self) -> None:
+        self.clean = False
+
     async def detach(self, *, epoch: int, timeout: float) -> DetachOutcome:
         if self.state is not KeptRunState.ATTACHED:
             return DetachOutcome(DetachKind.LOST if self.state is KeptRunState.LOST else DetachKind.NOT_ATTACHED)
-        if self._ending:
+        if self._ending or not self.clean:
             return DetachOutcome(DetachKind.BUSY)
         stream, stdin = self._process.stdout, self._process.stdin
         if stdin.inflight is not None:
