@@ -445,3 +445,35 @@ def test_startup_reconciliation_waits_for_a_write_that_lands_late_and_does_not_w
         assert (await state(pool, cid))["state"] == "written" and not obs.applies()
 
     run_db(check, monkeypatch, timeout=60)
+
+
+def test_the_settle_wait_holds_no_lock_on_the_settings_rows(monkeypatch, obs):
+    async def check(pool):
+        settings = await configure(obs, pool)
+        cid = await confirmed(pool, settings)
+        monkeypatch.setattr(vault_obs_srv, "TIMEOUT_SECONDS", 0.3)
+        monkeypatch.setattr(writer, "SETTLE_SECONDS", 0.5)
+        monkeypatch.setattr(writer, "SETTLE_INTERVAL", 0.1)
+        obs.timeout_next_apply = 1.0  # applied, answer lost: the write is settled from history
+        real = writer._recover_obs_srv
+        probes = []
+
+        async def watched(config, settings_, found, *, settle=0.0):
+            if settle:  # the wait is on: a writer of the settings rows must not be blocked by it
+                async with pool.acquire() as other, other.transaction():
+                    try:
+                        await other.fetch("SELECT key FROM system_settings WHERE key = ANY($1::text[]) FOR UPDATE NOWAIT",
+                                          [model.SETTING_KEY, vault.SETTING_KEY])
+                        probes.append("free")
+                    except Exception as error:  # asyncpg LockNotAvailableError
+                        probes.append(type(error).__name__)
+            return await real(config, settings_, found, settle=settle)
+
+        monkeypatch.setattr(writer, "_recover_obs_srv", watched)
+        assert await writer.MemoryWriteService(None, db=pool).run_once()
+        assert probes == ["free"]
+        row = await state(pool, cid)
+        assert row["state"] == "written" and row["commit_sha"] == obs.commits[-1]["hash"]
+        assert len(obs.applies()) == 1
+
+    run_db(check, monkeypatch, timeout=60)

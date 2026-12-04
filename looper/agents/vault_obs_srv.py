@@ -195,6 +195,15 @@ def _inside(config: Any, raw: Any) -> str:
         raise ScopeRefused("the path leaves the vault root") from None
 
 
+# The request fields Looper sends per route, and the fields of a write operation: anything else is refused before
+# a request, so a field that carries a target path (a move's ``to``) cannot bypass the root.
+ROUTE_FIELDS: dict[str, frozenset[str]] = {
+    "/v1/search": frozenset({"query", "limit", "under"}), "/v1/folders": frozenset(), "/v1/read": frozenset({"paths"}),
+    "/v1/apply": frozenset({"ops", "reason"}), "/v1/history": frozenset({"path", "limit"}),
+    "/v1/history/read": frozenset({"path", "commit"})}
+WRITE_OP_FIELDS = frozenset({"op", "path", "content", "sha256"})
+
+
 def _confine(config: Any, route: str, body: dict[str, Any] | None) -> dict[str, Any] | None:
     """The request body obs-srv gets, built from a body whose paths are relative to the vault root. This is the one
     place paths are joined to the root: a route not listed here is not sent, a path outside the root or a scope
@@ -205,6 +214,11 @@ def _confine(config: Any, route: str, body: dict[str, Any] | None) -> dict[str, 
         return None
     if body is None:
         raise ScopeRefused(f"obs-srv route {route} needs a request body")
+    allowed = ROUTE_FIELDS.get(route)
+    if allowed is None:
+        raise ScopeRefused(f"obs-srv route {route} is not one Looper sends")
+    if extra := set(body) - allowed:
+        raise ScopeRefused(f"obs-srv route {route} does not take {sorted(extra)[0]}")
     out = {key: value for key, value in body.items() if key != "under"}
     if route == "/v1/search":
         folders = [_inside(config, folder) for folder in body.get("under") or []]
@@ -219,7 +233,12 @@ def _confine(config: Any, route: str, body: dict[str, Any] | None) -> dict[str, 
     elif route == "/v1/read":
         out["paths"] = [_inside(config, path) for path in body.get("paths") or []]
     elif route == "/v1/apply":
-        out["ops"] = [{**op, "path": _inside(config, op.get("path"))} for op in body.get("ops") or []]
+        ops = []
+        for op in body.get("ops") or []:
+            if not isinstance(op, dict) or op.get("op") != "write" or set(op) - WRITE_OP_FIELDS:
+                raise ScopeRefused("obs-srv takes only plain write operations from Looper")
+            ops.append({**op, "path": _inside(config, op.get("path"))})
+        out["ops"] = ops
     elif route in ("/v1/history", "/v1/history/read"):
         out["path"] = _inside(config, body.get("path"))
     else:
@@ -427,7 +446,9 @@ class Note:
 
 async def read_note(config: Any, path: str) -> Note:
     """The whole note (not cut at the tool's 64 KiB); a missing note is ``Note(None, None)``. ``ValueError`` when
-    obs-srv cut the content short."""
+    obs-srv cut the content short. obs-srv resolves a name it cannot find as a link (another case, a path suffix, an
+    alias): an answer for a different path than the one asked is the same as a missing note."""
+    asked = _inside(config, path)
     try:
         data = await call(config, "/v1/read", {"paths": [path]}, "read")
     except OpError as exc:
@@ -437,6 +458,8 @@ async def read_note(config: Any, path: str) -> Note:
     found = (data.get("results") or [None])[0]
     if not isinstance(found, dict) or not isinstance(found.get("content"), str) or not found.get("sha256"):
         raise OpError(ErrorCode.UNAVAILABLE, "obs-srv answered the read with no note")
+    if found.get("path") != asked:
+        return Note(None, None)
     if found.get("truncated"):
         raise ValueError("obs-srv cut the note short")
     return Note(found["content"].encode("utf-8"), found["sha256"])

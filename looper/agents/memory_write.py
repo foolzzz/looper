@@ -800,12 +800,28 @@ class MemoryWriteService:
             await self._reconcile_one(conn, config, settings, repo, record["id"], settle=SETTLE_SECONDS)
 
     async def _reconcile_one(self, conn, config, settings, repo, cid, *, settle: float = 0.0):
+        asked: tuple[str | None, BaseException | None] | None = None
+        if _obs(config) and settle:
+            # The settle wait is network time: it runs with no row lock held (saving the vault or memory settings
+            # is not held up for it). The outcome is applied below under the lock, on a row that is still writing.
+            async with self._candidate(conn, cid) as found:
+                snapshot = found
+            if snapshot is None:
+                return
+            try:
+                asked = (await _recover_obs_srv(config, settings, snapshot, settle=settle), None)
+            except (WriteFailure, Unknown) as error:
+                asked = (None, error)
         async with self._candidate(conn, cid) as found:
             if found is None:
                 return
             row = found["candidate"]
             try:
-                if _obs(config):
+                if asked is not None:
+                    if asked[1] is not None:
+                        raise asked[1]
+                    commit = asked[0]
+                elif _obs(config):
                     commit = await _recover_obs_srv(config, settings, found, settle=settle)
                 else:
                     commit = await asyncio.to_thread(_recover_commit, config, settings, found, repo)

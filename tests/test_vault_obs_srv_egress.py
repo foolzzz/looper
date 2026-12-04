@@ -167,3 +167,30 @@ def test_only_the_egress_sends_obs_srv_requests() -> None:
 def test_the_ratchet_sees_a_second_sender() -> None:
     tree = ast.parse("import httpx\nasync def other(c):\n    return await c.post('u')\n")
     assert _sites(tree, "agents/other.py") == {("agents/other.py", "other", "post")}
+
+
+def test_a_field_or_operation_the_egress_does_not_know_is_refused_before_any_request(config: vault.VaultConfig,  # noqa: F811
+                                                                                      fake: Fake) -> None:
+    bodies = [
+        ("/v1/apply", {"ops": [{"op": "write", "path": "a.md", "content": "x", "to": "../mine/x.md"}], "reason": "r"}),
+        ("/v1/apply", {"ops": [{"op": "move", "path": "a.md", "to": "../mine/x.md"}], "reason": "r"}),
+        ("/v1/apply", {"ops": [{"op": "write", "path": "a.md", "content": "x"}], "reason": "r", "dry_run": False}),
+        ("/v1/read", {"paths": ["a.md"], "vault": "other"}),
+        ("/v1/history", {"path": "a.md", "to": "b.md"}),
+        ("/v1/history/read", {"path": "a.md", "commit": "abc", "extra": 1}),
+        ("/v1/search", {"query": "q", "limit": 1, "spaces": ["mine"]}),
+    ]
+    for route, body in bodies:
+        with pytest.raises(OpError) as caught:
+            run(vault_obs_srv.call(config, route, body, "x"))
+        assert caught.value.code is ErrorCode.FORBIDDEN, (route, body)
+    assert fake.requests == []
+
+
+def test_a_read_answered_with_another_note_is_a_missing_note(config: vault.VaultConfig, fake: Fake) -> None:  # noqa: F811
+    note = {"content": "other note", "sha256": "ab" * 32, "size": 10}
+    fake.respond = lambda route, body: (200, {"results": [{**note, "path": "codex-mem/elsewhere/x.md"}]})
+    found = run(vault_obs_srv.read_note(config, "prefs/new.md"))
+    assert (found.data, found.sha256) == (None, None)
+    fake.respond = lambda route, body: (200, {"results": [{**note, "path": "codex-mem/prefs/new.md"}]})
+    assert run(vault_obs_srv.read_note(config, "prefs/new.md")).data == b"other note"  # control: the same path is read
