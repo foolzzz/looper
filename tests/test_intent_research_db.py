@@ -137,6 +137,16 @@ def test_concurrent_requests_for_one_lead_make_one_intent_and_one_task(monkeypat
     run_db(check, monkeypatch, timeout=60)
 
 
+def test_concurrent_requests_for_one_intent_make_one_research_task(monkeypatch, tmp_path):
+    async def check(pool):
+        e = await env(pool, tmp_path)
+        existing = await leads.intent(pool, [e.seq], project_id=e.project["id"])
+        results = await asyncio.gather(e.research(intent_id=existing), e.research(intent_id=existing))
+        assert sorted(r["outcome"] for r in results) == ["existing", "started"], results
+        assert await pool.fetchval("SELECT count(*) FROM tasks") == 1
+    run_db(check, monkeypatch, timeout=60)
+
+
 def test_the_same_lead_again_is_existing_until_the_research_failed(monkeypatch, tmp_path):
     async def check(pool):
         e = await env(pool, tmp_path)
