@@ -277,6 +277,18 @@ jobs:
           RUNNER_LABEL: ${{ matrix.runner }}
         run: echo "PYTEST_WORKERS=$(python scripts/ci/phy_route.py workers)" >> "$GITHUB_ENV"
 
+      - name: Sample the pool shard's database peaks
+        if: needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper'
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
+        run: |
+          RUNNER_TRACKING_ID="" setsid nohup bash scripts/ci/pg_peak_sampler.sh "$PG_ID" "$RUNNER_TEMP/pg-peak.csv" </dev/null >/dev/null 2>&1 &
+
+      - name: Sample the job container's memory by process
+        if: needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper'
+        run: |
+          RUNNER_TRACKING_ID="" setsid nohup bash scripts/ci/job_mem_sampler.sh "$RUNNER_TEMP/job-mem.csv" "$RUNNER_TEMP/job-mem-top.txt" </dev/null >/dev/null 2>&1 &
+
       - name: Run the tests
         id: tests
         if: needs.changes.outputs.docs_only != 'true'
@@ -323,6 +335,15 @@ jobs:
             set -e
           fi
           python scripts/ci/flaky_rerun.py record --first agent-shard-junit.xml --second agent-shard-rerun-junit.xml --rerun-rc "$rerun_rc" --out-dir flaky --run-id "$GITHUB_RUN_ID" --shard "$SHARD" --run-url "$RUN_URL"
+
+      - name: Report the pool shard's database peaks
+        if: always() && needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper'
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          echo "PGCAT shard=$SHARD"
+          bash scripts/ci/pg_peak_report.sh "$RUNNER_TEMP/pg-peak.csv" || true
+          bash scripts/ci/job_mem_report.sh "$RUNNER_TEMP/job-mem.csv" "$RUNNER_TEMP/job-mem-top.txt" || true
 
       - name: Report the pool shard's memory use
         # Numbers only. The database's tmpfs is charged to the database container's memory cgroup (inside the pod's
