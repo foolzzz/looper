@@ -159,18 +159,18 @@ def test_requirement_refusal_never_changes_task_or_history(tmp_path, monkeypatch
     run_db(run, monkeypatch, timeout=20)
 
 
-def test_client_requirement_edit_writes_one_version_and_audit(tmp_path, monkeypatch):
+def test_client_requirement_edit_is_refused_and_audited(tmp_path, monkeypatch):
     async def run(pool):
         await _task(pool, "init")
         client, token = await api_clients.create("editor", pool=pool)
         async with _controls(tmp_path) as (_, bus, post):
             status, answer = await post("/api/v1/tasks/requirement_update",
                                        {"task_id": "task-a", "requirement": "Build v2"}, token=token)
-            assert status == 200 and answer["result"]["version"] == 2
-            assert len(await task_changes.requirement_versions("task-a", pool=pool)) == 2
-            assert (await task_changes.pending("task-a", pool=pool)).empty
-            rows = await pool.fetch("SELECT client_id, status, arguments FROM manager_actions")
-            assert len(rows) == 1 and (rows[0]["client_id"], rows[0]["status"]) == (client["id"], "ok")
+            assert status == 403 and answer["error"]["code"] == "forbidden"
+            assert len(await task_changes.requirement_versions("task-a", pool=pool)) == 1
+            assert (await tasks.get_task("task-a", pool=pool))["requirement"] == "build calc"
+            rows = await pool.fetch("SELECT client_id, status FROM manager_actions")
+            assert [(r["client_id"], r["status"]) for r in rows] == [(client["id"], "error")]
             assert _messages(bus) == []
     run_db(run, monkeypatch, timeout=20)
 

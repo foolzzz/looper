@@ -27,7 +27,7 @@ def test_config_round_trip_matches_dashboard_and_requires_confirmation(
     async def run(pool):
         await pool.execute("UPDATE managers SET name=$1, description=$2 WHERE id='manager'",
                            manager_name, manager_description)
-        document = {"format": "looper-config/v4", "projects": [{"name": "Portable", "background": "context"}]}
+        document = {"format": "looper-config/v4", "projects": [{"name": "Portable", "description": "context"}]}
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(Platform(bus=MessageBus(runtime_root=tmp_path),
                                                    task_router=server._task_router, runtime_root=tmp_path))
@@ -39,6 +39,9 @@ def test_config_round_trip_matches_dashboard_and_requires_confirmation(
             status, _, uploaded = await request("/api/v1/config/import_upload", document, client=False)
             assert status == 200
             uploaded = uploaded["result"]
+            status, _, refused_background = await request("/api/v1/config/import_preview", {"document": {
+                **document, "projects": [{"name": "Portable", "background": "context"}]}})
+            assert status == 403 and refused_background["error"]["code"] == "forbidden"
             status, _, preview = await request("/api/v1/config/import_preview", {"document": document})
             assert status == 200 and preview["result"]["plan"] == uploaded["plan"]
             assert await pool.fetchval("SELECT count(*) FROM projects WHERE name='Portable'") == 0
@@ -52,7 +55,7 @@ def test_config_round_trip_matches_dashboard_and_requires_confirmation(
             assert status == 404
             status, _, applied = await request("/api/v1/confirm", {"confirmation_id": asked["confirmation_id"]})
             assert status == 200 and applied["result"]["plan"]["applied"]
-            assert await pool.fetchval("SELECT background FROM projects WHERE name='Portable'") == "context"
+            assert await pool.fetchval("SELECT description FROM projects WHERE name='Portable'") == "context"
             status, _, operator_applied = await request("/api/v1/config/import_apply",
                                                        {"import_id": uploaded["import_id"]}, client=False)
             assert status == 200 and operator_applied["result"]["plan"]["applied"]

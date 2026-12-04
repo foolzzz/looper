@@ -56,7 +56,7 @@ def test_source_add_update_and_readback_preserve_full_document_schemas(tmp_path,
         project = await projects.create_project(name="Example", work_dir=str(tmp_path))
         ids = {"project_id": project["id"]}
         async with _api(tmp_path, pool) as call:
-            status, added = await call("add", {**ids, "document": _source(kind, TEXT["content"])}, client=True)
+            status, added = await call("add", {**ids, "document": _source(kind, TEXT["content"])})
             assert status == 200, added
             _validate(KNOWLEDGE_VIEW, added["result"])
             doc = added["result"]["document"]
@@ -67,7 +67,7 @@ def test_source_add_update_and_readback_preserve_full_document_schemas(tmp_path,
             assert (await call("get", ids, client=True))[1]["result"]["content"] == TEXT["content"]
             fields = {key: value for key, value in _source(kind, "Changed.\n", "changed.md").items()
                       if key not in {"title", "summary"}}
-            status, changed = await call("update", {**ids, "fields": {**fields, "title": "Changed"}}, client=True)
+            status, changed = await call("update", {**ids, "fields": {**fields, "title": "Changed"}})
             assert status == 200 and changed["result"]["document"]["title"] == "Changed", changed
             assert (await call("get", ids))[1]["result"]["content"] == "Changed.\n"
             view = (await call("list", {"project_id": project["id"]}, client=True))[1]["result"]
@@ -92,7 +92,7 @@ def test_source_specific_and_unknown_fields_never_mutate_documents(tmp_path, mon
         body = {"project_id": project["id"], **({"document": {**_source(kind, "Changed"), **stray}}
             if action == "add" else {"document_id": added["document"]["document_id"], "fields": stray})}
         async with _api(tmp_path, pool) as call:
-            status, answer = await call(action, body, client=True)
+            status, answer = await call(action, body)
             assert status == 400 and answer["error"]["code"] == "invalid", answer
             assert await project_documents.list_documents(project["id"]) == before
     run_db(run, monkeypatch, timeout=30)
@@ -123,7 +123,7 @@ def test_partial_update_changes_only_explicit_fields_and_requires_a_change(tmp_p
         added = await knowledge.add_document(project["id"], TEXT, tmp_path)
         ids = {"project_id": project["id"], "document_id": added["document"]["document_id"]}
         async with _api(tmp_path, pool) as call:
-            status, answer = await call("update", {**ids, "fields": fields}, client=True)
+            status, answer = await call("update", {**ids, "fields": fields})
             assert status == (200 if accepted else 400), answer
             result = (await call("get", ids))[1]["result"]
             assert result["content"] == TEXT["content"]
@@ -205,7 +205,7 @@ def test_document_and_draft_ids_cannot_cross_projects(tmp_path, monkeypatch, act
         body = {"project_id": other["id"], **({"draft_id": draft["draft_id"]} if is_draft else {
             "document_id": added["document"]["document_id"]}), **({"fields": {"title": "Changed"}} if action == "update" else {})}
         async with _api(tmp_path, pool) as call:
-            status, answer = await call(action, body, client=True)
+            status, answer = await call(action, body, client=action not in ("update", "confirm_draft"))
             assert status == 404 and answer["error"]["code"] == "not_found", answer
             assert (await knowledge.knowledge_view(owner["id"], tmp_path))["documents"] == added["documents"]
             assert (await knowledge.drafts_view(owner["id"]))["drafts"] == [draft]
@@ -242,7 +242,7 @@ def test_confirm_draft_atomically_inserts_edited_document_and_preserves_other_dr
             assert view["count"] == 2
             fields = {"title": "Edited lesson", "summary": "Edited summary", "content": "Edited content."}
             status, answer = await call("confirm_draft", {"project_id": project["id"], "draft_id": drafts[0]["draft_id"],
-                                                        "fields": fields}, client=True)
+                                                        "fields": fields})
             assert status == 200 and answer["result"]["confirmed"] == drafts[0]["draft_id"], answer
             assert answer["result"]["count"] == 1
             document = answer["result"]["document"]
