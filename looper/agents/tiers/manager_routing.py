@@ -776,6 +776,33 @@ class SessionRouter:
 
     # --- The workers ---
 
+    async def _archived_while_queued(self, item: MessageEnvelope | _Completion) -> bool:
+        """Whether an item queued for an operator session was overtaken by its archiving, and so was dealt with here:
+        a user message gets the archived reply, a completion goes to main with the archived-origin note. The
+        registry row is read again for every item; a completion whose read keeps failing is left to its own
+        bounded path (``operator_completion``), which never routes to main either."""
+        from .manager import _completion_origin, _message_origin
+
+        agent = self._agent
+        try:
+            if isinstance(item, _Completion):
+                origin = _completion_origin(item.rows[0], agent.agent_address, item.batch)
+                row = await self._operator_row(origin, attempts=REGISTRY_READ_ATTEMPTS)
+            else:
+                row = await self._operator_row(_message_origin(item))
+        except OperatorRegistryUnavailable:
+            return False
+        if row is None or row["state"] != "archived":
+            return False
+        if isinstance(item, _Completion):
+            item.note = ARCHIVED_ORIGIN_NOTE
+            return await self._redispatch(item)
+        await agent._send_reply(item, OPERATOR_ARCHIVED_REPLY, error="session_archived")
+        if agent._bus is not None:
+            agent._bus.settle_handled(item)
+        self._principals.pop(item.message_id, None)
+        return True
+
     async def _work(self, session: ManagerSession) -> None:
         agent = self._agent
         agent._current.set(session)  # this task's turn code reads and writes this session
@@ -788,9 +815,11 @@ class SessionRouter:
                 if session.retired is not None:
                     await self._end_retired(session, first=item)
                     break
+                if isinstance(item, _Completion) and item.state is not CompletionState.QUEUED:
+                    continue
+                if session.key.kind is SessionKind.OPERATOR and await self._archived_while_queued(item):
+                    continue  # archived after it was queued: no process starts for it
                 if isinstance(item, _Completion):
-                    if item.state is not CompletionState.QUEUED:
-                        continue
                     item.state = CompletionState.STARTED
                     self._cancel_deadline(item)
                 envelope = item.envelope if isinstance(item, _Completion) else item
