@@ -439,10 +439,10 @@ def test_a_crash_between_hand_over_and_settle_hands_over_again(tmp_path: Path,
         await until(lambda: len(seen) == 1, "the loop to block on a report", timeout=5)
         real_settle = r.bus.settle
 
-        def settle(message_id: str) -> None:
+        async def settle(message_id: str) -> None:
             if message_id == in_flight.message_id:
                 raise OSError("crash")
-            real_settle(message_id)
+            await real_settle(message_id)
 
         monkeypatch.setattr(r.bus, "settle", settle)
         await _set_enabled(pool, review, False)

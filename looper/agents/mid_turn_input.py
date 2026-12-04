@@ -230,14 +230,14 @@ class MidTurnInputs:
     def parent(self, message_id: str) -> str:
         return self._parents.get(message_id, message_id)
 
-    def stop(self, token: TurnToken) -> None:
+    async def stop(self, token: TurnToken) -> None:
         """Withdraw every addition too: a restart must not resurrect a stopped request."""
-        for message_id, parent in self._parents.items():
+        for message_id, parent in tuple(self._parents.items()):  # the settle below awaits: the map may change
             if parent == token.message_id:
                 if (addition := self.agent._turns.find(message_id)) is not None:
                     addition.request_stop(token.stop.via if token.stop else "chat")
                 if self.agent._bus is not None:
-                    self.agent._bus.settle(message_id)
+                    await self.agent._bus.settle(message_id)
 
     async def _operator(self, envelope: MessageEnvelope) -> bool:
         from .tiers.manager import _message_client, _message_origin
@@ -507,4 +507,4 @@ class MidTurnInputs:
                 item.token.settle(token.outcome)
                 self.agent._persisted.discard(item.envelope.message_id)
                 if item.delivered and self.agent._bus is not None:
-                    self.agent._bus.settle_handled(item.envelope)
+                    await self.agent._bus.settle_handled(item.envelope)
