@@ -346,6 +346,7 @@ def _report_kinds(tmp_path: Path) -> list[str]:
 def test_a_plain_flaky_failure_in_a_guarded_session_is_rerun_and_recovers(tmp_path: Path, workers: list[str]) -> None:
     first = _guarded_session(tmp_path, "", workers)
     assert first.returncode == 1, first.stdout + first.stderr
+    assert set(rerun.failed_ids(tmp_path / "work" / "agent-shard-junit.xml")) == {"test_nested::test_flaky"}
     assert _report_kinds(tmp_path) == []
     step = _rerun_after(tmp_path, first)
     assert step.returncode == 0, step.stdout + step.stderr
