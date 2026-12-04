@@ -46,7 +46,7 @@ from .scheduler import Scheduler
 from .supervisor import AgentSupervisor, cancel_tasks
 from .task_roles import record_role
 from .ops import Call, ErrorCode, OpError, PublicOpError, Risk, Tool, check_arguments
-from .ops.clients import DEFAULT_SESSION, ClientOps
+from .ops.clients import DEFAULT_SESSION, Admission, ClientOps
 from .ops.planner import PlannerOps
 from .ops.room import GrantState, RoomOps
 from .ops.task_manager import TaskManagerOps
@@ -976,13 +976,19 @@ class AgentHTTPServer:
                     risk=Risk(operation.risk), run=run,
                     escalate=impact if callable(getattr(domain, "impact", None)) else None)
 
-    async def _resolve_request_tool(self, operation_id: str, principal: api_v1.Principal) -> Tool | None:
-        """The tool a stored client request names, rebuilt to run as its client (``ClientOps.apply_request``)."""
+    async def _resolve_request_tool(self, operation_id: str, principal: api_v1.Principal) -> Admission | None:
+        """The operation a stored client request names as it is now: its tool rebuilt to run as its client, with the
+        validator, the operator-only flag and the rule a new call would meet (``ClientOps.apply_request``)."""
         if self._client_ops is not None and (tool := self._client_ops.tools.get(operation_id)) is not None:
-            return tool
+            return Admission(tool)
         operation = next((op for op in api_v1.operations() if op.operation_id == operation_id
                           and api_v1.domain_for(op) is not None), None)
-        return None if operation is None else self._domain_tool(operation, {}, principal)
+        if operation is None:
+            return None
+        return Admission(self._domain_tool(operation, {}, principal),
+                         validator=getattr(api_v1.domain_for(operation), "validate_arguments",
+                                           api_v1.validate_arguments),
+                         operator_only=operation.operator_only, client_confirm=operation.client_confirm)
 
     async def _v1_domain(self, operation: api_v1.Operation, headers: Mapping[str, str], body: bytes,
                          principal: api_v1.Principal, *, writer: asyncio.StreamWriter | None = None

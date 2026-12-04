@@ -190,6 +190,18 @@ CLIENT_TOOLS: tuple[Tool, ...] = (*(_client_tasks(t) if t.name == "looper_tasks"
                                   GATES_TOOL)
 
 
+@dataclass(frozen=True)
+class Admission:
+    """What a stored request is checked against when the operator confirms it: the operation as it is now. A new call
+    from the client meets the same three things: the current argument validator, whether the operation is still open
+    to a client, and the current rule that makes a client's call wait for the operator."""
+
+    tool: Tool
+    validator: Callable[[Mapping[str, Any], Any], dict[str, Any]] = check_arguments
+    operator_only: bool = False
+    client_confirm: ClientConfirmRule | None = None  # None: the tool's own rule (``TOOL_CLIENT_CONFIRM``)
+
+
 @dataclass
 class _Pending:
     """A ``high`` call waiting for its client's ``confirm``."""
@@ -360,10 +372,12 @@ class ClientOps:
                 "shown": client_requests.render(row, summary=_summary(tool.description))}
 
     async def apply_request(self, request_id: str,
-                            resolve: Callable[[str, Principal], Awaitable[Tool | None]]) -> dict[str, Any]:
+                            resolve: Callable[[str, Principal], Awaitable[Admission | None]]) -> dict[str, Any]:
         """The operator's confirmation of a request: claim it (one conditional update, so it applies exactly once),
-        then run it as its client with the snapshot it stored. ``resolve`` rebuilds the operation's tool from its id.
-        The result is recorded on the request; nothing is run a second time."""
+        admit it again under the rules of now, then run it as its client with the snapshot it stored. ``resolve``
+        rebuilds the operation from its id. A request stored before an upgrade that tightened the arguments, made the
+        operation operator-only or took the rule away ends ``failed`` and nothing runs. The result is recorded on the
+        request; nothing is run a second time."""
         from ..api_v1 import Principal
 
         await self._started()
@@ -375,10 +389,17 @@ class ClientOps:
         turn = replace(initiator, recorded_kind="operator")  # audit attribution only: the client's identity stays
         arguments = dict(row["arguments"])
         watch = receipts.Watch()
-        tool = await resolve(row["operation_id"], principal)
-        if tool is None:
+        admission = await resolve(row["operation_id"], principal)
+        if admission is None:
             await db_requests.finish(row["id"], db_requests.FAILED, reason="stale")
             raise OpError(ErrorCode.NOT_FOUND, f"the operation {row['operation_id']} no longer exists")
+        tool = admission.tool
+        try:
+            arguments = self._readmit(admission, arguments)
+        except OpError as exc:
+            await db_requests.finish(row["id"], db_requests.FAILED,
+                                     reason="invalid" if exc.code is ErrorCode.INVALID else "stale")
+            raise
         try:
             result = await self._run(tool, Call(arguments, turn, self._platform, confirmation=row["confirmation"]),
                                      watch)
@@ -403,6 +424,18 @@ class ClientOps:
                                        confirmation_id=row["id"], watch=watch, initiator=initiator)
         await db_requests.finish(row["id"], db_requests.APPLIED, action_id=action_id)
         return {"request_id": row["id"], "state": db_requests.APPLIED, "result": result}
+
+    @staticmethod
+    def _readmit(admission: Admission, arguments: dict[str, Any]) -> dict[str, Any]:
+        """The stored arguments as the current rules take them; the error that stops a request they no longer admit."""
+        tool = admission.tool
+        if admission.operator_only:
+            raise OpError(ErrorCode.FORBIDDEN, f"{tool.name} is now for the operator only; the request is not applied")
+        checked = admission.validator(tool.schema, arguments)  # raises INVALID when the rules got stricter
+        rule = admission.client_confirm or TOOL_CLIENT_CONFIRM.get(tool.name, SELF)
+        if not rule.applies(checked):
+            raise OpError(ErrorCode.CONFLICT, f"{tool.name} is no longer confirmed this way; the request is not applied")
+        return checked
 
     async def _outbound_check(self, principal: Principal, turn: Turn, tool: Tool, arguments: Mapping[str, Any],
                               risk: Risk, level_of: Callable[[Mapping[str, Any]], Awaitable[Any]] | None

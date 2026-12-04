@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ import pytest
 from looper.agents import api_v1
 from looper.agents.bus import MessageBus
 from looper.agents.ops import OPERATOR, TOOL_CLIENT_CONFIRM, ErrorCode, OpError, Risk, Tool
-from looper.agents.ops.clients import ClientOps
+from looper.agents.ops.clients import Admission, ClientOps
 from looper.agents.ops.service import Platform
 from looper.db import api_clients, client_requests as db_requests
 from tests.db_support import DSN, run_db
@@ -84,8 +85,9 @@ async def _request(ops: ClientOps, client: api_v1.Principal, **arguments: Any) -
 
 
 async def _resolve(ops: ClientOps):
-    async def resolve(operation_id: str, principal: api_v1.Principal) -> Tool | None:
-        return ops.tools.get(operation_id)
+    async def resolve(operation_id: str, principal: api_v1.Principal) -> Admission | None:
+        tool = ops.tools.get(operation_id)
+        return None if tool is None else Admission(tool)
     return resolve
 
 
@@ -324,6 +326,68 @@ def test_operation_gone_fails_as_stale(monkeypatch: pytest.MonkeyPatch, tmp_path
             await ops.apply_request(request_id, gone)
         assert refused.value.code is ErrorCode.NOT_FOUND and probe.ran == []
         assert [(r["state"], r["reason"]) for r in await _states(pool)] == [("failed", "stale")]
+
+    run_db(test, monkeypatch)
+
+
+def _stale_request(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change: Any, reason: str,
+                   code: ErrorCode) -> None:
+    """Store a request, change the rules, confirm: it ends failed with ``reason`` and nothing ran."""
+    async def test(pool: Any) -> None:
+        probe = Probe()
+        ops = _ops(tmp_path, probe)
+        request_id = (await _request(ops, await _client(pool)))["request_id"]
+        admission = change(Admission(ops.tools[NAME]))
+
+        async def resolve(operation_id: str, principal: api_v1.Principal) -> Admission:
+            return admission
+
+        with pytest.raises(OpError) as refused:
+            await ops.apply_request(request_id, resolve)
+        assert refused.value.code is code and probe.ran == []
+        assert [(r["state"], r["reason"]) for r in await _states(pool)] == [("failed", reason)]
+        with pytest.raises(OpError):  # and it stays settled
+            await ops.apply_request(request_id, await _resolve(ops))
+        assert probe.ran == []
+
+    run_db(test, monkeypatch)
+
+
+def test_confirm_revalidates_with_current_validator(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def stricter(schema: Any, arguments: Any) -> dict[str, Any]:
+        raise OpError(ErrorCode.INVALID, "target must now be one of a closed set")
+
+    _stale_request(monkeypatch, tmp_path, lambda a: replace(a, validator=stricter), "invalid", ErrorCode.INVALID)
+
+
+def test_confirm_revalidates_with_current_schema(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The stored arguments met the schema when stored; the confirmation checks them against the schema it has now."""
+    def tighter(admission: Admission) -> Admission:
+        schema = {**admission.tool.schema, "properties": {"target": {"type": "string", "maxLength": 3}},
+                  "additionalProperties": False}
+        return replace(admission, tool=replace(admission.tool, schema=schema))
+
+    _stale_request(monkeypatch, tmp_path, tighter, "invalid", ErrorCode.INVALID)
+
+
+def test_confirm_refuses_operation_now_operator_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _stale_request(monkeypatch, tmp_path, lambda a: replace(a, operator_only=True), "stale", ErrorCode.FORBIDDEN)
+
+
+def test_confirm_refuses_operation_no_longer_client_confirmable(monkeypatch: pytest.MonkeyPatch,
+                                                                tmp_path: Path) -> None:
+    from looper.agents.ops import SELF
+
+    _stale_request(monkeypatch, tmp_path, lambda a: replace(a, client_confirm=SELF), "stale", ErrorCode.CONFLICT)
+
+
+def test_confirm_runs_with_the_validated_arguments(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(pool: Any) -> None:
+        probe = Probe()
+        ops = _ops(tmp_path, probe)
+        request_id = (await _request(ops, await _client(pool)))["request_id"]
+        await ops.apply_request(request_id, await _resolve(ops))
+        assert probe.ran[0]["arguments"] == ARGUMENTS
 
     run_db(test, monkeypatch)
 
