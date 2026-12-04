@@ -7481,8 +7481,8 @@ it to a chat (`origin = schedule`, `dm` for an allowlisted direct chat, `group`
 for a bound chat; only a run that ended its task, and only when `notify` sends
 that run's message). The row keeps the notice it stands for (`fallback`) and a
 `dedupe_key` (the `GOAL_STATUS` message's id, or `schedule_run:<run id>`).
-With the system setting `manager.completion_turns` at `off` (the default)
-every row is `skipped` with reason `off`: the notice is sent exactly as before
+With the system setting `manager.completion_turns` set to `off` (the earlier
+default; `dm_only` is the default now) every row is `skipped` with reason `off`: the notice is sent exactly as before
 and `sent_at` records that it was handed to the channel. A replayed message
 finds its row and sends nothing, unless `sent_at` is empty; a database that
 cannot be written logs the failure and sends the notice anyway. Rows older
@@ -7514,7 +7514,10 @@ recorded code notice is delivered; a schedule run whose message waits in that
 session does the same. This reason is not one of the failing-turn warnings.
 A schedule's run message to an allowlisted direct chat (only a run that
 ended its task, and only when `notify` sends it) is `pending` for the default
-Manager (`skipped` with `withheld_not_operator` when that chat is not the
+Manager only when `dm_only` is stored explicitly
+(`completion_turns_for_schedules()`; `completion_turns_is_default` is false
+then). Under the unset default it is `skipped` with `off`
+(`skipped` with `withheld_not_operator` when that chat is not the
 operator's and session routing is off); to a chat bound to a Manager it is
 `skipped` with `group_chat`. A
 pending event is due 60 seconds after it was recorded (`due_at`): the chat's
