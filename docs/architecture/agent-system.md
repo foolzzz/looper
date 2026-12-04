@@ -8891,7 +8891,15 @@ The operator-only v1 operations (all POST) are:
   `/api/v1/intent_recognitions/`, expose one-off recognition, on unless
   `intents.on_request.enabled` is stored as a value other than `true` (a missing
   row is on). It spends only when the operator names a chat and a time window,
-  and that request carries the cost cap.
+  and that request carries the cost cap. Together, runs started in any 24 hours
+  may cost at most `intents.on_request.daily_cap_usd` (default $5, 0 to 100, set
+  by `settings_put` `daily_cap_usd`): admission, under one lock across sources,
+  counts finished runs at their cost and a running one at its $1 ceiling, and
+  refuses a run that could take the total past the cap with a typed conflict.
+  Background extraction is bounded separately by each subscription's own daily
+  budget (preset: leads $10, intents $3, triage $3).
+  With one subscription of each kind, the worst case per day is $10 + $3 + $3 +
+  $5 = $21; each further subscription adds its own daily budget.
   A confirmed intents subscription supplies the project and processor Profile.
   Preview reports the collected human-message count and estimated cost; the
   dashboard and Manager ask for confirmation before starting a background run.
