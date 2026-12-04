@@ -391,6 +391,8 @@ def test_a_client_session_writes_only_its_own_tasks_and_nothing_off_its_allowlis
             seen["update"] = await ops.call("looper_task_update", {"task_id": "task-own", "title": "renamed"},
                                             binding=binding, session_key=_key("client-a"))
             seen["pending"] = dict(ops._pending)
+            # The stand-in's stream has no tool_use to match a write against; the policy is what this test is about.
+            rig.manager._running_token.ops_turn.require_match = False
             seen["own"] = await ops.call("looper_task_instruct", {"task_id": "task-own", "text": "also do this"},
                                          binding=binding, session_key=_key("client-a"))
 

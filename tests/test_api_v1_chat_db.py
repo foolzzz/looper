@@ -172,9 +172,9 @@ def test_the_arguments_are_checked(monkeypatch: pytest.MonkeyPatch) -> None:
         assert status == 400
         status, answer = await _send(web, client, {"text": "  "})
         assert status == 400
-        status, answer = await _send(web, client, {"text": "hi", "manager_id": "manager-nope"})
-        assert status == 400 and answer["error"]["message"] == "no Manager 'manager-nope'"
         assert web.sent == []
+        status, answer = await _send(web, client, {"text": "hi", "manager_id": "manager-nope"})
+        assert status == 200 and web.sent[-1]["target"].agent_id == "manager"  # a client talks to the default Manager
 
     run_db(test, monkeypatch)
 
@@ -244,48 +244,37 @@ def test_conversations_are_the_clients_own(monkeypatch: pytest.MonkeyPatch) -> N
     run_db(test, monkeypatch)
 
 
-def test_a_scenario_manager_keeps_its_conversation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_client_always_talks_to_the_default_manager_whatever_manager_it_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``client_policy``: a client's chat runs in the default Manager's session of that client (its allowlist
+    session), never in a scenario Manager's session with that Manager's whole tool scope; a conversation a scenario
+    Manager holds from before takes no more client messages."""
     from looper.db import chat
 
     async def test(pool: Any) -> None:
         await _manager(pool, "review", name="Code review")
+        await _manager(pool, "off", name="Off", enabled=False)
         fleet = _Fleet(_Stub("manager", "Manager"), _Stub("manager-review", "Code review"))
         mine, other = await _client(pool), await _client(pool, "other")
         web = _Web()
-        status, events = await _send(web, mine, {"text": "开始", "manager_id": "manager-review"}, fleet)
-        cid = events[0][1]["conversation_id"]
-        assert status == 200 and cid.startswith("cli-") and events[0][1]["manager_id"] == "manager-review"
-        assert await chat.thread_owner(cid) == "manager-review" and await chat.thread_client(cid) == mine.client_id
-        assert web.sent[0]["target"].agent_id == "manager-review"
+        for named in ("manager-review", "manager-off", "manager-none"):
+            status, events = await _send(web, mine, {"text": "开始", "manager_id": named}, fleet)
+            cid = events[0][1]["conversation_id"]
+            assert status == 200 and cid.startswith("cli-") and events[0][1]["manager_id"] == "manager", events
+            assert await chat.thread_owner(cid) == "manager" and await chat.thread_client(cid) == mine.client_id
+            delivered = web.sent[-1]
+            assert delivered["target"].agent_id == "manager", delivered
+            assert delivered["client"] == {"id": mine.client_id, "name": mine.client_name}
+        status, events = await _send(web, mine, {"text": "确认", "conversation_id": cid, "manager_id": "manager-review"},
+                                     fleet)
+        assert status == 200 and web.sent[-1]["target"].agent_id == "manager" and web.sent[-1]["session_id"] == cid
 
-        status, events = await _send(web, mine, {"text": "确认", "conversation_id": cid}, fleet)
-        assert status == 200 and events[0][1]["manager_id"] == "manager-review"
-        assert web.sent[1]["target"].agent_id == "manager-review" and web.sent[1]["session_id"] == cid
-
-        status, answer = await _v1(web, "/api/v1/chat/conversations", {}, mine, fleet)
-        assert [c["manager_id"] for c in answer["result"]["conversations"]] == ["manager-review"]
-        status, answer = await _send(web, mine, {"text": "x", "conversation_id": cid, "manager_id": "manager"}, fleet)
-        assert status == 409 and answer["error"] == {
-            "code": "conflict", "message": f"conversation {cid} belongs to Manager manager-review"}
+        await chat.claim_thread("cli-review", "manager-review", client_id=mine.client_id)
+        sent = len(web.sent)
+        status, answer = await _send(web, mine, {"text": "确认", "conversation_id": "cli-review"}, fleet)
+        assert status == 403 and answer["error"]["code"] == "forbidden", answer
         status, answer = await _send(web, other, {"text": "x", "conversation_id": cid}, fleet)
         assert status == 404
-        assert len(web.sent) == 2
-
-    run_db(test, monkeypatch)
-
-
-def test_a_manager_that_is_not_running_takes_no_message(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def test(pool: Any) -> None:
-        await _manager(pool, "off", name="Off", enabled=False)
-        fleet = _Fleet(_Stub("manager", "Manager"))
-        mine = await _client(pool)
-        web = _Web()
-        status, answer = await _send(web, mine, {"text": "x", "manager_id": "manager-off"}, fleet)
-        assert status == 409 and answer["error"]["code"] == "conflict"
-        from looper.db import chat
-        await chat.claim_thread("cli-off", "manager-off", client_id=mine.client_id)
-        status, answer = await _send(web, mine, {"text": "x", "conversation_id": "cli-off"}, fleet)
-        assert status == 409 and answer["error"]["code"] == "conflict" and web.sent == []
+        assert len(web.sent) == sent
 
     run_db(test, monkeypatch)
 
