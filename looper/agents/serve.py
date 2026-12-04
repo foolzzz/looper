@@ -185,7 +185,10 @@ def _lark_adapter_from_config(config: dict[str, Any], runtime_root: Path, *,
     async def rejected(sender_id: str, chat_id: str | None) -> None:
         await record_rejected(channel_id, sender_id, chat_id=chat_id)
 
+    from .channels.lark_transport import event_line_cap
+
     return LarkChannelAdapter(profile=config.get("profile") or "", runtime_root=runtime_root, allowlist=allowlist,
+                              max_event_bytes=event_line_cap(config.get("max_event_bytes")),
                               on_rejected=rejected, bot_open_id=bot_open_id, bot_app_id=bot_app_id, channel_id=channel_id,
                               manager_id=manager_id, manager_running=manager_running,
                               resolve_chat=resolve_chat, stop_chat=stop_chat)
