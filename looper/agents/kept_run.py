@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import shutil
@@ -54,6 +55,28 @@ class DetachKind(StrEnum):
     FINISHING = "finishing"
     NOT_ATTACHED = "not_attached"
     LOST = "lost"
+    # A guarded detach found that its controller no longer holds the keeper, or a detach record already exists.
+    SUPERSEDED = "superseded"
+
+
+def _create_json(path: Path, data: dict) -> None:
+    """``keeper.write_json`` that never replaces a file: FileExistsError when ``path`` exists (the link is atomic)."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.new")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        keeper._write_all(fd, json.dumps(data, ensure_ascii=True).encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.link(temporary, path)
+    finally:
+        os.unlink(temporary)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -120,6 +143,24 @@ class KeptStream:
         self.eof_delivered = False
         self.replay_until: int | None = None
         self.replay_finished = asyncio.Event()
+        # Bytes the consumer read but has not handed on while it waits at the closed output gate (``wait_at_gate``).
+        self.held = 0
+        self.handed_off = False
+
+    async def wait_at_gate(self, held: int) -> None:
+        """The consumer's wait while run output is not consumed (``output_gate``), ``held`` being what it read and has
+        not handed on yet. Waiting there, it has processed everything before ``delivered - held`` (what it has not
+        read yet was never delivered), as when it waits in ``read``: ``idle`` says so, and a detach may record that
+        offset. Once the stream was handed to the next controller the consumer never goes on (its task is
+        cancelled)."""
+        if output_gate.paused():
+            self.held = held
+            self.idle.set()
+            await output_gate.wait_open()
+            self.held = 0
+            self.idle.clear()  # it goes on: what it hands on or reads next is not processed yet
+        if self.handed_off:
+            await asyncio.Future()
 
     def feed(self, offset, data):
         if offset != self.offset or self._eof:
@@ -155,6 +196,7 @@ class KeptStream:
     async def read(self, n=-1) -> bytes:
         if n == 0:
             return b""
+        self.held = 0
         while not self._readable:
             if (self.replay_until is not None and not self.replay_finished.is_set()
                     and self.delivered == self.replay_until):
@@ -596,7 +638,17 @@ class KeptRun:
     def mark_dirty(self) -> None:
         self.clean = False
 
-    async def detach(self, *, epoch: int, timeout: float) -> DetachOutcome:
+    def _still_ours(self, epoch: int) -> bool:
+        """For a guarded detach: the keeper's state file still names ``epoch`` as its controller."""
+        state = keeper.read_json(self.run_dir / keeper.STATE) or {}
+        return type(state.get("controller_epoch")) is int and state["controller_epoch"] == epoch
+
+    async def detach(self, *, epoch: int, timeout: float, guarded: bool = False) -> DetachOutcome:
+        """Record where the next controller resumes consuming (``detach.json``) and let go of the run.
+
+        ``guarded`` (a control plane that is giving up its lock without a planned stop): the record is written only
+        while the keeper's state file still names ``epoch`` as its controller, and never over an existing record, so
+        nothing written late by a replaced control plane can be believed by its successor."""
         if self.state is not KeptRunState.ATTACHED:
             return DetachOutcome(DetachKind.LOST if self.state is KeptRunState.LOST else DetachKind.NOT_ATTACHED)
         if self._ending or not self.clean:
@@ -621,15 +673,29 @@ class KeptRun:
             if stream._eof:
                 stream.resume()
                 return DetachOutcome(DetachKind.FINISHING)
-            if self._ending or stdin.inflight is not None:
+            # A write dropped while waiting makes the offset run ahead of what is stored; a consumer let through the
+            # output gate meanwhile is handing on what it held.
+            if self._ending or stdin.inflight is not None or not self.clean or not stream.idle.is_set():
                 stream.resume()
                 return DetachOutcome(DetachKind.BUSY)
             # A second restart must retain the prefix persisted before this replay began.
-            consumed = max(stream.delivered, stream.replay_until or 0)
-            keeper.write_json(self.run_dir / keeper.DETACH, {
-                "format": 1, "epoch": epoch, "consumed": {"stdout": consumed},
-                "stdin_offset": stdin.offset, "at": datetime.now(timezone.utc).isoformat(),
-            })
+            consumed = max(stream.delivered - stream.held, stream.replay_until or 0)
+            record = {"format": 1, "epoch": epoch, "consumed": {"stdout": consumed},
+                      "stdin_offset": stdin.offset, "at": datetime.now(timezone.utc).isoformat()}
+            if guarded:
+                # Checked and written with no await in between; a successor adopts only after reading a record,
+                # so it cannot take the keeper over between the check and the write.
+                if not self._still_ours(epoch):
+                    stream.resume()
+                    return DetachOutcome(DetachKind.SUPERSEDED)
+                try:
+                    _create_json(self.run_dir / keeper.DETACH, record)
+                except FileExistsError:
+                    stream.resume()
+                    return DetachOutcome(DetachKind.SUPERSEDED)
+            else:
+                keeper.write_json(self.run_dir / keeper.DETACH, record)
+            stream.handed_off = True
         except (TimeoutError, OSError):
             stream.resume()
             return DetachOutcome(DetachKind.BUSY)
@@ -638,7 +704,10 @@ class KeptRun:
             raise
         self.state = KeptRunState.DETACHED
         await self._client.close()
-        await self._client.wait_closed()
+        if not output_gate.paused():
+            # While output is paused the client holds its queued callbacks at the gate, and once detached each of
+            # them is a no-op: waiting for them would last as long as the pause.
+            await self._client.wait_closed()
         return DetachOutcome(DetachKind.DETACHED, consumed)
 
     async def end(self):
