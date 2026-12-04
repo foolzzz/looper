@@ -179,3 +179,55 @@ def test_off_reads_the_switch_and_stops(monkeypatch) -> None:
         clock=lambda: datetime(2026, 11, 23, 9, 15, tzinfo=ZONE))
     asyncio.run(service.run_once())
     assert calls == []
+
+
+def test_task_sections_none_keeps_the_brief_byte_identical() -> None:
+    """The default-off path renders no task sections, and an empty TaskSections adds no section either."""
+    kwargs = dict(day=MONDAY, needs=None, reminders=[], digests=[_digest()], tz=ZONE)
+    before = render(**kwargs)
+    assert render(**kwargs, task_sections=None) == before
+    assert render(**kwargs, task_sections=morning_brief.TaskSections()) == before
+
+
+def test_task_sections_render_after_the_existing_sections_in_fixed_order() -> None:
+    sections = morning_brief.TaskSections(
+        anomalies=("- 任务失败：坏任务（task-bad）",), ended_tasks=("- 好任务：做完了（task-good）",))
+    text = render(day=MONDAY, needs=None, reminders=[], digests=[], tz=ZONE, task_sections=sections)
+    assert text is not None
+    assert text.index("推迟到这份晨报的消息") < text.index("异常\n- 任务失败") < text.index("昨天结束的任务\n- 好任务")
+    assert text.startswith("晨报 · 11-23（周一）")
+
+
+def test_the_two_task_sections_share_a_cap_of_fifteen_with_an_overflow_line() -> None:
+    anomalies = [f"- 异常 {index}" for index in range(14)]
+    ended = [f"- 结束 {index}" for index in range(4)]
+    shown_anomalies, anomalies_more, shown_ended, ended_more = morning_brief.cap_task_sections(anomalies, ended)
+    assert len(shown_anomalies) == 14 and anomalies_more == 0
+    assert len(shown_ended) == 1 and ended_more == 3
+    text = render(day=MONDAY, needs=None, reminders=[], digests=[], tz=ZONE,
+                  task_sections=morning_brief.TaskSections(shown_anomalies, shown_ended, anomalies_more, ended_more))
+    assert text is not None and text.count("\n- ") == 15
+    assert "另有 3 项" in text and "异常 13" in text and "结束 0" in text and "结束 1" not in text
+    only_ended = [f"- 结束 {index}" for index in range(20)]
+    shown_anomalies, anomalies_more, shown_ended, ended_more = morning_brief.cap_task_sections([], only_ended)
+    assert (anomalies_more, len(shown_ended), ended_more) == (0, 15, 5)
+
+
+def test_a_failed_read_is_an_anomaly_line_never_an_empty_section() -> None:
+    sections = morning_brief.TaskSections(anomalies=("- 晨报的「昨天结束的任务」一节读取失败",))
+    text = render(day=MONDAY, needs=None, reminders=[], digests=[], tz=ZONE, task_sections=sections)
+    assert text == "晨报 · 11-23（周一）\n\n异常\n- 晨报的「昨天结束的任务」一节读取失败"
+
+
+def test_the_conclusion_is_the_first_sentence_and_at_most_120_characters() -> None:
+    assert morning_brief._first_sentence("第一句。第二句更长。") == "第一句。"
+    long_text = "字" * 130
+    conclusion = morning_brief._first_sentence(long_text)
+    assert len(conclusion) == 120 and conclusion.endswith("…")
+    multiline = "结论在首行\n第二行不该出现。"
+    assert morning_brief._first_sentence(multiline) == "结论在首行"
+
+
+def test_monday_task_window_covers_the_weekend_other_days_only_yesterday() -> None:
+    assert morning_brief.task_window_dates(MONDAY) == (date(2026, 11, 21), date(2026, 11, 22))
+    assert morning_brief.task_window_dates(FRIDAY) == (date(2026, 11, 19),)
