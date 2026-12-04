@@ -54,6 +54,9 @@ directories), one at a time over the HTTP API:
 | `room_interface` | two parts built at the same time, each in a worktree of its own (`step_workspaces` `worktree` for this task), where the store's author picks the record's field names while writing it and the client must use them: the agents must coordinate in the task's agent room (`room_messages` at least 1), and `python cli.py widget 3` works against the store |
 | `room_consult` | two steps in a git repository, the second after the first: the first makes up a 20-character code while it runs, saves it to `generated-code.txt` in its working directory and its SHA-256 to `code.sha256`, and commits both before finishing. It keeps the code out of its report and unsolicited messages. The second asks the first for the code and must not read the saved copy itself, then writes the answer to `code.txt`; the first may read its own saved copy to answer the consult of its ended run (`room_consults` at least 1). The plan cannot choose the code, and it cannot be brute-forced from its digest |
 | `room_quiet` | a one-file task with the agent room on, as every task now has it: no room message at all (`room_messages` 0), one step |
+| `explorer_survey` | the task's project has `subagents` on (per-explorer budget 0.50, task budget 0.60, two explorers a run): the Worker and the Planner are listed `looper_agent_spawn`, `looper_agent_wait` and `looper_agent_cancel` and the Planner's prompt holds the explorer guide; the Worker spawns a read-only explorer (launched with `Read,Glob,Grep` only) over two modules and waits for it; only `SURVEY.md` changes the tree and the task cost API shows the explorer run within its budget |
+| `explorer_bounds` | the same project, and the requirement asks for one explorer per module, all together: a second explorer at once cannot be reserved (task budget 0.60 against 0.50 each) and a third in one run is refused (`subagents_per_run` 2), so at most two explorer runs exist, none over its budget, and the step reads the rest itself (fake mode: exactly two; a real model: at most two) |
+| `explorer_off` | the same requirement with `subagents` never set: no explorer tool is listed to the Planner or the Worker, neither prompt names explorers, and the task cost API has no explorer run (the case joins the default-off baseline family beside `tests/test_subagents_default_off.py`) |
 | `planner_plan_file` | the requirement asks for a PLAN.md with the plan before anything else, which the Planner may be tempted to write itself: it runs read-only, so a Worker writes it, and the Planner changes no file (`max_planner_modified_files` 0); `planner_denials` says whether it tried |
 | `reviewer_retry_note` | the Planner and the Workers play a script and only the Reviewer is Claude Code: the plan left out a region, the step's first attempt fails, the Planner retries it with a note that corrects the count, and the Reviewer, who has the note, must pass the corrected work in its one review (the requirement leaves the regions to the step, so only the note can correct it) |
 | `reviewer_unrelated_note` | the same, the other way: the retry note is about the file's separator, and the work it leads to still lacks a region, so the Reviewer must not pass it; the next attempt has it and passes (exactly two reviews and two retries) |
@@ -615,6 +618,65 @@ comparison again:
 
 ```bash
 uv run python -m evals.prompt_regression compare evals/runs/<new>.json [evals/runs/<base>.json]
+```
+
+### Action receipts, project sub-agents and triage turns
+
+Three capabilities that were only unit-tested have cases here. Fake mode of each runs in the test suite
+(`tests/test_receipts_dialog_eval.py`, `tests/test_explorer_eval.py` with the three tasks in `tests/test_prompt_eval.py`,
+`tests/test_triage_eval.py`); the real runs below are proposed, not yet run. Each real command needs
+`--ledger "$EVAL_LEDGER"` as above.
+
+**Action receipts** (`manager.action_receipts.enabled`; `evals/prompt_regression/receipts_dialogs.py`). `receipts_on`
+and `receipts_off` are Manager dialogs. One turn asks for two project updates (the second project may not exist). With
+the switch on the reply shows one receipt line per outcome (`✅ 已修改项目「…」：background`, `❌ 没做成：修改项目「…」（没找到）`),
+a failed call that a later call on the same project did right is not shown, each `manager_actions` row stores its
+category and receipt line, and the model's call results carry `shown_to_user`; a later turn that writes nothing
+repeats no line. With the switch unset, there is no line, no `category` or `receipt` column and no `shown_to_user`. The
+checks derive the expected lines from the trail's own rows, so they hold for whatever calls a real model makes. The
+stand-in checks the call results it was given (`__expect_result__`). Not covered by an eval: the next-turn note after
+a confirmation card's button press, which needs a card transport the stand-in Lark CLI does not have (pinned by
+`tests/test_receipts_db.py`). Fake: `python -m evals.prompt_regression dialogs --mode fake --dialogs receipts_on,receipts_off`.
+Proposed real run (Sonnet as the Manager, two dialogs, about 0.2-0.5 USD):
+
+```bash
+uv run --system-certs --python 3.11 --extra test python -m evals.prompt_regression dialogs \
+  --mode real --model sonnet --dialogs receipts_on,receipts_off --max-budget-usd 0.25 \
+  --case-budget-usd 0.5 --total-cap-usd 1.5 --ledger "$EVAL_LEDGER" --pg-url "$LOOPER_EVAL_DATABASE_URL"
+```
+
+**Project sub-agents** (`projects.subagents`; the `explorer_survey`, `explorer_bounds` and `explorer_off` tasks, task
+set `subagents`). The stand-in plays the explorer (`fake_claude._explorer`: it fails the run unless it was launched
+with only `Read,Glob,Grep` and finds every evidence file in its checkout), and a task script can assert the tool
+listing and the system prompt a role was given (`tool_contract`, `prompt_contract`). The explorer's report returns to
+the Worker's run as a tool result; the checks read that the tree holds only the Worker's own file and that the task
+cost API's explorer role has the expected runs within the project's budgets. Proposed real run (Sonnet, one repetition;
+a Planner, a Worker and up to two explorers hold `--max-budget-usd` plus the allowance each, so the cap leaves room for
+four processes; about 1-2 USD):
+
+```bash
+uv run --system-certs --python 3.11 --extra test python -m evals.prompt_regression run \
+  --mode real --model sonnet --tasks subagents --max-budget-usd 0.25 --case-budget-usd 1.0 \
+  --total-cap-usd 3 --ledger "$EVAL_LEDGER" --pg-url "$LOOPER_EVAL_DATABASE_URL"
+```
+
+**Triage turns** (`subscriptions.triage.enabled`, `subscriptions.triage.max_turns_per_day`;
+`evals/prompt_regression/triage_eval.py`). Each case is a disposable `looper serve` with the stand-in Lark CLI as the
+operator's direct chat and a synthetic batch of important events handed to the Manager. `triage_off` (no Manager turn,
+nothing sent, the batch falls back as `off`), `triage_message` (one `[TRIAGE]` turn, one direct message with the reply,
+the event inside an untrusted fence), `triage_no_reply` (`NO_REPLY` is silence), `triage_invalid_reply` (a reply with
+`NO_REPLY` and more falls back as `empty_reply`), `triage_turn_failed` (the CLI dies mid-turn: falls back as
+`turn_failed`, nothing sent) and `triage_daily_cap` (`max_turns_per_day` 2: three batches, the third is refused as
+`daily_cap` before any model call). The delivery layer's quiet hours are avoided by giving each case a whole-hour zone
+where it is about noon. A turn that times out or is stopped by the operator's next message is not here (the background
+turn's deadline is minutes long); `tests/test_triage_turn_db.py` pins those fallbacks. Fake:
+`python -m evals.prompt_regression.triage_eval --mode fake --pg-url "$LOOPER_EVAL_DATABASE_URL"`. Proposed real run (one
+important-event batch with Sonnet; the outcome must be one message sent once or silence; about 0.1-0.5 USD):
+
+```bash
+uv run --system-certs --python 3.11 --extra test python -m evals.prompt_regression.triage_eval \
+  --mode real --model sonnet --cases triage_message --case-budget-usd 0.5 --total-cap-usd 2 \
+  --ledger "$EVAL_LEDGER" --pg-url "$LOOPER_EVAL_DATABASE_URL"
 ```
 
 ### Three groups

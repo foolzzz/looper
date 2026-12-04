@@ -39,6 +39,11 @@ agent system started it in:
   of a run's session answers its questions with ``consult_answer``;
   with ``elsewhere`` (``{"branch": "feat", "files": {...}}``), it writes and commits those files in a sibling
   worktree named after its working directory plus ``-feat``, and reports their relative paths;
+- an explorer (its prompt starts "You are a read-only explorer for a Looper task.") fails unless it was launched with
+  ``--tools Read,Glob,Grep``, then reports the script's ``explorer`` (``summary``, ``findings`` of ``claim`` and an evidence
+  ``path`` that must exist in its checkout, ``seconds``) and writes nothing; a script's ``tool_contract``
+  (``{role: {"present": [...], "absent": [...]}}``) and ``prompt_contract`` (``{role: {"contains": [...],
+  "excluded": [...]}}``) fail the Planner's or the Worker's run when its tool listing or system prompt differs;
 - a Reviewer ("The step under review:") passes the step, unless its system
   prompt holds one of the script's ``failing_reviews`` (a review role's
   marker), or the attempt under review is one the script's
@@ -54,6 +59,9 @@ agent system started it in:
   calls, ``<task id>`` is the last task id an answer gave and
   ``<confirmation>`` the confirmation id the note before the message names;
   a call of ``__reply__`` (``{"text": "..."}``) supplies the final reply without a tool call;
+  ``__expect_result__`` (``{"tool", "nth", "contains", "excluded"}``) checks the model-visible result of that tool's nth call
+  and replaces the reply with ``EVAL_RESULT_FAILURE: ...`` on a mismatch; ``__crash__`` ends the process mid-turn; a
+  ``manager_contains`` entry scripts a background turn by a phrase its message holds;
   ``__context__`` (``{"tokens": n}``) reports that turn's request context; ``__recent_task_results__``
   answers with the first task result in the received resume brief, or says that none was supplied;
   a call of ``sleep`` (``{"seconds": n}``), no tool, makes the reply that much
