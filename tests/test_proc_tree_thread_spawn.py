@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -536,3 +537,246 @@ def test_the_process_is_an_asyncio_process_for_isinstance_checks() -> None:
         return isinstance(process, asyncio.subprocess.Process)
 
     assert asyncio.run(asyncio.wait_for(run(), 20))
+
+
+def _reaped_within(child: subprocess.Popen[bytes], seconds: float) -> bool:
+    """Whether the spawn thread has reaped ``child`` (it holds the waitpid lock until then, so poll stays None)."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if child.poll() is not None:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _held_fork(monkeypatch: pytest.MonkeyPatch) -> tuple[threading.Event, threading.Event, list[Any], list[str]]:
+    """A Popen that has forked the child but returns only once released, as a slow fork/exec does."""
+    forked, release = threading.Event(), threading.Event()
+    children: list[Any] = []
+    order: list[str] = []
+    real_popen = subprocess.Popen
+
+    def held(*args: Any, **kwargs: Any) -> Any:
+        child = real_popen(*args, **kwargs)
+        children.append(child)
+        forked.set()
+        release.wait(10)
+        order.append("popen returned")
+        return child
+
+    monkeypatch.setattr(thread_spawn.subprocess, "Popen", held)
+    return forked, release, children, order
+
+
+def _end_leftovers(children: list[Any]) -> None:
+    for child in children:
+        if child.poll() is None:
+            child.kill()
+        _reaped_within(child, 10)
+
+
+def test_a_cancel_during_the_fork_takes_effect_after_popen_returned_and_the_child_is_ended(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fork used to run on the loop thread, so a cancel could only land after it. It still must: a caller's
+    cleanup (the keeper launch closes the descriptor it passed as the child's stderr) never overlaps the fork."""
+    forked, release, children, order = _held_fork(monkeypatch)
+
+    async def caller() -> None:
+        try:
+            await thread_spawn.start(
+                "/bin/sleep", "30", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL)
+        finally:
+            order.append("caller cleanup")
+
+    async def run() -> bool:
+        starting = asyncio.create_task(caller())
+        try:
+            while not forked.is_set():
+                await asyncio.sleep(0.01)
+            starting.cancel()
+            await asyncio.sleep(0.2)
+            starting.cancel()  # a second cancel meanwhile is absorbed as well
+            await asyncio.sleep(0.2)
+            waited = not starting.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await starting
+            return waited
+        finally:
+            release.set()
+
+    try:
+        waited = asyncio.run(asyncio.wait_for(run(), 30))
+        assert waited, "the cancelled start finished while Popen was still running"
+        assert order == ["popen returned", "caller cleanup"]
+        assert _reaped_within(children[0], 10), "the child of a cancelled start is still running"
+    finally:
+        _end_leftovers(children)
+
+
+def test_a_loop_that_ends_right_after_the_cancel_does_not_leave_the_child_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``asyncio.run`` cancels what is left and closes the loop (serve and keeper exit this way). A start cancelled
+    during the fork has no record yet, so if the loop closed first nobody would ever end its child."""
+    forked, release, children, _ = _held_fork(monkeypatch)
+
+    async def main() -> None:
+        starting = asyncio.create_task(thread_spawn.start(
+            "/bin/sleep", "30", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL))
+        while not forked.is_set():
+            await asyncio.sleep(0.01)
+        starting.cancel()
+        threading.Timer(0.5, release.set).start()  # Popen returns while asyncio.run is shutting the loop down
+
+    try:
+        asyncio.run(main())
+        assert children, "the stand-in never forked (the check below would prove nothing)"
+        assert _reaped_within(children[0], 10), "the child of a start cancelled at loop shutdown is still running"
+    finally:
+        release.set()
+        _end_leftovers(children)
+
+
+def test_an_exec_error_after_a_cancel_gives_way_to_the_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    def failing(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        release.wait(10)
+        raise FileNotFoundError("no such program")
+
+    monkeypatch.setattr(thread_spawn.subprocess, "Popen", failing)
+
+    async def run() -> None:
+        starting = asyncio.create_task(thread_spawn.start("/no/such/program", stdin=asyncio.subprocess.DEVNULL))
+        try:
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+            starting.cancel()
+            await asyncio.sleep(0.1)
+            assert not starting.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await starting
+        finally:
+            release.set()
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+def test_a_fence_set_while_a_spawn_is_on_its_way_to_the_fork_refuses_it_without_forking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fence check at ``spawn``'s entry and the fork are separated by the hop to the spawn thread; the lock can
+    be lost in between. The spawn thread checks again right before Popen, so no agent is forked after the fence,
+    and ``end_owned`` (what the lock loss runs next) finds nothing in flight or left over."""
+    monkeypatch.setattr(proc_tree, "_spawns_fenced", False)
+    monkeypatch.setattr(proc_tree, "_lease_uncertain", False)
+    monkeypatch.setattr(proc_tree, "_records", tmp_path)
+    monkeypatch.setattr(proc_tree, "_server", (os.getpid(), "server"))
+    landed = threading.Event()
+    loop_thread: list[int] = []
+    checked_on: list[str] = []
+    real_check = proc_tree._refuse_if_fenced
+    forks: list[Any] = []
+    real_popen = subprocess.Popen
+
+    def check() -> None:
+        on_loop = threading.get_ident() in loop_thread
+        checked_on.append("loop" if on_loop else "spawn thread")
+        if not on_loop:
+            landed.wait(10)  # the lock is lost after spawn's own check, before the fork
+        real_check()
+
+    def popen(*args: Any, **kwargs: Any) -> Any:
+        forks.append(real_popen(*args, **kwargs))
+        return forks[-1]
+
+    monkeypatch.setattr(proc_tree, "_refuse_if_fenced", check)
+    monkeypatch.setattr(thread_spawn.subprocess, "Popen", popen)
+
+    async def run() -> None:
+        loop_thread.append(threading.get_ident())
+        spawning = asyncio.create_task(proc_tree.spawn("/bin/sleep", "30"))
+        try:
+            for _ in range(500):
+                if "spawn thread" in checked_on or spawning.done():
+                    break
+                await asyncio.sleep(0.01)
+            proc_tree.fence_spawns()  # what Fence.lost does first
+            landed.set()
+            await proc_tree.end_owned(deadline=5)
+            assert spawning.done(), "end_owned returned with the spawn still in flight"
+            with pytest.raises(RuntimeError, match="lost its lock"):
+                await spawning
+        finally:
+            landed.set()
+            if spawning.done() and not spawning.cancelled() and spawning.exception() is None:
+                await _reap(spawning.result())
+
+    try:
+        asyncio.run(asyncio.wait_for(run(), 30))
+        assert checked_on == ["loop", "spawn thread"]
+        assert forks == [], "an agent was forked after the control plane lost its lock"
+        assert not proc_tree._spawning and not proc_tree._owned
+        assert list(tmp_path.glob("*.json")) == []
+    finally:
+        _end_leftovers(forks)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "known gap, also on the old path: end_owned stops waiting for in-flight spawns at its deadline, and the lock "
+    "loss then exits at once; a child whose fork/exec is still running at that moment has no record yet and "
+    "outlives the server. Follow-up: end_owned keeps part of its deadline for starts that are still forking."))
+def test_end_owned_does_not_return_while_an_owned_child_is_still_being_forked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proc_tree, "_spawns_fenced", False)
+    monkeypatch.setattr(proc_tree, "_lease_uncertain", False)
+    forked, release, children, _ = _held_fork(monkeypatch)
+
+    async def run() -> bool:
+        spawning = asyncio.create_task(proc_tree.spawn("/bin/sleep", "30"))
+        try:
+            while not forked.is_set():
+                await asyncio.sleep(0.01)
+            proc_tree.fence_spawns()
+            await proc_tree.end_owned(deadline=0.3)  # the fork takes longer than the whole exit deadline
+            return children[0].poll() is None
+        finally:
+            release.set()
+            process = await spawning
+            await _reap(process)
+
+    try:
+        left_running = asyncio.run(asyncio.wait_for(run(), 30))
+        assert not left_running, "end_owned returned while a child it owns was alive and unrecorded"
+    finally:
+        _end_leftovers(children)
+
+
+@pytest.mark.parametrize(("name", "value", "message"), [
+    ("universal_newlines", True, "universal_newlines must be False"),
+    ("shell", True, "shell must be False"),
+    ("bufsize", 1, "bufsize must be 0"),
+    ("bufsize", -1, "bufsize must be 0"),
+    ("text", True, "text must be False"),
+    ("encoding", "utf-8", "encoding must be None"),
+    ("errors", "strict", "errors must be None"),
+])
+def test_what_asyncio_refuses_is_refused_before_anything_is_started(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: Any, message: str,
+) -> None:
+    """asyncio's ``subprocess_exec`` refuses text mode, a buffer and a shell; the pipes here are wrapped as raw byte
+    streams just the same, so the same arguments get the same ``ValueError`` and no thread or child is started."""
+    forks: list[Any] = []
+    monkeypatch.setattr(thread_spawn.subprocess, "Popen", lambda *args, **kwargs: forks.append(args))
+
+    async def run() -> str:
+        with pytest.raises(ValueError) as refused:
+            await thread_spawn.start(
+                "/bin/sleep", "0", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, **{name: value})
+        return str(refused.value)
+
+    assert asyncio.run(asyncio.wait_for(run(), 10)) == message
+    assert forks == []

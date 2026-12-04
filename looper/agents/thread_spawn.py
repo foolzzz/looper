@@ -39,10 +39,13 @@ def _publish(loop: asyncio.AbstractEventLoop, future: asyncio.Future[Any], value
         loop.call_soon_threadsafe(complete)
 
 
-def _run(argv: tuple[str, ...], kwargs: dict[str, Any], loop: asyncio.AbstractEventLoop,
-         started: asyncio.Future[subprocess.Popen[bytes]], exited: asyncio.Future[int]) -> None:
+def _run(argv: tuple[str, ...], kwargs: dict[str, Any], before_fork: Callable[[], None] | None,
+         loop: asyncio.AbstractEventLoop, started: asyncio.Future[subprocess.Popen[bytes]],
+         exited: asyncio.Future[int]) -> None:
     """Thread body: fork/exec, hand the Popen to the loop, then reap it."""
     try:
+        if before_fork is not None:
+            before_fork()  # on this thread, right before the fork: nothing runs between the check and the fork
         popen = subprocess.Popen(argv, **kwargs)
     except BaseException as exc:  # noqa: BLE001 - every failure is the caller's, on the loop
         _publish(loop, started, error=exc)
@@ -70,15 +73,20 @@ def _discard_late(popen: subprocess.Popen[bytes], wrapped: dict[int, asyncio.Bas
         popen.kill()  # the thread that started it is blocked in wait() and reaps it
 
 
-def _discard_when_started(started: asyncio.Future[subprocess.Popen[bytes]]) -> None:
-    def discard(done: asyncio.Future[subprocess.Popen[bytes]]) -> None:
-        if not done.cancelled() and done.exception() is None:
-            _discard_late(done.result())
-
-    if started.done():
-        discard(started)
-    else:
-        started.add_done_callback(discard)
+def _refuse_text_or_buffered(kwargs: dict[str, Any]) -> None:
+    """Refuse what asyncio's ``loop.subprocess_exec`` refuses: the pipes are wrapped as unbuffered byte streams."""
+    if kwargs.get("universal_newlines"):
+        raise ValueError("universal_newlines must be False")
+    if kwargs.get("shell"):
+        raise ValueError("shell must be False")
+    if kwargs.get("bufsize", 0) != 0:
+        raise ValueError("bufsize must be 0")
+    if kwargs.get("text"):
+        raise ValueError("text must be False")
+    if kwargs.get("encoding") is not None:
+        raise ValueError("encoding must be None")
+    if kwargs.get("errors") is not None:
+        raise ValueError("errors must be None")
 
 
 class _Pipe(asyncio.StreamReaderProtocol):
@@ -216,22 +224,37 @@ class ThreadedProcess(asyncio.subprocess.Process):
         return out, err
 
 
-async def start(*argv: str, limit: int = _LIMIT, **kwargs: Any) -> ThreadedProcess:
+async def start(*argv: str, limit: int = _LIMIT, before_fork: Callable[[], None] | None = None,
+                **kwargs: Any) -> ThreadedProcess:
     """``asyncio.create_subprocess_exec(*argv, **kwargs)`` with Popen run off the loop thread.
 
     ``stdin`` / ``stdout`` / ``stderr`` take what asyncio takes (``PIPE``, ``DEVNULL``, ``STDOUT``, ``None``, a
-    descriptor or file); the other keyword arguments go to ``Popen`` unchanged. An ``OSError`` from the exec is
-    raised here. If the caller is cancelled, the child that was being started is killed and reaped.
+    descriptor or file); the other keyword arguments go to ``Popen`` unchanged, and what asyncio refuses (text mode,
+    a buffer, a shell) is refused here with the same ``ValueError``. An ``OSError`` from the exec is raised here.
+    ``before_fork`` runs on the worker thread right before Popen; what it raises is raised here, and nothing is
+    started.
+
+    A cancel takes effect only once Popen has returned, as when the fork ran on the loop thread: the child is killed
+    (its thread reaps it) before the cancel reaches the caller, so the caller's own cleanup never overlaps the fork,
+    and a loop that ends right after the cancel still waits for it.
     """
+    _refuse_text_or_buffered(kwargs)
     loop = asyncio.get_running_loop()
-    kwargs.setdefault("bufsize", 0)  # raw pipe files: nothing may sit in a buffer the loop cannot see
+    kwargs["bufsize"] = 0  # raw pipe files: nothing may sit in a buffer the loop cannot see
     started: asyncio.Future[subprocess.Popen[bytes]] = loop.create_future()
     exited: asyncio.Future[int] = loop.create_future()
-    threading.Thread(target=_run, args=(argv, kwargs, loop, started, exited), name="proc-spawn", daemon=True).start()
+    threading.Thread(target=_run, args=(argv, kwargs, before_fork, loop, started, exited), name="proc-spawn",
+                     daemon=True).start()
     try:
         popen = await asyncio.shield(started)
     except asyncio.CancelledError:
-        _discard_when_started(started)
+        while not started.done():  # Popen is bounded; another cancel meanwhile changes nothing
+            try:
+                await asyncio.wait((started,))
+            except asyncio.CancelledError:
+                pass
+        if not started.cancelled() and started.exception() is None:  # an exec error gives way to the cancel
+            _discard_late(started.result())
         raise
     process = ThreadedProcess(popen, exited, loop)
     try:
