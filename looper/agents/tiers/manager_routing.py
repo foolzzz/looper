@@ -287,6 +287,8 @@ class SessionRouter:
             label = session_routing.resident_label(self._agent.agent_id, key)
             sessions[key.text] = ManagerSession(key=key.text, route=key, claude=CLAUDE_CODE.resident_session(label),
                                                 claude_runtime=CLAUDE_CODE, last_activity=self._agent._clock(), scope=scope)
+            if (ops := self._agent.ops) is not None:
+                ops.bind_route(key)
             if scope is not None and scope.mode is chat_scopes.LaunchMode.PLATFORM_TOOLS:
                 session_visibility.register_scoped(self._agent.agent_id, key.text,
                                                    session_visibility.inputs_for(scope))
