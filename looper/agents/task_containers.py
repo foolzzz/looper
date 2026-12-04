@@ -590,12 +590,16 @@ class Steward:
                 await db_task_containers.register(task_id, view.id, ownership=Ownership.STRONG, state=State.STOPPED)
             if remove_too and all(view.id != failed.id for _, failed in out.failed):
                 # A deleted task has no grace period: with removal on, what it left is removed at once.
-                await self._run(task_id, view, Action.REMOVE, ["rm", view.id], State.REMOVED, out.removed, out)
+                await self._remove(task_id, view, out)
         elif action is Action.REMOVE:
             if view.state in ("running", "paused"):
                 return  # it was started again: not ours to remove while it runs
-            # Never with ``-v``: a container's volumes are the operator's data.
-            await self._run(task_id, view, action, ["rm", view.id], step.to, out.removed, out)
+            await self._remove(task_id, view, out)
+
+    async def _remove(self, task_id: str, view: ContainerView, out: Outcome) -> None:
+        """The one place a container is removed. Never with ``-v`` or ``-f``: its volumes are the operator's data,
+        and a running container is not removed."""
+        await self._run(task_id, view, Action.REMOVE, ["rm", view.id], State.REMOVED, out.removed, out)
 
     async def _run(self, task_id: str, view: ContainerView, action: Action, argv: list[str], to: State,
                    done: list[ContainerView], out: Outcome) -> None:
