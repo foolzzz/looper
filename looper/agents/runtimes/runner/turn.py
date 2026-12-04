@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal, TypedDict, get_args
 
+from ... import output_gate
 from ...run_usage import Price, Usage
 from .. import pricing
 from ..api.loop import ToolCall, ToolOutcome, TurnTools
@@ -16,6 +17,29 @@ from ..api.tools import invalid_arguments
 from .protocol import ErrorCode, ProtocolError, RequestKind
 
 logger = logging.getLogger(__name__)
+# How long closing a turn waits for tool calls the runner had already started. Past the bound the call
+# is abandoned: cancelled, reported as unknown outcome, never retried, and any later result is discarded.
+# Normal stop, finish and idle disposal use TOOL_JOIN_SECONDS. A service stop adds this wait straight to
+# its downtime (and the whole shutdown has a 15 s deadline), so it uses the much shorter SHUTDOWN_TOOL_JOIN_SECONDS.
+TOOL_JOIN_SECONDS = 30.0
+SHUTDOWN_TOOL_JOIN_SECONDS = 2.0
+_service_stopping = False
+
+
+def begin_service_shutdown() -> None:
+    """Called at the very start of a service stop: every later wait on tool calls uses the short bound."""
+    global _service_stopping
+    _service_stopping = True
+
+
+def reset_service_shutdown() -> None:
+    global _service_stopping
+    _service_stopping = False
+
+
+def join_seconds() -> float:
+    """The bound in force right now; read at each wait so a service stop shortens waits that start after it."""
+    return SHUTDOWN_TOOL_JOIN_SECONDS if _service_stopping else TOOL_JOIN_SECONDS
 BudgetPhase = Literal["authorize", "request_end", "finish"]
 
 
@@ -38,6 +62,19 @@ class TurnSummary:
     outcome: Outcome
     cap_reason: CapReason | None
     usage_complete: bool
+    abandoned_tools: tuple[str, ...] = ()
+
+
+def unknown_outcome_text(name: str) -> str:
+    return f"tool {name} did not return before the runner closed; its result is unknown; it was not retried"
+
+
+@dataclass(eq=False)
+class _Call:
+    name: str
+    call_id: str
+    gone: asyncio.Future  # resolved when the call is abandoned
+    abandoned_at: float | None = None
 
 
 @dataclass
@@ -62,6 +99,15 @@ def _add(before: Usage, current: Usage) -> Usage:
     return replace(before.plus(current), cost_usd=cost)
 
 
+async def _returned_or_gone(work: asyncio.Task, info: _Call) -> None:
+    await asyncio.wait({work, info.gone}, return_when=asyncio.FIRST_COMPLETED)
+
+
+def _drop_exception(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
 class RunnerTurn:
     def __init__(self, *, session_id: str, trace_id: str, role: Literal["manager", "planner", "worker", "reviewer"],
                  tools: TurnTools, provider_id: str, model: str, price: Price | None,
@@ -81,7 +127,8 @@ class RunnerTurn:
         self._active = True
         self._lock = asyncio.Lock()
         self._requests: dict[str, _Request] = {}
-        self._work: set[asyncio.Task] = set()
+        self._work: dict[asyncio.Task, _Call] = {}
+        self.abandoned_tools: list[str] = []
         self.usage = Usage(cost_usd=0, input_tokens=0, output_tokens=0,
                            cache_read_tokens=0, cache_creation_tokens=0)
         self.usage_complete = True
@@ -121,16 +168,46 @@ class RunnerTurn:
             if isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0:
                 timeout = max(timeout, float(wait) + 20)
             work = asyncio.create_task(self._tools.call(call))
-            self._work.add(work)
+            info = _Call(call.name, call.call_id, asyncio.get_running_loop().create_future())
+            self._work[work] = info
+            guard = asyncio.create_task(self._guard(work, info))
+            guard.add_done_callback(_drop_exception)
             # A timeout/cancel cannot establish whether an admitted write ran.
             # Retain it until finish/shutdown drains it, without cancelling it.
             try:
-                result = await asyncio.wait_for(asyncio.shield(work), timeout=timeout)
+                result = await asyncio.wait_for(asyncio.shield(guard), timeout=timeout)
             except TimeoutError:
                 result = ToolOutcome(f"Looper did not answer the call to {call.name} within {timeout:g} s. "
                                      "It may still have run, so check its effect before calling it again.",
                                      is_error=True, ran=True)
         return self._reply(text=result.text, is_error=result.is_error, ran=result.ran)
+
+    async def _guard(self, work: asyncio.Task, info: _Call) -> ToolOutcome:
+        await asyncio.wait({work, info.gone}, return_when=asyncio.FIRST_COMPLETED)
+        if info.abandoned_at is not None:
+            # Whatever the call does after abandonment is discarded; the model is told the outcome is unknown.
+            return ToolOutcome(unknown_outcome_text(info.name), is_error=True, ran=True)
+        return work.result()
+
+    def _abandon(self, work: asyncio.Task) -> None:
+        info = self._work[work]
+        loop = asyncio.get_running_loop()
+        info.abandoned_at = loop.time()
+        self.abandoned_tools.append(info.name)
+        logger.warning("runner tool abandoned session_id=%s trace_id=%s tool=%s call_id=%s: no return before the "
+                       "runner closed; outcome unknown, not retried", self.session_id, self.trace_id,
+                       info.name, info.call_id)
+        work.cancel()
+        if not info.gone.done():
+            info.gone.set_result(None)
+
+        def late(done: asyncio.Task) -> None:
+            if done.cancelled():
+                return
+            done.exception()  # retrieved; never surfaced
+            logger.warning("runner tool %s (call_id=%s, trace_id=%s) returned %.1f s after the runner closed; "
+                           "result discarded", info.name, info.call_id, self.trace_id, loop.time() - info.abandoned_at)
+        work.add_done_callback(late)
 
     async def _current_limits(self) -> TurnLimits:
         values = dict(await self._limits())
@@ -168,6 +245,10 @@ class RunnerTurn:
 
     async def authorize(self, params: Mapping[str, Any]) -> dict[str, Any]:
         self._trace(params)
+        # No new model request while run output is not being stored (output_gate): the channel's consumer is held
+        # at its write, so this bounds what queues up in memory to the rest of the request under way. Waited for
+        # outside the lock, which request_end (the bridge's update worker) also takes.
+        await output_gate.wait_open()
         async with self._lock:
             if not self._active:
                 return self._reply(allow=False, reason="stopped")
@@ -239,10 +320,27 @@ class RunnerTurn:
         """Close admission synchronously; finish drains admitted platform work."""
         self._active = False
 
-    async def drain_tools(self) -> None:
-        """Cancel/shutdown waits for admitted writes even after their RPC timed out."""
-        if self._work:
-            await asyncio.shield(asyncio.gather(*self._work, return_exceptions=True))
+    async def drain_tools(self, timeout: float | None = None) -> None:
+        """Wait for admitted writes even after their RPC timed out, for at most `timeout` seconds.
+
+        Calls still running at the bound are abandoned (see TOOL_JOIN_SECONDS)."""
+        timeout = join_seconds() if timeout is None else timeout
+        live = {work: info for work, info in self._work.items() if info.abandoned_at is None}
+        if not live:
+            return
+        # A concurrent drain that abandons a call also releases this one (the call's `gone` future).
+        waits = [asyncio.ensure_future(_returned_or_gone(work, info)) for work, info in live.items()]
+        try:
+            await asyncio.wait(waits, timeout=timeout)
+        finally:
+            for wait in waits:
+                wait.cancel()
+        for work, info in live.items():
+            if work.done():
+                if not work.cancelled():
+                    work.exception()
+            elif info.abandoned_at is None:
+                self._abandon(work)
 
     async def finish(self, params: Mapping[str, Any]) -> TurnSummary:
         self._trace(params)
@@ -288,7 +386,10 @@ class RunnerTurn:
             outcome = params.get("outcome", "failed")
             if self.cap_reason and not lost:
                 outcome = "max_requests" if self.cap_reason == "max_requests" else "capped"
-            self._summary = TurnSummary(self.usage, totals, models, outcome, self.cap_reason, self.usage_complete)
+            if self.abandoned_tools and not lost and outcome not in ("capped", "max_requests"):
+                outcome = "failed"  # an abandoned call's effect is unknown, so the turn cannot be reported as done
+            self._summary = TurnSummary(self.usage, totals, models, outcome, self.cap_reason, self.usage_complete,
+                                        tuple(self.abandoned_tools))
             self._requests.clear()  # Settlement releases every outstanding reservation.
         # Failed request processing already stopped admission. Final accounting
         # must not reenter the cancellation callback that may have just failed.

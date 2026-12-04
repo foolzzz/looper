@@ -2831,7 +2831,11 @@ class ManagerAgent:
             await self._bus.publish(completion_events.wake(self.agent_address, target))
             return
         if rows:
-            if routed or lanes_settings.enabled() or admission.enabled():
+            named = await self._router.operator_completion(rows[0], batch)  # None unless an operator thread's task
+            if named is not None:
+                self._router.dispatch_completion(envelope, rows, batch, operator, key=named.key,
+                                                 fallback=named.fallback)
+            elif routed or lanes_settings.enabled() or admission.enabled():
                 self._router.dispatch_completion(envelope, rows, batch, operator, key=key)
             else:
                 await self._tell_completion(rows, batch)
@@ -2850,8 +2854,8 @@ class ManagerAgent:
             logger.exception("%s: cannot reconcile scope configuration; the next message will retry", self._log)
 
     @manager_budget.after_reply
-    async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID) -> None:
-        await background_turn._tell_completion(self, rows, batch)
+    async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID, *, note: str | None = None) -> None:
+        await background_turn._tell_completion(self, rows, batch, note=note)
 
     async def _end_late_completion(self, run: asyncio.Task[str], batch: uuid.UUID, state: dict[str, Any]) -> None:
         await background_turn.end_late(self, run, batch, state, origin=TurnOrigin.COMPLETION,
@@ -3821,7 +3825,8 @@ class ManagerAgent:
         switch, handoff = self._pending_switch, self._pending_handoff
         # A group's or another sender's chat: only its own (``group_session``). An API client's session keeps main's
         # brief, over the client's own chats only (``_recent_conversations``).
-        if session.key != MAIN_SESSION and session.route.kind is not session_routing.SessionKind.CLIENT:
+        if session.key != MAIN_SESSION and session.route.kind not in (session_routing.SessionKind.CLIENT,
+                                                                      session_routing.SessionKind.OPERATOR):
             policy = session_visibility.for_session(session.route, manager_id=self.agent_id)
             if session.scope is not None and session.scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
                 policy = session_visibility.inputs_for(session.scope)
@@ -3855,6 +3860,9 @@ class ManagerAgent:
         active chats first, each its last messages oldest first, without the message this turn answers; at most
         ``CONVERSATION_MAX_CHARS``. Nothing when none is stored or they cannot be read."""
         # An API client's session reads its own client's chats and no other; main's brief leaves the clients' chats out.
+        # An operator's named session starts empty: it never reads the other dashboard threads.
+        if self._session_now().route.kind is session_routing.SessionKind.OPERATOR:
+            return []
         client = {"client_id": _message_client(envelope)[0]} \
             if self._session_now().route.kind is session_routing.SessionKind.CLIENT else {}
         try:

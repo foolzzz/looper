@@ -167,6 +167,17 @@ async def run(server, operation, arguments, principal, headers):
         owner = await server._thread_owner_for_send(session_id, target.agent_id)
         if owner != target.agent_id:
             raise await server._foreign_thread_error(owner)
+    if target.agent_type == "manager" and session_id:
+        from ...db import operator_sessions
+        from ..managers_api import DEFAULT_MANAGER_ID
+        from ..session_routing import OPERATOR_THREAD
+
+        # A message to an archived operator session is refused before anything is saved.
+        if target.agent_id == DEFAULT_MANAGER_ID and OPERATOR_THREAD.fullmatch(session_id):
+            row = await operator_sessions.get(target.agent_id, session_id)
+            if row is not None and row["state"] == "archived":
+                raise OpError(ErrorCode.CONFLICT, "session_archived: this dashboard session is archived; restore it "
+                              "before sending", details={"state": "archived", "reason": "session_archived"})
     attachments = arguments.get("attachments")
     if attachments:
         if target.agent_type != "manager":
