@@ -68,8 +68,10 @@ def test_each_kind_has_its_capability(name: str) -> None:
     ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:1")
     ops.bind_route(key)
     assert ops.route_of(key.text) == key
-    # A scenario Manager's boundary is unchanged: its own sessions are never narrowed by the default Manager's rule.
-    assert session_visibility.for_session(key, manager_id="scenario") is None
+    # A scenario Manager's boundary is unchanged: its own sessions are never narrowed by the default Manager's rule,
+    # except an API client's session, which has the client allowlist with every Manager.
+    scenario = session_visibility.for_session(key, manager_id="scenario")
+    assert scenario is (session_visibility.CLIENT_ALLOWLIST if key.kind is SessionKind.CLIENT else None)
 
 
 @pytest.mark.parametrize("name", ROWS)
