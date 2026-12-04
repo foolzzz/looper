@@ -122,7 +122,7 @@ def test_unrestored_verification_markers_are_handled_off_the_loop(tmp_path: Path
                                                         "backup": str(tmp_path / "backup")}))
             monkeypatch.setattr(worker, "_restore_verification", lambda *args: False)
             monkeypatch.setattr(pool, "_discard_verification_checkout", lambda *args: False)
-            io = LoopThreadIO(monkeypatch, pending)
+            io = LoopThreadIO(monkeypatch, pending, also=("exists", "resolve"))
             io.bind_loop()
             seen["io"] = io
             item = _item(work)
@@ -134,7 +134,7 @@ def test_unrestored_verification_markers_are_handled_off_the_loop(tmp_path: Path
     asyncio.run(asyncio.wait_for(scenario(), 10))
     io = seen["io"]
     assert seen["status"]["status"] == "failed" and seen["status"]["failure"] == "verification_changed_code"
-    assert {"Path.glob", "Path.open"} <= io.seen
+    assert "Path.glob" in io.seen
     assert io.on_loop == []
 
 

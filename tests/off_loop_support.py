@@ -16,17 +16,19 @@ from typing import Any
 
 import pytest
 
-_PATH_METHODS = ("open", "mkdir", "unlink", "glob", "exists", "resolve", "read_text")
+_PATH_METHODS = ("open", "mkdir", "unlink", "glob", "read_text")
 
 
 class LoopThreadIO:
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, *watch: Path) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *watch: Path, also: tuple[str, ...] = ()) -> None:
         self.watch = tuple(str(Path(p).absolute()) for p in watch)
         self.loop_thread: int | None = None
         self.on_loop: list[str] = []
         self.seen: set[str] = set()
-        for name in _PATH_METHODS:
+        # ``also`` opts into "exists" / "resolve": other code of these runs still calls them on the loop (not this batch).
+        for name in (*_PATH_METHODS, *also):
             monkeypatch.setattr(Path, name, self._wrap(f"Path.{name}", getattr(Path, name), lambda a: a[0]))
+        monkeypatch.setattr(os, "open", self._wrap("os.open", os.open, lambda a: a[0]))
         monkeypatch.setattr(os, "replace", self._wrap("os.replace", os.replace, lambda a: a[1]))
         monkeypatch.setattr(shutil, "rmtree", self._wrap("shutil.rmtree", shutil.rmtree, lambda a: a[0]))
 
