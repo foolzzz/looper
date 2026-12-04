@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Decide whether a release pull request may reuse a green full test run (the "verified tree").
+
+A release PR (head ref ``codex/release-*``) that differs from its cut -- the main commit it was
+created from -- only by release files carries the same code as the cut. When the cut's tree has
+already passed the full ``python-tests`` run, re-running the shards proves nothing new.
+
+``detect`` prints ``verified_tree=true|false`` (plus ``verified_summary``) to ``$GITHUB_OUTPUT``
+and never raises: any doubt or API failure yields ``false``, which keeps today's full behaviour.
+``check-version`` is the version-consistency check that keeps running on the verified path.
+
+Evidence that the cut's code tree is verified (either one):
+  (a) a completed, successful, full python-tests run on the cut sha itself (push or dispatch);
+  (b) such a run on the head commit H of a pull request merged into the cut, where
+      ``git rev-parse <cut>^{tree}`` == ``git rev-parse <H>^{tree}`` (tree objects, never names).
+"A full run" means: every ``Agent system tests (shard i/8)`` job succeeded AND its ``Run the tests``
+step succeeded (a docs-only or verified-tree run succeeds with that step skipped: not evidence).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+from dataclasses import dataclass
+from typing import Any, Callable, Protocol
+
+WORKFLOW = "python-tests.yml"
+SHARDS = 8
+SHARD_JOB = re.compile(r"^Agent system tests \(shard (\d+)/(\d+)\)$")
+TEST_STEP = "Run the tests"
+RELEASE_BRANCH = re.compile(r"^codex/release-v(\d+\.\d+\.\d+)")
+# Files a release PR may change. Everything else makes the PR carry unverified code.
+RELEASE_FILES = ("CHANGELOG.md", "pyproject.toml", "looper/__init__.py")
+RELEASE_PREFIX = "docs/releases/"
+PYPROJECT_VERSION = re.compile(r'^version = "\d+\.\d+\.\d+"$')
+INIT_VERSION = re.compile(r'^__version__ = "\d+\.\d+\.\d+"$')
+
+
+class Git(Protocol):
+    def merge_base(self, ref: str, head: str) -> str: ...
+    def changed_files(self, base: str, head: str) -> list[str]: ...
+    def diff_lines(self, base: str, head: str, path: str) -> list[str]: ...
+    def tree(self, sha: str) -> str | None: ...
+    def show(self, sha: str, path: str) -> str: ...
+
+
+class GitHub(Protocol):
+    def runs_on_sha(self, sha: str) -> list[dict[str, Any]]: ...
+    def jobs(self, run_id: int) -> list[dict[str, Any]]: ...
+    def pulls_of_commit(self, sha: str) -> list[dict[str, Any]]: ...
+
+
+@dataclass(frozen=True)
+class Verdict:
+    verified: bool
+    reason: str
+    cut: str = ""
+    run_url: str = ""
+    run_sha: str = ""
+    cut_tree: str = ""
+    run_tree: str = ""
+
+    def summary(self) -> str:
+        if not self.verified:
+            return f"not verified: {self.reason}"
+        return (f"cut {self.cut} (tree {self.cut_tree}); full green run {self.run_url} on {self.run_sha} "
+                f"(tree {self.run_tree}); {self.reason}")
+
+
+def only_release_files(changed: list[str]) -> list[str]:
+    """Paths in ``changed`` that a release PR may not touch."""
+    return [p for p in changed if p not in RELEASE_FILES and not p.startswith(RELEASE_PREFIX)]
+
+
+def _only_version_line(lines: list[str], pattern: re.Pattern[str]) -> bool:
+    # ``git diff -U0`` body lines: exactly one removed and one added line, both the version string.
+    # Only lines after the first hunk header count: file headers also start with +++ / ---.
+    start = next((i for i, l in enumerate(lines) if l.startswith("@@")), len(lines))
+    body = [l for l in lines[start:] if l.startswith(("+", "-"))]
+    removed = [l[1:] for l in body if l[0] == "-"]
+    added = [l[1:] for l in body if l[0] == "+"]
+    return (len(removed) == 1 and len(added) == 1 and removed != added
+            and pattern.match(removed[0]) is not None and pattern.match(added[0]) is not None)
+
+
+def version_only(git: Git, cut: str, head: str, changed: list[str]) -> str | None:
+    """None when pyproject.toml / looper/__init__.py changed only their version string, else the reason."""
+    if "pyproject.toml" in changed:
+        if not _only_version_line(git.diff_lines(cut, head, "pyproject.toml"), PYPROJECT_VERSION):
+            return "pyproject.toml changed more than the version line"
+        # The changed line must be [project].version, not a look-alike elsewhere in the file.
+        old, new = (tomllib.loads(git.show(sha, "pyproject.toml")) for sha in (cut, head))
+        for doc in (old, new):
+            doc.get("project", {}).pop("version", None)
+        if old != new:
+            return "pyproject.toml changed outside [project].version"
+    if "looper/__init__.py" in changed:
+        if not _only_version_line(git.diff_lines(cut, head, "looper/__init__.py"), INIT_VERSION):
+            return "looper/__init__.py changed more than the version line"
+    return None
+
+
+def full_green(gh: GitHub, run: dict[str, Any]) -> bool:
+    """True when every shard job ran its tests and succeeded (not skipped as docs-only / verified)."""
+    if run.get("status") != "completed" or run.get("conclusion") != "success":
+        return False
+    seen: dict[int, bool] = {}
+    for job in gh.jobs(run["id"]):
+        match = SHARD_JOB.match(job.get("name", ""))
+        if not match:
+            continue
+        shard, total = int(match[1]), int(match[2])
+        steps = {s.get("name"): s.get("conclusion") for s in job.get("steps", [])}
+        ok = total == SHARDS and job.get("conclusion") == "success" and steps.get(TEST_STEP) == "success"
+        seen[shard] = seen.get(shard, True) and ok
+    return sorted(seen) == list(range(1, SHARDS + 1)) and all(seen.values())
+
+
+def find_evidence(git: Git, gh: GitHub, cut: str) -> Verdict:
+    cut_tree = git.tree(cut)
+    if cut_tree is None:
+        return Verdict(False, f"cut {cut} has no tree", cut=cut)
+    for run in gh.runs_on_sha(cut):
+        if run.get("head_sha") == cut and run.get("event") in ("push", "workflow_dispatch") and full_green(gh, run):
+            return Verdict(True, "evidence (a): full green run on the cut sha", cut, run["html_url"], cut,
+                           cut_tree, cut_tree)
+    for pull in gh.pulls_of_commit(cut):
+        head = (pull.get("head") or {}).get("sha")
+        if not head:
+            continue
+        head_tree = git.tree(head)
+        if head_tree != cut_tree:  # compares tree objects; a different tree is a different code state
+            continue
+        for run in gh.runs_on_sha(head):
+            if run.get("head_sha") == head and run.get("event") == "pull_request" and full_green(gh, run):
+                return Verdict(True, f"evidence (b): pull request #{pull.get('number')} head has the cut's tree",
+                               cut, run["html_url"], head, cut_tree, head_tree)
+    return Verdict(False, "no full green python-tests run on the cut sha or on a merged PR head with the cut's tree",
+                   cut=cut, cut_tree=cut_tree)
+
+
+def decide(git: Git, gh: GitHub, *, event: str, head_ref: str, head_sha: str, main_ref: str = "origin/main") -> Verdict:
+    if event != "pull_request" or not head_ref.startswith("codex/release-"):
+        return Verdict(False, "not a codex/release-* pull request")
+    cut = git.merge_base(main_ref, head_sha)
+    changed = git.changed_files(cut, head_sha)
+    if not changed:
+        return Verdict(False, "no changes against the cut", cut=cut)
+    extra = only_release_files(changed)
+    if extra:
+        return Verdict(False, f"changes outside the release files: {', '.join(extra[:5])}", cut=cut)
+    problem = version_only(git, cut, head_sha, changed)
+    if problem:
+        return Verdict(False, problem, cut=cut)
+    return find_evidence(git, gh, cut)
+
+
+# ---- real implementations -------------------------------------------------------------------
+
+def _run(args: list[str]) -> str:
+    return subprocess.run(args, check=True, capture_output=True, text=True, timeout=120).stdout
+
+
+class LocalGit:
+    def merge_base(self, ref: str, head: str) -> str:
+        return _run(["git", "merge-base", ref, head]).strip()
+
+    def changed_files(self, base: str, head: str) -> list[str]:
+        # No rename detection: a moved file counts as a delete plus an add of non-release paths.
+        out = _run(["git", "diff", "--no-renames", "--name-only", "-z", base, head])
+        return [p for p in out.split("\0") if p]
+
+    def diff_lines(self, base: str, head: str, path: str) -> list[str]:
+        return _run(["git", "diff", "--no-renames", "-U0", base, head, "--", path]).splitlines()
+
+    def tree(self, sha: str) -> str | None:
+        try:
+            return _run(["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{tree}}"]).strip() or None
+        except subprocess.CalledProcessError:
+            # A PR head that main's history does not contain: fetch it by sha, then retry once.
+            try:
+                _run(["git", "fetch", "--no-tags", "--depth=1", "origin", sha])
+                return _run(["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{tree}}"]).strip() or None
+            except subprocess.CalledProcessError:
+                return None
+
+    def show(self, sha: str, path: str) -> str:
+        return _run(["git", "show", f"{sha}:{path}"])
+
+
+class GhCli:
+    def __init__(self, repo: str) -> None:
+        self.repo = repo
+
+    def _api(self, path: str) -> Any:
+        return json.loads(_run(["gh", "api", f"repos/{self.repo}/{path}"]))
+
+    def runs_on_sha(self, sha: str) -> list[dict[str, Any]]:
+        return self._api(f"actions/workflows/{WORKFLOW}/runs?head_sha={sha}&status=completed&per_page=100")["workflow_runs"]
+
+    def jobs(self, run_id: int) -> list[dict[str, Any]]:
+        return self._api(f"actions/runs/{run_id}/jobs?filter=latest&per_page=100")["jobs"]
+
+    def pulls_of_commit(self, sha: str) -> list[dict[str, Any]]:
+        return self._api(f"commits/{sha}/pulls?per_page=100")
+
+
+def _emit(path: str | None, verdict: Verdict) -> None:
+    lines = [f"verified_tree={'true' if verdict.verified else 'false'}",
+             f"verified_run={verdict.run_url}",
+             f"verified_summary={verdict.summary()}"]
+    print("\n".join(lines))
+    if path:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+
+
+def detect_main(environ: dict[str, str] | None = None, git: Git | None = None, gh: GitHub | None = None) -> Verdict:
+    env = os.environ if environ is None else environ
+    try:
+        verdict = decide(git or LocalGit(), gh or GhCli(env["GITHUB_REPOSITORY"]),
+                         event=env.get("GITHUB_EVENT_NAME", ""), head_ref=env.get("HEAD_REF", ""),
+                         head_sha=env.get("HEAD_SHA", ""))
+    except Exception as exc:  # fail closed: any doubt keeps the full test run
+        verdict = Verdict(False, f"detection failed ({type(exc).__name__}); running the full tests")
+    _emit(env.get("GITHUB_OUTPUT"), verdict)
+    return verdict
+
+
+def check_version(read: Callable[[str], str], branch: str, exists: Callable[[str], bool]) -> list[str]:
+    """Problems with a release's version agreement; empty when consistent.
+
+    pyproject version == looper.__version__ == docs/releases/v<version>.md == the branch name's version.
+    """
+    problems = []
+    project = tomllib.loads(read("pyproject.toml"))["project"]["version"]
+    match = re.search(r'^__version__ = "([^"]+)"$', read("looper/__init__.py"), re.M)
+    package = match[1] if match else None
+    named = RELEASE_BRANCH.match(branch)
+    if package != project:
+        problems.append(f"pyproject version {project} != looper.__version__ {package}")
+    if not exists(f"docs/releases/v{project}.md"):
+        problems.append(f"docs/releases/v{project}.md is missing")
+    if not named:
+        problems.append(f"branch {branch!r} is not codex/release-vX.Y.Z")
+    elif named[1] != project:
+        problems.append(f"branch version {named[1]} != pyproject version {project}")
+    return problems
+
+
+def check_version_main(environ: dict[str, str] | None = None) -> int:
+    env = os.environ if environ is None else environ
+    def read(path: str) -> str:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    problems = check_version(read, env.get("HEAD_REF", ""), os.path.isfile)
+    for problem in problems:
+        print(f"::error::{problem}")
+    print("version consistency: " + ("FAILED" if problems else "ok"))
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    if command == "detect":
+        detect_main()
+    elif command == "check-version":
+        sys.exit(check_version_main())
+    else:
+        sys.exit("usage: ci_verified_tree.py detect|check-version")
