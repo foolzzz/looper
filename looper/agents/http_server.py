@@ -2081,7 +2081,7 @@ class AgentHTTPServer:
             unusable = True
             status, error = HTTP_503, "the server's password file is unusable; see the server log"
         form = ("<form method=\"post\" action=\"/login\"><label>User name"
-                "<input name=\"username\" value=\"admin\" autocomplete=\"username\" required></label>"
+                "<input name=\"username\" autocomplete=\"username\" required></label>"
                 "<label>Password<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required>"
                 "</label><button type=\"submit\">Sign in</button></form>") if record else (
                 "<p>No password is set. To sign in from another machine, run <code>looper auth set-password</code> "

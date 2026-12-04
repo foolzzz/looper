@@ -993,7 +993,7 @@ def test_login_page(tmp_path: Path, transport: str, path: str, password_set: boo
             assert "<title>Looper</title>" in body and "<script" not in body
             if password_set:
                 assert '<form method="post" action="/login">' in body
-                assert 'name="username" value="admin"' in body
+                assert 'name="username" autocomplete="username" required' in body and 'value="admin"' not in body
                 assert 'type="password" autocomplete="current-password"' in body
             else:
                 assert "<form" not in body and "No password is set." in body
