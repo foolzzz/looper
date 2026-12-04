@@ -16,7 +16,7 @@ from enum import StrEnum
 from pathlib import Path
 
 import looper
-from . import keeper, output_gate, proc_tree
+from . import keeper, output_gate, proc_tree, thread_spawn
 from .agent_settings import AgentType
 from .keeper.client import KeeperClient, KeeperGone
 from .keeper.protocol import ErrorCode, KeeperError, MAX_STDIN_BYTES, Stream
@@ -488,7 +488,7 @@ class KeptRun:
             fd = os.open(self.run_dir / keeper.LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
                 spawned = asyncio.get_running_loop().time()
-                self._keeper_process = await asyncio.create_subprocess_exec(
+                self._keeper_process = await thread_spawn.start(
                     *keeper.boot_argv(sys.executable, Path(looper.__file__).resolve().parent.parent,
                                       self.run_dir, self._runtime_root, str(self._cwd), self.command),
                     env=self._launch.environment(), stdin=asyncio.subprocess.DEVNULL,
