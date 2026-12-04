@@ -3,12 +3,15 @@
 
 Used by the agent-system job on the self-hosted pool only (hosted shards keep their single run):
 
-  plan    read the first run's JUnit file; exit 0 when a rerun is worth starting, 3 (with the reason) when not.
+  plan    read the first run's exit code and JUnit file; exit 0 when a rerun is worth starting, 3 (with the
+          reason) when not.
   record  compare the first run with the rerun; write the job summary and, when some test failed first and passed
           on the rerun, the `flaky-<run id>-<shard>.json` artifact. Exit 0 only when every first-run failure
-          passed on the rerun; anything else (rerun failed, did not run, selected nothing) exits 1, as today.
+          passed on the rerun; anything else (rerun failed, did not run, selected nothing, skipped) exits 1, as today.
 
-A first run that ended without a failed test (interrupted at the deadline, collection crash) is never rerun.
+Only a first run that exited with 1 (pytest finished the session and some tests failed) is rerun. Any other exit
+code (interrupted, internal error, usage or collection error, nothing collected, timeout, crash) keeps the shard red
+even when its JUnit file lists a few failed tests: most of that shard's tests may never have run.
 """
 
 from __future__ import annotations
@@ -25,6 +28,10 @@ MAX_RERUN = 25  # more failures than this point at a broken change, not at flaky
 MIN_SECONDS_LEFT = 180  # a rerun needs time to start the workers and to run the tests
 
 EXIT_NO_RERUN = 3
+TESTS_FAILED = "1"  # pytest's exit code for a session that ran to the end with failed tests
+
+PASSED, SKIPPED, FAILED = "passed", "skipped", "failed"
+_RANK = {PASSED: 0, SKIPPED: 1, FAILED: 2}  # one test reported twice keeps its worst outcome
 
 
 def _error_line(element: ET.Element) -> str:
@@ -33,23 +40,34 @@ def _error_line(element: ET.Element) -> str:
     return line[:200]
 
 
-def _cases(junit: Path) -> dict[str, tuple[bool, str]]:
-    """test id -> (failed, first error line). A test that both errored and failed counts as failed."""
-    out: dict[str, tuple[bool, str]] = {}
+def _cases(junit: Path) -> dict[str, tuple[str, str]]:
+    """test id -> (outcome, first error line). Failed (a failure or an error) outranks skipped, skipped outranks
+    passed; a test that is not in the file did not run."""
+    out: dict[str, tuple[str, str]] = {}
     for case in ET.parse(junit).getroot().iter("testcase"):
         test_id = f"{case.get('classname', '')}::{case.get('name', '')}"
         bad = case.find("failure")
         if bad is None:
             bad = case.find("error")
-        failed = bad is not None
+        outcome = FAILED if bad is not None else SKIPPED if case.find("skipped") is not None else PASSED
         line = _error_line(bad) if bad is not None else ""
         previous = out.get(test_id)
-        out[test_id] = (failed or (previous is not None and previous[0]), line or (previous[1] if previous else ""))
+        if previous is not None and _RANK[previous[0]] > _RANK[outcome]:
+            outcome = previous[0]
+        out[test_id] = (outcome, line or (previous[1] if previous else ""))
     return out
 
 
+def _read(junit: Path) -> dict[str, tuple[str, str]] | None:
+    """The cases of a JUnit file, or None when it is missing or not readable."""
+    try:
+        return _cases(junit) if junit.is_file() else None
+    except (ET.ParseError, OSError):
+        return None
+
+
 def failed_ids(junit: Path) -> dict[str, str]:
-    return {test_id: line for test_id, (failed, line) in _cases(junit).items() if failed}
+    return {test_id: line for test_id, (outcome, line) in (_read(junit) or {}).items() if outcome == FAILED}
 
 
 def _summary(text: str) -> None:
@@ -59,13 +77,17 @@ def _summary(text: str) -> None:
             handle.write(text.rstrip("\n") + "\n")
 
 
-def plan(junit: Path, deadline: int | None, now: float | None = None) -> str | None:
+def plan(junit: Path, exit_code: str, deadline: int | None, now: float | None = None) -> str | None:
     """None when the failed tests should be rerun, else the reason they are not."""
-    if not junit.is_file():
-        return "the first run wrote no JUnit file"
-    failed = failed_ids(junit)
+    if exit_code.strip() != TESTS_FAILED:
+        return (f"the first run exited with {exit_code.strip() or 'no recorded exit code'}, not {TESTS_FAILED}: "
+                "it was interrupted, crashed or did not finish, so its failures are not rerun")
+    cases = _read(junit)
+    if cases is None:
+        return "the first run wrote no readable JUnit file"
+    failed = {test_id for test_id, (outcome, _line) in cases.items() if outcome == FAILED}
     if not failed:
-        return "the first run ended without a failed test (interrupted or crashed)"
+        return "the first run's JUnit file lists no failed test"
     if len(failed) > MAX_RERUN:
         return f"{len(failed)} tests failed (more than {MAX_RERUN}): not treated as flaky"
     left = None if deadline is None else deadline - (time.time() if now is None else now)
@@ -75,12 +97,14 @@ def plan(junit: Path, deadline: int | None, now: float | None = None) -> str | N
 
 
 def record(first: Path, second: Path, rerun_rc: str, out_dir: Path, run_id: str, shard: str, run_url: str) -> int:
-    failed_first = failed_ids(first) if first.is_file() else {}
+    failed_first = failed_ids(first)
     if not failed_first:
         _summary("### Pool shard failed; nothing to rerun\nThe first run had no failed test to rerun.")
         return 1
-    after = _cases(second) if rerun_rc == "0" or second.is_file() else {}
-    recovered = {t: line for t, line in failed_first.items() if t in after and not after[t][0]}
+    # A rerun that did not start has no result, whatever file a former step may have left behind.
+    after = (_read(second) or {}) if rerun_rc.isdigit() else {}
+    # Recovered means the rerun reported the test as passed: a skip or an absent test proves nothing.
+    recovered = {t: line for t, line in failed_first.items() if after.get(t, (None, ""))[0] == PASSED}
     still_failing = [t for t in failed_first if t not in recovered]
     if recovered:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -89,8 +113,9 @@ def record(first: Path, second: Path, rerun_rc: str, out_dir: Path, run_id: str,
         (out_dir / f"flaky-{run_id}-{shard}.json").write_text(json.dumps(payload, indent=1) + "\n", encoding="utf-8")
         _summary("### Failed first, passed on rerun: " + ", ".join(f"`{t}`" for t in recovered))
     if still_failing or rerun_rc != "0":
-        _summary("### Rerun did not pass (rerun exit code " + rerun_rc + "), the shard fails\n"
-                 + "\n".join(f"- `{t}`" for t in still_failing))
+        what = f"Rerun did not pass (rerun exit code {rerun_rc})" if rerun_rc.isdigit() else "Failed tests not rerun"
+        _summary(f"### {what}, the shard fails\n"
+                 + "\n".join(f"- `{t}`: {after[t][0] if t in after else 'not run'} on rerun" for t in still_failing))
         return 1
     return 0
 
@@ -100,6 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_plan = sub.add_parser("plan")
     p_plan.add_argument("--junit", type=Path, required=True)
+    p_plan.add_argument("--exit-code", required=True, help="the first run's exit code (empty when not recorded)")
     p_plan.add_argument("--deadline", type=int, default=None, help="epoch second the test step is interrupted at")
     p_rec = sub.add_parser("record")
     p_rec.add_argument("--first", type=Path, required=True)
@@ -111,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--run-url", default="")
     args = parser.parse_args(argv)
     if args.cmd == "plan":
-        reason = plan(args.junit, args.deadline)
+        reason = plan(args.junit, args.exit_code, args.deadline)
         if reason:
             print(f"not rerunning: {reason}", file=sys.stderr)
             _summary(f"### Failed tests not rerun\n{reason}")
