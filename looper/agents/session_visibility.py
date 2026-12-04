@@ -227,7 +227,7 @@ def for_session(key: SessionKey, *, manager_id: str) -> SessionAllowlist | None:
 
     if (scoped := scoped_for(manager_id, key.text)) is not None:
         return scoped
-    if manager_id != DEFAULT_MANAGER_ID or full_capability(key):
+    if manager_id != DEFAULT_MANAGER_ID or full_capability(key) or operator_group(key):
         return None  # the operator's own sessions and the default Manager's operator group session: ``OPERATOR_GROUP_INPUTS``
     if key.kind is SessionKind.CLIENT:
         return CLIENT_ALLOWLIST
