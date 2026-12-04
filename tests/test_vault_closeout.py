@@ -61,6 +61,15 @@ def test_vault_message_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert "The vault has no rules file: keep notes short, one topic each, and update a note rather than add a near-duplicate." in fallback
 
 
+def test_vault_message_names_the_rules_read_error_not_a_missing_rules_file(tmp_path: Path,
+                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    agent, plan, config = _agent(tmp_path, monkeypatch)
+    problem = "the vault's rules file codex-mem/AGENTS.md could not be read: obs-srv unreachable"
+    text = agent._vault_message(plan, "completed", config, None, problem)
+    assert problem in text
+    assert "has no rules file" not in text
+
+
 def test_vault_closeout_asks_once_and_records_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     agent, plan, _ = _agent(tmp_path, monkeypatch)
     asyncio.run(agent._vault_closeout(plan, "completed"))
@@ -181,7 +190,8 @@ def test_vault_closeout_warns_and_uses_fallback_when_rules_are_unreadable(
     agent, plan, _ = _agent(tmp_path, monkeypatch)
     planner.vault.rules_text.return_value = (None, "rules missing")
     asyncio.run(agent._vault_closeout(plan, "completed"))
-    assert "The vault has no rules file:" in agent._ask.await_args.args[1]
+    prompt = agent._ask.await_args.args[1]
+    assert "rules missing. Keep notes short" in prompt and "has no rules file" not in prompt
     assert agent._activity.await_args_list[0].args == ("error", "Warning: rules missing")
 
 
