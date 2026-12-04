@@ -16,15 +16,14 @@ RESULTS = {}
 OPERATIONS = (
     Operation("morning_brief.get", "POST", "/api/v1/morning_brief/get",
               "Read the morning brief: its switch, local send time, catch-up cutoff and task sections.",
-              "Read the morning brief: whether it is on, its local send time, catch-up cutoff and whether the "
-              "anomalies and ended-tasks sections are on. It is off by default, with send time 09:15 and cutoff "
-              "12:00. cutoff_source is stored or derived. "
+              "Read the morning brief: its switch, local send time, catch-up cutoff and task sections. "
+              "It is off by default, with send time 09:15 and cutoff 12:00. cutoff_source is stored or derived. "
               'An end-of-day cutoff is {"kind":"end_of_day"}, meaning local 24:00, exclusive.',
               _object({}, closed=True), VIEW, operator_only=True,
               level=ActionLevel.INSIDE),  # Reads Looper's own morning-brief setting.
     Operation("morning_brief.update", "POST", "/api/v1/morning_brief/update",
               "Change the morning brief switch, local send time, catch-up cutoff or task sections.",
-              "Change the morning brief switch, its local send time, catch-up cutoff or the task sections. "
+              "Change the morning brief switch, local send time, catch-up cutoff or task sections. "
               "Cutoff must be later than send time. Null cutoff derives noon for sends before noon, otherwise "
               "send time plus three hours, capped at local 24:00 (exclusive), read back as "
               '{"kind":"end_of_day"}. task_sections adds the code-written anomalies and ended-tasks sections, '
