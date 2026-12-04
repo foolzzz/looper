@@ -192,7 +192,7 @@ def test_task_sections_none_keeps_the_brief_byte_identical() -> None:
 def test_task_sections_render_after_the_existing_sections_in_fixed_order() -> None:
     sections = morning_brief.TaskSections(
         anomalies=("- 任务失败：坏任务（task-bad）",), ended_tasks=("- 好任务：做完了（task-good）",))
-    text = render(day=MONDAY, needs=None, reminders=[], digests=[], tz=ZONE, task_sections=sections)
+    text = render(day=MONDAY, needs=None, reminders=[], digests=[_digest()], tz=ZONE, task_sections=sections)
     assert text is not None
     assert text.index("推迟到这份晨报的消息") < text.index("异常\n- 任务失败") < text.index("昨天结束的任务\n- 好任务")
     assert text.startswith("晨报 · 11-23（周一）")
