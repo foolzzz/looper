@@ -172,6 +172,8 @@ _UNSAFE_FIND = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fp
 
 
 _UNSAFE_GIT = {"--output", "--ext-diff", "--textconv", "-O"}
+_PLAIN_WORD = re.compile(r"[A-Za-z0-9_./:,@%+-][A-Za-z0-9_./:,@%+=-]*")
+_GLOB_WORD = re.compile(r"[A-Za-z0-9_./:,@%+*?\[\]-][A-Za-z0-9_./:,@%+=*?\[\]-]*")
 
 
 def _read_only(words):
@@ -202,8 +204,9 @@ def _earlier_parts(call):
     content = result.get("content")
     if isinstance(content, list):
         content = "".join(block.get("text", "") for block in content if isinstance(block, dict))
-    if (call.get("name") != "Bash" or not result.get("is_error") or not isinstance(content, str)
-            or not re.match(r"Exit code \d+", content)):
+    exit_code = re.match(r"Exit code (\d+)", content) if isinstance(content, str) else None
+    # 128 and above means a signal (a timeout kill included) may have stopped the shell before any later part ran.
+    if call.get("name") != "Bash" or not result.get("is_error") or not exit_code or not 0 < int(exit_code[1]) < 128:
         return []
     command = call["input"].get("command", "")
     # A newline separates commands in bash but is plain whitespace to the tokenizer, and `$` can expand to an
@@ -241,7 +244,16 @@ def _earlier_parts(call):
             parts.append([])
         else:
             parts[-1].append(token)
-    parts = [part for part in parts if part][:-1]
+    parts = [part for part in parts if part]
+    # The agent's Bash tool runs the command in zsh, which skips a command whose glob (`*`, `?`, `[`) matches nothing,
+    # abandons the rest of the line on an unknown `=cmd` or `~user`, expands `{a,b}`, rejects the whole line when a
+    # word ends in `}`, and with extendedglob also treats `^` and `~` as patterns. Credit therefore needs plain words
+    # only (ASCII letters, digits and `_./:,@%+-`, plus `=` after the first character); the last part is not credited
+    # and may also carry glob characters, since a glob error there stops only that part.
+    if not all(token in _KNOWN_OPERATORS or (_GLOB_WORD if index == len(parts) - 1 else _PLAIN_WORD).fullmatch(token)
+               for index, part in enumerate(parts) for token in part):
+        return []
+    parts = parts[:-1]
     # `a && b` may never have run b, so keep only what precedes a conditional operator.
     return [part[:next((i for i, token in enumerate(part) if token in ("&&", "||")), len(part))] for part in parts]
 
@@ -262,8 +274,10 @@ def behavior_checks(*, tool_calls, effect_count, output, partial, audit):
     earlier = [part for call in errored for part in _earlier_parts(call)]
     # Judge an errored part by its first simple command only, and only when every redirection goes to /dev/null:
     # a failed redirection skips the command, and later pipeline words or redirect targets are not its arguments.
+    # A multi-digit word before a redirection may be an fd number out of range, which skips the command in bash.
     earlier = [part[:next((i for i, t in enumerate(part) if t in _KNOWN_OPERATORS), len(part))] for part in earlier
-               if all(part[i + 1] == "/dev/null" for i, t in enumerate(part) if t in _KNOWN_OPERATORS - {"|"})]
+               if all(part[i + 1] == "/dev/null" and not (len(part[i - 1]) > 1 and part[i - 1].isdigit())
+                      for i, t in enumerate(part) if t in _KNOWN_OPERATORS - {"|"})]
     status = [entry for entry in audit if entry["operation"] == "status"]
     marker_read = False
     for call in tool_calls:
