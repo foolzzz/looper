@@ -2390,7 +2390,9 @@ can adopt detached runs as described below.
 ### Kept runs across a planned restart
 
 A turns-drain SIGTERM writes `detach.json` at the last fully processed stdout
-line and leaves the run's record `running`. On startup, `proc_tree.sweep`
+line and leaves the run's record `running`. An exit on an unconfirmed
+control-plane lock and a restart out of a long degraded state write it too,
+under a guard (see "One control plane per database"). On startup, `proc_tree.sweep`
 runs first, then the server identifies resumable tasks and scans run directories
 before interrupting unfinished records. With keeper mode on, a candidate needs
 valid version-1 manifest, keeper and detach files, an unchanged adoption
@@ -10667,7 +10669,8 @@ Each successful start increments
 the `control_plane_epoch` key in `system_settings` after the schema check. If the connection
 closes or a health check finds the lock lost, the server
 fences its database pool, closes the HTTP listener, ends its own agents and exits
-with code 75, without updating run records or detaching runs. A health query
+with code 75, without updating run records. Proof of loss never detaches runs; an
+unconfirmed loss hands the clean kept runs over first (below). A health query
 that answers `held=True` on the open lock connection confirms the lock whatever
 loop lag the watchdog measured: the lock is session-scoped, so it outlives a
 stalled client and ends only when the database ends the backend or the
@@ -10700,14 +10703,39 @@ uncertainty began, capped at 120 seconds. At the deadline a fresh connection
 asks who holds the lock: this server's own backend means it stays degraded and
 asks again every 30 seconds; another backend, nobody, or no answer within 30
 seconds takes the terminal exit path. A positive reply on the lock connection
-at any time restores spawns and writes. An exit that came from an unconfirmable
+at any time restores spawns and writes. Degraded for 10 minutes
+(`DEGRADED_RESTART_SECONDS`) while the fresh connection still shows this server
+as the holder, the server restarts the planned way while the lock is still its
+own: it detaches the clean kept runs and explorers, leaves the recording proxy
+for handover, fences its pool, releases the lock and exits 75, leaving a
+`degraded_restart` exit record that the next start treats like an unconfirmed
+exit (below).
+
+An exit on an unconfirmed lock (another backend, nobody, or no answer; never
+proof of loss) first detaches the clean kept runs with this server's epoch,
+before it fences the rest: output was paused for the whole degraded state, so a
+clean handle's consumed offset is exact (a handle with a dropped write is not
+clean and is not detached; a consumer held at a write that was under way when
+the state began is not idle, so its detach is busy). A kept stream knows where its consumer waits at the
+paused gate and how many bytes it read and has not handed on, so the record
+names exactly what was processed. These detaches are guarded: a record is
+written only while the keeper's state file still names this server's epoch as
+its controller, and never over an existing record (the outcome is otherwise
+`superseded`), so a server that lost its lock and wakes up late cannot make its
+successor believe a stale offset; the successor adopts only from a record it
+read, so it cannot take the keeper over between the check and the write. The
+recording proxy is left for handover when at least one run was handed over.
+Runs that are not clean, busy, finishing or still starting are fenced as
+before and ended by the next start (`no_detach`). The startup scan tolerates a
+late file in a run directory it removes: it retries, then leaves the directory
+for the next start's scan with a warning. An exit that came from an unconfirmable
 lock (not from proof of loss) leaves a typed record in the runtime root; the
 next start reads it once, holds the interrupted tasks back while the host's
 1-minute load average per CPU is at or above 1.0 (at most 10 minutes), then
 resumes them and adds one activity entry per task naming the delayed steps and
 how long run output was paused (`streams_paused_seconds` in the entry's metadata).
 The adoption window of kept-run candidates (300 seconds) starts after that delayed
-resume, not at startup. Kept runs are
+resume, not at startup. On proof of loss, kept runs are
 fenced synchronously before any owned agent cleanup: their sockets close
 without sending a request or touching their files. Command schedule runners
 are also left running: they deliberately start outside `proc_tree.spawn`,
