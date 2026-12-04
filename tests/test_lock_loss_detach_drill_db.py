@@ -61,18 +61,22 @@ control_plane._fresh_holder_pid = _fresh_holder_pid
 _wait = overload_recovery.wait_for_recovery
 overload_recovery.wait_for_recovery = lambda **kwargs: _wait(load=lambda: 0.0, **kwargs)
 # Evidence for a failed drill: a ``dump-<pid>`` flag prints every asyncio task's stack to the server's log.
-import io, threading, time
+import threading, time
 _loops = []
 _run_forever = asyncio.BaseEventLoop.run_forever
 def _capture(self):
     _loops.append(self)
     return _run_forever(self)
 asyncio.BaseEventLoop.run_forever = _capture
+def _frames(coro):
+    while coro is not None:
+        frame = getattr(coro, "cr_frame", None) or getattr(coro, "gi_frame", None)
+        if frame is not None:
+            yield f"{frame.f_code.co_filename.rsplit('/', 1)[-1]}:{frame.f_lineno} {frame.f_code.co_name}"
+        coro = getattr(coro, "cr_await", None) or getattr(coro, "gi_yieldfrom", None)
 def _dump():
     for task in asyncio.all_tasks():
-        out = io.StringIO()
-        task.print_stack(limit=12, file=out)
-        print("TASKDUMP", out.getvalue().replace("\\n", " | ")[:3000], flush=True)
+        print("TASKDUMP", task.get_name(), " -> ".join(_frames(task.get_coro())), flush=True)
 def _dumper():
     while True:
         time.sleep(1)

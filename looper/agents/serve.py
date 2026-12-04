@@ -622,7 +622,7 @@ async def _interrupted_steps(left: LeftRunning) -> dict[str, list[str]]:
         except Exception:
             logger.exception("cannot read the plan of task %s", task_id)
             continue
-        found[task_id] = [str(step.get("key") or step["index"]) for step in (saved or {}).get("steps", [])
+        found[task_id] = [str(step.get("step_key") or step["step_index"]) for step in (saved or {}).get("steps", [])
                           if step.get("status") == "dispatched"]
     return found
 
