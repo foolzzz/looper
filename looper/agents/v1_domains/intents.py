@@ -101,8 +101,7 @@ _RESEARCH_RESULT = _object({
     closed=True)
 _RESEARCH_SETTINGS = _object({"enabled": _BOOL, "budget_usd": {"type": "number"}, "day_max": _INT,
                               "concurrent_max": _INT}, closed=True)
-_RESEARCH_BUDGET = {"type": ["number", "null"], "minimum": intent_research.BUDGET_RANGE[0],
-                    "maximum": intent_research.BUDGET_RANGE[1]}
+_RESEARCH_BUDGET = {"type": ["number", "null"]}  # the range is checked by the service (400)
 
 
 def _op(domain, action, fields, result, *, required=None, risk="read", at_least=None, summary=None, detail=""):
@@ -144,7 +143,7 @@ OPERATIONS = (
     _op("intents", "research_settings_get", {}, _RESEARCH_SETTINGS,
         summary="Operator only: read the lead research switch and its spend cap."),
     _op("intents", "research_settings_put", {"enabled": _BOOL, "budget_usd": _RESEARCH_BUDGET}, _RESEARCH_SETTINGS,
-        risk="write", at_least=("enabled", "budget_usd"),
+        required=[], risk="write", at_least=("enabled", "budget_usd"),
         summary="Operator only: switch lead research on or off and set the spend cap of one task.",
         detail="Off by default. budget_usd is in dollars, 0.5 to 20; null restores the default of 3."),
     _op("intents", "settings_get", {}, _SETTINGS),

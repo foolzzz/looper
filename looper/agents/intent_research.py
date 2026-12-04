@@ -86,19 +86,22 @@ async def settings_get(*, db: Any = None) -> dict[str, Any]:
             "concurrent_max": CONCURRENT_MAX}
 
 
-async def settings_put(*, enabled: Any = None, budget_usd: Any = None, db: Any = None) -> dict[str, Any]:
-    """Set either or both; ``budget_usd`` null restores the default. ``ValueError`` for another type or a cap out of
-    ``BUDGET_RANGE``."""
+async def settings_put(*, enabled: Any = intents.UNSET, budget_usd: Any = intents.UNSET, db: Any = None) -> dict[str, Any]:
+    """Set either or both (a field not given is left as it is); ``budget_usd`` null restores the default.
+    ``ValueError`` for another type or a cap out of ``BUDGET_RANGE``."""
     values: dict[str, str | None] = {}
-    if enabled is not None:
+    if enabled is not intents.UNSET:
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be boolean")
         values[ENABLED_KEY] = str(enabled).lower()
-    if budget_usd is not None:
-        if isinstance(budget_usd, bool) or not isinstance(budget_usd, (int, float)) \
+    if budget_usd is not intents.UNSET:
+        if budget_usd is None:
+            values[BUDGET_KEY] = None
+        elif isinstance(budget_usd, bool) or not isinstance(budget_usd, (int, float)) \
                 or not BUDGET_RANGE[0] <= budget_usd <= BUDGET_RANGE[1]:
             raise ValueError(f"budget_usd must be between {BUDGET_RANGE[0]:g} and {BUDGET_RANGE[1]:g}")
-        values[BUDGET_KEY] = f"{float(budget_usd):g}"
+        else:
+            values[BUDGET_KEY] = f"{float(budget_usd):g}"
     if not values:
         raise ValueError("provide enabled or budget_usd")
     await system_settings.put_settings(values, pool=db)

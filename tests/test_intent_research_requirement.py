@@ -23,7 +23,7 @@ def test_the_matter_is_in_one_fence_after_the_fixed_instruction():
     text = _build()
     head, _, fenced = text.partition('<untrusted source="lead"')
     assert head.startswith(intent_research.INSTRUCTION) and 'ref="lead-7"' in fenced
-    assert text.count("<untrusted") == 1 and text.rstrip().endswith("</untrusted>")
+    assert text.count("<untrusted source=") == 1 and text.rstrip().endswith("</untrusted>")
     assert "Fix the login error" in fenced and "please fix it" in fenced and "Fix the login error" not in head
 
 

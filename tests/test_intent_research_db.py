@@ -131,7 +131,8 @@ def test_concurrent_requests_for_one_lead_make_one_intent_and_one_task(monkeypat
         lead_id = await lead(e)
         results = await asyncio.gather(e.research(lead_id=lead_id), e.research(lead_id=lead_id))
         assert sorted(r["outcome"] for r in results) == ["existing", "started"], results
-        assert await e.counts() == (1, 1, 1)
+        # The one that lost may repeat the start message of a task still ready; the router claims a ready task once.
+        assert (await e.counts())[:2] == (1, 1)
         assert results[0]["research_task_id"] == results[1]["research_task_id"]
     run_db(check, monkeypatch, timeout=60)
 
@@ -141,9 +142,11 @@ def test_the_same_lead_again_is_existing_until_the_research_failed(monkeypatch, 
         e = await env(pool, tmp_path)
         lead_id = await lead(e)
         first = (await e.research(lead_id=lead_id))["research_task_id"]
+        await pool.execute("UPDATE tasks SET status='running'")  # what the task router does with the start message
         again = await e.research(lead_id=lead_id)
         assert (again["outcome"], again["research_task_id"]) == ("existing", first) and await e.counts() == (1, 1, 1)
         # Never started (the task is still ready): asking again starts it again, without a second task.
+        await pool.execute("UPDATE tasks SET status='init'")
         await e.research(lead_id=lead_id)
         assert await e.counts() == (1, 1, 2)
         # Completed with a result: ready, so still existing.
@@ -363,7 +366,7 @@ def test_the_settings_have_their_own_operations_and_a_bounded_cap(monkeypatch, t
                 status, _ = await call("intents.research_settings_put", bad)
                 assert status == 400, bad
             status, answer = await call("intents.research_settings_put", {"budget_usd": None})
-            assert answer["result"]["budget_usd"] == 3.0
+            assert status == 200 and answer["result"]["budget_usd"] == 3.0, answer
             await call("intents.research_settings_put", {"enabled": True})
             assert await pool.fetchval("SELECT value FROM system_settings WHERE key='intents.enabled'") is None
     run_db(check, monkeypatch, timeout=60)
