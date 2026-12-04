@@ -470,12 +470,12 @@ def login_local(runtime_root: Path, client_path: Path, *, force: bool = False) -
     host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
     url = check_url(f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}")
     api = Api(url, operator)
-    name = "loopercli (local)"
-    for attempt in range(2):
+    name = "loopercli local"
+    for _ in range(2):
         status, answer = api.call("POST", f"{API_PREFIX}/clients/create", {"name": name})
         if status != 409:
             break
-        name = f"loopercli (local) {secrets.token_hex(3)}"
+        name = f"loopercli local {secrets.token_hex(3)}"
     result = answer.get("result") if isinstance(answer.get("result"), dict) else {}
     token = result.get("token")
     if status != 200 or answer.get("status") != "ok" or not isinstance(token, str):

@@ -57,7 +57,7 @@ def test_login_local_writes_a_client_token_and_never_the_operator_token(root: Pa
     finally:
         publication.close()
         server.close()
-    assert message.startswith('signed in as API client "loopercli (local)"')
+    assert message.startswith('signed in as API client "loopercli local"')
     assert stat.S_IMODE(client.stat().st_mode) == 0o600
     data = json.loads(client.read_text())
     assert data == {"url": server.url, "token": "lpc_made"}
@@ -93,7 +93,10 @@ def test_a_taken_name_gets_a_suffix(root: Path, tmp_path: Path) -> None:
     finally:
         publication.close()
         server.close()
-    assert server.names[0] == "loopercli (local)" and server.names[1].startswith("loopercli (local) ")
+    assert server.names[0] == "loopercli local" and server.names[1].startswith("loopercli local ")
+    from looper.db import api_clients
+
+    assert all(api_clients.NAME_PATTERN.fullmatch(name) for name in server.names)  # the real server's rule
 
 
 def test_a_server_that_is_not_on_this_machine_is_refused_and_gets_no_token(root: Path, tmp_path: Path) -> None:
