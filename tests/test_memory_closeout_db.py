@@ -64,7 +64,7 @@ async def _enable(pool, tmp_path, targets, *, enabled: bool = True, tasks: bool 
 
 
 def _agent(tmp_path, monkeypatch, *, task_id: str = "task-off"):
-    agent = planner.PlannerAgent(task_id=task_id, runtime_root=tmp_path, ops=object())
+    agent = planner.PlannerAgent(task_id=task_id, runtime_root=tmp_path, ops=SimpleNamespace(revoke=lambda token: None))
     agent._token = "planner.test"
     agent._read_execution = AsyncMock(return_value=SimpleNamespace(vault_on=True))
     agent._activity = AsyncMock()
