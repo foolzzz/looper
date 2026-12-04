@@ -543,6 +543,8 @@ erDiagram
 
 ### 5.2 快照（`briefing_v1`，代码组装）
 
+> **已并入工作日晨报（2026-12）：** 下表里的 `anomalies`（异常）和 `ended_tasks`（昨天结束的任务）两节不再走独立的 `briefing_v1` 订阅和 processor，而是由代码直接组装进[工作日晨报](morning-brief-v0.zh-CN.md)第 6 节，受独立开关 `morning_brief.task_sections`（默认关闭）控制；规则（窗口、不含停止/取消与定时任务建的、首句 120 字、两节合计 15 条上限、读失败写成一条异常）原样沿用本节。`decisions`（要你拍板）、`commitments`（承诺）和 `briefing_v1` 的 processor 路径仍按本节设计，未在该次变更中实现。
+
 ```json
 {
   "version": 1,
