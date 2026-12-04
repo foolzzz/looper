@@ -477,10 +477,12 @@ class ManagerFleet:
                     if stopped and result != "deleted" and agent is not None:
                         # Rollback or a new dependent during drain: replay the interrupted turn before the queue,
                         # without journaling it again or settling any of the user's pending messages.
-                        taken = self._bus.take_queue(manager_id)
-                        queued = {envelope.message_id for envelope in taken}
+                        # Read the journal first: nothing may await between taking the queue and putting it back, or a
+                        # message published meanwhile would jump ahead of the interrupted turn and the older queue.
                         pending = {envelope.message_id
                                    for envelope in await self._bus.journal.run_exclusive(self._bus.journal.undelivered)}
+                        taken = self._bus.take_queue(manager_id)
+                        queued = {envelope.message_id for envelope in taken}
                         queue = self._bus.get_queue(manager_id)
                         for envelope, _ in agent.stopped_in_flight:
                             if envelope.message_id in pending and envelope.message_id not in queued:

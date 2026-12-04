@@ -269,8 +269,8 @@ def test_a_handed_off_completion_stays_unsettled_until_its_routed_turn_ends(tmp_
         started, release, ended = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         class Bus:
-            async def settle_handled(self, envelope: MessageEnvelope) -> None:
-                settled.append(envelope.message_id)
+            async def settle_handled_many(self, envelopes: list[MessageEnvelope]) -> None:
+                settled.extend(envelope.message_id for envelope in envelopes)
                 ended.set()
 
         manager._bus = Bus()

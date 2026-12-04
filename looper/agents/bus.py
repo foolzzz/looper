@@ -14,7 +14,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, TypeVar
+from typing import Any, AsyncIterator, Callable, Sequence, TypeVar
 
 from . import file_io
 from .message import BOT_CHANNEL_TYPES, MessageEnvelope, MessageType
@@ -109,8 +109,22 @@ class MessageJournal:
         """``mark_delivered`` on the file-IO pool. Every journal mutation that must not interleave with it
         (this, ``compact``, the startup rewrite) runs through ``run_exclusive``, one at a time per journal, so a
         mark is never lost to a compaction. The id joins the in-memory set inside the same exclusive run, after
-        the line is on disk: a crash in between leaves the message undelivered (it replays), never half-marked."""
+        the line is on disk. A failed write leaves the id out of the set and the entry in the journal, so the message
+        replays after a restart; a crash after the write is already marked and does not replay."""
         await self.run_exclusive(self.mark_delivered, message_id)
+
+    def mark_delivered_many(self, message_ids: Sequence[str]) -> None:
+        """``mark_delivered`` for several ids with one open and one write."""
+        if not message_ids:
+            return
+        with open(self._delivered_path(), "a", encoding="utf-8") as f:
+            f.write("".join(message_id + "\n" for message_id in message_ids))
+            f.flush()
+        self._delivered.update(message_ids)
+        WRITES.record("delivered")
+
+    async def mark_delivered_many_async(self, message_ids: Sequence[str]) -> None:
+        await self.run_exclusive(self.mark_delivered_many, tuple(message_ids))
 
     async def run_exclusive(self, operation: Callable[..., _T], *args: Any) -> _T:
         """Run a blocking journal operation on the file-IO pool, in call order with every other exclusive one."""
@@ -269,6 +283,14 @@ class MessageBus:
         Returns once the mark is on disk."""
         await self._journal.mark_delivered_async(message_id)
 
+    async def settle_many(self, message_ids: Sequence[str]) -> None:
+        """``settle`` for several messages in one journal write."""
+        await self._journal.mark_delivered_many_async(message_ids)
+
+    async def settle_handled_many(self, envelopes: Sequence[MessageEnvelope]) -> None:
+        """``settle_handled`` for several messages in one journal write."""
+        await self._journal.mark_delivered_many_async([e.message_id for e in envelopes if _journaled(e)])
+
     async def settle_handled(self, envelope: MessageEnvelope) -> None:
         """A message from a ``settle=False`` subscription has been handled: marked delivered as ``subscribe`` would
         have marked it (a transient one never is)."""
@@ -345,10 +367,8 @@ class MessageBus:
 
     async def _deliver(self, envelope: MessageEnvelope, *, journaled: bool = False) -> None:
         msg_type = envelope.message_type.value if isinstance(envelope.message_type, MessageType) else envelope.message_type
-        if self._hand_to_consumer(envelope, msg_type):
-            if journaled:
-                await self._journal.mark_delivered_async(envelope.message_id)
-        else:
+        consumed = self._hand_to_consumer(envelope, msg_type)
+        if not consumed:
             await self.get_queue(envelope.target.agent_id).put(envelope)
             if journaled and not self._started:
                 self._queued_before_start.add(envelope.message_id)
@@ -365,6 +385,10 @@ class MessageBus:
                 callback(envelope)
             except Exception:
                 logger.exception("topic subscriber error for %s", msg_type)
+
+        # Last, so the reply future and observers never wait on (or are skipped by a cancellation during) the write.
+        if consumed and journaled:
+            await self._journal.mark_delivered_async(envelope.message_id)
 
     def _hand_to_consumer(self, envelope: MessageEnvelope, msg_type: str) -> bool:
         for callback in self._topic_consumers.get(msg_type, []):
@@ -445,8 +469,7 @@ class MessageBus:
                 result.append(q.get_nowait())
             except asyncio.QueueEmpty:
                 break
-        for envelope in result:
-            await self._journal.mark_delivered_async(envelope.message_id)
+        await self._journal.mark_delivered_many_async([envelope.message_id for envelope in result])
         return result
 
     def take_queue(self, agent_id: str) -> list[MessageEnvelope]:
