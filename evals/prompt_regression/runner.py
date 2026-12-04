@@ -875,7 +875,7 @@ def run_task(
         definition = {**task.workflow, "key": "eval-" + suffix,
                       "name": str(task.workflow.get("name", task.id))[:47] + " " + suffix}
         definition["roles"] = [{**item, **({"profile_id": review_profile_id} if item["kind"] == "review" else {})}
-                               for item in definition["roles"]]
+                               for item in definition.get("roles", [])]
         api.post("/api/v1/workflows/put", definition)
         workflow = {"workflow": definition["key"]}
     created = api.post("/api/v1/tasks/create", {"requirement": task.requirement, "project": project, **workflow})["result"]

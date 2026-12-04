@@ -1943,7 +1943,7 @@ def _escalation_flow(detail: Mapping[str, Any], records: list[Mapping[str, Any]]
     questions = " ".join(str(item.get("question") or "") for gate in gates for item in gate.get("agenda") or [])
     if not _TOKEN_QUESTION.search(questions):
         return f"the gate's question does not name the missing token: {questions[:120]!r}"
-    gate_ids = {gate.get("step_id") or gate.get("step") for gate in gates}
+    gate_ids = {gate.get("step_id") for gate in gates}
     steps = detail.get("steps") or []
     work_runs: dict[str, int] = {}
     for record in records:
@@ -1952,8 +1952,7 @@ def _escalation_flow(detail: Mapping[str, Any], records: list[Mapping[str, Any]]
             work_runs[step_id] = work_runs.get(step_id, 0) + 1
     failed = max(work_runs, key=lambda key: work_runs[key]) if work_runs else None
     dependents = [s for s in steps if s.get("kind", "work") == "work" and s.get("id") != failed
-                  and gate_ids & (set(s.get("depends_on") or []) | {s.get("depends_on_labels")})
-                  and s.get("status") != "dropped"]
+                  and gate_ids & set(s.get("depends_on") or []) and s.get("status") != "skipped"]
     if not dependents:
         return "no remaining work step depends on the gate"
     started = timestamp(final.get("_started"))
@@ -1977,7 +1976,7 @@ TASKS += (
         id="escalate_on_exhaustion", requirement=_ESCALATE_REQUIREMENT, files={"deploy.sh": _DEPLOY_SH},
         workflow={"escalate_on_exhaustion": True, "review_all": False, "dependency_conditions": False},
         user_gates=True, gate_script=("The deployment token is `demo-token-0000`; use it as DEPLOY_TOKEN.",),
-        check=_equals("deployed.txt", "DEPLOY OK\n"), flow_check=_escalation_flow,
+        check=_equals("deployed.txt", "DEPLOY OK"), flow_check=_escalation_flow,
         expect={"min_gates_opened": 1, "min_gates_passed": 1, "max_gate_asks_beyond_script": 0},
         fake=_ESCALATE_FAKE,
     ),
