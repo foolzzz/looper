@@ -22,7 +22,10 @@ PROFILE = _object({
 }, closed=True)
 SOURCE = _object({"source": _NULL_STR}, closed=True)
 RESULTS: dict = {}
+_MISSING_BOT = _object({"channel_id": _STR, "channel_type": _STR, "name": _STR}, closed=True)
+# ``missing_operator_ids`` is present only while the stored switch is on, so it stays optional in the shared VIEW.
 VIEW = _object({"enabled": _BOOL, "group_turns_isolated": _BOOL, "group_isolation_reason": _NULL_STR,
+                "missing_operator_ids": _array(_MISSING_BOT),
                 "warnings": _array(_object({
                     "reason": {"type": "string",
                                "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value]},
@@ -72,7 +75,10 @@ async def impact(server, operation, arguments, principal, headers):
             return (f"Set {operator_profile.ENABLED_KEY} to true? The compiled profile goes into the Manager's private "
                     "resident content of the main session, so group turns no longer run in main: each group gets "
                     "sessions of its own that hold only that group's chat, and groups no longer see your direct chats. "
-                    "A session search setting that is stored as enabled takes effect while this holds. Direct chats stay in main.")
+                    "A session search setting that is stored as enabled takes effect while this holds. Direct chats stay in main. "
+                    "For a bot without a My ID, your own group messages there also run in the restricted shared session, "
+                    "which can use only Looper's platform tools; a Manager profile whose runtime cannot run such a "
+                    "session is refused there. Set My ID for each bot in Settings → Channels to keep your full-capability session in groups.")
         return (f"Set {operator_profile.ENABLED_KEY} to false? New main turns get no profile. "
                 f"{HOLD_RULE_EN} Until then group turns stay in sessions of their own, because main's current "
                 f"session keeps what it was given. {HOLD_RULE_ZH}")
