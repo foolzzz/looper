@@ -27,6 +27,9 @@ def test_assignment_is_once_only_and_audited(monkeypatch):
         assert await session_tools.run(None, op, args, api_v1.OPERATOR, {}) == {
             "task_id": "task-old", "origin_session": SESSION}
         assert (await tasks.get_task('task-old'))['origin_session'] == SESSION
+        # the chat a granted session's visibility reads follows the assignment; the sender stays unknown
+        assert tuple(await pool.fetchrow("SELECT origin_chat, origin_sender FROM tasks WHERE id='task-old'")) == (
+            SESSION, None)
         audit = await pool.fetchrow("SELECT * FROM manager_actions WHERE tool='manager_sessions.assign_task'")
         assert audit['status'] == 'ok' and audit['task_id'] == 'task-old'
         assert json.loads(audit['arguments']) == args
