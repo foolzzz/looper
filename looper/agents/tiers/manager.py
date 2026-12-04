@@ -1014,7 +1014,6 @@ class ManagerAgent:
         self._running = False
         self._system_prompt: str = DEFAULT_SYSTEM_PROMPT
         self._prompt_recommended = True  # whether _system_prompt is the recommended one (default_prompt)
-        self._max_turns = 0  # the manager role's max_turns as last read (a runner session starts with its limit)
         if self._definition.id != DEFAULT_MANAGER_ID:  # until _load_db_config reads it again
             self._system_prompt, self._prompt_recommended = self._definition.system_prompt or "", False
         self._goal_snapshots: dict[str, GoalSnapshot] = {}
@@ -1286,10 +1285,6 @@ class ManagerAgent:
 
     async def _load_db_config(self) -> None:
         """Load the role prompt from DB; keep the last one read on failure."""
-        try:
-            self._max_turns = int((await db_role_configs.get_config("manager") or {}).get("max_turns") or 0)
-        except Exception:
-            logger.debug("could not read the manager role's max_turns; keeping the last value", exc_info=True)
         try:
             self._stable_context = await state_view.enabled()
         except Exception:
@@ -4035,10 +4030,10 @@ class ManagerAgent:
         runtime = launch.runtime
         if session_routing.full_capability(session.route):
             command = runtime.resident_command(launch.executable(self._config.claude_bin), cwd=self._main_work_dir(),
-                                               prompt_file=prompt_file, launch=launch, max_turns=self._max_turns if launch.runtime.caps_turn_requests else 0)
+                                               prompt_file=prompt_file, launch=launch)
         else:
             command = runtime.resident_command(launch.executable(self._config.claude_bin), cwd=self._session_work_dir(),
-                                               prompt_file=prompt_file, launch=launch, max_turns=self._max_turns if launch.runtime.caps_turn_requests else 0)
+                                               prompt_file=prompt_file, launch=launch)
         if resume and session.session_id:
             command.extend(runtime.resume_args(session.session_id))
         return command

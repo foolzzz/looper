@@ -1042,21 +1042,3 @@ def test_a_stop_is_served_while_a_burst_of_deltas_is_shown(agent_db: Any) -> Non
 
     asyncio.run(run())
 
-
-def test_the_managers_max_turns_reaches_its_command_only_on_a_runtime_that_applies_it_as_a_request_limit(
-        tmp_path, monkeypatch):
-    from looper.agents.agent_settings import AgentSettings, AgentType, Launch
-    from looper.agents.runtimes import CLAUDE_CODE
-
-    prompt = tmp_path / "prompt.md"
-    prompt.write_text("Manage.")
-    manager, _, _ = _manager(tmp_path, _Session(hold=False))
-    manager._max_turns = 7
-    launch = Launch(AgentSettings(), role=AgentType.MANAGER)
-    seen = []
-    monkeypatch.setattr(CLAUDE_CODE, "resident_command",
-                        lambda *args, **kwargs: seen.append(kwargs["max_turns"]) or [], raising=False)
-    manager._claude_command(prompt, launch)  # Claude Code: its resident command is as it was, with no --max-turns
-    monkeypatch.setattr(CLAUDE_CODE, "caps_turn_requests", True, raising=False)
-    manager._claude_command(prompt, launch)  # a runner: the descriptor carries the role's value
-    assert seen == [0, 7]

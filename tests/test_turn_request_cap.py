@@ -100,3 +100,15 @@ def test_the_hint_is_not_shown_where_max_turns_is_not_a_request_limit(monkeypatc
     monkeypatch.setattr(ADAPTERS["dsh"], "caps_turn_requests", True, raising=False)
     assert _notes("manager.background", "dsh", 99) == []  # follows the Manager: shown once, on the Manager's row
     assert _notes("explorer", "dsh", 99) == []  # a role that has no resident or one-shot request limit
+
+
+def test_raising_max_turns_applies_to_the_next_turn_of_a_running_resident_session():
+    """The session's descriptor is at the ceiling, so ``min`` with it never holds a raised value down."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    session = RunnerSession("manager", SimpleNamespace(), "dsh")
+    session._descriptor = SimpleNamespace(max_requests=MAX_TURNS_LIMIT)  # what resident_command starts it with
+    for value in (50, 20_000, 7):  # raised past the default, then lowered again, with no restart in between
+        session.set_turn_budget(provider_id="p", model="m", price=None, limits=AsyncMock(), max_requests=value)
+        assert session._budget["max_requests"] == value

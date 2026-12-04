@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from ... import child_env
 from ..agent_settings import AgentType
-from ..turn_request_cap import DEFAULT_REQUEST_CAP, request_cap
+from ..turn_request_cap import DEFAULT_REQUEST_CAP, MAX_TURNS_LIMIT
 from ..system_prompt_mode import SystemPromptMode
 from . import ADAPTERS, PromptBlock, RoomPush, RuntimeUnsupported, instructions, runtime_prompt_text
 from .pi import (
@@ -122,7 +122,7 @@ class PiRunnerRuntime(PiRuntime):
         self._check_executable(executable)
         self.environment(launch)
         return self._descriptor(launch, self._runner_prompt(prompt_file, launch, cwd),
-                                max_requests=request_cap(max_turns)).to_argv()
+                                max_requests=MAX_TURNS_LIMIT).to_argv()
 
     def run_command(self, executable: str, **kwargs) -> list[str]:
         raise RuntimeUnsupported(_NO_CLI)

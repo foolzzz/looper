@@ -121,11 +121,12 @@ def test_resident_descriptor_prompt_environment_and_session(tmp_path, monkeypatc
     assert descriptor.protocol is ApiProtocol.OPENAI_RESPONSES
     assert (descriptor.provider_id, descriptor.model, descriptor.effort) == ("prov-test", "selected", "high")
     assert descriptor.context_window == 123456
-    assert descriptor.max_requests == 10_000  # no max_turns: the default, no longer 30
-    for max_turns, expected in ((50, 50), (0, 10_000), (100_000, 100_000)):  # the role's max_turns, when set
+    # A resident session starts at the ceiling, whatever the role's max_turns: each turn's own limit
+    # (``set_turn_budget``, read at the turn's start) is what applies, so raising max_turns needs no restart.
+    for max_turns in (0, 50, 100_000):
         limited = adapter.resident_command(executable, cwd=tmp_path, prompt_file=prompt, launch=selected,
                                            max_turns=max_turns)
-        assert Descriptor.parse(limited).max_requests == expected
+        assert Descriptor.parse(limited).max_requests == 100_000
     assert descriptor.builtin == (("read", "grep", "find", "ls") if role is AgentType.PLANNER
                                   else ("read", "bash", "edit", "write"))
     assert descriptor.read_only is (role is AgentType.PLANNER)

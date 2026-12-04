@@ -40,6 +40,8 @@ class Descriptor:
     effort: str | None
     context_window: int | None
     system_prompt_file: str
+    # The most a turn may make when the descriptor is all that limits it; a resident session starts at the ceiling
+    # (``MAX_TURNS_LIMIT``) and each turn's own limit (``set_turn_budget``, read at the turn's start) applies.
     max_requests: int = DEFAULT_REQUEST_CAP
     session: str | None = None
     add_dirs: tuple[str, ...] = ()
