@@ -4337,6 +4337,21 @@ def open_gate(database_url: str, task_id: str) -> None:
     asyncio.run(write())
 
 
+def _own_task(database_url: str, task_id: str, client_id: str) -> None:
+    """Record the dialog's API client as the creator of its task, as if the client had created it: a client controls
+    only the tasks it created."""
+    import asyncpg
+
+    async def write() -> None:
+        conn = await asyncpg.connect(database_url)
+        try:
+            await conn.execute("UPDATE tasks SET client_id = $1 WHERE id = $2", client_id, task_id)
+        finally:
+            await conn.close()
+
+    asyncio.run(write())
+
+
 async def _seed_cost_task(project_id: str, *, pool: Any) -> str:
     """A running task with fixed costs and no live Planner or Worker; seed after server startup so startup
     recovery cannot stop it. Manager turns may link to it but never change its task cost."""
@@ -4595,6 +4610,8 @@ def run_dialog(api: Api, dialog: Dialog, *, database_url: str, project_id: str, 
             created = api.post("/api/v1/clients/create", {"name": f"eval-{uuid.uuid4().hex[:6]}"})["result"]
             client_id = created["client"]["id"]
             client_api = Api(api.base_url, token=created["token"], timeout=api.timeout)
+            if task is not None and dialog.running_task:
+                _own_task(database_url, task, client_id)  # a client acts only on a task it created
         other_task = None
         if dialog.session and dialog.routing:
             group_dialogs.prepare(api, scenarios.parent, dialog, database_url)
