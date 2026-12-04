@@ -695,6 +695,13 @@ def _manager(scenarios_path: str, args: list[str], stdin: _Stdin, system_prompt:
                 raise ValueError("ambiguous scripted Manager prefixes")
             calls = matches[0] if matches else []
         if not calls:
+            # A background turn's text (a [TRIAGE] message) is scripted by a phrase it contains.
+            contained = [script for needle, script in (scenarios.get("manager_contains") or {}).items()
+                         if needle in message]
+            if len(contained) > 1:
+                raise ValueError("ambiguous scripted Manager phrases")
+            calls = contained[0] if contained else []
+        if not calls:
             # A code note can sit in front of the user's words. The script is still that message.
             ended = [script for key, script in (scenarios.get("manager") or {}).items()
                      if key and any(candidate.rstrip().endswith(key) for candidate in candidates)]
@@ -721,6 +728,8 @@ def _manager(scenarios_path: str, args: list[str], stdin: _Stdin, system_prompt:
                     problems.append("attachments section does not end with the cannot-open line")
                 reply = "EVAL_INPUT_FAILURE: " + "; ".join(problems) if problems else arguments["reply"]
                 continue
+            if name == "__crash__":  # the CLI process dies mid-turn
+                sys.exit(3)
             if name == "__expect_result__":
                 # The model-visible result of the nth call of a tool: text it must and must not hold.
                 seen = [answer for tool, answer in answers if tool == arguments["tool"]]
