@@ -50,19 +50,20 @@ def test_operations_are_operator_only_high_risk_and_default_off(tmp_path, monkey
 def test_settings_roundtrip_clear_and_validate(tmp_path, monkeypatch):
     async def run(pool):
         project = await projects.create_project(name="Roundtrip", pool=pool)
+        profile = await pool.fetchval("SELECT name FROM agent_profiles WHERE id = 'agent-claude-code-opus'")
         async with v1_api(tmp_path, pool) as call:
             status, answer = await call("ladder_settings.update", {
-                "project_id": project["id"], "ladder": "on", "ladder_strong_profile": "opus-high",
+                "project_id": project["id"], "ladder": "on", "ladder_strong_profile": profile,
                 "ladder_repeat": 3})
             assert status == 200, answer
-            assert answer["result"] == {"ladder": "on", "ladder_strong_profile": "opus-high",
+            assert answer["result"] == {"ladder": "on", "ladder_strong_profile": profile,
                                         "ladder_repeat": 3}
             stored = await projects.get_project(project["id"], pool=pool)
             assert (stored["ladder"], stored["ladder_strong_profile"], stored["ladder_repeat"]) == (
-                "on", "opus-high", 3)
+                "on", profile, 3)
             execution = ProjectExecution.from_row(stored)
             assert execution.ladder_on and execution.ladder_repeat_count == 3
-            assert execution.ladder_strong_profile_name == "opus-high"
+            assert execution.ladder_strong_profile_name == profile
             # Each field clears independently back to its inheriting default.
             status, answer = await call("ladder_settings.update", {
                 "project_id": project["id"], "ladder_repeat": None, "ladder_strong_profile": None})
@@ -77,6 +78,16 @@ def test_settings_roundtrip_clear_and_validate(tmp_path, monkeypatch):
                 assert status == 400, (bad, answer)
             status, answer = await call("ladder_settings.update", {"project_id": project["id"]})
             assert status == 400, answer
+            # A strong profile must name an existing Agent Profile; nothing is written on refusal.
+            status, answer = await call("ladder_settings.update", {
+                "project_id": project["id"], "ladder_strong_profile": "no-such-profile"})
+            assert status == 400, answer
+            assert (await projects.get_project(project["id"], pool=pool))["ladder_strong_profile"] is None
+            # The description promises null restores each default, so the switch accepts null too.
+            status, answer = await call("ladder_settings.update", {"project_id": project["id"], "ladder": "on"})
+            assert status == 200 and answer["result"]["ladder"] == "on", answer
+            status, answer = await call("ladder_settings.update", {"project_id": project["id"], "ladder": None})
+            assert status == 200 and answer["result"]["ladder"] == "off", answer
             for action in ("get", "update"):
                 status, answer = await call(f"ladder_settings.{action}",
                                             {"project_id": "missing", **({"ladder": "on"} if action == "update" else {})})
@@ -163,6 +174,28 @@ def test_config_import_roundtrips_the_settings_and_rejects_invalid_values(tmp_pa
                 {"name": "Bad", "execution": {"ladder_repeat": 9}}]}, apply=False)
         error = next(change for change in preview.changes if change.section == "projects")
         assert error.action is config_transfer.Action.SKIPPED and "ladder_repeat" in error.reason
+
+    run_db(run, monkeypatch)
+
+
+@pytest.mark.parametrize("execution", [
+    {"ladder": "on"}, {"ladder": "off"}, {"ladder_strong_profile": "anything"},
+    {"ladder_strong_profile": None}, {"ladder_repeat": 3}, {"ladder_repeat": None}])
+def test_client_config_import_of_each_ladder_setting_is_refused_and_writes_nothing(
+        tmp_path, monkeypatch, execution):
+    async def run(pool):
+        project = await projects.create_project(name="Client import", pool=pool)
+        document = {"format": config_transfer.FORMAT, "projects": [
+            {"name": project["name"], "execution": execution}]}
+        async with v1_api(tmp_path, pool) as call:
+            status, answer = await call("config.import_preview", {"document": document}, client=True)
+            assert status == 403 and answer["error"]["code"] == "forbidden", answer
+            assert "operator" in answer["error"]["message"]
+        stored = await projects.get_project(project["id"], pool=pool)
+        assert (stored["ladder"], stored["ladder_strong_profile"], stored["ladder_repeat"]) == (None, None, None)
+        # The operator's own import is unchanged.
+        async with pool.acquire() as conn, conn.transaction():
+            await config_transfer.import_config(conn, document, apply=True)
 
     run_db(run, monkeypatch)
 

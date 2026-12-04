@@ -105,6 +105,7 @@ def test_budget_verdict_without_a_task_cap_always_allows_each_upgrade():
     (9.5, 1.0, 0.5, False, True),   # enough for the previous attempt, not for a consult
     (9.6, 1.0, 0.5, False, False),  # neither upgrade is affordable
     (0.0, 1.0, 0.0, True, True),
+    (10.0, 0.0, 0.0, False, False),  # a spent cap affords nothing, even a free-looking upgrade
 ])
 def test_budget_verdict_compares_the_remaining_cap_with_each_upgrades_price(
         spent, consult, last_cost, advisor_ok, strong_ok):
@@ -184,6 +185,13 @@ def test_advisor_answered_but_the_required_check_still_fails_goes_to_strong():
         LadderLevel.STRONG, "required_check_still_failing_after_advice")
 
 
+@pytest.mark.parametrize("state", [None])
+def test_advisor_without_an_explicit_answer_stays_put_and_never_reaches_strong(state):
+    # An unknown or unfinished consult must not count as answered.
+    assert transition(current=LadderLevel.ADVISOR, consult_state=state, signature_counts={sig(): 3}) == (
+        LadderLevel.ADVISOR, "advisor_consult_pending")
+
+
 def test_strong_upgrade_checks_budget_before_the_profile():
     assert transition(current=LadderLevel.ADVISOR, consult_state=ConsultState.ANSWERED,
                       budget=BudgetVerdict(advisor_ok=True, strong_ok=False)) == (
@@ -205,7 +213,7 @@ def test_strong_that_still_fails_hands_off_with_a_user_gate_reason():
 def test_handoff_is_terminal_and_every_transition_carries_a_non_empty_reason():
     for level in LadderLevel:
         moved = transition(current=level, signatures=(sig(),) if level is not LadderLevel.HANDOFF else (),
-                           signature_counts={sig(): 9})
+                           signature_counts={sig(): 9}, consult_state=ConsultState.ANSWERED)
         assert moved.reason
     assert transition(current=LadderLevel.HANDOFF, signatures=(), signature_counts={}) == (
         LadderLevel.HANDOFF, "already_handed_off")

@@ -7,7 +7,7 @@ from ..ops import ErrorCode, OpError
 from ..project_execution import ladder_mode, ladder_repeat, ladder_strong_profile
 
 _FIELDS = {
-    "ladder": {"type": "string", "enum": ["off", "on"]},
+    "ladder": {"type": ["string", "null"], "enum": ["off", "on", None]},
     "ladder_strong_profile": {"type": ["string", "null"]},
     "ladder_repeat": {"type": ["integer", "null"]},
 }
@@ -55,7 +55,10 @@ async def run(server, operation, arguments, principal, headers):
             mode = ladder_mode(arguments["ladder"])
             values["ladder"] = None if mode.value == "off" else mode.value
         if "ladder_strong_profile" in arguments:
-            values["ladder_strong_profile"] = ladder_strong_profile(arguments["ladder_strong_profile"])
+            profile = ladder_strong_profile(arguments["ladder_strong_profile"])
+            if profile is not None and not await projects.agent_profile_exists(profile):
+                raise OpError(ErrorCode.INVALID, f"ladder_strong_profile names no Agent Profile: {profile}")
+            values["ladder_strong_profile"] = profile
         if "ladder_repeat" in arguments:
             values["ladder_repeat"] = ladder_repeat(arguments["ladder_repeat"])
         if not await projects.set_ladder_settings(project_id, **values):

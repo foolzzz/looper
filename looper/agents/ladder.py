@@ -75,6 +75,8 @@ class BudgetVerdict:
         if task_cap_usd is None:
             return cls(True, True)
         remaining = max(0.0, task_cap_usd - spent_usd)
+        if remaining <= 0:  # a spent cap affords nothing, whatever the last attempt cost
+            return cls(False, False)
         return cls(advisor_ok=remaining >= advisor_consult_budget_usd,
                    strong_ok=remaining >= last_attempt_cost_usd)
 
@@ -161,7 +163,9 @@ def next_level(*, current: LadderLevel, signatures: Sequence[FailureSignature],
 
     ``signatures`` are this turn's failed required checks; ``signature_counts`` how often each signature has
     appeared across the step's attempts. Worker run errors, timeouts and rejected reviews (no failed required
-    check) never move the ladder: they keep the classic flow.
+    check) never move the ladder: they keep the classic flow. At the advisor level the caller passes the
+    signatures of the latest check results (still failing), not only this turn's new ones, so that a consult
+    that ended unanswered can escalate.
     """
     if current is LadderLevel.HANDOFF:
         return LadderTransition(LadderLevel.HANDOFF, "already_handed_off")
@@ -181,8 +185,11 @@ def next_level(*, current: LadderLevel, signatures: Sequence[FailureSignature],
         if consult_state in ADVISOR_BLOCKED_STATES:
             return _strong_or_handoff(budget, strong_profile_configured,
                                       reason="advisor_consult_unanswered")
-        return _strong_or_handoff(budget, strong_profile_configured,
-                                  reason="required_check_still_failing_after_advice")
+        if consult_state is ConsultState.ANSWERED:
+            return _strong_or_handoff(budget, strong_profile_configured,
+                                      reason="required_check_still_failing_after_advice")
+        # No consult recorded, or it has not finished: only an explicit answer moves the ladder on.
+        return LadderTransition(LadderLevel.ADVISOR, "advisor_consult_pending")
     if current is LadderLevel.STRONG:
         return LadderTransition(LadderLevel.HANDOFF, "strong_profile_attempt_failed")
     return LadderTransition(LadderLevel.HANDOFF, "already_handed_off")

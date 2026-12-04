@@ -269,6 +269,11 @@ async def set_memory_closeout(project_id: str, mode: str | None, *, pool: Any = 
     return result == "UPDATE 1"
 
 
+async def agent_profile_exists(name: str, *, pool: Any = None) -> bool:
+    return bool(await (pool or get_pool()).fetchval(
+        "SELECT EXISTS (SELECT 1 FROM agent_profiles WHERE name = $1)", name))
+
+
 async def set_ladder_settings(project_id: str, *, ladder: Any = ..., ladder_strong_profile: Any = ...,
                               ladder_repeat: Any = ..., pool: Any = None) -> bool:
     """Store the operator's escalation ladder settings; an omitted argument keeps its column, NULL inherits.
