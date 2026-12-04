@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    runs-on: phy-looper
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
       web: ${{ steps.filter.outputs.web }}
@@ -66,7 +66,7 @@ jobs:
     # Always hosted: it must work when the self-hosted pool is down. Fork pull requests, and anything the pool
     # cannot take right now, get hosted runners; see scripts/ci/phy_route.py. The name is read by that script.
     name: Pick shard runners
-    runs-on: ubuntu-24.04
+    runs-on: phy-looper
     timeout-minutes: 5
     # One routing decision at a time across all runs, so each one sees the slots the previous one reserved. GitHub
     # keeps only one waiting job per group: a newer waiting route job cancels an older waiting one, and that run's
