@@ -299,8 +299,8 @@ def test_a_codex_transport_envelope_pauses_and_the_step_resumes(tmp_path, varian
             assert completed.get("network_pause") is None
             assert int((state / f"{variant}.count").read_text()) >= 2
             assert "True" in probe_log.read_text().splitlines()
-            resumed = _query(url, "SELECT state, end_reason FROM task_network_pauses")[0]
-            assert resumed == {"state": "ended", "end_reason": "resumed"}
+            resumed = _query(url, "SELECT state, end_reason, ended_at IS NOT NULL AS ended FROM task_network_pauses")[0]
+            assert resumed == {"state": "paused", "end_reason": "resumed", "ended": True}
             stats = call("metrics.task_outcomes")["result"]["network_pause"]
             assert stats["pause_count"] == stats["resume_count"] == 1 and stats["duration_seconds"] > 0
 
