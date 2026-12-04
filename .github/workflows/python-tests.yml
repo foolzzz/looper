@@ -26,11 +26,13 @@ concurrency:
 jobs:
   changes:
     runs-on: ubuntu-latest
-    # actions: read / pull-requests: read let the verified-tree step look up the cut's test runs.
+    # actions: read / pull-requests: read / checks: read let the verified-tree step look up the cut's test runs and
+    # the tested-tree annotations their shard jobs wrote.
     permissions:
       contents: read
       actions: read
       pull-requests: read
+      checks: read
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
       web: ${{ steps.filter.outputs.web }}
@@ -214,6 +216,12 @@ jobs:
         with:
           # Bridge tests execute the pinned release from source history.
           fetch-depth: 0
+
+      - name: Record the tested tree
+        if: needs.changes.outputs.skip_tests != 'true'
+        # The verified-tree rule reads this annotation back: which tree this run actually checked out (for a
+        # pull_request run, the merge of the head with its base).
+        run: echo "::notice title=tested-tree::tested-tree $(git rev-parse 'HEAD^{tree}')"
 
       - name: Fetch the required database bridge source
         if: needs.changes.outputs.skip_tests != 'true'

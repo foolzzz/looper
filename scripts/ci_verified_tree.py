@@ -13,14 +13,19 @@ Evidence that the cut's code tree is verified (either one):
   (a) a completed, successful, full python-tests run on the cut sha itself (push or dispatch);
   (b) such a run on the head commit H of a pull request merged into the cut, where
       ``git rev-parse <cut>^{tree}`` == ``git rev-parse <H>^{tree}`` (tree objects, never names).
-      A pull_request run tests H merged with the base branch tip of that moment, so (b) holds only when the
-      two are the same tree by construction: the PR is merged into the default branch (merged_at set, its merge
+      The run's recorded tree must equal the cut's tree (see below). A pull_request run tests H merged with the
+      base branch tip of that moment, so (b) holds only when the two are the same tree by construction: the PR is merged into the default branch (merged_at set, its merge
       commit is the cut, its head is from this repository), the cut is a two-parent merge ``cut^2 == H``, and
       ``cut^1`` is an ancestor of H (H already contained main when it merged); the run is from this repository
       too. An open PR whose head is the cut itself, a fork PR or a PR into another base is never evidence.
   Both kinds of run must come from this repository (``head_repository``).
-"A full run" means: every ``Agent system tests (shard i/8)`` job succeeded AND its ``Run the tests``
-step succeeded (a docs-only or verified-tree run succeeds with that step skipped: not evidence).
+"A full run" means: every ``Agent system tests (shard i/N)`` job (N read from the run's own job names) succeeded
+AND its ``Run the tests`` step succeeded (a docs-only or verified-tree run succeeds with that step skipped: not
+evidence) AND the job recorded the tree it actually checked out: python-tests.yml writes a ``tested-tree``
+notice annotation (``tested-tree <tree id>``) right after the checkout, read back through the check-run
+annotations API. Every shard's record must equal the cut's tree; a run without the record is not evidence (a
+pull_request run tests H merged with *that* pull request's base, so a run with the right head sha can still have
+tested other code).
 """
 
 from __future__ import annotations
@@ -38,6 +43,9 @@ WORKFLOW = "python-tests.yml"
 RESULT_JOB = "Agent system tests"
 SHARD_JOB = re.compile(r"^Agent system tests \(shard (\d+)/(\d+)\)$")
 TEST_STEP = "Run the tests"
+# The shard job's record of the tree it checked out: a notice annotation written by python-tests.yml.
+TREE_TITLE = "tested-tree"
+TREE_RECORD = re.compile(r"^tested-tree ([0-9a-f]{40}|[0-9a-f]{64})$")
 RELEASE_BRANCH = re.compile(r"^codex/release-v(\d+\.\d+\.\d+)")
 # Files a release PR may change. Everything else makes the PR carry unverified code.
 RELEASE_FILES = ("CHANGELOG.md", "pyproject.toml", "looper/__init__.py")
@@ -59,6 +67,7 @@ class Git(Protocol):
 class GitHub(Protocol):
     def runs_on_sha(self, sha: str) -> list[dict[str, Any]]: ...
     def jobs(self, run_id: int) -> list[dict[str, Any]]: ...
+    def annotations(self, job_id: int) -> list[dict[str, Any]]: ...
     def pulls_of_commit(self, sha: str) -> list[dict[str, Any]]: ...
 
 
@@ -112,21 +121,37 @@ def version_only(git: Git, cut: str, head: str, changed: list[str]) -> str | Non
     return None
 
 
-def full_green(gh: GitHub, run: dict[str, Any]) -> bool:
-    """True when the run is a complete, green python-tests run: the shard count N is read from the run's own
-    "(shard i/N)" job names (hosted runs split in 8, pool-routed runs in fewer), every index 1..N is present once
-    with one common N (a repeated name counts only when every copy is green), every shard job and its test
-    step succeeded (not skipped as docs-only / verified), and every result job succeeded."""
-    if run.get("status") != "completed" or run.get("conclusion") != "success":
+def recorded_tree(gh: GitHub, job: dict[str, Any]) -> str | None:
+    """The tree id a job recorded in its ``tested-tree`` annotation; None when absent, malformed or ambiguous."""
+    if not isinstance(job.get("id"), int):
+        return None
+    trees = set()
+    for note in gh.annotations(job["id"]):
+        if note.get("title") != TREE_TITLE:
+            continue
+        match = TREE_RECORD.match(str(note.get("message", "")))
+        if not match:
+            return None
+        trees.add(match[1])
+    return trees.pop() if len(trees) == 1 else None
+
+
+def full_green(gh: GitHub, run: dict[str, Any], tree: str) -> bool:
+    """True when the run is a complete, green python-tests run that tested ``tree``: the shard count N is read from
+    the run's own "(shard i/N)" job names (hosted runs split in 8, pool-routed runs in fewer), every index 1..N is
+    present once with one common N (a repeated name counts only when every copy is green), every shard job and its
+    test step succeeded (not skipped as docs-only / verified), each shard recorded exactly ``tree`` as the tree it
+    checked out, and every result job succeeded."""
+    if run.get("status") != "completed" or run.get("conclusion") != "success" or not tree:
         return False
     seen: dict[int, bool] = {}
     totals: set[int] = set()
-    result_ok = False
+    result_ok = True
     result_seen = False
     for job in gh.jobs(run["id"]):
         name = job.get("name", "")
         if name == RESULT_JOB:
-            result_ok = job.get("conclusion") == "success" and (result_seen is False or result_ok)
+            result_ok = result_ok and job.get("conclusion") == "success"
             result_seen = True
             continue
         match = SHARD_JOB.match(name)
@@ -135,9 +160,10 @@ def full_green(gh: GitHub, run: dict[str, Any]) -> bool:
         shard, total = int(match[1]), int(match[2])
         totals.add(total)
         steps = {s.get("name"): s.get("conclusion") for s in job.get("steps", [])}
-        ok = job.get("conclusion") == "success" and steps.get(TEST_STEP) == "success"
+        ok = (job.get("conclusion") == "success" and steps.get(TEST_STEP) == "success"
+              and recorded_tree(gh, job) == tree)
         seen[shard] = seen.get(shard, True) and ok
-    if len(totals) != 1 or not result_ok:
+    if len(totals) != 1 or not result_seen or not result_ok:
         return False
     (total,) = totals
     return total >= 1 and sorted(seen) == list(range(1, total + 1)) and all(seen.values())
@@ -171,7 +197,7 @@ def find_evidence(git: Git, gh: GitHub, cut: str, repo: str = "") -> Verdict:
         return Verdict(False, f"cut {cut} has no tree", cut=cut)
     for run in gh.runs_on_sha(cut):
         if (run.get("head_sha") == cut and run.get("event") in ("push", "workflow_dispatch")
-                and _repo_of(run, "head_repository") == repo and full_green(gh, run)):
+                and _repo_of(run, "head_repository") == repo and full_green(gh, run, cut_tree)):
             return Verdict(True, "evidence (a): full green run on the cut sha", cut, run["html_url"], cut,
                            cut_tree, cut_tree)
     for pull in gh.pulls_of_commit(cut):
@@ -183,9 +209,9 @@ def find_evidence(git: Git, gh: GitHub, cut: str, repo: str = "") -> Verdict:
             continue
         for run in gh.runs_on_sha(head):
             if (run.get("head_sha") == head and run.get("event") == "pull_request"
-                    and _repo_of(run, "head_repository") == repo and full_green(gh, run)):
-                # The run is bound to the merged PR by the PR's own head sha (run head_sha == head above), not
-                # by run.pull_requests, which GitHub returns empty for the runs of merged PRs.
+                    and _repo_of(run, "head_repository") == repo and full_green(gh, run, cut_tree)):
+                # Not bound by run.pull_requests (empty for the runs of merged PRs) nor by the head sha alone (another
+                # PR with another base can share it): full_green requires the run's recorded tree == the cut's tree.
                 return Verdict(True, f"evidence (b): pull request #{pull.get('number')} head has the cut's tree",
                                cut, run["html_url"], head, cut_tree, head_tree)
     return Verdict(False, "no full green python-tests run on the cut sha or on a merged PR head with the cut's tree",
@@ -261,6 +287,10 @@ class GhCli:
 
     def jobs(self, run_id: int) -> list[dict[str, Any]]:
         return self._api(f"actions/runs/{run_id}/jobs?filter=latest&per_page=100")["jobs"]
+
+    def annotations(self, job_id: int) -> list[dict[str, Any]]:
+        # A job's id is its check run's id.
+        return self._api(f"check-runs/{job_id}/annotations?per_page=100")
 
     def pulls_of_commit(self, sha: str) -> list[dict[str, Any]]:
         return self._api(f"commits/{sha}/pulls?per_page=100")

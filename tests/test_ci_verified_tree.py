@@ -87,25 +87,53 @@ def green_jobs(skipped_test_step: bool = False, failed: int | None = None, shard
     return jobs
 
 
+NO_RECORD = object()  # a run whose shard jobs wrote no tested-tree annotation (every run before the record existed)
+
+
+def tree_note(tree: str) -> dict:
+    """The annotation python-tests.yml writes after the checkout (recorded shape: title + message)."""
+    return {"title": "tested-tree", "message": f"tested-tree {tree}", "annotation_level": "notice", "path": ".github"}
+
+
+def tree_of(sha: str) -> str:
+    try:
+        return sh(Path.cwd(), "rev-parse", f"{sha}^{{tree}}")
+    except subprocess.CalledProcessError:
+        return "e" * 40
+
+
 class FakeGitHub:
     def __init__(self) -> None:
         self.runs: dict[str, list[dict]] = {}
         self.jobs_by_run: dict[int, list[dict]] = {}
+        self.notes_by_job: dict[int, list[dict]] = {}
         self.pulls: dict[str, list[dict]] = {}
         self.next_id = 100
 
     def add_run(self, sha: str, jobs: list[dict] | None = None, *, event: str = "workflow_dispatch",
                 conclusion: str = "success", run_sha: str | None = None, repo_name: str = "o/r",
-                pull_requests: list[dict] | None = None) -> int:
+                pull_requests: list[dict] | None = None, tested_tree: Any = None) -> int:
+        """``tested_tree``: the tree the shards recorded (default: the tree of ``sha``), or NO_RECORD."""
         self.next_id += 1
+        run_id = self.next_id
         self.runs.setdefault(sha, []).append({
-            "id": self.next_id, "html_url": f"https://example.invalid/runs/{self.next_id}", "event": event,
+            "id": run_id, "html_url": f"https://example.invalid/runs/{run_id}", "event": event,
             "conclusion": conclusion, "status": "completed", "head_sha": run_sha or sha,
             "head_repository": {"full_name": repo_name},
             # GitHub returns an empty array for the runs of merged pull requests (recorded real shape).
             "pull_requests": pull_requests or []})
-        self.jobs_by_run[self.next_id] = jobs if jobs is not None else green_jobs()
-        return self.next_id
+        jobs = jobs if jobs is not None else green_jobs()
+        recorded = tree_of(sha) if tested_tree is None else tested_tree
+        for job in jobs:
+            self.next_id += 1
+            job.setdefault("id", self.next_id)
+            if recorded is not NO_RECORD and job["name"].startswith("Agent system tests (shard"):
+                self.notes_by_job[job["id"]] = [tree_note(recorded)]
+        self.jobs_by_run[run_id] = jobs
+        return run_id
+
+    def annotations(self, job_id):
+        return self.notes_by_job.get(job_id, [])
 
     def runs_on_sha(self, sha):
         return self.runs.get(sha, [])
@@ -437,9 +465,15 @@ def test_evidence_b_rejects_a_run_that_is_not_a_pull_request_event(repo):
 def test_a_duplicated_result_job_must_be_green_every_time():
     gh = FakeGitHub()
     jobs = green_jobs() + [{"name": "Agent system tests", "conclusion": "failure", "steps": []}]
-    run_id = gh.add_run("a" * 40, jobs)
-    assert not cvt.full_green(gh, gh.runs["a" * 40][0])
-    assert run_id
+    gh.add_run("a" * 40, jobs, tested_tree="b" * 40)
+    assert not cvt.full_green(gh, gh.runs["a" * 40][0], "b" * 40)
+    ok_first = [{"name": "Agent system tests", "conclusion": "success", "steps": []}] + green_jobs()[:-1]
+    ok_first.append({"name": "Agent system tests", "conclusion": "failure", "steps": []})
+    gh.add_run("c" * 40, ok_first, tested_tree="b" * 40)  # the failed copy last: an overwrite would also say False
+    assert not cvt.full_green(gh, gh.runs["c" * 40][0], "b" * 40)
+    gh.add_run("d" * 40, [{"name": "Agent system tests", "conclusion": "failure", "steps": []}] + green_jobs(),
+               tested_tree="b" * 40)  # the failed copy first, the green one last: only an AND rejects it
+    assert not cvt.full_green(gh, gh.runs["d" * 40][0], "b" * 40)
 
 
 def test_evidence_b_rejects_a_fork_pull_request(repo):
@@ -603,7 +637,7 @@ def test_changes_job_exposes_the_verified_outputs_with_read_only_permissions(wor
     assert job["outputs"]["skip_tests"] == (
         "${{ steps.filter.outputs.docs_only == 'true' || steps.verified.outputs.verified_tree == 'true' }}")
     assert job["steps"][-1]["id"] == "filter"  # tests/test_ci_shards.py runs the docs filter as the last step
-    assert job["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "read"}
+    assert job["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "read", "checks": "read"}
     assert workflow["permissions"] == {"contents": "read"}  # only the detector job widens it
 
 
@@ -689,3 +723,116 @@ def test_pyproject_version_is_not_read_at_runtime():
         text = path.read_text(encoding="utf-8")
         assert not re.search(r"""metadata\.version\(\s*["']looper["']""", text), path
         assert not re.search(r"""\[["']project["']\]\s*\[["']version["']\]""", text), path
+
+
+# ---- the recorded tree: a run counts only for the tree it actually tested -------------------
+
+def _b_setup(repo):
+    cut, pr_head = merge_pr(repo, main_moves_first=False)
+    head = release_on(repo, cut)
+    gh = FakeGitHub()
+    gh.pulls[cut] = [pr_entry(cut, pr_head)]
+    return cut, pr_head, head, gh
+
+
+def test_a_pr_run_of_another_pull_request_with_another_base_cannot_be_borrowed(repo):
+    """H also heads a stacked PR (base = a stack branch). Its run has H's sha, event pull_request and is green, but it
+    tested H merged with the stack tip: another tree. Closed or merged, its pull_requests array is empty, so only the
+    recorded tree tells it from the merged PR's own run."""
+    cut, pr_head, head, gh = _b_setup(repo)
+    sh(repo, "checkout", "-q", "-b", "stack-tip", pr_head)
+    stack_tip = commit(repo, "the stack's own code", **{"looper@@stacked.py": "s = 1\n"})
+    stack_merge_tree = sh(repo, "rev-parse", f"{stack_tip}^{{tree}}")
+    assert stack_merge_tree != sh(repo, "rev-parse", f"{cut}^{{tree}}")
+    gh.add_run(pr_head, event="pull_request", pull_requests=[], tested_tree=stack_merge_tree)
+    sh(repo, "checkout", "-q", "release")
+    verdict = decide(repo, gh, head)
+    assert not verdict.verified and "no full green" in verdict.reason
+
+
+def test_the_stacked_borrow_is_refused_even_when_a_good_run_follows_a_bad_one(repo):
+    cut, pr_head, head, gh = _b_setup(repo)
+    gh.add_run(pr_head, event="pull_request", tested_tree="9" * 40)
+    run_id = gh.add_run(pr_head, event="pull_request")  # the merged PR's own run: recorded tree == the cut's
+    verdict = decide(repo, gh, head)
+    assert verdict.verified and verdict.run_url.endswith(f"/{run_id}")
+
+
+def test_a_run_without_the_tree_record_is_not_evidence_for_a_nor_b(repo):
+    cut, pr_head, head, gh = _b_setup(repo)
+    gh.add_run(pr_head, event="pull_request", tested_tree=NO_RECORD)
+    gh.add_run(cut, tested_tree=NO_RECORD)
+    assert not decide(repo, gh, head).verified
+
+
+def test_evidence_a_requires_the_recorded_tree_to_equal_the_cuts_tree(repo):
+    cut, head = main_with_release(repo)
+    gh = FakeGitHub()
+    gh.add_run(cut, tested_tree="9" * 40)
+    assert not decide(repo, gh, head).verified
+    gh.add_run(cut)  # the same cut with a correct record
+    assert decide(repo, gh, head).verified
+
+
+def test_every_shard_must_record_the_tree_not_only_the_first(repo):
+    cut, head = main_with_release(repo)
+    gh = FakeGitHub()
+    run_id = gh.add_run(cut)
+    for job in gh.jobs_by_run[run_id]:
+        if job["name"].endswith("(shard 5/8)"):
+            gh.notes_by_job[job["id"]] = [tree_note("9" * 40)]  # one shard tested something else
+    assert not decide(repo, gh, head).verified
+    run_id = gh.add_run(cut)
+    for job in gh.jobs_by_run[run_id]:
+        if job["name"].endswith("(shard 8/8)"):
+            gh.notes_by_job[job["id"]] = []  # one shard has no record
+    assert not decide(repo, gh, head).verified
+
+
+@pytest.mark.parametrize("notes", [
+    [],
+    [{"title": "other", "message": "tested-tree TREE"}],  # not the record's title
+    [{"title": "tested-tree", "message": "tested-tree not-a-tree"}],
+    [{"title": "tested-tree", "message": "tested-tree TREE and more"}],
+    [{"title": "tested-tree", "message": "TREE"}],
+    [{"title": "tested-tree", "message": "tested-tree TREE"}, {"title": "tested-tree", "message": "tested-tree " + "9" * 40}],
+    [{"title": "tested-tree", "message": "tested-tree TREE"}, {"title": "tested-tree", "message": "garbage"}],
+], ids=["none", "other_title", "not_a_tree", "trailing_text", "no_prefix", "two_different_trees", "one_garbage"])
+def test_a_missing_or_ambiguous_tree_record_is_not_a_record(repo, notes):
+    cut, head = main_with_release(repo)
+    tree = sh(repo, "rev-parse", f"{cut}^{{tree}}")
+    gh = FakeGitHub()
+    run_id = gh.add_run(cut)
+    for job in gh.jobs_by_run[run_id]:
+        if job["name"].startswith("Agent system tests (shard"):
+            gh.notes_by_job[job["id"]] = [{**n, "message": n["message"].replace("TREE", tree)} for n in notes]
+    assert not decide(repo, gh, head).verified
+
+
+def test_the_same_tree_recorded_twice_is_one_record(repo):
+    cut, head = main_with_release(repo)
+    gh = FakeGitHub()
+    run_id = gh.add_run(cut)
+    for job in gh.jobs_by_run[run_id]:
+        gh.notes_by_job[job["id"]] = gh.notes_by_job.get(job["id"], []) * 2
+    assert decide(repo, gh, head).verified
+
+
+def test_the_annotation_is_read_from_the_job_s_check_run(monkeypatch):
+    seen: list[list[str]] = []
+    monkeypatch.setattr(cvt, "_run", lambda args: (seen.append(args), "[]")[1])
+    assert cvt.GhCli("o/r").annotations(4242) == []
+    assert seen[0][:2] == ["gh", "api"] and seen[0][2].startswith("repos/o/r/check-runs/4242/annotations")
+
+
+def test_the_shard_job_records_the_tree_right_after_the_checkout_and_the_detector_may_read_it(workflow):
+    steps = workflow["jobs"]["agent-system"]["steps"]
+    names = [s.get("name") for s in steps]
+    checkout = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/checkout"))
+    record = names.index("Record the tested tree")
+    assert record == checkout + 1 and names.index("Run the tests") > record
+    step = steps[record]
+    assert step["if"] == "needs.changes.outputs.skip_tests != 'true'"
+    # the title and message prefix the verifier matches, and the tree of the checked-out commit
+    assert cvt.TREE_TITLE in step["run"] and "tested-tree $(git rev-parse 'HEAD^{tree}')" in step["run"]
+    assert workflow["jobs"]["changes"]["permissions"]["checks"] == "read"
