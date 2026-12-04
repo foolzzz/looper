@@ -119,8 +119,9 @@ jobs:
     services:
       postgres:
         # The pool's pods pull every image anew, and anonymous Docker Hub pulls are rate limited per address (429
-        # before any test ran). The pool pulls the same official image through Google's Docker Hub mirror.
-        image: ${{ matrix.runner == 'phy-looper' && 'mirror.gcr.io/library/postgres:16' || 'postgres:16' }}
+        # before any test ran). The pool pulls the same official image through Google's Docker Hub mirror; the
+        # repository variable POOL_POSTGRES_IMAGE overrides it (set it to postgres:16 to go back to Docker Hub).
+        image: ${{ matrix.runner == 'phy-looper' && (vars.POOL_POSTGRES_IMAGE || 'mirror.gcr.io/library/postgres:16') || 'postgres:16' }}
         env:
           POSTGRES_PASSWORD: postgres
         ports:

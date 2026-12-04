@@ -406,8 +406,10 @@ def test_pool_shards_get_the_tool_cache_path_their_python_needs() -> None:
 
 def test_only_pool_shards_pull_the_database_image_through_the_docker_hub_mirror() -> None:
     image = _workflow()["jobs"]["agent-system"]["services"]["postgres"]["image"]
-    # Pool pods pull every image anew; anonymous Docker Hub pulls hit its per-address limit. Hosted shards keep postgres:16.
-    assert image == "${{ matrix.runner == 'phy-looper' && 'mirror.gcr.io/library/postgres:16' || 'postgres:16' }}"
+    # Pool pods pull every image anew; anonymous Docker Hub pulls hit its per-address limit. Hosted shards keep postgres:16;
+    # the repository variable POOL_POSTGRES_IMAGE overrides the pool's image (postgres:16 goes back to Docker Hub).
+    pool = "(vars.POOL_POSTGRES_IMAGE || 'mirror.gcr.io/library/postgres:16')"
+    assert image == f"${{{{ matrix.runner == 'phy-looper' && {pool} || 'postgres:16' }}}}"
 
 
 def test_only_pool_shards_put_the_database_on_tmpfs_with_its_settings_in_an_init_script() -> None:
