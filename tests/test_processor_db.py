@@ -265,7 +265,8 @@ def test_a_processor_run_cancelled_during_its_directory_mkdir_leaves_no_director
         asyncio.get_running_loop().call_later(0.2, proceed.set)  # the directory appears after the cancel
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 10)
-        assert not processor_dir.exists() or not any(processor_dir.iterdir())
+        await asyncio.sleep(0.6)  # past the release: a directory made by the thread after the cancel would exist now
+        assert proceed.is_set() and (not processor_dir.exists() or not any(processor_dir.iterdir()))
 
     run_db(test, monkeypatch, setup=seed_role_configs)
 
