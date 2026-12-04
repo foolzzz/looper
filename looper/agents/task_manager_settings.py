@@ -14,6 +14,7 @@ from uuid import uuid4
 from ..db import agent_setting_layers as db_layers, chat, profile_registry as db_registry, role_configs as db_role_configs, tasks
 from ..db.connection import get_pool
 from .agent_settings import AgentSettings, AgentType, Layer, index_layers, load_agent_settings, resolve
+from . import task_manager_runtime
 from .ops import ErrorCode, OpError
 from .profile_registry import AgentProfile, RegistryError, builtin_profile, check_selection
 
@@ -61,10 +62,17 @@ async def load_task_manager_settings(task: Mapping[str, Any]) -> AgentSettings:
 
 
 def _check_runtime(profile: Any) -> None:
-    if profile.runtime.type != "claude-code":
+    found = task_manager_runtime.problem(profile.runtime.type)
+    if found is task_manager_runtime.Problem.UNSUPPORTED:
         raise OpError(ErrorCode.TASK_MANAGER_RUNTIME_UNSUPPORTED,
                       f"Profile {profile.name}: the task Manager runs only on Claude Code for now.",
                       details={"requested_runtime": profile.runtime.type, "supported": "claude_code"})
+    if found is task_manager_runtime.Problem.SANDBOX_REQUIRED:
+        raise OpError(ErrorCode.TASK_MANAGER_RUNTIME_UNSUPPORTED,
+                      task_manager_runtime.sandbox_required_text(profile.name),
+                      details={"requested_runtime": profile.runtime.type,
+                               "reason": task_manager_runtime.SANDBOX_REQUIRED_REASON,
+                               "setting": task_manager_runtime.SETTING})
 
 
 async def validate_task_manager_profile(profile_id: str | None) -> None:

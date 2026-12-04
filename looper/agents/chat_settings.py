@@ -81,6 +81,11 @@ SHELL_SANDBOX_KEY = "manager.shell_sandbox.enabled"
 SHELL_SANDBOX_DOMAINS_KEY = "manager.shell_sandbox.allowed_domains"
 DEFAULT_SHELL_SANDBOX_DOMAINS: tuple[str, ...] = ("*",)
 DEFAULT_DELIVERY_GUARD_ENABLED = False
+# Whether a runtime must give the task Manager's direct session an OS shell sandbox. Absent means not_required;
+# nothing migrates a value in. It never changes Claude Code's launch: that stays sandboxed under both values.
+TASK_MANAGER_DIRECT_SANDBOX_KEY = "task_manager.direct_sandbox"
+DIRECT_SANDBOX_VALUES = ("required", "not_required")
+DEFAULT_TASK_MANAGER_DIRECT_SANDBOX = "not_required"
 MID_TURN_INPUT_KEY = "manager.mid_turn_input.enabled"
 DEFAULT_MID_TURN_INPUT_ENABLED = False
 MID_TURN_ON_DEMAND_KEY = "manager.mid_turn_input.on_demand"
@@ -144,6 +149,7 @@ _outbound_enabled = DEFAULT_OUTBOUND_ENABLED
 _outbound_limits = dict(OUTBOUND_DEFAULTS)
 _delivery_guard_enabled = DEFAULT_DELIVERY_GUARD_ENABLED
 _shell_sandbox_enabled = False
+_task_manager_direct_sandbox = DEFAULT_TASK_MANAGER_DIRECT_SANDBOX
 _shell_sandbox_domains = DEFAULT_SHELL_SANDBOX_DOMAINS
 _mid_turn_input_enabled = DEFAULT_MID_TURN_INPUT_ENABLED
 _mid_turn_on_demand = DEFAULT_MID_TURN_ON_DEMAND
@@ -305,6 +311,42 @@ async def update_delivery_guard(value: bool | None) -> dict[str, bool]:
     await db_settings.put_settings({DELIVERY_GUARD_KEY: None if value is None else ("true" if value else "false")})
     set_delivery_guard_enabled(DEFAULT_DELIVERY_GUARD_ENABLED if value is None else value)
     return delivery_guard_view()
+
+
+def task_manager_direct_sandbox() -> str:
+    """``required`` or ``not_required``: whether the task Manager's runtime must provide a shell sandbox."""
+    return _task_manager_direct_sandbox
+
+
+def set_task_manager_direct_sandbox(value: str) -> None:
+    global _task_manager_direct_sandbox
+    if value not in DIRECT_SANDBOX_VALUES:
+        raise ValueError("task_manager_direct_sandbox must be required or not_required")
+    _task_manager_direct_sandbox = value
+
+
+def task_manager_direct_sandbox_view() -> dict[str, str]:
+    value = _task_manager_direct_sandbox
+    return {"value": value, "source": "default" if _task_manager_direct_sandbox_stored is None else "stored",
+            "default": DEFAULT_TASK_MANAGER_DIRECT_SANDBOX}
+
+
+_task_manager_direct_sandbox_stored: str | None = None
+
+
+async def update_task_manager_direct_sandbox(value: str | None) -> dict[str, str]:
+    """Persist the operator-only requirement; None removes the stored value (the default applies again).
+
+    The answer carries ``previous`` so the operator action trail records old and new.
+    """
+    global _task_manager_direct_sandbox_stored
+    if value is not None and value not in DIRECT_SANDBOX_VALUES:
+        raise ValueError("value must be required, not_required or null")
+    previous = task_manager_direct_sandbox()
+    await db_settings.put_settings({TASK_MANAGER_DIRECT_SANDBOX_KEY: value})
+    _task_manager_direct_sandbox_stored = value
+    set_task_manager_direct_sandbox(DEFAULT_TASK_MANAGER_DIRECT_SANDBOX if value is None else value)
+    return {**task_manager_direct_sandbox_view(), "previous": previous}
 
 
 def mid_turn_input_enabled() -> bool:
@@ -473,6 +515,19 @@ async def update_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
     return morning_brief_view()
 
 
+def _load_task_manager_direct_sandbox(raw: Any) -> None:
+    global _task_manager_direct_sandbox_stored
+    _task_manager_direct_sandbox_stored = raw if isinstance(raw, str) else None
+    if raw is None:
+        set_task_manager_direct_sandbox(DEFAULT_TASK_MANAGER_DIRECT_SANDBOX)
+    elif raw in DIRECT_SANDBOX_VALUES:
+        set_task_manager_direct_sandbox(raw)
+    else:
+        # A stored value this code does not know is not read as "not required".
+        logger.warning("Ignoring invalid %s; the sandbox stays required", TASK_MANAGER_DIRECT_SANDBOX_KEY)
+        set_task_manager_direct_sandbox("required")
+
+
 async def load() -> bool:
     """Read the stored settings. Called at startup and again when settings are saved or a configuration import is
     applied. A missing value is the default. A failed re-read turns the in-memory browser switches off while the
@@ -495,11 +550,14 @@ async def load() -> bool:
             browser_settings.RETENTION_DAYS_KEY,
             *("channels.outbound." + key for key in OUTBOUND_DEFAULTS),
             MORNING_BRIEF_ENABLED_KEY, MORNING_BRIEF_TIME_KEY, MORNING_BRIEF_CUTOFF_KEY,
-            SHELL_SANDBOX_KEY, SHELL_SANDBOX_DOMAINS_KEY,
+            SHELL_SANDBOX_KEY, SHELL_SANDBOX_DOMAINS_KEY, TASK_MANAGER_DIRECT_SANDBOX_KEY,
         ])
     except Exception as exc:
         browser_settings.note_unreadable(exc)
+        # No value is known: do not relax the sandbox requirement on a failed read.
+        set_task_manager_direct_sandbox("required")
         raise
+    _load_task_manager_direct_sandbox(stored.get(TASK_MANAGER_DIRECT_SANDBOX_KEY))
     session_routing.apply_stored(stored)
     await operator_profile.backfill_held(stored)
     _turn_context_enabled = stored.get(TURN_CONTEXT_KEY) == "true"
