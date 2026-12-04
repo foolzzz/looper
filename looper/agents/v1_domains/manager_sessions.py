@@ -71,7 +71,7 @@ OPERATIONS = (
               _object({"name": _NAME, "profile_id": _NULL_STR}, ["name"], closed=True), _SESSION, **_OPERATOR_OP),
     Operation("manager_sessions.rename", "POST", "/api/v1/manager_sessions/rename",
               "Rename an operator session of the default Manager.",
-              "Rename an operator session of the default Manager, active or archived. The result carries the "
+              "Rename an operator session of the default Manager. Works in either state; the result carries the "
               "previous name.",
               _object({"session_id": _SESSION_ID, "name": _NAME}, closed=True), _RENAMED, **_OPERATOR_OP),
     Operation("manager_sessions.archive", "POST", "/api/v1/manager_sessions/archive",
