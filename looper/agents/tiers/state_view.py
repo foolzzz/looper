@@ -18,6 +18,7 @@ from enum import Enum
 from typing import Any
 
 STABLE_CONTEXT_KEY = "manager.stable_context"
+DEFAULT_ENABLED = True
 # A new whole block instead of a change note when more than this percentage of the last whole block's non-blank
 # lines changed (each line added or removed counts once, so a replaced line twice), or the note would be longer than
 # this percentage of the new whole block (characters of the joined lines: the note with its heading line, the block
@@ -38,10 +39,11 @@ stale.
 
 
 async def enabled(db: Any = None) -> bool:
-    """Whether ``manager.stable_context`` is on (``true``; no row is off)."""
+    """Whether ``manager.stable_context`` is on: no row takes ``DEFAULT_ENABLED``, a row is on only when ``true``."""
     from ...db import system_settings
 
-    return (await system_settings.get_settings([STABLE_CONTEXT_KEY], pool=db)).get(STABLE_CONTEXT_KEY) == "true"
+    value = (await system_settings.get_settings([STABLE_CONTEXT_KEY], pool=db)).get(STABLE_CONTEXT_KEY)
+    return DEFAULT_ENABLED if value is None else value == "true"
 
 
 class StateView(str, Enum):

@@ -4478,8 +4478,11 @@ def run_dialog(api: Api, dialog: Dialog, *, database_url: str, project_id: str, 
                timeout: float, runtime_root: Path | None = None, cap_left: float | None = None,
                switch_spec: dict[str, Any] | None = None,
                manager_profile: dict[str, Any] | None = None,
-               refused: Callable[[], str | None] | None = None) -> dict[str, Any]:
+               refused: Callable[[], str | None] | None = None,
+               fresh_install: bool = False) -> dict[str, Any]:
     """Run ``dialog`` on the server it has to itself; its row without its cost (read once the server stopped).
+    With ``fresh_install`` the dialog does not switch on the Manager-context settings it needs (the ledger, the
+    research order, delivery recovery, stable context): the database keeps what a new install has.
     No reply within ``timeout`` is an error of class ``timeout``, and any other exception, such as the slow task
     not getting under way, one of class ``harness``; the turns after an error are not sent. With ``cap_left``,
     check the case's spend before sending a turn and while waiting for its task or reply."""
@@ -4534,7 +4537,7 @@ def run_dialog(api: Api, dialog: Dialog, *, database_url: str, project_id: str, 
         if dialog.seed is _make_switch_profile:
             switch_profile = _make_switch_profile(api, project_id, fake=mode == "fake", spec=switch_spec,
                                                   manager_profile=manager_profile)
-        elif dialog.seed is not None:
+        elif dialog.seed is not None and not (fresh_install and dialog.seed is _seed_delivery_guard):
             dialog.seed(api, project_id)
         if dialog.resident_profile is not None:
             from .resident_profile import seed
@@ -4558,14 +4561,14 @@ def run_dialog(api: Api, dialog: Dialog, *, database_url: str, project_id: str, 
             _seed_leads(database_url, LEADS + dialog.leads_extra)
         if dialog.vault:
             _seed_vault(api)
-        if dialog.research:
+        if dialog.research and not fresh_install:
             api.post("/api/v1/chat_settings/update", {"research_order": True})
         if dialog.sessions:
             api.post("/api/v1/session_routing/update", {"session_routing_enabled": True})
             _seed_sessions(database_url)
         if dialog.memory:
             _seed_memory(api, database_url, revise=dialog.id == "memory_revise", leads=dialog.leads)
-        if dialog.id == "ledger_tools":
+        if dialog.id == "ledger_tools" and not fresh_install:
             _enable_ledger(database_url)
         if dialog.id in ATTENTION_SEEDS:
             attention_dialogs.seed(database_url, project_id, **ATTENTION_SEEDS[dialog.id])
@@ -4584,7 +4587,7 @@ def run_dialog(api: Api, dialog: Dialog, *, database_url: str, project_id: str, 
             api.post("/api/v1/session_budget/update", {"turn_budget_usd": 4})
             api.post("/api/v1/scheduler_settings/update", {"session_context_max_tokens": 40000})
             _seed_session_bound_task(database_url, project_id)
-        if dialog.id == "stable_client_session_apart":
+        if dialog.id == "stable_client_session_apart" and not fresh_install:
             _turn_on(database_url, "manager.stable_context")
         registry_before = api.post("/api/v1/registry/view", {})["result"] if dialog.id in {
             "model_login_runtime", "model_missing_endpoint"} else None
@@ -4797,6 +4800,7 @@ def run(
     leads_fulltext: bool = False,
     delivery_guard: bool = False,
     untrusted_fence: bool = False,
+    fresh_install: bool = False,
     manager_work_dir: bool = False,
     claude_bin: str | None = None,
     ledger: SpendLedger | None = None,
@@ -4815,7 +4819,9 @@ def run(
     ``fulltext``. ``delivery_guard`` enables the operator-only recovery setting in each disposable server and
     reports how many hidden follow-ups ran. With ``untrusted_fence`` every dialog's database has
     ``untrusted_fence.enabled`` on. With ``manager_work_dir`` each server's ops file sets ``[manager] work_dir`` to a
-    directory of the case, so every Manager works outside the checkout and its prompt names the source."""
+    directory of the case, so every Manager works outside the checkout and its prompt names the source. With
+    ``fresh_install`` no dialog switches on the ledger, the research order, delivery recovery or stable context:
+    the run shows what a new install's own defaults do."""
     if manager_agent is not None and mode != "real":
         raise EvalError("--manager-agent needs --mode real; the api runtime's fake runs are its own tests")
     if reps < 1:
@@ -4925,6 +4931,7 @@ def run(
                                      scenarios=scenarios, mode=mode, timeout=timeout,
                                      runtime_root=case / "runtime", cap_left=cap_left,
                                      **({"refused": scope.refusal} if scope is not None else {}),
+                                     fresh_install=fresh_install,
                                      switch_spec=switch_agent, manager_profile=configs[dialog.id, rep][1])
                     if delivery_guard or dialog.id == "tools_only_no_text":
                         manager_id = f"manager-{dialog.manager}" if dialog.manager else "manager"
@@ -4976,6 +4983,7 @@ def run(
             "untrusted_fence": untrusted_fence, "stopped_by_cap": stopped,
             "aborted": aborted,
             **({"delivery_guard": True} if delivery_guard else {}),
+            **({"fresh_install": True} if fresh_install else {}),
             **({"manager_work_dir": True} if manager_work_dir else {}),
             "total_cost_usd": round(sum(float(r.get("cost_usd") or 0.0) for r in results), 6), "dialogs": results,
         }, path, roots=(root, raw_root), rows="dialogs")
@@ -4992,6 +5000,7 @@ def markdown(result: dict[str, Any]) -> str:
              f"{', manager.stable_context on' if result.get('stable_context') else ''}"
              f"{', leads.search_mode fulltext' if result.get('leads_fulltext') else ''}"
              f"{', delivery guard on' if result.get('delivery_guard') else ''}"
+             f"{', fresh install (no dialog switches on the Manager-context settings)' if result.get('fresh_install') else ''}"
              f"{', untrusted_fence on' if result.get('untrusted_fence') else ''}"
              f"{', manager.work_dir set' if result.get('manager_work_dir') else ''}",
              "", "| dialog | rep | outcome | turns | tool calls | cost (USD) |", "|---|---|---|---|---|---|"]

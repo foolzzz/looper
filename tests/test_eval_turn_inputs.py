@@ -136,7 +136,9 @@ def test_stable_dialog_records_the_client_session_apart(tmp_path: Path, monkeypa
     assert "Atlas" in turns[1]["state_block"] and "Eval Operator" not in turns[1]["state_block"]
     assert turns[2]["state_block"].startswith("Looper state: unchanged since rev ")
     assert turns[3]["state_block"].startswith("Looper state: unchanged since rev ")
-    assert all(turn["turn_context"] is None for turn in turns)
+    # No turn-context row in the harness database: the shipped default (on) puts the block into the operator's
+    # turns, not into the client's own session.
+    assert [t["turn_context"] is not None for t in turns] == [True, False, True, True]
     assert row["inputs_captured"] is True
     written = path.read_text(encoding="utf-8")
     assert json.loads(written) == result
