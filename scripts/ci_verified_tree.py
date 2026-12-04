@@ -13,6 +13,12 @@ Evidence that the cut's code tree is verified (either one):
   (a) a completed, successful, full python-tests run on the cut sha itself (push or dispatch);
   (b) such a run on the head commit H of a pull request merged into the cut, where
       ``git rev-parse <cut>^{tree}`` == ``git rev-parse <H>^{tree}`` (tree objects, never names).
+      A pull_request run tests H merged with the base branch tip of that moment, so (b) holds only when the
+      two are the same tree by construction: the PR is merged into the default branch (merged_at set, its merge
+      commit is the cut, its head is from this repository), the cut is a two-parent merge ``cut^2 == H``, and
+      ``cut^1`` is an ancestor of H (H already contained main when it merged); the run is from this repository
+      too. An open PR whose head is the cut itself, a fork PR or a PR into another base is never evidence.
+  Both kinds of run must come from this repository (``head_repository``).
 "A full run" means: every ``Agent system tests (shard i/8)`` job succeeded AND its ``Run the tests``
 step succeeded (a docs-only or verified-tree run succeeds with that step skipped: not evidence).
 """
@@ -45,6 +51,8 @@ class Git(Protocol):
     def changed_files(self, base: str, head: str) -> list[str]: ...
     def diff_lines(self, base: str, head: str, path: str) -> list[str]: ...
     def tree(self, sha: str) -> str | None: ...
+    def parents(self, sha: str) -> list[str]: ...
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool: ...
     def show(self, sha: str, path: str) -> str: ...
 
 
@@ -120,30 +128,55 @@ def full_green(gh: GitHub, run: dict[str, Any]) -> bool:
     return sorted(seen) == list(range(1, SHARDS + 1)) and all(seen.values())
 
 
-def find_evidence(git: Git, gh: GitHub, cut: str) -> Verdict:
+def _repo_of(run_or_side: dict[str, Any], key: str) -> str | None:
+    return ((run_or_side.get(key) or {}).get("full_name"))
+
+
+def merged_pull_evidence(git: Git, pull: dict[str, Any], cut: str, repo: str) -> str | None:
+    """The PR head sha when ``pull`` is a pull request merged into the default branch as the two-parent merge
+    ``cut`` whose second parent is the PR head and whose first parent the head already contained; else None."""
+    base = pull.get("base") or {}
+    head = pull.get("head") or {}
+    sha = head.get("sha")
+    if not sha or not pull.get("merged_at") or pull.get("merge_commit_sha") != cut:
+        return None
+    if base.get("ref") != (base.get("repo") or {}).get("default_branch") or _repo_of(base, "repo") != repo:
+        return None
+    if _repo_of(head, "repo") != repo:  # a fork's PR head is not this repository's code
+        return None
+    parents = git.parents(cut)
+    if len(parents) != 2 or parents[1] != sha or not git.is_ancestor(parents[0], sha):
+        return None
+    return sha
+
+
+def find_evidence(git: Git, gh: GitHub, cut: str, repo: str = "") -> Verdict:
     cut_tree = git.tree(cut)
     if cut_tree is None:
         return Verdict(False, f"cut {cut} has no tree", cut=cut)
     for run in gh.runs_on_sha(cut):
-        if run.get("head_sha") == cut and run.get("event") in ("push", "workflow_dispatch") and full_green(gh, run):
+        if (run.get("head_sha") == cut and run.get("event") in ("push", "workflow_dispatch")
+                and _repo_of(run, "head_repository") == repo and full_green(gh, run)):
             return Verdict(True, "evidence (a): full green run on the cut sha", cut, run["html_url"], cut,
                            cut_tree, cut_tree)
     for pull in gh.pulls_of_commit(cut):
-        head = (pull.get("head") or {}).get("sha")
-        if not head:
+        head = merged_pull_evidence(git, pull, cut, repo)
+        if head is None:
             continue
         head_tree = git.tree(head)
         if head_tree != cut_tree:  # compares tree objects; a different tree is a different code state
             continue
         for run in gh.runs_on_sha(head):
-            if run.get("head_sha") == head and run.get("event") == "pull_request" and full_green(gh, run):
+            if (run.get("head_sha") == head and run.get("event") == "pull_request"
+                    and _repo_of(run, "head_repository") == repo and full_green(gh, run)):
                 return Verdict(True, f"evidence (b): pull request #{pull.get('number')} head has the cut's tree",
                                cut, run["html_url"], head, cut_tree, head_tree)
     return Verdict(False, "no full green python-tests run on the cut sha or on a merged PR head with the cut's tree",
                    cut=cut, cut_tree=cut_tree)
 
 
-def decide(git: Git, gh: GitHub, *, event: str, head_ref: str, head_sha: str, main_ref: str = "origin/main") -> Verdict:
+def decide(git: Git, gh: GitHub, *, event: str, head_ref: str, head_sha: str, main_ref: str = "origin/main",
+           repo: str = "") -> Verdict:
     if event != "pull_request" or not head_ref.startswith("codex/release-"):
         return Verdict(False, "not a codex/release-* pull request")
     cut = git.merge_base(main_ref, head_sha)
@@ -156,7 +189,7 @@ def decide(git: Git, gh: GitHub, *, event: str, head_ref: str, head_sha: str, ma
     problem = version_only(git, cut, head_sha, changed)
     if problem:
         return Verdict(False, problem, cut=cut)
-    return find_evidence(git, gh, cut)
+    return find_evidence(git, gh, cut, repo)
 
 
 # ---- real implementations -------------------------------------------------------------------
@@ -187,6 +220,13 @@ class LocalGit:
                 return _run(["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{tree}}"]).strip() or None
             except subprocess.CalledProcessError:
                 return None
+
+    def parents(self, sha: str) -> list[str]:
+        return _run(["git", "rev-list", "--parents", "-n", "1", sha]).split()[1:]
+
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        return subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, descendant],
+                              capture_output=True, timeout=120).returncode == 0
 
     def show(self, sha: str, path: str) -> str:
         return _run(["git", "show", f"{sha}:{path}"])
@@ -229,7 +269,8 @@ def detect_main(environ: dict[str, str] | None = None, git: Git | None = None, g
     try:
         verdict = decide(git or LocalGit(), gh or GhCli(env["GITHUB_REPOSITORY"]),
                          event=env.get("GITHUB_EVENT_NAME", ""), head_ref=env.get("HEAD_REF", ""),
-                         head_sha=env.get("HEAD_SHA", ""), main_ref=f"origin/{env.get('BASE_REF') or 'main'}")
+                         head_sha=env.get("HEAD_SHA", ""), main_ref=f"origin/{env.get('BASE_REF') or 'main'}",
+                         repo=env["GITHUB_REPOSITORY"])
     except Exception as exc:  # fail closed: any doubt keeps the full test run
         verdict = Verdict(False, f"detection failed ({type(exc).__name__}); running the full tests")
     _emit(env.get("GITHUB_OUTPUT"), verdict)

@@ -29,13 +29,18 @@ so every release carries one, built from its tag. Users upgrade by running
      ```
    - **CI on the release pull request.** The branch is named
      `codex/release-vX.Y.Z` and is created from a `main` commit that already
-     has a green full `python-tests` run (the canary, or the pull request that
-     became that commit). When the pull request's diff against that cut
-     (`git merge-base origin/main HEAD`) is only `CHANGELOG.md`,
+     has a green full `python-tests` run (the canary or a manual dispatch on that
+     commit; or, for a commit that is the two-parent merge of a pull request
+     whose head already contained `main`, that pull request's own run). When
+     the pull request's diff against that cut (the merge base with its base
+     branch) is only `CHANGELOG.md`,
      `docs/releases/**`, and the version line of `pyproject.toml` and
      `looper/__init__.py`, the eight test shards skip their test steps and the
      job summary names the cut and the run it reuses
-     (`scripts/ci_verified_tree.py`). The release-notes check, the version
+     (`scripts/ci_verified_tree.py`). The shards, the pool watchdog and the
+     shard partition tests are not scheduled in that case, and the required
+     check demands that they were skipped. Runs from other repositories never
+     count. The release-notes check, the version
      consistency check (pyproject, `looper.__version__`, the notes file name
      and the branch name agree), the wheel smoke, the PostgreSQL 18 bridge
      upgrade tests and the provenance tests still run. Any other changed

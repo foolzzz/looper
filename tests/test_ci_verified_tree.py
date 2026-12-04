@@ -87,11 +87,12 @@ class FakeGitHub:
         self.next_id = 100
 
     def add_run(self, sha: str, jobs: list[dict] | None = None, *, event: str = "workflow_dispatch",
-                conclusion: str = "success", run_sha: str | None = None) -> int:
+                conclusion: str = "success", run_sha: str | None = None, repo_name: str = "o/r") -> int:
         self.next_id += 1
         self.runs.setdefault(sha, []).append({
             "id": self.next_id, "html_url": f"https://example.invalid/runs/{self.next_id}", "event": event,
-            "conclusion": conclusion, "status": "completed", "head_sha": run_sha or sha})
+            "conclusion": conclusion, "status": "completed", "head_sha": run_sha or sha,
+            "head_repository": {"full_name": repo_name}})
         self.jobs_by_run[self.next_id] = jobs if jobs is not None else green_jobs()
         return self.next_id
 
@@ -106,7 +107,7 @@ class FakeGitHub:
 
 
 def decide(repo: Path, gh: FakeGitHub, head: str, *, ref: str = "codex/release-v1.0.1", event: str = "pull_request"):
-    return cvt.decide(cvt.LocalGit(), gh, event=event, head_ref=ref, head_sha=head)
+    return cvt.decide(cvt.LocalGit(), gh, event=event, head_ref=ref, head_sha=head, repo="o/r")
 
 
 def main_with_release(repo: Path, **extra: str) -> tuple[str, str]:
@@ -256,6 +257,15 @@ def merge_pr(repo: Path, *, main_moves_first: bool) -> tuple[str, str]:
     return sh(repo, "rev-parse", "HEAD"), pr_head
 
 
+def pr_entry(cut: str, pr_head: str, **override: Any) -> dict:
+    """The "pull requests of a commit" answer for a PR merged into main as ``cut`` (all fields the guard reads)."""
+    entry = {"number": 7, "merged_at": "2026-12-01T00:00:00Z", "merge_commit_sha": cut,
+             "head": {"sha": pr_head, "repo": {"full_name": "o/r"}},
+             "base": {"ref": "main", "repo": {"full_name": "o/r", "default_branch": "main"}}}
+    entry.update(override)
+    return entry
+
+
 def release_on(repo: Path, cut: str) -> str:
     set_origin_main(repo, cut)
     sh(repo, "checkout", "-q", "-b", "release")
@@ -267,7 +277,7 @@ def test_pr_head_with_the_cuts_tree_and_green_run_is_verified(repo):
     assert sh(repo, "rev-parse", f"{cut}^{{tree}}") == sh(repo, "rev-parse", f"{pr_head}^{{tree}}")
     head = release_on(repo, cut)
     gh = FakeGitHub()
-    gh.pulls[cut] = [{"number": 7, "head": {"sha": pr_head}}]
+    gh.pulls[cut] = [pr_entry(cut, pr_head)]
     run_id = gh.add_run(pr_head, event="pull_request")
     verdict = decide(repo, gh, head)
     assert verdict.verified and verdict.run_sha == pr_head and verdict.run_url.endswith(f"/{run_id}")
@@ -279,7 +289,7 @@ def test_pr_head_whose_tree_differs_by_one_file_is_not_verified(repo):
     assert sh(repo, "rev-parse", f"{cut}^{{tree}}") != sh(repo, "rev-parse", f"{pr_head}^{{tree}}")
     head = release_on(repo, cut)
     gh = FakeGitHub()
-    gh.pulls[cut] = [{"number": 7, "head": {"sha": pr_head}}]
+    gh.pulls[cut] = [pr_entry(cut, pr_head)]
     gh.add_run(pr_head, event="pull_request")
     assert not decide(repo, gh, head).verified
 
@@ -300,7 +310,7 @@ def test_pr_run_that_was_docs_only_is_not_evidence(repo):
     cut, pr_head = merge_pr(repo, main_moves_first=False)
     head = release_on(repo, cut)
     gh = FakeGitHub()
-    gh.pulls[cut] = [{"number": 7, "head": {"sha": pr_head}}]
+    gh.pulls[cut] = [pr_entry(cut, pr_head)]
     gh.add_run(pr_head, green_jobs(skipped_test_step=True), event="pull_request")
     assert not decide(repo, gh, head).verified
 
@@ -309,7 +319,7 @@ def test_pr_run_on_another_commit_is_not_evidence(repo):
     cut, pr_head = merge_pr(repo, main_moves_first=False)
     head = release_on(repo, cut)
     gh = FakeGitHub()
-    gh.pulls[cut] = [{"number": 7, "head": {"sha": pr_head}}]
+    gh.pulls[cut] = [pr_entry(cut, pr_head)]
     gh.add_run(pr_head, event="pull_request", run_sha="1" * 40)
     assert not decide(repo, gh, head).verified
 
@@ -318,9 +328,91 @@ def test_pr_head_missing_locally_cannot_be_compared_and_is_not_verified(repo):
     cut, _ = merge_pr(repo, main_moves_first=False)
     head = release_on(repo, cut)
     gh = FakeGitHub()
-    gh.pulls[cut] = [{"number": 7, "head": {"sha": "2" * 40}}]
+    gh.pulls[cut] = [pr_entry(cut, "2" * 40)]
     gh.add_run("2" * 40, event="pull_request")
     assert not decide(repo, gh, head).verified
+
+
+def _evidence_b(repo, **override):
+    cut, pr_head = merge_pr(repo, main_moves_first=False)
+    head = release_on(repo, cut)
+    gh = FakeGitHub()
+    gh.pulls[cut] = [pr_entry(cut, pr_head, **override)]
+    gh.add_run(pr_head, event="pull_request")
+    return decide(repo, gh, head)
+
+
+@pytest.mark.parametrize("override", [
+    {"merged_at": None},  # an open PR whose head is the cut: its run tested the cut merged with newer main commits
+    {"merge_commit_sha": "3" * 40},
+    {"base": {"ref": "stack", "repo": {"full_name": "o/r", "default_branch": "main"}}},  # PR into another base
+    {"base": {"ref": "main", "repo": {"full_name": "other/r", "default_branch": "main"}}},
+    {"head": {"sha": None, "repo": {"full_name": "o/r"}}},
+])
+def test_evidence_b_rejects_a_pull_request_that_is_not_merged_into_the_default_branch_as_the_cut(repo, override):
+    assert not _evidence_b(repo, **override).verified
+
+
+def test_evidence_b_rejects_a_fork_pull_request(repo):
+    cut, pr_head = merge_pr(repo, main_moves_first=False)
+    gh = FakeGitHub()
+    gh.pulls[cut] = [pr_entry(cut, pr_head, head={"sha": pr_head, "repo": {"full_name": "fork/r"}})]
+    gh.add_run(pr_head, event="pull_request")
+    assert not decide(repo, gh, release_on(repo, cut)).verified
+
+
+def test_evidence_b_rejects_a_run_from_another_repository(repo):
+    cut, pr_head = merge_pr(repo, main_moves_first=False)
+    gh = FakeGitHub()
+    gh.pulls[cut] = [pr_entry(cut, pr_head)]
+    gh.add_run(pr_head, event="pull_request", repo_name="fork/r")
+    assert not decide(repo, gh, release_on(repo, cut)).verified
+
+
+def test_evidence_a_rejects_a_run_from_another_repository(repo):
+    cut, head = main_with_release(repo)
+    gh = FakeGitHub()
+    gh.add_run(cut, repo_name="fork/r")
+    assert not decide(repo, gh, head).verified
+
+
+def test_evidence_b_rejects_a_cut_that_is_not_a_merge_of_the_pr_head(repo):
+    # Squash-like cut: one parent. The tree equals the PR head's tree, but the run is not tied to the cut by history.
+    sh(repo, "checkout", "-q", "-b", "pr")
+    pr_head = commit(repo, "feature", **{"looper@@feature": "f = 1\n"})
+    sh(repo, "checkout", "-q", "main")
+    cut = commit(repo, "squashed", **{"looper@@feature": "f = 1\n"})
+    assert sh(repo, "rev-parse", f"{cut}^{{tree}}") == sh(repo, "rev-parse", f"{pr_head}^{{tree}}")
+    gh = FakeGitHub()
+    gh.pulls[cut] = [pr_entry(cut, pr_head)]
+    gh.add_run(pr_head, event="pull_request")
+    assert not decide(repo, gh, release_on(repo, cut)).verified
+
+
+def test_evidence_b_rejects_a_merge_whose_second_parent_is_not_the_pr_head(repo):
+    cut, pr_head = merge_pr(repo, main_moves_first=False)
+    other = sh(repo, "rev-parse", f"{cut}^1")
+    gh = FakeGitHub()
+    gh.pulls[cut] = [pr_entry(cut, other)]  # the API names a head that is not cut^2
+    gh.add_run(other, event="pull_request")
+    assert not decide(repo, gh, release_on(repo, cut)).verified
+
+
+def test_evidence_b_rejects_a_pr_head_that_did_not_contain_main_when_it_merged(repo):
+    # The PR carries the same file main gained meanwhile, without main's commit: the merge is clean and the trees are
+    # equal, but the run's merge ref was built from main's tip of that moment, not from the PR head alone.
+    sh(repo, "checkout", "-q", "-b", "pr")
+    pr_head = commit(repo, "feature", **{"looper@@feature": "f = 1\n", "looper@@other": "o = 1\n"})
+    sh(repo, "checkout", "-q", "main")
+    commit(repo, "other work", **{"looper@@other": "o = 1\n"})
+    sh(repo, "merge", "-q", "--no-ff", "-m", "Merge pull request #7", "pr")
+    cut = sh(repo, "rev-parse", "HEAD")
+    assert sh(repo, "rev-parse", f"{cut}^{{tree}}") == sh(repo, "rev-parse", f"{pr_head}^{{tree}}")
+    assert subprocess.run(["git", "merge-base", "--is-ancestor", f"{cut}^1", pr_head]).returncode != 0
+    gh = FakeGitHub()
+    gh.pulls[cut] = [pr_entry(cut, pr_head)]
+    gh.add_run(pr_head, event="pull_request")
+    assert not decide(repo, gh, release_on(repo, cut)).verified
 
 
 # ---- entry point: fail closed, outputs ------------------------------------------------------
