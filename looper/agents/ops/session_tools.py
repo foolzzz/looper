@@ -102,21 +102,82 @@ def _key(call: Call) -> str:
     return call.confirmation["session_key"]
 
 
+async def check_grant_projects(grants: Any, arguments: Mapping[str, Any]) -> None:
+    """A create must fit the grant: its own project list (the Manager's ceiling is applied by the shared create
+    path) and its templates-only flag (the chat create tool names no template, so none can satisfy it)."""
+    if grants.templates_only:
+        raise OpError(ErrorCode.FORBIDDEN, SESSION_ERRORS[ErrorCode.FORBIDDEN])
+    if grants.projects != "manager":
+        project = await db_projects.find_project_by_name(arguments["project"].strip())
+        if project is None or project["id"] not in grants.projects:
+            raise OpError(ErrorCode.FORBIDDEN, SESSION_ERRORS[ErrorCode.FORBIDDEN])
+
+
+# What a granted session's model reads for each tool: the shared descriptions say "only the operator", which a
+# grant makes false for the actions it names.
+GRANTED_DESCRIPTIONS = {
+    "looper_chat_tasks": "List or get the tasks this session may see. Details omit private configuration and progress.",
+    "looper_chat_task_create": "Create a ready task in this chat using an existing project, if the grant allows it.",
+    "looper_chat_task_control": "Start, stop or restart a task this session may see, as far as the grant allows. "
+                                "Cancelling and starting over are not available here.",
+    "looper_chat_task_instruct": "Send instructions to a running task this session may see, if the grant allows it.",
+}
+
+
+def granted_listing(tool: Tool) -> dict[str, Any]:
+    return {**tool.listing(), "description": GRANTED_DESCRIPTIONS[tool.name]}
+
+
+def origin_chat_of(route: Any) -> str:
+    """The chat a task came from, without the session's scope fingerprint (a scope change keeps the chat's tasks)."""
+    return f"{route.kind.value}:{route.channel_id}:{route.chat}"
+
+
+async def visible_task(conn: Any, task_id: str, call: Call, session_key: str, manager_id: str) -> Mapping[str, Any]:
+    """A task the call may see: a scoped session's grant (``call.confirmation["grants"]``) names the visibility, the
+    chat or sender recorded when the task was created decides. Without a grant, the session's own tasks."""
+    grants = call.confirmation.get("grants")
+    if grants is None:
+        return await _owned_task(conn, task_id, session_key, manager_id)
+    from ..chat_scopes import TaskVisibility
+
+    where, value = {TaskVisibility.CHAT: ("origin_chat", call.confirmation["origin_chat"]),
+                    TaskVisibility.OWN: ("origin_sender", call.confirmation["origin_sender"]),
+                    TaskVisibility.PROJECT: ("manager_id", manager_id)}[grants.visibility]
+    row = await conn.fetchrow(f"SELECT * FROM tasks WHERE id=$1 AND manager_id=$2 AND {where}=$3",
+                              task_id, manager_id, value)
+    if row is None:
+        raise OpError(ErrorCode.NOT_FOUND, SESSION_ERRORS[ErrorCode.NOT_FOUND])
+    return row
+
+
 def _summary(row: Mapping[str, Any]) -> dict[str, Any]:
     return {"task_id": row["id"], "title": row["title"] or "", "status": row["status"],
             "created_at": str(row["created_at"]), "updated_at": str(row["updated_at"])}
+
+
+def _list_filter(call: Call) -> tuple[str, str]:
+    grants = call.confirmation.get("grants")
+    if grants is None:
+        return "origin_session", _key(call)
+    from ..chat_scopes import TaskVisibility
+
+    return {TaskVisibility.CHAT: ("origin_chat", call.confirmation["origin_chat"]),
+            TaskVisibility.OWN: ("origin_sender", call.confirmation["origin_sender"]),
+            TaskVisibility.PROJECT: ("manager_id", call.manager_id)}[grants.visibility]
 
 
 async def _read(call: Call) -> dict[str, Any]:
     pool, args = get_pool(), call.arguments
     if args["action"] == "list":
         statuses, include = db_tasks._group_filter(db_tasks.TaskGroup(args["group"]) if args.get("group") else None)
+        column, value = _list_filter(call)
         rows = await pool.fetch(
-            "SELECT id,title,status,created_at,updated_at FROM tasks WHERE origin_session=$1 AND manager_id=$2 "
+            f"SELECT id,title,status,created_at,updated_at FROM tasks WHERE {column}=$1 AND manager_id=$2 "
             "AND ($3::text[] IS NULL OR (status=ANY($3))=$4) ORDER BY created_at DESC,id DESC LIMIT $5",
-            _key(call), call.manager_id, statuses, include, args.get("limit") or 10)
+            value, call.manager_id, statuses, include, args.get("limit") or 10)
         return {"tasks": [_summary(row) for row in rows]}
-    row = await _owned_task(pool, args.get("task_id") or "", _key(call), call.manager_id)
+    row = await visible_task(pool, args.get("task_id") or "", call, _key(call), call.manager_id)
     counts = await pool.fetchrow(
         "SELECT (SELECT count(*) FROM task_steps WHERE task_id=$1 AND status='verified') AS steps_done, "
         "(SELECT count(*) FROM task_steps WHERE task_id=$1) AS steps_total, "
@@ -149,20 +210,22 @@ async def _create(call: Call) -> dict[str, Any]:
     # Reject a missing project before the shared implementation can propose creating one.
     if await db_projects.find_project_by_name(call.arguments["project"].strip()) is None:
         raise OpError(ErrorCode.NOT_FOUND, SESSION_ERRORS[ErrorCode.NOT_FOUND])
-    result = await tasks._create(call, origin_session=_key(call))
+    result = await tasks._create(call, origin_session=_key(call), origin_chat=call.confirmation.get("origin_chat"),
+                                 origin_sender=call.confirmation.get("origin_sender"))
     return {**result, "title": result.get("name", "")}
 
 
 async def _control(call: Call) -> dict[str, Any]:
-    await _owned_task(get_pool(), call.arguments["task_id"], _key(call), call.manager_id)
+    await visible_task(get_pool(), call.arguments["task_id"], call, _key(call), call.manager_id)
     await tasks._control(call)
-    row = await _owned_task(get_pool(), call.arguments["task_id"], _key(call), call.manager_id)
+    row = await visible_task(get_pool(), call.arguments["task_id"], call, _key(call), call.manager_id)
     return {"task_id": row["id"], "status": row["status"]}
 
 
 async def _instruct(call: Call) -> dict[str, Any]:
-    await _owned_task(get_pool(), call.arguments["task_id"], _key(call), call.manager_id)
-    await tasks._instruct(call, from_operator=True)
+    await visible_task(get_pool(), call.arguments["task_id"], call, _key(call), call.manager_id)
+    # The supplement is marked as the operator's only when the operator wrote it (a granted member's is not).
+    await tasks._instruct(call, from_operator=call.confirmation.get("from_operator", True))
     return {"task_id": call.arguments["task_id"], "delivered": True}
 
 

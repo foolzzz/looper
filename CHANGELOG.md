@@ -18,6 +18,10 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+### Added
+
+- **A granted task capability now gives a scoped chat session its tools** ([#2121](https://github.com/foolzzz/looper/pull/2121)): two built-in capability sets, `task_reader` (read) and `task_entry` (read, create, instruct, start, stop, restart), list the matching chat task tools in a scoped session and are enforced on every call (capability per action, project limits, chat visibility, a speaker's own turn). Cancel and start over are never granted. Tasks record the chat and sender they came from (`tasks.origin_chat`, `tasks.origin_sender`; one migration, order 2350, backfilled from the existing session column). Existing groups are not changed: no binding is rewritten, `legacy` groups keep today's effective capability, `chat_only` stays the default for everyone else, and scoped routing is not selectable yet, so an installation sees no difference until a later release lets a Manager use it.
+
 ## [2.15.58] - 2026-12-04
 
 Frozen at `c1f7f9d5d` (the merge of [#2103](https://github.com/foolzzz/looper/pull/2103)): everything merged to main after the v2.15.57 cut `96f53f13c` except the v2.15.57 release merge ([#2109](https://github.com/foolzzz/looper/pull/2109)): [#2103](https://github.com/foolzzz/looper/pull/2103). No migration and no dependency change.

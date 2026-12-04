@@ -126,6 +126,10 @@ BUILTIN_JSON = {
     "chat_only": [{"kind": "chat"}],
     "full": [{"kind": "chat"}, TASK, {"kind": "schedules", "actions": ["read", "manage"]}, {"kind": "shell"}],
     "legacy": [{"kind": "chat"}, TASK, {"kind": "schedules", "actions": ["read", "manage"]}, {"kind": "shell"}],
+    "task_reader": [{"kind": "chat"}, {"kind": "tasks", "projects": "manager", "actions": ["read"],
+                                       "visibility": "chat", "templates_only": False}],
+    "task_entry": [{"kind": "chat"}, {"kind": "tasks", "projects": "manager", "actions": [
+        "read", "create", "instruct", "start", "stop", "restart"], "visibility": "chat", "templates_only": False}],
 }
 
 
@@ -226,9 +230,9 @@ def test_looper_tools(extra, expected):
     assert scopes.looper_tools(_effective(scopes.Chat(), *extra)) == expected
 
 
-@pytest.mark.parametrize("raw", [[CHAT, TASK], [CHAT, {"kind": "schedules", "actions": ["read"]}]])
-def test_looper_tools_rejects_unavailable_task_entry(raw):
-    with pytest.raises(scopes.ScopeUnavailable, match="step 2"):
+def test_looper_tools_rejects_schedule_items_without_shell():
+    raw = [CHAT, {"kind": "schedules", "actions": ["read"]}]
+    with pytest.raises(scopes.ScopeUnavailable, match="schedule"):
         scopes.looper_tools(scopes.effective(scopes.parse_items(raw, scope="set-tasks"), _definition()))
 
 
@@ -238,7 +242,7 @@ def test_session_scope(name):
     result = scopes.session_scope(resolved, 1, BUILTIN_JSON[name], _definition(),
                                   supported=SUPPORTED, inputs_version=1)
     assert result == scopes.SessionScope(resolved, 1, scopes.effective(scopes.BUILTIN_VERSIONS[name][1], _definition()),
-                                        PLATFORM if name == "chat_only" else FULL, result.fingerprint)
+                                        PLATFORM if name not in scopes.SHELL_SETS else FULL, result.fingerprint)
     assert result.fingerprint == scopes.fingerprint(scope_id=name, version=1, eff=result.effective,
                                                    audience=resolved.audience, inputs_version=1, mode=result.mode)
 

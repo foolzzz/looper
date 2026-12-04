@@ -239,6 +239,8 @@ async def create_task(
     template: Mapping[str, Any] | None = None,
     workflow: Mapping[str, Any] | None = None,
     origin_session: str | None = None,
+    origin_chat: str | None = None,
+    origin_sender: str | None = None,
     origin_thread: str | None = None,
     origin_reply_route: Mapping[str, str] | None = None,
     client_id: str | None = None,
@@ -263,9 +265,12 @@ async def create_task(
     config_json = _config_json(config)
     # Real paths are what tasks.select compares. The stored text stays as the caller wrote it.
     real_work, real_space = canonical_directory(work_dir), canonical_directory(workspace_dir)
-    origin_column = ", origin_session" if origin_session is not None else ""
-    origin_value = ", $28" if origin_session is not None else ""
-    real_values = "$29, $30" if origin_session is not None else "$28, $29"
+    # Optional provenance columns follow the 27 fixed ones, then the two real paths.
+    origin = [(column, value) for column, value in (("origin_session", origin_session), ("origin_chat", origin_chat),
+                                                    ("origin_sender", origin_sender)) if value is not None]
+    origin_column = "".join(f", {column}" for column, _ in origin)
+    origin_value = "".join(f", ${28 + i}" for i in range(len(origin)))
+    real_values = f"${28 + len(origin)}, ${29 + len(origin)}"
     await pool.execute(
         f"""
         INSERT INTO tasks (id, requirement, goal_id, work_dir, project_id,
@@ -285,7 +290,7 @@ async def create_task(
         origin_thread or None, client_id,
         json.dumps(dict(origin_reply_route)) if origin_reply_route is not None else None,
         json.dumps(dict(workflow)) if workflow is not None else None, chat_group,
-        *([origin_session] if origin_session is not None else []),
+        *(value for _, value in origin),
         real_work, real_space,
     )
     return {"task_id": task_id, "created_at": now.isoformat()}

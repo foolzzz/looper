@@ -274,6 +274,16 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
     Enabling does not migrate history: the existing session stays main and
     each group's next turn starts fresh. Disabling sends new turns back to
     main; in-flight turns finish and group sessions remain for idle reclaim.
+  - A scoped session's tools follow its granted capabilities (`chat_scopes.looper_tools`). The built-in
+    `task_reader` set grants reading tasks; `task_entry` also creates, instructs, starts, stops and restarts
+    them; both see only tasks created in the same chat (`tasks.origin_chat`, recorded without the scope
+    fingerprint, so a scope change keeps the chat's tasks visible; `tasks.origin_sender` serves the `own`
+    visibility). Cancelling and starting over are never granted. The listed tools are part of the session
+    fingerprint (allowlist version 3), so changing a grant opens a new session. Each call is checked against
+    the grant: the capability for that tool and action (otherwise the usual out-of-scope refusal), the
+    grant's project list and the Manager's own project ceiling, task visibility, and that it comes from a
+    speaker's own turn (a background turn only reads). A `chat_only` set lists no tool, and an unscoped per-chat
+    session keeps its operator-only write checks. Shell exists only in `full` and `legacy`.
   - With stored `scoped`, trusted routing fields resolve operator, override, bot default, group default,
     then `chat_only`, in that order. Sessions use `group:<channel id>:<chat>~<fingerprint>`;
     the fingerprint covers the set/version, effective capabilities and Manager ceiling, audience,

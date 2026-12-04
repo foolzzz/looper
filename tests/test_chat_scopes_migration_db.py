@@ -88,9 +88,15 @@ def test_builtins_seeded():
                 "actions": ["read", "create", "instruct", "start", "stop", "restart"],
                 "visibility": "project", "templates_only": False},
                 {"kind": "schedules", "actions": ["read", "manage"]}, {"kind": "shell"}]
+            def task_items(actions):
+                return {"kind": "tasks", "projects": "manager", "actions": actions, "visibility": "chat",
+                        "templates_only": False}
             assert [(r['id'],r['builtin'],r['current_version'],r['version'],json.loads(r['items']))
                     for r in rows] == [('chat_only', True, 1, 1, [{"kind": "chat"}]),
-                                      ('full', True, 1, 1, full), ('legacy', True, 1, 1, full)]
+                                      ('full', True, 1, 1, full), ('legacy', True, 1, 1, full),
+                                      ('task_entry', True, 1, 1, [{"kind": "chat"}, task_items(
+                                          ["read", "create", "instruct", "start", "stop", "restart"])]),
+                                      ('task_reader', True, 1, 1, [{"kind": "chat"}, task_items(["read"])])]
     asyncio.run(check())
 
 

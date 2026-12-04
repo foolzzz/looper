@@ -486,7 +486,10 @@ class ManagerOps:
             # Filter before reading any global schemas (templates, workflows, settings).
             from .session_tools import TOOLS as SESSION_TOOLS
 
-            return [tool.listing() for tool in SESSION_TOOLS if tool.name in policy.tools]
+            from .session_tools import granted_listing
+
+            return [granted_listing(tool) if policy.grants is not None else tool.listing()
+                    for tool in SESSION_TOOLS if tool.name in policy.tools]
         tools = list((await self.current_scope()).tools.values())
         if denied := session_visibility.denied_tools(self.route_of(key), manager_id=self._scope.manager_id):
             tools = [tool for tool in tools if tool.name not in denied]
@@ -731,18 +734,40 @@ class ManagerOps:
         if tool is None:
             return _error(ErrorCode.FORBIDDEN, session_tools.SESSION_ERRORS[ErrorCode.FORBIDDEN])
         arguments, risk = {}, tool.risk
+        # A scoped session that holds a grant is judged by the grant; without one (an unscoped per-chat session, or
+        # a scoped session whose allowlist names tools but no grant) the operator-only rules below apply as before.
+        grants = policy.grants if session_visibility.scoped_for(self._scope.manager_id, session_key) is policy else None
+        extra: dict[str, Any] = {}
         try:
             arguments = check_arguments(tool.schema, raw)
             rule = session_visibility.SESSION_TOOL_RULES[name]
+            if grants is not None:
+                if name == "looper_chat_task_control" and arguments["action"] in ("cancel", "start_over"):
+                    raise OpError(ErrorCode.FORBIDDEN, session_tools.HIGH_REFUSAL)  # never granted: the operator's chat
+                # (1) the capability, per tool and action, must be granted: otherwise out of scope, as for any tool
+                if not chat_scopes.granted(grants, chat_scopes.capability_of(name, arguments)):
+                    return await self._out_of_scope(name, raw, turn, session_key)
+                route = self.route_of(session_key)
+                extra = {"grants": grants, "origin_chat": session_tools.origin_chat_of(route),
+                         "origin_sender": turn.sender}
+                # (2) the grant's project list, then the Manager's own ceiling that the shared create path applies
+                if name == "looper_chat_task_create":
+                    await session_tools.check_grant_projects(grants, arguments)
             task_id = tool.task_id(arguments)
             if task_id is not None or (name == "looper_chat_tasks" and arguments["action"] == "get"):
-                await session_tools._owned_task(get_pool(), task_id or "", session_key, self._scope.manager_id)
+                # (3) visibility: the grant's chat or own tasks, else the session's own
+                await session_tools.visible_task(get_pool(), task_id or "", Call(arguments, turn, self._platform,
+                    scope=self._scope, confirmation={"session_key": session_key, **extra}), session_key,
+                    self._scope.manager_id)
             actor = await session_tools.initiator(turn)
             _check_answering(turn)
             if risk is not Risk.READ:
                 if actor is session_tools.Initiator.NONE:
                     raise OpError(ErrorCode.NEEDS_USER_TURN, session_tools.SESSION_ERRORS[ErrorCode.NEEDS_USER_TURN])
-                if actor is not session_tools.Initiator.OPERATOR:
+                if grants is not None:
+                    # (4) a granted write: any speaker of a user turn; cancel and start over were refused above
+                    extra["from_operator"] = actor is session_tools.Initiator.OPERATOR
+                elif actor is not session_tools.Initiator.OPERATOR:
                     # Reuse the refusal contract, deriving missing identity from this read only.
                     refusal = _OperatorOnly(replace(turn, operator_id_missing=actor is session_tools.Initiator.NO_OPERATOR_ID))
                     raise refusal
@@ -754,7 +779,7 @@ class ManagerOps:
                 if await self._outbound_check(tool, arguments, turn, risk):
                     raise OpError(ErrorCode.BLOCKED, session_tools.SESSION_ERRORS[ErrorCode.BLOCKED])
             call = Call(arguments, turn, self._platform, scope=self._scope,
-                        confirmation={"session_key": session_key}, mark_task=self._mark_task)
+                        confirmation={"session_key": session_key, **extra}, mark_task=self._mark_task)
             if tool.escalate is not None and await tool.escalate(call) is not None:
                 risk = Risk.HIGH
                 raise OpError(ErrorCode.FORBIDDEN, session_tools.HIGH_REFUSAL)
