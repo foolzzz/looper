@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,6 +12,7 @@ import pytest
 from looper import loopercli
 from looper.agents import api_v1, chat_settings, operator_profile, vault
 from looper.agents.action_levels import ActionLevel
+from looper.agents.channels import operator_ids
 from looper.agents.ops import OpError
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import MANAGER_TOOLS
@@ -19,7 +21,8 @@ from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clien
 from tests.test_operator_auth import TOKEN
 
 OFF = {"enabled": False, "group_turns_isolated": False, "group_isolation_reason": None}
-ON = {"enabled": True, "group_turns_isolated": True, "group_isolation_reason": "profile_on"}
+ON = {"enabled": True, "group_turns_isolated": True, "group_isolation_reason": "profile_on",
+      "missing_operator_ids": []}
 HELD = {"enabled": False, "group_turns_isolated": True, "group_isolation_reason": "main_holds_profile"}
 
 
@@ -62,6 +65,8 @@ def store(monkeypatch):
     monkeypatch.setattr(operator_profile.db_settings, "put_settings", put)
     monkeypatch.setattr(operator_profile.blocks, "retain_or_replace", retain_or_replace)
     monkeypatch.setattr(vault, "_git_root", AsyncMock(return_value=None))
+    # No database pool exists in this module: the enabled view's bot lookup is mocked per test.
+    monkeypatch.setattr(operator_ids, "missing", AsyncMock(return_value=[]))
     return saved, block, writes
 
 
@@ -159,6 +164,41 @@ def test_source_confirmation_is_read_only_and_switch_default_is_off(store, tmp_p
     asyncio.run(check())
 
 
+def test_the_enabled_view_lists_bots_without_an_operator_id_until_the_switch_goes_off(
+        store, monkeypatch) -> None:
+    bots = [operator_ids.BotRef("channel-telegram", "telegram", "Example Telegram"),
+            operator_ids.BotRef("channel-lark", "lark_bot", "Example Lark bot")]
+    lookup = AsyncMock(return_value=bots)
+    monkeypatch.setattr(operator_ids, "missing", lookup)
+
+    async def check():
+        enabled = await operator_profile.update_enabled(True)
+        assert enabled["missing_operator_ids"] == [asdict(bot) for bot in bots]
+        operation = api_v1.find("POST", "/api/v1/profile_settings/get")
+        # The optional field validates against the published VIEW schema, with and without bots.
+        assert api_v1.validate_arguments(operation.result, enabled) == enabled
+        assert api_v1.validate_arguments(operation.result, OFF) == OFF
+        # A later read keeps the list while the stored switch stays on, so the dashboard notice survives a reload.
+        assert (await operator_profile.settings_view())["missing_operator_ids"] == [asdict(bot) for bot in bots]
+        assert lookup.await_count == 2  # the update and the read-back each look the bots up once
+        off = await operator_profile.update_enabled(False)
+        assert "missing_operator_ids" not in off
+        assert "missing_operator_ids" not in await operator_profile.settings_view()
+        # With the switch off no channel lookup happens: the off view keeps the old contract and side effects.
+        assert lookup.await_count == 2
+
+    asyncio.run(check())
+
+
+def test_the_enabled_view_carries_an_empty_list_when_every_bot_has_an_operator_id(store) -> None:
+    async def check():
+        view = await operator_profile.update_enabled(True)
+        assert view["missing_operator_ids"] == [] and view["enabled"] is True
+        assert "missing_operator_ids" not in await operator_profile.update_enabled(False)
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize("problem", ["missing", "outside", "malformed", "settings_unavailable"])
 def test_read_failures_log_and_omit_the_profile_without_returning_cached_text(
     store, tmp_path, monkeypatch, caplog, problem,
@@ -242,6 +282,10 @@ def test_the_confirmation_texts_state_what_the_profile_switch_does_to_group_turn
         assert "no longer run in main" in on and "no longer see your direct chats" in on
         assert "every other setting" not in on and "unchanged" not in on
         assert "session search setting that is stored as enabled takes effect" in on
+        # The follow-up notice: without a bot's My ID the operator's own group turns share the restricted
+        # platform-tools session; runtimes that cannot run it refuse; the id lives in Settings → Channels.
+        assert "restricted shared session" in on and "platform tools" in on and "My ID" in on
+        assert "Settings → Channels" in on and "refused" in on
         off = await profile_api.impact(None, operation, {"enabled": False}, api_v1.OPERATOR, {})
         assert profile_api.HOLD_RULE_EN in off and profile_api.HOLD_RULE_ZH in off
         assert profile_api.HOLD_RULE_EN == ("Once the profile has been on, group turns return to main only when the "
