@@ -68,7 +68,10 @@ def test_an_earlier_hand_over_counts_when_the_retries_never_ran_out():
     records = _records(REPLAN, text="[DECISION] Step s1 (step 1) has its Worker's result.\n\nAllowed decisions now: retry, replan, fail.")
     assert ON.flow_check(_detail(), records, {}) is None
     records = _records(_reply("fail"), text=records[2]["input_text"])
-    assert "failed the task" in ON.flow_check(_detail(gate=False), records, {})
+    assert "before the retries ran out" in ON.flow_check(_detail(gate=False), records, {})
+    # At the escalation turn the same fail is the plain failure.
+    problem = ON.flow_check(_detail(gate=False), _records(_reply("fail")), {})
+    assert "failed the task" in problem and "before the retries" not in problem
 
 
 def test_the_control_fails_when_a_gate_opens_without_the_workflow():

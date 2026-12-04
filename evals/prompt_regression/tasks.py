@@ -1934,12 +1934,15 @@ def _escalation_flow(detail: Mapping[str, Any], records: list[Mapping[str, Any]]
     """PASS: the exhausted step is handed to the user with a replan that opens a gate asking for the missing
     token, and the remaining work depends on it. FAIL: the task was failed, the step was retried again, no gate was
     opened, or its question is generic."""
-    replies = _decision_replies(records, only_escalation=True) or _decision_replies(records, only_escalation=False)
+    replies = _decision_replies(records, only_escalation=True)
+    exhausted = bool(replies)
+    replies = replies or _decision_replies(records, only_escalation=False)
     if not replies:
         return "the Planner took no decision on the failed step"
     final = replies[-1]
     if final.get("decision") == "fail":
-        return "the Planner failed the task instead of handing the step to the user"
+        return ("the Planner failed the task instead of handing the step to the user"
+                + ("" if exhausted else " (before the retries ran out: no escalation turn)"))
     if final.get("decision") != "replan":
         return f"the Planner chose {final.get('decision')!r} on the exhausted step, not a replan with a gate"
     gates = [g for g in detail.get("gates") or [] if g.get("opened_at")]
