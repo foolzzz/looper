@@ -116,9 +116,6 @@ def _hit_timeout(job: dict, started: dt.datetime | None) -> bool:
     if conclusion == "timed_out":
         return True
     done = _parse(job.get("completed_at"))
-    if conclusion == "failure":
-        return (started is not None and done is not None
-                and (done - started).total_seconds() >= deadline_min() * 60)
     return (conclusion == "cancelled" and started is not None and done is not None
             and (done - started).total_seconds() >= (SHARD_TIMEOUT_MIN - 1) * 60)
 
