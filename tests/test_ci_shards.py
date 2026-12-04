@@ -498,7 +498,8 @@ def test_shards_upload_total_test_durations_even_on_failure() -> None:
     assert "--junitxml=agent-shard-junit.xml" in run
     assert "junit_family=xunit1" in run  # Preserve file paths in xdist JUnit reports.
     assert "junit_duration_report=total" in run  # setup + call + teardown
-    upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
+    upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@")
+                  and step["with"]["name"].startswith("agent-shard-junit-"))
     assert "always()" in upload["if"]
     assert upload["with"]["name"] == "agent-shard-junit-${{ matrix.shard }}-of-${{ matrix.total }}"
     assert upload["with"]["path"] == "agent-shard-junit.xml"
@@ -534,9 +535,12 @@ def test_shard_hang_names_itself_and_is_interrupted_before_the_job_limit() -> No
     assert limit == int(job["timeout-minutes"])
     assert 0 < margin < limit
     assert "TEST_INTERRUPT_AT" in record["run"]
-    # A hang must stay red: nothing swallows the exit status.
-    assert "|| true" not in run and "continue-on-error" not in next(
-        step for step in steps if step.get("name") == "Run the tests")
+    # A hang must stay red: nothing swallows the exit status. Hosted shards never continue after a failure; pool
+    # shards continue only into the rerun step, which reruns nothing unless pytest exited with 1, so a hang (124 or
+    # 130) fails there (tests/test_pool_rerun.py).
+    assert "|| true" not in run
+    tests_step = next(step for step in steps if step.get("name") == "Run the tests")
+    assert tests_step.get("continue-on-error", False) in (False, "${{ matrix.runner == 'phy-looper' }}")
 
 
 def test_workflows_verify_staged_dashboard_before_pytest() -> None:

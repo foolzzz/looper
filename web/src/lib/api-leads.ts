@@ -238,6 +238,8 @@ export interface IntentRecognition {
 
 export interface IntentRecognitions {
   enabled: boolean;
+  daily_cap_usd?: number;
+  spent_24h_usd?: number;
   recognitions: IntentRecognition[];
 }
 
@@ -442,6 +444,6 @@ export function intentRecognitionsList(args: { source_id?: string; limit?: numbe
   return call("/api/v1/intent_recognitions/list", args);
 }
 
-export function intentRecognitionsSettingsPut(args: { enabled: boolean }): Promise<IntentRecognitions> {
+export function intentRecognitionsSettingsPut(args: { enabled?: boolean; daily_cap_usd?: number }): Promise<IntentRecognitions> {
   return call("/api/v1/intent_recognitions/settings_put", args);
 }

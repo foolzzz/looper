@@ -142,7 +142,8 @@ def test_intents_lists_the_pending_ones_while_intents_are_on(monkeypatch):
         event = await stream.add(pool, "Synthetic request", sent_at=NOW)
         await leads.intent(pool, [event], title="Fix the login page")
         await leads.intent(pool, [event], title="Already a task", state="tasked")
-        assert section(await attention.collect(), "intents") is None  # off: no section
+        await setting(pool, "intents.enabled", "false")
+        assert section(await attention.collect(), "intents") is None  # explicit off: no section
         await setting(pool, "intents.enabled")
         summary = await attention.collect()
         assert titles(summary, "intents") == ["Fix the login page"]
