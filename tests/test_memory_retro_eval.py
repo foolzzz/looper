@@ -51,3 +51,13 @@ def test_real_retro_eval_reserves_the_whole_case_before_starting(monkeypatch, tm
     runs = asyncio.run(runner.evaluate(args, "unused", tmp_path))
     assert len(runs) == 1 and case.await_count == 1
     prepare.assert_awaited_once_with(args, role="memory_retro")
+
+
+def test_correction_rule_asks_for_one_superseding_lesson_and_the_eval_keeps_the_raw_lessons(tmp_path):
+    from looper.agents.memory_retro_role import CONTRACT
+
+    rule = " ".join(CONTRACT.split("- A lesson in <lessons> this task corrected", 1)[1].split("\n- ", 1)[0].split())
+    assert "ONE lesson with supersedes" in rule and "word for word" in rule
+    assert "separate lesson" in rule
+    row = asyncio.run(evaluate_case("memory_retro_supersedes", 1, tmp_path, mode="fake"))
+    assert [item["supersedes"] for item in row["raw_lessons"]] == ["L1"]
