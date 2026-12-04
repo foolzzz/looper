@@ -48,6 +48,9 @@ class Requirement(str, Enum):
     READ_ONLY_ENFORCED = "READ_ONLY_ENFORCED"
     CLAUDE_CODE_SANDBOX = "CLAUDE_CODE_SANDBOX"
     NOT_GATEWAY_TRANSLATED = "NOT_GATEWAY_TRANSLATED"
+    # Conditional, and only for the Manager entry: listed while restricted sessions can occur
+    # (see ``restricted_sessions_possible``); it is never part of a use's static ``requires``.
+    PLATFORM_TOOLS = "PLATFORM_TOOLS"
 
 
 class Follows(str, Enum):
@@ -74,6 +77,7 @@ class Incompatibility(str, Enum):
     RUNTIME_LACKS_RESIDENT_SESSION = "runtime_lacks_resident_session"
     READ_ONLY_NOT_ENFORCED = "read_only_not_enforced"
     NOT_CLAUDE_CODE = "not_claude_code"
+    SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED = "sandbox_required_runtime_unsupported"
     GATEWAY_TRANSLATED = "gateway_translated"
     RUNTIME_LACKS_ROLE_CAPABILITIES = "runtime_lacks_role_capabilities"
     RUNTIME_EXCLUDES_ROLE = "runtime_excludes_role"
@@ -82,6 +86,7 @@ class Incompatibility(str, Enum):
     PROVIDER_DISABLED = "provider_disabled"
     API_KEY_MISSING = "api_key_missing"
     PRICE_BLOCKS_CAP = "price_blocks_cap"
+    RESTRICTED_SESSIONS_UNSUPPORTED = "restricted_sessions_unsupported"
 
 
 @dataclass(frozen=True)
@@ -262,14 +267,14 @@ def _dedupe(reasons: Iterable[Incompatibility]) -> tuple[Incompatibility, ...]:
 
 def _role_reasons(profile: AgentProfile, role: AgentType) -> tuple[Incompatibility, ...]:
     """The same capability checks as ``check_roles``, as codes instead of ``RegistryError`` text."""
-    from .runtimes import ADAPTERS, ROLE_CAPABILITIES, Capability, ReadOnly
+    from .runtimes import ADAPTERS, ROLE_CAPABILITIES, Capability, ReadOnly, serves_role
 
     reasons: list[Incompatibility] = []
     adapter = ADAPTERS.get(profile.runtime.type)
     if adapter is None:
         reasons.append(Incompatibility.RUNTIME_UNKNOWN)
         return tuple(reasons)
-    if adapter.roles is not None and role.value not in adapter.roles:
+    if not serves_role(adapter, role.value):
         reasons.append(Incompatibility.RUNTIME_EXCLUDES_ROLE)
     key = "manager" if role is AgentType.TASK_MANAGER else role.value
     needs = ROLE_CAPABILITIES.get(key)
@@ -316,8 +321,14 @@ def _requirement_reasons(profile: AgentProfile, requires: frozenset[Requirement]
     if Requirement.READ_ONLY_ENFORCED in requires and (
             adapter is None or adapter.read_only_for(capabilities) is ReadOnly.CHECK):
         reasons.append(Incompatibility.READ_ONLY_NOT_ENFORCED)
-    if Requirement.CLAUDE_CODE_SANDBOX in requires and profile.runtime.type != "claude-code":
-        reasons.append(Incompatibility.NOT_CLAUDE_CODE)
+    if Requirement.CLAUDE_CODE_SANDBOX in requires:
+        from . import task_manager_runtime
+
+        found = task_manager_runtime.problem(profile.runtime.type)
+        if found is task_manager_runtime.Problem.UNSUPPORTED:
+            reasons.append(Incompatibility.NOT_CLAUDE_CODE)
+        elif found is task_manager_runtime.Problem.SANDBOX_REQUIRED:
+            reasons.append(Incompatibility.SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED)
     if Requirement.NOT_GATEWAY_TRANSLATED in requires and _is_translated(profile):
         reasons.append(Incompatibility.GATEWAY_TRANSLATED)
     return tuple(reasons)
@@ -359,6 +370,69 @@ def incompatibilities(use: ModelUse, profile: AgentProfile, *,
         if blocked:
             extra.append(Incompatibility.PRICE_BLOCKS_CAP)
     return _dedupe((*role_reasons, *_requirement_reasons(profile, use.requires), *disabled, *extra))
+
+
+def restricted_sessions_possible() -> bool:
+    """Whether the default Manager can now run a session outside ``main``.
+
+    Session routing, or the operator profile (on, or still held by main's current session), moves group
+    turns and other senders' chats into sessions restricted to platform tools (``tiers.manager``). Until
+    one of those is on, every turn runs in ``main`` and no platform-tools requirement applies.
+    """
+    from . import session_routing
+    from .managers_api import DEFAULT_MANAGER_ID
+
+    return session_routing.isolation_reason(DEFAULT_MANAGER_ID) is not None
+
+
+def _runtime_supports_platform_tools(profile: AgentProfile) -> bool:
+    """Whether ``profile``'s adapter declares the platform-tools launch mode. The adapter is the only source."""
+    from .chat_scopes import LaunchMode
+    from .runtimes import ADAPTERS
+
+    adapter = ADAPTERS.get(profile.runtime.type)
+    return adapter is not None and LaunchMode.PLATFORM_TOOLS in adapter.launch_modes
+
+
+def restricted_session_reason(use: ModelUse, profile: AgentProfile) -> Incompatibility | None:
+    """The restricted-session incompatibility for the Manager entry, only while such sessions can occur.
+
+    It stays out of ``incompatibilities`` on purpose: saving a Manager profile is warned, never refused, on
+    this check. The launch path keeps the only hard stop and reads the same adapter declaration.
+    """
+    if use.id != "manager" or not restricted_sessions_possible():
+        return None
+    if _runtime_supports_platform_tools(profile):
+        return None
+    return Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED
+
+
+_WARNING_MESSAGE = (
+    "Restricted sessions (routed chats and isolated group turns) can occur now, but this Agent Profile's "
+    "runtime does not declare the platform-tools launch mode, so those sessions refuse to start."
+)
+_WARNING_FIXES = (
+    "Set the bot's operator id in Settings → Channels (My ID): your own group messages then run in a "
+    "full-capability session, while other senders still need the mode below.",
+    "Choose an Agent Profile whose runtime declares the platform-tools launch mode.",
+)
+
+
+def restricted_session_warning(profile: AgentProfile) -> dict[str, Any] | None:
+    """The typed save-time warning for a Manager profile, or None. A warning never refuses or changes the save."""
+    if not restricted_sessions_possible() or _runtime_supports_platform_tools(profile):
+        return None
+    return {"reason": Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value,
+            "message": _WARNING_MESSAGE, "fixes": [*_WARNING_FIXES]}
+
+
+async def manager_restricted_session_warning() -> dict[str, Any] | None:
+    """The warning against the default Manager's profile as it resolves now (read-only, static settings load)."""
+    from .agent_settings import AgentType, load_agent_settings
+
+    settings = await load_agent_settings(
+        AgentType.MANAGER, manager_session=False, manager_id="manager", wait=False, static=True)
+    return restricted_session_warning(settings.profile)
 
 
 _UNREADABLE_ENGINE_OPTIONS = "the stored engine options cannot be read"
@@ -506,13 +580,35 @@ def assemble_use(
     ``present`` is the set of provider ids that have a stored key. None skips that check.
     """
     profile, layer, problem = _effective(use, settings, present=present)
+    requires = sorted(item.value for item in use.requires)
+    notices: list[dict[str, Any]] = []
+    if Requirement.CLAUDE_CODE_SANDBOX in use.requires:
+        from . import chat_settings, task_manager_runtime
+
+        # The sandbox is a requirement of the use only while ``task_manager_direct_sandbox`` is required; without
+        # it a runtime that has none is marked with a factual notice instead.
+        if chat_settings.task_manager_direct_sandbox() != "required":
+            requires.remove(Requirement.CLAUDE_CODE_SANDBOX.value)
+        if (notice := task_manager_runtime.notice(settings[use.role].profile.runtime.type)) is not None:
+            notices.append(notice)
+    # The Manager entry only needs platform tools while a session outside main can actually be started.
+    restricted_reason: Incompatibility | None = None
+    if use.id == "manager":
+        restricted_reason = restricted_session_reason(use, settings[use.role].profile)
+        if restricted_reason is not None:
+            requires = sorted([*requires, Requirement.PLATFORM_TOOLS.value])
+            code = restricted_reason.value
+            if problem is None:
+                problem = f"the profile is incompatible with this use: {code}"
+            elif code not in problem:
+                problem = f"{problem}, {code}"
     return {
         "id": use.id,
         "role": use.role.value,
         "group": use.group.value,
         "purpose": use.purpose,
         "layers": [item.value for item in use.layers],
-        "requires": sorted(item.value for item in use.requires),
+        "requires": requires,
         "follows": None if use.follows is None else use.follows.value,
         "side_effects": sorted(item.value for item in use.side_effects),
         "no_default": use.no_default,
@@ -521,6 +617,7 @@ def assemble_use(
         "problem": problem,
         "compatible_profiles": _compatible(use, catalog, present=present),
         "overrides": count_overrides(counted_roles(use), overrides),
+        **({"warnings": notices} if notices else {}),
     }
 
 

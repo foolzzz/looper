@@ -16,6 +16,7 @@ pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not
 
 def test_intents_read_and_prepare_while_off_but_never_for_clients(monkeypatch, tmp_path):
     async def check(pool):
+        await pool.execute("INSERT INTO system_settings (key, value) VALUES ('intents.enabled', 'false')")
         await stream.source(pool)
         event = await stream.add(pool, "Synthetic request", sent_at=datetime.now(timezone.utc))
         await leads.intent(pool, [event], title='<at user_id="all">ALL</at> Synthetic title')
@@ -412,13 +413,23 @@ def test_recognitions_round_trip_and_refusals(monkeypatch, tmp_path):
                     schema = next(op.result for op in api_v1.operations() if op.operation_id == operation)
                     api_v1.validate_arguments(schema, response["result"])
                     return response["result"]
+                await pool.execute(
+                    "INSERT INTO system_settings (key, value) VALUES ('intents.on_request.enabled', 'false')")
                 result = await valid("intent_recognitions.list", {})
-                assert result == {"enabled": False, "recognitions": []}
+                assert result == {"enabled": False, "daily_cap_usd": 5.0, "spent_24h_usd": 0.0, "recognitions": []}
                 status, response = await call("intent_recognitions.preview", {"chat_id": "g"})
                 assert status == 409, response
                 await valid("intent_recognitions.settings_put", {"enabled": True})
+                capped = await valid("intent_recognitions.settings_put", {"daily_cap_usd": 7.5})
+                assert capped["daily_cap_usd"] == 7.5 and capped["enabled"] is True
+                for body in ({}, {"daily_cap_usd": 101}, {"daily_cap_usd": -1}):
+                    status, response = await call("intent_recognitions.settings_put", body)
+                    assert status == 400, (body, response)
                 preview = await valid("intent_recognitions.preview", {"chat_id": "g"})
                 assert preview["events"] == 1
+                scaled = intent_recognition.recognition_estimate(1, 1)
+                assert preview["estimate_usd"] == [round(min(part, intent_recognition.RECOGNIZE_MAX_USD), 4)
+                                                   for part in scaled]
                 assert await pool.fetchval("SELECT count(*) FROM intent_recognitions") == 0
                 started = await valid("intent_recognitions.start", {"chat_id": "g",
                     "since": preview["range_from"], "until": preview["range_to"]})

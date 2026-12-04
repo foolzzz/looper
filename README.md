@@ -434,7 +434,10 @@ the browser app, not the Looper server or its stored tasks.
 
 The dashboard uses operator authentication: on the server's machine `looper dashboard` opens a signed-in browser
 with a one-time link; any browser can also sign in with the user name and password set by
-`looper auth set-password`. Sign-in sessions persist across restarts for 7 days;
+`looper auth set-password`. A new installation gets a random user name and password on its first start:
+`looper service install` shows them once, `looper auth show-password` shows them again until you change the
+password (`looper auth set-password --generate` makes a new pair). A server that listens on an address other than
+loopback does not start without a password. Sign-in sessions persist across restarts for 7 days;
 `looper auth sign-out-everywhere` ends them all. Programs use an operator Bearer token or an API client
 token; client management is operator-only. Migrated v1 operations below use POST with a JSON body and return
 200 `{status: "ok", result: ...}` (`OpOk`), or a typed error; see the reference for client confirmations.
@@ -481,6 +484,8 @@ never shows the value.
 | `server.port` | No | Port (default 8767) |
 | `server.public_url` | No | The dashboard's address as people open it (for example `https://looper.example.com`), for the links that task-end notices and schedule messages send to Telegram and Lark; unset, the server's own `http://<host>:<port>`. An invalid value stops `looper serve` from starting |
 | `server.log_level` | No | `debug`, `info`, `warning` or `error` (default `info`) |
+| `server.loop_stack_seconds` | No | Seconds an event-loop block lasts before the server logs the loop thread's stack (default `1.0`, up to `5.0`; file only). Must not be below `server.loop_count_seconds` |
+| `server.loop_count_seconds` | No | Seconds from which an event-loop block is counted, without a stack, in one `loop blocks` summary line per minute that has any (count, longest block, top innermost frames; default `0.25`, from `0.1`; file only) |
 | `backup.pg_dump` | No | `pg_dump` to use instead of the one on `PATH`; its major version must be at least the server's |
 | `backup.command` | No | An argv array whose stdout is the dump; `{dbname}` and `{user}` are filled in from the database URL |
 | `backup.verify_command` | No | An argv array that reads the dump on stdin and lists it like `pg_restore --list`; derived from `backup.command` when that is `docker exec ... <container> pg_dump ...`, else the local `pg_restore` |

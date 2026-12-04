@@ -21,12 +21,14 @@ import os
 import re
 import secrets
 import stat
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from .held_file import HeldFile, Unusable
 from .request_guard import hostname, is_loopback
 
 logger = logging.getLogger(__name__)
@@ -36,6 +38,10 @@ TOKEN_FILE = "operator-token"
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 TOKEN_COOKIE_PREFIX = "looper_operator_"  # Not accepted; the server removes it from browsers that still hold one.
 PASSWORD_FILE = "operator-password"
+# The generated password in the clear, until the operator changes it: it sits beside the operator token, which
+# already opens everything this password does.
+CREDENTIALS_FILE = "sign-in-credentials"
+NOTICE_FILE = "auth-notice-v1"
 USER_PATTERN = r"[A-Za-z0-9._-]{1,64}"
 PASSWORD_MIN_CHARS = 8
 SESSION_TTL_SECONDS = 7 * 24 * 3600
@@ -88,9 +94,37 @@ def _open_root(runtime_root: Path) -> int:
     return fd
 
 
+def _credential_file(info: os.stat_result) -> bool:
+    return info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600
+
+
+def _root_trusted(runtime_root: Path) -> bool:
+    """The checks of ``_open_root`` that a held read must repeat; False sends the caller to the ordinary read."""
+    try:
+        info = os.stat(runtime_root)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
+
+
+def _read_credential(runtime_root: Path, name: str, held: HeldFile | None, limit: int) -> bytes | None:
+    """A credential file's current bytes; the held descriptor answers when it can, else the ordinary read."""
+    if held is not None and _root_trusted(runtime_root):
+        try:
+            return held.read()
+        except Unusable:
+            pass
+    fd = _open_root(runtime_root)
+    try:
+        return _read_private(fd, name, runtime_root / name, limit)
+    finally:
+        os.close(fd)
+
+
 def _read_private(dir_fd: int, name: str, path: Path, limit: int = 4096) -> bytes | None:
     remedy = _remedy(path)
-    kind = {TOKEN_FILE: "token", SESSIONS_FILE: "session store"}.get(name, "password record")
+    kind = {TOKEN_FILE: "token", SESSIONS_FILE: "session store",
+            CREDENTIALS_FILE: "sign-in record"}.get(name, "password record")
     fd = None
     try:
         try:
@@ -211,29 +245,51 @@ def _hash(password: str, *, salt: bytes, n: int, r: int, p: int) -> bytes:
     return hashlib.scrypt(password.encode(), salt=salt, n=n, r=r, p=p, maxmem=64 * 1024 * 1024, dklen=32)
 
 
-def set_password(runtime_root: Path, user: str, password: str) -> None:
+def _check_input(user: str, password: str) -> None:
     if not re.fullmatch(USER_PATTERN, user):
         raise ValueError("user name must contain 1 to 64 letters, digits, dots, underscores or hyphens")
     if len(password) < PASSWORD_MIN_CHARS:
         raise ValueError(f"password must contain at least {PASSWORD_MIN_CHARS} characters")
+
+
+def _write_password(fd: int, runtime_root: Path, user: str, password: str) -> None:
+    """Replace the password record and end every session. The caller holds the lock."""
+    _check_input(user, password)
     salt = secrets.token_bytes(16)
     record = {"user": user, "scheme": "scrypt", "n": 32768, "r": 8, "p": 1,
               "salt": base64.urlsafe_b64encode(salt).decode(),
               "hash": base64.urlsafe_b64encode(_hash(password, salt=salt, n=32768, r=8, p=1)).decode()}
+    # First, so no session outlives the change.
+    _drop_sessions(fd, runtime_root)
+    try:
+        _write_private(fd, PASSWORD_FILE, (json.dumps(record) + "\n").encode())
+    except OSError as exc:
+        path = runtime_root / PASSWORD_FILE
+        raise OperatorTokenError(f"cannot write operator credential {path}: {exc}; {_remedy(path)}") from None
+
+
+def _drop_credentials(dir_fd: int, runtime_root: Path) -> None:
+    """Remove the stored clear-text sign-in: a changed password is the operator's own. The caller holds the lock."""
+    try:
+        os.unlink(CREDENTIALS_FILE, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise OperatorTokenError(f"cannot remove {runtime_root / CREDENTIALS_FILE}: {exc}") from None
+
+
+def set_password(runtime_root: Path, user: str, password: str) -> None:
+    _check_input(user, password)  # Before anything is removed.
     with _locked_root(runtime_root) as fd:
-        # First, so no session outlives the change.
-        _drop_sessions(fd, runtime_root)
-        try:
-            _write_private(fd, PASSWORD_FILE, (json.dumps(record) + "\n").encode())
-        except OSError as exc:
-            path = runtime_root / PASSWORD_FILE
-            raise OperatorTokenError(f"cannot write operator credential {path}: {exc}; {_remedy(path)}") from None
+        _drop_credentials(fd, runtime_root)
+        _write_password(fd, runtime_root, user, password)
 
 
 def clear_password(runtime_root: Path) -> bool:
     """Remove the password and end every browser session; False when no password was set."""
     with _locked_root(runtime_root) as fd:
         _drop_sessions(fd, runtime_root)
+        _drop_credentials(fd, runtime_root)
         try:
             os.unlink(PASSWORD_FILE, dir_fd=fd)
         except FileNotFoundError:
@@ -241,13 +297,92 @@ def clear_password(runtime_root: Path) -> bool:
         return True
 
 
+@dataclass(frozen=True)
+class Credentials:
+    user: str
+    password: str = field(repr=False)
+
+
+def _generate(fd: int, runtime_root: Path, user: str | None, *, clear_text_first: bool = False) -> Credentials:
+    """``clear_text_first`` is for a root with no password yet: a crash between the two writes then leaves a
+    clear-text sign-in nobody can use, which the next start replaces, instead of a password nobody was shown."""
+    credentials = Credentials(user or f"looper-{secrets.token_hex(4)}", secrets.token_urlsafe(18))
+    if clear_text_first:
+        _check_input(credentials.user, credentials.password)
+        _write_clear_text(fd, runtime_root, credentials)
+    _write_password(fd, runtime_root, credentials.user, credentials.password)
+    if not clear_text_first:
+        _write_clear_text(fd, runtime_root, credentials)
+    return credentials
+
+
+def _write_clear_text(fd: int, runtime_root: Path, credentials: Credentials) -> None:
+    try:
+        _write_private(fd, CREDENTIALS_FILE, (json.dumps({"user": credentials.user,
+                                                          "password": credentials.password}) + "\n").encode())
+    except OSError as exc:
+        raise OperatorTokenError(f"cannot write {runtime_root / CREDENTIALS_FILE}: {exc}") from None
+
+
+def generate_password(runtime_root: Path, user: str | None = None) -> Credentials:
+    """Replace the password with a random one (and a random user name unless given), kept in the clear in
+    ``CREDENTIALS_FILE`` until the operator changes it."""
+    if user is not None:
+        _check_input(user, "x" * PASSWORD_MIN_CHARS)
+    with _locked_root(runtime_root) as fd:
+        _drop_credentials(fd, runtime_root)
+        return _generate(fd, runtime_root, user)
+
+
+def read_credentials(runtime_root: Path) -> Credentials | None:
+    """The generated sign-in still on disk, or None once the password was changed by hand."""
+    path = runtime_root / CREDENTIALS_FILE
+    data = _read_credential(runtime_root, CREDENTIALS_FILE, None, 4096)
+    if data is None:
+        return None
+    try:
+        value = json.loads(data)
+        user, password = value["user"], value["password"]
+        if not isinstance(user, str) or not isinstance(password, str) or set(value) != {"user", "password"}:
+            raise ValueError
+    except (ValueError, TypeError, KeyError, UnicodeError):
+        raise OperatorTokenError(f"operator credential {path} is not a sign-in record; delete it and run "
+                                 "looper auth set-password --generate") from None
+    return Credentials(user, password)
+
+
+def bootstrap(runtime_root: Path) -> bool:
+    """The first start of a runtime root: make its token and, unless a password is already there, a generated
+    sign-in. True only for the process that did it; concurrent starts wait on the root lock and see False. A root
+    that has a token is never touched, so an existing installation keeps what it has."""
+    with _locked_root(runtime_root) as fd:
+        if os.path.lexists(runtime_root / TOKEN_FILE):
+            return False
+        generated = not os.path.lexists(runtime_root / PASSWORD_FILE)
+        if generated:
+            # Before the token: a crash leaves a root that is still "new".
+            _generate(fd, runtime_root, None, clear_text_first=True)
+        ensure_token(runtime_root)
+        return generated
+
+
+def take_notice(runtime_root: Path) -> bool:
+    """True once per runtime root: the first caller creates the marker of the one-time notice."""
+    with _locked_root(runtime_root) as fd:
+        try:
+            marker = os.open(NOTICE_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        except FileExistsError:
+            return False
+        os.close(marker)
+        return True
+
+
 def load_password(runtime_root: Path) -> PasswordRecord | None:
     path = runtime_root / PASSWORD_FILE
-    fd = _open_root(runtime_root)
-    try:
-        data = _read_private(fd, PASSWORD_FILE, path)
-    finally:
-        os.close(fd)
+    return _parse_password(_read_credential(runtime_root, PASSWORD_FILE, None, 4096), path)
+
+
+def _parse_password(data: bytes | None, path: Path) -> PasswordRecord | None:
     if data is None:
         return None
     try:
@@ -319,6 +454,17 @@ class Sessions:
         self._clock = clock
         self._memory: list[_Session] = []
         self._reported: str | None = None
+        self._held = None if runtime_root is None else HeldFile(
+            runtime_root / SESSIONS_FILE, limit=_SESSIONS_MAX_BYTES, accept=_credential_file)
+        self._parsed: tuple[bytes, list[_Session]] | None = None
+        self._parsed_lock = threading.Lock()
+
+    def _forget(self) -> None:
+        """This process changed the store: the next read starts from the file."""
+        if self._held is not None:
+            with self._parsed_lock:
+                self._parsed = None
+            self._held.drop()
 
     def _digest(self, session_id: str, binding: bytes) -> str:
         message = b"looper-session-v1\0" + binding + b"\0" + session_id.encode("utf-8", "surrogatepass")
@@ -338,12 +484,8 @@ class Sessions:
             return list(self._memory)
         path = self._root / SESSIONS_FILE
         try:
-            fd = _open_root(self._root)
-            try:
-                data = _read_private(fd, SESSIONS_FILE, path, _SESSIONS_MAX_BYTES)
-            finally:
-                os.close(fd)
-            sessions = [] if data is None else _parse_sessions(data)
+            data = _read_credential(self._root, SESSIONS_FILE, self._held, _SESSIONS_MAX_BYTES)
+            sessions = [] if data is None else self._parse_cached(data)
         except (OperatorTokenError, OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
             reason = str(exc) if isinstance(exc, (OperatorTokenError, OSError)) else (
                 f"operator credential {path} is not a session store; {_remedy(path)}")
@@ -355,6 +497,17 @@ class Sessions:
         self._reported = None
         return sessions
 
+    def _parse_cached(self, data: bytes) -> list[_Session]:
+        """Parsed once per distinct content: the bytes are compared in full, never a timestamp or a size."""
+        with self._parsed_lock:
+            if self._parsed is not None and self._parsed[0] == data:
+                return list(self._parsed[1])
+            self._parsed = None
+        sessions = _parse_sessions(data)
+        with self._parsed_lock:
+            self._parsed = (data, sessions)
+        return list(sessions)
+
     def _write(self, dir_fd: int | None, sessions: list[_Session]) -> None:
         if dir_fd is None:
             self._memory = sessions
@@ -365,6 +518,8 @@ class Sessions:
             _write_private(dir_fd, SESSIONS_FILE, (json.dumps(value) + "\n").encode())
         except OSError as exc:
             raise OperatorTokenError(f"cannot write {self._root / SESSIONS_FILE}: {exc}") from None
+        finally:
+            self._forget()
 
     def _live(self, sessions: list[_Session]) -> list[_Session]:
         now = self._clock()
@@ -404,7 +559,10 @@ class Sessions:
                     logger.error("%s; ending every browser session instead", exc)
             # What can't be read or rewritten is removed, so a signed-out session never comes back.
             if fd is not None:
-                _drop_sessions(fd, self._root)
+                try:
+                    _drop_sessions(fd, self._root)
+                finally:
+                    self._forget()
 
     def prune(self) -> None:
         """Drop expired entries, and say at start when the store is unusable. Never raises."""
@@ -422,7 +580,10 @@ class Sessions:
             if fd is None:
                 self._memory = []
             else:
-                _drop_sessions(fd, self._root)
+                try:
+                    _drop_sessions(fd, self._root)
+                finally:
+                    self._forget()
 
 
 class SignInCodes:
@@ -594,3 +755,34 @@ def direct_loopback(headers: Mapping[str, str], *, peer_host: str | None) -> boo
 
 def expired_cookie(name: str) -> str:
     return f"{name}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+
+
+class PasswordCache:
+    """The password record for the server's checks. Each call re-reads the file's whole current content through a
+    held descriptor and parses again only when the bytes differ from the ones parsed last; a record that does not
+    parse is never kept. Memory only."""
+
+    def __init__(self, runtime_root: Path) -> None:
+        self._root = runtime_root
+        self._held = HeldFile(runtime_root / PASSWORD_FILE, limit=4096, accept=_credential_file)
+        self._lock = threading.Lock()
+        self._parsed: tuple[bytes, PasswordRecord] | None = None
+
+    def get(self) -> PasswordRecord | None:
+        with self._lock:
+            previous, self._parsed = self._parsed, None  # Kept again only after a good read and parse.
+            data = _read_credential(self._root, PASSWORD_FILE, self._held, 4096)
+            if data is None:
+                return None
+            if previous is not None and previous[0] == data:
+                self._parsed = previous
+                return previous[1]
+            record = _parse_password(data, self._root / PASSWORD_FILE)
+            if record is not None:
+                self._parsed = (data, record)
+            return record
+
+    def drop(self) -> None:
+        with self._lock:
+            self._parsed = None
+            self._held.drop()

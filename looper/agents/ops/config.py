@@ -57,7 +57,7 @@ async def answered(request: Awaitable[T]) -> T:
     except profile_registry.RegistryError as exc:
         raise OpError(ErrorCode.INVALID, str(exc), field=exc.field) from None
     except (catalog.CatalogError, SettingsError) as exc:
-        raise OpError(ErrorCode.INVALID, str(exc)) from None
+        raise OpError(ErrorCode.INVALID, str(exc), details=getattr(exc, "details", None)) from None
 
 
 async def project_named(raw: Any, *, manager_id: str | None = None,

@@ -33,6 +33,7 @@ RFC_TABLE: dict[str, ActionLevel | str] = {
     "looper_skill_propose": INSIDE, "looper_intents_recognize": OPERATOR,
     "looper_memory_propose": INSIDE,
     "looper_task_hold": INSIDE,
+    "looper_attention_ack": INSIDE, "looper_attention_undo": INSIDE,  # Looper's own acknowledgement rows
     "looper_session_search": INSIDE,  # reads earlier conversations stored by Looper
     "looper_reminder_list": INSIDE, "looper_reminder_create": OPERATOR, "looper_reminder_cancel": OPERATOR,
     "looper_task_pipeline": INSIDE, "looper_gates": "args",
@@ -217,6 +218,7 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "message_collection.mode_update": INSIDE,  # changes Looper's ingestion state
     "message_collection.run_now": MACHINE,  # starts a local read-only collector CLI
     "tasks.changes": MACHINE,  # reads a local task repository with read-only git commands
+    "task_manager_direct_sandbox.update": MACHINE,  # decides whether the task Manager's shell may run unsandboxed
 }
 
 

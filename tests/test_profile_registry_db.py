@@ -27,8 +27,9 @@ from tests.test_catalog_db import _Writer, _global_settings_request
 from tests.test_dsh_runtime import MODELS as DSH_MODELS, dsh_policy as dsh_policy
 from tests.role_support import EVERY_ROLE, ROLES_WITH_TOOLS, RUN_ONLY_ROLES
 
-# What a DSH profile serves: the roles with tools, and the advisor and its judge, which run without tools.
-DSH_ROLES = [*ROLES_WITH_TOOLS, "advisor", "advice_check"]
+# What a DSH profile serves: the roles with tools, and every role that runs without tools.
+DSH_ROLES = [*ROLES_WITH_TOOLS, "processor", "advisor", "advice_check", "leads_check", "outbound_check",
+             "memory_draft", "memory_retro"]
 from tests.builtin_support import BUILTIN_PROFILES, FROZEN_PROFILES, FROZEN_PROVIDERS, builtin_providers
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -93,6 +94,11 @@ async def _ok(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
     status, payload = await _call(method, path, body, **kwargs)
     assert status in (200, 201), (path, payload)
     return payload
+
+
+async def _processor_keeps_claude() -> None:
+    """The shared default serves the processor too: when the test picks another runtime, the processor keeps Claude."""
+    await _ok("PUT", "/api/agent-settings/roles/processor", {"profile_id": "agent-claude-code-sonnet-5-5"})
 
 
 def _version_claude(directory: Path, version: str = "2.1.285 (Claude Code)") -> str:
@@ -635,6 +641,7 @@ def test_codex_pairs_with_its_own_login_or_an_api_key_provider_of_openai_respons
         status, payload = await profile(cpa)
         assert status == 201
         # Every role can run it: the system layer selects it for all four.
+        await _processor_keeps_claude()
         await _ok("PUT", "/api/agent-settings/system", {"profile_id": payload["profile"]["profile_id"]})
         for provider_id in (chat, anthropic, "prov-claude-subscription"):
             status, payload = await profile(provider_id)
@@ -856,6 +863,7 @@ def test_omp_pairs_with_an_api_key_provider_of_any_of_its_apis_and_runs_every_ro
             assert status == 201, payload
             profiles.append(payload["profile"]["profile_id"])
         # Every role can run it: the system layer selects it for all four.
+        await _processor_keeps_claude()
         await _ok("PUT", "/api/agent-settings/system", {"profile_id": profiles[0]})
         # The Claude subscription is Claude Code's login, and OMP's own logins are not ones Looper uses.
         status, payload = await profile("prov-claude-subscription")
@@ -1066,6 +1074,7 @@ def test_grok_on_path_becomes_a_builtin_runtime_that_pairs_only_with_its_own_log
         assert payload["profile"]["cost"] == {"source": "runtime", "equivalent": True, "unpriced": []}
         (warning,) = payload["warnings"]
         assert "per-run spend caps do not stop its runs" in warning
+        await _processor_keeps_claude()
         await _ok("PUT", "/api/agent-settings/system", {"profile_id": payload["profile"]["profile_id"]})
         # Not another runtime's login, not an API key; and its login runs no other runtime.
         key = await _provider({
@@ -1221,6 +1230,7 @@ def test_pi_on_path_is_discovered_once_offers_every_role_and_refuses_other_auth_
             assert payload["profile"]["roles"] == roles
             made.append(payload["profile"]["profile_id"])
         for profile_id in made:
+            await _processor_keeps_claude()
             await _ok("PUT", "/api/agent-settings/system", {"profile_id": profile_id})
             for role in roles:
                 await _ok("PUT", f"/api/agent-settings/roles/{role}", {"profile_id": profile_id})

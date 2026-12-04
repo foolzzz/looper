@@ -42,7 +42,7 @@ from typing import Any
 import asyncpg
 
 from ..db import connection as db_connection, schedules as db_schedules, subscriptions as db_subs
-from . import leads_model, model_call, processor, triage_settings
+from . import leads_model, message_parts, model_call, processor, triage_settings
 from .agent_settings import AgentType
 
 logger = logging.getLogger(__name__)
@@ -1154,6 +1154,11 @@ async def execute(runs: Any, run_id: str, schedule: Mapping[str, Any], stream: M
         return False
     if runs._runtime_root is None:
         await end(status="failed", outcome="failed", error="this server cannot run a processor")
+        return False
+    # A run that spends only because the switch defaults to on first stores the operator's notice; no notice, no spend.
+    if kind in ("leads", "intents") and not await message_parts.default_on_notice(kind, schedule, pool):
+        await end(status="failed", outcome="failed", error="nothing was extracted: the notice that this switch is on "
+                  "by default could not be stored; the next run reads this window again")
         return False
     now = runs._clock()
     classification = await leads_model.classification_snapshot(pool) if kind == "intents" else None

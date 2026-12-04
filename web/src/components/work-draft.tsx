@@ -32,6 +32,7 @@ function snapshotFrom(view: TaskManagerProfileView): TaskManagerSnapshot {
     },
     inherit: true,
     selectedProfileId: view.override_profile_id,
+    warnings: view.warnings ?? [],
   };
 }
 

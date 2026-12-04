@@ -166,6 +166,29 @@ DASHBOARD_HEADERS = {
 
 V1_HEADERS = {"Cache-Control": "no-store"}
 
+# The dashboard build ships a small, fixed set of files; cap their cached bytes so a rebuilt
+# static directory cannot grow the cache without bound. LRU order is the dict's insertion order.
+# The per-file cap bounds the worst case at _STATIC_CACHE_MAX_ENTRIES * _STATIC_CACHE_MAX_FILE_BYTES;
+# a larger asset is still served, just read from disk on every request.
+_STATIC_CACHE_MAX_ENTRIES = 128
+_STATIC_CACHE_MAX_FILE_BYTES = 512 * 1024
+
+
+def _stat_or_read_static(
+        file_path: Path, resolved: Path,
+        cached_keys: frozenset[tuple[Path, int, int]]) -> tuple[tuple[Path, int, int], bytes | None]:
+    """Worker-thread job for a dashboard request: stat the resolved file, read it only on a miss.
+
+    Both the stat and the blocking open() stay off the event loop. The key snapshot is taken on
+    the loop thread, so the worker never touches the cache itself; ``None`` bytes mark a hit.
+    """
+    stat = os.stat(resolved)
+    key = (resolved, stat.st_mtime_ns, stat.st_size)
+    if key in cached_keys:
+        return key, None
+    return key, file_path.read_bytes()
+
+
 # The Manager's tools (``ops.service``).
 AGENT_API = "/api/agent/v1/"
 _RE_AGENT_OP = re.compile(r"^/api/agent/v1/ops/([a-z_]{1,64})$")
@@ -286,6 +309,9 @@ class AgentHTTPServer:
         self._supervisor = supervisor
         self._broadcaster = broadcaster or Broadcaster()
         self._static_dir = static_dir or default_static_dir()
+        # Dashboard file bytes keyed by the resolved (path, st_mtime_ns, st_size). The stat and any
+        # blocking open() run in a worker thread; only files at or below the per-file cap are stored.
+        self._static_cache: dict[tuple[Path, int, int], bytes] = {}
         # Where the agents' files live: project knowledge is materialized under it.
         self._runtime_root = runtime_root
         # The CLI's credential. Browsers use sessions, from a password or a one-time sign-in link.
@@ -295,10 +321,8 @@ class AgentHTTPServer:
         self._sign_in_codes = operator_auth.SignInCodes()
         self._login_limiter = operator_auth.LoginLimiter()
         self._sign_in_lock = asyncio.Lock()
-        self._password_lock = threading.Lock()
-        self._password_key: tuple[int, ...] | None = None
-        self._password: operator_auth.PasswordRecord | None = None
-        self._password_error: operator_auth.OperatorTokenError | None = None
+        self._password_cache = None if runtime_root is None else operator_auth.PasswordCache(runtime_root)
+        self._password_reported: str | None = None
         # The startup self-check (self_check.Check.to_dict), reported on /api/v1/system/status.
         self._self_checks = self_checks or []
         self._check_tasks: dict[str, asyncio.Task] = {}
@@ -1020,8 +1044,8 @@ class AgentHTTPServer:
                         result = {"signed_out": True}
                     # The password functions end the stored sessions; unused sign-in links end here.
                     self._sign_in_codes = operator_auth.SignInCodes()
-                    with self._password_lock:
-                        self._password_key = None
+                    if self._password_cache is not None:
+                        self._password_cache.drop()
                 return api_v1.OK, {"status": "ok", "result": result}
             if name == "system.check":
                 if self._ops_config is None:
@@ -1319,6 +1343,15 @@ class AgentHTTPServer:
         JSON body as its arguments and answers the protocol's object, 200 also for a refused call. Only the
         token of this server's Manager gets in, or a Planner's token, for that Planner's own tools
         (``ops.planner``)."""
+        from .runtimes.dsh_sdk import steer as sdk_steer
+
+        if (steering := sdk_steer.current()) is not None and steering.claims(headers.get("authorization")):
+            # A DSH sdk session's steer token: pull this session's messages, nothing else (no route takes text).
+            status, answer = steering.handle(method, path, headers.get("authorization"), body)
+            writer.write(_json_response(
+                {200: HTTP_200, 400: HTTP_400, 401: HTTP_401, 413: HTTP_413}.get(status, HTTP_404), answer))
+            await writer.drain()
+            return
         if self._planner_ops is not None and self._planner_ops.claims(headers.get("authorization")):
             await self._handle_planner_api(method, path, headers, body, writer)
             return
@@ -1429,7 +1462,7 @@ class AgentHTTPServer:
         still works (its Planner runs), for that task."""
         ops, header = self._planner_ops, headers.get("authorization")
         assert ops is not None
-        if not ops.authorized(header):
+        if not await ops.works(header):
             writer.write(_json_response(HTTP_401, {"error": "this Planner's token no longer works: its task ended or "
                                                             "a new Planner took over"}))
         elif path == f"{AGENT_API}tools" and method == "GET":
@@ -1969,32 +2002,18 @@ class AgentHTTPServer:
         await recheck_limits(self._worker_pool)
 
     def _password_record(self) -> operator_auth.PasswordRecord | None:
-        """Reads files: call it off the loop (``asyncio.to_thread``). The lock keeps the cache pair consistent."""
-        with self._password_lock:
-            return self._password_record_locked()
-
-    def _password_record_locked(self) -> operator_auth.PasswordRecord | None:
-        if self._runtime_root is None:
+        """Reads files: call it off the loop (``asyncio.to_thread``)."""
+        if self._password_cache is None:
             return None
         try:
-            info = os.stat(self._runtime_root / operator_auth.PASSWORD_FILE, follow_symlinks=False)
-            key = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode, info.st_uid)
-        except FileNotFoundError:
-            self._password_key, self._password, self._password_error = None, None, None
-            return None
-        except OSError as exc:
-            raise operator_auth.OperatorTokenError(f"cannot stat password file: {exc}") from None
-        if key != self._password_key:
-            self._password, self._password_error = None, None
-            try:
-                self._password = operator_auth.load_password(self._runtime_root)
-            except operator_auth.OperatorTokenError as exc:
-                self._password_error = exc
+            record = self._password_cache.get()
+            self._password_reported = None
+            return record
+        except operator_auth.OperatorTokenError as exc:
+            if str(exc) != self._password_reported:
                 logger.error("%s", exc)
-            self._password_key = key
-        if self._password_error:
-            raise self._password_error
-        return self._password
+                self._password_reported = str(exc)
+            raise
 
     def _session_cookie_name(self) -> str:
         return operator_auth.session_cookie_name(self._port)
@@ -2062,7 +2081,7 @@ class AgentHTTPServer:
             unusable = True
             status, error = HTTP_503, "the server's password file is unusable; see the server log"
         form = ("<form method=\"post\" action=\"/login\"><label>User name"
-                "<input name=\"username\" value=\"admin\" autocomplete=\"username\" required></label>"
+                "<input name=\"username\" autocomplete=\"username\" required></label>"
                 "<label>Password<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required>"
                 "</label><button type=\"submit\">Sign in</button></form>") if record else (
                 "<p>No password is set. To sign in from another machine, run <code>looper auth set-password</code> "
@@ -2235,7 +2254,7 @@ class AgentHTTPServer:
         if content_type is None:
             content_type = "application/octet-stream"
 
-        data = file_path.read_bytes()
+        data = await self._read_static_bytes(file_path, resolved)
         policy = "".join(f"{key}: {value}\r\n" for key, value in DASHBOARD_HEADERS.items())
         response_headers = (
             f"HTTP/1.1 {HTTP_200}\r\n"
@@ -2248,3 +2267,29 @@ class AgentHTTPServer:
         )
         writer.write(response_headers.encode("utf-8") + data)
         await writer.drain()
+
+    async def _read_static_bytes(self, file_path: Path, resolved: Path) -> bytes:
+        """Return dashboard bytes from the stat-keyed cache.
+
+        One worker-thread hop per request runs the ``os.stat`` (a cold filesystem call can stall
+        for hundreds of milliseconds on this host) and, only on a miss, the blocking open(). The
+        key uses the resolved path from the traversal/symlink checks, so equivalent request
+        spellings of one file share an entry. A changed mtime or size invalidates the entry, so a
+        rebuilt dashboard is picked up without a restart. Files larger than
+        ``_STATIC_CACHE_MAX_FILE_BYTES`` are served but never cached.
+        """
+        key, data = await asyncio.to_thread(
+            _stat_or_read_static, file_path, resolved, frozenset(self._static_cache))
+        if data is None:
+            cached = self._static_cache.pop(key, None)
+            if cached is not None:
+                self._static_cache[key] = cached  # refresh LRU position
+                return cached
+            # The entry was evicted between the key snapshot and this hop; re-read off the loop.
+            data = await asyncio.to_thread(file_path.read_bytes)
+        if len(data) <= _STATIC_CACHE_MAX_FILE_BYTES:
+            self._static_cache[key] = data
+            if len(self._static_cache) > _STATIC_CACHE_MAX_ENTRIES:
+                for stale_key in list(self._static_cache)[:-_STATIC_CACHE_MAX_ENTRIES]:
+                    del self._static_cache[stale_key]
+        return data

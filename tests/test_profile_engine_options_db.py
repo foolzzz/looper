@@ -268,6 +268,10 @@ def test_adding_plugins_to_a_profile_already_bound_to_such_a_role_is_refused(mon
         await dsh_plugin_switch.update(True)
         await pool.execute("INSERT INTO projects (id, name) VALUES ('project-one', 'One')")
         pid = (await _profile("Bound"))["profile_id"]
+        if path == "system":
+            # A shared default has to run the processor too unless the processor has a profile of its own.
+            await agent_setting_layers.put_layer(
+                "role", "processor", None, {"profile_id": "agent-claude-code-sonnet-5-5"})
         await _bind(path, role, pid, "project-one")
         error = await _refused(profile_registry.update_profile(pid, {"engine_options": {"dsh_plugins": [entry()]}}),
                                "role")

@@ -812,6 +812,12 @@ def commit(staged: Staged, *, runtime_root: Path, engine: Engine, expected: str 
             raise PluginError("tool_name_collision", "the plugin registers a tool with the name of a built-in tool: "
                               + ", ".join(clashes), details=clashes)
         tools = tuple(sorted(set(result.tools) - set(base_names)))
+        # ``looper_`` is Looper's own tool namespace (the platform tools plugin registers it at launch): a user
+        # plugin must not offer the model a tool there, and a clash is better refused here than at launch.
+        reserved = tuple(name for name in tools if name.startswith("looper_"))
+        if reserved:
+            raise PluginError("tool_name_reserved", "the plugin registers a tool in Looper's own looper_ namespace: "
+                              + ", ".join(reserved), details=reserved)
         if tree_fingerprint(staged.tree) != recomputed:
             raise PluginError("fingerprint_mismatch", "the plugin tree changed while it was checked")
         destination = _version_dir(runtime_root, recomputed)
