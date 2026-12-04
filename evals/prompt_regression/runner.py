@@ -1193,6 +1193,8 @@ TASK_SETS: dict[str, tuple[str, ...]] = {
     "hard": ("hidden_precondition", "rethink_bug", "misleading_error"),
     # Executable acceptance (RFC section 12): checks on, checks off, a trivial check, a rewritten test, a recheck.
     "acceptance": ("checks_per_criterion", "checks_off", "weak_check", "edited_test", "check_error_recheck"),
+    # Project sub-agents: explorers on, bounded by the project's budgets and counts, and the switch off.
+    "subagents": ("explorer_survey", "explorer_bounds", "explorer_off"),
     # The tasks whose pass or fail turns on the Planner's judgment: the opus tier (evals/README.md).
     "planner": ("dependent_steps", "parallel_parts", "interface_first", "supplement_replan", "supplement_no_change",
                 "requirement_edit", "roles_tester_docs", "roles_not_needed", "roles_multi_platform",

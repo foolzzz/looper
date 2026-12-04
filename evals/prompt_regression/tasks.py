@@ -2713,15 +2713,18 @@ def _spawn(goal: str, scope: list[str], **extra: Any) -> list[Any]:
 _EXPLORER_BOUNDS = {"subagents": "on", "subagent_budget_usd": 0.5, "subagent_task_budget_usd": 0.6,
                     "subagents_per_run": 2, "subagents_per_task": 3}
 
-def _explorers(count: int, *, budget_usd: float | None = None, task_budget_usd: float | None = None):
-    """Exactly ``count`` explorer runs by the task cost API's explorer role; each within the project's per-explorer
-    budget, all within its task budget."""
+def _explorers(count: int, *, most: int | None = None, budget_usd: float | None = None,
+               task_budget_usd: float | None = None):
+    """The explorer runs of the task cost API's explorer role. A fake run has exactly ``count`` (its script decides);
+    a real model chooses how many to spawn, so any number up to ``most`` (``count`` when not given) passes. Each is
+    within the project's per-explorer budget (on average), all within its task budget."""
     def check(detail: Mapping[str, Any], records: list[Mapping[str, Any]],
               events: Mapping[int, list[Mapping[str, Any]]]) -> str | None:
         explorer = ((detail.get("cost") or {}).get("by_role") or {}).get("explorer") or {}
         runs, spent = int(explorer.get("runs") or 0), float(explorer.get("cost_usd") or 0)
-        if runs != count:
-            return f"expected {count} explorer run(s), the task cost has {runs}"
+        fake = bool(records) and all(record.get("model") == "fake" for record in records)
+        if fake and runs != count or runs > (count if most is None else most):
+            return f"expected {count if fake or most is None else f'at most {most}'} explorer run(s), the task cost has {runs}"
         if budget_usd is not None and runs and spent / runs > budget_usd:
             return f"an explorer cost {spent / runs} on average, over its budget {budget_usd}"
         if task_budget_usd is not None and spent > task_budget_usd:
@@ -2744,7 +2747,7 @@ SUBAGENT_TASKS: tuple[EvalTask, ...] = (
         files=_SURVEY_FILES,
         init_git=True,
         project_fields=_EXPLORER_BOUNDS,
-        flow_check=_explorers(1, budget_usd=0.5, task_budget_usd=0.6),
+        flow_check=_explorers(1, most=3, budget_usd=0.5, task_budget_usd=0.6),
         expect={"min_steps": 1, "max_steps": 2},
         fake={
             "plan": _SURVEY_PLAN,
@@ -2762,14 +2765,16 @@ SUBAGENT_TASKS: tuple[EvalTask, ...] = (
     ),
     EvalTask(
         # Bounds the project sets: two explorers at once cannot both be reserved (task budget 0.60 against 0.50 each),
-        # and a run beyond subagents_per_run (2) is refused. Refusals spawn nothing and cost nothing.
+        # and a run beyond subagents_per_run (2) is refused. Refusals spawn nothing and cost nothing; whatever an
+        # explorer was not allowed to read, the step reads itself.
         id="explorer_bounds",
-        requirement=_SURVEY_REQUIREMENT,
+        requirement=_SURVEY_REQUIREMENT + " Start one explorer per module, all together, before you write; if one "
+                    "is refused, read that module yourself.",
         check=_survey_check,
         files=_SURVEY_FILES,
         init_git=True,
         project_fields=_EXPLORER_BOUNDS,
-        flow_check=_explorers(2, budget_usd=0.5, task_budget_usd=0.6),
+        flow_check=_explorers(2, most=2, budget_usd=0.5, task_budget_usd=0.6),
         expect={"min_steps": 1, "max_steps": 2},
         fake={
             "plan": _SURVEY_PLAN,
