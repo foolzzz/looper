@@ -27,6 +27,7 @@ from looper.agents.runtimes.dsh_sdk import (
     set_capability,
 )
 from looper.agents.runtimes.dsh_sdk import manager as sdk_manager
+from looper.agents.runtimes.dsh_sdk import process as sdk_process
 from looper.agents.runtimes.dsh_sdk import worker as sdk_worker
 from looper.agents.runtimes.dsh_sdk.runtime import real_role_allowed
 from tests.test_dsh_runtime import _run_launch
@@ -515,3 +516,82 @@ def test_the_runs_request_limit_is_handed_to_the_in_process_guard(setup, limit):
     guard = next(item for row in handle._composition.patch for item in row.get("insert", [])
                  if item["id"] == "looper-dsh-guard")
     assert guard["config"]["maxRequests"] == limit
+
+
+# -- the Worker's wiring to the admission gateway ---------------------------------------------------------------------
+
+
+def _launched(s, monkeypatch=None):
+    """A run launched on the fake process, with the fake's report of what it was given."""
+    report = s.tmp / "gateway-report.json"
+    s.argv.extend(["--report", str(report)])
+    handle = s.run()
+    asyncio.run(handle.launch())
+    return handle, json.loads(report.read_text())
+
+
+def test_the_workers_process_gets_the_gateway_and_a_token_over_the_channel_and_never_the_key(setup):
+    from looper.agents.runtimes.dsh_sdk_composition import GATEWAY_FD_ENV, KEY_ENV
+
+    s = setup("worker")
+    handle, report = _launched(s)
+    grant = handle._grant
+    try:
+        assert grant is not None
+        provider_key = "test-dsh-key"  # the key tests/test_dsh_runtime.py gives the launch's provider
+        # Nothing in the process's environment names or holds the key; the token is on the channel only.
+        assert KEY_ENV not in report["env"]
+        assert provider_key not in json.dumps(report["env"])
+        assert report["has_api_key"] is False
+        assert GATEWAY_FD_ENV in report["env"]
+        assert report["gateway_token"] == grant.token
+        assert grant.token not in json.dumps(report["env"])
+        # The composition points the provider at this run's gateway session, with no key of its own.
+        assert handle._composition.gateway is True
+        assert provider_key not in json.dumps(handle._composition.patch)
+        assert grant.base_url.startswith("http://127.0.0.1:") and grant.base_url.endswith("/" + handle._session_id)
+        assert grant.api_key == provider_key
+    finally:
+        asyncio.run(handle.end())
+
+
+def test_the_end_of_a_run_revokes_its_grant_and_the_gateway_then_refuses_its_token(setup):
+    import httpx
+
+    s = setup("worker")
+    handle = s.run()
+    grant = handle._grant
+    asyncio.run(_finish(handle))
+    assert grant.revoked is True
+    response = httpx.post(grant.base_url + "/v1/messages", content=b"{}", headers={"x-api-key": grant.token},
+                          timeout=10, trust_env=False)
+    assert response.status_code in (401, 403, 409), response.status_code  # refused, and never forwarded
+    assert response.status_code != 200
+
+
+def test_the_gateway_admits_a_request_only_while_looper_has_a_turn_open_on_the_session(setup):
+    s = setup("worker")
+    assert s.manager.turn_open("w-unknown") is False
+    handle = s.run()
+    grant = handle._grant
+    assert grant.turn_open() is False  # registered, nothing launched yet
+    asyncio.run(handle.launch())
+    try:
+        assert handle._process.state is sdk_process.ProcessState.READY
+        assert grant.turn_open() is False  # up and idle: no turn Looper opened
+    finally:
+        asyncio.run(handle.end())
+    assert grant.turn_open() is False  # the session is gone
+
+
+def test_a_turn_in_progress_is_what_the_grant_reports_as_open(setup, monkeypatch):
+    s = setup("worker")
+    handle = s.run()
+    asyncio.run(handle.launch())
+    try:
+        monkeypatch.setattr(handle._process, "_state", sdk_process.ProcessState.RUNNING)
+        assert handle._grant.turn_open() is True
+        assert s.manager.turn_open(handle._session_id) is True
+    finally:
+        monkeypatch.undo()
+        asyncio.run(handle.end())

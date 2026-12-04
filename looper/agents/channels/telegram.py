@@ -227,7 +227,8 @@ class TelegramChannelAdapter(ChannelAdapter):
             self._app.add_handler(CommandHandler("gates", self._durable(self._cmd_gates)))
             self._app.add_handler(CommandHandler("gate", self._durable(self._cmd_gate)))
             self._app.add_handler(CommandHandler("profile", self._durable(self._cmd_profile)))
-            self._app.add_handler(CommandHandler("todo", self._durable(self._cmd_todo), has_args=False))
+            # "/todo 知道了 <分类>" and "/todo 撤销" take arguments; _cmd_todo drops any other "/todo ...".
+            self._app.add_handler(CommandHandler("todo", self._durable(self._cmd_todo)))
             self._app.add_handler(
                 MessageHandler(filters.TEXT & ~filters.COMMAND, self._durable(self._on_message))
             )
@@ -874,7 +875,7 @@ class TelegramChannelAdapter(ChannelAdapter):
         except Exception:
             logger.warning("%s: cannot read whether /todo is on; dropped", self._channel_id, exc_info=True)
             return
-        if on:
+        if on and attention.is_command(update.message.text or ""):
             await self._forward_command(update)
 
     async def _on_message(self, update: Any, context: Any) -> None:

@@ -27,8 +27,9 @@ from tests.test_catalog_db import _Writer, _global_settings_request
 from tests.test_dsh_runtime import MODELS as DSH_MODELS, dsh_policy as dsh_policy
 from tests.role_support import EVERY_ROLE, ROLES_WITH_TOOLS, RUN_ONLY_ROLES
 
-# What a DSH profile serves: the roles with tools, and the advisor and its judge, which run without tools.
-DSH_ROLES = [*ROLES_WITH_TOOLS, "advisor", "advice_check"]
+# What a DSH profile serves: the roles with tools, and every role that runs without tools.
+DSH_ROLES = [*ROLES_WITH_TOOLS, "processor", "advisor", "advice_check", "leads_check", "outbound_check",
+             "memory_draft", "memory_retro"]
 from tests.builtin_support import BUILTIN_PROFILES, FROZEN_PROFILES, FROZEN_PROVIDERS, builtin_providers
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
