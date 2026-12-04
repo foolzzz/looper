@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from ... import claude_cli
 from ...run_usage import Price, Usage
+from ...turn_request_cap import DEFAULT_REQUEST_CAP
 from .. import ApiProtocol, StopMethod
 from ..api.adapter import KEY_ENV
 from ..api.loop import TurnTools
@@ -39,7 +40,7 @@ class Descriptor:
     effort: str | None
     context_window: int | None
     system_prompt_file: str
-    max_requests: int = 30
+    max_requests: int = DEFAULT_REQUEST_CAP
     session: str | None = None
     add_dirs: tuple[str, ...] = ()
     read_only: bool = False
@@ -214,7 +215,7 @@ class RunnerSession:
         self._tools = tools
 
     def set_turn_budget(self, *, provider_id: str, model: str, price: Price | None,
-                        limits: Callable[[], Awaitable[TurnLimits]], max_requests: int = 30) -> None:
+                        limits: Callable[[], Awaitable[TurnLimits]], max_requests: int = DEFAULT_REQUEST_CAP) -> None:
         self._budget = dict(provider_id=provider_id, model=model, price=price, limits=limits,
                             max_requests=min(max_requests, self._descriptor.max_requests)
                             if self._descriptor else max_requests)

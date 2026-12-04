@@ -546,6 +546,9 @@ class RuntimeAdapter(ABC):
     result_shapes: ClassVar[frozenset[ResultShape] | None] = None
     # Runs and calls tools inside looper serve, with no executable to find or probe.
     in_process: ClassVar[bool] = False
+    # A resident session whose model requests per turn are limited by the role's max_turns (``turn_request_cap``):
+    # the runner runtimes and the API runtime. The others pass max_turns on as a CLI flag, or ignore it.
+    caps_turn_requests: ClassVar[bool] = False
     platform_tools_in_process: ClassVar[bool] = False
     # Verified launch modes; narrower modes must be declared explicitly by each runtime.
     launch_modes: ClassVar[frozenset[LaunchMode]] = frozenset({LaunchMode.FULL})

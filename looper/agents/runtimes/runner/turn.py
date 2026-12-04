@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal, TypedDict, get_args
 
 from ...run_usage import Price, Usage
+from ...turn_request_cap import DEFAULT_REQUEST_CAP
 from .. import pricing
 from ..api.loop import ToolCall, ToolOutcome, TurnTools
 from ..api.tools import invalid_arguments
@@ -65,7 +66,7 @@ def _add(before: Usage, current: Usage) -> Usage:
 class RunnerTurn:
     def __init__(self, *, session_id: str, trace_id: str, role: Literal["manager", "planner", "worker", "reviewer"],
                  tools: TurnTools, provider_id: str, model: str, price: Price | None,
-                 limits: Callable[[], Awaitable[TurnLimits]], max_requests: int = 30,
+                 limits: Callable[[], Awaitable[TurnLimits]], max_requests: int = DEFAULT_REQUEST_CAP,
                  prior_totals: Usage | None = None, prior_model_usage: Mapping[str, Usage] | None = None,
                  cancel: Callable[[str], Awaitable[None]] | None = None) -> None:
         if role not in ("manager", "planner", "worker", "reviewer"):

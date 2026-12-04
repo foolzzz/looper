@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from ... import child_env
 from ..agent_settings import AgentType
+from ..turn_request_cap import DEFAULT_REQUEST_CAP, request_cap
 from ..chat_scopes import LaunchMode
 from ..library import ItemKind
 from ..profile_registry import RegistryError
@@ -37,7 +38,7 @@ _RESIDENT_ROLES = (AgentType.MANAGER, AgentType.PLANNER)
 _ROLES = (*_RESIDENT_ROLES, AgentType.WORKER, AgentType.REVIEWER)
 READ_ONLY_TOOLS = ("read", "glob", "grep")
 RUN_TOOLS = (*READ_ONLY_TOOLS, "write", "edit", "bash")
-RUN_MAX_REQUESTS = 1000
+RUN_MAX_REQUESTS = DEFAULT_REQUEST_CAP
 
 
 @functools.cache
@@ -70,6 +71,7 @@ class DshRunnerRuntime(DshRuntime):
     room_push = RoomPush.RUNNER
     hosts_runs = platform_tools_in_process = can_interrupt = True
     isolation_id = "dsh-runner/v1"
+    caps_turn_requests = True
     # A routed Manager session (``Access.PLATFORM_TOOLS``) runs with no built-in tool: see ``_descriptor``.
     launch_modes = frozenset({LaunchMode.PLATFORM_TOOLS, LaunchMode.FULL})
 
@@ -144,7 +146,8 @@ class DshRunnerRuntime(DshRuntime):
             raise RuntimeUnsupported("the DSH runner supports Manager and Planner resident sessions only")
         self._check_executable(executable)
         self.environment(launch)
-        return self._descriptor(launch, self._runner_prompt(prompt_file, launch, cwd)).to_argv()
+        return self._descriptor(launch, self._runner_prompt(prompt_file, launch, cwd),
+                                max_requests=request_cap(max_turns)).to_argv()
 
     def run_command(self, executable: str, **kwargs) -> list[str]:
         launch = kwargs.get("launch")

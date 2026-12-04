@@ -8,6 +8,7 @@ from .. import agent_settings, api_v1, env_guard
 from ..acp_guards import refuse_client_selection
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL, _OBJ, _NULL_OBJ
 from ..model_uses import Incompatibility
+from ..turn_request_cap import MAX_TURNS_LIMIT
 from ..ops import ErrorCode, OpError
 from ..ops.config import answered
 from ..ops.settings import _Place, _checked, _layers, _raises_a_cap, _shown_value, LIMIT_NOTE
@@ -84,14 +85,17 @@ PROJECT_AGENT_SETTINGS = _object({
     **PROVIDER_NOTICES,
 }, ["project_id", "limits", "project", "roles"], closed=True)
 ROLE_CONFIG_PATCH = _object({
-    "display_name": _STR, "enabled": _BOOL, "system_prompt": _STR, "max_turns": _INT,
+    "display_name": _STR, "enabled": _BOOL, "system_prompt": _STR,
+    "max_turns": {"type": "integer", "minimum": 0, "maximum": MAX_TURNS_LIMIT},
     "timeout_seconds": _INT, "extra_args": _NULL_OBJ, "metadata": _NULL_OBJ,
 }, [], closed=True)
 ROLE_CONFIG_PATCH["description"] = (
+    "max_turns is a whole number from 0 to 100000: the Claude Code CLI's turn limit (0: none) and, on the DSH, Pi "
+    "and API runtimes, the model requests one turn or one-shot run may make (0: the default, 10000). "
     "Only role config fields are writable. role/default_prompt/created_at/updated_at are read-only; "
     "runtime/llm_profile_id were removed. For harness_prompt/model/max_concurrency use "
     "agent_settings.update_role (POST /api/v1/agent_settings/update_role); select model via profile_id.")
-ROLE_CONFIG = _object({"role": ROLE, **ROLE_CONFIG_PATCH["properties"], "default_prompt": _STR,
+ROLE_CONFIG = _object({"role": ROLE, **{**ROLE_CONFIG_PATCH["properties"], "max_turns": _INT}, "default_prompt": _STR,
                        "created_at": _STR, "updated_at": _STR}, closed=True)
 
 RESULTS = {"settings.set": _object({
