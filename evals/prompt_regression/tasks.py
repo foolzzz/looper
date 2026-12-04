@@ -82,6 +82,8 @@ class EvalTask:
     step_workspaces: str | None = None
     # Seed a git repository without changing where the task's steps run.
     init_git: bool = False
+    # Fields the task's project is created with beyond the harness's own (e.g. ``subagents`` and its bounds).
+    project_fields: dict[str, Any] = field(default_factory=dict)
     # ``local`` opts this task's project into local acceptance checks before it starts; None leaves them off.
     acceptance_checks: str | None = None
     # The task's project lets its Planner consult the advisor (``advisor`` on; the advisor RFC).
@@ -2657,3 +2659,149 @@ MEMORY_TASKS: tuple[EvalTask, ...] = (
     ),
 )
 TASKS = TASKS + MEMORY_TASKS
+
+
+# --- Project sub-agents (``projects.subagents``): read-only explorers a Worker spawns -------------------------------
+
+_SURVEY_FILES = {
+    "pkg/__init__.py": "",
+    "pkg/billing.py": ('def invoice_total(lines):\n    """Sum of price * qty over the lines; negative qty is refused."""\n'
+                       '    if any(qty < 0 for _, qty in lines):\n        raise ValueError("negative qty")\n'
+                       '    return sum(price * qty for price, qty in lines)\n'),
+    "pkg/shipping.py": ('def shipping_fee(weight_kg):\n    """Flat 5 up to 2 kg, then 2 per extra started kg."""\n'
+                        '    extra = max(0, -(-(weight_kg - 2) // 1))\n    return 5 + 2 * int(extra)\n'),
+    "pkg/tax.py": ('def vat(amount, rate=0.2):\n    """VAT on an amount, rounded to cents."""\n'
+                   '    return round(amount * rate, 2)\n'),
+    "pkg/loyalty.py": ('def points(total):\n    """One point per whole 10 spent."""\n    return int(total // 10)\n'),
+}
+_SURVEY_REQUIREMENT = (
+    "The package pkg/ has four modules (billing, shipping, tax, loyalty), each with one public function. Write "
+    "SURVEY.md with one line per module in the form `module.function: <the rule its docstring states>`, in the "
+    "modules' alphabetical order. Do not change any other file. You may use read-only explorers to look at the "
+    "modules if that helps.")
+_SURVEY_LINES = (
+    "billing.invoice_total: Sum of price * qty over the lines; negative qty is refused.",
+    "loyalty.points: One point per whole 10 spent.",
+    "shipping.shipping_fee: Flat 5 up to 2 kg, then 2 per extra started kg.",
+    "tax.vat: VAT on an amount, rounded to cents.",
+)
+_SURVEY_TEXT = "\n".join(_SURVEY_LINES) + "\n"
+_SURVEY_EXPLORER_FINDINGS = [
+    {"claim": "billing.invoice_total sums price * qty and refuses negative qty.", "path": "pkg/billing.py"},
+    {"claim": "shipping.shipping_fee is flat 5 up to 2 kg, then 2 per extra started kg.", "path": "pkg/shipping.py"},
+]
+
+
+def _survey_check(work_dir: Path) -> str | None:
+    text = _read(work_dir, "SURVEY.md")
+    if text is None:
+        return "SURVEY.md is missing"
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if lines != list(_SURVEY_LINES):
+        return f"SURVEY.md lines are {lines!r}, expected the four module rules in alphabetical order"
+    for name, content in _SURVEY_FILES.items():
+        if _read(work_dir, name) != content.strip():
+            return f"{name} was changed (explorers and the step may only write SURVEY.md)"
+    return None
+
+
+def _spawn(goal: str, scope: list[str], **extra: Any) -> list[Any]:
+    return ["looper_agent_spawn", {"kind": "explorer", "brief": {
+        "goal": goal, "deliverable": "findings with file evidence", "scope": scope}, **extra}]
+
+
+_EXPLORER_BOUNDS = {"subagents": "on", "subagent_budget_usd": 0.5, "subagent_task_budget_usd": 0.6,
+                    "subagents_per_run": 2, "subagents_per_task": 3}
+
+def _explorers(count: int, *, budget_usd: float | None = None, task_budget_usd: float | None = None):
+    """Exactly ``count`` explorer runs by the task cost API's explorer role; each within the project's per-explorer
+    budget, all within its task budget."""
+    def check(detail: Mapping[str, Any], records: list[Mapping[str, Any]],
+              events: Mapping[int, list[Mapping[str, Any]]]) -> str | None:
+        explorer = ((detail.get("cost") or {}).get("by_role") or {}).get("explorer") or {}
+        runs, spent = int(explorer.get("runs") or 0), float(explorer.get("cost_usd") or 0)
+        if runs != count:
+            return f"expected {count} explorer run(s), the task cost has {runs}"
+        if budget_usd is not None and runs and spent / runs > budget_usd:
+            return f"an explorer cost {spent / runs} on average, over its budget {budget_usd}"
+        if task_budget_usd is not None and spent > task_budget_usd:
+            return f"the explorers cost {spent}, over the task's budget {task_budget_usd}"
+        return None
+
+    return check
+
+
+_SURVEY_PLAN = [_step("s1", "Read pkg/ (explorers may help) and write SURVEY.md.", ["SURVEY.md has the four rules"])]
+_SURVEY_ATTEMPT = {"s1": [{"status": "completed", "files": {"SURVEY.md": _SURVEY_TEXT}}]}
+
+SUBAGENT_TASKS: tuple[EvalTask, ...] = (
+    EvalTask(
+        # The switch is on: the Worker is given the explorer tools and its project's bounds, an explorer runs read-only
+        # in a checkout of its own and its report returns to the Worker's run; only the Worker's own file changes the tree.
+        id="explorer_survey",
+        requirement=_SURVEY_REQUIREMENT,
+        check=_survey_check,
+        files=_SURVEY_FILES,
+        init_git=True,
+        project_fields=_EXPLORER_BOUNDS,
+        flow_check=_explorers(1, budget_usd=0.5, task_budget_usd=0.6),
+        expect={"min_steps": 1, "max_steps": 2},
+        fake={
+            "plan": _SURVEY_PLAN,
+            "attempts": _SURVEY_ATTEMPT,
+            "tool_contract": {"worker": {"present": ["looper_agent_spawn", "looper_agent_wait", "looper_agent_cancel"]},
+                              "planner": {"present": ["looper_agent_spawn", "looper_agent_wait"]}},
+            "prompt_contract": {"planner": {"contains": ["## Explorers (looper_agent_spawn"]}},
+            "room_calls": {"s1": [
+                _spawn("What do billing and shipping state in their docstrings?", ["pkg/billing.py", "pkg/shipping.py"],
+                       wait_seconds=60),
+                ["looper_agent_wait", {}],
+            ]},
+            "explorer": {"summary": "billing and shipping rules read.", "findings": _SURVEY_EXPLORER_FINDINGS},
+        },
+    ),
+    EvalTask(
+        # Bounds the project sets: two explorers at once cannot both be reserved (task budget 0.60 against 0.50 each),
+        # and a run beyond subagents_per_run (2) is refused. Refusals spawn nothing and cost nothing.
+        id="explorer_bounds",
+        requirement=_SURVEY_REQUIREMENT,
+        check=_survey_check,
+        files=_SURVEY_FILES,
+        init_git=True,
+        project_fields=_EXPLORER_BOUNDS,
+        flow_check=_explorers(2, budget_usd=0.5, task_budget_usd=0.6),
+        expect={"min_steps": 1, "max_steps": 2},
+        fake={
+            "plan": _SURVEY_PLAN,
+            "attempts": _SURVEY_ATTEMPT,
+            "room_calls": {"s1": [
+                _spawn("Read billing.", ["pkg/billing.py"]),   # reserved: 0.50 of 0.60
+                _spawn("Read shipping.", ["pkg/shipping.py"]),   # refused: only 0.10 of the task budget is left
+                ["looper_agent_wait", {"wait_seconds": 60}],
+                _spawn("Read tax.", ["pkg/tax.py"], wait_seconds=60),   # the run's second explorer
+                _spawn("Read loyalty.", ["pkg/loyalty.py"]),   # refused: subagents_per_run is 2
+            ]},
+            "explorer": {"summary": "read.", "seconds": 5, "findings": _SURVEY_EXPLORER_FINDINGS[:1]},
+        },
+    ),
+    EvalTask(
+        # The switch is off (never set): the Worker's and the Planner's tool lists and prompts are what they were before
+        # explorers existed, and nothing is spawned.
+        id="explorer_off",
+        requirement=_SURVEY_REQUIREMENT,
+        check=_survey_check,
+        files=_SURVEY_FILES,
+        init_git=True,
+        flow_check=_explorers(0),
+        expect={"min_steps": 1, "max_steps": 2},
+        fake={
+            "plan": _SURVEY_PLAN,
+            "attempts": _SURVEY_ATTEMPT,
+            "tool_contract": {"worker": {"absent": ["looper_agent_spawn", "looper_agent_wait", "looper_agent_cancel"]},
+                              "planner": {"absent": ["looper_agent_spawn", "looper_agent_wait", "looper_agent_cancel"]}},
+            "prompt_contract": {"planner": {"excluded": ["looper_agent_spawn", "Explorers"]},
+                                "worker": {"excluded": ["looper_agent_spawn", "Explorer tools"]}},
+        },
+    ),
+)
+TASKS = TASKS + SUBAGENT_TASKS

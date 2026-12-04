@@ -861,6 +861,7 @@ def run_task(
             raise EvalError(f"{task.id} needs the operator's notes, and the server has no notes root")
         write_notes(notes_root, work_dir, task.operator_notes)
         project["operator_notes"] = "on"
+    project.update(task.project_fields)
     if task.vault:
         if vault_dir is None:
             raise EvalError(f"{task.id} needs the knowledge vault, and the server has no eval vault")

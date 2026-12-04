@@ -308,11 +308,62 @@ def _bind_journal_refs(value: Any, message: str) -> Any:
     return value
 
 
+def _check_tools(script: dict[str, Any], role: str, rpc: Any) -> None:
+    """A script's ``tool_contract`` (``{role: {"present": [...], "absent": [...]}}``): the tools the run's MCP server
+    lists for this role. A mismatch fails the run (the case's check then sees an incomplete task)."""
+    contract = (script.get("tool_contract") or {}).get(role)
+    if not contract:
+        return
+    listed = {tool["name"] for tool in rpc("tools/list", {})["result"]["tools"]}
+    problems = [f"{name} is not listed" for name in contract.get("present", []) if name not in listed]
+    problems += [f"{name} is listed" for name in contract.get("absent", []) if name in listed]
+    if problems:
+        raise RuntimeError(f"{role} tool listing: " + "; ".join(problems))
+
+
+def _check_prompt(script: dict[str, Any], role: str, system_prompt: str) -> None:
+    """A script's ``prompt_contract`` (``{role: {"contains": [...], "excluded": [...]}}``) over the system prompt."""
+    contract = (script.get("prompt_contract") or {}).get(role)
+    if not contract:
+        return
+    problems = [f"missing: {text}" for text in contract.get("contains", []) if text not in system_prompt]
+    problems += [f"excluded: {text}" for text in contract.get("excluded", []) if text in system_prompt]
+    if problems:
+        raise RuntimeError(f"{role} system prompt: " + "; ".join(problems))
+
+
+_EXPLORER_MARKER = "You are a read-only explorer for a Looper task."
+EXPLORER_COST = 0.02
+
+
+def _explorer(script: dict[str, Any], args: list[str], stdin: _Stdin) -> None:
+    """A read-only explorer: checks it was launched with only the reading tools, reads the evidence files its
+    script names (so a missing one fails the run) and ends with the report the script gives, plus the files it
+    read. It writes nothing."""
+    stdin.readline()
+    tools = args[args.index("--tools") + 1] if "--tools" in args else ""
+    if tools != "Read,Glob,Grep":
+        raise RuntimeError(f"explorer launched with tools {tools!r}")
+    spec = script.get("explorer") or {}
+    for finding in spec.get("findings", []):
+        if not os.path.isfile(os.path.join(os.getcwd(), finding["path"])):
+            raise RuntimeError(f"explorer evidence {finding['path']} is not in its checkout")
+    time.sleep(float(spec.get("seconds", 0)))
+    report = {"summary": spec.get("summary", "Read the files."),
+              "findings": [{"claim": item["claim"], "evidence": {"path": item["path"], "lines": [1, 1]}}
+                           for item in spec.get("findings", [])],
+              "open_questions": [], "confidence": "high"}
+    _answer("fake-explorer", "Done.\n" + json.dumps(report, ensure_ascii=False), EXPLORER_COST)
+
+
+
 def _planner(script: dict[str, Any], args: list[str], stdin: _Stdin) -> None:
     cost = 0.0
     broken = 0
     calls = script.get("planner_calls") or {}
-    rpc = _mcp(args) if calls else None
+    rpc = _mcp(args) if calls or (script.get("tool_contract") or {}).get("planner") else None
+    if rpc is not None:
+        _check_tools(script, "planner", rpc)
     retried: dict[str, int] = {}
     rechecked: dict[str, int] = {}
     while (line := stdin.readline()) is not None:
@@ -398,7 +449,9 @@ def _worker(script: dict[str, Any], system_prompt: str, stdin: _Stdin, args: lis
     step = re.search(r"^Your step: (\S+)$", system_prompt, re.MULTILINE)
     label = step.group(1) if step else ""
     calls = (script.get("room_calls") or {}).get(label) or []
-    rpc = _mcp(args) if calls else None
+    rpc = _mcp(args) if calls or (script.get("tool_contract") or {}).get("worker") else None
+    if rpc is not None:
+        _check_tools(script, "worker", rpc)
     tools = {tool["name"]: tool for tool in rpc("tools/list", {})["result"]["tools"]} if calls else {}
     inbox: list[dict[str, Any]] | None = None
     for name, arguments in calls:
@@ -791,6 +844,8 @@ def main(argv: list[str]) -> int:
             or "You are Looper's chat assistant for this conversation." in system_prompt
             or "You are Looper's task assistant for one API client." in system_prompt):
         _manager(scenarios_path, args, stdin, system_prompt)
+    elif _EXPLORER_MARKER in system_prompt:
+        _explorer(script, args, stdin)
     elif "## Your answer (required; code reads it)" in system_prompt:  # a consult of a run's session
         _consult(script, stdin)
     elif _ADVISOR_MARKER in system_prompt:
@@ -800,8 +855,10 @@ def main(argv: list[str]) -> int:
     elif review:
         _reviewer(script, system_prompt, stdin)
     elif worker:
+        _check_prompt(script, "worker", system_prompt)
         _worker(script, system_prompt, stdin, args)
     else:
+        _check_prompt(script, "planner", system_prompt)
         _planner(script, args, stdin)
     return 0
 
