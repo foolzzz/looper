@@ -1672,6 +1672,44 @@ async def _run_agent_system_watched(
                     await lease.release()
 
 
+# The start-up exposure verdict's self-check; None when the sign-in needs no word (nothing else changes).
+_exposure_check: self_check.Check | None = None
+
+
+def _exposure_gate(ops: OpsConfig) -> None:
+    """Decide, before anything listens or connects, whether this server may start with this bind address and
+    dashboard credential. A refusal exits non-zero. Never logs a user name or password."""
+    global _exposure_check
+    from . import exposure, operator_auth
+
+    root = ops.runtime_root
+    try:
+        if operator_auth.bootstrap(root):
+            logger.info("generated a dashboard sign-in in %s (0600); show it with looper auth show-password",
+                        root / operator_auth.CREDENTIALS_FILE)
+        state, detail = exposure.password_state(root)
+    except operator_auth.OperatorTokenError as exc:
+        logger.error("looper serve cannot start: %s", exc)
+        raise SystemExit(1) from None
+    verdict = exposure.decide(ops, state, detail)
+    _exposure_check = None
+    if verdict.kind is exposure.Kind.REFUSE:
+        logger.error("%s", verdict.message)
+        raise SystemExit(1)
+    if verdict.kind is exposure.Kind.START_WARN:
+        logger.warning("%s", verdict.message)
+        _exposure_check = self_check.Check("exposure", "Dashboard sign-in", self_check.WARN, verdict.message,
+                                           "put an https reverse proxy in front and set [server] public_url")
+    elif verdict.kind is exposure.Kind.START_NOTICE_ONCE:
+        try:
+            if operator_auth.take_notice(root):
+                logger.warning("%s", verdict.message)
+        except (operator_auth.OperatorTokenError, OSError) as exc:
+            logger.warning("%s (could not record that this was shown: %s)", verdict.message, exc)
+        # The notice is the log line above and nothing more: a self-check line would repeat it on every start
+        # (self_check.log_problems logs every WARN) and keep `looper service status` reporting a problem.
+
+
 def _pending_advisory_checks() -> list[list[self_check.Check]]:
     # Each probe owns its slots; Claude's CLI probe also checks its login.
     groups = (
@@ -1682,6 +1720,8 @@ def _pending_advisory_checks() -> list[list[self_check.Check]]:
         (("lark_cli", "Lark channel"),), (("git", "git"),), (("projects_root", "Projects root"),),
         (("provider_limits", "Provider quotas"),),
     )
+    if _exposure_check is not None:
+        groups += ((("exposure", "Dashboard sign-in"),),)
     from .runtimes import agy as agy_runtime
     if agy_runtime.enabled():
         groups += ((("agy_login", "Agy login"),),)
@@ -1725,6 +1765,8 @@ async def _advisory_startup_checks(snapshot: list[dict[str, str]], database: sel
             asyncio.to_thread(self_check.check_projects_root, projects_root),
             self_check.provider_limit_checks(),
         )
+        if _exposure_check is not None:
+            probes += (asyncio.sleep(0, _exposure_check),)
         # Keep the disabled path's checks unchanged; every enabled probe needs its own slots.
         from .runtimes import agy as agy_runtime
         if agy_runtime.enabled():
@@ -1774,6 +1816,7 @@ def serve_agent(
     _configure_logging(ops.log_level)
     for warning in ops.warnings:
         logger.warning("%s", warning)
+    _exposure_gate(ops)
 
     resolved_work_dir = work_dir or Path.cwd()
 
