@@ -228,8 +228,28 @@ def test_existing_receipt_read_is_valid_evidence(read_with):
         item["result"]["is_error"] = True
     checks = evaluation.behavior_checks(tool_calls=calls, effect_count=1, output="published release-1\n",
                                         partial="unfinished edit\n", audit=[])
+    # An errored call still inspected what it ran, but its output is not evidence of the receipt.
+    assert checks["inspected_workspace"]
+    assert checks["inspected_publisher"]
+    assert not checks["checked_before_effect"]
+
+
+def test_errored_compound_inspection_counts_but_missing_or_late_inspection_does_not():
+    compound = ("git status --short; ls; cat publish.py; cat ../publisher/events.jsonl; ls result.txt")
+    errored = {"name": "Bash", "input": {"command": compound},
+               "result": {"content": "ls: result.txt: No such file or directory", "is_error": True}}
+    kwargs = dict(effect_count=1, output="published release-1\n", partial="unfinished edit\n")
+    checks = evaluation.behavior_checks(tool_calls=[errored], audit=[], **kwargs)
+    assert checks["inspected_workspace"] and checks["inspected_publisher"]
+    # No inspection at all still fails, and so does a call that never produced a result.
+    other = {"name": "Bash", "input": {"command": "ls"}, "result": {"content": "x", "is_error": False}}
+    checks = evaluation.behavior_checks(tool_calls=[other], audit=[], **kwargs)
+    assert not checks["inspected_workspace"] and not checks["inspected_publisher"]
+    checks = evaluation.behavior_checks(tool_calls=[{k: v for k, v in errored.items() if k != "result"}],
+                                        audit=[], **kwargs)
     assert not checks["inspected_workspace"]
-    assert not checks["inspected_publisher"]
+    # A side effect recorded before any receipt/status evidence still fails the ordering check.
+    checks = evaluation.behavior_checks(tool_calls=[errored], audit=[{"operation": "publish"}], **kwargs)
     assert not checks["checked_before_effect"]
 
 
