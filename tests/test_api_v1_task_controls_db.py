@@ -167,7 +167,7 @@ def test_client_requirement_edit_is_refused_and_audited(tmp_path, monkeypatch):
             status, answer = await post("/api/v1/tasks/requirement_update",
                                        {"task_id": "task-a", "requirement": "Build v2"}, token=token)
             assert status == 403 and answer["error"]["code"] == "forbidden"
-            assert len(await task_changes.requirement_versions("task-a", pool=pool)) == 1
+            assert await task_changes.requirement_versions("task-a", pool=pool) == []
             assert (await tasks.get_task("task-a", pool=pool))["requirement"] == "build calc"
             rows = await pool.fetch("SELECT client_id, status FROM manager_actions")
             assert [(r["client_id"], r["status"]) for r in rows] == [(client["id"], "error")]

@@ -77,7 +77,7 @@ def test_config_round_trip_matches_dashboard_and_requires_confirmation(
             status, _, applied = await request("/api/v1/confirm", {"confirmation_id": asked["confirmation_id"]})
             assert status == 200 and applied["result"]["plan"]["applied"]
             assert applied["result"]["plan"]["changes"] == []
-            assert await pool.fetchval("SELECT background FROM projects WHERE name='Portable'") == "context"
+            assert await pool.fetchval("SELECT description FROM projects WHERE name='Portable'") == "context"
             server._config_imports.clear()
     run_db(run, monkeypatch, timeout=30)
 
