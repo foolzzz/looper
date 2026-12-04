@@ -54,6 +54,7 @@ class Reason(str, Enum):
     HEAD_DETACHED = "head_detached"
     PRIVATE_TMPDIR_UNUSABLE = "private_tmpdir_unusable"
     REF_SYMLINK = "ref_symlink"
+    SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED = "sandbox_required_runtime_unsupported"
 
 
 class Predicate(str, Enum):
