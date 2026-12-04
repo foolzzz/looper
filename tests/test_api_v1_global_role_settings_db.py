@@ -90,6 +90,33 @@ def test_role_patch_rejects_unknown_readonly_removed_and_moved_fields(tmp_path, 
     run_db(run, monkeypatch, timeout=30)
 
 
+@pytest.mark.parametrize("value", [-1, 100_001, "abc", "30", 1.5, True, None])
+@pytest.mark.parametrize("role", ["planner", "manager", "worker", "reviewer"])
+def test_max_turns_refuses_out_of_range_values_and_keeps_the_stored_one(tmp_path, monkeypatch, clients, role, value):
+    async def run(pool):
+        async with _configured(tmp_path) as server:
+            await _post(server, "roles/update", {"role": role, "fields": {"max_turns": 41}})
+            status, body = await _post(server, "roles/update", {"role": role, "fields": {
+                "max_turns": value, "system_prompt": "Must not save"}})
+            assert status == 400 and body["error"]["code"] == "invalid"
+            config = await role_configs.get_config(role)
+            assert config["max_turns"] == 41 and config["system_prompt"] != "Must not save"
+    run_db(run, monkeypatch, timeout=30)
+
+
+@pytest.mark.parametrize("value", [0, 1, 100_000])
+def test_max_turns_accepts_zero_one_and_the_upper_bound(tmp_path, monkeypatch, clients, value):
+    from looper.agents.turn_request_cap import load_request_cap
+
+    async def run(pool):
+        async with _configured(tmp_path) as server:
+            status, body = await _post(server, "roles/update", {"role": "planner", "fields": {"max_turns": value}})
+            assert status == 200 and _result("roles.update", body)["max_turns"] == value
+            assert await load_request_cap("planner") == (value or 10_000)  # 0: not set, the default
+            assert await load_request_cap("manager") == 10_000  # another role's value is its own
+    run_db(run, monkeypatch, timeout=30)
+
+
 @pytest.mark.parametrize("clear_env", [None, []])
 def test_global_layer_precedence_env_replacement_and_nullable_inheritance(tmp_path, monkeypatch, clients, clear_env):
     async def run(pool):

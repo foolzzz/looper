@@ -230,10 +230,18 @@ def test_runner_turn_and_direct_handoff_bind_fresh_tools_and_budget(agent_db, mo
         await manager._handle(_web("Answer once"))
         assert isinstance(session.tools, ManagerTurnTools)
         first, launch = session.budget, manager._process.launch
+        assert first["max_requests"] == 10_000  # no max_turns on the Manager's role: the default, no longer 30
+        rows = {"manager": {"max_turns": 12}, "planner": {"max_turns": 9999}}
+
+        async def get_config(role):
+            return rows[role]
+
+        monkeypatch.setattr("looper.db.role_configs.get_config", get_config)
         monkeypatch.setattr(manager, "_load_agent_settings", AsyncMock(return_value=AgentSettings(max_budget_usd=2)))
         assert await first["limits"]() == {"run_cap": 2, "task_cap": None, "task_spent": 0}
         await manager._handoff(module.session_switch.session_lost("runner unavailable"), manager._process, TurnCancel())
         assert session.budget is not first and session.budget["price"] is launch.price
+        assert session.budget["max_requests"] == 12  # the Manager's own max_turns, read at the handoff turn
         assert session.budget["provider_id"] == launch.profile.provider.id and session.budget["model"] == launch.model
         assert isinstance(session.tools, module._HandoffTools) and await session.tools.specs() == []
         assert await session.budget["limits"]() == await first["limits"]()

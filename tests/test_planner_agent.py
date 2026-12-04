@@ -73,6 +73,10 @@ def test_every_shipped_runtime_keeps_a_planner_read_only(runtime: str, read_only
 
 @pytest.mark.parametrize("read_only", [False, True])
 def test_exchange_binds_in_process_tools_and_runner_caps(agent_db, monkeypatch, tmp_path, read_only):
+    _exchange_binds_caps(agent_db, monkeypatch, tmp_path, read_only)
+
+
+def _exchange_binds_caps(agent_db, monkeypatch, tmp_path, read_only, expected_cap=10_000):
     from types import SimpleNamespace
     from unittest.mock import Mock
     from looper.agents.agent_settings import AgentSettings, Launch
@@ -102,12 +106,26 @@ def test_exchange_binds_in_process_tools_and_runner_caps(agent_db, monkeypatch, 
         assert budget["provider_id"] == launch.profile.provider.id and budget["price"] is launch.price
         assert await budget["limits"]() == {"run_cap": 2, "task_cap": 8, "task_spent": 3}
         assert await budget["limits"]() == {"run_cap": 1, "task_cap": 8, "task_spent": 3}
+        # The Planner's own max_turns (not another role's, and not a hard-coded 30); none set: the default.
+        assert budget["max_requests"] == expected_cap
         if read_only:
             agent._ops.begin_turn.assert_called_once_with(agent._token, read_only=True)
         else:
             agent._ops.begin_turn.assert_called_once_with(agent._token)
         agent._ops.end_turn.assert_called_once_with(agent._token)
     asyncio.run(run())
+
+
+def test_planner_turn_reads_its_roles_max_turns_at_the_start_of_the_turn(agent_db, monkeypatch, tmp_path):
+    rows = {"planner": {"max_turns": 77}, "manager": {"max_turns": 5}}
+
+    async def get_config(role):
+        return rows[role]
+
+    monkeypatch.setattr("looper.db.role_configs.get_config", get_config)
+    _exchange_binds_caps(agent_db, monkeypatch, tmp_path, False, expected_cap=77)
+    rows["planner"] = {"max_turns": 0}  # not set again: the default, from the next turn
+    _exchange_binds_caps(agent_db, monkeypatch, tmp_path, False, expected_cap=10_000)
 
 
 @pytest.mark.parametrize(("runtime", "pid", "expected"), [
