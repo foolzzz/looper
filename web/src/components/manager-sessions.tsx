@@ -9,7 +9,7 @@ import { callV1 } from "@/lib/v1";
 /** One row of `manager_sessions.list`. `context_tokens` stays null until context accounting lands. */
 export interface ManagerSessionRow {
   key: string;
-  kind: "main" | "group" | "dm";
+  kind: "main" | "group" | "dm" | "operator";
   name: string;
   resident: boolean;
   last_active_at: string | null;
@@ -39,7 +39,9 @@ interface SessionList {
   sessions: ManagerSessionRow[];
 }
 
-const KIND: Record<ManagerSessionRow["kind"], string> = { main: "主会话", group: "群", dm: "他人私聊" };
+const KIND: Record<ManagerSessionRow["kind"], string> = {
+  main: "主会话", group: "群", dm: "他人私聊", operator: "操作者会话",
+};
 const RESET = "重置这个会话？管家会忘掉这里之前的对话，下一条消息开一个新会话。";
 
 function isList(value: SessionList | { status: string }): value is SessionList {

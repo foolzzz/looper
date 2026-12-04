@@ -897,21 +897,35 @@ export interface ManagerSessionView {
   choices: ManagerProfileChoice[];
 }
 
-export async function fetchManagerSession(managerId = "manager", signal?: AbortSignal): Promise<ManagerSessionView> {
-  const result = await callV1<ManagerSessionView>("/api/v1/manager_session/get",
-    managerId === "manager" ? {} : { manager: managerId }, { signal });
+export async function fetchManagerSession(
+  managerId = "manager",
+  signal?: AbortSignal,
+  /** An operator session's thread id; absent reads the main session, as before. */
+  sessionId?: string,
+): Promise<ManagerSessionView> {
+  const body: Record<string, unknown> = {
+    ...(managerId === "manager" ? {} : { manager: managerId }),
+    ...(sessionId ? { session_id: sessionId } : {}),
+  };
+  const result = await callV1<ManagerSessionView>("/api/v1/manager_session/get", body, { signal });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
 
-/** Choose the Manager session's Agent Profile; null follows Settings. */
+/** Choose the Manager session's Agent Profile; null follows Settings. With `sessionId`, the choice is stored on that
+ * operator session instead of the main session. */
 export async function setManagerSessionProfile(
   profileId: string | null,
   managerId = "manager",
+  sessionId?: string,
 ): Promise<ManagerSessionView & { effect: ManagerSessionEffect; text: string }> {
+  const body: Record<string, unknown> = {
+    profile_id: profileId,
+    ...(managerId === "manager" ? {} : { manager: managerId }),
+    ...(sessionId ? { session_id: sessionId } : {}),
+  };
   const result = await callV1<ManagerSessionView & { effect: ManagerSessionEffect; text: string }>(
-    "/api/v1/manager_session/select_profile",
-    managerId === "manager" ? { profile_id: profileId } : { profile_id: profileId, manager: managerId });
+    "/api/v1/manager_session/select_profile", body);
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
