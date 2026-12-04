@@ -896,7 +896,7 @@ worktree 任务的工作区改成 `git clone --shared`（借用主仓库的对�
 
 ### 25.14 DSH runner 路径上的任务管家
 
-runner 路径（`[runtimes] dsh = "runner"`）声明 `task_manager_launch`，不声明 `shell_sandbox`；CLI 路径两者都不声明，DSH 的 CLI Profile 对任务管家仍以第 4 节的类型化原因拒绝，拒绝文字点名 `[runtimes] dsh = "runner"`。本节是它的边界，其余沙箱章节只适用于 Claude Code。
+runner 路径（`[runtimes] dsh = "runner"`）声明 `task_manager_launch`，不声明 `shell_sandbox`；CLI 路径两者都不声明，DSH 的 CLI Profile 对任务管家仍以类型化原因 `task_manager_runtime_unsupported` 拒绝，拒绝文字点名 `[runtimes] dsh = "runner"`。本节是它的边界，其余沙箱章节只适用于 Claude Code。
 
 - **没有 OS 沙箱：** 直接会话的 `bash` 以用户身份运行，能碰操作者的真实检出目录、网络和本机端口。边界只有三层：工具集（`read`、`glob`、`grep`、`write`、`edit`、`bash` 加进程内的 `task_status`、`task_requirement_set`，编排模式只有读工具和 `task_status`）、文件工具的 roots（只有任务目录，不加知识或链接目录；路径先 realpath 再比对）、不载入任何 MCP 服务器。bash 不受 roots 约束，这是残余风险，不能声称挡得住；简报如实告诉模型。
 - **谁能把任务管家挪到没有沙箱的运行时：** 只有操作者。Manager 的 `looper_agent_profiles` 工具、API 客户端的 `profiles.update` 和客户端的配置导入一律 `forbidden`/`operator_only`；操作者的保存在 `task_manager_direct_sandbox` 为 `required` 时以 `sandbox_required_runtime_unsupported` 拒绝，否则保存并返回 `task_manager_runtime_without_sandbox` 通知。任务级选择（`tasks.task_manager_profile_set`）和草稿的 `task_manager_profile_id` 本身是操作者专用操作，走同一个判定并带同一个通知。
