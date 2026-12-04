@@ -401,8 +401,9 @@ def test_a_mark_taken_without_waiting_is_written_before_shutdown_returns(tmp_pat
         first, second = _user(), _user()
         bus.journal.append(first)
         bus.journal.append(second)
-        bus.settle_soon([first.message_id])  # no await: nothing is written yet
-        assert first.message_id in [e.message_id for e in bus.journal.undelivered()]
+        bus.settle_soon([first.message_id])  # no await: counted at once, nothing is on disk yet
+        assert [e.message_id for e in bus.journal.undelivered()] == [second.message_id]
+        assert not (tmp_path / ".local" / "agent-bus" / "delivered.txt").exists()
         await bus.shutdown()
         assert [e.message_id for e in bus.journal.undelivered()] == [second.message_id]
 

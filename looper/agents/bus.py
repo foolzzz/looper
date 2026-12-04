@@ -123,6 +123,10 @@ class MessageJournal:
         self._delivered.update(message_ids)
         WRITES.record("delivered")
 
+    def note_delivered(self, message_ids: Sequence[str]) -> None:
+        """Count ids as delivered in memory only; the caller queues the durable write."""
+        self._delivered.update(message_ids)
+
     async def mark_delivered_many_async(self, message_ids: Sequence[str]) -> None:
         await self.run_exclusive(self.mark_delivered_many, tuple(message_ids))
 
@@ -290,9 +294,9 @@ class MessageBus:
 
     def settle_soon(self, message_ids: Sequence[str]) -> None:
         """``settle_many`` without waiting, for a caller that must not yield (the stop path: the turn has to be told
-        to stop and the replies queued before anything else runs). The mark is still written in call order with every
-        other journal mutation, and ``shutdown`` waits for it; a failed write is logged and the message replays after
-        a restart."""
+        to stop and the replies queued before anything else runs). The ids count as delivered at once; the mark is
+        written in call order with every other journal mutation, and ``shutdown`` waits for it; a failed write is
+        logged and the message replays after a restart."""
         async def mark() -> None:
             try:
                 await self._journal.mark_delivered_many_async(ids)
@@ -301,6 +305,9 @@ class MessageBus:
                                exc_info=True)
 
         ids = tuple(message_ids)
+        # Counts as delivered in this process at once (the user stopped it: nothing here may hand it out again); the
+        # queued write is what a restart sees, and it re-adds the ids if a compaction cleared them meanwhile.
+        self._journal.note_delivered(ids)
         task = asyncio.get_running_loop().create_task(mark())
         self._settling.add(task)
         task.add_done_callback(self._settling.discard)
