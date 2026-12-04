@@ -1029,6 +1029,8 @@ class AgentHTTPServer:
                          principal: api_v1.Principal, *, json_export: Callable[..., Awaitable[Any]] | None = None
                          ) -> tuple[str, dict[str, Any]]:
         name = operation.operation_id
+        # The password and session operations; other operator-only ones (configuration, system check) are not them.
+        credential = name.startswith("auth.")
         # Refuse before validating arguments: credential requests never enter the ops argument audit trail.
         if operation.operator_only and principal.kind != "operator":
             return api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
@@ -1044,10 +1046,10 @@ class AgentHTTPServer:
                     schema = {**schema, "properties": {**schema["properties"], "password": {"type": "string"}}}
                 data = check_arguments(schema, data)
             except OpError:
-                if operation.operator_only:
+                if credential:
                     raise OpError(ErrorCode.INVALID, "invalid credential request") from None
                 raise
-            if operation.operator_only:
+            if credential:
                 if self._runtime_root is None:
                     raise OpError(ErrorCode.UNAVAILABLE, "the server has no runtime root")
                 async with self._sign_in_lock:
@@ -1121,7 +1123,7 @@ class AgentHTTPServer:
         except OpError as exc:
             return api_v1.error(exc.code, str(exc))
         except ValueError:
-            return api_v1.error(ErrorCode.INVALID, "invalid credential request" if operation.operator_only
+            return api_v1.error(ErrorCode.INVALID, "invalid credential request" if credential
                                 else "invalid request")
         except Exception:
             # No exception text or traceback: credential failures must not expose request values.

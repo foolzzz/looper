@@ -96,3 +96,21 @@ def test_the_guard_sees_a_credential_field() -> None:
     schema = {"type": "object", "properties": {"provider": {"type": "object", "properties": {"api_key": {}}}}}
     assert _credential_fields(schema) == [".provider.api_key"]
     assert _credential_fields({"properties": {"secrets_left_out": {}, "input_tokens": {}}}) == []
+
+
+@pytest.mark.parametrize("operation_id", ["system.check", "config.import_preview", "config.import_apply"])
+def test_an_operator_only_operation_that_is_not_a_credential_one_signs_nobody_out(
+        tmp_path: Path, clients: Any, operation_id: str) -> None:
+    from looper.agents import operator_auth
+
+    path, body = OPERATOR_ONLY[operation_id]
+
+    async def run() -> None:
+        async with _serving(tmp_path) as server:
+            session = await asyncio.to_thread(server._sessions.create, operator_auth.LINK_SESSION)
+            status, _, answer = await _send(server, f"POST {path}", _bearer(TOKEN), body)
+            assert not (answer or {}).get("result", {}).get("signed_out")
+            assert status != 200 or "signed_out" not in str(answer)
+            assert await asyncio.to_thread(server._sessions.valid, session, operator_auth.LINK_SESSION)
+
+    asyncio.run(run())

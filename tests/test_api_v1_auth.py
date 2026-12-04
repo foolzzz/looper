@@ -143,7 +143,7 @@ def test_whoami_for_a_client_on_loopback(tmp_path: Path, clients: SimpleNamespac
 @pytest.mark.parametrize(("headers", "peer", "host"), [
     ({"Authorization": "Bearer lpc_unknown"}, "127.0.0.1", "127.0.0.1"),
     ({}, "127.0.0.1", "127.0.0.1"),
-    ({"Authorization": f"Bearer {CLIENT_TOKEN}", "Host": "example.com"}, "127.0.0.1", "0.0.0.0"),
+    ({"Authorization": f"Bearer {CLIENT_TOKEN}", "Host": "10.0.0.5"}, "127.0.0.1", "0.0.0.0"),
     ({"Authorization": f"Bearer {CLIENT_TOKEN}", "X-Forwarded-For": "10.0.0.1"}, "127.0.0.1", "127.0.0.1"),
     ({"Authorization": f"Bearer {CLIENT_TOKEN}", "Forwarded": "for=10.0.0.1"}, "127.0.0.1", "127.0.0.1"),
     ({"Authorization": f"Bearer {CLIENT_TOKEN}"}, "192.168.1.20", "127.0.0.1"),
