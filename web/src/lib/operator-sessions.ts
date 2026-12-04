@@ -53,11 +53,11 @@ export function isOperatorRow(row: ManagerSessionRow | OperatorSessionRow): row 
 /** The rename operation's result: the updated row plus the name it had before. */
 export type RenamedOperatorSession = OperatorSessionRow & { previous_name: string };
 
-async function call<T>(path: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+async function call<T extends object>(path: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   const result = await callV1<T>(path, body, signal ? { signal } : undefined);
   // A 202 confirmation never applies to these registry operations (confirms=False).
   if ("status" in result) throw new Error("The server asked for a confirmation this client does not handle.");
-  return result;
+  return result as T;
 }
 
 /** List the default Manager's sessions, including every operator session (active and archived). */

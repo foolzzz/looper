@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { OperatorSessionSwitcher } from "@/components/operator-session-switcher";
 import { callV1, V1Error } from "@/lib/v1";
 
@@ -57,7 +57,7 @@ const SESSION_VIEW = {
 describe("Operator session switcher", () => {
   let container: HTMLDivElement;
   let root: Root;
-  let onSelect: ReturnType<typeof vi.fn>;
+  let onSelect: Mock<(sessionId: string | null) => void>;
 
   beforeEach(() => {
     vi.resetAllMocks();
@@ -66,7 +66,7 @@ describe("Operator session switcher", () => {
       if (path === "/api/v1/manager_session/get") return Promise.resolve(SESSION_VIEW);
       return Promise.reject(new Error(`unexpected call ${path}`));
     });
-    onSelect = vi.fn();
+    onSelect = vi.fn<(sessionId: string | null) => void>();
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);

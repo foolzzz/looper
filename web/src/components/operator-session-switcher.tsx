@@ -233,7 +233,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
             <button
               type="button"
               disabled={disabled || row.state === "archived"}
-              onClick={() => onSelect(row.session_id)}
+              onClick={() => { onSelect(row.session_id); setOpen(false); }}
               className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default"
               title={row.state === "archived" ? "Restore the session to open it" : row.session_id}
             >
@@ -284,7 +284,7 @@ export function OperatorSessionSwitcher({ operatorThreadId, onSelect, disabled }
                   <button
                     type="button"
                     disabled={disabled}
-                    onClick={() => onSelect(null)}
+                    onClick={() => { onSelect(null); setOpen(false); }}
                     className="min-w-0 flex-1 truncate text-left text-sm"
                   >
                     {MAIN_FALLBACK}

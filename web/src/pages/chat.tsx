@@ -1167,7 +1167,9 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       !controller.signal.aborted &&
       requested.managerId === currentRef.current.managerId &&
       requested.sessionId === currentRef.current.sessionId;
-    fetchManagerSession(target.id, controller.signal).then((view) => fresh() && setNewPanel(view)).catch((err) => {
+    fetchManagerSession(
+      target.id, controller.signal, target.id === MANAGER_TARGET.id ? operatorThreadId ?? undefined : undefined,
+    ).then((view) => fresh() && setNewPanel(view)).catch((err) => {
       if (!fresh() || (err instanceof Error && err.name === "AbortError")) return;
       setNewPanel({
       session: { active: false, runtime: null, profile_id: null }, selected: null,
