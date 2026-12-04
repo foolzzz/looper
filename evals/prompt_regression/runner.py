@@ -1021,6 +1021,11 @@ def run_task(
                           for row in listed if row.get("project_id") == owned]
             detail = {**detail, "memory_candidates": candidates,
                       "activity_summaries": [str(row.get("summary") or "") for row in _all_activity(api, task_id)]}
+        if task.project_fields.get("subagents"):
+            # The refusals the admission code recorded, in order: why each refused explorer was refused.
+            detail = {**detail, "subagent_refusals": [
+                (row.get("metadata") or {}).get("reason") for row in _all_activity(api, task_id)
+                if row.get("kind") == "subagent_refused"]}
         acceptance = None
         if any(step.get("checks") for step in (detail.get("steps") or [])):
             evidence = api.post("/api/v1/task_evidence/get", {"task": task_id})["result"]

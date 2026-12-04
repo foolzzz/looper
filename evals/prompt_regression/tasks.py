@@ -2712,12 +2712,19 @@ def _spawn(goal: str, scope: list[str], **extra: Any) -> list[Any]:
 
 _EXPLORER_BOUNDS = {"subagents": "on", "subagent_budget_usd": 0.5, "subagent_task_budget_usd": 0.6,
                     "subagents_per_run": 2, "subagents_per_task": 3}
+# explorer_bounds: admission gives an explorer min(its own budget, what is left of the task's budget) and refuses below
+# the minimum run budget (0.10). After one explorer reserves 0.50, 0.05 is left of 0.55: below the minimum, so the next
+# spawn is refused for the task budget alone. Once that explorer ends only its spend (0.02) counts and 0.53 is left.
+_BOUNDS_CASE = {**_EXPLORER_BOUNDS, "subagent_task_budget_usd": 0.55}
 
 def _explorers(count: int, *, most: int | None = None, budget_usd: float | None = None,
-               task_budget_usd: float | None = None):
+               task_budget_usd: float | None = None, refusals: list[str] | None = None,
+               spawn_calls: int | None = None):
     """The explorer runs of the task cost API's explorer role. A fake run has exactly ``count`` (its script decides);
-    a real model chooses how many to spawn, so any number up to ``most`` (``count`` when not given) passes. Each is
-    within the project's per-explorer budget (on average), all within its task budget."""
+    a real model chooses how many to spawn, so any number up to ``most`` (``count`` when not given) passes. Each
+    explorer run is within the project's per-explorer budget on its own, all within its task budget. ``refusals``
+    (fake only) are the reasons the admission code recorded for the refused spawns, in order, and ``spawn_calls`` the
+    spawn calls the Worker made (admitted plus refused); a real run may refuse for these reasons only."""
     def check(detail: Mapping[str, Any], records: list[Mapping[str, Any]],
               events: Mapping[int, list[Mapping[str, Any]]]) -> str | None:
         explorer = ((detail.get("cost") or {}).get("by_role") or {}).get("explorer") or {}
@@ -2725,10 +2732,26 @@ def _explorers(count: int, *, most: int | None = None, budget_usd: float | None 
         fake = bool(records) and all(record.get("model") == "fake" for record in records)
         if fake and runs != count or runs > (count if most is None else most):
             return f"expected {count if fake or most is None else f'at most {most}'} explorer run(s), the task cost has {runs}"
-        if budget_usd is not None and runs and spent / runs > budget_usd:
-            return f"an explorer cost {spent / runs} on average, over its budget {budget_usd}"
+        if budget_usd is not None:
+            over = [(r.get("agent_id"), r.get("cost_usd")) for r in records
+                    if str(r.get("agent_id") or "").startswith("explorer") and float(r.get("cost_usd") or 0) > budget_usd]
+            if over:
+                return f"an explorer cost more than its own budget {budget_usd}: {over}"
         if task_budget_usd is not None and spent > task_budget_usd:
             return f"the explorers cost {spent}, over the task's budget {task_budget_usd}"
+        if refusals is not None:
+            seen = list(detail.get("subagent_refusals") or [])
+            if fake and seen != refusals:
+                return f"the refused spawns' reasons are {seen!r}, expected {refusals!r}"
+            if not fake and not set(seen) <= set(refusals):
+                return f"a spawn was refused for {sorted(set(seen) - set(refusals))}, not for a bound this case sets"
+        if spawn_calls is not None and fake:
+            made = sum(1 for rows in events.values() for row in rows
+                       for block in ((row.get("event") or row).get("message") or {}).get("content") or []
+                       if isinstance(block, Mapping) and block.get("type") == "tool_use"
+                       and str(block.get("name")).endswith("looper_agent_spawn"))
+            if made != spawn_calls:
+                return f"the Worker made {made} spawn call(s), expected {spawn_calls}"
         return None
 
     return check
@@ -2764,8 +2787,9 @@ SUBAGENT_TASKS: tuple[EvalTask, ...] = (
         },
     ),
     EvalTask(
-        # Bounds the project sets: two explorers at once cannot both be reserved (task budget 0.60 against 0.50 each),
-        # and a run beyond subagents_per_run (2) is refused. Refusals spawn nothing and cost nothing; whatever an
+        # Bounds the project sets: two explorers at once cannot both be reserved (task budget 0.55 against 0.50 each:
+        # 0.05 is left, below the 0.10 minimum, so the second spawn is refused for "budget"), and a run beyond
+        # subagents_per_run (2) is refused ("limit_run"); the judge reads each refusal's recorded reason. Refusals spawn nothing and cost nothing; whatever an
         # explorer was not allowed to read, the step reads itself.
         id="explorer_bounds",
         requirement=_SURVEY_REQUIREMENT + " Start one explorer per module, all together, before you write; if one "
@@ -2773,18 +2797,19 @@ SUBAGENT_TASKS: tuple[EvalTask, ...] = (
         check=_survey_check,
         files=_SURVEY_FILES,
         init_git=True,
-        project_fields=_EXPLORER_BOUNDS,
-        flow_check=_explorers(2, most=2, budget_usd=0.5, task_budget_usd=0.6),
+        project_fields=_BOUNDS_CASE,
+        flow_check=_explorers(2, most=2, budget_usd=0.5, task_budget_usd=0.55, refusals=["budget", "limit_run"],
+                              spawn_calls=4),
         expect={"min_steps": 1, "max_steps": 2},
         fake={
             "plan": _SURVEY_PLAN,
             "attempts": _SURVEY_ATTEMPT,
             "room_calls": {"s1": [
                 _spawn("Read billing.", ["pkg/billing.py"]),   # reserved: 0.50 of 0.60
-                _spawn("Read shipping.", ["pkg/shipping.py"]),   # refused: only 0.10 of the task budget is left
+                _spawn("Read shipping.", ["pkg/shipping.py"]),   # refused (budget): only 0.05 of the task budget is left
                 ["looper_agent_wait", {"wait_seconds": 60}],
                 _spawn("Read tax.", ["pkg/tax.py"], wait_seconds=60),   # the run's second explorer
-                _spawn("Read loyalty.", ["pkg/loyalty.py"]),   # refused: subagents_per_run is 2
+                _spawn("Read loyalty.", ["pkg/loyalty.py"]),   # refused (limit_run): subagents_per_run is 2
             ]},
             "explorer": {"summary": "read.", "seconds": 5, "findings": _SURVEY_EXPLORER_FINDINGS[:1]},
         },
@@ -2802,8 +2827,10 @@ SUBAGENT_TASKS: tuple[EvalTask, ...] = (
         fake={
             "plan": _SURVEY_PLAN,
             "attempts": _SURVEY_ATTEMPT,
-            "tool_contract": {"worker": {"absent": ["looper_agent_spawn", "looper_agent_wait", "looper_agent_cancel"]},
-                              "planner": {"absent": ["looper_agent_spawn", "looper_agent_wait", "looper_agent_cancel"]}},
+            # Absent by name, and every listed tool the default-off family froze has its frozen bytes and order.
+            "tool_contract": {
+                "worker": {"absent": ["looper_agent_spawn", "looper_agent_wait", "looper_agent_cancel"], "frozen": True},
+                "planner": {"absent": ["looper_agent_spawn", "looper_agent_wait", "looper_agent_cancel"], "frozen": True}},
             "prompt_contract": {"planner": {"excluded": ["looper_agent_spawn", "Explorers"]},
                                 "worker": {"excluded": ["looper_agent_spawn", "Explorer tools"]}},
         },

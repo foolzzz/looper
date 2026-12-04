@@ -323,11 +323,44 @@ def _check_tools(script: dict[str, Any], role: str, rpc: Any) -> None:
     contract = (script.get("tool_contract") or {}).get(role)
     if not contract:
         return
-    listed = {tool["name"] for tool in rpc("tools/list", {})["result"]["tools"]}
+    tools = rpc("tools/list", {})["result"]["tools"]
+    listed = {tool["name"] for tool in tools}
     problems = [f"{name} is not listed" for name in contract.get("present", []) if name not in listed]
     problems += [f"{name} is listed" for name in contract.get("absent", []) if name in listed]
+    if contract.get("frozen"):
+        problems += _frozen_listing_problems(role, tools)
     if problems:
         raise RuntimeError(f"{role} tool listing: " + "; ".join(problems))
+
+
+# The room's inbox and watch tools are worded per run by the room's input mode (pushed runs), whatever the explorer
+# switch says: their bytes are not part of the comparison, their presence and order are.
+_MODE_WORDED = frozenset({"looper_room_inbox", "looper_room_watch"})
+
+
+def _frozen_listing_problems(role: str, tools: list[dict[str, Any]]) -> list[str]:
+    """The listing's bytes against the frozen default-off family (``tests/fixtures/subagents_default_off.json``,
+    ``tools:each`` and ``tools:order``): every listed tool the family froze has its frozen bytes (sha256 of the sorted
+    compact JSON, as ``tests/test_subagents_default_off.py`` hashes it), and the frozen tools come in the frozen order.
+    Tools the family does not freeze (other features') are not judged, and neither are the bytes of ``_MODE_WORDED``."""
+    import hashlib
+
+    frozen = json.loads((Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "subagents_default_off.json")
+                        .read_text(encoding="utf-8"))["surfaces"]
+    order = frozen["tools:order"][role]
+    problems = []
+    for tool in tools:
+        if tool["name"] in frozen["tools:each"] and tool["name"] not in _MODE_WORDED:
+            digest = hashlib.sha256(json.dumps(tool, ensure_ascii=False, sort_keys=True,
+                                               separators=(",", ":")).encode()).hexdigest()
+            if digest != frozen["tools:each"][tool["name"]]:
+                problems.append(f"{tool['name']}'s listing differs from the frozen bytes")
+    seen = [tool["name"] for tool in tools if tool["name"] in order]
+    if seen != [name for name in order if name in seen]:
+        problems.append(f"the frozen tools are listed as {seen}, not in the frozen order")
+    if not seen:
+        problems.append("none of the frozen tools is listed (the comparison would be empty)")
+    return problems
 
 
 def _check_prompt(script: dict[str, Any], role: str, system_prompt: str) -> None:
