@@ -115,5 +115,6 @@ def test_instructions_send_the_operators_own_progress_notes_to_digest():
     digest_line = " ".join(triage_run.INSTRUCTIONS.split("- digest:")[1].split("- ignore:")[0].split())
     assert "the operator's own progress or status notes" in digest_line
     # The wording ties "own" to the participant marker extraction renders for the operator.
-    assert "marked （用户本人）" in digest_line
-    assert "Another person's progress note does not qualify" in digest_line
+    assert "participant marked （用户本人）" in digest_line
+    assert "A reply or acknowledgement to someone else's message is not such a note" in digest_line
+    assert "neither is another person's progress note" in digest_line
