@@ -170,9 +170,12 @@ jobs:
             # entrypoint initializes the new cluster. The throwaway database needs no crash safety. A pod runs as many
             # pytest workers as it has CPUs, and the serve tests each open their own pools: the default 100 connections
             # ran out ("too many clients already").
+            # Every database test creates and drops a schema, which leaves dead rows in the catalog tables; with the
+            # default autovacuum (one pass a minute, 3 workers, throttled) a shard's data directory reached 6-10 GB for
+            # databases whose tables are almost empty. Clearing them every second keeps it near 1.5 GB.
             printf '%s\n' '#!/bin/sh' 'cat >> "$PGDATA/postgresql.conf" <<CONF' "max_locks_per_transaction = 1024" \
               "fsync = off" "synchronous_commit = off" "full_page_writes = off" "max_wal_size = '1GB'" \
-              "shared_buffers = '512MB'" "max_connections = 400" 'CONF' > "$RUNNER_TEMP/zz-tune.sh"
+              "shared_buffers = '512MB'" "max_connections = 400" "autovacuum_naptime = '1s'" "autovacuum_max_workers = 8" "autovacuum_vacuum_cost_delay = 0" "autovacuum_vacuum_threshold = 50" "autovacuum_vacuum_scale_factor = 0.01" 'CONF' > "$RUNNER_TEMP/zz-tune.sh"
             chmod 755 "$RUNNER_TEMP/zz-tune.sh"
             docker cp "$RUNNER_TEMP/zz-tune.sh" "$PG_ID:/docker-entrypoint-initdb.d/zz-tune.sh"
           else
