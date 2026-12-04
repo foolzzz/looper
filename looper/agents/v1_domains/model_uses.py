@@ -83,7 +83,8 @@ _USE = _object({
     "compatible_profiles": _array(_COMPATIBLE),
     "overrides": _OVERRIDES,
     "warnings": _array(_SETTING_WARNING),
-}, closed=True)
+}, ["id", "role", "group", "purpose", "layers", "requires", "follows", "side_effects", "no_default", "profile",
+    "layer", "problem", "compatible_profiles", "overrides"], closed=True)
 
 _SET_SUMMARY = "Set the global Agent Profile of one model use, refusing a profile that cannot run it."
 _SET_DESCRIPTION = (
