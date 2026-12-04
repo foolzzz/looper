@@ -424,12 +424,22 @@ def test_a_disabled_provider_is_incompatible_and_not_runnable() -> None:
     assert Incompatibility.PROVIDER_DISABLED.value in view["compatible_profiles"][0]["reasons"]
 
 
-def test_model_uses_list_is_a_generated_command() -> None:
+def test_model_uses_list_set_and_clear_are_generated_commands() -> None:
     document = api_v1.document()
     names = {(head, tail) for head, tail, *_rest in generated_operations(document)}
-    assert ("model-uses", "list") in names
+    assert {("model-uses", "list"), ("model-uses", "set"), ("model-uses", "clear")} <= names
     args = build_parser(document).parse_args(["model-uses", "list"])
     assert (args._generated.method, args._generated.path) == ("POST", "/api/v1/model_uses/list")
+    set_args = build_parser(document).parse_args(
+        ["model-uses", "set", "--use-id", "worker", "--profile-id", "stub-profile",
+         "--acknowledge-invalidation"])
+    assert (set_args._generated.method, set_args._generated.path) == ("POST", "/api/v1/model_uses/set")
+    assert set_args.use_id == "worker" and set_args.profile_id == "stub-profile"
+    assert set_args.acknowledge_invalidation is True
+    clear_args = build_parser(document).parse_args(["model-uses", "clear", "--use-id", "worker"])
+    assert (clear_args._generated.method, clear_args._generated.path) == (
+        "POST", "/api/v1/model_uses/clear")
+    assert clear_args.use_id == "worker" and not hasattr(clear_args, "profile_id")
 
 
 def test_the_cli_prints_the_uses(capsys: pytest.CaptureFixture[str]) -> None:
@@ -673,3 +683,93 @@ def test_manager_restricted_session_warning_loads_the_default_managers_profile(
         assert warning["reason"] == Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value
 
     asyncio.run(check())
+
+
+def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every follows-free use is switchable: set writes its role layer, the answer readback carries the refreshed
+    row, and clear removes the choice. Derived uses and unknown ids are refused without a database here; the
+    database round-trips live in test_model_uses_set_db.py."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from looper.agents import agent_settings, model_use_settings, model_uses
+    from looper.agents.ops import ErrorCode, OpError
+
+    stub_profile = SimpleNamespace(id="stub-profile", runtime=SimpleNamespace(type="claude-code"))
+    monkeypatch.setattr(model_use_settings, "_check_compatible", AsyncMock(return_value=stub_profile))
+    monkeypatch.setattr(model_use_settings, "affected_subscriptions", AsyncMock(return_value=0))
+    monkeypatch.setattr(model_use_settings, "_role_profile_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(model_uses, "manager_restricted_session_warning", AsyncMock(return_value=None))
+
+    saved: list[tuple[str, dict]] = []
+
+    async def fake_update_role(role, data, **kwargs):
+        saved.append((role, data))
+        return {}
+
+    monkeypatch.setattr(agent_settings, "update_role", fake_update_role)
+
+    async def fake_list_uses():
+        return {"uses": [
+            {"id": use.id, "layer": "role", "profile": {"profile_id": "stub-profile"}}
+            for use in REGISTRY if use.follows is None]}
+
+    monkeypatch.setattr(model_use_settings, "list_uses", AsyncMock(side_effect=fake_list_uses))
+
+    async def check() -> None:
+        switchable = [use for use in REGISTRY if use.follows is None]
+        assert len(switchable) == 16
+        for use in switchable:
+            saved.clear()
+            chosen = await model_use_settings.set_use(use.id, "stub-profile")
+            assert chosen["status"] == "applied" and chosen["affected_subscriptions"] == 0
+            assert chosen["use"]["id"] == use.id and chosen["use"]["profile"]["profile_id"] == "stub-profile"
+            assert saved == [(use.role.value, {"profile_id": "stub-profile"})]
+            cleared = await model_use_settings.clear_use(use.id)
+            assert cleared["status"] == "applied" and cleared["use"]["id"] == use.id
+            assert saved[-1] == (use.role.value, {"profile_id": None})
+
+        # A change that invalidates confirmed subscriptions writes nothing until acknowledged. Only the
+        # processor uses and the leads check bind confirmations; a plain role such as worker never asks.
+        monkeypatch.setattr(model_use_settings, "affected_subscriptions", AsyncMock(return_value=2))
+        saved.clear()
+        waiting = await model_use_settings.set_use("processor.subscription", "stub-profile")
+        assert waiting["status"] == "needs_acknowledgement" and waiting["affected_subscriptions"] == 2
+        assert saved == []
+        acknowledged = await model_use_settings.set_use(
+            "processor.subscription", "stub-profile", acknowledge=True)
+        assert acknowledged["status"] == "applied" and saved == [
+            ("processor", {"profile_id": "stub-profile"})]
+        monkeypatch.setattr(model_use_settings, "affected_subscriptions", AsyncMock(return_value=0))
+
+        derived = [use for use in REGISTRY if use.follows is not None]
+        assert {use.id for use in derived} == {"manager.background", "manager.handoff", "consult", "gate"}
+        for use in derived:
+            for write in (lambda: model_use_settings.set_use(use.id, "stub-profile"),
+                          lambda: model_use_settings.clear_use(use.id)):
+                with pytest.raises(OpError) as caught:
+                    await write()
+                assert caught.value.code is ErrorCode.INVALID
+                assert caught.value.details == {"reason": "follows_other_use"}
+
+        with pytest.raises(OpError) as unknown:
+            await model_use_settings.set_use("not-a-use", "stub-profile")
+        assert unknown.value.code is ErrorCode.NOT_FOUND
+        assert unknown.value.details == {"reason": "unknown_use"}
+
+    asyncio.run(check())
+
+
+def test_every_use_is_either_derived_or_reports_typed_incompatibility() -> None:
+    """No use may lack both a follows target and a typed reason an unusable profile cannot run it."""
+    unknown_runtime = LegacyAgentProfile(
+        "p", "missing/m", RuntimeSpec("rt-x", "x", "not-a-runtime", "", frozenset()),
+        LegacyProviderSpec("prov", "prov", AuthKind.API_KEY, frozenset()), "m")
+    for use in REGISTRY:
+        if use.follows is not None:
+            assert isinstance(use.follows, Follows)
+            continue
+        reasons = incompatibilities(use, unknown_runtime)
+        assert reasons, use.id
+        assert all(isinstance(reason, Incompatibility) for reason in reasons), use.id
