@@ -10611,18 +10611,26 @@ stalled client and ends only when the database ends the backend or the
 connection drops. `held=False`, a closed lock connection or a connection error
 is proof of loss and takes the terminal exit path at once. A health query that
 only times out (5 seconds) makes ownership uncertain, a typed degraded state:
-new agent spawns are refused, pooled database transactions are read-only from
-their next checkout (a connection already checked out keeps its mode until it
-is released), the epoch cannot be bumped, and the HTTP listener stays open.
-Run output is not consumed either (`output_gate`): before writes are refused,
-`iter_lines` (every runtime's event loop) and the keeper client's dispatcher
-stop reading, and they start again after writes work. A directly started child
-then fills the OS pipe (64 KiB) and the reader buffer and blocks in `write`; a
-kept run's keeper keeps appending to its own log (capped at 512 MiB) while the
-client holds at most 64 queued frames and re-reads the rest from that log, so
-nothing is dropped however long the degraded state lasts. A run whose record
-write was dropped anyway (an event in flight when the state began) has its handle
-marked not clean, and `detach` on it returns busy. The
+new agent spawns are refused, pooled database transactions are read-only on
+every checkout and every live pooled connection is ended when the state begins
+(an open transaction rolls back), the epoch cannot be bumped, and the HTTP
+listener stays open. Run output is held, not lost (`output_gate`): every write
+of run output (`ClaudeRunRecorder.persist`, its heartbeat and usage checkpoint,
+a Worker's activity rows and room-delivery confirmations) waits for the gate,
+so every runtime's consumer stops taking events whatever it reads from, and
+`iter_lines` and the keeper client's dispatcher also stop reading. A write under
+way when the state begins fails on its ended or read-only connection and is
+written again after recovery with the same `(record_id, seq)`; a key conflict on
+that retry means the first attempt had committed. Where output waits meanwhile:
+a directly started child fills the OS pipe (64 KiB) and the reader buffer and
+blocks in `write`; a kept run's keeper keeps appending to its own log (capped at
+512 MiB) while the client holds at most 64 queued frames and re-reads the rest
+from that log; the SDK runner channel's queue grows only by the rest of the model
+request under way, because the runner turn authorizes no new model request while
+the gate is closed; the Codex app-server channel reads through `iter_lines`; the
+DSH SDK path's reader thread keeps reading, so its queue grows with what that
+process writes during the pause. A write that still fails (any other error)
+marks the run's handle not clean, and `detach` on it returns busy. The
 lease is rechecked every second with a 15-second query timeout. The recheck
 deadline is 30 seconds plus the loop/process stall time measured since the
 uncertainty began, capped at 120 seconds. At the deadline a fresh connection
