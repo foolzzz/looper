@@ -6,7 +6,7 @@ the Planner wiring lands. ``rollback_ddl`` is for tests; startup does not run it
 """
 
 name = "ladder"
-order = pending_order = 2350
+order = pending_order = 2390
 fresh_ddl = """
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS ladder TEXT
     CHECK (ladder IN ('off', 'on'));

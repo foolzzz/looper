@@ -170,8 +170,8 @@ def test_config_import_roundtrips_the_settings_and_rejects_invalid_values(tmp_pa
 def test_migration_uses_its_reserved_order_is_additive_and_idempotent(monkeypatch):
     async def run(pool):
         found = next(item for item in migrations.discover() if item.name == "ladder")
-        assert (found.order, found.pending_order) == (2350, 2350)
-        assert migration.order == migration.pending_order == 2350
+        assert (found.order, found.pending_order) == (2390, 2390)
+        assert migration.order == migration.pending_order == 2390
         for table, column in (("projects", "ladder"), ("projects", "ladder_strong_profile"),
                               ("projects", "ladder_repeat"), ("step_attempts", "ladder_level")):
             assert await pool.fetchval("""
