@@ -244,11 +244,12 @@ async def _note(task_id: str, summary: str, views: Sequence[ContainerView]) -> N
 
 
 async def on_stop(task_id: str, *, worktree_path: str | None, work_dir: str | None,
-                  runner: Runner = docker_runner) -> Report | None:
+                  runner: Runner | None = None) -> Report | None:
     """A task stopped: with the switch off nothing happens, not even a Docker call."""
     if not await enabled():
         return None
-    report = await pause_task_containers(task_id, worktree_path=worktree_path, work_dir=work_dir, runner=runner)
+    report = await pause_task_containers(task_id, worktree_path=worktree_path, work_dir=work_dir,
+                                         runner=runner or docker_runner)
     if report.paused:
         await _note(task_id, f"Paused {len(report.paused)} container(s) left by this task: "
                              f"{_names(report.paused)}. They resume when the task restarts.", report.paused)
@@ -262,9 +263,9 @@ async def on_stop(task_id: str, *, worktree_path: str | None, work_dir: str | No
     return report
 
 
-async def on_restart(task_id: str, *, runner: Runner = docker_runner) -> tuple[ContainerView, ...]:
+async def on_restart(task_id: str, *, runner: Runner | None = None) -> tuple[ContainerView, ...]:
     """A task restarted: unpause what its stop paused. A switch turned off since still releases them."""
-    resumed = await unpause_task_containers(task_id, runner=runner)
+    resumed = await unpause_task_containers(task_id, runner=runner or docker_runner)
     if resumed:
         await _note(task_id, f"Resumed {len(resumed)} paused container(s): {_names(resumed)}.", resumed)
     return resumed
