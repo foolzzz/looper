@@ -206,6 +206,30 @@ def test_a_pool_shard_that_timed_out_recently_marks_the_pool_unhealthy() -> None
     assert _runners(_decide(fetch=Pool([], runs=old))[0]).count(PHY) == route.PER_RUN
 
 
+def test_a_pool_shard_that_failed_at_the_test_deadline_marks_the_pool_unhealthy() -> None:
+    """Main interrupts the test step before the job limit, so a slow pool shard ends as `failure`, not `timed_out`."""
+    ran = route.deadline_min()
+    slow = {1: [_shard("completed", conclusion="failure", minutes_ago=ran + 2, ran_minutes=ran + 1)]}
+    matrix, reason = _decide(fetch=Pool([], runs=slow))
+    assert set(_runners(matrix)) == {HOSTED} and "timed out" in reason
+    # control: an ordinary early test failure is not a pool-health signal
+    early = {1: [_shard("completed", conclusion="failure", minutes_ago=20, ran_minutes=8)]}
+    assert _runners(_decide(fetch=Pool([], runs=early))[0]).count(PHY) == route.PER_RUN
+    # the threshold is the job limit minus the margin the workflow step uses, not a copied number
+    just_under = {1: [_shard("completed", conclusion="failure", minutes_ago=ran + 2, ran_minutes=ran - 1)]}
+    assert _runners(_decide(fetch=Pool([], runs=just_under))[0]).count(PHY) == route.PER_RUN
+
+
+def test_the_deadline_threshold_comes_from_the_workflow_constant() -> None:
+    steps = yaml.safe_load(route.WORKFLOW.read_text(encoding="utf-8"))["jobs"]["agent-system"]["steps"]
+    record = next(step for step in steps if step.get("name") == "Record the job deadline")
+    assert route.interrupt_margin_min() == int(record["env"]["INTERRUPT_MARGIN_MINUTES"])
+    assert route.deadline_min() == int(record["env"]["JOB_LIMIT_MINUTES"]) - route.interrupt_margin_min()
+    other = Path(__file__).parent / "does-not-exist.yml"
+    with pytest.raises(FileNotFoundError):
+        route.deadline_min(other)
+
+
 def test_pull_requests_from_bot_accounts_stay_hosted() -> None:
     matrix, reason = _decide(fetch=Pool([]), actor="dependabot[bot]")
     assert set(_runners(matrix)) == {HOSTED} and "bot" in reason

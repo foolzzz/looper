@@ -52,11 +52,12 @@ not an access boundary (see "Who can run code on the pool").
   therefore not serialized; each route job instead counts the other runs' route jobs that are still queued or running,
   or finished less than 10 minutes ago without shard jobs yet, as `PER_RUN` reserved pods (`RESERVE_MIN`; a run that
   decided hosted reserves too, which is conservative). Shard jobs only exist after the route job and the `changes` job
-  have finished, which is why the reservation is needed. Bound: two route jobs that run at the same instant see each
-  other (both are queued or running), so the pods committed stay at `POD_CAP`; the one case that can exceed it is a
-  route job that has not been created yet when another one counts, and then only by one run's `PER_RUN` pods, which
-  the health fallback and the watchdog below absorb. A run whose `changes` job takes longer than 10 minutes also
-  stops reserving.
+  have finished, which is why the reservation is needed. Bound: two `auto` route jobs that run at the same instant see each other (both are queued or running), so
+  `auto` runs never commit more than `POD_CAP` pods. What can exceed it: a dispatch with `runner=phy` (it skips the
+  rule), review-test pods (counted while they are queued or running, but they start independently of any route
+  decision), a run whose `changes` job takes longer than 10 minutes (it stops reserving), and the listing lag of the
+  Actions API (a job created a moment ago may not be listed yet). The health fallback and the watchdog below absorb
+  these.
 - The CI-shard tests (`tests/test_ci_shards.py`) collect the whole suite several times, about 11 minutes together.
   On a shard they were the critical path (the shard holding them ran about 19 minutes against 13 to 15 for the
   others). The shards now run with `--ignore=tests/test_ci_shards.py` and a hosted job, `Shard partition tests`, runs
@@ -64,7 +65,10 @@ not an access boundary (see "Who can run code on the pool").
 - The pool counts as unhealthy, and the whole run goes hosted, when a `phy-looper` job created in the last 30 minutes
   waited more than 5 minutes to start or hit its 35-minute timeout, or when the count query fails. GitHub reports a
   timed-out job as `cancelled`, so a cancelled pool job counts only when it ran for nearly the whole timeout; a shard
-  cancelled early by a newer push is not a signal.
+  cancelled early by a newer push is not a signal. The test step is interrupted 4 minutes before the job limit
+  (`INTERRUPT_MARGIN_MINUTES` in the workflow, read by the route script from there), so a slow shard usually ends as
+  `failure`, not as a timeout: a `failure` whose run time reached that deadline counts as a timeout, an ordinary early
+  test failure does not.
 
 ### Changing the limits (no code change)
 
@@ -91,7 +95,7 @@ from the job's status, never from that field.
 The `Pool watchdog` job (hosted, present only in a run whose shards are all on the pool) starts when the `changes` job
 is done, because the shard jobs are created then. It looks at the pool shard jobs only, and fails the run with a red
 check and the message "re-run with runner=hosted" when a shard has waited more than 15 minutes for a runner, or has
-run for more than 35 minutes (the shard timeout plus a 5 minute margin). It ends successfully as soon as every pool
+run for more than 40 minutes (the 35 minute shard timeout plus a 5 minute margin). It ends successfully as soon as every pool
 shard has finished, so slow hosted jobs neither hold it nor turn a healthy run red; it also ends if no pool shard job
 appears within 5 minutes. Its own limit is 60 minutes (15 + 35 + 5). Because the summary job leaves the pool after a
 failure, a lost pool no longer leaves the required check pending behind the pool's queue; the run is then re-run as
@@ -163,15 +167,6 @@ Measured on this branch's head, four shards of a 4-way split at `-n 12` (one run
   stated. The two limits exist to make our own job fail first and clearly. What is verified is
   the failure of a full tmpfs: the database returns out-of-space errors, tests fail, and the job ends with failures
   instead of hanging.
-
-## Running a pre-merge pool run of a throwaway branch
-
-To measure a change to the workflow itself on the pool before it is on `main`, push a throwaway branch of this
-repository and dispatch `python-tests.yml` on it with `runner=phy` (or `runner=hosted` for the comparison). Three test
-files compare the workflow and the shard tables against their pinned expectations, so a branch that rewrites the
-workflow fails them by design: `tests/test_ci_shards.py`, `tests/test_ci_environment.py` and
-`tests/test_phy_routing.py`. Leave those three files out of the throwaway run (they run on the pull request itself,
-where the workflow is the one under review) and say so when quoting its numbers. Delete the branch afterwards.
 
 ## Who can run code on the pool
 

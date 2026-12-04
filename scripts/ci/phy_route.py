@@ -18,6 +18,7 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import sys
 import urllib.request
 from pathlib import Path
@@ -90,11 +91,34 @@ def _started(job: dict) -> dt.datetime | None:
     return _parse(job.get("started_at"))
 
 
+WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "python-tests.yml"
+
+
+def interrupt_margin_min(workflow: Path = WORKFLOW) -> int:
+    """INTERRUPT_MARGIN_MINUTES of the "Record the job deadline" step: the single source for how long before the job
+    limit the test step is interrupted. Raises when it cannot be read; the route step then falls back to hosted."""
+    match = re.search(r"^\s*INTERRUPT_MARGIN_MINUTES:\s*(\d+)\s*$", workflow.read_text(encoding="utf-8"), re.M)
+    if match is None:
+        raise RuntimeError(f"INTERRUPT_MARGIN_MINUTES not found in {workflow.name}")
+    return int(match.group(1))
+
+
+def deadline_min(workflow: Path = WORKFLOW) -> int:
+    """Minutes into the job at which the test step is interrupted (the job limit minus the margin)."""
+    return SHARD_TIMEOUT_MIN - interrupt_margin_min(workflow)
+
+
 def _hit_timeout(job: dict, started: dt.datetime | None) -> bool:
+    """A pool shard that ran into its limit. Main's test step is interrupted `interrupt_margin_min` before the job
+    limit and killed shortly after, so a slow shard ends as `failure` (not `timed_out`): a failure whose run time
+    reached the interrupt deadline counts too. An ordinary early failure is a test result, not a pool signal."""
     conclusion = job.get("conclusion")
     if conclusion == "timed_out":
         return True
     done = _parse(job.get("completed_at"))
+    if conclusion == "failure":
+        return (started is not None and done is not None
+                and (done - started).total_seconds() >= deadline_min() * 60)
     return (conclusion == "cancelled" and started is not None and done is not None
             and (done - started).total_seconds() >= (SHARD_TIMEOUT_MIN - 1) * 60)
 
