@@ -152,6 +152,11 @@ async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal
 
         if warning := await manager_restricted_session_warning():
             result["warnings"] = [warning]
+    if use.role is AgentType.TASK_MANAGER and new is not None:
+        from . import task_manager_runtime
+
+        if found := task_manager_runtime.notice(new.runtime.type):
+            result["warnings"] = [found]
     return result
 
 
