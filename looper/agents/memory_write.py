@@ -812,6 +812,10 @@ class MemoryWriteService:
                 asked = (await _recover_obs_srv(config, settings, snapshot, settle=settle), None)
             except (WriteFailure, Unknown) as error:
                 asked = (None, error)
+            except (ValueError, OSError):
+                # validate_changes raises ValueError when the settings changed since the write began: the
+                # candidate ends blocked like any other vault problem and the loop keeps serving the rest.
+                asked = (None, WriteFailure("blocked", "vault_problem"))
         async with self._candidate(conn, cid) as found:
             if found is None:
                 return

@@ -477,3 +477,31 @@ def test_the_settle_wait_holds_no_lock_on_the_settings_rows(monkeypatch, obs):
         assert len(obs.applies()) == 1
 
     run_db(check, monkeypatch, timeout=60)
+
+
+def test_a_validation_error_while_settling_blocks_the_candidate_and_the_loop_keeps_serving(monkeypatch, obs):
+    async def check(pool):
+        settings = await configure(obs, pool)
+        first = await confirmed(pool, settings)
+        second = await confirmed(pool, settings, statement="Another memory",
+                                 changes=[{**sup.INDEX, "line": "- [[another]] another conclusion"}])
+        monkeypatch.setattr(vault_obs_srv, "TIMEOUT_SECONDS", 0.3)
+        monkeypatch.setattr(writer, "SETTLE_SECONDS", 0.5)
+        monkeypatch.setattr(writer, "SETTLE_INTERVAL", 0.1)
+        obs.timeout_next_apply = 1.0  # answer lost: the first candidate is settled from history
+        real = writer._recover_obs_srv
+
+        async def invalid(config, settings_, found, *, settle=0.0):
+            if settle:  # the settings changed under the write: validate_changes raises ValueError
+                raise ValueError("settings changed")
+            return await real(config, settings_, found, settle=settle)
+
+        monkeypatch.setattr(writer, "_recover_obs_srv", invalid)
+        service = writer.MemoryWriteService(None, db=pool)
+        assert await service.run_once()
+        row = await state(pool, first)
+        assert row["state"] == "blocked" and row["reason"] == "vault_problem"
+        assert await service.run_once()  # the loop is still alive and serves the next candidate
+        assert (await state(pool, second))["state"] == "written"
+
+    run_db(check, monkeypatch, timeout=60)
