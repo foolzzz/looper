@@ -110,7 +110,7 @@ from . import background_turn, idle_check_turn, manager_budget, triage_backgroun
 from .background_turn import completion_context as _completion_context  # noqa: F401 (router compatibility)
 from .. import lanes, lanes_settings
 from .. import manager_shell_sandbox, manager_work_dir
-from .manager_routing import RouteOutcome, SessionRouter
+from .manager_routing import OperatorRegistryUnavailable, RouteOutcome, SessionRouter
 from . import group_session
 from .. import session_routing, cost_guard, cost_hold_routing, cost_manager
 from ..mid_turn_input import MidTurnInputs
@@ -2831,7 +2831,11 @@ class ManagerAgent:
             await self._bus.publish(completion_events.wake(self.agent_address, target))
             return
         if rows:
-            named = await self._router.operator_completion(rows[0], batch)  # None unless an operator thread's task
+            try:
+                named = await self._router.operator_completion(rows[0], batch)  # None unless an operator thread's task
+            except OperatorRegistryUnavailable as exc:
+                await self._registry_give_up(rows, batch, exc)
+                return
             if named is not None:
                 self._router.dispatch_completion(envelope, rows, batch, operator, key=named.key,
                                                  fallback=named.fallback)
@@ -2839,6 +2843,24 @@ class ManagerAgent:
                 self._router.dispatch_completion(envelope, rows, batch, operator, key=key)
             else:
                 await self._tell_completion(rows, batch)
+
+    async def _registry_give_up(self, rows: list[dict[str, Any]], batch: uuid.UUID, exc: Exception) -> None:
+        """The registry stayed unreadable for claimed completion events: they are not told in main (the thread may be
+        an operator session); their recorded notices go out as for any failed turn, and the log and the task's
+        activity say why."""
+        logger.error("%s: operator_session_registry_unavailable: completion batch %s falls back to its notices: %s",
+                     self._log, batch, exc)
+        try:
+            if rows[0].get("task_id"):
+                await db_activity.insert_activity(
+                    task_id=rows[0]["task_id"], worker=self.agent_id, kind="error",
+                    category=db_activity.ActivityCategory.PROGRESS,
+                    summary="The session registry could not be read, so the completion report was not told "
+                            "in a session; the recorded notice was sent instead.",
+                    metadata={"reason": "operator_session_registry_unavailable"})
+        except Exception:
+            logger.debug("failed to record the registry give-up", exc_info=True)
+        await self._fall_back_completion(batch, "turn_failed", {"rows": rows})
 
     async def scope_config_changed(self, channel_id: str, chat: str, *, stop_now: bool) -> None:
         """Reconcile committed scope changes; failed reads leave current sessions untouched."""

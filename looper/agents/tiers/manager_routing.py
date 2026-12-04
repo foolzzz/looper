@@ -80,6 +80,13 @@ class IdentityUnavailable(Exception):
     """The identity store failed: retain the message instead of choosing main."""
 
 
+REGISTRY_READ_ATTEMPTS = 3  # reads of the operator session registry for a claimed completion, RETRY_SECONDS apart
+
+
+class OperatorRegistryUnavailable(Exception):
+    """The operator session registry could not be read after the allowed attempts."""
+
+
 class CompletionState(StrEnum):
     QUEUED = "queued"
     STARTED = "started"
@@ -269,10 +276,12 @@ class SessionRouter:
         client_id, _name = _message_client(envelope)
         return None if client_id is None else self.session(session_routing.client_key(client_id))
 
-    async def _operator_row(self, origin: dict[str, Any]) -> dict[str, Any] | None:
+    async def _operator_row(self, origin: dict[str, Any], *, attempts: int | None = None) -> dict[str, Any] | None:
         """The registry row of the operator session a web chat is bound to; None when the chat is not one (another
         Manager, another channel, or not an ``op-`` thread: no registry read) or has no row. A read error is retried
-        until it succeeds: a message is never sent to main because the registry could not be read."""
+        until it succeeds: a message is never sent to main because the registry could not be read. With ``attempts``
+        (the completion path, which holds claimed events) it gives up after that many reads with
+        ``OperatorRegistryUnavailable``; the caller falls back to the recorded notice, never to main."""
         from ...db import operator_sessions
         from ..managers_api import DEFAULT_MANAGER_ID
         from .. import completion_events
@@ -281,10 +290,14 @@ class SessionRouter:
         if self._agent.agent_id != DEFAULT_MANAGER_ID or origin["channel"] != session_routing.OPERATOR_CHANNEL \
                 or not isinstance(chat, str) or session_routing.OPERATOR_THREAD.fullmatch(chat) is None:
             return None
+        tried = 0
         while True:
             try:
                 return await operator_sessions.get(self._agent.agent_id, chat)
-            except Exception:
+            except Exception as exc:
+                tried += 1
+                if attempts is not None and tried >= attempts:
+                    raise OperatorRegistryUnavailable(str(exc)) from exc
                 logger.warning("%s: cannot read the operator session registry; trying again", self._agent._log,
                                exc_info=True)
                 await asyncio.sleep(completion_events.RETRY_SECONDS)
@@ -306,11 +319,11 @@ class SessionRouter:
             return RouteOutcome.ANSWERED
         return self.session(session_routing.operator_key(row["thread_id"]))
 
-    async def completion_route(self, origin: dict[str, Any]) -> CompletionRoute:
+    async def completion_route(self, origin: dict[str, Any], *, attempts: int | None = None) -> CompletionRoute:
         """Where the completion of a task started in ``origin`` is told: the operator session its dashboard thread is
         bound to; main with ``SESSION_ARCHIVED`` when that session was archived; else ``completion_key``'s answer.
         The registry is read again every time."""
-        row = await self._operator_row(origin)
+        row = await self._operator_row(origin, attempts=attempts)
         if row is not None:
             if row["state"] == "archived":
                 return CompletionRoute(session_routing.MAIN_KEY, CompletionFallback.SESSION_ARCHIVED)
@@ -323,9 +336,9 @@ class SessionRouter:
         from .manager import _completion_origin
 
         origin = _completion_origin(row, self._agent.agent_address, batch)
-        if await self._operator_row(origin) is None:
+        if await self._operator_row(origin, attempts=REGISTRY_READ_ATTEMPTS) is None:
             return None
-        return await self.completion_route(origin)
+        return await self.completion_route(origin, attempts=REGISTRY_READ_ATTEMPTS)
 
     def dispatch(self, session: ManagerSession, envelope: MessageEnvelope) -> None:
         """Queue ``envelope`` for ``session``'s worker, started on first use."""
