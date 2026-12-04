@@ -4226,6 +4226,7 @@ class PlannerAgent:
         assert self._bus is not None
         plan = self._plan
         if plan is None:
+            self._retire_token()  # before the task shows as failed, as every ending does
             await self._bus.publish(MessageEnvelope.create(
                 source=self.agent_address,
                 target=TASK_ROUTER_ADDRESS,
@@ -6640,6 +6641,11 @@ class PlannerAgent:
         await self._vault_closeout(plan, "completed")
         # The closeout was the last use of the token: it stops working before the task shows as completed.
         self._retire_token()
+        await self._end_after_revoke(plan, "completed", self._send_completed(plan))
+
+    async def _send_completed(self, plan: TaskPlan) -> None:
+        """The task shows as completed and the router gets its final status, with the summary."""
+        assert self._bus is not None
         await update_task_phase(self._task_id, "completed")
 
         summary = plan.final_summary
@@ -6845,6 +6851,13 @@ class PlannerAgent:
             await self._vault_closeout(
                 plan, f"failed: {_clip(plan.fail_reason or 'a step failed and the Planner could not go on', 300)}")
         self._retire_token()  # before the task shows as failed, as for a completed one
+        outcome = (attempts.TaskFailure.STEPS_FAILED if plan.has_failed else attempts.TaskFailure.PLANNER_FAILED).value
+        await self._end_after_revoke(plan, "failed", self._send_failed(plan, fail_kind, outcome),
+                                     fail_kind=fail_kind.value if fail_kind else None, outcome_failure_kind=outcome)
+
+    async def _send_failed(self, plan: TaskPlan, fail_kind: FailKind | None, outcome: str) -> None:
+        """The task shows as failed and the router gets its final status, with the summary."""
+        assert self._bus is not None
         await update_task_phase(self._task_id, "failed")
 
         process = await self._process_record(plan)
@@ -6869,14 +6882,36 @@ class PlannerAgent:
                 "summary": summary,
                 **({"acceptance": evidence.payload()} if evidence else {}),
                 "fail_kind": fail_kind.value if fail_kind else None,
-                "outcome_failure_kind": (attempts.TaskFailure.STEPS_FAILED if plan.has_failed else
-                                         attempts.TaskFailure.PLANNER_FAILED).value,
+                "outcome_failure_kind": outcome,
                 **({"process_record": process, "delivery_summary": workflows.process_record_summary(process)}
                    if process is not None else {}),
             },
             correlation_id=plan.correlation_id,
             metadata={"origin_channel_id": plan.origin_channel_id},
         ))
+
+    async def _end_after_revoke(self, plan: TaskPlan, status: str, sending: Awaitable[None], **fields: Any) -> None:
+        """Run ``sending``, the rest of an ending whose token is already revoked. Without its token the Planner can
+        do nothing more, so the task must end even when a step of it fails (a phase or summary that cannot be
+        written): the router still gets ``status``, with a short summary that says why, and persists it."""
+        try:
+            await sending
+        except Exception as exc:
+            assert self._bus is not None
+            logger.exception("planner %s: its %s ending broke off; it sends its final status anyway", self.agent_id,
+                             status)
+            why = f"Looper could not finish writing the task's ending ({type(exc).__name__}); see the server's log."
+            if status == "failed" and plan.fail_reason:
+                why = f"{plan.fail_reason}\n\n{why}"
+            await self._bus.publish(MessageEnvelope.create(
+                source=self.agent_address,
+                target=TASK_ROUTER_ADDRESS,
+                message_type=MessageType.GOAL_STATUS,
+                payload={"task_id": self._task_id, "goal_id": plan.goal_id, "plan_id": plan.plan_id,
+                         "status": status, "summary": why, **fields},
+                correlation_id=plan.correlation_id,
+                metadata={"origin_channel_id": plan.origin_channel_id},
+            ))
 
     async def _process_record(self, plan: TaskPlan) -> dict[str, Any] | None:
         if not self._workflow:
