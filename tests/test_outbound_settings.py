@@ -174,9 +174,10 @@ def test_outbound_controls_do_not_extend_chat_settings(monkeypatch):
     writes = AsyncMock()
     monkeypatch.setattr(chat_settings.db_settings, "put_settings", writes)
     fields = {"stop_enabled", "completion_turns", "research_order", "ledger_enabled"}
+    view = fields | {"completion_turns_is_default"}  # read-only: whether completion_turns is the built-in default
     for action in ("get", "update"):
         operation = api_v1.find("POST", "/api/v1/chat_settings/" + action)
-        assert set(operation.result["properties"]) == fields | ({"missing_operator_ids"} if action == "update" else set())
+        assert set(operation.result["properties"]) == view | ({"missing_operator_ids"} if action == "update" else set())
         if action == "update":
             assert set(operation.request["properties"]) == fields
 

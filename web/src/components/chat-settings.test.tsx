@@ -366,7 +366,7 @@ describe("Chat settings", () => {
     root = createRoot(container);
     await act(async () => root.render(<ChatSettingsSection />));
     expect(container.textContent).toContain("Task-end counts are unavailable");
-    expect((container.querySelector("select") as HTMLSelectElement).value).toBe("off");
+    expect((container.querySelector("select") as HTMLSelectElement).value).toBe("default");
   });
 
   it("turns the ledger on and names the bots that have no operator id", async () => {
