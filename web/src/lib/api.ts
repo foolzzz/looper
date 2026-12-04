@@ -4574,8 +4574,8 @@ export async function createAgentProfile(fields: ProfileFields): Promise<{ profi
 export async function updateAgentProfile(
   profileId: string,
   fields: ProfileFields,
-): Promise<{ profile: AgentProfile; warnings: string[] }> {
-  const result = await callV1<{ profile: AgentProfile; warnings: string[] }>("/api/v1/profiles/update",
+): Promise<{ profile: AgentProfile; warnings: string[]; task_manager_warnings?: SettingWarning[] }> {
+  const result = await callV1<{ profile: AgentProfile; warnings: string[]; task_manager_warnings?: SettingWarning[] }>("/api/v1/profiles/update",
     { profile_id: profileId, fields });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   window.dispatchEvent(new Event(REGISTRY_CHANGED_EVENT));
