@@ -54,7 +54,7 @@ read. Before acting, call looper_attention_list, so what you act on is Looper's 
 then acknowledge with the keys it returned, or with the kinds and expect_count, the count the list gave.
 looper_attention_ack action preview takes keys from the list and shows what exactly those items are before acting. Acknowledging only stops the reminders: the item stays as it is and shows again by its kind's rule.
 Rejecting (intents only) is a decision: those intents are closed and the same request is not proposed again for 30
-days. When the user's words could mean either ("先放着" is acknowledge; "都不做" is reject; "算了", "不用管" could
+days; it takes kinds ["intents"] with expect_count (the intents count the list gave), never keys. When the user's words could mean either ("先放着" is acknowledge; "都不做" is reject; "算了", "不用管" could
 be either), ask which one before you act; never guess a rejection.
 After it runs, tell the user which one you did, how many, of which kinds with their titles (the result lists them),
 and what happens next. Gates, confirmations, spend holds and failure holds cannot be acknowledged: the answer names
@@ -224,10 +224,11 @@ async def _select(call: Call, how: str, target: Mapping[str, Any]) -> list[tuple
 async def _reject_target(call: Call) -> dict[str, Any]:
     expect = call.arguments.get("expect_count")
     if expect is None:
-        raise OpError(ErrorCode.INVALID, "reject needs expect_count: the number of intents the preview listed",
+        raise OpError(ErrorCode.INVALID, "reject needs expect_count: the number of intents the list gave",
                       field="expect_count")
     if call.arguments.get("keys") is not None or (call.arguments.get("kinds") or ["intents"]) != ["intents"]:
-        raise OpError(ErrorCode.INVALID, 'reject closes pending intents only: kinds ["intents"], without keys')
+        raise OpError(ErrorCode.INVALID, 'reject closes all pending intents at once: kinds ["intents"] with expect_count '
+                      "(the intents count from looper_attention_list), without keys")
     return {"kinds": ["intents"], "older_than_days": call.arguments.get("older_than_days"), "expect_count": expect}
 
 
@@ -349,8 +350,8 @@ ACK = RestrictedTool(
     description="Needs-you list (用户的待处理清单): act on items: acknowledge (知道了) or reject; preview (needs "
                 "keys; changes nothing) shows what given ids are. To see the list use looper_attention_list, never "
                 "this tool. acknowledge = stop reminding (an intent stays "
-                "pending until it expires); reject (intents only) = not doing it, and the same request is not "
-                "proposed again for 30 days. Give keys from the list (at most 20) or kinds with expect_count, the "
+                "pending until it expires); reject (intents only, kinds [intents] with expect_count, no keys) = "
+                "not doing it, and the same request is not proposed again for 30 days. Give keys from the list (at most 20) or kinds with expect_count, the "
                 "count the list gave; kinds: " + ", ".join(attention_acks.ACKABLE) + ". Gates, confirmations, spend and failure holds cannot be acknowledged: the "
                 "refusal names what to do instead. After it runs, tell the user which one, how many and what it "
                 "means.",
