@@ -66,6 +66,15 @@ def notice(runtime_type: str) -> dict[str, Any] | None:
     return {"reason": NO_SANDBOX_NOTICE_REASON, "message": _NOTICE_MESSAGE, "fixes": [*_NOTICE_FIXES]}
 
 
+async def in_use_notice(profile_id: str) -> dict[str, Any] | None:
+    """The notice for a profile an edit just changed, when the task Manager is among the roles that select it."""
+    from .profile_registry import _selected_roles
+
+    if "task_manager" not in await _selected_roles(profile_id):
+        return None
+    return await save_notice(profile_id)
+
+
 async def save_notice(profile_id: str | None) -> dict[str, Any] | None:
     """The notice for the profile a save just chose for the task Manager (None: cleared, unknown or sandboxed)."""
     if not profile_id:
