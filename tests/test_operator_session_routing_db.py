@@ -385,7 +385,7 @@ def test_an_unreadable_registry_never_sends_the_message_to_main(mode: pytest.Mon
         assert rig.main.turns == []
         failing["on"] = False
         target = await asyncio.wait_for(resolving, timeout=30)
-        assert getattr(target, "key", None) == session_routing.operator_key(THREAD_A)
+        assert getattr(target, "key", None) == _operator_text(THREAD_A)
         assert rig.main.turns == [] and a.turns == []
 
     _run(test, mode, tmp_path)
