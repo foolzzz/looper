@@ -74,6 +74,8 @@ function App() {
 
   // Below the lg breakpoint the sidebar collapses into a drawer; choosing a page or project closes it.
   const [navOpen, setNavOpen] = useState(false);
+  const [workFullScreen, setWorkFullScreen] = useState(false);
+  const hideChrome = route.page === "work" && workFullScreen;
   useEffect(() => {
     if (!navOpen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -140,13 +142,14 @@ function App() {
         }}
         open={navOpen}
         onClose={() => setNavOpen(false)}
+        hidden={hideChrome || undefined}
         onWorkEnabled={setWorkEnabled}
       />
-      {navOpen && (
+      {navOpen && !hideChrome && (
         <div aria-hidden="true" onClick={() => setNavOpen(false)} className="fixed inset-0 z-30 bg-black/50 lg:hidden" />
       )}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-12 shrink-0 items-center gap-2 border-b border-border bg-card px-2 lg:hidden">
+        <header className={hideChrome ? "hidden" : "flex h-12 shrink-0 items-center gap-2 border-b border-border bg-card px-2 lg:hidden"}>
           <button
             type="button"
             onClick={() => setNavOpen(true)}
@@ -174,7 +177,11 @@ function App() {
           )}
           {route.page === "work" && workEnabled === true && (
             <div className="h-full">
-              <WorkPage sub={route.sub} onNavigate={(next, replace) => navigateSub("work", next, "", replace ?? false)} />
+              <WorkPage
+                sub={route.sub}
+                onNavigate={(next, replace) => navigateSub("work", next, "", replace ?? false)}
+                onFullScreenChange={setWorkFullScreen}
+              />
             </div>
           )}
           {route.page === "tasks" && (
