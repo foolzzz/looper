@@ -203,7 +203,7 @@ def test_required_refuses_a_sandboxless_runtime_at_every_entry(monkeypatch, sand
         with pytest.raises(OpError) as refused:
             await settings.validate_task_manager_profile(codex)
         assert refused.value.details["reason"] == REASON
-        assert await pool.fetchval("SELECT count(*) FROM agent_setting_layers WHERE task_id = $1", task_id) == 0
+        assert await pool.fetchval("SELECT count(*) FROM task_profile_overrides WHERE task_id = $1", task_id) == 0
 
     run_db(check, monkeypatch)
 

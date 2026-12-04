@@ -13,14 +13,14 @@ RESULTS = {}
 OPERATIONS = (
     Operation("task_manager_direct_sandbox.get", "POST", "/api/v1/task_manager_direct_sandbox/get",
               "Read whether the task Manager's runtime must have a shell sandbox.",
-              "Read whether a runtime must provide an OS shell sandbox for the task Manager's direct session "
-              "(required or not_required). Not set means not_required. Claude Code always starts sandboxed.",
+              "Read whether the task Manager's runtime must have a shell sandbox. It says whether a runtime must "
+              "provide an OS shell sandbox for the task Manager's direct session (required or not_required). Not set means not_required. Claude Code always starts sandboxed.",
               _object({}, closed=True), VIEW, operator_only=True,
               level=ActionLevel.INSIDE),  # reads only Looper's own setting
     Operation("task_manager_direct_sandbox.update", "POST", "/api/v1/task_manager_direct_sandbox/update",
               "Relaxes a security boundary: set whether the task Manager's runtime needs a shell sandbox.",
-              "Relaxes a security boundary: set whether a runtime must provide an OS shell sandbox for the task "
-              "Manager's direct session. required refuses a profile whose runtime cannot sandbox, at save and at "
+              "Relaxes a security boundary: set whether the task Manager's runtime needs a shell sandbox. "
+              "required decides whether a runtime must provide an OS shell sandbox for the direct session. required refuses a profile whose runtime cannot sandbox, at save and at "
               "launch, and stops a running unsandboxed session before its next turn. not_required lets such a "
               "runtime run the task Manager with an unrestricted shell in the operator's checkout; it never "
               "turns off Claude Code's sandbox. Null removes the stored value (not_required applies).",
