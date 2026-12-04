@@ -10,6 +10,7 @@ from ..ops import ErrorCode, OpError
 from ..api_v1 import Operation, _BOOL, _INT, _NULL_STR, _STR, _array, _object
 from ..acp_guards import refuse_client_selection
 from ..model_use_settings import APPLIED, NEEDS_ACKNOWLEDGEMENT, clear_use, operator_only, set_use
+from ..task_manager_runtime import NO_SANDBOX_NOTICE_REASON
 from ..model_uses import REGISTRY, Follows, Group, Incompatibility, Requirement, SideEffect, list_uses
 from .global_settings import PROVIDER_NOTICES
 from .registry import ENGINE_OPTIONS_VIEW
@@ -47,6 +48,11 @@ _PROFILE = _object({
     "engine_options": ENGINE_OPTIONS_VIEW,
 }, ["profile_id", "name", "runtime", "model", "effort"], closed=True)
 _PROFILE_OR_NULL = {**_PROFILE, "type": ["object", "null"]}
+_SETTING_WARNING = _object({
+    "reason": {"type": "string", "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value,
+                                          NO_SANDBOX_NOTICE_REASON]},
+    "message": _STR, "fixes": _array(_STR),
+}, closed=True)
 _REASON = {
     "type": "string",
     "enum": [item.value for item in Incompatibility],
@@ -76,6 +82,7 @@ _USE = _object({
     "problem": _PROBLEM,
     "compatible_profiles": _array(_COMPATIBLE),
     "overrides": _OVERRIDES,
+    "warnings": _array(_SETTING_WARNING),
 }, closed=True)
 
 _SET_SUMMARY = "Set the global Agent Profile of one model use, refusing a profile that cannot run it."
@@ -100,10 +107,6 @@ _CLEAR_DESCRIPTION = (
 )
 _USE_ID = {**_STR, "description": "A use id from model_uses.list."}
 _ACK = {**_BOOL, "description": "true to accept that confirmed subscriptions must be confirmed again."}
-_SETTING_WARNING = _object({
-    "reason": {"type": "string", "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value]},
-    "message": _STR, "fixes": _array(_STR),
-}, closed=True)
 _WRITE_RESULT = _object({
     "use_id": _STR,
     "status": {"type": "string", "enum": [APPLIED, NEEDS_ACKNOWLEDGEMENT]},

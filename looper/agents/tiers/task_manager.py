@@ -17,7 +17,7 @@ from typing import Any, Literal, Protocol
 
 from ...db import activity, agent_sessions, projects, tasks
 from .. import operator_mcp, outbound_hook, step_workspaces, task_budget, task_conversations_settings
-from .. import (task_manager_alerts, task_manager_denials, task_manager_dirs, task_manager_edit,
+from .. import (task_manager_alerts, task_manager_runtime, task_manager_denials, task_manager_dirs, task_manager_edit,
                 task_manager_network, task_manager_project_instructions, task_manager_readback, task_manager_refs,
                 task_manager_safety, task_manager_sandbox, task_manager_settings, task_manager_tmpdir)
 from .. import git_confinement, git_jail, task_workspaces
@@ -69,6 +69,7 @@ class TurnSink(Protocol):
 class RefuseReason(str, Enum):
     WORK_MODE_OFF = "work_mode_off"
     RUNTIME_UNSUPPORTED = "runtime_unsupported"
+    SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED = task_manager_runtime.SANDBOX_REQUIRED_REASON
     BUDGET = "budget"
     OUTBOUND_REVIEW_UNAVAILABLE = "outbound_review_unavailable"
     WORKSPACE = "workspace"
@@ -374,9 +375,15 @@ class TaskManagerAgent:
         if task is None:
             raise Refused(RefuseReason.WORKSPACE, "The task no longer exists.")
         settings = await task_manager_settings.load_task_manager_settings(task)
-        if settings.profile.runtime.type != "claude-code":
+        found = task_manager_runtime.problem(settings.profile.runtime.type)
+        if found is task_manager_runtime.Problem.UNSUPPORTED:
             raise Refused(RefuseReason.RUNTIME_UNSUPPORTED,
                           f"Profile {settings.profile.name}: the task Manager runs only on Claude Code for now.")
+        if found is task_manager_runtime.Problem.SANDBOX_REQUIRED:
+            # A process already running without a sandbox must not take another turn.
+            await self.resident.stop(kill=True)
+            raise Refused(RefuseReason.SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED,
+                          task_manager_runtime.sandbox_required_text(settings.profile.name))
         if settings.error or settings.profile_error:
             raise RuntimeError(settings.error or settings.profile_error)
         project = await projects.get_task_project(self.task_id)
