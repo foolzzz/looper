@@ -42,7 +42,9 @@ INTENT_LIFETIME = timedelta(days=7)  # a lead-made intent is not pushed, so it l
 QUERY_MAX_CHARS = 200
 _LOCK_NAMESPACE = 7311  # transaction advisory lock around the cap counts and the task insert
 OUTCOMES = ("started", "existing", "already_intent", "needs_project", "choose", "not_found", "refused", "preview")
-REASONS = ("off", "not_operator", "lead_state", "intent_state", "daily_cap", "busy", "unsupported_runtime")
+# A runtime that cannot keep a research task read-only is refused when its Planner launches (``Launch._check_research``):
+# the task then ends as failed, which ``research_state`` reports; the request does not probe the runtime.
+REASONS = ("off", "lead_state", "intent_state", "daily_cap", "busy")
 
 INSTRUCTION = (
     "这是一个只读调研任务：只读取本地仓库，不修改任何文件，不执行命令，不访问网络，不发消息，不建任务，不开始实现。\n"

@@ -2303,8 +2303,8 @@ commands it may run.
 immutable marker, `tasks.research` (`{source, budget_usd, created_via}`),
 written with the row by `db.tasks.create_task` (which takes the marker's cap as
 the task's own spend cap) and refused any later change by a trigger, so no
-update, restart, move or import can set or clear it. Nothing creates such a
-task yet; the entry points follow. `research.task_access(task, role)` is the one
+update, restart, move or import can set or clear it. The one entry point is
+`intents.research` ([Intents](#intents)). `research.task_access(task, role)` is the one
 place that lowers a launch, and every launch of an agent of the task goes
 through it:
 
@@ -8284,6 +8284,9 @@ result field counts them; an info log records each intent id, former merge targe
 and transition reason without lead or message text.
 These operator controls add no UI or Manager tool, and change
 no agent prompt, tool list or launch command.
+The one exception to "leads never turn into work by themselves" is the
+operator's own request to research one (`intents.research`, see [Intents](#intents)):
+it makes a read-only research task and an intent, never a development task.
 
 ### Extraction subscriptions
 
@@ -8644,6 +8647,50 @@ restart them. The default Manager also has `looper_intents_recognize` only while
 both `intents.enabled` and `intents.on_request.enabled` are on, and only in the
 operator's own console or direct-chat turns. The dashboard page and extraction
 runs are delivered separately; CLI callers use the same operator API operations.
+
+**Research a lead (`intents.research`).** The operator can ask Looper to look
+into a message lead, or an existing intent, before anything is built. The
+operation is operator-only (an API client is refused) and its request is a
+closed schema: `lead_id` or `intent_id` or a short `query` that must find exactly
+one lead, an optional `project` id and `dry_run`; no field carries free text to
+the model. It is off until `intents.research.enabled` is true, and it also needs
+`leads.enabled` and `intents.enabled`. The switch and the per-task spend cap
+(`budget_usd`, default 3, 0.5–20) have their own operator-only operations,
+`intents.research_settings_get` and `intents.research_settings_put`, not
+`chat_settings`.
+
+One transaction makes the matter an intent (`intents.via = 'lead'` with
+`lead_id`, one per lead by a partial unique index; an existing intent is used
+as it is), creates the research task (`agents.research`; immutable marker,
+`in_place`, budget gate, untrusted-input mark, the project's default workflow
+not applied) and links it as `intents.research_task_id`. The task is started only
+after the commit. The matter is locked per lead (and per intent), so concurrent
+requests make one intent and one task. The requirement is assembled by code: a
+fixed instruction, then the lead's summary, the sources' chat, sender and time, at
+most 5 quotes of 300 characters and at most 4 related leads, in one fenced block
+whatever the fence switch says. The project is the explicit one, then the
+intent's own, then the chat's binding; it is never guessed (`needs_project`
+lists up to five recent ones). Research state is computed from the task
+(`none`, `running`, `ready` when it completed with a result, `failed`), not
+stored. The result is the Planner's `final` (`task_plans.final_summary`).
+
+Outcomes: `started` (`preview` for `dry_run`), `existing` (this matter already
+has a research task that runs or is ready; one that never started is started
+again; a failed one is researched again), `already_intent` (another unfinished
+intent covers the same messages: ask again with its id), `needs_project`,
+`choose` (the query found several leads), `not_found`, and `refused` with a
+reason: `off`, `lead_state` (the lead is inaccurate, superseded without a
+successor, or in an excluded chat), `intent_state` (the intent is already
+handled), `daily_cap` (10 started in the last 24 hours) or `busy` (2 research
+tasks running or ready at once; a request over the limit is refused, not
+queued). A superseded lead is researched as the lead that replaced it. A
+lead-made intent expires after 7 days, is never pushed, is not listed as waiting
+by the attention digest, and is not offered to the intents run as something to
+merge into. The task's origin is the operator's own direct chat when one is
+configured, so the generic end-of-task notice goes only there. Nothing in this
+operation builds a development task: that stays the separate, explicit
+`intents.build`. `intents.stats` adds `by_via` and a `research` block (started,
+cost P50 and P95, how many were built) once research is on or has made an intent.
 
 ### The ledger
 
