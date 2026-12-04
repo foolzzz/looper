@@ -151,7 +151,8 @@ def test_an_api_client_is_refused_on_every_operation_and_nothing_changes(tmp_pat
 
 @pytest.mark.parametrize(("name", "reason"), [
     ("", "name_empty"), ("  ", "name_empty"), ("y" * 41, "name_too_long"), ("a​b", "name_invalid_character"),
-    ("a\nb", "name_invalid_character"), ("‮evil", "name_invalid_character"), ("main", "name_reserved"),
+    ("a\nb", "name_invalid_character"), ("‮evil", "name_invalid_character"),
+    ("a\u2028b", "name_invalid_character"), ("a\u2029b", "name_invalid_character"), ("main", "name_reserved"),
     ("MAIN", "name_reserved"), ("主会话", "name_reserved"),
 ])
 def test_every_name_rule_refuses_create_and_rename_with_its_reason(tmp_path, monkeypatch, name, reason):
@@ -270,6 +271,90 @@ def test_create_with_a_profile_stores_it_and_an_unknown_profile_is_refused(tmp_p
     run_db(check, monkeypatch, timeout=60)
 
 
+def test_create_refuses_a_profile_that_cannot_run_the_manager_like_select_profile_does(tmp_path, monkeypatch):
+    async def check(pool):
+        await _profiles(pool)  # agent-one-off exists but its runtime runs one-off runs only
+        manager = _manager(tmp_path, monkeypatch)
+        async with _api(tmp_path, pool, manager) as (call, _client):
+            thread = (await _make(call, "Existing"))["session_id"]
+            before = await _snapshot(pool)
+            status, selected = await call("manager_session.select_profile",
+                                          {"session_id": thread, "profile_id": "agent-one-off"})
+            assert status == 400, selected
+            status, answer = await call("manager_sessions.create", {"name": "Cannot run", "profile_id": "agent-one-off"})
+            assert status == 400 and answer["error"]["field"] == "profile_id", answer
+            assert _reason(answer) == "profile_not_found"
+            assert answer["error"]["message"] == selected["error"]["message"]  # the same rule, the same words
+            assert await _snapshot(pool) == before  # nothing was written
+            assert (await _make(call, "Can run", profile_id="agent-sonnet"))["profile_id"] == "agent-sonnet"
+
+    run_db(check, monkeypatch, timeout=60)
+
+
+def _settings_in(manager, thread):
+    """The agent settings the Manager would launch ``thread``'s session with (None: main)."""
+    async def read():
+        session = manager._sessions["main"] if thread is None else manager._router.session(operator_key(thread))
+        token = manager._current.set(session)
+        try:
+            return await manager._load_agent_settings(fallback=False, wait=False)
+        finally:
+            manager._current.reset(token)
+    return read()
+
+
+def test_an_operator_session_launches_on_its_own_profile_and_no_other_session_follows_it(tmp_path, monkeypatch):
+    async def check(pool):
+        await _profiles(pool)
+        manager = _manager(tmp_path, monkeypatch)
+        async with _api(tmp_path, pool, manager) as (call, _client):
+            chosen = (await _make(call, "Chosen"))["session_id"]
+            other = (await _make(call, "Other"))["session_id"]
+            created = (await _make(call, "Born with it", profile_id="agent-sonnet"))["session_id"]
+            main_before = await _settings_in(manager, None)
+            assert main_before.profile.id != "agent-sonnet"  # the control: the others do not run on it
+            # Created with a profile: its first launch already uses it.
+            assert (await _settings_in(manager, created)).profile.id == "agent-sonnet"
+            assert (await _settings_in(manager, created)).profile_source.value == "session"
+            # Selected afterwards: the next launch uses it; main and the other session stay on the settings.
+            assert (await _settings_in(manager, chosen)).profile.id == main_before.profile.id
+            status, answer = await call("manager_session.select_profile",
+                                        {"session_id": chosen, "profile_id": "agent-sonnet"})
+            assert status == 200, answer
+            launch = await _settings_in(manager, chosen)
+            assert launch.profile.id == "agent-sonnet" and launch.profile_source.value == "session"
+            assert (await _settings_in(manager, None)).profile.id == main_before.profile.id
+            assert (await _settings_in(manager, other)).profile.id == main_before.profile.id
+            assert (await pool.fetchval("SELECT count(*) FROM agent_sessions WHERE selected_profile_id IS NOT NULL")) == 0
+            # The view answers with the session's own effective profile, not main's.
+            status, answer = await call("manager_session.get", {"session_id": chosen})
+            assert answer["result"]["effective"]["profile"]["profile_id"] == "agent-sonnet"
+            assert answer["result"]["effective"]["source"] == "session"
+            for session_id in (other, None):
+                status, answer = await call("manager_session.get", {} if session_id is None else {"session_id": session_id})
+                assert answer["result"]["effective"]["profile"]["profile_id"] == main_before.profile.id
+                assert answer["result"]["effective"]["source"] != "session"
+            # A view of another session does not replace the cached settings of the session that runs.
+            assert (await _settings_in(manager, other)).profile.id == main_before.profile.id
+            # Back to the settings: the next launch follows them again.
+            status, answer = await call("manager_session.select_profile", {"session_id": chosen, "profile_id": None})
+            assert status == 200, answer
+            assert (await _settings_in(manager, chosen)).profile.id == main_before.profile.id
+
+    run_db(check, monkeypatch, timeout=90)
+
+
+def test_every_place_that_selects_a_profile_for_runs_is_listed_and_runs(tmp_path, monkeypatch):
+    from looper.db import profile_registry
+
+    async def check(pool):
+        assert "SELECT selected_profile_id FROM operator_sessions" in profile_registry._PROFILE_SELECTIONS
+        for query in profile_registry._PROFILE_SELECTIONS:
+            await pool.fetch(query)  # each one is valid SQL on the migrated schema
+
+    run_db(check, monkeypatch, timeout=60)
+
+
 def test_the_action_record_holds_the_arguments_and_the_previous_name(tmp_path, monkeypatch):
     async def check(pool):
         manager = _manager(tmp_path, monkeypatch)
@@ -302,16 +387,35 @@ def test_reset_takes_an_active_operator_session_and_refuses_an_archived_one(tmp_
         async with _api(tmp_path, pool, manager) as (call, _client):
             thread = (await _make(call, "Resettable"))["session_id"]
             key = f"operator:web:{thread}"
+            bystander = (await _make(call, "Bystander"))["session_id"]
             resident = _Resident()
             manager._router.session(operator_key(thread)).claude = resident
+            bystander_resident = _Resident()
+            manager._router.session(operator_key(bystander)).claude = bystander_resident
+            main_resident = _Resident()
+            manager._sessions["main"].claude = main_resident
+            manager._sessions["main"].session_id = "sess-main-synthetic"
+            main_session_id_before = manager._sessions["main"].session_id
+            await pool.execute("INSERT INTO agent_sessions (agent_id, session_id) VALUES ('manager', 'sess-main-synthetic') "
+                               "ON CONFLICT (agent_id) DO UPDATE SET session_id = EXCLUDED.session_id")
+            main_row = "sess-main-synthetic"
+            registry_before = await _snapshot(pool)
             status, answer = await call("manager_sessions.reset", {"key": key})
             assert status == 200, answer
             assert answer["result"]["key"] == key and answer["result"]["kind"] == "operator"
             assert resident.started is False
+            # Negative: main and another operator session are untouched by the reset.
+            assert main_resident.started is True and bystander_resident.started is True
+            assert manager._sessions["main"].claude is main_resident
+            assert main_session_id_before == manager._sessions["main"].session_id
+            assert await pool.fetchval("SELECT session_id FROM agent_sessions WHERE agent_id = 'manager'") == main_row
+            assert await _snapshot(pool) == registry_before
             assert (await call("manager_sessions.archive", {"session_id": thread}))[0] == 200
             status, answer = await call("manager_sessions.reset", {"key": key})
             assert status == 409 and _reason(answer) == "session_archived"
             assert answer["error"]["details"]["state"] == "archived"
+            status, answer = await call("manager_sessions.reset", {"key": f"operator:web:{MISSING}"})
+            assert status == 404 and _reason(answer) == "session_not_found", answer
             for bad in (f"operator:web:{MISSING}", "operator:lark:" + "op-" + "a" * 32, "operator:web:nope", "operator:"):
                 status, _ = await call("manager_sessions.reset", {"key": bad})
                 assert status in (400, 404), bad

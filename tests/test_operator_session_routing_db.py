@@ -114,6 +114,36 @@ def test_a_thread_archived_between_send_and_dispatch_is_answered_by_the_router_a
     _run(test, mode, tmp_path)
 
 
+def test_items_queued_before_the_archive_do_not_start_the_process(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The row is read again when the worker takes an item: a message queued while the session was active is
+    answered with the archived reply, a completion is told in main, and no process starts."""
+    mode.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+    original = SessionRouter._archived_while_queued
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        async def archive_first(self: SessionRouter, item: Any) -> bool:
+            # The archive lands after the item was queued and before the worker takes it.
+            await pool.execute("UPDATE operator_sessions SET state = 'archived', archived_at = now() "
+                               "WHERE thread_id = $1 AND state = 'active'", THREAD_A)
+            return await original(self, item)
+
+        mode.setattr(SessionRouter, "_archived_while_queued", archive_first)
+        await _register(pool, THREAD_A)
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        assert await rig.reply(await _sent(rig, pool, _on("queued, then archived", THREAD_A))) == OPERATOR_ARCHIVED_REPLY
+        assert a.turns == [] and not a.started and rig.main.turns == []
+        # A completion queued for the active session, archived before its turn.
+        await pool.execute("UPDATE operator_sessions SET state = 'active', archived_at = NULL WHERE thread_id = $1",
+                           THREAD_A)
+        await _task(pool, tmp_path, THREAD_A)
+        reply = await _complete(rig, THREAD_A)
+        assert reply.payload["chat_session_id"] == THREAD_A
+        assert a.turns == [] and not a.started
+        assert len(rig.main.turns) == 1 and rig.main.turns[0].count(ARCHIVED_ORIGIN_NOTE) == 1
+
+    _run(test, mode, tmp_path)
+
+
 def test_no_other_entry_point_reaches_a_registered_thread_s_session(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A chat id equal to a registered thread id, from a client, Lark (direct and group) or Telegram, never routes to
     the operator session; each message is answered by the session it would have had without the registry."""
