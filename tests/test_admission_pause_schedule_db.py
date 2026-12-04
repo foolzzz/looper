@@ -150,6 +150,40 @@ def test_a_frozen_account_defers_the_firing_until_its_reset(monkeypatch: pytest.
     run_scheduled(test, monkeypatch, tmp_path)
 
 
+def test_a_queued_firing_waits_for_the_pause_too(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(env: ScheduleEnv) -> None:
+        from looper.agents import usage_windows
+
+        controller, alert = await _admission(env, monkeypatch)
+        try:
+            sid = (await env.enabled(overlap="queue"))["schedule_id"]
+            await env.due(sid)
+            await env.scheduler.tick()
+            [first] = env.bus.of("task_start")
+            await env.due(sid)
+            await env.scheduler.tick()
+            assert sorted(run["status"] for run in await env.runs(sid)) == ["queued", "running"]
+
+            resets = env.clock.now + timedelta(hours=2)
+            await _window(env, utilization=0.95, resets_at=resets)
+            await env.end_task(first, "completed")
+            await env.scheduler.tick()
+            await _settle()
+            assert env.bus.of("task_start") == [first]
+            assert sorted(run["status"] for run in await env.runs(sid)) == ["completed", "queued"]
+            assert (await _hold(env, sid))["reason"] == "high_utilization"
+
+            env.clock.now = resets + timedelta(seconds=1)
+            await env.scheduler.tick()
+            await _settle()
+            assert len(env.bus.of("task_start")) == 2
+        finally:
+            await controller.stop()
+            usage_windows.clear_cache()
+
+    run_scheduled(test, monkeypatch, tmp_path)
+
+
 def test_an_operator_run_now_is_not_held(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     async def test(env: ScheduleEnv) -> None:
         from looper.agents import usage_windows
