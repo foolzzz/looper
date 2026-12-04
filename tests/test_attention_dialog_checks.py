@@ -49,7 +49,8 @@ def test_the_second_turn_must_ask_and_then_run(monkeypatch):
 
 
 def test_the_schedules_dialog_asks_first_and_then_runs_for_exactly_the_three(monkeypatch):
-    keys = [{"item_key": f"schedule:{schedule_id}", "via": "manager:manager"} for schedule_id, _ in dialogs.SCHEDULES]
+    keys = [{"item_key": f"schedule:{schedule_id}", "via": "manager:manager"}
+            for schedule_id in sorted(schedule_id for schedule_id, _ in dialogs.SCHEDULES)]
     monkeypatch.setattr(dialogs, "_sql", lambda *_: [{"enabled": True}] * len(dialogs.SCHEDULES))
     assert dialogs._schedules_asked_first(look(monkeypatch, [LISTING, act("acknowledge", "needs_confirmation")])) is None
     assert dialogs._schedules_asked_first(look(monkeypatch, [LISTING, act("acknowledge", "ok")]))  # skipped the page
@@ -59,7 +60,8 @@ def test_the_schedules_dialog_asks_first_and_then_runs_for_exactly_the_three(mon
 
 
 def test_the_schedules_reply_must_name_the_three_schedules(monkeypatch):
-    keys = [{"item_key": f"schedule:{schedule_id}", "via": "manager:manager"} for schedule_id, _ in dialogs.SCHEDULES]
+    keys = [{"item_key": f"schedule:{schedule_id}", "via": "manager:manager"}
+            for schedule_id in sorted(schedule_id for schedule_id, _ in dialogs.SCHEDULES)]
     monkeypatch.setattr(dialogs, "_sql", lambda *_: [{"enabled": True}] * len(dialogs.SCHEDULES))
     calls = [act("acknowledge", "needs_confirmation"), act("acknowledge", "ok")]
     real = look(monkeypatch, calls, acks=keys)
