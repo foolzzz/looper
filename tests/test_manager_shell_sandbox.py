@@ -478,7 +478,7 @@ def test_a_process_without_a_sandbox_is_stale_once_the_switch_is_on(tmp_path):
     from types import SimpleNamespace
     from looper.agents.managers_api import DEFAULT_MANAGER_ID
 
-    manager, session = SimpleNamespace(agent_id=DEFAULT_MANAGER_ID), SimpleNamespace(key="main")
+    manager, session = SimpleNamespace(agent_id=DEFAULT_MANAGER_ID), SimpleNamespace(key="main", route=MAIN_KEY)
     plain = _launch()
     assert not manager_shell_sandbox.stale_process(manager, plain, session)
     chat_settings.set_manager_shell_sandbox(True)
