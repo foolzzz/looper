@@ -20,6 +20,8 @@ from .. import git_safe
 from ...db import tasks
 from .. import outbound_hook, projects, task_conversations_settings
 from ..message import task_manager_address
+from ..runtimes.api.loop import ToolCall, ToolOutcome, ToolSpec
+from ..runtimes.api.tools import invalid_arguments, object_arguments, tool_outcome
 from ..untrusted import Source, fence
 from . import ErrorCode, OpError, Risk, Tool, check_arguments
 from .service import library_with_server, server_config
@@ -213,6 +215,28 @@ class TaskManagerOps:
             await outbound_hook.notify_blocked(f"task Manager of task {grant.task_id}", str(data.get("tool_name") or ""),
                                                str(tool_input.get("command") or ""), review.reason, review.review_id)
         return answer
+
+
+class TaskManagerTurnTools:
+    """A DSH runner session's task tools, called in the server's process with the session's task-bound token.
+
+    The same ``TaskManagerOps`` that serves the MCP tools of a Claude Code task Manager answers: the token names
+    the one task, so another task's status or requirement is never reachable, and a write needs a turn Looper sent.
+    The names reach the runner unprefixed.
+    """
+
+    def __init__(self, ops: TaskManagerOps, token: str) -> None:
+        self._ops, self._header = ops, f"Bearer {token}"
+
+    async def specs(self) -> list[ToolSpec]:
+        return [ToolSpec(tool["name"], tool["description"], tool["inputSchema"])
+                for tool in await self._ops.listing(self._header)]
+
+    async def call(self, call: ToolCall) -> ToolOutcome:
+        arguments = object_arguments(call.arguments)
+        if arguments is None:
+            return invalid_arguments()
+        return tool_outcome(await self._ops.call(self._header, call.name, arguments, call_id=call.call_id))
 
 
 @git_safe.attributed

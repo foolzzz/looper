@@ -96,6 +96,10 @@ class RefuseReason(str, Enum):
     HEAD_DETACHED = "head_detached"
     PRIVATE_TMPDIR_UNUSABLE = "private_tmpdir_unusable"
     REF_SYMLINK = "ref_symlink"
+    # On a runtime that hosts the session in a runner (DSH): the manager_mcp servers it cannot load, and a runner that
+    # did not set the session up with the tools and directories Looper asked for.
+    MCP_UNSUPPORTED_ON_RUNTIME = "mcp_unsupported_on_runtime"
+    RUNNER_SETUP_MISMATCH = task_manager_safety.Reason.RUNNER_SETUP_MISMATCH.value
 
 
 def _off_text(reason: RefuseReason) -> str:

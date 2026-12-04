@@ -90,6 +90,8 @@ class SessionEntry:
     updates: deque = field(default_factory=deque, repr=False)
     worker: asyncio.Task | None = field(default=None, repr=False)
     traces: set[str] = field(default_factory=set, repr=False)
+    report: dict | None = field(default=None, repr=False)  # the startup report of session/new or session/load
+    turn_tools: list[str] | None = field(default=None, repr=False)  # the tool names the last prompt's result listed
 
 
 @dataclass
@@ -366,7 +368,7 @@ class RunnerBridge:
         if sid in self.sessions or sid in self.tombstones:
             self._fail(ConnectionLost("runner protocol-error: duplicate session id"))
             raise self._error
-        entry.session_id, entry.state = sid, State.IDLE
+        entry.session_id, entry.state, entry.report = sid, State.IDLE, result.get("report")
         self.sessions[sid] = entry
         return sid
 
@@ -379,7 +381,8 @@ class RunnerBridge:
             self._fail(ConnectionLost("runner protocol-error: load returned another session"))
             raise self._error
         self.tombstones.pop(sid, None)
-        self.sessions[sid] = SessionEntry(params["session_key"], params["role"], sid, State.IDLE)
+        self.sessions[sid] = SessionEntry(params["session_key"], params["role"], sid, State.IDLE,
+                                          report=result.get("report"))
         return sid
 
     def _entry(self, session_id, trace_id=None):
@@ -408,8 +411,10 @@ class RunnerBridge:
         entry.settled = asyncio.get_running_loop().create_future()
         entry.worker = asyncio.create_task(self._updates(entry))
         try:
-            return await self.request("session/prompt", {"session_id": session_id, "trace_id": trace_id,
+            accepted = await self.request("session/prompt", {"session_id": session_id, "trace_id": trace_id,
                 "text": text, "tools": tools or []}, _entry=entry)
+            entry.turn_tools = accepted.get("tools") if isinstance(accepted, dict) else None
+            return accepted
         except (RpcFailure, p.ProtocolError) as error:
             if not isinstance(error, RpcFailure) and entry.prompt_sent:
                 self._fail(ConnectionLost("runner protocol-error: prompt rejected"))

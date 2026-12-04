@@ -31,7 +31,7 @@ class Descriptor:
     """Record-safe description, never an executable command or credential store."""
 
     kind: str
-    role: Literal["manager", "planner", "worker", "reviewer"]
+    role: Literal["manager", "planner", "worker", "reviewer", "task_manager"]
     provider_id: str
     protocol: ApiProtocol
     base_url: str
@@ -84,7 +84,7 @@ class Descriptor:
             values["context_window"] = int(values["context_window"]) if values["context_window"] else None
             values["max_requests"] = int(values["max_requests"])
             values["tool_timeout_s"] = int(values["tool_timeout_s"])
-            if (values["role"] not in {"manager", "planner", "worker", "reviewer"} or values["max_requests"] <= 0
+            if (values["role"] not in {"manager", "planner", "worker", "reviewer", "task_manager"} or values["max_requests"] <= 0
                     or values["tool_timeout_s"] <= 0
                     or values["read_only"] not in {"True", "False"}
                     or values["reasoning"] not in {"True", "False"}
@@ -133,6 +133,21 @@ class RunnerSession:
         self._done: asyncio.Event | None = None
         self._closing = False
         self._resume_lost = False
+
+    @property
+    def startup_report(self) -> dict | None:
+        """What the runner reported at ``session/new`` or ``session/load`` (tools its guard admits, path roots);
+        None for a runner that sends none, and while no session is open."""
+        lease = self._lease
+        entry = lease.bridge.sessions.get(lease.session_id) if lease and lease.session_id else None
+        return entry.report if entry is not None else None
+
+    @property
+    def last_turn_tools(self) -> list[str] | None:
+        """The built-in tool names the runner's last accepted prompt reported (None: none sent)."""
+        lease = self._lease
+        entry = lease.bridge.sessions.get(lease.session_id) if lease and lease.session_id else None
+        return entry.turn_tools if entry is not None else None
 
     @property
     def started(self) -> bool:
