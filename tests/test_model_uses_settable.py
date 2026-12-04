@@ -52,6 +52,7 @@ INCOMPATIBILITY_REASONS = (
     "api_key_missing",
     "price_blocks_cap",
     "restricted_sessions_unsupported",
+    "sandbox_required_runtime_unsupported",
 )
 
 _NO_TOOLS = (
