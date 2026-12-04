@@ -29,6 +29,7 @@ def test_metrics_setting_is_high_risk_and_separate_from_manager_tools():
 def test_metrics_switch_is_operator_only_and_reloadable(monkeypatch, tmp_path):
     async def check(pool):
         async with v1_api(tmp_path, pool) as call:
+            await chat_settings.load()  # the view as a started service reads it (no stored rows)
             previous = await chat_settings.settings_view()
             for action in ("get", "update"):
                 status, body = await call(f"manager_metrics_settings.{action}",
