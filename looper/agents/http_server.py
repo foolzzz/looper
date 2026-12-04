@@ -51,7 +51,6 @@ from .ops.planner import PlannerOps
 from .ops.room import GrantState, RoomOps
 from .ops.task_manager import TaskManagerOps
 from .managers import ManagerFleet
-from .managers_api import DEFAULT_MANAGER_ID
 from .ops.service import ManagerOps
 from .tiers.manager import ManagerAgent
 from .tiers.task import TaskRouter
@@ -1154,23 +1153,23 @@ class AgentHTTPServer:
         text = arguments["text"].strip()
         if not text:
             return api_v1.error(ErrorCode.INVALID, "text is required")
-        # An API client always talks to the default Manager, in its own allowlist session, whatever Manager it
-        # names (``client_policy``): a scenario Manager's session has that Manager's whole tool scope.
-        conversation_id = arguments.get("conversation_id")
+        manager_id, conversation_id = arguments.get("manager_id"), arguments.get("conversation_id")
         try:
+            target = await resolve_chat_target(
+                {"kind": "manager", "id": manager_id} if manager_id else None, self._task_router, self._managers)
             if conversation_id is None:
-                target = await resolve_chat_target(None, self._task_router, self._managers)
                 conversation_id = api_v1.CONVERSATION_PREFIX + secrets.token_hex(8)
                 await db_chat.claim_thread(conversation_id, target.agent_id, client_id=principal.client_id)
             else:
                 if await db_chat.thread_client(conversation_id) != principal.client_id:
                     return api_v1.error(ErrorCode.NOT_FOUND, f"no conversation {conversation_id} of this client")
-                owner = await db_chat.thread_owner(conversation_id) or DEFAULT_MANAGER_ID
-                if owner != DEFAULT_MANAGER_ID:
-                    return api_v1.error(ErrorCode.FORBIDDEN, f"conversation {conversation_id} is with Manager "
-                                                             f"{owner}; an API client talks to the default Manager: "
-                                                             "start a new conversation")
-                target = await resolve_chat_target(None, self._task_router, self._managers)
+                owner = await db_chat.thread_owner(conversation_id) or "manager"
+                if manager_id and manager_id != owner:
+                    return api_v1.error(
+                        ErrorCode.CONFLICT, f"conversation {conversation_id} belongs to Manager {owner}")
+                target = await resolve_chat_target(
+                    None if owner == "manager" and self._managers is None else {"kind": "manager", "id": owner},
+                    self._task_router, self._managers)
         except ChatTargetError as exc:
             return api_v1.error(ErrorCode.CONFLICT if exc.status == HTTP_409 else ErrorCode.INVALID, str(exc))
         message_id = f"cli-m-{uuid.uuid4().hex[:12]}"

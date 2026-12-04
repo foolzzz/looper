@@ -151,9 +151,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
 - <a id="manager-client-sessions"></a>**API client sessions** (always on; no setting): the default Manager runs
   every turn of an API client (a `chat/send` message from a client's token) in a session of that client's own,
   `client:api:<client id>` (`session_routing.client_key`), with session routing on or off. Another client's, and
-  the operator's, turns never run in it. A scenario Manager has no client sessions, and a client's `chat/send` always
-  goes to the default Manager, whatever `manager_id` it names; a conversation a client held with another Manager
-  before takes no more messages (`forbidden`).
+  the operator's, turns never run in it. A scenario Manager has no client sessions: its clients keep its main.
   - Tools: an explicit list, `session_visibility.CLIENT_TOOLS`, run through the Manager's own tool path (the same
     checks as in main: risk, a user turn for a write, the outbound review): `looper_tasks` (read tasks),
     `looper_task_create`, `looper_task_control` and `looper_task_instruct`; every write among them is also judged by

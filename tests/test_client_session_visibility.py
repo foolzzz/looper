@@ -53,7 +53,7 @@ def test_a_client_session_has_the_client_allowlist_and_main_has_none() -> None:
     key = session_routing.client_key("client-1").text
     assert session_visibility.for_session(session_routing.parse_key_text(key), manager_id="manager") is session_visibility.CLIENT_ALLOWLIST
     assert session_visibility.for_session(session_routing.parse_key_text("main"), manager_id="manager") is None
-    # A scenario Manager has no client session; a client's chat never reaches one (it goes to the default Manager).
+    # A scenario Manager's client messages stay on its own main: no client session there.
     assert session_visibility.for_session(session_routing.parse_key_text(key), manager_id="scenario") is None
 
 
