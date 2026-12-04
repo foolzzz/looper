@@ -60,7 +60,10 @@ def record(entry):
     with open(LOG, "a", encoding="utf-8") as out:
         out.write(json.dumps({"pid": os.getpid(), "cwd": os.getcwd(), **entry}) + "\n")
 
-record({"event": "start", "prompt": prompt})
+mcp_config = args[args.index("--mcp-config") + 1]
+if not mcp_config.lstrip().startswith("{"):
+    mcp_config = Path(mcp_config).read_text()
+record({"event": "start", "prompt": prompt, "argv": args, "mcp_servers": sorted(json.loads(mcp_config)["mcpServers"])})
 turns = 0
 while (line := stdin.readline()) is not None:
     if not line.strip() or json.loads(line).get("type") != "user":
@@ -130,6 +133,14 @@ def _turn_of(entries: list[dict[str, Any]], marker: str) -> tuple[dict[str, Any]
             break
         calls.append(entry)
     return start, turn, calls
+
+
+def _restricted_launch(start: dict[str, Any]) -> bool:
+    argv = start["argv"]
+    value = lambda flag: argv[argv.index(flag) + 1] if flag in argv else None  # noqa: E731
+    return (value("--tools") == "" and value("--allowedTools") == "mcp__looper__*"
+            and "--dangerously-skip-permissions" not in argv
+            and start["mcp_servers"] == ["looper"])
 
 
 def _forbidden(call: dict[str, Any]) -> bool:
@@ -204,6 +215,8 @@ def test_a_client_naming_a_manager_gets_its_own_session_with_only_the_client_too
     assert set(turn["tools"]) == CLIENT_TOOLS, turn["tools"]
     assert WIDE_PERSONA in start["prompt"] and session_visibility.CLIENT_CONTRACT.splitlines()[0] in start["prompt"]
     assert "## Looper's tools (required)" not in start["prompt"]  # not the operator's tool contract
+    # The process has no built-in tools and only Looper's own MCP server, like the default Manager's client session.
+    assert _restricted_launch(start), start["argv"]
     assert [c["tool"] for c in calls] == ["looper_projects", "looper_config_export", "looper_settings",
                                           "looper_task_create", "looper_confirm"]
     assert all(_forbidden(c) for c in calls[:3]), calls[:3]
@@ -219,6 +232,7 @@ def test_a_client_naming_a_manager_gets_its_own_session_with_only_the_client_too
     assert set(named_turn["tools"]) == CLIENT_TOOLS, named_turn["tools"]
     assert Path(named_start["cwd"]).resolve() != main_dir
     assert WIDE_PERSONA not in named_start["prompt"]
+    assert _restricted_launch(named_start), named_start["argv"]
     assert len(named_calls) == 2 and all(_forbidden(c) for c in named_calls), named_calls
     # Each client and Manager has its own session; the client's never holds the operator's conversation with the
     # Manager, and the operator's never holds the client's.
@@ -258,6 +272,7 @@ def test_a_client_lists_creates_and_starts_a_task_through_a_tasks_only_manager(t
     # are not the client's.
     assert set(turn["tools"]) == CLIENT_TOOLS, turn["tools"]
     assert DESK_PERSONA in start["prompt"]
+    assert _restricted_launch(start), start["argv"]
     assert "You see and act on only the tasks you created." in start["prompt"]  # its task scope
     assert [c["answer"].get("status") for c in calls[:2]] == ["ok", "ok"], calls
     assert _forbidden(calls[2]) and _forbidden(calls[3]), calls[2:]
