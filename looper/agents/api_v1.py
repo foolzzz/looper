@@ -371,16 +371,17 @@ ONLINE_OPERATIONS: tuple[Operation, ...] = (
           "End every browser session and unused sign-in link. Operator identity only.",
           _object({}, closed=True), hand=False, operator_only=True),
     _hand("system.check", "POST", "/system/check", "Run the doctor's self checks, including pg_dump.",
-          _object({}, closed=True), hand=False),
+          _object({}, closed=True), hand=False, operator_only=True),
     _hand("config.export", "POST", "/config/export", "Export the configuration as a portable document.",
-          _object({"include_projects": _BOOL, "include_secrets": _BOOL}, [], closed=True), hand=False),
+          _object({"include_projects": _BOOL, "include_secrets": _BOOL}, [], closed=True), hand=False,
+          operator_only=True),
     _hand("config.import_preview", "POST", "/config/import_preview",
           "Stage a configuration document and preview its import without writing configuration.",
-          _object({"document": _OBJ}, closed=True), hand=False),
+          _object({"document": _OBJ}, closed=True), hand=False, operator_only=True),
     Operation("config.import_apply", "POST", f"{PREFIX}/config/import_apply", "Apply a staged configuration import.",
-              "Apply a staged configuration import. Client tokens require confirmation in the same session; operators execute once.",
+              "Apply a staged configuration import. Operator identity only; the call is confirmed in the same session.",
               _object({"import_id": {"type": "string", "minLength": 1}}, closed=True),
-              RESULTS["config.import_apply"], risk="high", confirms=True),
+              RESULTS["config.import_apply"], risk="high", confirms=True, operator_only=True),
 )
 
 

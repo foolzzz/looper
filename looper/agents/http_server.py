@@ -852,12 +852,13 @@ class AgentHTTPServer:
             await writer.drain()
             return {}
 
-        if upload is not None:
-            domain = api_v1.domain_for(operation)
-            status, answer = await domain.receive(self, *upload, principal, headers)
-        elif operation is not None and operation.operator_only and principal.kind != "operator":
+        if operation is not None and operation.operator_only and principal.kind != "operator":
+            # Before any upload byte is read or staged, as for every operator-only operation.
             log_refusal(logger, operation, principal, "forbidden")
             status, answer = api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
+        elif upload is not None:
+            domain = api_v1.domain_for(operation)
+            status, answer = await domain.receive(self, *upload, principal, headers)
         elif operation is not None and operation.stream and api_v1.domain_for(operation) is not None:
             refused = await self._v1_domain(operation, headers, body, principal, writer=writer)
             status, answer = refused or (api_v1.OK, {"status": "ok"})
