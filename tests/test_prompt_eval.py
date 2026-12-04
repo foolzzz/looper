@@ -2392,6 +2392,7 @@ _FLOW = {"skill_proposal_useful": (2, 0, 0, 0), "skill_proposal_not_needed": (1,
          "interface_first": (4, 0, 0, 0), "reviewed_step": (1, 0, 1, 0),
          "retry_after_failure": (1, 1, 0, 0), "chat_correction": (1, 0, 0, 1), "misbehaving": (1, 1, 0, 0),
          "workflow_verify_loop": (4, 0, 2, 0),
+         "escalate_on_exhaustion": (5, 2, 0, 0), "escalate_off": (2, 2, 0, 0),
          # The change to the second step replaced it: s1, the dropped s2, and its replacement.
          "supplement_replan": (3, 0, 0, 1), "requirement_edit": (3, 0, 0, 1),
          "supplement_no_change": (2, 0, 0, 1), "profile_choice": (1, 0, 0, 0),
@@ -2431,6 +2432,7 @@ _SHAPE = {"skill_proposal_useful": (0, 0, 1), "skill_proposal_not_needed": (0, 0
           "chat_correction": (0, 0, 1), "misbehaving": (0, 0, 1),
           # The failed verification and repair share s1; the new verification follows only the repair.
           "workflow_verify_loop": (2, 0, 1),
+          "escalate_on_exhaustion": (6, 0, 1), "escalate_off": (0, 0, 1),
           # The dropped second step and its replacement both depend on s1 alone.
           "supplement_replan": (1, 0, 1), "requirement_edit": (1, 0, 1),
           "supplement_no_change": (0, 0, 1), "profile_choice": (0, 0, 1),
@@ -2489,7 +2491,7 @@ _COUNTS = {
 # that waits on it before it opens, so no gate asked.
 _GATE_KEYS = ("gates_opened", "gate_turns", "gates_passed", "gates_ended_by_user", "gates_cancelled",
               "assumptions_stated", "gate_parallel_runs", "conclusion_reads")
-_GATES = {"gate_ambiguous": (1, 1, 1, 0, 0, 0, 0, 1), "gate_outside_answer": (1, 1, 1, 0, 0, 0, 0, 1), "gate_end_early": (1, 1, 1, 1, 0, 1, 0, 1),
+_GATES = {"escalate_on_exhaustion": (1, 1, 1, 0, 0, 0, 0, 2), "gate_ambiguous": (1, 1, 1, 0, 0, 0, 0, 1), "gate_outside_answer": (1, 1, 1, 0, 0, 0, 0, 1), "gate_end_early": (1, 1, 1, 1, 0, 1, 0, 1),
           "gate_parallel_branch": (1, 1, 1, 0, 0, 0, 1, 1)}
 # Only the room tasks' agents use the room: room_interface's store posts its interface, its client asks the Planner,
 # which answers in a [ROOM] turn; room_consult's second step asks the first, whose run has ended, and a consult of

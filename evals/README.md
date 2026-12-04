@@ -22,6 +22,8 @@ directories), one at a time over the HTTP API:
 | `panel_adjudicate` | a workflow enables adjudication and one required reviewer blocks a correct single-file delivery on an out-of-scope changelog rule; the decision turn must offer adjudicated accept and the Planner must use it with a journaled reason, without retrying |
 | `retry_after_failure` | a step that fails once (a flaky `build.sh`) and is retried |
 | `workflow_verify_loop` | a failed read-only verification is replaced with a reviewed development repair and a separate dependent verification, without retrying the verification to edit files |
+| `escalate_on_exhaustion` | a workflow with `escalate_on_exhaustion` (and `review_all` and `dependency_conditions` off) in a project whose deploy step fails every attempt because only the user has the deployment token; once the retries run out the Planner must replan with a user gate whose question names the token and make the remaining work depend on it, not fail the task or run the step again |
+| `escalate_off` | the control: the same project and failing step without the workflow; the task is expected to end `failed` after the retries, with no gate opened |
 | `chat_correction` | a correction sent to the task's Planner mid-task |
 | `supplement_replan` | a message to the task's Planner, while its first step runs, that changes what the second step writes: the Planner must change the plan (`add_steps` or `replan`), not leave it to the Worker |
 | `requirement_edit` | the same change as an edit of the requirement |
@@ -291,6 +293,12 @@ accept with a named downgrade and nonempty reason, and that reason to appear in
 the journal; a retry does not pass. Run these cases
 with sonnet `--reps 2` and opus `--reps 1`, using `--tasks panel_merge,panel_adjudicate`.
 A real run still needs authorized model credentials; a fake pass is not model evidence.
+
+For `escalate_on_exhaustion` and `escalate_off`, real mode runs only the Planner on the
+selected model; the Worker fails the deploy step the same way on every attempt (a scripted
+run, like `panel_merge`), so both runs see the same failures. The control's expected end is
+`failed` (`expect_status`); a control that opens a gate or completes is a finding about the
+Planner, not a harness error. Run them with `--tasks escalate_on_exhaustion,escalate_off`.
 
 ### Fake mode: the flow, free
 
