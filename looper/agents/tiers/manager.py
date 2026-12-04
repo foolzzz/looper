@@ -1268,11 +1268,11 @@ class ManagerAgent:
                 if isinstance(text, str) and is_stop_command(text):
                     # Finish this stop before registering later messages from the same chat.
                     await self._stop_from_chat(envelope)
-                    bus.settle(envelope.message_id)
+                    await bus.settle(envelope.message_id)
                     continue
                 if isinstance(text, str) and chat_commands.is_status(text) and status_card.enabled():
                     await self._status_from_chat(envelope)
-                    bus.settle(envelope.message_id)
+                    await bus.settle(envelope.message_id)
                     continue
                 self._register_turn(envelope)
             queue.put_nowait(envelope)
@@ -1581,7 +1581,7 @@ class ManagerAgent:
                     await self._drain.wait_serving()
                 session = await self._router.target(envelope)
                 if session is RouteOutcome.ANSWERED:
-                    self._bus.settle_handled(envelope)
+                    await self._bus.settle_handled(envelope)
                     continue
                 if session is RouteOutcome.HELD:
                     continue
@@ -1605,7 +1605,7 @@ class ManagerAgent:
                 if not self._running:
                     break
                 if not self._router.holds_completion(envelope):
-                    self._bus.settle_handled(envelope)
+                    await self._bus.settle_handled(envelope)
         except asyncio.CancelledError:
             pass
 
@@ -2593,12 +2593,12 @@ class ManagerAgent:
         # Before anything is awaited: the stop is for this turn, never for one that starts meanwhile.
         if not token.request_stop(via):
             return StopResult.NOT_RUNNING
-        self._mid_turn.stop(token)
         if token.ops_turn is not None and self.ops is not None:
             # At once, before Claude is stopped: a call it still has under way asks the user nothing and runs nothing.
             self.ops.stop_turn(token.ops_turn)
+        await self._mid_turn.stop(token)  # settles each withdrawn addition on the file-IO pool
         if self._bus is not None:
-            self._bus.settle(token.message_id)  # a restart does not replay a message the user stopped
+            await self._bus.settle(token.message_id)  # a restart does not replay a message the user stopped
             if token.envelope is not None:
                 await self._send_status(token.envelope, "Stopping…", phase=True)
         return StopResult.STOPPING

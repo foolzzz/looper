@@ -230,14 +230,17 @@ class MidTurnInputs:
     def parent(self, message_id: str) -> str:
         return self._parents.get(message_id, message_id)
 
-    def stop(self, token: TurnToken) -> None:
+    async def stop(self, token: TurnToken) -> None:
         """Withdraw every addition too: a restart must not resurrect a stopped request."""
-        for message_id, parent in self._parents.items():
+        withdrawn = []
+        for message_id, parent in tuple(self._parents.items()):
             if parent == token.message_id:
                 if (addition := self.agent._turns.find(message_id)) is not None:
                     addition.request_stop(token.stop.via if token.stop else "chat")
-                if self.agent._bus is not None:
-                    self.agent._bus.settle(message_id)
+                withdrawn.append(message_id)
+        # Marks last and in one write: a cancellation during it cannot skip a stop request above.
+        if withdrawn and self.agent._bus is not None:
+            await self.agent._bus.settle_many(withdrawn)
 
     async def _operator(self, envelope: MessageEnvelope) -> bool:
         from .tiers.manager import _message_client, _message_origin
@@ -502,9 +505,13 @@ class MidTurnInputs:
         except Exception:
             logger.warning("could not record merged inputs for %s", token.message_id, exc_info=True)
         finally:
+            handled = []
             for item in running.inputs:
                 self._parents.pop(item.envelope.message_id, None)
                 item.token.settle(token.outcome)
                 self.agent._persisted.discard(item.envelope.message_id)
-                if item.delivered and self.agent._bus is not None:
-                    self.agent._bus.settle_handled(item.envelope)
+                if item.delivered:
+                    handled.append(item.envelope)
+            # Marks last and in one write: a cancellation during it cannot skip the cleanup above.
+            if handled and self.agent._bus is not None:
+                await self.agent._bus.settle_handled_many(handled)

@@ -10,10 +10,13 @@ import asyncio
 import json
 import logging
 import os
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, TypeVar
+from typing import Any, AsyncIterator, Callable, Sequence, TypeVar
 
+from . import file_io
 from .message import BOT_CHANNEL_TYPES, MessageEnvelope, MessageType
 
 logger = logging.getLogger(__name__)
@@ -31,6 +34,32 @@ _TRANSIENT = frozenset({MessageType.STATUS_UPDATE.value})
 # Metadata key on a stored message: the id of the turn whose running Claude process already took the message
 # as input. A restart does not replay such a message; it would be answered and its tools run a second time.
 CONSUMED_INTO = "consumed_into_turn"
+
+
+class _WriteRate:
+    """Journal writes per minute, for the live log: one INFO line per minute that saw any write."""
+
+    WINDOW = 60.0
+
+    def __init__(self) -> None:
+        self._mu = threading.Lock()
+        self._counts = {"append": 0, "delivered": 0}
+        self._since = time.monotonic()
+
+    def record(self, kind: str) -> None:
+        with self._mu:
+            self._counts[kind] += 1
+            now = time.monotonic()
+            if now - self._since < self.WINDOW:
+                return
+            counts, window = dict(self._counts), now - self._since
+            self._counts = {"append": 0, "delivered": 0}
+            self._since = now
+        logger.info("message journal writes in the last %.0fs: %d appended, %d marked delivered", window,
+                    counts["append"], counts["delivered"])
+
+
+WRITES = _WriteRate()
 
 
 def _journaled(envelope: MessageEnvelope) -> bool:
@@ -66,12 +95,40 @@ class MessageJournal:
             f.write(line + "\n")
             f.flush()
             os.fsync(f.fileno())
+        WRITES.record("append")
 
     def mark_delivered(self, message_id: str) -> None:
-        self._delivered.add(message_id)
+        """Blocking: durable first, visible second. Code on the event loop uses ``mark_delivered_async``."""
         with open(self._delivered_path(), "a", encoding="utf-8") as f:
             f.write(message_id + "\n")
             f.flush()
+        self._delivered.add(message_id)
+        WRITES.record("delivered")
+
+    async def mark_delivered_async(self, message_id: str) -> None:
+        """``mark_delivered`` on the file-IO pool. Every journal mutation that must not interleave with it
+        (this, ``compact``, the startup rewrite) runs through ``run_exclusive``, one at a time per journal, so a
+        mark is never lost to a compaction. The id joins the in-memory set inside the same exclusive run, after
+        the line is on disk. A failed write leaves the id out of the set and the entry in the journal, so the message
+        replays after a restart; a crash after the write is already marked and does not replay."""
+        await self.run_exclusive(self.mark_delivered, message_id)
+
+    def mark_delivered_many(self, message_ids: Sequence[str]) -> None:
+        """``mark_delivered`` for several ids with one open and one write."""
+        if not message_ids:
+            return
+        with open(self._delivered_path(), "a", encoding="utf-8") as f:
+            f.write("".join(message_id + "\n" for message_id in message_ids))
+            f.flush()
+        self._delivered.update(message_ids)
+        WRITES.record("delivered")
+
+    async def mark_delivered_many_async(self, message_ids: Sequence[str]) -> None:
+        await self.run_exclusive(self.mark_delivered_many, tuple(message_ids))
+
+    async def run_exclusive(self, operation: Callable[..., _T], *args: Any) -> _T:
+        """Run a blocking journal operation on the file-IO pool, in call order with every other exclusive one."""
+        return await file_io.run_ordered(self._delivered_path(), operation, *args)
 
     def _entries(self) -> list[tuple[int, dict[str, Any]]]:
         if not self._journal_path.exists():
@@ -221,15 +278,24 @@ class MessageBus:
     def journal(self) -> MessageJournal:
         return self._journal
 
-    def settle(self, message_id: str) -> None:
-        """Mark a message delivered although it is still queued (the user stopped it): a restart does not replay it."""
-        self._journal.mark_delivered(message_id)
+    async def settle(self, message_id: str) -> None:
+        """Mark a message delivered although it is still queued (the user stopped it): a restart does not replay it.
+        Returns once the mark is on disk."""
+        await self._journal.mark_delivered_async(message_id)
 
-    def settle_handled(self, envelope: MessageEnvelope) -> None:
+    async def settle_many(self, message_ids: Sequence[str]) -> None:
+        """``settle`` for several messages in one journal write."""
+        await self._journal.mark_delivered_many_async(message_ids)
+
+    async def settle_handled_many(self, envelopes: Sequence[MessageEnvelope]) -> None:
+        """``settle_handled`` for several messages in one journal write."""
+        await self._journal.mark_delivered_many_async([e.message_id for e in envelopes if _journaled(e)])
+
+    async def settle_handled(self, envelope: MessageEnvelope) -> None:
         """A message from a ``settle=False`` subscription has been handled: marked delivered as ``subscribe`` would
         have marked it (a transient one never is)."""
         if _journaled(envelope):
-            self._journal.mark_delivered(envelope.message_id)
+            await self._journal.mark_delivered_async(envelope.message_id)
 
     async def _journal_io(self, operation: Callable[..., _T], *args: Any) -> _T:
         if self._journal_executor is None:
@@ -248,19 +314,20 @@ class MessageBus:
         Messages for per-task agents are dropped instead: replaying them would
         re-run work for tasks that were stopped when the server restarted.
         """
-        self._journal.transition()
+        journal = self._journal
+        await journal.run_exclusive(journal.transition)
         replay: list[MessageEnvelope] = []
         dropped = 0
-        for envelope in self._journal.undelivered():
+        for envelope in await journal.run_exclusive(journal.undelivered):
             # Channels can receive during startup checks, before journal replay.
             # Keep their queued messages durable without delivering them a second time.
             if envelope.message_id in self._queued_before_start:
                 continue
             if envelope.target.agent_type in _PER_TASK_AGENT_TYPES:
-                self._journal.mark_delivered(envelope.message_id)
+                await journal.mark_delivered_async(envelope.message_id)
                 dropped += 1
             elif envelope.metadata.get(CONSUMED_INTO):
-                self._journal.mark_delivered(envelope.message_id)
+                await journal.mark_delivered_async(envelope.message_id)
                 logger.info("not replaying message %s: already consumed into turn %s", envelope.message_id,
                             envelope.metadata[CONSUMED_INTO])
             else:
@@ -271,7 +338,7 @@ class MessageBus:
             logger.info("replaying %d undelivered messages from journal", len(replay))
             for envelope in replay:
                 await self._deliver(envelope, journaled=True)
-        self._journal.compact()
+        await journal.run_exclusive(journal.compact)
         self._started = True
         self._queued_before_start.clear()
 
@@ -300,10 +367,8 @@ class MessageBus:
 
     async def _deliver(self, envelope: MessageEnvelope, *, journaled: bool = False) -> None:
         msg_type = envelope.message_type.value if isinstance(envelope.message_type, MessageType) else envelope.message_type
-        if self._hand_to_consumer(envelope, msg_type):
-            if journaled:
-                self._journal.mark_delivered(envelope.message_id)
-        else:
+        consumed = self._hand_to_consumer(envelope, msg_type)
+        if not consumed:
             await self.get_queue(envelope.target.agent_id).put(envelope)
             if journaled and not self._started:
                 self._queued_before_start.add(envelope.message_id)
@@ -320,6 +385,10 @@ class MessageBus:
                 callback(envelope)
             except Exception:
                 logger.exception("topic subscriber error for %s", msg_type)
+
+        # Last, so the reply future and observers never wait on (or are skipped by a cancellation during) the write.
+        if consumed and journaled:
+            await self._journal.mark_delivered_async(envelope.message_id)
 
     def _hand_to_consumer(self, envelope: MessageEnvelope, msg_type: str) -> bool:
         for callback in self._topic_consumers.get(msg_type, []):
@@ -344,7 +413,7 @@ class MessageBus:
             envelope = await q.get()
             yield envelope
             if settle and _journaled(envelope):
-                self._journal.mark_delivered(envelope.message_id)
+                await self._journal.mark_delivered_async(envelope.message_id)
 
     async def request(
         self,
@@ -397,11 +466,10 @@ class MessageBus:
         result: list[MessageEnvelope] = []
         while not q.empty():
             try:
-                envelope = q.get_nowait()
-                result.append(envelope)
-                self._journal.mark_delivered(envelope.message_id)
+                result.append(q.get_nowait())
             except asyncio.QueueEmpty:
                 break
+        await self._journal.mark_delivered_many_async([envelope.message_id for envelope in result])
         return result
 
     def take_queue(self, agent_id: str) -> list[MessageEnvelope]:
@@ -432,7 +500,7 @@ class MessageBus:
                 # during startup, and cancelled publishers may still be writing.
                 await self._journal_io(lambda: None)
                 if self._started:
-                    self._journal.compact()
+                    await self._journal.run_exclusive(self._journal.compact)
                 self._started = False
             finally:
                 if self._journal_executor is not None:
