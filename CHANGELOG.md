@@ -18,9 +18,21 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.56] - 2026-12-03
+
+Frozen at `af1762628` (the merge of [#2054](https://github.com/foolzzz/looper/pull/2054)): everything merged to main after the v2.15.55 scope freeze `6cd3696d1` except [#2075](https://github.com/foolzzz/looper/pull/2075), which shipped in v2.15.55, and the v2.15.55 release merge ([#2082](https://github.com/foolzzz/looper/pull/2082)), three pull requests. The release body is [docs/releases/v2.15.56.md](docs/releases/v2.15.56.md). No database migration and no dependency change.
+
+### Fixed
+
+- **Status-poll credential and proxy-state reads without a file open per poll** ([#2073](https://github.com/foolzzz/looper/pull/2073)): the session store, the password record and the recording proxy state file are read through one held read-only descriptor each and re-read in full on every call; a parsed value is reused only for identical bytes. Responses are unchanged.
+
 ### Changed
 
-- **`looper service upgrade` (and `--dry-run`, and a rollback with `--to <older ref or wheel>`) now checks the service's ops file with the target's own reader before anything is stopped or installed.** A target that does not know a section or key of the file is refused, naming its message and what to remove, and nothing on the host changes. A target that cannot offer the check is refused unless the new `--skip-ops-check` is given (default off). The check runs in the installed version's upgrade code, so it protects rollbacks that start from a version that has it (v2.15.55 on); rolling back from v2.15.54 to v2.15.53 still needs the `[manager]` section removed from the ops file by hand first.
+- **`looper service upgrade` (and `--dry-run`, and a rollback with `--to <older ref or wheel>`) now checks the service's ops file with the target's own reader before anything is stopped or installed** ([#2065](https://github.com/foolzzz/looper/pull/2065)). A target that does not know a section or key of the file is refused, naming its message and what to remove, and nothing on the host changes. A target that cannot offer the check is refused unless the new `--skip-ops-check` is given (default off). The check runs in the installed version's upgrade code, so it protects upgrades and rollbacks that start from a version that has it (v2.15.56 on); it does not cover the upgrade to v2.15.56, and rolling back from v2.15.54 or v2.15.55 to v2.15.53 still needs the `[manager]` section removed from the ops file by hand first.
+
+### Added
+
+- **Bots without an operator id are named while the operator profile is on** ([#2054](https://github.com/foolzzz/looper/pull/2054)): `profile_settings.get` and `profile_settings.update` carry an optional `missing_operator_ids` list, the dashboard shows an alert under the profile switch, and the enable confirmation explains the restricted shared session; with `manager.profile.enabled` off nothing changes.
 
 ## [2.15.55] - 2026-12-03
 
