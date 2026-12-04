@@ -33,8 +33,8 @@ SHARDS = 8  # shards of a hosted run: split by 8, pytest -n auto
 # one shard left on a hosted runner would make the hosted queue decide the run's wall clock again.
 # Both limits come from the repository variables PHY_POD_CAP (0..MAX_POD_CAP) and PHY_RUN_PODS (1..SHARDS); these
 # are the defaults for an unset or invalid value. PHY_POD_CAP=0 sends every run to hosted runners.
-MAX_POD_CAP = 16  # the scale set's own maximum
-POD_CAP = 8  # pool jobs (queued or running, any run or workflow) allowed at once; the largest size measured, see the docs
+MAX_POD_CAP = 6  # the scale set's own maximum (maxRunners), sized by the node's memory, see the docs
+POD_CAP = 6  # pool jobs (queued or running, any run or workflow) allowed at once: one run of four, plus review pods
 PER_RUN = 4  # pool shards (and pods) of ONE run; the pool split is by this number
 UNHEALTHY_WAIT_MIN = 5  # a pool job that waited longer than this marks the pool unhealthy
 LOOKBACK_MIN = 30
