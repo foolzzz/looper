@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from looper.agents.ops.session_tools import TOOLS as SESSION_TOOLS
+from looper.agents.runtimes import RuntimeUnsupported
 from looper.agents.session_tools_settings import KEY as SESSION_TOOLS_KEY
 from tests.runtime_inventory.ci_pins import (
     baseline_environment,
@@ -93,29 +94,58 @@ def test_committed_baseline_matches_the_normalized_launch(
     record = records[runtime]
     blob = json.dumps(record)
     assert "sk-" not in blob
-    assert "/Users/" not in blob
-    assert "persona/myloopx" not in blob
+    assert str(Path.home()) not in blob
+    assert str(Path(__file__).resolve().parents[2]) not in blob
     assert "/Library/" not in blob
     assert record["launch_desktop_names"] == []
     assert record == load_baseline(runtime)
 
 
-def test_cursor_keeps_the_operator_home_and_fails(records: dict[str, dict]) -> None:
+def test_cursor_launch_gets_a_private_home_where_the_platform_isolates(
+    records: dict[str, dict],
+) -> None:
     record = records["cursor-agent"]
-    assert record["status"] == "FAIL"
-    assert record["desktop_tools_absent"] == "FAIL"
-    assert record["user_mcp_excluded"] is False
-    assert record["home_private"] is False
-    assert record["loads_operator_config"] is True
-    assert record["known_issue"]
-    assert record["user_level_standin_loaded"] is True
-    assert record["looper_standin_loaded"] is True
+    assert record["status"] == "pass"
+    assert record["user_mcp_excluded"] is True
+    assert record["home_private"] is True
+    assert record["loads_operator_config"] is False
+    assert record["known_issue"] is None
+    assert record["user_level_standin_loaded"] is False
     assert PROBE_SERVER in record["configured_mcp_servers"]
+    assert any(item.startswith("HOME=") for item in record["env"])
 
 
-@pytest.mark.parametrize(
-    "runtime", [name for name in RUNTIMES if name != "cursor-agent"]
-)
+def test_the_cursor_capture_does_not_depend_on_the_host_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from looper.agents.runtimes import cursor_login
+
+    monkeypatch.setattr(cursor_login, "isolates_home", lambda: False)
+    assert capture(tmp_path / "other-host", "cursor-agent") == load_baseline(
+        "cursor-agent"
+    )
+
+
+def test_cursor_refuses_to_start_where_the_operator_home_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from looper.agents.runtimes import cursor_agent, cursor_login
+
+    home = tmp_path / "home"
+    (home / ".cursor").mkdir(parents=True)
+    (home / ".cursor" / "mcp.json").write_text(
+        json.dumps({"mcpServers": {PROBE_SERVER: {"command": "true"}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cursor_login, "USER_MCP_FILE", ".cursor/mcp.json")
+    monkeypatch.setattr(cursor_login, "isolates_home", lambda: False)
+    with pytest.raises(RuntimeUnsupported, match=PROBE_SERVER):
+        cursor_agent.refuse_user_mcp({"HOME": str(home)})
+    monkeypatch.setattr(cursor_login, "isolates_home", lambda: True)
+    cursor_agent.refuse_user_mcp({"HOME": str(home)})
+
+
+@pytest.mark.parametrize("runtime", RUNTIMES)
 def test_a_user_level_standin_is_not_part_of_an_isolated_launch(
     runtime: str, records: dict[str, dict]
 ) -> None:
@@ -449,6 +479,29 @@ def test_an_npm_i_global_install_is_not_silent() -> None:
     line = _line_containing(text, "@scope/other@2.0.0")
     problems = pin_disagreements(text, load_installed())
     assert f"line {line}: @scope/other@2.0.0 is not a baseline ci package" in problems
+
+
+@pytest.mark.parametrize("alias", ["add", "in", "instal"])
+def test_every_npm_install_alias_is_checked(alias: str) -> None:
+    text = _with_extra_step(
+        f"npm {alias} -g --ignore-scripts @earendil-works/pi-coding-agent@9.9.9"
+    )
+    line = _line_containing(text, "@earendil-works/pi-coding-agent@9.9.9")
+    with pytest.raises(
+        RuntimeError, match=rf"line {line}:.*different versions.*9\.9\.9"
+    ):
+        pin_disagreements(text, load_installed())
+
+
+def test_a_hash_inside_a_word_does_not_hide_the_rest_of_the_line() -> None:
+    text = _with_extra_step(
+        "echo a#b; npm install -g --ignore-scripts @earendil-works/pi-coding-agent@9.9.9"
+    )
+    line = _line_containing(text, "@earendil-works/pi-coding-agent@9.9.9")
+    with pytest.raises(
+        RuntimeError, match=rf"line {line}:.*different versions.*9\.9\.9"
+    ):
+        pin_disagreements(text, load_installed())
 
 
 def test_an_install_without_ignore_scripts_is_not_silent() -> None:

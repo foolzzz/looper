@@ -15,6 +15,7 @@ inside it is a throwaway HOME, never the operator's real home.
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import importlib
 import inspect
@@ -24,10 +25,11 @@ import re
 import stat
 import subprocess
 import textwrap
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import looper
 from looper.agents.acp_reviewer_settings import AcpReviewerSettings
@@ -37,6 +39,7 @@ from looper.agents.profile_registry import (
     LegacyProviderSpec as ProviderSpec,
     RuntimeSpec,
 )
+from looper.agents.runtimes import cursor_login
 from looper.agents.runtimes import ApiProtocol, AuthKind, RuntimeUnsupported, adapter
 from tests.runtime_model_helpers import resolved_profile
 from tests.test_launch_access import _profile
@@ -431,7 +434,7 @@ def capture(
         raise ValueError(f"unknown runtime {runtime}")
     root = _isolated_root(root)
     stand_in = Path(__file__).parent / "desktop_mcp_standin.py"
-    with _operator_home(root) as operator:
+    with _operator_home(root) as operator, _pinned_platform():
         _plant_user_level(operator, stand_in)
         default = _launch_view(root, runtime, None, operator)
         configured = _launch_view(
@@ -439,6 +442,18 @@ def capture(
         )
     record = _record(runtime, default, configured)
     return _apply_probe(record, probe_executable, root / "cli-probe")
+
+
+@contextlib.contextmanager
+def _pinned_platform() -> Iterator[None]:
+    """Capture Cursor Agent as on macOS, the platform whose launch gets a private HOME.
+
+    Elsewhere the adapter keeps the operator HOME and refuses to start while the
+    operator's Cursor MCP file configures servers. The harness plants such a
+    server, so an unpinned capture would depend on the host running it.
+    """
+    with mock.patch.object(cursor_login, "isolates_home", return_value=True):
+        yield
 
 
 def load_baseline(runtime: str) -> dict[str, Any]:
@@ -898,7 +913,13 @@ def _probe_payload(done: subprocess.CompletedProcess[str]) -> dict[str, Any]:
 
 
 _PRIVATE_PROBE = re.compile(
-    r"\binternal\b|/Users/|persona[/\\]myloopx|sk-",
+    r"\binternal\b|"
+    + "|".join(
+        re.escape(path)
+        for path in (_REPO, str(Path.home()))
+        if path and path != "/"
+    )
+    + r"|/(?:Users|home)/[^/\s]+|sk-",
     re.IGNORECASE,
 )
 _VERSION_TOKEN = re.compile(r"\b\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.]+)?\b")
@@ -1262,7 +1283,8 @@ class _operator_home:
 def _isolated_root(root: Path) -> Path:
     root = Path(root).resolve()
     text = str(root)
-    if "persona/myloopx" in text or "/Library/" in text or not root.is_absolute():
+    inside_repo = root == Path(_REPO) or Path(_REPO) in root.parents
+    if inside_repo or "/Library/" in text or not root.is_absolute():
         raise RuntimeError("inventory root is not an isolated directory")
     root.mkdir(parents=True, exist_ok=True)
     return root

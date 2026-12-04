@@ -36,7 +36,10 @@ _PACKAGE = re.compile(
     r"@(?P<version>[^@\s]+)$"
 )
 _ENVIRONMENTS = frozenset({"local", "ci"})
-_INSTALL_SUBCOMMANDS = frozenset({"install", "i"})
+# npm's install subcommand and its documented aliases.
+_INSTALL_SUBCOMMANDS = frozenset(
+    {"install", "i", "add", "in", "ins", "inst", "insta", "instal"}
+)
 _INSTALL_FLAGS = frozenset({"-g", "--global", "--ignore-scripts"})
 _GLOBAL_FLAGS = frozenset({"-g", "--global"})
 _STATEMENT_BREAKS = frozenset({";", "\n", "&&", "||", "|", "&", "(", ")"})
@@ -467,7 +470,12 @@ def _blank_comments(script: str) -> str:
         if quote == "" and character == "\\" and index + 1 < length and chars[index + 1] == "\n":
             index += 2
             continue
-        if quote == "" and character == "#":
+        # The shell starts a comment only at the start of a word.
+        if (
+            quote == ""
+            and character == "#"
+            and (index == 0 or chars[index - 1] in " \t\n;&|()")
+        ):
             while index < length and chars[index] != "\n":
                 chars[index] = " "
                 index += 1

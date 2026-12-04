@@ -35,6 +35,16 @@
   "sdk_builtin_tools": [],
   "switch_gated_tools": [
     {
+      "name": "looper_attention_ack",
+      "switch": "attention.manager_ack.enabled",
+      "enabled": false
+    },
+    {
+      "name": "looper_attention_undo",
+      "switch": "attention.manager_ack.enabled",
+      "enabled": false
+    },
+    {
       "name": "looper_chat_task_control",
       "switch": "manager.session_tools.enabled",
       "enabled": false

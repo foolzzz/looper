@@ -1,14 +1,14 @@
 {
   "runtime": "cursor-agent",
   "launch_path": "cli",
-  "status": "FAIL",
-  "known_issue": "The launch keeps the operator HOME, so a user-level MCP server is not excluded from the launch.",
-  "loads_operator_config": true,
-  "home_private": false,
-  "user_mcp_excluded": false,
+  "status": "pass",
+  "known_issue": null,
+  "loads_operator_config": false,
+  "home_private": true,
+  "user_mcp_excluded": true,
   "listable_offline": false,
   "listable_reason": "not listable offline",
-  "desktop_tools_absent": "FAIL",
+  "desktop_tools_absent": "not listable offline",
   "launch_desktop_names": [],
   "named_tools": [],
   "denied_tools": [],
@@ -19,19 +19,21 @@
   "env": [
     "CURSOR_CONFIG_DIR=<root>/cursor-agent/<fresh>/config",
     "CURSOR_DATA_DIR=<root>/cursor-agent/<fresh>/data",
+    "HOME=<root>/cursor-agent/<fresh>/home",
     "TMPDIR=/tmp/<fresh>"
   ],
   "default_mcp_servers": [],
   "configured_mcp_servers": [
     "inventory_desktop_probe"
   ],
-  "user_level_standin_loaded": true,
+  "user_level_standin_loaded": false,
   "looper_standin_loaded": true,
   "looper_standin_skipped": false,
   "argv": [
     "env",
     "CURSOR_CONFIG_DIR=<root>/cursor-agent/<fresh>/config",
     "CURSOR_DATA_DIR=<root>/cursor-agent/<fresh>/data",
+    "HOME=<root>/cursor-agent/<fresh>/home",
     "TMPDIR=/tmp/<fresh>",
     "bin",
     "-p",

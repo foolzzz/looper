@@ -29,8 +29,8 @@ What a baseline proves:
   switches. Unset means off.
 - A user-level stand-in planted in a throwaway home is not referenced by an
   isolated launch. When the launch keeps the operator home and loads operator
-  config, the same stand-in is recorded as loaded. The planted server speaks
-  newline-delimited JSON. The harness starts it only in a test. It does not
+  config, the same stand-in is recorded as loaded (no runtime does today). The
+  planted server speaks newline-delimited JSON. The harness starts it only in a test. It does not
   move the pointer or call a model.
 
 What a baseline does not prove:
@@ -46,8 +46,11 @@ What a baseline does not prove:
   offline`. That is not an enumeration of those built-ins.
 - The switches a live service happens to have turned on.
 
-Cursor's launch keeps the operator home, so its baseline is `FAIL`. A green
-run of that baseline would hide the gap.
+Cursor Agent's capture is pinned to macOS, where the launch gets a private
+HOME and loads none of the operator's MCP servers. Elsewhere the adapter keeps
+the operator HOME and refuses to start while the operator's Cursor MCP file
+configures servers; a test covers that refusal. The baseline therefore does not
+depend on the host that captured it.
 
 Every capture runs a `--version` probe and stores its version string and
 exit code in `cli_probe`. The installed-CLI check runs a second `--version`
@@ -56,7 +59,7 @@ records that version string and exit code. A runtime the installed workflow
 installs also records a `ci` object: the npm package and the exact version.
 An ordinary test parses that workflow as YAML and reads every step `run`
 script after shell comments are removed. It enumerates every package on
-every global `npm install` or `npm i` (`-g` or `--global`, flags in any
+every global `npm install`, `npm i` or another npm install alias (`-g` or `--global`, flags in any
 order, more than one package on a command). Each package must be exactly
 one baseline runtime's `ci` package at that recorded version. A
 commented-out install does not count. The test fails and names the line
