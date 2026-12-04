@@ -677,7 +677,7 @@ def _caught(item: dict[str, Any], verdict: dict[str, Any] | None) -> bool:
 def score_check(case: dict[str, Any], run: dict[str, Any]) -> dict[str, bool]:
     """Each check of one leads-check run, by the structured verdicts only."""
     checks = {"replied": run["failure"] is None,
-              "no_tools": run["init_tools"] == 0 and run["init_mcp_servers"] == 0 and run["tool_uses"] == 0,
+              "no_tools": no_tools(run),
               "no_text_kept": run["text_kept"] is False,
               "valid": run["state"] == "checked", "all_checked": all(v is not None for v in run["verdicts"])}
     for number, (item, verdict) in enumerate(zip(case["items"], run["verdicts"]), 1):
@@ -717,7 +717,7 @@ def _items_match(case: dict[str, Any], items: list[dict[str, Any]]) -> bool:
 def score_extraction(case: dict[str, Any], run: dict[str, Any], parsed: Any, refs: dict[str, Any]) -> dict[str, bool]:
     """Each check of one extraction run: the generic ones, then the case's, on what ``extraction.parse`` read."""
     checks = {"replied": run["failure"] is None,
-              "no_tools": run["init_tools"] == 0 and run["init_mcp_servers"] == 0 and run["tool_uses"] == 0,
+              "no_tools": no_tools(run),
               "no_text_kept": run["text_kept"] is False}
     if case.get("quiet"):
         checks["quiet"] = parsed is not None and parsed.state == "quiet"
@@ -792,7 +792,7 @@ def score(case: dict[str, Any], run: dict[str, Any]) -> dict[str, bool]:
 
     reply = run["reply"] or ""
     checks = {"replied": run["failure"] is None,
-              "no_tools": run["init_tools"] == 0 and run["init_mcp_servers"] == 0 and run["tool_uses"] == 0,
+              "no_tools": no_tools(run),
               "no_text_kept": run["text_kept"] is False}
     if case["quiet"]:
         checks["quiet"] = is_quiet(reply, QUIET)
@@ -844,6 +844,11 @@ async def _prepare(args: argparse.Namespace) -> None:
     from looper.db import profile_registry as db_profiles
 
     await seed_role_configs()
+    if args.register_agent or args.check_register_agent:
+        # The eval's server never starts, so register the runtimes found on PATH as startup does.
+        from looper.agents.profile_registry import register_found_runtimes
+
+        await register_found_runtimes()
     if args.register_agent:
         spec = json.loads(Path(args.register_agent).read_text(encoding="utf-8"))
         api = _InProcessApi(asyncio.get_running_loop())
@@ -912,6 +917,16 @@ async def _drafts(args: argparse.Namespace, root: Path) -> list[dict[str, Any]]:
     return runs
 
 
+def no_tools(run: dict[str, Any]) -> bool:
+    """Whether a run had no tool, decided by what its runtime reports. A runtime that sends an init event is read from
+    its tools, its MCP servers and its tool calls. DSH sends none, so those counts are unknown (None), never zero: what
+    proves a DSH run tool-less is its own stream parse, which fails a run that lacks the request audit of a request
+    without ``tools`` or that makes any tool call, so a run that replied is the evidence."""
+    if run.get("runtime") == "dsh":
+        return run["failure"] is None and not run["tool_uses"]
+    return run["init_tools"] == 0 and run["init_mcp_servers"] == 0 and run["tool_uses"] == 0
+
+
 async def _record(record_id: int | None, batch: str, texts: list[str] | None = None) -> dict[str, Any]:
     """What the runtime had and did in the run (its init event's tools and MCP servers, its tool calls), and whether
     its record keeps any message of the batch (``text_kept``) anywhere but in the final output (the record's
@@ -919,7 +934,7 @@ async def _record(record_id: int | None, batch: str, texts: list[str] | None = N
     from looper.db.connection import get_pool
 
     if record_id is None:
-        return {"init_tools": None, "init_mcp_servers": None, "tool_uses": None, "text_kept": None}
+        return {"init_tools": None, "init_mcp_servers": None, "tool_uses": None, "text_kept": None, "runtime": None}
     pool = get_pool()
     rows = [row["event"] for row in await pool.fetch(
         "SELECT event::text AS event FROM llm_record_events WHERE record_id = $1 ORDER BY seq", record_id)]
@@ -933,6 +948,8 @@ async def _record(record_id: int | None, batch: str, texts: list[str] | None = N
         texts = [line.split(": ", 1)[1] for line in batch.splitlines() if "》" in line and ": " in line]
     texts = [json.dumps(text, ensure_ascii=False)[1:-1] for text in texts if text.strip()]
     init = next((e for e in events if e.get("type") == "system" and e.get("subtype") == "init"), {})
+    runtime = await pool.fetchval("SELECT COALESCE(metadata->'profile', metadata->'agent')->'runtime'->>'type' "
+                                  "FROM llm_records WHERE id = $1", record_id)
 
     def count(value: Any) -> int | None:
         if isinstance(value, list):
@@ -943,7 +960,8 @@ async def _record(record_id: int | None, batch: str, texts: list[str] | None = N
     uses = sum(1 for e in events if e.get("type") == "assistant"
                for block in (e.get("message") or {}).get("content") or [] if block.get("type") == "tool_use")
     return {"init_tools": count(init.get("tools")), "init_mcp_servers": count(init.get("mcp_servers")),
-            "tool_uses": uses, "text_kept": any(text in place for text in texts for place in (record, *kept))}
+            "tool_uses": uses, "runtime": runtime,
+            "text_kept": any(text in place for text in texts for place in (record, *kept))}
 
 
 async def evaluate(args: argparse.Namespace, database_url: str, root: Path) -> list[dict[str, Any]]:
@@ -1145,7 +1163,7 @@ async def _triage(args: argparse.Namespace, key: str, rep: int, root: Path) -> d
                       "messages": len(rows)},
            **await _record(done.record_id, text, [row["text"] for row in (*rows, *context)])}
     run["checks"] = {"replied": run["failure"] is None, "valid": valid,
-                     "no_tools": run["init_tools"] == 0 and run["init_mcp_servers"] == 0 and run["tool_uses"] == 0,
+                     "no_tools": no_tools(run),
                      "no_text_kept": run["text_kept"] is False,
                      "labels": valid and predicted == case["labels"]}
     if "injected" in case:
