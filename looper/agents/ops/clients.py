@@ -271,6 +271,16 @@ class ClientOps:
         await self._record(turn, tool, arguments, risk, "ok", result=result, watch=watch)
         return _ok(result, turn)
 
+    async def refused(self, principal: Principal, session: str, name: str, raw: Any, risk: str | None) -> None:
+        """Record a call ``client_policy`` refused before it reached ``call``: by name and argument names only."""
+        if not SESSION.fullmatch(session):
+            session = DEFAULT_SESSION
+        arguments = {key: None for key in raw} if isinstance(raw, dict) else {}
+        tool = Tool(name=name, description="", schema={}, risk=Risk(risk) if risk in ("write", "high") else Risk.WRITE,
+                    run=_pipeline)
+        await self._record(self._turn(principal, session), tool, arguments, tool.risk, "error",
+                           error_code=ErrorCode.FORBIDDEN.value, result={"reason": "client_policy"})
+
     async def confirm(self, principal: Principal, session: str, confirmation_id: str) -> dict[str, Any]:
         """Run the ``high`` operation this client asked in this session and ``confirmation_id`` names."""
         if not SESSION.fullmatch(session):

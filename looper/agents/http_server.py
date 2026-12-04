@@ -842,6 +842,10 @@ class AgentHTTPServer:
             if principal.kind != "operator" and operation is not None and not operation.operator_only else None)
         if policy is not None:
             log_refusal(logger, operation, principal, "forbidden")
+            if self._client_ops is not None:  # the action trail keeps the refused call, by name only
+                await self._client_ops.refused(principal, headers.get("x-looper-session") or DEFAULT_SESSION,
+                                               operation.operation_id, self._v1_body(body) if upload is None else {},
+                                               operation.risk)
             status, answer = api_v1.error(ErrorCode.FORBIDDEN, policy)
         elif upload is not None:
             domain = api_v1.domain_for(operation)

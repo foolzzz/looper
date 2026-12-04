@@ -167,6 +167,10 @@ def test_a_clients_other_writes_are_refused_and_the_operators_are_not(tmp_path, 
             before = await _state(pool)
             _refused(*await call(operation, body(project), client=True))
             assert await _state(pool) == before
+            rows = await pool.fetch("SELECT tool, status, error_code, client_id, arguments FROM manager_actions")
+            assert [(r["tool"], r["status"], r["error_code"], r["client_id"]) for r in rows] == [
+                (operation, "error", "forbidden", client_id)]  # the trail keeps the refusal, by argument name only
+            assert set(json.loads(rows[0]["arguments"]).values()) <= {None}
             status, answer = await call(operation, body(project))
             assert not (status == 403 and answer.get("error", {}).get("message") == MESSAGE), answer
 
