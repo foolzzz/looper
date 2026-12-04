@@ -99,16 +99,132 @@ def test_editing_a_profile_the_task_manager_uses_carries_the_notice(monkeypatch,
     run_db(check, monkeypatch)
 
 
-def test_the_manager_tool_edit_carries_the_notice_as_a_warning(monkeypatch, tmp_path):
+TM_PROFILE = "tm-claude"  # a registered (not built-in) Claude Code profile the task Manager uses
+# profiles.update by its path: the helper's result check would trip over the used_by role of a task Manager layer,
+# which the declared role list leaves out (as on main), not over anything this file checks.
+UPDATE = "/api/v1/profiles/update"
+
+
+async def _task_manager_profile(db, *, task_level: bool = False) -> str:
+    """Select ``TM_PROFILE`` for the task Manager (role default or one task's own choice); the codex model's id."""
+    await db.execute("INSERT INTO agent_profiles(id,name,runtime_id,model_id) SELECT $1,'Task Manager Claude',"
+                     "runtime_id,model_id FROM agent_profiles WHERE id='agent-claude-code-opus'", TM_PROFILE)
+    if task_level:
+        await agent_setting_layers.set_task_layer("task-profile", profiles={"task_manager": TM_PROFILE})
+    else:
+        await agent_setting_layers.put_layer("role", "task_manager", None, {"profile_id": TM_PROFILE})
+    return await db.fetchval("SELECT model_id FROM agent_profiles WHERE id='agent-codex'")
+
+
+async def _runtime(db, profile_id: str = TM_PROFILE) -> str:
+    return await db.fetchval("SELECT runtime_id FROM agent_profiles WHERE id=$1", profile_id)
+
+
+async def _move(call, caller: str, model_id: str, profile_id: str = TM_PROFILE):
+    """Move ``profile_id`` to the codex runtime as ``caller``: the Manager's tool, an API client or the operator."""
+    if caller == "manager_tool":
+        return await call("agent_profiles.update", {"profile": profile_id, "runtime": "rt-test-codex",
+                                                    "model": model_id})
+    return await call(UPDATE, {"profile_id": profile_id, "fields": {
+        "runtime_id": "rt-test-codex", "model_id": model_id}}, client=caller == "api_client")
+
+
+def _refusal(body) -> tuple[str, str]:
+    error = body.get("error") or {}
+    return error.get("code"), (error.get("details") or {}).get("reason")
+
+
+# (caller, setting) -> the answer: refused with (code, reason), or None for a save that carries the notice
+MOVES = [
+    ("manager_tool", "not_required", ("forbidden", "operator_only")),
+    ("manager_tool", "required", ("forbidden", "operator_only")),
+    ("api_client", "not_required", ("forbidden", "operator_only")),
+    ("api_client", "required", ("forbidden", "operator_only")),
+    ("operator", "required", ("invalid", task_manager_runtime.SANDBOX_REQUIRED_REASON)),
+    ("operator", "not_required", None),
+]
+
+
+@pytest.mark.parametrize(("caller", "value", "refused"), MOVES)
+def test_only_the_operator_moves_the_task_managers_profile_off_the_sandbox(monkeypatch, tmp_path, caller, value,
+                                                                           refused):
     from tests.test_api_v1_profiles_db import _api
 
     async def check(db):
         await create(db, tmp_path)
+        model_id = await _task_manager_profile(db)
+        monkeypatch.setattr(chat_settings, "_task_manager_direct_sandbox", value)
         async with _api(tmp_path, db) as call:
-            status, body = await call("agent_profiles.update", {"profile": "agent-codex", "name": "Renamed codex"})
-            assert status == 200 and body["result"]["warnings"] == [], body
-            await agent_setting_layers.put_layer("role", "task_manager", None, {"profile_id": "agent-codex"})
-            status, body = await call("agent_profiles.update", {"profile": "agent-codex", "name": "Renamed again"})
+            status, body = await _move(call, caller, model_id)
+        if refused is None:
             assert status == 200, body
-            assert body["result"]["warnings"] == [task_manager_runtime.notice("codex")["message"]]
+            assert [item["reason"] for item in body["result"]["task_manager_warnings"]] == [REASON]
+            assert await _runtime(db) == "rt-test-codex"
+        else:
+            assert status != 200 and _refusal(body) == refused, (status, body)
+            assert await _runtime(db) == "rt-claude-code"
+    run_db(check, monkeypatch)
+
+
+@pytest.mark.parametrize("caller", ["manager_tool", "api_client"])
+def test_a_tasks_own_choice_is_guarded_like_the_role_default(monkeypatch, tmp_path, caller):
+    from tests.test_api_v1_profiles_db import _api
+
+    async def check(db):
+        await create(db, tmp_path)
+        model_id = await _task_manager_profile(db, task_level=True)
+        async with _api(tmp_path, db) as call:
+            status, body = await _move(call, caller, model_id)
+        assert status != 200 and _refusal(body) == ("forbidden", "operator_only"), (status, body)
+        assert await _runtime(db) == "rt-claude-code"
+    run_db(check, monkeypatch)
+
+
+def test_other_edits_and_unused_profiles_stay_open_to_every_caller(monkeypatch, tmp_path):
+    from tests.test_api_v1_profiles_db import _api
+
+    async def check(db):
+        await create(db, tmp_path)
+        model_id = await _task_manager_profile(db)
+        async with _api(tmp_path, db) as call:
+            # a rename keeps the runtime: nothing to guard
+            status, body = await call(UPDATE, {"profile_id": TM_PROFILE, "fields": {"name": "Renamed"}}, client=True)
+            assert status == 200, body
+            status, body = await call("agent_profiles.update", {"profile": TM_PROFILE, "name": "Renamed again"})
+            assert status == 200 and body["result"]["warnings"] == [], body
+            # a profile the task Manager does not use moves freely
+            await agent_setting_layers.put_layer("role", "task_manager", None, {"profile_id": None})
+            status, body = await _move(call, "api_client", model_id)
+            assert status == 200 and "task_manager_warnings" not in body["result"], body
+        assert await _runtime(db) == "rt-test-codex"
+    run_db(check, monkeypatch)
+
+
+@pytest.mark.parametrize(("client", "value", "skipped"), [
+    (True, "not_required", "operator_only"),
+    (True, "required", "operator_only"),
+    (False, "required", task_manager_runtime.SANDBOX_REQUIRED_REASON),
+    (False, "not_required", None),
+])
+def test_a_configuration_import_is_guarded_like_an_edit(monkeypatch, tmp_path, client, value, skipped):
+    from looper.agents import config_transfer as transfer
+
+    async def check(db):
+        await create(db, tmp_path)
+        await _task_manager_profile(db)
+        provider, model, protocol = await db.fetchrow(
+            "SELECT p.name, m.name, m.protocol FROM llm_models m JOIN llm_providers p ON p.id = m.provider_id "
+            "WHERE m.provider_id='prov-codex-login' AND m.name='gpt-6.1-sol'")
+        monkeypatch.setattr(chat_settings, "_task_manager_direct_sandbox", value)
+        data = {"format": transfer.FORMAT, "profiles": [{"name": "Task Manager Claude", "runtime": "Test Codex",
+                "model": {"provider": provider, "name": model, "protocol": protocol}}]}
+        async with db.acquire() as conn:
+            plan = await transfer.run_import(conn, data, apply=True, client=client)
+        change = next(c for c in plan.changes if c.section == "profiles")
+        if skipped is None:
+            assert change.action == transfer.Action.CHANGED, change
+            assert await _runtime(db) == "rt-test-codex"
+        else:
+            assert change.action == transfer.Action.SKIPPED and f"({skipped})" in change.reason, change
+            assert await _runtime(db) == "rt-claude-code"
     run_db(check, monkeypatch)
