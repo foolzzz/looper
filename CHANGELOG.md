@@ -18,6 +18,10 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+### Changed
+
+- **Secure by default.** A new installation now gets a random dashboard user name and password on its first start; "looper service install" shows them once ("looper auth show-password" shows them again until you change the password; the stored copy, a 0600 file in the runtime root, is deleted when you do) and sets up loopercli with its own API client token ("loopercli login --local"). Existing installations are not forced: a server on 127.0.0.1 without a password keeps working and says so once. A server that listens on any other address (0.0.0.0, a LAN or public IP) now refuses to start without a password, and "looper service install", "restart" and "upgrade" refuse before they stop the running service. Before upgrading such a server, run "looper auth set-password" (available in your current version); an upgrade started by a version that predates this check does not see it. Without https in front (`public_url = "https://…"`), a server that listens beyond this machine and has a password warns at every start. The login page no longer pre-fills a user name. Telegram and Lark are unchanged.
+
 ## [2.15.56] - 2026-12-03
 
 Frozen at `af1762628` (the merge of [#2054](https://github.com/foolzzz/looper/pull/2054)): everything merged to main after the v2.15.55 scope freeze `6cd3696d1` except [#2075](https://github.com/foolzzz/looper/pull/2075), which shipped in v2.15.55, and the v2.15.55 release merge ([#2082](https://github.com/foolzzz/looper/pull/2082)), three pull requests. The release body is [docs/releases/v2.15.56.md](docs/releases/v2.15.56.md). No database migration and no dependency change.
