@@ -166,6 +166,7 @@ _APPLY_RESULT_MIGRATIONS = (
     "network_pauses",
     "chat_message_entry_kind",
     "manager_session_client_kind",
+    "manager_session_operator_kind",
 )
 
 
@@ -274,6 +275,7 @@ _CONVERTED_MIGRATIONS = (
     "manager_session_bounds",
     "manager_session_client_kind",
     "manager_session_context_policy",
+    "manager_session_operator_kind",
     "manager_sessions",
     "mcp_tool_levels",
     "memory_candidates",
