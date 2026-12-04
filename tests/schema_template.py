@@ -392,20 +392,20 @@ _IN_SCHEMA = "current_schema()::regnamespace"
 # Every object a test could add, drop or alter with DDL, as one hash. The oids change when an object is recreated.
 _STRUCTURE = f"""
 SELECT md5(coalesce(string_agg(x, '|' ORDER BY x), '')) FROM (
-  SELECT 'r' || c.oid || c.relkind || c.relnatts || c.relpersistence AS x FROM pg_class c
+  SELECT 'r' || c.oid::text || c.relkind::text || c.relnatts::text || c.relpersistence::text AS x FROM pg_class c
     WHERE c.relnamespace = {_IN_SCHEMA}
-  UNION ALL SELECT 'a' || a.attrelid || ':' || a.attnum || ':' || a.atttypid || ':' || a.atttypmod || ':' || a.attnotnull
-      || ':' || a.attisdropped || ':' || a.attidentity::text || ':' || a.attgenerated::text
+  UNION ALL SELECT 'a' || a.attrelid::text || ':' || a.attnum::text || ':' || a.atttypid::text || ':' || a.atttypmod::text
+      || ':' || a.attnotnull::text || ':' || a.attisdropped::text || ':' || a.attidentity::text || ':' || a.attgenerated::text
     FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relnamespace = {_IN_SCHEMA} AND a.attnum > 0
-  UNION ALL SELECT 'd' || d.oid || md5(d.adbin::text) FROM pg_attrdef d JOIN pg_class c ON c.oid = d.adrelid
+  UNION ALL SELECT 'd' || d.oid::text || md5(d.adbin::text) FROM pg_attrdef d JOIN pg_class c ON c.oid = d.adrelid
     WHERE c.relnamespace = {_IN_SCHEMA}
-  UNION ALL SELECT 'k' || k.oid || k.convalidated FROM pg_constraint k WHERE k.connamespace = {_IN_SCHEMA}
-  UNION ALL SELECT 'i' || i.indexrelid || i.indisvalid || i.indisready FROM pg_index i
+  UNION ALL SELECT 'k' || k.oid::text || k.convalidated::text FROM pg_constraint k WHERE k.connamespace = {_IN_SCHEMA}
+  UNION ALL SELECT 'i' || i.indexrelid::text || i.indisvalid::text || i.indisready::text FROM pg_index i
     JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relnamespace = {_IN_SCHEMA}
-  UNION ALL SELECT 't' || t.oid || t.tgenabled::text FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+  UNION ALL SELECT 't' || t.oid::text || t.tgenabled::text FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
     WHERE c.relnamespace = {_IN_SCHEMA} AND NOT t.tgisinternal
-  UNION ALL SELECT 'p' || p.oid || md5(p.prosrc) FROM pg_proc p WHERE p.pronamespace = {_IN_SCHEMA}
-  UNION ALL SELECT 'y' || ty.oid FROM pg_type ty WHERE ty.typnamespace = {_IN_SCHEMA}
+  UNION ALL SELECT 'p' || p.oid::text || md5(p.prosrc) FROM pg_proc p WHERE p.pronamespace = {_IN_SCHEMA}
+  UNION ALL SELECT 'y' || ty.oid::text FROM pg_type ty WHERE ty.typnamespace = {_IN_SCHEMA}
 ) s"""
 # A table whose file is not empty has held a row since its last TRUNCATE; the template's own rows count too.
 _HOLDING_ROWS = f"""SELECT c.relname FROM pg_class c WHERE c.relnamespace = {_IN_SCHEMA} AND c.relkind = 'r'
