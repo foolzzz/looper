@@ -446,9 +446,56 @@ def _read_token() -> str:
 
 def _login_arguments(parser: Parser) -> None:
     parser.add_argument("--url", default=DEFAULT_URL, help="the address of the dashboard (default: %(default)s)")
+    parser.add_argument("--local", action="store_true",
+                        help="make this machine's own API client token from the server's runtime root, "
+                             "instead of reading one")
+    parser.add_argument("--runtime-root", default=None, metavar="PATH",
+                        help="with --local: the server's state directory (default ~/.looper)")
+    parser.add_argument("--force", action="store_true", help="with --local: replace an existing client file")
+
+
+def login_local(runtime_root: Path, client_path: Path, *, force: bool = False) -> str:
+    """Make an API client for this machine on the server that holds ``runtime_root`` and save its token (0600) to
+    ``client_path``. The operator token is only sent, over loopback, to the server whose address that root names, and
+    is never written to the client file. An existing client file is kept unless ``force``."""
+    from looper.agents import operator_auth, server_address
+
+    if client_path.exists() and not force:
+        return f"{client_path} exists; kept (loopercli login --local --force replaces it)"
+    try:
+        host, port = server_address.read(runtime_root)
+        operator = operator_auth.load_token(runtime_root)
+    except (OSError, ValueError, operator_auth.OperatorTokenError) as exc:
+        raise ClientError(f"cannot read the server's address or token in {runtime_root}: {exc}") from None
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    url = check_url(f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}")
+    api = Api(url, operator)
+    name = "loopercli local"
+    for _ in range(2):
+        status, answer = api.call("POST", f"{API_PREFIX}/clients/create", {"name": name})
+        if status != 409:
+            break
+        name = f"loopercli local {secrets.token_hex(3)}"
+    result = answer.get("result") if isinstance(answer.get("result"), dict) else {}
+    token = result.get("token")
+    if status != 200 or answer.get("status") != "ok" or not isinstance(token, str):
+        error = answer.get("error") if isinstance(answer.get("error"), dict) else {}
+        raise Unreachable(f"Looper at {url} did not make a client: {error.get('message') or f'HTTP {status}'}")
+    # The token is checked before it is saved, as `loopercli login` does.
+    status, answer = Api(url, token).call("GET", f"{API_PREFIX}/whoami")
+    if status != 200 or (answer.get("result") or {}).get("principal") != "client":
+        raise Unreachable(f"Looper at {url} did not accept the new client's token")
+    write_client(client_path, url, token)
+    return f'signed in as API client "{name}"; wrote {client_path}'
 
 
 def _login(args: argparse.Namespace, ctx: Context) -> int:
+    if args.local:
+        from looper.ops_config import runtime_root
+
+        root, _ = runtime_root(args.runtime_root)
+        print(login_local(root, ctx.client_file, force=args.force))
+        return EXIT_OK
     try:
         url = check_url(args.url)
     except ClientError as exc:
