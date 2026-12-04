@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-# Refresh from a completed CI run: python scripts/refresh_shard_durations.py RUN_ID
+# Refresh from a completed CI run:
+#   python scripts/refresh_shard_durations.py            # latest green main canary run
+#   python scripts/refresh_shard_durations.py RUN_ID     # an explicit completed run
 """Replace shard weights with setup + call + teardown seconds from all shard JUnit reports.
 
 Files heavier than the split threshold also record per-test seconds, so chunk
@@ -19,6 +21,8 @@ from pathlib import Path, PurePosixPath
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO = "foolzzz/looper"
+WORKFLOW = "python-tests.yml"
 # Same cut as tests.conftest.HEAVY_FILE_SPLIT_SECONDS. A file at or under it stays whole.
 HEAVY_FILE_SPLIT_SECONDS = 300.0
 
@@ -69,14 +73,30 @@ def _read_durations(directory: Path) -> tuple[dict[str, float], dict[str, dict[s
     return files, tests
 
 
+def _latest_green_main_run() -> int:
+    """Newest successful Python Tests canary run on main; its eight shards cover the full suite."""
+    result = subprocess.run(
+        ["gh", "run", "list", "--repo", REPO, "--workflow", WORKFLOW,
+         "--branch", "main", "--event", "workflow_dispatch", "--status", "success",
+         "--limit", "1", "--json", "databaseId"],
+        check=True, capture_output=True, text=True,
+    )
+    rows = json.loads(result.stdout)
+    if not rows or not isinstance(rows[0].get("databaseId"), int):
+        raise ValueError("no successful main Python Tests run with shard artifacts found")
+    return rows[0]["databaseId"]
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("run_id", type=int, help="completed Python Tests workflow run ID")
+    parser.add_argument("run_id", nargs="?", type=int, default=None,
+                        help="completed Python Tests workflow run ID; defaults to the latest green main run")
     args = parser.parse_args(argv)
     try:
+        run_id = args.run_id if args.run_id is not None else _latest_green_main_run()
         with tempfile.TemporaryDirectory(prefix="looper-shard-durations-") as directory:
             subprocess.run(
-                ["gh", "run", "download", str(args.run_id), "--repo", "foolzzz/looper",
+                ["gh", "run", "download", str(run_id), "--repo", REPO,
                  "--pattern", "agent-shard-junit-*", "--dir", directory], check=True,
             )
             files, tests = _read_durations(Path(directory))
@@ -90,7 +110,7 @@ def main(argv: list[str] | None = None) -> None:
         parser.exit(1, f"Cannot refresh shard durations: {exc}\n")
     print(
         f"Recorded durations for {len(files)} files and per-test seconds for {len(tests)} "
-        f"files from run {args.run_id}"
+        f"files from run {run_id}"
     )
 
 

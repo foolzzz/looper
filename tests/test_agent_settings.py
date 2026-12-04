@@ -647,3 +647,15 @@ class TestMovedFields:
         monkeypatch.setattr(role_configs, "set_config", set_config)
         status, body = _call("PUT", "/api/roles/worker", {field: "x", "system_prompt": "y"})
         assert status == 400 and "agent_settings.update_role" in body["error"] and updates == []
+
+
+@pytest.mark.parametrize("layer", ["SYSTEM", "PROJECT"])
+def test_a_default_that_declares_no_shapes_still_runs_the_processor(layer: str) -> None:
+    """The common installation: Claude Code (or any runtime without declared result shapes) as the shared or the
+    project default, no profile of the processor's own. Nothing is refused and nothing raises."""
+    from looper.agents.agent_settings import BUILTIN_PROFILE, AgentSettings, AgentType, Layer, _inherited_processor_problem
+    from looper.agents.runtimes import ADAPTERS
+
+    assert ADAPTERS[BUILTIN_PROFILE.runtime.type].result_shapes is None
+    settings = AgentSettings(profile=BUILTIN_PROFILE, profile_source=Layer[layer])
+    assert _inherited_processor_problem(AgentType.PROCESSOR, settings) is None

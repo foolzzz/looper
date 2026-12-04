@@ -7,6 +7,7 @@ import { Switch } from "@/components/ui/switch";
 import { CollapsibleRow } from "@/components/collapsible-row";
 import { LeadsSettings } from "@/components/leads-settings";
 import { LayerSettingsForm } from "@/components/layer-settings";
+import { ProviderNotices } from "@/components/provider-notices";
 import {
   fetchAgentSettings,
   fetchProcessorSettings,
@@ -21,22 +22,34 @@ import {
   type AgentSettings,
   type EffectiveSettings,
   type ProcessorSettings,
+  type ProviderNotice,
   type RoleConfig,
   type Registry,
+  type SettingWarning,
 } from "@/lib/api";
-import { roleLabel } from "@/lib/runtime-catalog";
+import { SettingWarnings } from "@/components/setting-warnings";
+import { profileCannotRun, roleLabel } from "@/lib/runtime-catalog";
 import { historyHref, isHistoryRole } from "@/pages/agent-history";
 import { useCollapsibleRows } from "@/lib/use-collapsible-rows";
 import { profileLabel, profileName, useRegistry } from "@/lib/use-registry";
 import { formatUsd } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 
-const ROLES: readonly AgentRole[] = [
-  "manager", "planner", "worker", "reviewer", "processor", "advisor", "advice_check", "leads_check", "outbound_check", "memory_retro"];
+const ROLES: readonly string[] = [
+  "manager", "planner", "worker", "reviewer", "processor", "advisor", "advice_check", "leads_check", "outbound_check", "memory_retro", "task_manager"];
 /** The roles another run starts (the advisor's, the leads check's): only their own row chooses their profile, else
  *  their built-in one. */
 const SPAWNED: readonly string[] = ["advisor", "advice_check", "leads_check", "outbound_check", "memory_retro"];
-const isRole = (role: string): role is AgentRole => (ROLES as readonly string[]).includes(role);
+const showsLayer = (role: string) => ROLES.includes(role);
+/** The task Manager has a profile layer but no role configuration row that its launch reads (no Enabled switch,
+ *  prompt, turns or timeout), so its row is made from the settings, not from `roles.list`. */
+const LAYER_ONLY: readonly string[] = ["task_manager"];
+
+type RoleLayer = AgentSettings["roles"][AgentRole];
+
+function roleLayer(settings: AgentSettings, role: string): RoleLayer | undefined {
+  return (settings.roles as Record<string, RoleLayer | undefined>)[role];
+}
 
 /** The role configs in the order a task meets them. */
 function rank(role: string) {
@@ -345,11 +358,13 @@ function sharedSummary(effective: EffectiveSettings, roles: number, registry: Re
 
 /** A role's line: its job, then its Agent Profile (with its effort) and where that comes from, and for the Worker and
  * the Reviewer the default limit in each task. */
-function roleSummary(role: AgentRole, effective: EffectiveSettings | undefined, registry: Registry | null) {
-  const parts = [ROLE_JOBS[role]];
+function roleSummary(role: string, effective: EffectiveSettings | undefined, registry: Registry | null) {
+  const parts = [role === "task_manager"
+    ? "runs one task's resident for the operator, on Claude Code"
+    : ROLE_JOBS[role as AgentRole]];
   if (effective) {
     const own = effective.profile.source === "role";
-    const from = own ? "own" : SPAWNED.includes(role) ? "built-in" : "shared";
+    const from = own ? "own" : role === "task_manager" || SPAWNED.includes(role) ? "built-in" : "shared";
     parts.push(`${effectiveProfileText(effective, registry)} (${from})`);
     const cannot = cannotRun(role, effective, registry);
     if (cannot) parts.push(cannot);
@@ -361,9 +376,9 @@ function roleSummary(role: AgentRole, effective: EffectiveSettings | undefined, 
 
 /** Why the role's Agent Profile cannot run it, as far as the registry tells (the processor needs a runtime without
  * tools, and the shared defaults' profile need not have one); null when it can or when that is not known. */
-export function cannotRun(role: AgentRole, effective: EffectiveSettings, registry: Registry | null) {
+export function cannotRun(role: string, effective: EffectiveSettings, registry: Registry | null) {
   const profile = registry?.profiles.find((p) => p.profile_id === effective.profile.value.profile_id);
-  return profile && !profile.roles.includes(role) ? `cannot run the ${roleLabel(role)}: choose a profile that can` : null;
+  return profile && profileCannotRun(profile, role) ? `cannot run the ${roleLabel(role)}: choose a profile that can` : null;
 }
 
 /**
@@ -374,10 +389,13 @@ export function cannotRun(role: AgentRole, effective: EffectiveSettings, registr
 export function RolesSection({ sub }: { sub: string }) {
   const [configs, setConfigs] = useState<RoleConfig[]>([]);
   const [settings, setSettings] = useState<AgentSettings | null>(null);
+  // What the last save of a role's profile told: where the next runs of its subscriptions go.
+  const [providerNotice, setProviderNotice] = useState<{ role: string; notices?: ProviderNotice[]; omitted?: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<{ role: string; text: string } | null>(null);
+  const [managerWarnings, setManagerWarnings] = useState<SettingWarning[]>([]);
   // A link to a row (an Agent Profile's "used by") opens it, also while the page is showing.
   const row = useCollapsibleRows(sub.split("/")[0], !loading);
   const { registry } = useRegistry();
@@ -417,7 +435,10 @@ export function RolesSection({ sub }: { sub: string }) {
     );
   }
 
-  const nameOf = (config: RoleConfig) => (isRole(config.role) ? roleLabel(config.role) : config.display_name || config.role);
+  const layerOnlyRows: RoleConfig[] = settings
+    ? LAYER_ONLY.filter((role) => roleLayer(settings, role)).map((role) => ({ role, display_name: roleLabel(role) }) as RoleConfig)
+    : [];
+  const nameOf = (config: RoleConfig) => (showsLayer(config.role) ? roleLabel(config.role) : config.display_name || config.role);
 
   return (
     <div className="space-y-6">
@@ -474,8 +495,9 @@ export function RolesSection({ sub }: { sub: string }) {
           </CollapsibleRow>
         )}
 
-        {configs.map((config) => {
-          const role = isRole(config.role) ? config.role : null;
+        {[...configs, ...layerOnlyRows].map((config) => {
+          const layerOnly = LAYER_ONLY.includes(config.role);
+          const layer = settings && showsLayer(config.role) ? roleLayer(settings, config.role) : undefined;
           const name = nameOf(config);
           // History filters by the roles `runs.list` knows; the advisor's runs are under their task's Planner run.
           const historyRole = isHistoryRole(config.role) ? config.role : null;
@@ -495,22 +517,24 @@ export function RolesSection({ sub }: { sub: string }) {
               {...row(config.role)}
               name={name}
               detail={config.display_name && config.display_name !== name ? config.display_name : undefined}
-              summary={role ? roleSummary(role, settings?.roles[role].effective, registry) : ""}
-              marks={!config.enabled && <Badge variant="outline" className="shrink-0">Disabled</Badge>}
+              summary={layer ? roleSummary(config.role, layer.effective, registry) : ""}
+              marks={!layerOnly && !config.enabled && <Badge variant="outline" className="shrink-0">Disabled</Badge>}
             >
               {(marks) => (
                 <>
-                  {settings && role && (
-                    <section aria-labelledby={`role-layer-${role}`} className="space-y-3">
+                  {layer && (
+                    <section aria-labelledby={`role-layer-${config.role}`} className="space-y-3">
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div>
-                          <h3 id={`role-layer-${role}`} className="text-xs font-semibold">Overrides for this role</h3>
+                          <h3 id={`role-layer-${config.role}`} className="text-xs font-semibold">Overrides for this role</h3>
                           <p className="mt-1 text-xs text-muted-foreground">
-                            {SPAWNED.includes(role)
+                            {config.role === "task_manager"
+                              ? "An empty profile uses this role's built-in profile. The shared defaults do not choose it."
+                              : SPAWNED.includes(config.role)
                               ? "Empty fields use this role's built-in defaults: the shared defaults do not apply to it."
                               : "Empty fields use the shared defaults."}
                           </p>
-                          {role === "memory_retro" && settings.roles[role].effective.profile.source === "builtin" && (
+                          {config.role === "memory_retro" && layer.effective.profile.source === "builtin" && (
                             <p className="mt-1 text-xs text-warning">
                               No built-in model is selected yet. Choose an Agent Profile for this role before running retrospectives.
                             </p>
@@ -518,36 +542,42 @@ export function RolesSection({ sub }: { sub: string }) {
                         </div>
                         {runs}
                       </div>
+                      {config.role === "manager" && <SettingWarnings warnings={managerWarnings} />}
                       <LayerSettingsForm
-                        idPrefix={`role-${role}`}
+                        idPrefix={`role-${config.role}`}
                         layer="role"
-                        roles={[role]}
-                        values={settings.roles[role].values}
-                        effective={settings.roles[role].effective}
-                        limits={settings.limits}
+                        roles={[config.role]}
+                        values={layer.values}
+                        effective={layer.effective}
+                        limits={settings!.limits}
                         submitLabel="Save overrides"
                         onDirtyChange={marks.layer}
                         onSave={async (changes) => {
-                          const next = await updateRoleSettings(role, changes);
+                          const next = await updateRoleSettings(config.role, changes);
                           setSettings(next);
-                          return next.roles[role].values;
+                          setProviderNotice({ role: config.role, notices: next.notices, omitted: next.notices_omitted });
+                          if (config.role === "manager") setManagerWarnings(next.warnings ?? []);
+                          return roleLayer(next, config.role)!.values;
                         }}
                         harnessHint={
-                          role === "reviewer"
+                          config.role === "reviewer"
                             ? "Empty: the Worker's harness at this layer, else the shared defaults."
                             : "Working principles, boundaries and tone, placed before the role prompt."
                         }
                       />
+                      {providerNotice?.role === config.role && (
+                        <ProviderNotices notices={providerNotice.notices} omitted={providerNotice.omitted} />
+                      )}
                     </section>
                   )}
 
-                  <section
+                  {!layerOnly && <section
                     aria-labelledby={`role-config-${config.role}`}
-                    className={cn("space-y-3", settings && role && "border-t border-border pt-5")}
+                    className={cn("space-y-3", layer && "border-t border-border pt-5")}
                   >
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <h3 id={`role-config-${config.role}`} className="text-xs font-semibold">Role prompt and limits</h3>
-                      {!(settings && role) && runs}
+                      {!layer && runs}
                     </div>
                     <RoleConfigForm
                       config={config}
@@ -571,7 +601,7 @@ export function RolesSection({ sub }: { sub: string }) {
                         {toast.text}
                       </div>
                     )}
-                  </section>
+                  </section>}
                 </>
               )}
             </CollapsibleRow>
