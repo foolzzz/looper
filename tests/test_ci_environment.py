@@ -46,14 +46,24 @@ def test_parallel_database_jobs_raise_postgres_lock_capacity(workflow: str, job_
     configure = re.search(
         r"      - name: Increase PostgreSQL lock capacity\n"
         r"(?:        if: needs.changes.outputs.docs_only != 'true'\n)?"
+        r"(?:        env:\n(?:          \S.*\n)+)?"  # the agent shards pass the runner label and the service id
         r"        run: \|\n((?:          .*\n)+)", job)
     assert configure, job
     assert ("if: needs.changes.outputs.docs_only != 'true'" in configure.group(0)) == (workflow == "python-tests")
     script = configure.group(1)
     assert "ALTER SYSTEM SET max_locks_per_transaction = 1024" in script
-    assert script.index("ALTER SYSTEM") < script.index("docker restart") < script.index("pg_isready")
-    assert 'test "$(docker exec' in script and 'SHOW max_locks_per_transaction' in script
-    assert script.rstrip().endswith('= 1024')
+    assert script.index("ALTER SYSTEM") < script.index("docker restart")
+    if job_name == "agent-system":
+        # Pool shards keep the database on a tmpfs that a restart empties: the setting then comes from an init script,
+        # and the wait is over TCP for the final server. Both paths end with the same assertion.
+        assert "docker-entrypoint-initdb.d" in script and "max_locks_per_transaction = 1024" in script
+        assert script.index("docker restart") < script.index("-h 127.0.0.1")
+        final = script[script.index('test "$(docker exec'):].splitlines()[0]
+        assert 'SHOW max_locks_per_transaction' in final and final.endswith('= 1024')
+    else:
+        assert script.index("docker restart") < script.index("pg_isready")
+        assert 'test "$(docker exec' in script and 'SHOW max_locks_per_transaction' in script
+        assert script.rstrip().endswith('= 1024')
     assert configure.start() < job.index("python -m pytest"), job
 
 
