@@ -32,6 +32,7 @@ const sampleResult: ModelUsesListResult = {
     },
     layer: "role",
     problem: null,
+    notes: [],
     compatible_profiles: [{
       profile_id: "prof-dsh",
       name: "dsh/worker-off",
