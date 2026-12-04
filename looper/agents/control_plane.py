@@ -14,7 +14,7 @@ from enum import StrEnum
 import asyncpg
 
 from ..db import connection
-from . import proc_tree
+from . import output_gate, proc_tree
 from .loop_watch import LoopWatch
 from .supervisor import cancel_tasks
 
@@ -143,12 +143,15 @@ class ControlPlaneLease:
         self.state = LeaseState.UNCERTAIN
         self.uncertain_windows += 1
         proc_tree.set_lease_uncertain(True)
+        # Stop consuming run output first: every persist after the next line is refused and would drop its event.
+        output_gate.pause()
         connection.set_read_only(True)
 
     def _leave_degraded(self, entered: float) -> None:
         self.state = LeaseState.HELD
         proc_tree.set_lease_uncertain(False)
         connection.set_read_only(False)
+        output_gate.resume()  # after writes work again, so the backlog is persisted
         self.uncertain_seconds += time.monotonic() - entered
 
     def _extended_deadline(self, entered: float, now: float) -> float:

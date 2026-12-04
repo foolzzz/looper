@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
-from . import failures, live_runs, proc_tree
+from . import failures, live_runs, output_gate, proc_tree
 from .live_runs import LiveRun
 from .run_usage import CostStatus, Price, Usage, compaction, reported_totals, request_context, request_tokens, run_usage
 from .system_prompt_mode import SystemPromptMode
@@ -503,11 +503,17 @@ async def iter_lines(stream: asyncio.StreamReader) -> AsyncIterator[bytes]:
     as is.
     """
     pending = bytearray()
-    while chunk := await stream.read(_READ_CHUNK):
+    # While the control plane cannot confirm its lock, nothing is read or handed on (output_gate): the persist
+    # that follows would be refused and dropped. The child blocks on a full pipe instead.
+    while True:
+        await output_gate.wait_open()
+        if not (chunk := await stream.read(_READ_CHUNK)):
+            break
         search_from = len(pending)  # earlier bytes were already searched
         pending += chunk
         start = 0
         while (end := pending.find(b"\n", search_from)) != -1:
+            await output_gate.wait_open()
             yield bytes(pending[start:end + 1])
             start = search_from = end + 1
         del pending[:start]
@@ -2030,6 +2036,8 @@ class ClaudeRunRecorder:
         self._compacting = False  # an unresolved attempt may have made a hidden summary request
         self._started = _clock()
         self._last_heartbeat = float("-inf")
+        # Called when a record write failed and was dropped; the owner marks the run's handle not clean.
+        self.on_persist_failure: Callable[[], None] | None = None
         # What the run spent so far at its provider's prices, from its usage events, against its per-run cap;
         # None when its runtime's own figure is its cost.
         self._spend: RunSpend | None = None
@@ -2265,6 +2273,8 @@ class ClaudeRunRecorder:
             await llm_records.append_events(self._record_id, [(self._seq, compact)])
         except Exception:
             logger.warning("could not record event for %s", self._agent_id, exc_info=True)
+            if self.on_persist_failure is not None:
+                self.on_persist_failure()
 
     @property
     def cap_stop(self) -> CapStop | None:
@@ -2360,6 +2370,8 @@ class ClaudeRunRecorder:
             await llm_records.touch_record(self._record_id)
         except Exception:
             logger.warning("could not record heartbeat for %s", self._agent_id, exc_info=True)
+            if self.on_persist_failure is not None:
+                self.on_persist_failure()
 
     @property
     def _usage_so_far(self) -> Usage:

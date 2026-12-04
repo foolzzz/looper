@@ -53,7 +53,7 @@ from .channels.registry import ChannelRegistry
 from .channels.chat_routing import ChatResolver, ChatStop
 from .channels.telegram import TelegramChannelAdapter
 from .channels.web import WebChannelAdapter
-from . import admission, db_backup, keeper, overload_recovery, self_check
+from . import admission, db_backup, keeper, output_gate, overload_recovery, self_check
 from .kept_run import KeeperSettings
 from .gate_courier import GateCourier
 from .gate_service import GateReminders
@@ -587,12 +587,16 @@ async def tasks_left_running(pool: Any) -> LeftRunning:
 
 
 async def carry_on_tasks(task_router: TaskRouter, left: LeftRunning, *,
-                         after_overload: list[asyncio.Task[None]] | None = None) -> None:
+                         after_overload: list[asyncio.Task[None]] | None = None,
+                         after_resume: Callable[[], None] | None = None,
+                         streams_paused_seconds: float = 0.0) -> None:
     """Resume the tasks with a live plan and start those the previous server had not given a Planner yet.
     With ``after_overload`` (the previous server exited because the host was too overloaded to confirm its lock)
-    they resume in a background task that waits for the host first; the task is appended to that list."""
+    they resume in a background task that waits for the host first; the task is appended to that list, and
+    ``after_resume`` runs once they have resumed (the candidates' adoption window starts then, not before)."""
     if after_overload is not None:
-        after_overload.append(asyncio.create_task(carry_on_after_overload(task_router, left)))
+        after_overload.append(asyncio.create_task(carry_on_after_overload(
+            task_router, left, after_resume=after_resume, streams_paused_seconds=streams_paused_seconds)))
         return
     await resume_left_running(task_router, left)
 
@@ -623,7 +627,9 @@ async def _interrupted_steps(left: LeftRunning) -> dict[str, list[str]]:
 
 
 async def carry_on_after_overload(task_router: TaskRouter, left: LeftRunning, *,
-                                  wait: Callable[[], Awaitable[tuple[float, bool]]] | None = None) -> None:
+                                  wait: Callable[[], Awaitable[tuple[float, bool]]] | None = None,
+                                  after_resume: Callable[[], None] | None = None,
+                                  streams_paused_seconds: float = 0.0) -> None:
     """The previous server exited because the host was too overloaded to confirm its lock: hold the interrupted
     tasks back while the host stays overloaded (bounded), resume them, and tell each task what was delayed."""
     from ..db import activity as db_activity
@@ -632,12 +638,17 @@ async def carry_on_after_overload(task_router: TaskRouter, left: LeftRunning, *,
     waited, recovered = await (wait or overload_recovery.wait_for_recovery)()
     logger.warning("resuming interrupted tasks after a host-overload exit (waited %.0f s, recovered=%s)",
                    waited, recovered)
-    await resume_left_running(task_router, left)
+    try:
+        await resume_left_running(task_router, left)
+    finally:
+        if after_resume is not None:
+            after_resume()
     for task_id, keys in steps.items():
         try:
             await db_activity.insert_activity(
                 task_id=task_id, kind="notice", category=db_activity.ActivityCategory.MESSAGE,
-                summary=overload_recovery.delay_note(keys, waited, recovered))
+                summary=overload_recovery.delay_note(keys, waited, recovered, streams_paused_seconds),
+                metadata={"streams_paused_seconds": round(streams_paused_seconds, 1)})
         except Exception:
             logger.exception("cannot record the overload delay note for task %s", task_id)
 
@@ -683,7 +694,8 @@ class Fence:
         proc_tree.fence_spawns()
         if (self.lease is not None and self.lease.loss_kind is LossKind.UNCONFIRMED
                 and self.runtime_root is not None):
-            overload_recovery.write(self.runtime_root, self.lease.loss_kind.value)
+            overload_recovery.write(self.runtime_root, self.lease.loss_kind.value,
+                                    streams_paused_seconds=output_gate.paused_seconds())
         loop = asyncio.get_running_loop()
         self._backstop = loop.call_later(SHUTDOWN_DEADLINE_SEC, self.exit, EXIT_LOCK_LOST)
         connection.fence()
@@ -1365,11 +1377,15 @@ async def _run_agent_system_watched(
             idle_check_service = await _prepare_idle_checks(bus, fleet, drain, post=registry.post)
             await supervisor.start_all()
             await fleet.sweep()
+            expiry = worker_pool.schedule_candidate_expiry if lease is not None else None
+            delayed = overload_exit is not None
             await carry_on_tasks(task_router, left_running,
-                                 after_overload=delayed_carry_on if overload_exit is not None else None)
+                                 after_overload=delayed_carry_on if delayed else None,
+                                 after_resume=expiry if delayed else None,
+                                 streams_paused_seconds=overload_exit.streams_paused_seconds if delayed else 0.0)
             await failure_service.restore()
-            if lease is not None:
-                worker_pool.schedule_candidate_expiry()
+            if expiry is not None and not delayed:
+                expiry()
         except BaseException:
             await http_server.stop()
             raise

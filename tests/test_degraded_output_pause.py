@@ -1,0 +1,285 @@
+"""While the control plane cannot confirm its lock, run output is not consumed (not read = not lost)."""
+from __future__ import annotations
+
+import asyncio
+import json
+from collections import deque
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from looper.agents import claude_cli, control_plane as control, output_gate, overload_recovery as recovery, serve
+from looper.agents.kept_run import DetachKind, KeptRun, KeptRunState, KeptStream
+from looper.agents.tiers.worker import WorkerPool, _Reminders
+from looper.db import connection
+
+
+@pytest.fixture(autouse=True)
+def _gate_open():
+    output_gate.reset()
+    yield
+    output_gate.reset()
+
+
+async def _collect(stream, into):
+    async for line in claude_cli.iter_lines(stream):
+        into.append(line)
+
+
+def test_iter_lines_holds_every_line_while_paused_and_loses_none_after():
+    async def run():
+        reader = asyncio.StreamReader()
+        got: list[bytes] = []
+        reader.feed_data(b"one\ntwo\n")
+        output_gate.pause()
+        task = asyncio.create_task(_collect(reader, got))
+        await asyncio.sleep(0.05)
+        assert got == []  # nothing was handed on, though the bytes were already there
+        reader.feed_data(b"three\n")
+        reader.feed_eof()
+        await asyncio.sleep(0.05)
+        assert got == []
+        output_gate.resume()
+        await asyncio.wait_for(task, 1)
+        assert got == [b"one\n", b"two\n", b"three\n"]
+    asyncio.run(run())
+
+
+def test_a_pause_that_starts_between_lines_of_one_chunk_holds_the_rest():
+    async def run():
+        reader = asyncio.StreamReader()
+        got: list[bytes] = []
+        reader.feed_data(b"a\nb\nc\n")
+        reader.feed_eof()
+        lines = claude_cli.iter_lines(reader)
+        got.append(await anext(lines))
+        output_gate.pause()
+        pending = asyncio.create_task(anext(lines))
+        await asyncio.sleep(0.05)
+        assert not pending.done()
+        output_gate.resume()
+        got.append(await asyncio.wait_for(pending, 1))
+        got.append(await anext(lines))
+        assert got == [b"a\n", b"b\n", b"c\n"]
+    asyncio.run(run())
+
+
+def test_a_kept_stream_delivers_nothing_while_paused_and_everything_after():
+    async def run():
+        stream = KeptStream()
+        got: list[bytes] = []
+        output_gate.pause()
+        task = asyncio.create_task(_collect(stream, got))
+        stream.feed(0, b"x\ny\n")
+        stream.feed(4, b"z\n")
+        await asyncio.sleep(0.05)
+        assert got == [] and stream.delivered == 0  # the delivered offset does not run ahead of what is stored
+        output_gate.resume()
+        await asyncio.sleep(0.05)
+        stream.feed_eof(6)
+        await asyncio.wait_for(task, 1)
+        assert got == [b"x\n", b"y\n", b"z\n"] and stream.delivered == 6
+    asyncio.run(run())
+
+
+def test_the_keeper_clients_dispatcher_holds_callbacks_while_paused():
+    from looper.agents.keeper.client import KeeperClient
+
+    async def run():
+        client = KeeperClient()
+        seen = []
+        notifications, overflow = asyncio.Queue(maxsize=64), deque()
+        available, finished = asyncio.Event(), asyncio.Event()
+        notifications.put_nowait((lambda *a: seen.append(a), ("stdout", 0, b"x\n"), 2))
+        client._queued_bytes = 2
+        output_gate.pause()
+        task = asyncio.create_task(client._dispatch(notifications, overflow, available, finished))
+        available.set()
+        await asyncio.sleep(0.05)
+        assert seen == []
+        output_gate.resume()
+        await asyncio.sleep(0.05)
+        assert seen == [("stdout", 0, b"x\n")]
+        finished.set()
+        available.set()
+        await asyncio.wait_for(task, 1)
+    asyncio.run(run())
+
+
+def test_the_gate_pauses_before_writes_are_refused_and_resumes_after_they_work(monkeypatch):
+    from looper.agents import proc_tree
+
+    monkeypatch.setattr(proc_tree, "_lease_uncertain", False)
+    monkeypatch.setattr(connection, "_read_only", False)
+    order = []
+    real = connection.set_read_only
+
+    def watch(read_only):
+        order.append((read_only, output_gate.paused()))
+        real(read_only)
+
+    monkeypatch.setattr(connection, "set_read_only", watch)
+    conn = Mock(get_server_pid=Mock(return_value=1))
+
+    async def run():
+        lease = control.ControlPlaneLease(conn, Mock())
+        lease._enter_degraded()
+        lease._leave_degraded(0.0)
+    asyncio.run(run())
+    # read-only went on while the gate was already closed; it went off while the gate was still closed
+    assert order == [(True, True), (False, True)]
+    assert not output_gate.paused() and output_gate.paused_seconds() >= 0
+
+
+def test_paused_seconds_counts_the_pause_in_progress(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(output_gate.time, "monotonic", lambda: clock[0])
+    output_gate.pause()
+    clock[0] = 160.0
+    assert output_gate.paused_seconds() == 60.0
+    output_gate.resume()
+    clock[0] = 500.0
+    assert output_gate.paused_seconds() == 60.0
+
+
+def _attached(clean: bool) -> KeptRun:
+    run = object.__new__(KeptRun)
+    run.state, run._ending, run.clean = KeptRunState.ATTACHED, False, clean
+    return run
+
+
+def test_a_dirty_handle_cannot_detach():
+    async def run():
+        outcome = await _attached(False).detach(epoch=1, timeout=0.1)
+        assert outcome.kind is DetachKind.BUSY
+    asyncio.run(run())
+
+
+def test_a_handle_starts_clean_and_mark_dirty_clears_it():
+    run = _attached(True)
+    assert run.clean
+    run.mark_dirty()
+    assert not run.clean
+
+
+@pytest.mark.parametrize("where", ["event", "heartbeat"])
+def test_a_dropped_record_write_marks_the_run_dirty(monkeypatch, tmp_path, where):
+    from looper.db import llm_records
+
+    async def run():
+        recorder = claude_cli.ClaudeRunRecorder(agent_id="w", task_id=None, command=["claude"], cwd=str(tmp_path),
+                                                input_text="synthetic")
+        recorder._record_id = 7
+        failures = []
+        recorder.on_persist_failure = lambda: failures.append(1)
+        boom = AsyncMock(side_effect=RuntimeError("cannot execute INSERT in a read-only transaction"))
+        monkeypatch.setattr(llm_records, "append_events" if where == "event" else "touch_record", boom)
+        if where == "event":
+            monkeypatch.setattr(recorder, "_heartbeat", AsyncMock())
+        else:
+            monkeypatch.setattr(llm_records, "append_events", AsyncMock())
+        await recorder.persist({"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}})
+        assert failures == [1]
+    asyncio.run(run())
+
+
+def _pool_with_run() -> tuple[WorkerPool, KeptRun]:
+    handle = _attached(True)
+    pool = object.__new__(WorkerPool)
+    pool._active = {"w1": SimpleNamespace(handle=handle)}
+    return pool, handle
+
+
+def test_a_dropped_activity_write_marks_the_run_dirty(monkeypatch):
+    from looper.db import activity
+
+    async def run():
+        pool, handle = _pool_with_run()
+        monkeypatch.setattr(activity, "insert_activity", AsyncMock(side_effect=RuntimeError("read-only")))
+        await pool._activity("t", "w1", "phase", "x", category=activity.ActivityCategory.PROGRESS)
+        assert not handle.clean
+    asyncio.run(run())
+
+
+def test_a_dropped_delivery_confirmation_marks_the_run_dirty():
+    async def run():
+        pool, handle = _pool_with_run()
+        state = _Reminders(confirm=AsyncMock(side_effect=RuntimeError("read-only")))
+        await pool._confirm_delivery("w1", state, 3)
+        assert not handle.clean
+    asyncio.run(run())
+
+
+def test_the_exit_record_carries_the_paused_seconds_and_the_note_states_them(tmp_path):
+    recovery.write(tmp_path, "unconfirmed", streams_paused_seconds=123.44)
+    assert json.loads((tmp_path / recovery.FILE).read_text())["streams_paused_seconds"] == 123.4
+    record = recovery.read(tmp_path)
+    assert record is not None and record.streams_paused_seconds == 123.4
+    assert "123 s" in recovery.delay_note(["build"], 30.0, True, record.streams_paused_seconds)
+    assert "Run output was not read" not in recovery.delay_note(["build"], 30.0, True)
+
+
+def test_a_record_without_the_field_reads_as_zero(tmp_path):
+    (tmp_path / recovery.FILE).write_text(json.dumps({"kind": "unconfirmed", "at": __import__("time").time(),
+                                                      "load_per_cpu": 1.5}))
+    record = recovery.read(tmp_path)
+    assert record is not None and record.streams_paused_seconds == 0.0
+
+
+def test_the_exit_writes_the_paused_seconds(monkeypatch, tmp_path):
+    from looper.agents import proc_tree
+
+    async def run():
+        monkeypatch.setattr(proc_tree, "_spawns_fenced", False)
+        monkeypatch.setattr(connection, "fence", lambda: None)
+        monkeypatch.setattr(proc_tree, "end_owned", AsyncMock())
+        monkeypatch.setattr(output_gate, "paused_seconds", lambda: 42.0)
+        fence = serve.Fence(exit_now=lambda code: None, runtime_root=tmp_path,
+                            lease=SimpleNamespace(loss_kind=control.LossKind.UNCONFIRMED))
+        fence.lost("lost")
+        await fence._ending
+        fence._backstop.cancel()
+    asyncio.run(run())
+    assert json.loads((tmp_path / recovery.FILE).read_text())["streams_paused_seconds"] == 42.0
+
+
+def test_the_delayed_resume_tells_the_task_how_long_streams_were_paused(monkeypatch):
+    from looper.db import activity
+
+    async def run():
+        notes = []
+        monkeypatch.setattr(serve, "_interrupted_steps", AsyncMock(return_value={"t1": ["build"]}))
+        monkeypatch.setattr(activity, "insert_activity", AsyncMock(side_effect=lambda **kw: notes.append(kw)))
+        router = SimpleNamespace(resume_tasks=AsyncMock(), start_tasks=AsyncMock())
+        await serve.carry_on_after_overload(router, serve.LeftRunning(["t1"], []),
+                                            wait=AsyncMock(return_value=(0.0, True)), streams_paused_seconds=95.0)
+        assert notes[0]["metadata"] == {"streams_paused_seconds": 95.0}
+        assert "95 s" in notes[0]["summary"]
+    asyncio.run(run())
+
+
+def test_the_candidate_expiry_starts_after_the_delayed_resume_not_before(monkeypatch):
+    async def run():
+        order, release = [], asyncio.Event()
+
+        async def wait():
+            order.append("wait")
+            await release.wait()
+            return 0.0, True
+
+        async def resume_tasks(ids):
+            order.append("resume")
+
+        monkeypatch.setattr(recovery, "wait_for_recovery", wait)
+        monkeypatch.setattr(serve, "_interrupted_steps", AsyncMock(return_value={}))
+        router = SimpleNamespace(resume_tasks=resume_tasks, start_tasks=AsyncMock())
+        background: list[asyncio.Task] = []
+        await serve.carry_on_tasks(router, serve.LeftRunning(["t1"], []), after_overload=background,
+                                   after_resume=lambda: order.append("expiry"))
+        await asyncio.sleep(0.01)
+        assert order == ["wait"]  # the 300 s adoption window has not started while the resume is delayed
+        release.set()
+        await background[0]
+        assert order == ["wait", "resume", "expiry"]
+    asyncio.run(run())

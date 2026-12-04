@@ -1960,6 +1960,7 @@ class WorkerPool:
             await state.confirm(through)
         except Exception:
             logger.warning("worker %s failed to confirm room delivery through %d", worker_id, through, exc_info=True)
+            self._mark_dirty(worker_id)
 
     @contextlib.asynccontextmanager
     async def slot_for(self, wp: WorkerProcess) -> AsyncIterator[None]:
@@ -2220,6 +2221,7 @@ class WorkerPool:
     @contextlib.asynccontextmanager
     async def _record_run(self, worker_id: str, recorder: ClaudeRunRecorder) -> AsyncIterator[None]:
         self._recorders[worker_id] = recorder
+        recorder.on_persist_failure = lambda: self._mark_dirty(worker_id)
         try:
             from .. import network_pause
             if recorder.task_id:
@@ -3792,8 +3794,13 @@ class WorkerPool:
         category=db_activity.ActivityCategory.PROGRESS)
         return None
 
-    @staticmethod
-    async def _activity(task_id: str, worker_id: str, kind: str, summary: str, *,
+    def _mark_dirty(self, worker_id: str) -> None:
+        """A write for this run was dropped: its handle must not be detached with an offset past what is stored."""
+        wp = self._active.get(worker_id)
+        if wp is not None and isinstance(wp.handle, KeptRun):
+            wp.handle.mark_dirty()
+
+    async def _activity(self, task_id: str, worker_id: str, kind: str, summary: str, *,
                         metadata: dict[str, Any] | None = None,
                         category: db_activity.ActivityCategory) -> None:
         try:
@@ -3802,6 +3809,7 @@ class WorkerPool:
                                               **({"metadata": metadata} if metadata is not None else {}))
         except Exception:
             logger.debug("failed to insert %s activity", kind, exc_info=True)
+            self._mark_dirty(worker_id)
 
     def active_count(self) -> int:
         return len(self._active)

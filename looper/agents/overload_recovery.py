@@ -36,6 +36,7 @@ class ExitRecord:
     kind: str
     at: float  # wall clock, seconds since the epoch
     load_per_cpu: float
+    streams_paused_seconds: float = 0.0  # how long run output was not consumed before the exit
 
 
 def load_per_cpu() -> float:
@@ -46,10 +47,11 @@ def load_per_cpu() -> float:
         return 0.0
 
 
-def write(runtime_root: Path, kind: str, *, now: Callable[[], float] = time.time,
+def write(runtime_root: Path, kind: str, *, streams_paused_seconds: float = 0.0, now: Callable[[], float] = time.time,
           load: Callable[[], float] = load_per_cpu) -> None:
     """Record the typed exit reason for the next start; a failure is logged, never raised (the server is exiting)."""
-    record = {"kind": kind, "at": now(), "load_per_cpu": round(load(), 2)}
+    record = {"kind": kind, "at": now(), "load_per_cpu": round(load(), 2),
+              "streams_paused_seconds": round(streams_paused_seconds, 1)}
     path = runtime_root / FILE
     try:
         temporary = path.with_suffix(".tmp")
@@ -64,7 +66,8 @@ def read(runtime_root: Path, *, now: Callable[[], float] = time.time) -> ExitRec
     path = runtime_root / FILE
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        record = ExitRecord(str(raw["kind"]), float(raw["at"]), float(raw["load_per_cpu"]))
+        record = ExitRecord(str(raw["kind"]), float(raw["at"]), float(raw["load_per_cpu"]),
+                            float(raw.get("streams_paused_seconds", 0.0)))
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError, TypeError):
@@ -91,12 +94,14 @@ async def wait_for_recovery(*, load: Callable[[], float] = load_per_cpu,
     return clock() - started, True
 
 
-def delay_note(steps: list[str], waited: float, recovered: bool) -> str:
+def delay_note(steps: list[str], waited: float, recovered: bool, streams_paused_seconds: float = 0.0) -> str:
     """The sentence an interrupted task's activity shows."""
     listed = ", ".join(steps) if steps else "none was running"
     state = "has recovered" if recovered else "is still overloaded"
+    paused = (f" Run output was not read (paused, so no event is dropped) for {streams_paused_seconds:.0f} s "
+              "before the exit." if streams_paused_seconds > 0 else "")
     if waited <= 0:
         return (f"The service exited because the host was overloaded and {state}; "
-                f"the interrupted steps were resumed at once: {listed}")
+                f"the interrupted steps were resumed at once: {listed}.{paused}")
     return (f"The service exited because the host was overloaded and {state}; "
-            f"these steps were delayed by {waited:.0f} s: {listed}")
+            f"these steps were delayed by {waited:.0f} s: {listed}.{paused}")

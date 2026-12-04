@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .. import output_gate
 from .protocol import (MAX_FRAME_BYTES, MAX_STREAM_BYTES, PROTOCOL_VERSIONS, KeeperError,
                        Stream, decode_data, encode, read_frame)
 
@@ -208,6 +209,9 @@ class KeeperClient:
                 await available.wait()
                 available.clear()
                 while not notifications.empty() or overflow:
+                    # Hold callbacks while the control plane cannot persist what they carry; frames queue
+                    # (bounded) and spill to the keeper's log (see output_gate).
+                    await output_gate.wait_open()
                     item = notifications.get_nowait() if not notifications.empty() else overflow.popleft()
                     if isinstance(item, _Unread):
                         try:
