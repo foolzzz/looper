@@ -75,6 +75,7 @@ def test_a_consumer_holding_read_lines_at_the_gate_is_detached_after_what_it_han
                 await asyncio.sleep(.3)
                 assert len(processed) == 1
             finally:
+                output_gate.resume()  # a run that was not handed over is ended on the way out
                 consumer.cancel()
                 await asyncio.gather(consumer, return_exceptions=True)
 
@@ -93,6 +94,7 @@ def test_a_consumer_waiting_to_read_at_the_gate_is_detached_after_everything_it_
                 assert outcome.kind is DetachKind.DETACHED
                 assert outcome.consumed == sum(map(len, processed)) == stream.delivered
             finally:
+                output_gate.resume()  # a run that was not handed over is ended on the way out
                 consumer.cancel()
                 await asyncio.gather(consumer, return_exceptions=True)
 
@@ -129,6 +131,7 @@ def test_a_detach_while_output_is_paused_does_not_wait_for_the_held_callbacks(tm
                 assert outcome.consumed == sum(map(len, processed))
                 assert (handle.run_dir / keeper.STDOUT).stat().st_size > outcome.consumed
             finally:
+                output_gate.resume()  # a run that was not handed over is ended on the way out
                 consumer.cancel()
                 await asyncio.gather(consumer, return_exceptions=True)
 
@@ -147,6 +150,7 @@ def test_a_guarded_detach_writes_nothing_once_the_keeper_names_another_controlle
                 assert not (handle.run_dir / keeper.DETACH).exists()
                 assert not handle._process.stdout.handed_off
             finally:
+                output_gate.resume()  # a run that was not handed over is ended on the way out
                 consumer.cancel()
                 await asyncio.gather(consumer, return_exceptions=True)
 
@@ -167,6 +171,7 @@ def test_a_guarded_detach_never_replaces_an_existing_record(tmp_path):
                 assert keeper.read_json(handle.run_dir / keeper.DETACH) == existing
                 assert not list(handle.run_dir.glob(".detach.json.*"))
             finally:
+                output_gate.resume()  # a run that was not handed over is ended on the way out
                 consumer.cancel()
                 await asyncio.gather(consumer, return_exceptions=True)
 
@@ -195,6 +200,7 @@ def test_a_write_dropped_while_the_detach_waits_makes_it_busy(tmp_path):
                 assert outcome.kind is DetachKind.BUSY
                 assert not (handle.run_dir / keeper.DETACH).exists()
             finally:
+                output_gate.resume()  # a run that was not handed over is ended on the way out
                 consumer.cancel()
                 await asyncio.gather(consumer, return_exceptions=True)
 
@@ -213,6 +219,7 @@ def test_a_run_that_is_not_clean_is_not_detached(tmp_path):
                 assert outcome.kind is DetachKind.BUSY
                 assert not (handle.run_dir / keeper.DETACH).exists()
             finally:
+                output_gate.resume()  # a run that was not handed over is ended on the way out
                 consumer.cancel()
                 await asyncio.gather(consumer, return_exceptions=True)
 
