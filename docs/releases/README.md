@@ -27,6 +27,34 @@ so every release carries one, built from its tag. Users upgrade by running
      while IFS= read -r arg; do surfaces+=("$arg"); done < <(scripts/release-surface-args.sh docs/releases/vX.Y.Z.surfaces)
      uv run --extra test python examples/release/release-readiness-doc-smoke.py --release-notes docs/releases/vX.Y.Z.md "${surfaces[@]}"
      ```
+   - **CI on the release pull request.** The branch is named
+     `codex/release-vX.Y.Z` and is created from a `main` commit that already
+     has a green full `python-tests` run (the canary or a manual dispatch on that
+     commit; or, for a commit that is the two-parent merge of a pull request
+     whose head already contained `main`, that pull request's own run). When
+     the pull request's diff against that cut (the merge base with its base
+     branch) is only `CHANGELOG.md`,
+     `docs/releases/**`, and the version line of `pyproject.toml` and
+     `looper/__init__.py`, the job summary names the cut and the run it reuses
+     (`scripts/ci_verified_tree.py`; a run counts as complete when every shard
+     its own job names announce, whatever their number, succeeded with its tests
+     run, and every shard job recorded, in a `tested-tree` notice written
+     right after its checkout, a tree id equal to the cut's tree: a run
+     without that record never counts, and neither does a run that tested
+     another tree, such as the run of another pull request with another base
+     that shares the head commit; a pull request's run counts only when it ran
+     on the merged pull request's head commit in this repository, whose tree is
+     the cut's tree, with the cut a two-parent merge of that head). The test shards, the pool watchdog and the
+     shard partition tests are not scheduled in that case, and the required
+     check demands that they were skipped. Runs from other repositories never
+     count. The release-notes check, the version
+     consistency check (pyproject, `looper.__version__`, the notes file name
+     and the branch name agree), the wheel smoke, the PostgreSQL 18 bridge
+     upgrade tests and the provenance tests still run. Any other changed
+     file, or a cut without a full green run, runs the full shards as before.
+     A release that is tagged on the merge commit after other pull requests
+     merged is not covered by the reused run; tag the release pull request's
+     head instead (step 2).
 
 2. **Tag.** After the pull request merges, tag the commit this release ships
    and push the tag. When nothing merged into `main` between the scope freeze

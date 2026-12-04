@@ -484,7 +484,7 @@ def test_workflow_runs_eight_shards_behind_stable_required_check() -> None:
     assert "fail-fast: false" in shards
     result = workflow.split("  agent-system-result:\n", 1)[1].split("\n  dashboard:", 1)[0]
     assert re.search(r"^    name: Agent system tests$", result, re.MULTILINE)
-    assert "needs: [changes, route, agent-system, shard-partition, bridge-schema-pg18, provenance, dashboard, wheel-smoke]" in result
+    assert "needs: [changes, route, agent-system, shard-partition, bridge-schema-pg18, provenance, dashboard, wheel-smoke, release-docs-gate, release-wheel-smoke]" in result
     assert "if: always()" in result
     assert "SHARDS_RESULT: ${{ needs.agent-system.result }}" in result
     assert 'test "$SHARDS_RESULT" = success' in result
@@ -512,7 +512,7 @@ def test_partition_tests_run_in_their_own_hosted_job_and_not_on_a_shard() -> Non
     assert "--ignore=tests/test_ci_shards.py" in shard_run
     own = jobs["shard-partition"]
     assert own["runs-on"] == "ubuntu-24.04" and own["needs"] == "changes"  # hosted, parallel to the shards
-    assert own["if"] == "needs.changes.outputs.docs_only != 'true'"
+    assert own["if"] == "needs.changes.outputs.skip_tests != 'true'"  # also skipped on a verified tree
     assert any("tests/test_ci_shards.py" in str(step.get("run", "")) for step in own["steps"])
     assert "shard-partition" in jobs["agent-system-result"]["needs"]  # the required check still covers it
     assert jobs["agent-system-result"]["steps"][0]["env"]["PARTITION_RESULT"] == "${{ needs.shard-partition.result }}"
@@ -562,13 +562,16 @@ def test_workflow_keeps_docs_only_required_jobs_successful() -> None:
         if job == "agent-system":
             # It also waits for the runner picker, and still runs when the picker failed (all shards hosted).
             assert "needs: [changes, route]" in body
-            assert "if: ${{ !cancelled() && needs.changes.result == 'success' }}" in body
+            assert "if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.verified_tree != 'true' }}" in body
         else:
             assert "needs: changes" in body
         steps = body.split("    steps:\n", 1)[1].split("      - ")[1:]
         assert steps
         assert all("if: needs.changes.outputs.docs_only != 'true'" in step
                    or "if: always() && needs.changes.outputs.docs_only != 'true'" in step
+                   or "if: needs.changes.outputs.skip_tests != 'true'" in step  # also skipped on a verified tree
+                   or "if: always() && needs.changes.outputs.skip_tests != 'true'" in step
+                   or "if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.verified_tree == 'true'" in step
                    or "if: needs.changes.outputs.docs_only == 'true'" in step
                    for step in steps)
         assert any("run: echo" in step and "docs_only == 'true'" in step for step in steps)
@@ -685,11 +688,12 @@ def test_workflow_optional_job_conditions(event, ref, head, web, docs, canary, d
 
 
 @pytest.mark.parametrize("results", [
-    dict(zip(("changes", "agent-system", "bridge-schema-pg18", "provenance", "dashboard", "wheel-smoke"),
-             ("success", "success", *optional)))
-    for optional in product(("success", "skipped"), repeat=4)
+    dict(zip(("changes", "agent-system", "bridge-schema-pg18", "provenance", "dashboard", "wheel-smoke",
+              "release-docs-gate", "release-wheel-smoke"), ("success", "success", *optional)))
+    for optional in product(("success", "skipped"), repeat=6)
 ] + [
-    {name: result} for name in ("changes", "agent-system", "bridge-schema-pg18", "provenance", "dashboard", "wheel-smoke")
+    {name: result} for name in ("changes", "agent-system", "bridge-schema-pg18", "provenance", "dashboard",
+                                "wheel-smoke", "release-docs-gate", "release-wheel-smoke")
     for result in ("failure", "cancelled")
 ] + [{name: "skipped"} for name in ("changes", "agent-system")])
 def test_required_check_uses_actual_needs_results(results) -> None:
@@ -700,6 +704,9 @@ def test_required_check_uses_actual_needs_results(results) -> None:
     step, = job["steps"]
     env = os.environ.copy()
     for name, expression in step["env"].items():
+        if expression.startswith("${{ needs.changes.outputs."):  # verified-tree outputs: not a verified run here
+            env[name] = "false" if name == "VERIFIED_TREE" else ""
+            continue
         match = re.fullmatch(r"\$\{\{ needs\.([\w-]+)\.result \}\}", expression)
         assert match, expression
         env[name] = all_results[match[1]]
@@ -707,6 +714,30 @@ def test_required_check_uses_actual_needs_results(results) -> None:
                             env=env, capture_output=True, text=True, timeout=10)
     expected = (all(all_results[name] == "success" for name in ("changes", "agent-system"))
                 and all(value in ("success", "skipped") for value in all_results.values()))
+    assert (result.returncode == 0) is expected, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("shards,docs,wheel,expected", [
+    ("skipped", "success", "success", True),
+    ("success", "success", "success", False),  # shards must not exist on a verified tree
+    ("skipped", "skipped", "success", False),  # the release jobs must really have run
+    ("skipped", "success", "skipped", False),
+    ("skipped", "failure", "success", False),
+    ("skipped", "success", "failure", False),
+    ("failure", "success", "success", False),
+])
+def test_required_check_on_a_verified_tree(shards, docs, wheel, expected) -> None:
+    job = _workflow()["jobs"]["agent-system-result"]
+    step, = job["steps"]
+    env = os.environ.copy()
+    results = {"changes": "success", "agent-system": shards, "release-docs-gate": docs, "release-wheel-smoke": wheel}
+    for name, expression in step["env"].items():
+        if expression.startswith("${{ needs.changes.outputs."):
+            env[name] = "true" if name == "VERIFIED_TREE" else "tree summary"
+            continue
+        env[name] = results.get(re.fullmatch(r"\$\{\{ needs\.([\w-]+)\.result \}\}", expression)[1], "skipped")
+    result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+                            env=env, capture_output=True, text=True, timeout=10)
     assert (result.returncode == 0) is expected, result.stdout + result.stderr
 
 
