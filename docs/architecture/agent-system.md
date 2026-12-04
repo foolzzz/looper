@@ -1120,7 +1120,14 @@ own profile, a draft, clearing a choice back to a role default) and launching on
 With `not_required` such a runtime is allowed, and a save returns a `warnings` notice
 (`task_manager_runtime_without_sandbox`) that the task Manager will face task content with an unrestricted shell in
 the operator's checkout, with the tool policy and MCP boundary still applying; the model-uses row carries the same
-notice. The setting never changes Claude Code's launch: its command line, settings and prompt are identical under
+notice. Moving a profile the task Manager uses (its role default or a task's own choice) onto a runtime without a
+shell sandbox takes the operator (`task_manager_runtime.check_edit`): a `profiles.update` by an API client, the
+Manager's `looper_agent_profiles` update and an API client's configuration import are refused (`forbidden`, reason
+`operator_only`; the import skips the profile); the operator's edit or import is refused with
+`sandbox_required_runtime_unsupported` while the setting is `required`, and otherwise saved, `profiles.update`
+answering the notice in `task_manager_warnings`. A launch refused for the setting counts in
+`task_manager_launch_refusals_total`, and a task's refused profile switch records the same reason in its
+conversation event. The setting never changes Claude Code's launch: its command line, settings and prompt are identical under
 both values, and `model_uses.list` shows the sandbox requirement only while the setting is `required`. A stored value
 the code does not know, or a failed read, counts as `required`. No runtime other than Claude Code declares
 `task_manager_launch` yet, so an install sees no change.
