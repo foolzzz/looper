@@ -321,10 +321,8 @@ class AgentHTTPServer:
         self._sign_in_codes = operator_auth.SignInCodes()
         self._login_limiter = operator_auth.LoginLimiter()
         self._sign_in_lock = asyncio.Lock()
-        self._password_lock = threading.Lock()
-        self._password_key: tuple[int, ...] | None = None
-        self._password: operator_auth.PasswordRecord | None = None
-        self._password_error: operator_auth.OperatorTokenError | None = None
+        self._password_cache = None if runtime_root is None else operator_auth.PasswordCache(runtime_root)
+        self._password_reported: str | None = None
         # The startup self-check (self_check.Check.to_dict), reported on /api/v1/system/status.
         self._self_checks = self_checks or []
         self._check_tasks: dict[str, asyncio.Task] = {}
@@ -1046,8 +1044,8 @@ class AgentHTTPServer:
                         result = {"signed_out": True}
                     # The password functions end the stored sessions; unused sign-in links end here.
                     self._sign_in_codes = operator_auth.SignInCodes()
-                    with self._password_lock:
-                        self._password_key = None
+                    if self._password_cache is not None:
+                        self._password_cache.drop()
                 return api_v1.OK, {"status": "ok", "result": result}
             if name == "system.check":
                 if self._ops_config is None:
@@ -1995,32 +1993,18 @@ class AgentHTTPServer:
         await recheck_limits(self._worker_pool)
 
     def _password_record(self) -> operator_auth.PasswordRecord | None:
-        """Reads files: call it off the loop (``asyncio.to_thread``). The lock keeps the cache pair consistent."""
-        with self._password_lock:
-            return self._password_record_locked()
-
-    def _password_record_locked(self) -> operator_auth.PasswordRecord | None:
-        if self._runtime_root is None:
+        """Reads files: call it off the loop (``asyncio.to_thread``)."""
+        if self._password_cache is None:
             return None
         try:
-            info = os.stat(self._runtime_root / operator_auth.PASSWORD_FILE, follow_symlinks=False)
-            key = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode, info.st_uid)
-        except FileNotFoundError:
-            self._password_key, self._password, self._password_error = None, None, None
-            return None
-        except OSError as exc:
-            raise operator_auth.OperatorTokenError(f"cannot stat password file: {exc}") from None
-        if key != self._password_key:
-            self._password, self._password_error = None, None
-            try:
-                self._password = operator_auth.load_password(self._runtime_root)
-            except operator_auth.OperatorTokenError as exc:
-                self._password_error = exc
+            record = self._password_cache.get()
+            self._password_reported = None
+            return record
+        except operator_auth.OperatorTokenError as exc:
+            if str(exc) != self._password_reported:
                 logger.error("%s", exc)
-            self._password_key = key
-        if self._password_error:
-            raise self._password_error
-        return self._password
+                self._password_reported = str(exc)
+            raise
 
     def _session_cookie_name(self) -> str:
         return operator_auth.session_cookie_name(self._port)

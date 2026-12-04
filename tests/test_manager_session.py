@@ -15,7 +15,7 @@ import pytest
 from looper.agents.run_usage import Usage
 from looper.agents.runtimes import CLAUDE_CODE
 from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
-from looper.agents.session_routing import MAIN_KEY
+from looper.agents.session_routing import MAIN_KEY, SessionKey, SessionKind
 from looper.agents.tiers.manager_session import MAIN_SESSION, ManagerSession
 from looper.agents.tiers.state_view import StateShown
 
@@ -41,11 +41,13 @@ def test_a_new_manager_has_only_main_with_the_old_defaults(tmp_path: Path) -> No
         "scope": None, "retired": None, "activity_cursor": None}  # chat-scope routing members: None on the unscoped main session
     assert not main.lifecycle_gate.locked() and main.lifecycle_gate is not main.turn_lock
 
+GROUP_KEY = SessionKey(SessionKind.GROUP, "lark", "chat-1")
+
 
 def test_the_old_names_read_and_write_the_session_the_context_sets(tmp_path: Path) -> None:
     manager = _manager(tmp_path)
     main = manager._sessions[MAIN_SESSION]
-    group = ManagerSession(key="group:lark:chat-1", claude=CLAUDE_CODE.resident_session(manager.agent_id),
+    group = ManagerSession(key="group:lark:chat-1", route=GROUP_KEY, claude=CLAUDE_CODE.resident_session(manager.agent_id),
                            claude_runtime=CLAUDE_CODE, last_activity=0.0)
     shown_main, shown_group = StateShown("r1", ("a",), "s-main"), StateShown("r2", ("b",), "s-group")
 
@@ -77,7 +79,7 @@ def test_the_old_names_read_and_write_the_session_the_context_sets(tmp_path: Pat
 def test_each_forwarding_property_reads_and_writes_only_the_selected_session(tmp_path: Path, name: str) -> None:
     manager = _manager(tmp_path)
     main = manager._sessions[MAIN_SESSION]
-    group = ManagerSession(key="group:lark:chat-1", claude=CLAUDE_CODE.resident_session(manager.agent_id),
+    group = ManagerSession(key="group:lark:chat-1", route=GROUP_KEY, claude=CLAUDE_CODE.resident_session(manager.agent_id),
                            claude_runtime=CLAUDE_CODE, last_activity=0.0)
     attribute = f"_{name}"
     assert isinstance(getattr(ManagerAgent, attribute), property)
@@ -109,7 +111,7 @@ def test_settings_cache_fallback_keeps_the_scheduling_sessions_identity(
 
     manager = _manager(tmp_path)
     main = manager._sessions[MAIN_SESSION]
-    group = ManagerSession(key="group:lark:chat-1", claude=CLAUDE_CODE.resident_session(manager.agent_id),
+    group = ManagerSession(key="group:lark:chat-1", route=GROUP_KEY, claude=CLAUDE_CODE.resident_session(manager.agent_id),
                            claude_runtime=CLAUDE_CODE, last_activity=0.0)
     main_cached, group_cached = AgentSettings(), AgentSettings()
     failed = AgentSettings(error="settings read failed")
@@ -178,7 +180,7 @@ def test_settings_cache_fallback_keeps_the_scheduling_sessions_identity(
 def test_main_and_group_lifecycle_gates_can_be_held_independently(tmp_path: Path) -> None:
     manager = _manager(tmp_path)
     main = manager._sessions[MAIN_SESSION]
-    group = ManagerSession(key="group:lark:chat-1", claude=CLAUDE_CODE.resident_session(manager.agent_id),
+    group = ManagerSession(key="group:lark:chat-1", route=GROUP_KEY, claude=CLAUDE_CODE.resident_session(manager.agent_id),
                            claude_runtime=CLAUDE_CODE, last_activity=0.0)
     manager._sessions[group.key] = group
 
@@ -226,7 +228,7 @@ def test_a_turns_research_sources_reach_only_its_own_sessions_prompt(tmp_path: P
     from looper.agents.research_order import CONTRACT_NAME, ResearchSources
 
     manager = _manager(tmp_path)
-    group = ManagerSession(key="group:lark:chat-1", claude=CLAUDE_CODE.resident_session(manager.agent_id),
+    group = ManagerSession(key="group:lark:chat-1", route=GROUP_KEY, claude=CLAUDE_CODE.resident_session(manager.agent_id),
                            claude_runtime=CLAUDE_CODE, last_activity=0.0)
     settings = AgentSettings(profile=builtin_resolved_profile())
     manager._research = ResearchSources(vault=True, leads=True)  # main's turn, prepared first

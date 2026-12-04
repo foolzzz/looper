@@ -634,11 +634,20 @@ async def enabled() -> bool:
 
 async def settings_view() -> dict[str, Any]:
     from . import session_routing
+    from .channels.operator_ids import missing
     from .managers_api import DEFAULT_MANAGER_ID
 
+    is_on = await enabled()
     reason = session_routing.isolation_reason(DEFAULT_MANAGER_ID)
-    return {"enabled": await enabled(), "group_turns_isolated": reason is not None,
-            "group_isolation_reason": None if reason is None else reason.value}
+    view: dict[str, Any] = {"enabled": is_on, "group_turns_isolated": reason is not None,
+                            "group_isolation_reason": None if reason is None else reason.value}
+    if is_on:
+        # Only while the stored switch is on: the dashboard notice names bots whose group turns cannot tell the
+        # operator apart. With the switch off the view stays byte-identical to the old contract.
+        view["missing_operator_ids"] = [
+            {"channel_id": bot.channel_id, "channel_type": bot.channel_type, "name": bot.name}
+            for bot in await missing()]
+    return view
 
 
 async def update_enabled(value: bool | None) -> dict[str, Any]:

@@ -194,3 +194,30 @@ def test_the_decision_for_every_existing_kind_is_what_it_was_before_the_typed_ke
     for route in (key, ops.route_of(key.text)):
         assert (session_visibility.for_session(route, manager_id=manager_id),
                 session_visibility.denied_tools(route, manager_id=manager_id)) == _before_the_typed_key(key.text, manager_id)
+
+
+def _session(**fields: object):
+    from looper.agents.runtimes import CLAUDE_CODE
+    from looper.agents.tiers.manager_session import ManagerSession
+
+    return ManagerSession(claude=CLAUDE_CODE.resident_session("synthetic"), claude_runtime=CLAUDE_CODE,
+                          last_activity=0.0, **fields)
+
+
+def test_a_session_has_no_default_route_and_its_key_must_be_its_routes_text() -> None:
+    # Fails closed: a session built without a route, or with a key that is not its route's text, is refused at
+    # construction instead of silently taking main's capability.
+    with pytest.raises(TypeError):
+        _session(key=GROUP_KEY.text)
+    for key, route in ((GROUP_KEY.text, MAIN_KEY), ("main", GROUP_KEY), ("chat:abc", MAIN_KEY), ("main", "main")):
+        with pytest.raises(ValueError, match="text of its route"):
+            _session(key=key, route=route)
+    for route in (MAIN_KEY, GROUP_KEY, DM_KEY, CLIENT_KEY, OPERATOR_KEY, OPERATOR_GROUP_KEY):
+        assert _session(key=route.text, route=route).route is route
+
+
+def test_changing_only_the_key_of_a_session_is_refused() -> None:
+    import dataclasses
+
+    with pytest.raises(ValueError, match="text of its route"):
+        dataclasses.replace(_session(key="main", route=MAIN_KEY), key=GROUP_KEY.text)

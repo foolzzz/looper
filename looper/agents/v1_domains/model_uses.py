@@ -11,6 +11,7 @@ from ..api_v1 import Operation, _BOOL, _INT, _NULL_STR, _STR, _array, _object
 from ..acp_guards import refuse_client_selection
 from ..model_use_settings import APPLIED, NEEDS_ACKNOWLEDGEMENT, clear_use, operator_only, set_use
 from ..model_uses import REGISTRY, Follows, Group, Incompatibility, Requirement, SideEffect, list_uses
+from .global_settings import PROVIDER_NOTICES
 from .registry import ENGINE_OPTIONS_VIEW
 
 _SUMMARY = "List every place Looper calls a model, the Agent Profile that applies, and why."
@@ -108,6 +109,7 @@ _WRITE_RESULT = _object({
     "status": {"type": "string", "enum": [APPLIED, NEEDS_ACKNOWLEDGEMENT]},
     "affected_subscriptions": _INT,
     "use": _USE,
+    **PROVIDER_NOTICES,
     "warnings": _array(_SETTING_WARNING),
 }, ["use_id", "status", "affected_subscriptions", "use"], closed=True)
 
