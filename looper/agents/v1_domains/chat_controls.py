@@ -3,11 +3,19 @@
 from .. import api_v1, chat_settings, mid_turn_input, profile_registry, task_conversations_settings
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
+from ..model_uses import Incompatibility
 from ..ops import ErrorCode, OpError
 
 
 def _nullable(schema):
     return {**schema, "type": ["object", "null"]}
+
+
+_SETTING_WARNING = _object({
+    "reason": {"type": "string", "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value]},
+    "message": _STR, "fixes": _array(_STR),
+}, closed=True)
+_SETTING_WARNINGS = _array(_SETTING_WARNING)
 
 
 EFFECT = {"type": "string", "enum": ["current", "resumes", "new_session", "starts"]}
@@ -34,11 +42,12 @@ COMPLETION_TURNS = {"type": "string", "enum": [turns.value for turns in chat_set
 _MISSING_BOT = _object({"channel_id": _STR, "channel_type": _STR, "name": _STR}, closed=True)
 _MAX_RESIDENT = {"type": "integer", "minimum": chat_settings.session_routing.MAX_RESIDENT_RANGE[0],
                  "maximum": chat_settings.session_routing.MAX_RESIDENT_RANGE[1]}
-CHAT_SETTINGS = _object({"stop_enabled": _BOOL, "completion_turns": COMPLETION_TURNS, "research_order": _BOOL,
-                         "ledger_enabled": _BOOL})
+CHAT_SETTINGS = _object({"stop_enabled": _BOOL, "completion_turns": COMPLETION_TURNS,
+                         "completion_turns_is_default": _BOOL, "research_order": _BOOL, "ledger_enabled": _BOOL})
 SESSION_ROUTING = _object({"session_routing_enabled": _BOOL, "max_resident": _MAX_RESIDENT,
                           "group_turns_isolated": _BOOL, "group_isolation_reason": _NULL_STR})
-SESSION_ROUTING_UPDATED = _object({**SESSION_ROUTING["properties"], "missing_operator_ids": _array(_MISSING_BOT)},
+SESSION_ROUTING_UPDATED = _object({**SESSION_ROUTING["properties"], "missing_operator_ids": _array(_MISSING_BOT),
+                                   "warnings": _SETTING_WARNINGS},
                                   required=SESSION_ROUTING["required"])
 CHAT_SETTINGS_UPDATED = _object({**CHAT_SETTINGS["properties"], "missing_operator_ids": _array(_MISSING_BOT)},
                                 required=CHAT_SETTINGS["required"])
@@ -119,7 +128,9 @@ async def impact(server, operation, arguments, principal, headers):
         changes.append(f"Set manager.completion_turns to {turns}{' (built-in default)' if value is None else ''}? "
                        + ("From the next task end, the Manager tells direct chats and the dashboard chat that a task "
                           "ended, in a read-only turn of its own, instead of the code notice; a group chat still "
-                          "gets the code notice." if turns != "off" else
+                          "gets the code notice. " + ("Scheduled runs are excluded under the built-in default."
+                                                      if value is None else "Scheduled runs are included.")
+                          if turns != "off" else
                           "From the next task end, every chat gets the code notice again."))
     if "research_order" in values:
         value = values["research_order"]
