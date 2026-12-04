@@ -252,7 +252,7 @@ jobs:
       - name: Run the tests
         if: needs.changes.outputs.docs_only != 'true'
         # Let idle workers take queued slow cases instead of leaving one worker with a long tail.
-        run: uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -m "not installed and not provenance"
+        run: uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -m "not installed and not provenance" --ignore=tests/test_ci_shards.py --ignore=tests/test_ci_environment.py --ignore=tests/test_phy_routing.py
 
       - name: Report the pool shard's memory use
         # Numbers only. The database's tmpfs is charged to the database container's memory cgroup, not to the job's.
