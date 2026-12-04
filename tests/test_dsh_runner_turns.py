@@ -55,9 +55,11 @@ class Client:
         await self.call("initialize", OFFER)
 
     async def prompt(self, sid, trace="trace", text="Disposable prompt"):
-        assert await self.call("session/prompt", {
-            "session_id": sid, "trace_id": trace, "text": text, "tools": []}) == {
-                "session_id": sid, "trace_id": trace, "accepted": True}
+        accepted = await self.call("session/prompt", {
+            "session_id": sid, "trace_id": trace, "text": text, "tools": []})
+        # The acknowledgement also names the tools the guard admits for the turn.
+        assert accepted.pop("tools") == ["glob", "grep", "read"]
+        assert accepted == {"session_id": sid, "trace_id": trace, "accepted": True}
 
     def updates(self, sid, trace="trace", kind=None):
         return [frame["params"] for frame in self.frames if frame.get("method") == "session/update"
