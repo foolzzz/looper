@@ -46,7 +46,7 @@ const FALLBACK_REASONS: Record<string, string> = {
 };
 
 /** Settings → Chat: whether a reply can be stopped (Esc, the Stop button, /stop; experimental, off by default),
- * whether the Manager tells a direct chat or the dashboard chat that its task ended (off by default), with the last
+ * whether the Manager tells a direct chat or the dashboard chat that its task ended (on by default for direct chats and the console; scheduled runs only when set explicitly), with the last
  * 24 hours of task ends by how they were told, and the default Manager's persona (unset until the operator sets it). */
 export function ChatSettingsSection() {
   const id = useId();
@@ -254,17 +254,21 @@ export function ChatSettingsSection() {
             <label htmlFor={`${id}-completion`} className="block text-sm font-medium">
               When a task ends
             </label>
-            <select id={`${id}-completion`} value={settings.completion_turns} disabled={saving}
-                    aria-describedby={`${id}-completion-help`} className={SELECT}
-                    onChange={(event) => void save({ completion_turns: event.target.value as CompletionTurns })}>
+            <select id={`${id}-completion`} value={settings.completion_turns_is_default ? "default" : settings.completion_turns}
+                    disabled={saving} aria-describedby={`${id}-completion-help`} className={SELECT}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      void save({ completion_turns: value === "default" ? null : (value as CompletionTurns) });
+                    }}>
+              <option value="default">Default (direct chats and the console; scheduled runs excluded)</option>
+              <option value="dm_only">Direct chats, the console and scheduled runs</option>
               <option value="off">Send the task notice</option>
-              <option value="dm_only">The Manager tells the chat</option>
             </select>
             <p id={`${id}-completion-help`} className="text-xs text-muted-foreground">
-              Off by default. On, in direct chats and the dashboard chat the Manager writes the message in a read-only
-              turn a minute after the first task ends, for the tasks that end by then, and Looper adds each task's
-              link. Group chats always get the task notice, and so does a chat whose turn fails or takes over 2
-              minutes.
+              In direct chats and the dashboard chat the Manager writes the message in a read-only turn a minute after
+              the first task ends, for the tasks that end by then, and Looper adds each task's link. Each turn is a model
+              call. The default covers tasks a person started; choosing "scheduled runs" adds the runs a schedule starts.
+              Group chats always get the task notice, and so does a chat whose turn fails or takes over 2 minutes.
             </p>
             <CompletionCounts summary={summary} error={summaryError} />
           </div>

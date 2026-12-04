@@ -162,10 +162,12 @@ jobs:
             # Pool only. The database's data directory is a tmpfs (see the service options): the pool's shared disk was
             # the bottleneck when several pods wrote to it. A restart empties a tmpfs, so the settings go into an init
             # script that lives in the container's own filesystem and appends them to postgresql.conf whenever the
-            # entrypoint initializes the new cluster. The throwaway database needs no crash safety.
+            # entrypoint initializes the new cluster. The throwaway database needs no crash safety. A pod runs as many
+            # pytest workers as it has CPUs, and the serve tests each open their own pools: the default 100 connections
+            # ran out ("too many clients already").
             printf '%s\n' '#!/bin/sh' 'cat >> "$PGDATA/postgresql.conf" <<CONF' "max_locks_per_transaction = 1024" \
               "fsync = off" "synchronous_commit = off" "full_page_writes = off" "max_wal_size = '1GB'" \
-              "shared_buffers = '512MB'" 'CONF' > "$RUNNER_TEMP/zz-tune.sh"
+              "shared_buffers = '512MB'" "max_connections = 400" 'CONF' > "$RUNNER_TEMP/zz-tune.sh"
             chmod 755 "$RUNNER_TEMP/zz-tune.sh"
             docker cp "$RUNNER_TEMP/zz-tune.sh" "$PG_ID:/docker-entrypoint-initdb.d/zz-tune.sh"
           else
@@ -182,7 +184,7 @@ jobs:
           done
           test "$(docker exec -e PGPASSWORD=postgres "$PG_ID" psql -h 127.0.0.1 -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
           if [ "$RUNNER_LABEL" = phy-looper ]; then
-            docker exec -e PGPASSWORD=postgres "$PG_ID" psql -h 127.0.0.1 -U postgres -Atc "SELECT name || '=' || setting FROM pg_settings WHERE name IN ('fsync','synchronous_commit','full_page_writes','max_wal_size')"
+            docker exec -e PGPASSWORD=postgres "$PG_ID" psql -h 127.0.0.1 -U postgres -Atc "SELECT name || '=' || setting FROM pg_settings WHERE name IN ('fsync','synchronous_commit','full_page_writes','max_wal_size','max_connections')"
             docker exec "$PG_ID" df -hT /var/lib/postgresql/data | awk 'NR==2{print "pgdata fs=" $2 " size=" $3}'
           fi
 
@@ -212,6 +214,19 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # No uv.lock is committed; pyproject.toml is the manifest uv resolves from.
+      # Only uv's download/build cache is cached, never the .venv itself.
+      - name: Cache uv packages
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py3.11-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py3.11-
 
       - name: Install uv
         if: needs.changes.outputs.docs_only != 'true'
@@ -364,6 +379,15 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         with:
           python-version: "3.11"
+      # No uv.lock is committed; pyproject.toml is the manifest uv resolves from.
+      - name: Cache uv packages
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py3.11-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py3.11-
       - name: Install uv
         if: needs.changes.outputs.docs_only != 'true'
         run: python -m pip install uv
@@ -420,6 +444,15 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         with:
           python-version: "3.11"
+      # No uv.lock is committed; pyproject.toml is the manifest uv resolves from.
+      - name: Cache uv packages
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py3.11-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py3.11-
       - name: Install uv
         if: needs.changes.outputs.docs_only != 'true'
         run: python -m pip install uv
@@ -456,6 +489,16 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      # No uv.lock is committed; pyproject.toml is the manifest uv resolves from.
+      - name: Cache uv packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py3.11-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py3.11-
       - name: Install uv
         run: python -m pip install uv
       - name: Build the dashboard
@@ -537,6 +580,8 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
 
       - name: Run the tests
         if: needs.changes.outputs.docs_only != 'true'

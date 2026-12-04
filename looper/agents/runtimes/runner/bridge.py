@@ -18,6 +18,7 @@ from looper import __version__
 from ...claude_cli import BUDGET_SUBTYPE, user_stop_result
 from ...log_redaction import redact
 from . import protocol as p
+from . import turn as turn_module
 
 if TYPE_CHECKING:
     from .turn import RunnerTurn, TurnSummary
@@ -197,6 +198,12 @@ class HostLag:
             self._mark = time.monotonic()
             await asyncio.sleep(self.tick)
             self.settle()
+
+
+async def _drain(turn, timeout):
+    drain = getattr(turn, "drain_tools", None)  # a turn adapter without admitted tool work has nothing to join
+    if drain is not None:
+        await drain(timeout)
 
 
 class RunnerBridge:
@@ -758,9 +765,12 @@ class RunnerBridge:
         elif outcome != "completed":
             subtype = BUDGET_SUBTYPE if outcome == "capped" else (
                 "error_max_turns" if outcome == "max_requests" else "error_during_execution")
+            abandoned = getattr(summary, "abandoned_tools", ())
             reason = (f"runner authorization stopped: {summary.cap_reason}" if outcome == "capped" else
                       "runner reached its request limit" if outcome == "max_requests" else
                       redact(settled.get("error", {}).get("message", "runner failed"))[:512])
+            if abandoned:  # keep the lost/capped reason; the unknown-outcome record is added, never substituted
+                reason = "; ".join([reason, *(turn_module.unknown_outcome_text(name) for name in abandoned)])
             event.update(subtype=subtype, is_error=True, result="", errors=[reason])
         u = summary.usage
         event.update(session_id=entry.session_id, trace_id=entry.trace_id,
@@ -804,7 +814,19 @@ class RunnerBridge:
         await asyncio.gather(self._reader_task, return_exceptions=True)
         tasks = [task for entry in self.sessions.values() for task in (entry.worker, entry.close_task)
                  if task is not None]
-        # Started tool writes belong to the turn adapter; join them rather than cancel/retry.
+        # Started tool writes belong to the turn adapter: it joins them for a bounded time, then abandons
+        # them as unknown-outcome (never retried). The reverse callbacks that were waiting on them are
+        # cancelled at the same bound; their responses could not be written to a closed connection anyway.
+        # One deadline covers both waits, so the close never takes twice the bound.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + turn_module.join_seconds()
+        await asyncio.gather(*(_drain(entry.turn, max(0.0, deadline - loop.time()))
+                               for entry in self.sessions.values() if entry.turn is not None),
+                             return_exceptions=True)
+        _, stuck = (await asyncio.wait(list(self._reverse_tasks), timeout=max(0.0, deadline - loop.time()))
+                    if self._reverse_tasks else (None, ()))
+        for task in stuck:
+            task.cancel()
         await asyncio.gather(*tasks, *self._reverse_tasks, return_exceptions=True)
         try:
             await self.writer.wait_closed()

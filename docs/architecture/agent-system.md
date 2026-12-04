@@ -2455,6 +2455,21 @@ Every way Looper ends an agent goes through `looper/agents/proc_tree.py`:
   same way. The next start ends what such an exit leaves: the agents'
   processes (`proc_tree.sweep`) and their records (`end_unfinished_records`).
 
+Closing a runner joins the tool calls the runner had already started, but only
+for a bounded time, and it never retries one. A normal stop (a user's stop, a
+finished task, an idle runner being disposed) waits at most `TOOL_JOIN_SECONDS`
+(30 s). A service stop waits at most `SHUTDOWN_TOOL_JOIN_SECONDS` (2 s), because
+that wait adds straight to the downtime. The shorter bound is switched on at the very start of the
+service shutdown (before agents close their own turns) and every wait reads the bound in force when it starts; a keeper cannot take over, since
+keepers hold only Claude Code Worker and Reviewer processes, not runner
+connections. A call still running at the bound is cancelled and abandoned. The
+turn closes as failed (a lost connection stays `lost`), and the tool result
+the model sees and the result event the operator sees both say that the
+tool did not return before the runner closed, that its result is unknown, and
+that it was not retried. A result an abandoned call returns later is
+discarded with one log line (tool, call id, trace id, seconds late) and is
+never written into the closed turn.
+
 A user's stop of a Manager turn (`ManagerAgent.stop_turn`) is the one stop
 that does not end the session. It ends the turn, as Esc does in Claude Code;
 it does not hunt down the processes the turn started:
@@ -7466,8 +7481,8 @@ it to a chat (`origin = schedule`, `dm` for an allowlisted direct chat, `group`
 for a bound chat; only a run that ended its task, and only when `notify` sends
 that run's message). The row keeps the notice it stands for (`fallback`) and a
 `dedupe_key` (the `GOAL_STATUS` message's id, or `schedule_run:<run id>`).
-With the system setting `manager.completion_turns` at `off` (the default)
-every row is `skipped` with reason `off`: the notice is sent exactly as before
+With the system setting `manager.completion_turns` set to `off` (the earlier
+default; `dm_only` is the default now) every row is `skipped` with reason `off`: the notice is sent exactly as before
 and `sent_at` records that it was handed to the channel. A replayed message
 finds its row and sends nothing, unless `sent_at` is empty; a database that
 cannot be written logs the failure and sends the notice anyway. Rows older
@@ -7499,7 +7514,10 @@ recorded code notice is delivered; a schedule run whose message waits in that
 session does the same. This reason is not one of the failing-turn warnings.
 A schedule's run message to an allowlisted direct chat (only a run that
 ended its task, and only when `notify` sends it) is `pending` for the default
-Manager (`skipped` with `withheld_not_operator` when that chat is not the
+Manager only when `dm_only` is stored explicitly
+(`completion_turns_for_schedules()`; `completion_turns_is_default` is false
+then). Under the unset default it is `skipped` with `off`
+(`skipped` with `withheld_not_operator` when that chat is not the
 operator's and session routing is off); to a chat bound to a Manager it is
 `skipped` with `group_chat`. A
 pending event is due 60 seconds after it was recorded (`due_at`): the chat's
@@ -10549,7 +10567,7 @@ files and historical rows stay.
 Deployment settings are the ops file, `<runtime root>/ops/server.toml`
 (`looper/ops_config.py`). `--config` on `looper serve`, `doctor`, `config init-ops` and `service install` names
 another file. The keys are `[database] url`, `[server]` `host`, `port`,
-`public_url` and `log_level` (`debug`, `info`, `warning`, `error`), `[backup]`
+`public_url`, `log_level` (`debug`, `info`, `warning`, `error`), `loop_stack_seconds` (default 1.0: the event-loop watchdog logs the loop thread's stack) and `loop_count_seconds` (default 0.25: blocks from this long are counted and summarised in one `loop blocks` line per minute), `[backup]`
 `pg_dump`, `command` (an argv array; `{dbname}` and `{user}` are filled
 in), `verify_command` (an argv array that lists the dump read on stdin like
 `pg_restore --list`) and `messages` (`"off"` by default, omitted from the file;
@@ -10605,12 +10623,46 @@ the `control_plane_epoch` key in `system_settings` after the schema check. If th
 closes or a health check finds the lock lost, the server
 fences its database pool, closes the HTTP listener, ends its own agents and exits
 with code 75, without updating run records or detaching runs. A health query
-that times out after 5 seconds, or overlaps a loop/process stall reported by
-the watchdog, instead makes ownership uncertain: new agent spawns are fenced
-while the HTTP listener stays open. The lease is rechecked immediately with
-a 15-second query timeout for at most 30 seconds. A clean held-lock reply
-removes only the temporary fence; a missing lock, connection failure, or
-exhausted recheck window takes the terminal exit path. Kept runs are
+that answers `held=True` on the open lock connection confirms the lock whatever
+loop lag the watchdog measured: the lock is session-scoped, so it outlives a
+stalled client and ends only when the database ends the backend or the
+connection drops. `held=False`, a closed lock connection or a connection error
+is proof of loss and takes the terminal exit path at once. A health query that
+only times out (5 seconds) makes ownership uncertain, a typed degraded state:
+new agent spawns are refused, pooled database transactions are read-only on
+every checkout and every live pooled connection is ended when the state begins
+(an open transaction rolls back), the epoch cannot be bumped, and the HTTP
+listener stays open. Run output is held, not lost (`output_gate`): every write
+of run output (`ClaudeRunRecorder.persist`, its heartbeat and usage checkpoint,
+a Worker's activity rows and room-delivery confirmations) waits for the gate,
+so every runtime's consumer stops taking events whatever it reads from, and
+`iter_lines` and the keeper client's dispatcher also stop reading. A write under
+way when the state begins fails on its ended or read-only connection and is
+written again after recovery with the same `(record_id, seq)`; a key conflict on
+that retry means the first attempt had committed. Where output waits meanwhile:
+a directly started child fills the OS pipe (64 KiB) and the reader buffer and
+blocks in `write`; a kept run's keeper keeps appending to its own log (capped at
+512 MiB) while the client holds at most 64 queued frames and re-reads the rest
+from that log; the SDK runner channel's queue grows only by the rest of the model
+request under way, because the runner turn authorizes no new model request while
+the gate is closed; the Codex app-server channel reads through `iter_lines`; the
+DSH SDK path's reader thread keeps reading, so its queue grows with what that
+process writes during the pause. A write that still fails (any other error)
+marks the run's handle not clean, and `detach` on it returns busy. The
+lease is rechecked every second with a 15-second query timeout. The recheck
+deadline is 30 seconds plus the loop/process stall time measured since the
+uncertainty began, capped at 120 seconds. At the deadline a fresh connection
+asks who holds the lock: this server's own backend means it stays degraded and
+asks again every 30 seconds; another backend, nobody, or no answer within 30
+seconds takes the terminal exit path. A positive reply on the lock connection
+at any time restores spawns and writes. An exit that came from an unconfirmable
+lock (not from proof of loss) leaves a typed record in the runtime root; the
+next start reads it once, holds the interrupted tasks back while the host's
+1-minute load average per CPU is at or above 1.0 (at most 10 minutes), then
+resumes them and adds one activity entry per task naming the delayed steps and
+how long run output was paused (`streams_paused_seconds` in the entry's metadata).
+The adoption window of kept-run candidates (300 seconds) starts after that delayed
+resume, not at startup. Kept runs are
 fenced synchronously before any owned agent cleanup: their sockets close
 without sending a request or touching their files. Command schedule runners
 are also left running: they deliberately start outside `proc_tree.spawn`,
@@ -12000,7 +12052,8 @@ implementation supplies it and is retested.
   Catch-up items in Attention read only `registry.catchup_checks()`, without
   additional status checks or their PostgreSQL reads. Dropped windows remain visible for
   `DELIVERY_WINDOW` (72 hours) from `recorded_at`; reads filter expired entries
-  and inbox status refreshes clean them up. There is no acknowledgement control.
+  and inbox status refreshes clean them up. A catch-up gap can be acknowledged like any Needs you item
+  ([Needs you: acknowledging items](#needs-you-acknowledging-items)); it shows again when its detail changes or after 24 hours.
   Thread containers use the same raw history API;
   no message search or search scopes are required. Raw parent/root ids take the
   same gate routing path as live replies.
