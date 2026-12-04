@@ -1,0 +1,318 @@
+"""A dashboard thread registered as an operator session runs in that session; every other message keeps its route.
+
+The runtimes are stand-ins (``_Resident``) put in place before the first turn. Rows of ``operator_sessions`` are
+written by the tests directly: nothing in the product creates one yet. Each routing scenario runs with session routing
+off (the default) and on. Runs only when LOOPER_TEST_DATABASE_URL points at a disposable database.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from looper.agents import chat_settings, operator_identity, session_routing
+from looper.agents.completion_service import CompletionService
+from looper.agents.message import MANAGER_ADDRESS, TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType, channel_address
+from looper.agents.session_routing import SessionKey, SessionKind
+from looper.agents.tiers.manager_routing import (ARCHIVED_ORIGIN_NOTE, OPERATOR_ARCHIVED_REPLY, CompletionFallback,
+                                                 SessionRouter)
+from looper.db import manager_sessions, operator_sessions, projects, tasks
+from tests.db_support import DSN, until
+from tests.lark_cli_stand_in import OPEN_ID, OTHER
+from tests.test_manager_client_sessions_db import _client, _client_resident, _run, _sent, _thread
+from tests.test_manager_session_routing_db import LARK, WEB, _replies, _Resident, _Rig, _web
+
+pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
+
+THREAD_A, THREAD_B, THREAD_C = ("op-" + c * 32 for c in "abc")
+TELEGRAM = channel_address("telegram", "channel-telegram")
+OPERATOR_MARKER = "MARKER_OPERATOR_SESSION_c41e"
+
+
+@pytest.fixture(params=[False, True], ids=["routing_off", "routing_on"])
+def mode(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    async def operator(channel_id: str) -> str | None:
+        return OPEN_ID if channel_id == LARK.agent_id else None
+
+    monkeypatch.setattr(session_routing, "_routing_enabled", request.param)
+    monkeypatch.setattr(session_routing, "_max_resident", 2)
+    monkeypatch.setattr(operator_identity, "operator_sender_id", operator)
+    return monkeypatch
+
+
+async def _register(pool: Any, thread: str, state: str = "active", *, name: str | None = None) -> None:
+    await pool.execute(
+        "INSERT INTO operator_sessions (thread_id, manager_id, name, name_key, state, archived_at) "
+        "VALUES ($1, 'manager', $2, $3, $4, CASE WHEN $4 = 'archived' THEN now() END)",
+        thread, name or f"session {thread[3:6]}", f"session {thread[3:6]}", state)
+
+
+def _operator_resident(rig: _Rig, thread: str, resident: _Resident) -> _Resident:
+    rig.manager._router.session(session_routing.operator_key(thread)).claude = resident
+    return resident
+
+
+def _on(text: str, thread: str, *, source: Any = WEB, chat_type: str = "p2p", sender: str = OPEN_ID,
+        client: dict[str, str] | None = None) -> MessageEnvelope:
+    """A message whose chat id is ``thread``, from ``source``."""
+    context: dict[str, Any] = {"session_id": thread} if source == WEB else {
+        "chat_id": thread, "chat_type": chat_type, "sender_id": sender, "message_id": f"om_{text}"}
+    if client is not None:
+        context["client"] = client
+    return MessageEnvelope.create(source=source, target=MANAGER_ADDRESS, message_type=MessageType.USER_MESSAGE,
+                                  payload={"text": text, "channel_context": context},
+                                  metadata={"origin_channel_id": source.agent_id})
+
+
+def _operator_text(thread: str) -> str:
+    return session_routing.operator_key(thread).text
+
+
+def test_a_registered_active_thread_runs_in_its_operator_session(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _register(pool, THREAD_A)
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        assert await rig.reply(await _sent(rig, pool, _on(f"hello {OPERATOR_MARKER}", THREAD_A))) == "sess-op-a 回复 1"
+        assert any(OPERATOR_MARKER in turn for turn in a.turns) and rig.main.turns == []
+        row = await manager_sessions.get("manager", _operator_text(THREAD_A))
+        assert row is not None and row["kind"] == "operator" and row["session_id"] == "sess-op-a"
+        assert (row["channel_id"], row["chat"]) == ("web", THREAD_A)
+        # Main still answers the ordinary dashboard chat, in its own session.
+        assert await rig.reply(await _sent(rig, pool, _web("main chat"))) == "sess-main 回复 1"
+        assert len(a.turns) == 1
+
+    _run(test, mode, tmp_path)
+
+
+def test_an_unregistered_op_thread_goes_to_main_and_makes_no_session(mode: pytest.MonkeyPatch,
+                                                                    tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any) -> None:
+        assert await rig.reply(await _sent(rig, pool, _on("hello", THREAD_C))) == "sess-main 回复 1"
+        assert _operator_text(THREAD_C) not in rig.manager._sessions
+        assert await manager_sessions.get("manager", _operator_text(THREAD_C)) is None
+
+    _run(test, mode, tmp_path)
+
+
+def test_a_thread_archived_between_send_and_dispatch_is_answered_by_the_router_and_main_gets_nothing(
+        mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _register(pool, THREAD_A, "archived")
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        assert await rig.reply(await _sent(rig, pool, _on("late message", THREAD_A))) == OPERATOR_ARCHIVED_REPLY
+        assert rig.main.turns == [] and a.turns == [] and not a.started
+        assert await manager_sessions.get("manager", _operator_text(THREAD_A)) is None
+        # Restored (the row turned active): the same thread now runs in its session.
+        await pool.execute("UPDATE operator_sessions SET state = 'active', archived_at = NULL WHERE thread_id = $1",
+                           THREAD_A)
+        assert await rig.reply(await _sent(rig, pool, _on("again", THREAD_A))) == "sess-op-a 回复 1"
+        assert rig.main.turns == []
+
+    _run(test, mode, tmp_path)
+
+
+def test_no_other_entry_point_reaches_a_registered_thread_s_session(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A chat id equal to a registered thread id, from a client, Lark (direct and group) or Telegram, never routes to
+    the operator session; each message is answered by the session it would have had without the registry."""
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _register(pool, THREAD_A)
+        operator = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        await _thread(pool, THREAD_A, "client-a")  # the client owns the id as its own thread
+        client = _client_resident(rig, "client-a", _Resident("sess-client"))
+        assert await rig.reply(await _sent(
+            rig, pool, _client("from a client", "client-a", THREAD_A))) == "sess-client 回复 1"
+        # Lark direct chat of the operator, a group, another sender's direct chat; Telegram direct chat.
+        rig.group(THREAD_A, _Resident("sess-group"))
+        rig.manager._router.session(SessionKey(SessionKind.DM, LARK.agent_id, THREAD_A)).claude = _Resident("sess-dm")
+        for message in (_on("lark dm", THREAD_A, source=LARK, sender=OPEN_ID),
+                        _on("lark group", THREAD_A, source=LARK, chat_type="group", sender=OTHER),
+                        _on("lark other dm", THREAD_A, source=LARK, sender=OTHER)):
+            await rig.bus.publish(message)
+            await rig.reply(message)
+        telegram = _on("telegram dm", THREAD_A, source=TELEGRAM, sender="1001")
+        await rig.bus.publish(telegram)
+        answered: list[Any] = []
+        await until(lambda: bool(answered.extend(_replies(rig.bus, TELEGRAM)) or answered), timeout=20)
+        assert operator.turns == [] and not operator.started
+        assert await manager_sessions.get("manager", _operator_text(THREAD_A)) is None
+        assert len(client.turns) == 1
+
+    _run(test, mode, tmp_path)
+
+
+def test_a_client_message_with_a_registered_thread_id_stays_in_the_clients_session(mode: pytest.MonkeyPatch,
+                                                                                  tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _register(pool, THREAD_A)
+        await _register(pool, THREAD_B, "archived")
+        for thread in (THREAD_A, THREAD_B):
+            await _thread(pool, thread, "client-a")
+        operator = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        client = _client_resident(rig, "client-a", _Resident("sess-client"))
+        assert await rig.reply(await _sent(rig, pool, _client("one", "client-a", THREAD_A))) == "sess-client 回复 1"
+        # An archived thread's id from a client is not answered with the archived reply either.
+        assert await rig.reply(await _sent(rig, pool, _client("two", "client-a", THREAD_B))) == "sess-client 回复 2"
+        assert operator.turns == [] and rig.main.turns == [] and len(client.turns) == 2
+
+    _run(test, mode, tmp_path)
+
+
+def test_operator_sessions_resume_on_demand_within_max_resident(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _register(pool, THREAD_A)
+        await _register(pool, THREAD_B)
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-a"))
+        b = _operator_resident(rig, THREAD_B, _Resident("sess-b"))
+        await rig.reply(await _sent(rig, pool, _web("你好")))  # main holds a process
+        assert rig.main.started
+        assert await rig.reply(await _sent(rig, pool, _on("one", THREAD_A))) == "sess-a 回复 1"
+        assert await rig.reply(await _sent(rig, pool, _on("two", THREAD_B))) == "sess-b 回复 1"
+        # The cap is two: main plus one operator session. A was stopped for B.
+        started = [session for session in (a, b) if session.started]
+        assert len(started) <= 1 and rig.main.started
+        # A is resumed on demand, on its own saved session, and B makes room again.
+        assert await rig.reply(await _sent(rig, pool, _on("three", THREAD_A))) == "sess-a 回复 2"
+        assert len(a.starts) == 2 and len(b.turns) == 1
+        row = await manager_sessions.get("manager", _operator_text(THREAD_A))
+        assert row is not None and row["session_id"] == "sess-a"
+        assert sum(1 for session in (a, b) if session.started) <= 1
+
+    _run(test, mode, tmp_path)
+
+
+# --- Completions ---
+
+async def _task(pool: Any, root: Path, thread: str, task_id: str = "op-task") -> None:
+    project = await projects.create_project(name=f"synthetic-{task_id}", work_dir=str(root), pool=pool)
+    await tasks.create_task(task_id=task_id, requirement="r", project_id=project["id"], title="Synthetic task",
+                            status="completed", origin_thread=thread, origin_channel_id="channel-web", pool=pool)
+
+
+def _goal_status(thread: str, task_id: str = "op-task") -> MessageEnvelope:
+    return MessageEnvelope.create(
+        source=TASK_ROUTER_ADDRESS, target=MANAGER_ADDRESS, message_type=MessageType.GOAL_STATUS,
+        payload={"task_id": task_id, "goal_id": "synthetic-goal", "status": "completed", "summary": "Synthetic result"},
+        metadata={"origin_thread": thread, "origin_channel_id": "channel-web", "task_title": "Synthetic task"})
+
+
+async def _complete(rig: _Rig, thread: str) -> MessageEnvelope:
+    """End a task started in ``thread`` and let the completion service wake the Manager; the reply is the one
+    envelope the web channel receives."""
+    queue = rig.bus.get_queue(WEB.agent_id)
+    await rig.manager._handle_goal_status(_goal_status(thread))
+    service = CompletionService(bus=rig.bus, manager_running=lambda _: True, running_managers=lambda: ["manager"])
+    await service.run_once(now=datetime.now(timezone.utc) + timedelta(seconds=61))
+    await until(lambda: any(item.message_type is MessageType.AGENT_REPLY for item in list(queue._queue)), timeout=30)
+    return next(item for item in list(queue._queue) if item.message_type is MessageType.AGENT_REPLY)
+
+
+def _origin(thread: str | None, *, channel: str = "web", group: bool = False) -> dict[str, Any]:
+    return {"channel": channel, "channel_id": "channel-web", "chat": thread, "sender": None, "group": group}
+
+
+def test_completion_route_follows_the_registry_and_reads_it_every_time(mode: pytest.MonkeyPatch,
+                                                                      tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any) -> None:
+        router: SessionRouter = rig.manager._router
+        await _register(pool, THREAD_A)
+        await _register(pool, THREAD_B, "archived")
+        route = await router.completion_route(_origin(THREAD_A))
+        assert (route.key, route.fallback) == (session_routing.operator_key(THREAD_A), None)
+        route = await router.completion_route(_origin(THREAD_B))
+        assert (route.key, route.fallback) == (session_routing.MAIN_KEY, CompletionFallback.SESSION_ARCHIVED)
+        # No cache: archiving the active row changes the next answer.
+        await pool.execute("UPDATE operator_sessions SET state = 'archived', archived_at = now() WHERE thread_id = $1",
+                           THREAD_A)
+        assert (await router.completion_route(_origin(THREAD_A))).fallback is CompletionFallback.SESSION_ARCHIVED
+        # Not registered, an ordinary dashboard thread, and another channel's chat with a registered id: no operator
+        # route and no fallback.
+        for origin in (_origin(THREAD_C), _origin("session-web-1"), _origin(None),
+                       _origin(THREAD_A, channel="lark"), _origin(THREAD_A, channel="telegram"),
+                       _origin(THREAD_A, channel="lark", group=True)):
+            route = await router.completion_route(origin)
+            assert route.fallback is None and route.key.kind is not session_routing.SessionKind.OPERATOR, origin
+        assert (await router.completion_key(_origin(THREAD_C))) == session_routing.MAIN_KEY
+
+    _run(test, mode, tmp_path)
+
+
+def test_a_completion_of_an_active_operator_thread_is_told_in_that_session(mode: pytest.MonkeyPatch,
+                                                                          tmp_path: Path) -> None:
+    mode.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _register(pool, THREAD_A)
+        await _task(pool, tmp_path, THREAD_A)
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        reply = await _complete(rig, THREAD_A)
+        assert reply.payload["chat_session_id"] == THREAD_A
+        assert len(a.turns) == 1 and "[COMPLETION]" in a.turns[0]
+        assert ARCHIVED_ORIGIN_NOTE not in a.turns[0]
+        assert rig.main.turns == []
+
+    _run(test, mode, tmp_path)
+
+
+def test_a_completion_of_an_archived_thread_is_told_in_main_with_the_one_line_note(mode: pytest.MonkeyPatch,
+                                                                                  tmp_path: Path) -> None:
+    mode.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _register(pool, THREAD_A, "archived", name="Secret archived name")
+        await _task(pool, tmp_path, THREAD_A)
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        reply = await _complete(rig, THREAD_A)
+        assert reply.payload["chat_session_id"] == THREAD_A  # the reply still goes to the task's thread
+        assert a.turns == [] and not a.started
+        assert len(rig.main.turns) == 1 and "[COMPLETION]" in rig.main.turns[0]
+        assert rig.main.turns[0].count(ARCHIVED_ORIGIN_NOTE) == 1
+        assert "Secret archived name" not in rig.main.turns[0]  # the note names no session
+
+    _run(test, mode, tmp_path)
+
+
+# --- Default off ---
+
+def test_with_no_registry_rows_routing_and_completions_are_what_they_were(mode: pytest.MonkeyPatch,
+                                                                          tmp_path: Path) -> None:
+    """The registry is read only for an ``op-`` thread of the default Manager's web channel; with no rows every
+    message and completion goes where it went before."""
+    reads: list[str] = []
+    read = operator_sessions.get
+
+    async def spy(manager_id: str, thread_id: str, **kwargs: Any) -> Any:
+        reads.append(thread_id)
+        return await read(manager_id, thread_id, **kwargs)
+
+    mode.setattr(operator_sessions, "get", spy)
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        router: SessionRouter = rig.manager._router
+        await _thread(pool, "thread-a", "client-a")
+        _client_resident(rig, "client-a", _Resident("sess-client"))
+        messages = (_web("web"), _on("dm", "oc_dm", source=LARK), _on("group", "oc_group", source=LARK,
+                    chat_type="group", sender=OTHER), _client("client", "client-a", "thread-a"))
+        for message in messages:
+            with_registry = await router.target(message)
+            real = SessionRouter._operator_session
+            mode.setattr(SessionRouter, "_operator_session", _none)
+            try:
+                without = await router.target(message)
+            finally:
+                mode.setattr(SessionRouter, "_operator_session", real)
+            assert getattr(with_registry, "key", with_registry) == getattr(without, "key", without)
+        for origin in (_origin("session-web-1"), _origin("oc_dm", channel="lark")):
+            assert (await router.completion_route(origin)).key == await router._plain_completion_key(origin)
+        assert reads == []
+        await router.target(_on("op", THREAD_C))
+        assert reads == [THREAD_C]  # the one thread shaped like an operator session's reads the registry
+        assert not [key for key in rig.manager._sessions if key.startswith("operator:")]
+
+    async def _none(self: Any, envelope: Any) -> None:
+        return None
+
+    _run(test, mode, tmp_path)
