@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from looper.agents import api_v1, operator_auth, self_check
+from looper.agents.ops import client_policy
 from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clients
 from tests.test_operator_auth import TOKEN, link_session
 
@@ -77,6 +78,9 @@ def test_system_check_returns_live_typed_checks(tmp_path, clients, monkeypatch):
         async with _serving(tmp_path) as server:
             server._ops_config = settings
             status, _, answer = await _send(server, "POST /api/v1/system/check", _bearer(CLIENT_TOKEN), "{}")
+            assert (status, answer["error"]) == (403, {  # the operator's installation: never for an API client
+                "code": "forbidden", "message": client_policy.never_message(client_policy.Never.SYSTEM_CHECK)})
+            status, _, answer = await _send(server, "POST /api/v1/system/check", _bearer(TOKEN), "{}")
             assert status == 200
             assert answer["result"] == {"checks": [{"id": "pg_dump", "label": "pg_dump", "status": "warn",
                                                      "detail": "missing", "fix": "install pg_dump"}]}

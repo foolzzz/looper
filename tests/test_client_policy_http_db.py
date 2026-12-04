@@ -24,6 +24,7 @@ from tests.test_operator_auth import TOKEN
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 MESSAGE = client_policy.MESSAGE
+Never = client_policy.Never
 
 
 @asynccontextmanager
@@ -64,9 +65,9 @@ async def _state(pool):
             [dict(row) for row in await pool.fetch("SELECT id, name, background, description FROM projects")])
 
 
-def _refused(status, answer):
+def _refused(status, answer, message=MESSAGE):
     assert (status, answer.get("error", {}).get("code"), answer.get("error", {}).get("message")) == (
-        403, "forbidden", MESSAGE), answer
+        403, "forbidden", message), answer
     assert "confirmation_id" not in answer
 
 
@@ -130,8 +131,17 @@ def test_a_client_creates_a_task_only_from_its_own_input_in_an_existing_project(
                     ("task_create", {"requirement": "r", "title": "t", "project": "No such project",
                                      "work_dir": str(tmp_path)}),
                     ("task_create", {"requirement": "r", "title": "t", "project": "Example",
-                                     "profiles": {"worker": "agent-sonnet"}})):
+                                     "profiles": {"worker": "agent-sonnet"}}),
+                    ("task_create", {"requirement": "r", "title": "t", "project": "Example",
+                                     "work_dir": str(tmp_path)}),
+                    ("task_create", {"requirement": "r", "title": "t"}),
+                    ("tasks.create", {"requirement": "r", "project_id": project["id"], "work_dir": str(tmp_path)}),
+                    ("tasks.create", {"requirement": "r", "project_id": "no-such-project"})):
                 _refused(*await call(operation, body, client=True))
+            # a field that is never for clients refuses the whole call, naming its class
+            _refused(*await call("tasks.create", {"requirement": "r", "project": {
+                "name": "Another", "work_dir": "/a", "wait_commands": [{"name": "w", "command": "true"}]}},
+                client=True), client_policy.never_message(Never.COMMAND))
             assert await _state(pool) == before
             status, answer = await call("tasks.create", {"requirement": "r", "project_id": project["id"]},
                                         client=True)
@@ -146,33 +156,55 @@ def test_a_client_creates_a_task_only_from_its_own_input_in_an_existing_project(
     run_db(run, monkeypatch, timeout=60)
 
 
-# A sample of each refused class, with the operator's identical request: (operation, body).
+# A sample of each refused class, with the operator's identical request: (operation, body, the refusal).
 REFUSED_SAMPLES = [
-    ("project_admin.update", lambda project: {"project_id": project["id"], "fields": {"description": "d"}}),
-    ("task_update", lambda project: {"task_id": "task-own", "title": "renamed"}),
-    ("tasks.configure", lambda project: {"task_id": "task-own", "work_dir": "/elsewhere"}),
-    ("workspaces.discard", lambda project: {"task_id": "task-own"}),
-    ("schedule_admin.reset_cursor", lambda project: {"schedule_id": "sched-1", "after": "2026-01-01T00:00:00Z"}),
-    ("concurrency", lambda project: {"max_workers": 2}),
-    ("providers.register", lambda project: {"name": "synthetic", "base_url": "http://127.0.0.1:9"}),
-    ("config.import_preview", lambda project: {"document": {"format": "looper-config/v4", "projects": []}}),
+    ("project_admin.update", lambda project: {"project_id": project["id"], "fields": {"description": "d"}}, None),
+    ("task_update", lambda project: {"task_id": "task-own", "title": "renamed"}, None),
+    ("tasks.configure", lambda project: {"task_id": "task-own", "work_dir": "/elsewhere"}, None),
+    ("schedule_admin.reset_cursor", lambda project: {"schedule_id": "sched-1"}, None),
+    # never for clients: the refusal names what the call changes
+    ("workspaces.discard", lambda project: {"task_id": "task-own"}, Never.WORKSPACE_DISCARD),
+    ("schedule_admin.reset_cursor", lambda project: {"schedule_id": "sched-1", "after": "2026-01-01T00:00:00Z"},
+     Never.SCHEDULE_CURSOR),
+    ("concurrency", lambda project: {"max_workers": 2}, Never.CONCURRENCY),
+    ("providers.register", lambda project: {"name": "synthetic", "base_url": "http://127.0.0.1:9"}, Never.PROVIDER),
+    ("config.import_preview", lambda project: {"document": {"format": "looper-config/v4", "projects": []}},
+     Never.CONFIGURATION_IMPORT),
+    # reads that are never for clients (the system check: tests/test_api_v1_cli_ops.py)
+    ("config.export", lambda project: {"include_secrets": False}, Never.CONFIGURATION_EXPORT),
+    ("config_export", lambda project: {}, Never.CONFIGURATION_EXPORT),
+    # a requestable change carrying a never-for-clients field, in the real nested shape: refused whole
+    ("profiles.update", lambda project: {"profile_id": "agent-sonnet", "fields": {"custom_prompt": "c",
+                                                                                  "model_id": "m"}},
+     Never.MODEL_ROUTING),
+    ("agent_settings.update_role", lambda project: {"role": "worker", "values": {"harness_prompt": "h",
+                                                                                 "env": {"A": "b"}}},
+     Never.ENVIRONMENT),
+    ("schedule_admin.update", lambda project: {"schedule_id": "sched-1", "fields": {"requirement": "r",
+                                                                                    "command": "true"}},
+     Never.COMMAND),
+    ("project_admin.update", lambda project: {"project_id": project["id"], "fields": {
+        "background": "b", "wait_commands": [{"name": "w", "command": "true"}]}}, Never.COMMAND),
 ]
 
 
-@pytest.mark.parametrize(("operation", "body"), REFUSED_SAMPLES, ids=[row[0] for row in REFUSED_SAMPLES])
-def test_a_clients_other_writes_are_refused_and_the_operators_are_not(tmp_path, monkeypatch, operation, body):
+@pytest.mark.parametrize(("operation", "body", "never"), REFUSED_SAMPLES,
+                         ids=[f"{row[0]}-{row[2].name if row[2] else 'operator'}" for row in REFUSED_SAMPLES])
+def test_a_clients_other_writes_are_refused_and_the_operators_are_not(tmp_path, monkeypatch, operation, body, never):
     async def run(pool):
         async with _api(tmp_path, pool) as (call, client_id):
             project = await _seed(pool, client_id, tmp_path)
             before = await _state(pool)
-            _refused(*await call(operation, body(project), client=True))
+            message = client_policy.never_message(never) if never else MESSAGE
+            assert never is None or never.value in message
+            _refused(*await call(operation, body(project), client=True), message)
             assert await _state(pool) == before
             rows = await pool.fetch("SELECT tool, status, error_code, client_id, arguments FROM manager_actions")
             assert [(r["tool"], r["status"], r["error_code"], r["client_id"]) for r in rows] == [
                 (operation, "error", "forbidden", client_id)]  # the trail keeps the refusal, by argument name only
             assert set(json.loads(rows[0]["arguments"]).values()) <= {None}
             status, answer = await call(operation, body(project))
-            assert not (status == 403 and answer.get("error", {}).get("message") == MESSAGE), answer
+            assert not (status == 403 and answer.get("error", {}).get("message") == message), answer
 
     run_db(run, monkeypatch, timeout=60)
 
@@ -208,7 +240,7 @@ def test_a_clients_configuration_upload_is_refused_before_its_body_is_read(tmp_p
             headers = {"Content-Type": "application/json", "X-Looper-Session": "policy"}
             status, _, answer = await _send(server, "POST /api/v1/config/import_upload",
                                             {**_bearer(token), **headers}, document)
-            _refused(status, answer)
+            _refused(status, answer, client_policy.never_message(Never.CONFIGURATION_IMPORT))
             assert received == []
             status, _, answer = await _send(server, "POST /api/v1/config/import_upload",
                                             {**_bearer(TOKEN), **headers}, document)
