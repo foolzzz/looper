@@ -402,7 +402,8 @@ async def _template_roles(template: TaskTemplate, project: Mapping[str, Any], fa
         raise OpError(ErrorCode.CONFLICT, str(exc)) from None
 
 
-async def _create(call: Call, *, origin_session: str | None = None) -> dict[str, Any]:
+async def _create(call: Call, *, origin_session: str | None = None, origin_chat: str | None = None,
+                  origin_sender: str | None = None) -> dict[str, Any]:
     arguments, turn = call.arguments, call.turn
     if call.confirmation.get(START_WITH_PROJECT) is True and call.confirmation.get(START_BOUND) != _bound(arguments):
         raise OpError(ErrorCode.INVALID, "the call differs from what the user confirmed: nothing was created; ask "
@@ -433,6 +434,8 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
     }
     if origin_session is not None:
         row["origin_session"] = origin_session
+        if origin_chat is not None:  # a scoped session's grant: the chat and sender task visibility reads
+            row["origin_chat"], row["origin_sender"] = origin_chat, origin_sender
     if envelope is not None and turn.chat and (turn.channel == "telegram" or is_lark(turn.channel)):
         route = {"chat_id": turn.chat}
         context = envelope.payload.get("channel_context") or {}

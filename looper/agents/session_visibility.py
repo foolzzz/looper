@@ -15,7 +15,8 @@ from .session_routing import SessionKey, SessionKind, full_capability, operator_
 from .ops.session_tools import (ChatTaskSummary, ChatTaskDetail, ChatWriteOutcome, ChatControlOutcome,
                                 ChatInstructOutcome)
 
-from .chat_scopes import LEGACY, LaunchMode, ScopeAudience, ScopeUnavailable, SessionScope
+from .chat_scopes import (LEGACY, LaunchMode, ScopeAudience, ScopeUnavailable, SessionScope, Tasks,
+                          looper_tools, tasks_item)
 
 
 class Input(str, Enum):
@@ -56,6 +57,8 @@ class SessionAllowlist:
     version: int
     inputs: frozenset[Input]
     tools: frozenset[str]
+    # The task grant a scoped session's calls are checked against (None: the session carries no grant).
+    grants: Tasks | None = None
 
 
 NON_MAIN_ALLOWLIST = SessionAllowlist(
@@ -88,7 +91,11 @@ def inputs_for(scope: SessionScope) -> InputAllowlist | SessionAllowlist:
     if scope.resolved.scope_id == LEGACY:
         return LEGACY_SHARED_INPUTS
     if scope.mode is LaunchMode.PLATFORM_TOOLS:
-        return SCOPED_CHAT_ALLOWLIST
+        tools = looper_tools(scope.effective) or frozenset()
+        if not tools:
+            return SCOPED_CHAT_ALLOWLIST
+        # Version 3 puts the granted tools in the fingerprint: a change of grant opens a new session.
+        return SessionAllowlist(3, SCOPED_CHAT_ALLOWLIST.inputs, tools, tasks_item(scope.effective))
     raise ScopeUnavailable(scope.resolved.scope_id, f"no input allowlist for launch mode {scope.mode.value}")
 
 
@@ -218,6 +225,23 @@ PUBLIC_PROMPT_TOOLS = (
     "Other senders cannot write yet; cancellation and starting over require the operator's own chat.\n"
     "Never ask this chat to confirm a refused action or claim it ran. You have no shell or file tools."
 )
+
+
+def grants_prompt(grants: Tasks) -> str:
+    """The role prompt of a scoped session that holds task grants, worded from the granted actions."""
+    actions = {action.value for action in grants.actions}
+    writes = [verb for verb, action in (("create tasks in existing projects", "create"),
+                                        ("send instructions to a task", "instruct"),
+                                        ("start", "start"), ("stop", "stop"), ("restart", "restart"))
+              if action in actions]
+    scope = {"chat": "tasks created in this chat", "own": "tasks the speaker created",
+             "project": "tasks of the Manager's projects"}[grants.visibility.value]
+    lines = ["You are Looper's chat assistant for this conversation. Use only this chat and its chat task tools.",
+             f"You can read {scope}; private requirements, configuration and progress are unavailable."]
+    lines.append(("Speakers here may " + ", ".join(writes) + ".") if writes else "Nobody here can change tasks.")
+    lines.append("Anything not listed, including cancelling or starting over, needs the operator's own chat.")
+    lines.append("Never claim an action ran unless its answer was ok. You have no shell or file tools.")
+    return "\n".join(lines)
 
 
 def for_session(key: SessionKey, *, manager_id: str) -> SessionAllowlist | None:

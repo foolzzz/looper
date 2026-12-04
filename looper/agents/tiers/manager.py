@@ -2954,7 +2954,8 @@ class ManagerAgent:
         if policy is not None:
             contract = (state_view.STABLE_CONTEXT_CONTRACT
                         if self._stable_context and SessionInput.STABLE_BLOCK in policy.inputs else "")
-            role = (session_visibility.PUBLIC_PROMPT_TOOLS if policy.tools else session_visibility.PUBLIC_PROMPT)
+            role = (session_visibility.grants_prompt(policy.grants) if policy.grants is not None
+                    else session_visibility.PUBLIC_PROMPT_TOOLS if policy.tools else session_visibility.PUBLIC_PROMPT)
             role = role if SessionInput.PUBLIC_PROMPT in policy.inputs else ""
             contract_name = "CHAT_SESSION_ALLOWLIST"
             if SessionInput.ROLE_PROMPT in policy.inputs:
