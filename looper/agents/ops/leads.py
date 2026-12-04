@@ -23,7 +23,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .. import leads_model
+from .. import leads_model, message_parts
 from ..leads_model import LeadKind
 from . import Audience, Call, ErrorCode, OpError, RestrictedTool, Risk
 
@@ -94,13 +94,10 @@ class _Answer(dict):  # type: ignore[type-arg]
 
 
 async def leads_on() -> bool:
-    """Whether leads are on for what Looper offers a model (the tool, the contract): ``leads.enabled``, and off when
-    the switch cannot be read (no database)."""
-    try:
-        return await leads_model.leads_enabled()
-    except Exception:
-        logger.debug("could not read leads.enabled; leads count as off", exc_info=True)
-        return False
+    """Whether the leads tool and contract are offered to a model now: the typed leads gate
+    (``message_parts.leads_state``) is present, so off when the switch is off, no message source or no lead exists,
+    or the state cannot be read (no database)."""
+    return (await message_parts.leads_state()).present
 
 
 async def manager_answer(arguments: Mapping[str, Any], *, now: datetime | None = None
