@@ -5,9 +5,11 @@ import json
 import io
 import asyncio
 import ensurepip
+import hashlib
 import multiprocessing
 import os
 import plistlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -165,7 +167,7 @@ def deployment(tmp_path, monkeypatch, system_responses):
     monkeypatch.setattr(components, "loaded_manifest", lambda: current)
     monkeypatch.setattr(service, "_install_target", install)
 
-    def prepare_dependencies(host, source):
+    def prepare_dependencies(host, source, environment=None):
         assert state.running, "the target's dependencies are prepared while the old version serves"
         assert "drain" not in events
         scenario.prepared.append(source)
@@ -2209,3 +2211,418 @@ def test_online_backup_waits_for_preflight_admission(deployment, monkeypatch, bl
     assert observed == ([] if blocked else [["preflight"]])
     if blocked:
         assert set(deployment.events) == {"preflight"} and deployment.state.running
+
+
+_LOCKED = {"anyio": "4.9.0", "httpx": "0.28.1", "typing-extensions": "4.15.0"}
+_PYPROJECT = '[project]\nname = "looper"\nversion = "{version}"\ndependencies = ["httpx"]\n' \
+             '[project.scripts]\nlooper = "looper.cli:main"\n[tool.setuptools.packages.find]\ninclude = ["looper*"]\n'
+_SETUP = "from setuptools import setup\nsetup()\n"
+# The tracked tree apart from pyproject.toml: the build files, the package and files the build does not install.
+_TREE = {"setup.py": _SETUP, "looper/__init__.py": "", "looper/agents/service.py": "service",
+         "looper/skill/looper-skill/SKILL.md": "skill", "docs/guide.md": "guide", "tests/test_service.py": "test"}
+_RUNNING_HEAD, _TARGET = "2" * 40, "1" * 40
+_INDEX = '{ registry = "https://pypi.org/simple" }'
+
+
+def _lock(looper="1.0.0", versions=None, sources=None, hashes=None, root_extra=""):
+    """A uv lock in its real shape: one registry entry per dependency, then the editable looper root."""
+    versions = {**_LOCKED, **(versions or {})}
+    text = 'version = 1\nrevision = 3\nrequires-python = ">=3.11"\n'
+    for name, version in sorted(versions.items()):
+        digest = (hashes or {}).get(name, name[0] * 64)
+        text += (f'\n[[package]]\nname = "{name}"\nversion = "{version}"\nsource = {(sources or {}).get(name, _INDEX)}\n'
+                 f'wheels = [{{ url = "https://files.example/{name}-{version}.whl", hash = "sha256:{digest}" }}]\n')
+    dependencies = ", ".join(f'{{ name = "{name}" }}' for name in sorted(versions))
+    return text + (f'\n[[package]]\nname = "looper"\nversion = "{looper}"\nsource = {{ editable = "." }}\n'
+                   f"dependencies = [{dependencies}]\n{root_extra}")
+
+
+def _locked_packages(text):
+    import tomllib
+    return {(entry["name"], entry["version"]) for entry in tomllib.loads(text)["package"]
+            if "registry" in entry.get("source", {})}
+
+
+def _site(environment):
+    return Path(environment) / "lib/python3.11/site-packages"
+
+
+def _populate(environment, packages):
+    site = _site(environment)
+    site.mkdir(parents=True, exist_ok=True)
+    for name, version in packages.items():
+        (site / f"{name.replace('-', '_')}-{version}.dist-info").mkdir(exist_ok=True)
+
+
+def _installed(environment):
+    found = set()
+    for record in _site(environment).glob("*.dist-info"):
+        name, _, version = record.name[:-len(".dist-info")].rpartition("-")
+        found.add((name.replace("_", "-"), version))
+    return found
+
+
+@pytest.fixture
+def skip_sync(dependency_upgrade, tmp_path):
+    """A dependency-identical upgrade whose live environment already holds the target's lock. The stand-in uv
+    answers ``--check`` as uv does: in sync when every locked (name, version) is installed, whatever its hash."""
+    deployment = dependency_upgrade.deployment
+    live = tmp_path / ".venv"
+    case = SimpleNamespace(deployment=deployment, live=live, running_lock=_lock("1.0.0"), target_lock=_lock("1.0.1"),
+        running_pyproject=_PYPROJECT.format(version="1.0.0"), target_pyproject=_PYPROJECT.format(version="1.0.1"),
+        # The target also edits and adds files inside existing directories: not an input of the editable install.
+        running_tree=dict(_TREE), target_tree={**_TREE, "looper/agents/service.py": "target service",
+                                                "looper/agents/upgrade_helpers.py": "new module", "docs/guide.md": "new"},
+        head=_RUNNING_HEAD, origin={"url": tmp_path.as_uri(), "dir_info": {"editable": True}},
+        looper_record=True, syncs=[], check_exit=None, refresh_fails=False, refresh_interrupts=False,
+        install_at_merge=False, during_drain=None, before_refresh=None, fail_first_start=False, git=[],
+        commands=dependency_upgrade.commands)
+    base = deployment.host.run
+
+    def tree(revision):
+        """The tracked files at a revision: the running HEAD (also after it moved) or the target."""
+        target = revision == _TARGET
+        return {**(case.target_tree if target else case.running_tree),
+                "pyproject.toml": case.target_pyproject if target else case.running_pyproject}
+
+    def ls_tree(argv):
+        files = tree(argv[-1])
+        if "-d" in argv:  # every directory, recursively
+            return "\n".join(sorted({"/".join(path.split("/")[:depth]) for path in files
+                                      for depth in range(1, path.count("/") + 1)}))
+        top = {path.split("/")[0]: "/" in path for path in files}
+        return "\n".join(f"040000 tree {'d' * 40}\t{name}" if directory else
+                         f"100644 blob {hashlib.sha1(files[name].encode()).hexdigest()}\t{name}"
+                         for name, directory in sorted(top.items()))
+
+    def execute(argv, **kwargs):
+        if argv[:2] == ["git", "-C"]:
+            case.git.append(list(argv[3:]))
+        if argv[:2] == ["uv", "sync"]:
+            env, project = kwargs["env"], Path(argv[argv.index("--project") + 1])
+            stage = ("check" if "--check" in argv else "prepare" if project != deployment.host.cwd else
+                     "after_start" if "start" in deployment.events else "after_stop")
+            case.syncs.append(SimpleNamespace(stage=stage, argv=list(argv), env=dict(env), project=project,
+                                              events=list(deployment.events)))
+            if stage == "prepare":
+                (project / "uv.lock").write_text(case.target_lock)  # the target's resolution
+            if stage == "check":
+                if case.check_exit is not None:
+                    return subprocess.CompletedProcess(argv, case.check_exit, "", "error: unexpected argument")
+                lacking = _locked_packages((project / "uv.lock").read_text()) - _installed(env["UV_PROJECT_ENVIRONMENT"])
+                if lacking:
+                    return subprocess.CompletedProcess(argv, 1, "", "Would install 1 package\n + {}=={}\n"
+                        "error: The environment is outdated".format(*sorted(lacking)[0]))
+                return subprocess.CompletedProcess(argv, 0, "", "Would make no changes")
+            if stage == "after_start" and case.refresh_fails:
+                return subprocess.CompletedProcess(argv, 1, "", "refresh failed")
+            if stage == "after_start" and case.refresh_interrupts:
+                raise SystemExit(128 + signal.SIGTERM)  # what the deployment's signal handler raises
+        if "merge" in argv:
+            deployment.scenario.current = deployment.scenario.target  # the checkout now holds the target's code
+            if case.install_at_merge:
+                _populate(live, {"late-arrival": "1.0"})
+        if argv[3:] == ["rev-parse", "--verify", "HEAD"]:
+            return subprocess.CompletedProcess(argv, 0, case.head, "")
+        if argv[:4] == ["git", "-C", str(deployment.host.cwd), "show"]:
+            revision, _, path = argv[-1].partition(":")
+            return subprocess.CompletedProcess(argv, 0, tree(revision)[path], "")
+        if "ls-tree" in argv:
+            return subprocess.CompletedProcess(argv, 0, ls_tree(argv), "")
+        return base(argv, **kwargs)
+
+    operation, components_of, status_of = (deployment.host.system_operation, deployment.host.get_components,
+                                           deployment.host.get_status)
+
+    def system_operation(port, token, name, args, **kwargs):
+        if name == "drain" and case.during_drain is not None:
+            case.during_drain()
+        return operation(port, token, name, args, **kwargs)
+
+    def get_components(*args, **kwargs):
+        if "start" in deployment.events and case.before_refresh is not None:
+            hook, case.before_refresh = case.before_refresh, None
+            hook()  # after the start, while the target is verified, before the refresh
+        return components_of(*args, **kwargs)
+
+    def get_status(*args, **kwargs):
+        if case.fail_first_start and deployment.events.count("start") == 1 and deployment.events.count("stop") == 1:
+            deployment.state.running, deployment.state.pid = False, None  # the target exits before answering
+            return None
+        return status_of(*args, **kwargs)
+
+    deployment.host.system_operation, deployment.host.get_components = system_operation, get_components
+    deployment.host.get_status = get_status
+
+    def upgrade():
+        lock = deployment.host.cwd / "uv.lock"
+        if case.running_lock is None:
+            lock.unlink(missing_ok=True)
+        else:
+            lock.write_text(case.running_lock)
+        if case.looper_record:
+            record = _site(live) / "looper-1.0.0.dist-info"
+            record.mkdir(parents=True, exist_ok=True)
+            if case.origin is not None:
+                (record / "direct_url.json").write_text(json.dumps(case.origin))
+        return cli.main(["service", "upgrade"])
+
+    deployment.host.run = execute
+    _populate(live, dict(_LOCKED, pytest="9.0.0"))
+    case.upgrade = upgrade
+    return case
+
+
+def _stages(case):
+    return [sync.stage for sync in case.syncs]
+
+
+def test_identical_dependencies_skip_the_sync_inside_the_outage(skip_sync, capsys):
+    deployment = skip_sync.deployment
+    assert skip_sync.upgrade() == 0
+    # The editable inputs are compared at the HEAD read before the drain and at the target.
+    assert ["ls-tree", _RUNNING_HEAD] in skip_sync.git and ["ls-tree", _TARGET] in skip_sync.git
+    # Decided before the drain; the target is merged inside the outage; the refresh runs once the service listens.
+    assert _stages(skip_sync) == ["prepare", "check", "after_start"]
+    prepare, check, refresh = skip_sync.syncs
+    assert "drain" not in check.events and "stop" not in check.events
+    assert check.project == prepare.project and check.argv[:len(prepare.argv)] == prepare.argv
+    assert {"--no-install-project", "--frozen", "--check", "--dry-run"} <= set(check.argv)
+    assert check.env["UV_OFFLINE"] == "1" and check.env["UV_PROJECT_ENVIRONMENT"] == str(skip_sync.live)
+    assert "merge" in [argv[3] for argv in skip_sync.commands if len(argv) > 3 and argv[:2] == ["git", "-C"]]
+    assert deployment.events.index("stop") < deployment.events.index("start")
+    assert refresh.env["UV_OFFLINE"] == "1" and refresh.env["UV_PROJECT_ENVIRONMENT"] == str(skip_sync.live)
+    data = report(deployment)
+    assert data["dependency_sync"].startswith("skipped") and data["editable_refresh"] == "ok"
+    assert "alerts" not in data
+    assert "dependency sync skipped" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("change", [
+    "dependency_version", "same_version_new_hash", "same_version_new_source", "root_extras", "path_dependency",
+    "no_running_lock", "unparsable_target_lock", "environment_lacks_package", "environment_older_version",
+    "check_cannot_run", "looper_not_editable", "looper_other_checkout", "looper_origin_missing",
+    "pyproject_scripts", "new_directory", "pyproject_unparsable", "unreadable_live", "installed_after_check",
+    "lock_rewritten_during_drain", "lock_removed_during_drain", "head_moved_during_drain", "installed_during_drain",
+    "setup_py", "setup_cfg_added", "new_top_level_package", "new_top_level_directory",
+    "new_directory_in_another_package", "no_discovery_config"])
+def test_any_difference_keeps_the_full_sync_after_the_stop(skip_sync, tmp_path, capsys, change):
+    site = _site(skip_sync.live)
+    lock = skip_sync.deployment.host.cwd / "uv.lock"
+    if change == "dependency_version":
+        skip_sync.target_lock = _lock("1.0.1", versions={"anyio": "4.10.0"})
+    elif change == "same_version_new_hash":  # a rebuilt artifact: uv's own check would call it in sync
+        skip_sync.target_lock = _lock("1.0.1", hashes={"httpx": "0" * 64})
+    elif change == "same_version_new_source":
+        skip_sync.target_lock = _lock("1.0.1", sources={"httpx": '{ registry = "https://mirror.example/simple" }'})
+    elif change == "root_extras":
+        skip_sync.target_lock = _lock("1.0.1", root_extra='\n[package.optional-dependencies]\nhttp2 = [{ name = "anyio" }]\n')
+    elif change == "path_dependency":  # identical in both locks, but a lock does not pin a path's content
+        skip_sync.running_lock = _lock("1.0.0", sources={"anyio": '{ path = "vendor/anyio" }'})
+        skip_sync.target_lock = _lock("1.0.1", sources={"anyio": '{ path = "vendor/anyio" }'})
+    elif change == "no_running_lock":
+        skip_sync.running_lock = None
+    elif change == "unparsable_target_lock":
+        skip_sync.target_lock = "version = 1\n[[package\n"
+    elif change == "environment_lacks_package":
+        (site / "anyio-4.9.0.dist-info").rmdir()
+    elif change == "environment_older_version":
+        (site / "httpx-0.28.1.dist-info").rmdir()
+        _populate(skip_sync.live, {"httpx": "0.27.0"})
+    elif change == "check_cannot_run":
+        skip_sync.check_exit = 2
+    elif change == "looper_not_editable":
+        skip_sync.origin = {"url": tmp_path.as_uri(), "dir_info": {}}
+    elif change == "looper_other_checkout":
+        skip_sync.origin = {"url": (tmp_path / "elsewhere").as_uri(), "dir_info": {"editable": True}}
+    elif change == "looper_origin_missing":
+        skip_sync.origin = None
+    elif change == "pyproject_scripts":
+        skip_sync.target_pyproject += 'loopercli = "looper.loopercli:main"\n'
+    elif change == "new_directory":
+        skip_sync.target_tree["looper/agents/new_resources/data.json"] = "{}"
+    elif change == "lock_rewritten_during_drain":  # e.g. re-locked in the checkout while the service drains
+        skip_sync.during_drain = lambda: lock.write_text(_lock("1.0.0", versions={"anyio": "4.10.0"}))
+    elif change == "lock_removed_during_drain":
+        skip_sync.during_drain = lambda: lock.unlink()
+    elif change == "head_moved_during_drain":
+        skip_sync.during_drain = lambda: setattr(skip_sync, "head", "3" * 40)
+    elif change == "installed_during_drain":
+        skip_sync.during_drain = lambda: _populate(skip_sync.live, {"late-arrival": "1.0"})
+    elif change == "setup_py":  # a custom build step is a build input
+        skip_sync.target_tree["setup.py"] = _SETUP.replace("setup()", "setup(cmdclass={})")
+    elif change == "setup_cfg_added":
+        skip_sync.target_tree["setup.cfg"] = "[metadata]\nname = looper\n"
+    elif change == "new_top_level_package":  # discovered by include = ["looper*"]
+        skip_sync.target_tree["looper_extra/__init__.py"] = ""
+    elif change == "new_top_level_directory":  # setup.py may discover packages the pyproject does not name
+        skip_sync.target_tree["vendor/lib/__init__.py"] = ""
+    elif change == "new_directory_in_another_package":  # a second discovered package, not named "looper"
+        skip_sync.running_tree["looper_extra/__init__.py"] = skip_sync.target_tree["looper_extra/__init__.py"] = ""
+        skip_sync.target_tree["looper_extra/data/table.json"] = "{}"
+    elif change == "no_discovery_config":  # automatic discovery: not derived, so not trusted
+        skip_sync.running_pyproject = skip_sync.running_pyproject.split("[tool.setuptools")[0]
+        skip_sync.target_pyproject = skip_sync.target_pyproject.split("[tool.setuptools")[0]
+    elif change == "pyproject_unparsable":
+        skip_sync.target_pyproject = "[project\n"
+    elif change == "unreadable_live":
+        shutil.rmtree(tmp_path / ".venv/lib")
+        skip_sync.looper_record = False
+    elif change == "installed_after_check":
+        skip_sync.install_at_merge = True
+    assert skip_sync.upgrade() == 0
+    assert _stages(skip_sync)[0] == "prepare" and _stages(skip_sync)[-1] == "after_stop"
+    assert skip_sync.syncs[-1].env["UV_OFFLINE"] == "1"
+    data = report(skip_sync.deployment)
+    assert data["dependency_sync"].startswith("full") and "editable_refresh" not in data
+    assert "dependency sync skipped" not in capsys.readouterr().err
+    if change.endswith("_during_drain"):  # decided on the pre-drain verdict, rejected after the stop
+        assert _stages(skip_sync) == ["prepare", "check", "after_stop"]
+        assert data["dependency_sync"].endswith("changed after the check before the drain")
+
+
+def test_a_failed_editable_refresh_after_the_start_warns_and_keeps_the_upgrade(skip_sync, capsys):
+    skip_sync.refresh_fails = True
+    assert skip_sync.upgrade() == 0
+    assert _stages(skip_sync) == ["prepare", "check", "after_start"]  # looper still imports: no second sync
+    data = report(skip_sync.deployment)
+    assert data["status"] == "ok" and data["editable_refresh"].startswith("failed")
+    assert [alert["level"] for alert in data["alerts"]] == ["P3"]
+    captured = capsys.readouterr()
+    assert "refresh failed" in captured.err and "warning    P3:" in captured.out
+
+
+@pytest.mark.parametrize("repaired", [True, False])
+def test_a_refresh_that_breaks_the_import_is_synced_again_and_alerts(skip_sync, monkeypatch, capsys, repaired):
+    from looper.agents import service as module
+
+    deployment = skip_sync.deployment
+    elsewhere = deployment.host.cwd / "site-packages-copy"
+    # Imports resolve to the checkout before the refresh, and after the second sync only when it repaired them.
+    monkeypatch.setattr(module, "_unit_package_root", lambda host, mgr: host.package_root.resolve() if (
+        _stages(skip_sync).count("after_start") == 0 or (repaired and _stages(skip_sync).count("after_start") == 2))
+        else elsewhere)
+    assert skip_sync.upgrade() == 0
+    assert _stages(skip_sync) == ["prepare", "check", "after_start", "after_start"]
+    data = report(deployment)
+    assert data["status"] == "ok" and "stopped importing" in data["editable_refresh"]
+    assert [alert["level"] for alert in data["alerts"]] == (["P2"] if repaired else ["P1"])
+    captured = capsys.readouterr()
+    assert ("UV_PROJECT_ENVIRONMENT=" in captured.out) is not repaired  # the P1 alert names the repair command
+
+
+def test_a_target_that_fails_to_start_after_the_skip_is_synced_before_the_retry(skip_sync):
+    deployment = skip_sync.deployment
+    skip_sync.fail_first_start = True
+    assert skip_sync.upgrade() == 1
+    # The outage left the sync out; the recovery runs it on the stopped unit, then starts once more.
+    assert _stages(skip_sync) == ["prepare", "check", "after_start"]
+    retry = skip_sync.syncs[-1]
+    assert retry.events.count("start") == 1 and retry.events.count("stop") == 2  # between the second stop and start
+    assert retry.env["UV_OFFLINE"] == "1" and retry.project == deployment.host.cwd
+    assert deployment.events.count("start") == 2 and deployment.state.running
+    data = report(deployment)
+    assert data["status"] == "failed" and data["dependency_sync"].startswith("skipped")
+    assert data["dependency_sync_before_retry"] == "ok" and "editable_refresh" not in data
+
+
+@pytest.mark.parametrize("changed", ["lock", "packages"])
+def test_the_refresh_leaves_a_changed_lock_or_environment_alone(skip_sync, capsys, changed):
+    lock = skip_sync.deployment.host.cwd / "uv.lock"
+    skip_sync.before_refresh = (
+        (lambda: lock.write_text(_lock("1.0.0", versions={"anyio": "4.10.0"}))) if changed == "lock"
+        else (lambda: _populate(skip_sync.live, {"late-arrival": "1.0"})))
+    assert skip_sync.upgrade() == 0
+    assert _stages(skip_sync) == ["prepare", "check"]  # no sync while the target serves
+    data = report(skip_sync.deployment)
+    assert data["status"] == "ok" and data["editable_refresh"].startswith("not run")
+    assert ("uv.lock" if changed == "lock" else "installed packages") in data["editable_refresh"]
+    assert [alert["level"] for alert in data["alerts"]] == ["P2"]
+    assert "UV_PROJECT_ENVIRONMENT=" in capsys.readouterr().out  # the alert names the repair command
+
+
+@pytest.mark.parametrize("intact", [True, False])
+def test_an_interrupted_refresh_still_checks_the_import_and_alerts(skip_sync, monkeypatch, intact):
+    from looper.agents import service as module
+
+    deployment = skip_sync.deployment
+    skip_sync.refresh_interrupts = True
+    monkeypatch.setattr(module, "_unit_package_root", lambda host, mgr: host.package_root.resolve() if (
+        intact or "after_start" not in _stages(skip_sync)) else host.cwd / "site-packages-copy")
+    with pytest.raises(SystemExit):
+        skip_sync.upgrade()
+    assert _stages(skip_sync) == ["prepare", "check", "after_start"]
+    data = report(deployment)
+    assert data["editable_refresh"] == "interrupted"
+    assert [alert["level"] for alert in data["alerts"]] == (["P3"] if intact else ["P1"])
+    assert intact or "UV_PROJECT_ENVIRONMENT=" in data["alerts"][0]["message"]
+
+
+def test_the_failure_report_says_which_sync_path_ran(dependency_upgrade):
+    dependency_upgrade.fail.post = True
+    assert cli.main(["service", "upgrade"]) == 1
+    data = report(dependency_upgrade.deployment)
+    assert data["status"] == "failed" and data["dependency_sync"].startswith("full: ")
+
+
+def test_this_repositorys_build_config_is_one_the_decision_derives():
+    """Otherwise the exact match never holds and every upgrade keeps the full sync."""
+    from looper.agents import service as module
+
+    root = Path(module.__file__).resolve().parents[2]
+    pyproject = module._pyproject_fingerprint((root / "pyproject.toml").read_text())
+    directories = ["looper", "looper/agents", "looper_extra", "tests", "web/src", "docs/looper"]
+    assert module._discovered_directories(pyproject, directories) == {"looper", "looper/agents", "looper_extra"}
+
+
+def test_a_version_only_change_is_neither_a_pyproject_nor_a_lock_change():
+    from looper.agents import service as module
+
+    assert module._pyproject_fingerprint(_PYPROJECT.format(version="1.0.0")) == \
+        module._pyproject_fingerprint(_PYPROJECT.format(version="9.9.9"))
+    assert module._pyproject_fingerprint(_PYPROJECT.format(version="1.0.0")) != \
+        module._pyproject_fingerprint(_PYPROJECT.format(version="1.0.0").replace("httpx", "httpx>=1"))
+    assert module._lock_resolution(_lock("1.0.0")) == module._lock_resolution(_lock("9.9.9")) is not None
+    assert module._lock_resolution(_lock("1.0.0")) != module._lock_resolution(_lock("1.0.0", hashes={"anyio": "0" * 64}))
+    assert module._lock_resolution(_lock("1.0.0").replace('source = { editable = "." }', 'source = { virtual = "." }')) \
+        is None
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not on PATH")
+def test_the_check_command_is_uvs_offline_in_sync_verdict_and_changes_nothing(tmp_path):
+    """The real uv: exit 1 while a locked dependency is missing, 0 once it is installed; offline; nothing installed."""
+    from looper.agents import service as module
+
+    environment, project = tmp_path / "venv", tmp_path / "project"
+    env = {**{name: value for name, value in shell_environment().items() if name != "VIRTUAL_ENV"}, "UV_OFFLINE": "1"}
+    # Like the service's environment, created by uv (uv would replace an environment it does not recognize).
+    subprocess.run(["uv", "venv", "-q", "--no-project", "--python", sys.executable, str(environment)], env=env,
+                   check=True, timeout=60)
+    project.mkdir()
+    (project / "pyproject.toml").write_text('[project]\nname = "looper"\nversion = "1.0.1"\nrequires-python = ">=3.11"\n'
+        'dependencies = ["contract-probe==1.0"]\n[project.optional-dependencies]\ntest = []\n')
+    (project / "uv.lock").write_text(
+        'version = 1\nrevision = 3\nrequires-python = ">=3.11"\n\n[[package]]\nname = "contract-probe"\n'
+        f'version = "1.0"\nsource = {_INDEX}\nwheels = [{{ url = "https://files.example/contract_probe-1.0-py3-none-any.whl", '
+        f'hash = "sha256:{"a" * 64}", size = 1 }}]\n\n[[package]]\nname = "looper"\nversion = "1.0.1"\n'
+        'source = { editable = "." }\ndependencies = [{ name = "contract-probe" }]\n\n[package.metadata]\n'
+        'requires-dist = [{ name = "contract-probe", specifier = "==1.0" }]\nprovides-extras = ["test"]\n')
+    python = environment / "bin/python"
+    host = SimpleNamespace(executable=str(python if python.exists() else environment / "Scripts/python.exe"))
+    env["UV_PROJECT_ENVIRONMENT"] = str(environment)
+    site = next(environment.glob("lib/python*/site-packages"))
+    before = sorted(path.name for path in site.iterdir())
+
+    def check():
+        return subprocess.run(module._sync_check_command(host, project), env=env, capture_output=True, text=True,
+                              timeout=60)
+
+    missing = check()
+    assert missing.returncode == 1 and "+ contract-probe==1.0" in missing.stderr, missing.stderr
+    assert "replace" not in missing.stderr, missing.stderr  # out of sync because of the package, not the interpreter
+    assert sorted(path.name for path in site.iterdir()) == before
+    record = site / "contract_probe-1.0.dist-info"
+    record.mkdir()
+    (record / "METADATA").write_text("Metadata-Version: 2.1\nName: contract-probe\nVersion: 1.0\n")
+    present = check()
+    assert present.returncode == 0, present.stderr
