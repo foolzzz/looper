@@ -43,6 +43,12 @@ import worker_database  # noqa: E402
 _TEST_SHARD = pytest.StashKey[tuple[int, int]]()
 _SHARD_DURATIONS = pytest.StashKey[dict[str, float]]()
 _SHARD_TEST_DURATIONS = pytest.StashKey[dict[str, dict[str, float]]]()
+# Opt-in whole-file sharding strategy selected by LOOPER_TEST_SHARD_BY. An empty
+# string keeps the default weighted assignment that may split heavy files.
+_SHARD_BY = pytest.StashKey[str]()
+SHARD_BY_COUNT = "count"
+SHARD_BY_DURATIONS = "durations"
+_SHARD_BY_CHOICES = (SHARD_BY_COUNT, SHARD_BY_DURATIONS)
 _STAGED_DASHBOARD_DIR = REPO_ROOT / "looper" / "web" / "dashboard"
 
 
@@ -174,9 +180,16 @@ def pytest_configure(config: pytest.Config) -> None:
         if match is None or int(match[1]) > int(match[2]):
             raise pytest.UsageError("LOOPER_TEST_SHARD must be N/TOTAL with 1 <= N <= TOTAL")
         config.stash[_TEST_SHARD] = (int(match[1]), int(match[2]))
-        config.stash[_SHARD_DURATIONS] = _load_shard_durations(REPO_ROOT / "tests/shard_durations.json")
-        config.stash[_SHARD_TEST_DURATIONS] = _load_shard_test_durations(
-            REPO_ROOT / "tests/shard_test_durations.json")
+        strategy = os.environ.get("LOOPER_TEST_SHARD_BY", "").strip()
+        if strategy and strategy not in _SHARD_BY_CHOICES:
+            raise pytest.UsageError(
+                "LOOPER_TEST_SHARD_BY must be one of " + ", ".join(_SHARD_BY_CHOICES))
+        config.stash[_SHARD_BY] = strategy
+        # Count balancing needs no timing table, so it still works without one.
+        if strategy != SHARD_BY_COUNT:
+            config.stash[_SHARD_DURATIONS] = _load_shard_durations(REPO_ROOT / "tests/shard_durations.json")
+            config.stash[_SHARD_TEST_DURATIONS] = _load_shard_test_durations(
+                REPO_ROOT / "tests/shard_test_durations.json")
     # Before any test module is imported (several read the URL at import): an xdist worker gets a database of its own.
     worker_database.start(getattr(config, "workerinput", {}).get("workerid"))
 
@@ -392,6 +405,22 @@ def _assign_test_shards(counts: dict[str, int], durations: dict[str, float], tot
     return {path: shard for (path, _index), shard in assigned.items()}
 
 
+def _assign_test_shards_by_count(counts: dict[str, int], total: int) -> dict[str, int]:
+    """Whole-file assignment that balances collected-test counts without a timing table.
+
+    Largest files are placed first onto the currently least-loaded shard. Equal
+    counts break ties by path and then the lower shard index, so every worker
+    selects the same files. Each file always lands in exactly one shard.
+    """
+    loads = [0] * total
+    assigned: dict[str, int] = {}
+    for path in sorted(counts, key=lambda name: (-counts[name], name)):
+        group = min(range(total), key=loads.__getitem__)
+        assigned[path] = group + 1
+        loads[group] += counts[path]
+    return assigned
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     if _TEST_SHARD not in config.stash:
@@ -399,6 +428,18 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     shard, total = config.stash[_TEST_SHARD]
     paths = [item.path.relative_to(config.rootpath).as_posix() for item in items]
     counts = Counter(paths)
+    strategy = config.stash[_SHARD_BY]
+    if strategy in _SHARD_BY_CHOICES:
+        # Whole-file strategies never split a file: every collected test in it shares one shard.
+        if strategy == SHARD_BY_DURATIONS:
+            file_shards = _assign_test_shards(counts, config.stash[_SHARD_DURATIONS], total)
+        else:
+            file_shards = _assign_test_shards_by_count(counts, total)
+        selected = [item for item, path in zip(items, paths) if file_shards[path] == shard]
+        deselected = [item for item, path in zip(items, paths) if file_shards[path] != shard]
+        items[:] = selected
+        config.hook.pytest_deselected(items=deselected)
+        return
     durations = config.stash[_SHARD_DURATIONS]
     test_durations = config.stash[_SHARD_TEST_DURATIONS]
     nodes: dict[str, list[str]] = {}
@@ -780,6 +821,16 @@ def _root_log_level() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _run_output_gate_open() -> Iterator[None]:
+    """A test that degrades a lease pauses the process-wide run-output gate; no later test in this worker may
+    start with it closed (its run readers would wait for ever)."""
+    yield
+    output_gate = sys.modules.get("looper.agents.output_gate")
+    if output_gate is not None:
+        output_gate.reset()
+
+
+@pytest.fixture(autouse=True)
 def _gate_command_state(monkeypatch: pytest.MonkeyPatch) -> None:
     """Gate lists belong to one server lifetime, not to earlier tests in this worker."""
     # An unimported module has no state to reset; do not load the agent stack for CLI-only tests.
@@ -815,6 +866,18 @@ def _own_task_end_listeners(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _own_profile_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whether the operator profile keeps group turns out of main (its switch, and the flag that main's session holds
+    it) is process-wide state that a turn or a settings update sets; no test inherits it from an earlier one."""
+    session_routing = sys.modules.get("looper.agents.session_routing")
+    if session_routing is None:
+        return
+
+    monkeypatch.setattr(session_routing, "_profile_isolation", False)
+    monkeypatch.setattr(session_routing, "_main_holds_profile", False)
+
+
+@pytest.fixture(autouse=True)
 def _no_live_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     """The runs going on now and their token windows belong to one test, not to earlier recorders in this worker."""
     live_runs = sys.modules.get("looper.agents.live_runs")
@@ -844,6 +907,24 @@ def _own_resident_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     own_resident_pool(monkeypatch)
 
 
+def own_task_manager_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop a task Manager pool an earlier test left in this process (the autouse fixture below, and the test that
+    checks it)."""
+    task_manager = sys.modules.get("looper.agents.tiers.task_manager")
+    if task_manager is None:
+        return
+
+    monkeypatch.setattr(task_manager, "_pool", None)
+
+
+@pytest.fixture(autouse=True)
+def _own_task_manager_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The task Manager pool is one per process. A test that builds one and does not shut it down leaves it for the
+    next test on that worker; deleting a task then forgets a manager session through a database pool that test never
+    opened. Each test starts without that leftover."""
+    own_task_manager_pool(monkeypatch)
+
+
 @pytest.fixture(autouse=True)
 def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every test starts with the chat's settings at their defaults (``chat_settings``: stopping a reply, completion
@@ -853,7 +934,10 @@ def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(session_routing, "_scenario_routing", {})
 
     monkeypatch.setattr(chat_settings, "_stop_enabled", chat_settings.DEFAULT_STOP_ENABLED)
-    monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.DEFAULT_COMPLETION_TURNS)
+    # Pinned to the earlier behaviour (off): the suite's notice paths assume it; the real default is pinned in
+    # tests/test_chat_settings_db.py and tests/test_completion_default_on_db.py.
+    monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.OFF)
+    monkeypatch.setattr(chat_settings, "_completion_turns_explicit", False)
     monkeypatch.setattr(chat_settings, "_metrics_enabled", chat_settings.DEFAULT_METRICS_ENABLED)
     monkeypatch.setattr(chat_settings, "_delivery_enabled", chat_settings.DEFAULT_DELIVERY_ENABLED)
     monkeypatch.setattr(chat_settings, "_morning_brief_enabled", chat_settings.DEFAULT_MORNING_BRIEF_ENABLED)
@@ -890,6 +974,19 @@ def _no_operator_grok_login(tmp_path_factory: pytest.TempPathFactory) -> Any:
         os.environ.pop("GROK_HOME", None)
     else:
         os.environ["GROK_HOME"] = previous
+
+
+@pytest.fixture(autouse=True)
+def _no_operator_cursor_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Cursor Agent launch refuses while the operator's own ``~/.cursor/mcp.json`` configures a server
+    (``cursor_login.user_mcp_refusal``); no test reads the machine's file. A test of the refusal puts the real
+    file name back and sets HOME itself."""
+    from looper.agents.runtimes import cursor_agent
+
+    monkeypatch.setattr(cursor_agent.cursor_login, "USER_MCP_FILE", "/dev/null/mcp.json")
+    # Tests see the layout where a run keeps the operator's HOME, whatever system they run on; a test of the
+    # private HOME turns it on (``cursor_login.isolates_home``).
+    monkeypatch.setattr(cursor_agent.cursor_login, "isolates_home", lambda: False)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -1337,3 +1434,13 @@ def _temporary_vault_worktrees(monkeypatch, tmp_path):
     """Filesystem transaction defaults in tests must never create real home worktrees."""
     from looper.agents import vault_commit
     monkeypatch.setattr(vault_commit, "default_worktree_root", lambda: tmp_path.parent / f"{tmp_path.name}-vault-worktrees")
+
+
+@pytest.fixture(autouse=True)
+def _runner_join_bound_is_normal():
+    """A service stop shortens the tool-join bound process-wide; no test may inherit that."""
+    from looper.agents.runtimes.runner import turn
+
+    turn.reset_service_shutdown()
+    yield
+    turn.reset_service_shutdown()

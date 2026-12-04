@@ -31,7 +31,8 @@ from tests.test_operator_auth import TOKEN, _request
 PREFIX = "/api/v1/operator_chat/"
 # Hash of /operator_chat/* paths plus the component schemas those paths $ref, excluding ErrorCode, after stripping.
 # Recompute by hashing that same selection from main's document with nothing stripped; the two hashes must match.
-PRE_CARD_DOCUMENT = "424bc93c721eb5b547483ae0db286f0ed88910b265bf60ba87488fec88e12a61"
+# The error envelope schema is reached through these paths: its typed details (reason, reasons, affected_uses) changed the hash.
+PRE_CARD_DOCUMENT = "a1b046e7c33f30b7633901090956305103b3461721a40e39c914358e1fc3cf8e"
 BACKGROUND_REPLY = "这个命令要等「交给后台」上线后才能用"
 START_REPLY = "请用上方的「开始」按钮启动任务"
 LATER_CONTROL_REPLY = "此控制将在后续步骤提供"
@@ -527,6 +528,16 @@ def _stripped_document():
         result["properties"].pop(key)
     result["required"] = ["messages"]
     result["additionalProperties"] = True
+    # The per-message steer additions are optional and off by default; the frozen surface is the one without them.
+    request_schema = send["requestBody"]["content"]["application/json"]["schema"]
+    request_schema["properties"].pop("delivery")
+    send["description"] = send["description"].replace(
+        "delivery=steer asks to join the default Manager's running reply now (queue, the default, waits for its own "
+        "turn); it conflicts with mid_turn_input_off when mid-turn input is off and is invalid with attachments or "
+        "for any other target. ", "")
+    schemas["OperatorChatAgentPhase"]["properties"].pop("steer")
+    schemas["ChatTurn"]["properties"].pop("can_steer")
+    schemas["ChatTurn"]["required"].remove("can_steer")
     codes = document["components"]["schemas"]["ErrorCode"]["enum"]
     for code in ("invalid_cursor", "cursor_session_mismatch"):
         assert code in codes

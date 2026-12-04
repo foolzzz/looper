@@ -77,6 +77,10 @@ def _setup(name: str, manager: ManagerAgent, session: _Session, agent_db: Any,
             monkeypatch.setattr(session_routing, "_routing_enabled", True)
         case "tool_listing" | "outbound_review":  # a Manager without ops reads neither
             _with_ops(manager)
+        case "shell_sandbox":  # only with the default Manager's shell sandbox on
+            from looper.agents import chat_settings
+
+            monkeypatch.setattr(chat_settings, "_shell_sandbox_enabled", True)
         case "switch_session":
             manager._session_loaded = True
             manager._sessions["main"].session_id, manager._sessions["main"].session_runtime = "old-session", "omp"
@@ -94,9 +98,10 @@ def _setup(name: str, manager: ManagerAgent, session: _Session, agent_db: Any,
     return session
 
 
-# Reached only by a scoped group session that shows group activity; it has its own stop test in
-# test_group_activity_db.py (a stop while the activity is read) and an off-path check there.
-_SCOPED_ONLY_STEPS = ("group_activity",)
+# Steps the generic main-session rig cannot reach: group_activity belongs to a scoped group session and has its own
+# stop test in test_group_activity_db.py; restricted_profile is reached only by a non-main session whose runtime
+# lacks the platform-tools mode, covered by tests/test_restricted_session_refusal_db.py.
+_SCOPED_ONLY_STEPS = ("group_activity", "restricted_profile")
 
 
 @pytest.mark.parametrize("name", [name for name in PREPARATION_STEPS if name not in _SCOPED_ONLY_STEPS])
@@ -130,6 +135,7 @@ def test_a_stop_at_each_preparation_step(name: str, agent_db: Any, monkeypatch: 
             session.started = False
             manager._sessions["main"].session_id = None
             monkeypatch.setattr("looper.agents.tiers.turn_token.FAULTS", None)
+            monkeypatch.setattr("looper.agents.chat_settings._shell_sandbox_enabled", False)
             await asyncio.wait_for(manager._handle(_web("再来一个", 1)), 5)
             (answer,) = _replies(queue)
             assert answer["text"] == "好的" and answer["outcome"] == "answered"

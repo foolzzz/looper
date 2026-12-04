@@ -6,11 +6,13 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
 import secrets
 import signal
+import ssl
 import sys
 import threading
 import time
@@ -23,12 +25,14 @@ from looper import child_env
 from . import (LOG_FILE, OWNER_FILE, OwnerMode, PROXY_ENV, TLS_ENV, ROUTES_DIR, ROUTE_FORMAT, ROUTE_ID, STATE_FILE, LlmrecRoute, LlmrecSkip,
                RouteFile, RouteKind, SkipReason, boot_argv, code_sha256, process_alive)
 from .. import proc_tree
-from ..keeper import read_json, write_json
+from ..held_file import HeldFile, Unusable
+from ..keeper import read_json, read_json_off_loop, write_json
 
 logger = logging.getLogger(__name__)
 _control: ProxyControl | None = None
 _code_hash: str | None = None
 _code_hash_lock = threading.Lock()
+_STATE_MAX_BYTES = 1 << 20  # Larger than any proxy state; a bigger file takes the ordinary read.
 _SECRET_MARKERS = ("token", "secret", "key", "auth", "cookie")
 # Stable explanations for run metadata and the recording viewer.
 NOT_COVERED_DETAILS = {
@@ -71,6 +75,25 @@ async def _server_code_hash() -> str:
     return _code_hash if _code_hash is not None else await asyncio.to_thread(_load_code_hash)
 
 
+_verify_context: ssl.SSLContext | None = None
+_verify_lock = threading.Lock()
+
+
+def _load_verify_context() -> ssl.SSLContext:
+    global _verify_context
+    # Same store as AsyncClient(trust_env=False): certifi, not SSL_CERT_FILE.
+    with _verify_lock:
+        if _verify_context is None:
+            _verify_context = httpx.create_ssl_context(trust_env=False)
+        return _verify_context
+
+
+async def _health_verify_context() -> ssl.SSLContext:
+    if _verify_context is not None:
+        return _verify_context
+    return await asyncio.to_thread(_load_verify_context)
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -81,7 +104,7 @@ async def _bypass(launch, *, agent_id, task_id):
         from looper.db import activity
 
         try:
-            await activity.insert_activity(task_id=task_id, worker=agent_id, kind="error",
+            await activity.insert_activity(task_id=task_id, worker=agent_id, kind="error", category=activity.ActivityCategory.PROGRESS,
                 summary="Model requests of this run are not recorded: the recording proxy was unavailable.")
         except Exception:
             logger.debug("could not insert request recording bypass activity")
@@ -94,7 +117,7 @@ async def _gateway_unavailable(launch, *, agent_id, task_id):
         from looper.db import activity
 
         try:
-            await activity.insert_activity(task_id=task_id, worker=agent_id, kind="error",
+            await activity.insert_activity(task_id=task_id, worker=agent_id, kind="error", category=activity.ActivityCategory.PROGRESS,
                 summary="This run cannot start: the local gateway is unavailable.")
         except Exception:
             logger.debug("could not insert gateway failure activity")
@@ -104,8 +127,14 @@ async def _gateway_unavailable(launch, *, agent_id, task_id):
 
 
 class ProxyControl:
+    def release_state_file(self) -> None:
+        """Release the held state-file descriptor (throwaway instances call this when done)."""
+        self._state_file.close()
+
     def __init__(self, runtime_root, dsn, *, enabled, include_oauth=False):
         self.runtime_root = Path(runtime_root)
+        self._state_file = HeldFile(self.runtime_root / STATE_FILE, limit=_STATE_MAX_BYTES)
+        self._state_parsed: tuple[bytes, dict | None] | None = None
         self.dsn = dsn
         self.enabled = enabled
         self.include_oauth = include_oauth
@@ -140,14 +169,14 @@ class ProxyControl:
         async with self._start_lock:
             if self._closed:
                 return
-            owner = read_json(self.runtime_root / OWNER_FILE)
+            owner = await read_json_off_loop(self.runtime_root / OWNER_FILE)
             if owner and (not self._owner or owner.get("token") != self._owner["token"]):
                 return  # A replacement controller has already adopted the endpoint.
             if handover and self._owner:
                 write_json(self.runtime_root / OWNER_FILE, {**self._owner, "mode": OwnerMode.HANDOVER})
                 logger.info("request recording proxy left running for planned handover")
                 return
-            state = self._state()
+            state = await self._read_state()
             if state and self._owner:
                 await self._stop(state, grace_s=grace_s)
             # A startup failure may leave a child that has not published proxy.json.
@@ -170,14 +199,45 @@ class ProxyControl:
                 self._children.pop(pid, None)
             self._closed = True
 
+    def _state_json(self) -> dict | None:
+        """The proxy state file as ``read_json`` reads it. A held descriptor re-reads the whole file on every call
+        (a status poll must not pay for an open), and the parse is reused only for identical bytes."""
+        try:
+            data = self._state_file.read()
+        except Unusable:
+            return read_json(self.runtime_root / STATE_FILE)
+        if data is None:
+            return None
+        cached = self._state_parsed
+        if cached is not None and cached[0] == data:
+            return None if cached[1] is None else dict(cached[1])
+        try:
+            value = json.loads(data.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            value = None
+        value = value if isinstance(value, dict) else None
+        self._state_parsed = (data, value)
+        return None if value is None else dict(value)
+
     def _state(self) -> dict | None:
-        state = read_json(self.runtime_root / STATE_FILE)
+        state = self._state_json()
         if (not state or type(state.get("pid")) is not int or state["pid"] <= 0
                 or not isinstance(state.get("start_time"), str) or not state["start_time"]
                 or type(state.get("port")) is not int or not 0 < state["port"] < 65536
                 or not isinstance(state.get("instance"), str)):
             return None
         return state
+
+    async def _read_state(self) -> dict | None:
+        # Periodic ticks and status polls read this file; a slow disk must not stall the loop.
+        return await asyncio.to_thread(self._state)
+
+    def _unlink_state_if_same(self, state) -> bool:
+        current = self._state()
+        if current is None or all(current[key] == state[key] for key in ("instance", "pid", "start_time")):
+            (self.runtime_root / STATE_FILE).unlink(missing_ok=True)
+            return True
+        return False
 
     async def _running(self, state) -> bool:
         child = self._children.get(state["pid"]) if state else None
@@ -190,13 +250,14 @@ class ProxyControl:
         if cached:
             return self._health_cache if time.monotonic() - self._health_at < 15 else None
         result = None
-        state = self._state()
+        state = await self._read_state()
         if self._failed_health and (not state or any(
                 self._failed_health.get(key) != state[key] for key in ("instance", "pid"))):
             self._failed_health = None
         if await self._running(state):
             try:
-                async with httpx.AsyncClient(trust_env=False, timeout=2) as client:
+                verify = await _health_verify_context()
+                async with httpx.AsyncClient(trust_env=False, timeout=2, verify=verify) as client:
                     response = await client.get(f"http://127.0.0.1:{state['port']}/llmrec/health")
                     if response.status_code not in (200, 503):
                         response.raise_for_status()
@@ -222,7 +283,7 @@ class ProxyControl:
             RouteFile.read(path, allow_legacy=True) for path in (self.runtime_root / ROUTES_DIR).glob("*.json")))
 
     async def _owns_process(self, state) -> bool:
-        current = self._state()
+        current = await self._read_state()
         return bool(current and all(current[key] == state[key] for key in ("instance", "pid", "start_time"))
                     and await self._running(state))
 
@@ -257,10 +318,9 @@ class ProxyControl:
         child = self._children.pop(state["pid"], None)
         if child is not None:
             await asyncio.wait_for(child.wait(), 5)
-        current = self._state()
-        if not preserve_state and (current is None or all(
-                current[key] == state[key] for key in ("instance", "pid", "start_time"))):
-            (self.runtime_root / STATE_FILE).unlink(missing_ok=True)
+        # Read, compare and unlink in one thread call: an await between them would let a
+        # concurrent _start publish a new state file that this unlink then deletes.
+        if not preserve_state and await asyncio.to_thread(self._unlink_state_if_same, state):
             self._start_attempted = False
         self._health_cache, self._health_at = None, 0.0
         if not preserve_state:
@@ -275,16 +335,17 @@ class ProxyControl:
                 port = self.gateway_port
             if await self._health():
                 if not self._outdated:
-                    return port is None or self._state()["port"] == port
+                    current = await self._read_state()
+                    return port is None or bool(current and current["port"] == port)
                 # Kept agents still use this process, including idle resident routes.
                 # Defer replacement until every route has ended; never advertise it as ready.
                 if self._has_active_routes():
                     return False
-                state = self._state()
+                state = await self._read_state()
                 port = port if port is not None else state["port"]
                 await self._stop(state)
             self._start_attempted = True
-            previous = self._state()
+            previous = await self._read_state()
             port = port if port is not None else previous["port"] if previous else 0
             if previous and self._failed_health and all(
                     self._failed_health.get(key) == previous[key] for key in ("instance", "pid")):
@@ -314,7 +375,7 @@ class ProxyControl:
                 pass
             deadline = time.monotonic() + startup_timeout_s
             while time.monotonic() < deadline:
-                state = self._state()
+                state = await self._read_state()
                 if state and state["pid"] == process.pid and await self._health():
                     return not (self.gateway_enabled and self._outdated)
                 if process.returncode is not None:
@@ -338,7 +399,7 @@ class ProxyControl:
         GatewayConfig(self.runtime_root).write(enabled=self.gateway_enabled, record=self.enabled)
         needed = self.enabled or self.gateway_enabled
         kept = set(kept_record_ids)
-        state = self._state()
+        state = await self._read_state()
         health = await self._health()
         if health and self.gateway_enabled and self.gateway_port is not None and state["port"] != self.gateway_port:
             # An endpoint never silently moves to a different port. Active routes retain the old proxy.
@@ -346,7 +407,7 @@ class ProxyControl:
                 await self._stop(state)
                 await self._start(port=self.gateway_port)
                 health = await self._health()
-                state = self._state()
+                state = await self._read_state()
         if health:
             mismatch = (state.get("code_sha256") != current
                         or health.get("code_sha256") != current
@@ -359,7 +420,7 @@ class ProxyControl:
                     await self._start(port=(self.gateway_port or port) if self.gateway_enabled else port)
         elif needed:
             await self._start()
-        state = self._state()
+        state = await self._read_state()
         if self.gateway_enabled and self.gateway_port is None and state and await self._health():
             self.gateway_port = state["port"]
             await system_settings.put_settings({"gateway.port": str(self.gateway_port)})
@@ -371,7 +432,9 @@ class ProxyControl:
                         ended_at=route.ended_at or _now()).write(path)
 
     async def tick(self) -> None:
-        if self.gateway_enabled or (self.runtime_root / STATE_FILE).exists():
+        # The 5s check stats the state file even when recording is idle.
+        state_file = self.runtime_root / STATE_FILE
+        if self.gateway_enabled or await asyncio.to_thread(state_file.exists):
             health = await self._health()
             if not health or self._outdated:
                 await self._start()
@@ -395,7 +458,7 @@ class ProxyControl:
 
         if type(enabled) is not bool or port is not None and (type(port) is not int or not 0 < port < 65536):
             raise ValueError("gateway port must be an integer from 1 to 65535")
-        state = self._state()
+        state = await self._read_state()
         selected = port if port is not None else self.gateway_port
         if enabled and selected is None and state and await self._health():
             # Pin the existing endpoint even when kept routes defer its upgrade.
@@ -416,14 +479,14 @@ class ProxyControl:
                 ready = await self._start()
             except (OSError, ValueError):
                 ready = False
-            state = self._state()
+            state = await self._read_state()
             if ready and selected is None and state:
                 self.gateway_port = state["port"]
                 await system_settings.put_settings({"gateway.port": str(self.gateway_port)})
 
     async def status(self, *, cached: bool = False) -> dict:
         health = await self._health(cached=cached)
-        state = self._state()
+        state = await self._read_state()
         counters = health or self._failed_health or {}
         return {"enabled": self.enabled, "include_oauth": self.include_oauth, "proxy": {
             "state": "outdated" if health and self._outdated else "running" if health else
@@ -473,7 +536,7 @@ class ProxyControl:
                 return await _bypass(launch, agent_id=agent_id, task_id=task_id)
         if self._outdated:
             return replace(launch, llmrec=LlmrecSkip(SkipReason.PROXY_OUTDATED))
-        state = self._state()
+        state = await self._read_state()
         if state is None:
             return await _bypass(launch, agent_id=agent_id, task_id=task_id)
         env = replace(launch, llmrec=None).environment()
@@ -535,7 +598,7 @@ class ProxyControl:
         if (self._outdated or health.get("route_format") != ROUTE_FORMAT
                 or health.get("features", {}).get("translate", 0) < 1):
             return replace(launch, llmrec=LlmrecSkip(SkipReason.PROXY_OUTDATED))
-        state = self._state()
+        state = await self._read_state()
         if state is None:
             return await _gateway_unavailable(launch, agent_id=agent_id, task_id=task_id)
         provider = launch.profile.provider
@@ -611,11 +674,12 @@ class ProxyControl:
 
     async def cache_reported(self, route_id: str, record_id: int) -> bool | None:
         """Proxy evidence for this run; unavailable or evicted evidence stays unknown."""
-        state = self._state()
+        state = await self._read_state()
         if state is None:
             return None
         try:
-            async with httpx.AsyncClient(trust_env=False, timeout=2) as client:
+            verify = await _health_verify_context()
+            async with httpx.AsyncClient(trust_env=False, timeout=2, verify=verify) as client:
                 response = await client.get(
                     f"http://127.0.0.1:{state['port']}/llmrec/cache-usage/{route_id}/{record_id}")
                 response.raise_for_status()

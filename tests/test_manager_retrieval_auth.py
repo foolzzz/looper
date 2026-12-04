@@ -98,7 +98,7 @@ def test_memory_credential_has_no_other_authentication_path(tmp_path, variant):
             token = operator_auth.retrieval_token(TOKEN + "old" if variant == "rotated" else TOKEN)
             headers = _bearer(token)
             if variant == "cookie":
-                headers = {"Cookie": f"{operator_auth.cookie_name(server._port)}={token}"}
+                headers = {"Cookie": f"{operator_auth.session_cookie_name(server._port)}={token}"}
             if variant == "forwarded":
                 headers["X-Forwarded-For"] = "192.0.2.1"
             method = "GET" if variant == "wrong_method" else "POST"

@@ -8,9 +8,11 @@ from ..db import agent_setting_layers, project_documents as db_documents
 from .agent_settings import (
     SPAWN_ROLES, AgentType, Launch, index_layers, profile_problem, resolve, system_prompt_mode_choice,
 )
+from .engine_options import NONE as NO_ENGINE_OPTIONS
 from .knowledge import AgentKnowledge, SourceKind, StoredSet, _entry, clipped_index
 from .project_execution import ProjectExecution
 from .profile_registry import AgentProfile, ResolvedAgentProfile, RegistryError, RegistryNotFound
+from .runtimes import can_replace_for
 from .system_prompt import work_contract, REVIEW_CONTRACT, build_system_prompt, is_recommended
 
 
@@ -146,10 +148,12 @@ async def preview(profile_id: str, role: str, project_id: str | None = None) -> 
         "runtime": launch.runtime.type, "system_prompt_mode": launch.system_prompt_mode.value,
         # The role's setting (the mode above is what the launch uses: append where the runtime cannot replace).
         "role_system_prompt_mode": settings.system_prompt_mode.value,
-        "system_prompt_mode_source": (mode_source.value if launch.runtime.can_replace_system_prompt else "runtime"),
+        "system_prompt_mode_source": (mode_source.value if can_replace_for(launch.runtime, launch) else "runtime"),
         "role_system_prompt_mode_source": mode_source.value,
         "custom_prompt_set": bool(profile.custom_prompt.strip()),
         "looper_prompt_sha256": system_prompt.sha256, "prompt_layers": system_prompt.layers,
         "blocks": [asdict(block) for block in launch.runtime.prompt_blocks(launch, system_prompt.text, cwd=cwd)],
         "notes": notes,
+        # Read-only: the plugins this profile pins (names, versions, short fingerprints; never the configuration).
+        "engine_options": getattr(profile, "engine_options", NO_ENGINE_OPTIONS).view(),
     }

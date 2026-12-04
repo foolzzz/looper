@@ -103,6 +103,20 @@ def _until(check, label, timeout=30):
         time.sleep(.1)
 
 
+def _complete_lines(path):
+    """Lines already ended by a newline. An open writer can create the file before the line is flushed."""
+    if not path.exists():
+        return None
+    text = path.read_text()
+    if "\n" not in text:
+        return None
+    lines = text.splitlines()
+    if not text.endswith("\n"):
+        lines = lines[:-1]
+    lines = [line for line in lines if line]
+    return lines or None
+
+
 def _assert_isolated_serve(port: int, database_url: str, *, disposable_url: str | None = None) -> None:
     """Refuse the live dashboard and any database this test's fixture did not create.
 
@@ -295,8 +309,9 @@ def test_isolated_serve_network_pause_resume_and_expiry(tmp_path, variant):
                     assert len(matching) == 1 and matching[0]["title"]
                 assert counts == {path.name: path.read_text() for path in state.glob("*.count")}
             else:
-                _until(lambda: (state / "probes.jsonl").exists(), "failed real TCP probe")
-                assert "False" in (state / "probes.jsonl").read_text().splitlines()
+                probe_log = state / "probes.jsonl"
+                _until(lambda: _complete_lines(probe_log), "failed real TCP probe")
+                assert "False" in probe_log.read_text().splitlines()
                 # A failed real probe cannot dispatch another model run.
                 assert detail()["network_pause"]["state"] == "paused"
                 assert counts == {path.name: path.read_text() for path in state.glob("*.count")}

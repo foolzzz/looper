@@ -53,6 +53,7 @@ class Reason(str, Enum):
     HEAD_MOVED = "head_moved"
     HEAD_DETACHED = "head_detached"
     PRIVATE_TMPDIR_UNUSABLE = "private_tmpdir_unusable"
+    REF_SYMLINK = "ref_symlink"
 
 
 class Predicate(str, Enum):

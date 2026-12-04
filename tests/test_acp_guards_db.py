@@ -118,7 +118,7 @@ async def _seed(pool):
 def test_acp_is_refused_at_each_non_operator_choice(monkeypatch, entry):
     from looper.agents import agent_settings, profile_registry, task_roles, task_template_execution, workflows
     from looper.agents.ops import config, settings, planner
-    from looper.agents.ops import OpError
+    from looper.agents.ops import Call, OpError, Turn
 
     async def test(pool):
         await _seed(pool)
@@ -131,7 +131,7 @@ def test_acp_is_refused_at_each_non_operator_choice(monkeypatch, entry):
             else:
                 args = ({"action": "create", "name": "new", "runtime": "acp", "model": {"id": "model-acp"}}
                         if entry == "manager_create" else {"action": "update", "profile": "profile-acp", "name": "renamed"})
-                call = SimpleNamespace(arguments=args, scoped=False, manager_id=None)
+                call = Call(args, Turn(None, None), None)
                 with pytest.raises(OpError, match="ACP|acp"):
                     await config._profiles(call)
         elif entry == "planner_profile":
@@ -276,7 +276,7 @@ def test_launch_refusals_record_reason_and_never_spawn(monkeypatch, tmp_path, re
     current = replace(snapshot, enabled=False) if reason == "disabled" else replace(
         snapshot, model="different-model") if reason == "pairing" else snapshot
     monkeypatch.setattr(settings, "read", AsyncMock(return_value=current))
-    monkeypatch.setattr(worker.vault, "load", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(worker.vault, "load_any", AsyncMock(return_value=(None, None)))
     if reason == "unavailable":
         monkeypatch.setattr(acp_policy, "_preflight", lambda _: False)
     spawn = AsyncMock(side_effect=AssertionError("a refused agent must not spawn"))

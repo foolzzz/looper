@@ -11,6 +11,9 @@ it("restores security, audit and the classifier role through existing Settings r
   expect(settingsHref("security")).toBe("#settings/security");
   expect(settingsHref("security", "audit")).toBe("#settings/security/audit");
   expect(settingsHref("roles", "outbound_check")).toBe("#settings/roles/outbound_check");
+  expect(SETTINGS_PAGES.filter((p) => p.id === "models")).toHaveLength(1);
+  expect(isSettingsPage("models")).toBe(true);
+  expect(settingsHref("models")).toBe("#settings/models");
 });
 
 const scheduler = {

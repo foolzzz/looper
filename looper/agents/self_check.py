@@ -43,11 +43,11 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .. import child_env
 from ..ops_config import OpsConfig
-from . import db_backup
+from . import db_backup, git_confinement
 from .log_redaction import redact_diagnostic
 
 if TYPE_CHECKING:
-    from .runtimes import coco_login, cursor_login, grok_login
+    from .runtimes import agy_login, coco_login, cursor_login, grok_login
     from .runtimes.codex_login import LoginStatus
 
 logger = logging.getLogger(__name__)
@@ -72,6 +72,9 @@ DATABASE_FIX = (
 LARK_CLI_FIX = "install lark-cli and sign in, or turn the Lark channel off on the Settings page"
 CODEX_LOGIN_FIX = "run `codex login` and sign in with ChatGPT, or give the Agent Profiles an API key provider"
 CURSOR_LOGIN_FIX = "run `cursor-agent login` on this machine"
+AGY_LOGIN_FIX = "agy 登录失效，请在终端运行 agy 重新登录"  # the notice of ``agy_login.SIGNED_OUT_NOTICE``
+AGY_LOGIN_CHECK_FIX = "run `agy models` on this machine"
+CURSOR_MCP_FIX = "remove the servers from ~/.cursor/mcp.json, or give the Agent Profiles another runtime"
 GROK_LOGIN_FIX = "run `grok login` on this machine, or give the Agent Profiles another runtime"
 GIT_FIX = "install git 2.40 or later: https://git-scm.com/downloads"
 STEP_WORKTREES_FIX = ("put the project's default directory on a branch of a git checkout with nothing in progress, "
@@ -339,8 +342,10 @@ async def grok_login_check() -> Check:
     return await asyncio.to_thread(check_grok_login, profiles, problem, grok_login.cached_probe)
 
 
-def check_cursor_login(profiles: int | None, probe: Callable[[], cursor_login.LoginStatus | None]) -> Check:
-    """Check Cursor's existing login only when an Agent Profile uses it."""
+def check_cursor_login(profiles: int | None, probe: Callable[[], cursor_login.LoginStatus | None],
+                       refusal: str | None = None) -> Check:
+    """Check Cursor's existing login only when an Agent Profile uses it. ``refusal``: why Cursor Agent cannot start
+    on this system whatever the login (``cursor_login.user_mcp_refusal``)."""
     from .runtimes.cursor_login import LoginState
 
     if profiles is None:
@@ -348,6 +353,8 @@ def check_cursor_login(profiles: int | None, probe: Callable[[], cursor_login.Lo
                      "not checked: the Agent Profiles are stored in PostgreSQL, which is unreachable")
     if not profiles:
         return Check("cursor_login", "Cursor login", SKIP, "not checked: no Agent Profile uses the Cursor login")
+    if refusal is not None:
+        return Check("cursor_login", "Cursor login", FAIL, f"Cursor Agent unavailable: {refusal}", CURSOR_MCP_FIX)
     status = probe()
     if status is None:
         return Check("cursor_login", "Cursor login", PENDING, "checking")
@@ -369,7 +376,44 @@ async def cursor_login_check() -> Check:
     except Exception:
         logger.warning("cannot read whether an Agent Profile uses the Cursor login", exc_info=True)
         profiles = None
-    return check_cursor_login(profiles, cursor_login.cached_status)
+    return check_cursor_login(profiles, cursor_login.cached_status, cursor_login.user_mcp_refusal())
+
+
+def check_agy_login(profiles: int | None, status: agy_login.LoginStatus | None) -> Check:
+    """Check agy's existing login only when an Agent Profile uses it (``agy_login``: ``agy models``, no model call).
+    Signed out is a failure (Needs you, ``logins``); a timeout or an unreadable answer is a warning, never "signed
+    out"."""
+    from .runtimes.agy_login import LoginState
+
+    if profiles is None:
+        return Check("agy_login", "Agy login", SKIP,
+                     "not checked: the Agent Profiles are stored in PostgreSQL, which is unreachable")
+    if not profiles:
+        return Check("agy_login", "Agy login", SKIP, "not checked: no Agent Profile uses the agy login")
+    if status is None:
+        return Check("agy_login", "Agy login", PENDING, "checking")
+    if status.state is LoginState.LOGGED_IN:
+        return Check("agy_login", "Agy login", OK, status.detail)
+    if status.state in (LoginState.UNKNOWN, LoginState.TIMED_OUT):
+        return Check("agy_login", "Agy login", WARN, f"not checked: {status.detail}", AGY_LOGIN_CHECK_FIX)
+    return Check("agy_login", "Agy login", FAIL, status.detail, AGY_LOGIN_FIX)
+
+
+async def agy_login_check() -> Check:
+    """``check_agy_login`` with the server's pool and the default agy, read now."""
+    from ..db import profile_registry
+    from .runtimes import agy_login
+    from .runtimes.agy import DEFAULT_EXECUTABLE
+
+    try:
+        profiles = await profile_registry.login_profile_count("agy")
+    except Exception:
+        logger.warning("cannot read whether an Agent Profile uses the agy login", exc_info=True)
+        profiles = None
+    if not profiles:
+        return check_agy_login(profiles, None)
+    # The probe waits on a subprocess: off the loop, and shared by the cache with the launch check.
+    return check_agy_login(profiles, await asyncio.to_thread(agy_login.cached_probe, DEFAULT_EXECUTABLE))
 
 
 async def _ttadk_runtime_rows(*, pool: Any = None) -> list[dict[str, Any]]:
@@ -478,7 +522,11 @@ async def llmrec_check(*, runtime_root: Path | None = None, database_url: str = 
             if enabled and runtime_root is not None:
                 from .llmrec.control import ProxyControl
 
-                proxy = (await ProxyControl(runtime_root, "", enabled=True).status(cached=cached))["proxy"]
+                temporary = ProxyControl(runtime_root, "", enabled=True)
+                try:
+                    proxy = (await temporary.status(cached=cached))["proxy"]
+                finally:
+                    temporary.release_state_file()
         else:
             status = await control.status(cached=cached)
             enabled, proxy = status["enabled"], status["proxy"]
@@ -537,10 +585,15 @@ async def gateway_check(*, runtime_root: Path | None = None, database_url: str =
                    for row in rows):
             return Check("gateway", "Local gateway", SKIP, "no Agent Profile requires translation")
         control = controller()
+        temporary = None
         if control is None and runtime_root is not None:
-            control = ProxyControl(runtime_root, "", enabled=False)
-        status = proxy_status if proxy_status is not None else (
-            await control.status(cached=cached) if control is not None else {})
+            control = temporary = ProxyControl(runtime_root, "", enabled=False)
+        try:
+            status = proxy_status if proxy_status is not None else (
+                await control.status(cached=cached) if control is not None else {})
+        finally:
+            if temporary is not None:
+                temporary.release_state_file()
         proxy = status.get("proxy", {})
         if proxy.get("state") is None:
             return Check("gateway", "Local gateway", WARN, "gateway status unavailable")
@@ -570,6 +623,13 @@ async def gateway_check(*, runtime_root: Path | None = None, database_url: str =
 LOGIN_CHECKS = {"codex_login": codex_login_check, "grok_login": grok_login_check,
                 "cursor_login": cursor_login_check, "coco_login": coco_login_check, "ttadk": ttadk_check,
                 "llmrec": llmrec_check, "gateway": gateway_check}
+
+# Agy's login check exists only where the operator switched the runtime on (``LOOPER_AGY_RUNTIME``): with it off the
+# status endpoint, its refresh and the startup log are what they were.
+from .runtimes.agy import enabled as _agy_enabled  # noqa: E402
+
+if _agy_enabled():
+    LOGIN_CHECKS["agy_login"] = agy_login_check
 
 
 async def provider_limit_checks_for_database(database_url: str) -> list[Check]:
@@ -628,21 +688,41 @@ async def failure_handling_checks(*, pool=None) -> list[Check]:
 
 
 async def provider_limit_checks(*, pool=None) -> list[Check]:
-    """One advisory line per enabled account, only while signal collection is enabled. Never calls a model."""
+    """One advisory line per enabled account whose runtime can emit a quota signal.
+
+    Only while collection is enabled. Other account types are omitted. A signal
+    account with no run in the last seven days is ok and is not logged. Never calls a model.
+    """
     from datetime import datetime, timedelta, timezone
-    from ..db import provider_limits, system_settings
+    from ..db import provider_limits
     from ..db.connection import get_pool
+    from . import limit_signals
 
     pool = pool or get_pool()
-    setting = await system_settings.get_settings(["engine.limit_signals.enabled"], pool=pool)
-    if setting.get("engine.limit_signals.enabled") != "true":
+    if not await limit_signals.enabled(pool=pool):
         return []
     rows = await provider_limits.windows(pool=pool)
-    accounts = await pool.fetch("SELECT id,name FROM llm_providers WHERE enabled ORDER BY id")
+    accounts = await pool.fetch(
+        "SELECT id, name, vendor_type FROM llm_providers WHERE enabled ORDER BY id")
     now = datetime.now(timezone.utc)
+    # Seek idx_llm_records_provider_day: the provider expression is the index's first column.
+    signal = [account for account in accounts if account["vendor_type"] in limit_signals.SIGNAL_VENDORS]
+    missing = [account["id"] for account in signal
+               if not any(row["provider_id"] == account["id"] for row in rows)]
+    ran: set[str] = set()
+    if missing:
+        found = await pool.fetch(
+            "SELECT DISTINCT metadata->'profile'->'provider'->>'id' AS provider_id FROM llm_records "
+            "WHERE created_at >= $1 AND metadata->'profile'->'provider'->>'id' = ANY($2::text[])",
+            now - timedelta(days=7), missing)
+        ran = {row["provider_id"] for row in found if row["provider_id"]}
     result = []
-    for account in accounts:
+    for account in signal:
         windows = [row for row in rows if row["provider_id"] == account["id"]]
+        if not windows and account["id"] not in ran:
+            result.append(Check("provider_limits:" + account["id"], account["name"] + " quota",
+                                OK, "No runs yet; quota is read from the first run"))
+            continue
         detail, warning = [], not windows
         for row in windows:
             value = row["utilization"]
@@ -809,7 +889,9 @@ class _DatabaseFacts:
     worktree_projects: list[dict[str, Any]] | None = None
 
 
-async def _database_facts(dsn: str) -> _DatabaseFacts:
+async def _database_facts(dsn: str, command: OpsConfig | None = None) -> _DatabaseFacts:
+    """``command``: the ops settings of a command that goes on to run git in the projects, so what confines that git is
+    read with them (``git_confinement.load_for_command``). None inside ``looper serve``, which reads its own."""
     import asyncpg
 
     from ..db.connection import RegistrySchemaVersionError, schema_change_pending
@@ -850,6 +932,8 @@ async def _database_facts(dsn: str) -> _DatabaseFacts:
         except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
             # Empty databases and baselines awaiting the launcher upgrade have no TTADK rows.
             ttadk_runtimes = []
+        if command is not None:
+            await git_confinement.load_for_command(command, conn)
         try:
             worktrees: list[dict[str, Any]] | None = await worktree_projects(pool=conn)
         except asyncpg.UndefinedTableError:
@@ -873,11 +957,12 @@ async def _database_facts(dsn: str) -> _DatabaseFacts:
         await conn.close()
 
 
-async def run_checks(ops: OpsConfig, *, claude_bin: str = "claude") -> list[Check]:
+async def run_checks(ops: OpsConfig, *, claude_bin: str = "claude", command: bool = False) -> list[Check]:
     """Every check with the ops settings ``ops``, reading only what it can: the channel settings and the schema state
-    need the database."""
+    need the database. ``command``: the checks run for ``looper doctor``, not inside ``looper serve``."""
     database = await check_database(ops.database_url)
-    facts = await _database_facts(ops.database_url) if database.status == OK else _DatabaseFacts()
+    facts = (await _database_facts(ops.database_url, ops if command else None) if database.status == OK
+             else _DatabaseFacts())
     if facts.schema_error:
         database = Check("database", "PostgreSQL", FAIL, facts.schema_error)
     from .runtimes import coco_login, cursor_login, grok_login
@@ -887,7 +972,8 @@ async def run_checks(ops: OpsConfig, *, claude_bin: str = "claude") -> list[Chec
     codex = await asyncio.to_thread(check_codex_login, facts.codex_login_profiles, facts.codex_login_problem,
                                     probe_login)
     grok = check_grok_login(facts.grok_login_profiles, facts.grok_login_problem, grok_login.probe_login)
-    cursor = await asyncio.to_thread(check_cursor_login, facts.cursor_login_profiles, cursor_login.probe_login)
+    cursor = await asyncio.to_thread(check_cursor_login, facts.cursor_login_profiles, cursor_login.probe_login,
+                                    cursor_login.user_mcp_refusal())
     coco = await asyncio.to_thread(check_coco_login, facts.coco_login_profiles, facts.coco_login_problem,
                                    coco_login.probe_login)
     pg_dump, _ = await asyncio.to_thread(check_pg_dump, facts.server_version_num, facts.schema_change_pending, ops)
@@ -929,6 +1015,6 @@ def doctor(ops: OpsConfig, claude_bin: str = "claude") -> int:
     when one failed."""
     from .service import doctor_check
 
-    checks = [*asyncio.run(run_checks(ops, claude_bin=claude_bin)), doctor_check()]
+    checks = [*asyncio.run(run_checks(ops, claude_bin=claude_bin, command=True)), doctor_check()]
     print(format_checks(checks))
     return 1 if any(check.status == FAIL for check in checks) else 0

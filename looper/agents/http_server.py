@@ -17,6 +17,7 @@ import mimetypes
 import os
 import re
 import secrets
+import threading
 import time
 import uuid
 import urllib.parse
@@ -165,6 +166,29 @@ DASHBOARD_HEADERS = {
 
 V1_HEADERS = {"Cache-Control": "no-store"}
 
+# The dashboard build ships a small, fixed set of files; cap their cached bytes so a rebuilt
+# static directory cannot grow the cache without bound. LRU order is the dict's insertion order.
+# The per-file cap bounds the worst case at _STATIC_CACHE_MAX_ENTRIES * _STATIC_CACHE_MAX_FILE_BYTES;
+# a larger asset is still served, just read from disk on every request.
+_STATIC_CACHE_MAX_ENTRIES = 128
+_STATIC_CACHE_MAX_FILE_BYTES = 512 * 1024
+
+
+def _stat_or_read_static(
+        file_path: Path, resolved: Path,
+        cached_keys: frozenset[tuple[Path, int, int]]) -> tuple[tuple[Path, int, int], bytes | None]:
+    """Worker-thread job for a dashboard request: stat the resolved file, read it only on a miss.
+
+    Both the stat and the blocking open() stay off the event loop. The key snapshot is taken on
+    the loop thread, so the worker never touches the cache itself; ``None`` bytes mark a hit.
+    """
+    stat = os.stat(resolved)
+    key = (resolved, stat.st_mtime_ns, stat.st_size)
+    if key in cached_keys:
+        return key, None
+    return key, file_path.read_bytes()
+
+
 # The Manager's tools (``ops.service``).
 AGENT_API = "/api/agent/v1/"
 _RE_AGENT_OP = re.compile(r"^/api/agent/v1/ops/([a-z_]{1,64})$")
@@ -285,17 +309,20 @@ class AgentHTTPServer:
         self._supervisor = supervisor
         self._broadcaster = broadcaster or Broadcaster()
         self._static_dir = static_dir or default_static_dir()
+        # Dashboard file bytes keyed by the resolved (path, st_mtime_ns, st_size). The stat and any
+        # blocking open() run in a worker thread; only files at or below the per-file cap are stored.
+        self._static_cache: dict[tuple[Path, int, int], bytes] = {}
         # Where the agents' files live: project knowledge is materialized under it.
         self._runtime_root = runtime_root
-        # The CLI token and the local browser's credential; remote browsers use password sessions.
+        # The CLI's credential. Browsers use sessions, from a password or a one-time sign-in link.
         self._operator_token = operator_token
         self._dashboard_url = dashboard_url
-        self._sessions = operator_auth.Sessions()
+        self._sessions = operator_auth.Sessions(runtime_root, token=operator_token)
+        self._sign_in_codes = operator_auth.SignInCodes()
         self._login_limiter = operator_auth.LoginLimiter()
         self._sign_in_lock = asyncio.Lock()
-        self._password_key: tuple[int, ...] | None = None
-        self._password: operator_auth.PasswordRecord | None = None
-        self._password_error: operator_auth.OperatorTokenError | None = None
+        self._password_cache = None if runtime_root is None else operator_auth.PasswordCache(runtime_root)
+        self._password_reported: str | None = None
         # The startup self-check (self_check.Check.to_dict), reported on /api/v1/system/status.
         self._self_checks = self_checks or []
         self._check_tasks: dict[str, asyncio.Task] = {}
@@ -336,6 +363,7 @@ class AgentHTTPServer:
         api_v1.find("GET", f"{api_v1.PREFIX}/openapi.json")
         if self._config_imports:
             self._config_imports.clear()  # what a previous server left pending
+        await asyncio.to_thread(self._sessions.prune)
         self._server = await asyncio.start_server(
             self._handle_connection, self._host, self._port
         )
@@ -570,7 +598,7 @@ class AgentHTTPServer:
                 writer.close()
                 return
 
-            if area is operator_auth.Access.OPERATOR and not self._is_operator(headers):
+            if area is operator_auth.Access.OPERATOR and not await self._is_operator(headers):
                 credential = operator_auth.presented(headers, port=self._port)
                 reason = operator_auth.WRONG if credential else operator_auth.REFUSAL
                 logger.warning("refused %s %s from %s: no operator credential%s", method, path, peer_host,
@@ -585,7 +613,7 @@ class AgentHTTPServer:
             if area is operator_auth.Access.CLIENT:
                 try:
                     credential = operator_auth.bearer(headers)
-                    token = (operator_auth.read_token(self._runtime_root)
+                    token = (await asyncio.to_thread(operator_auth.read_token, self._runtime_root)
                              if self._runtime_root and credential and credential.startswith("lmr_") else None)
                     if operator_auth.is_retrieval(headers, token=token, peer_host=peer_host):
                         # Scope is checked before body reads, uploads, streams or v1 dispatch. Never trust a
@@ -667,7 +695,7 @@ class AgentHTTPServer:
                 return
 
             if area is operator_auth.Access.SIGN_IN:
-                await self._handle_sign_in(method, path, headers, body, peer_host, writer)
+                await self._handle_sign_in(method, path, query, headers, body, peer_host, writer)
             elif area is operator_auth.Access.AGENT:
                 await self._handle_agent_api(method, path, headers, body, writer)
             elif area is operator_auth.Access.CLIENT:
@@ -684,10 +712,12 @@ class AgentHTTPServer:
                         await asyncio.gather(stream, disconnected, return_exceptions=True)
                 else:
                     await self._handle_v1(method, path, query, headers, body, writer, principal)
+            elif path == operator_auth.SIGN_IN_LINK_PATH:
+                await self._sign_in_link(method, headers, peer_host, writer)
             elif area is operator_auth.Access.OPERATOR:
                 await self._route_api(method, path, query, body, writer, headers)
             else:
-                await self._serve_static(path, writer, headers=headers, query=query, peer_host=peer_host)
+                await self._serve_static(path, writer, headers=headers, query=query)
 
         except (asyncio.TimeoutError, ConnectionError, asyncio.IncompleteReadError):
             pass
@@ -710,7 +740,7 @@ class AgentHTTPServer:
     async def _client_principal(self, headers: Mapping[str, str], peer_host: str | None) -> api_v1.Principal | None:
         """Who calls ``/api/v1``: the operator, an API client (a local, direct caller with an ``lpc_`` bearer token),
         or nobody. ``find`` raises when the database is down."""
-        if self._is_operator(headers):
+        if await self._is_operator(headers):
             return api_v1.OPERATOR
         token = operator_auth.bearer(headers)
         if (token is None or not token.startswith(db_api_clients.TOKEN_PREFIX)
@@ -890,7 +920,8 @@ class AgentHTTPServer:
         requires_consent = cost_consent or principal.kind == "client" or name in (
             "manager_chat_bindings.put", "chat_scope_overrides.put", "chat_scope_overrides.delete",
             "managers.update", "memory.settings_put", "memory_lessons.settings_put",
-            "tasks.hold_release", "engine_settings.update")
+            "tasks.hold_release", "engine_settings.update", "dsh_plugins.register", "dsh_plugins.unregister",
+            "dsh_plugins.switch_update")
         return await self._client_ops.call(principal, session, name, data,
                                           require_confirmation=requires_consent, **kwargs)
 
@@ -939,7 +970,7 @@ class AgentHTTPServer:
 
             # The operations whose confirmed run is bound to what their impact read (``call.confirmation``).
             bound = operation.operation_id in ("manager_chat_bindings.put", "managers.update", "installs.create",
-                                               "installs.update")
+                                               "installs.update", "dsh_plugins.register")
 
             async def run(call: Call) -> dict[str, Any]:
                 if bound:
@@ -1006,10 +1037,15 @@ class AgentHTTPServer:
                             raise OpError(ErrorCode.INVALID, "invalid credential request")
                         await asyncio.to_thread(operator_auth.set_password, self._runtime_root, user, data["password"])
                         result = {"user": user, "password_set": True}
-                    else:
+                    elif name == "auth.clear_password":
                         result = {"removed": await asyncio.to_thread(operator_auth.clear_password, self._runtime_root)}
-                    self._sessions = operator_auth.Sessions()
-                    self._password_key = None
+                    else:
+                        await asyncio.to_thread(self._sessions.clear)
+                        result = {"signed_out": True}
+                    # The password functions end the stored sessions; unused sign-in links end here.
+                    self._sign_in_codes = operator_auth.SignInCodes()
+                    if self._password_cache is not None:
+                        self._password_cache.drop()
                 return api_v1.OK, {"status": "ok", "result": result}
             if name == "system.check":
                 if self._ops_config is None:
@@ -1224,7 +1260,7 @@ class AgentHTTPServer:
                               writer: asyncio.StreamWriter, headers: Mapping[str, str]) -> None:
         """Bytes of one stored artifact. The path is rebuilt from the run row, never from the URL.
 
-        The operator gate accepts an operator bearer. Bytes need a browser session (`browser=True`),
+        The operator gate accepts an operator bearer. Bytes need a browser session,
         so a token and an API client never receive them.
         """
         from . import acceptance_artifacts
@@ -1234,7 +1270,7 @@ class AgentHTTPServer:
             writer.write(_json_response(HTTP_405, {"error": "method not allowed"}))
             await writer.drain()
             return
-        if not self._is_operator(headers, browser=True):
+        if not await self._has_session(headers):
             writer.write(_json_response(HTTP_403, {"error": "operator session required"}))
             await writer.drain()
             return
@@ -1456,7 +1492,7 @@ class AgentHTTPServer:
                 raise projects.RequestError(HTTP_409, str(exc)) from None
             await db_step_workspaces.save(workspace.row(), pool=conn)
         await db_activity.insert_activity(
-            task_id=task_id, kind="phase",
+            task_id=task_id, kind="phase", category=db_activity.ActivityCategory.PROGRESS,
             summary=f"Discarded a step worktree from the task page: branch {workspace.branch} and its directory "
                     "removed"[:500])
         return {"workspace": workspace.view()}
@@ -1609,7 +1645,7 @@ class AgentHTTPServer:
             },
             "channels": {"web": web_health},
             "checks": await self._checks_now(),
-            "can_sign_out": self._can_sign_out(headers),
+            "can_sign_out": await self._has_session(headers),
         }
         channels: Callable[[], list[dict[str, Any]]] = getattr(getattr(self, "_channels", None), "list_channels", list)
         status["channels"].update({channel["channel_id"]: channel for channel in channels() if "catchup" in channel})
@@ -1645,6 +1681,7 @@ class AgentHTTPServer:
         self, *, text: str, target: AgentAddress, session_id: str | None, message_id: str | None,
         language: str = "zh", goal_id: Any = None, attachments: Any = None,
         new_session_profile_id: str | None = None, client: Mapping[str, str] | None = None,
+        delivery: str | None = None,
     ) -> dict[str, Any]:
         """Send ``text`` to ``target``: the one way a chat message goes in, for the dashboard and for an API client
         (``client``: its ``id`` and ``name``). Stores it as the Planner's supplement and as the thread's user message
@@ -1675,6 +1712,7 @@ class AgentHTTPServer:
                 message_id=message_id or None,
                 supplement_id=supplement_id,
                 persist=not ephemeral,
+                **({"delivery": delivery} if delivery is not None else {}),
                 **({"new_session_profile_id": new_session_profile_id} if new_session_profile_id is not None else {}),
                 **({"client": client} if client is not None else {}),
             )
@@ -1955,53 +1993,63 @@ class AgentHTTPServer:
         await recheck_limits(self._worker_pool)
 
     def _password_record(self) -> operator_auth.PasswordRecord | None:
-        if self._runtime_root is None:
+        """Reads files: call it off the loop (``asyncio.to_thread``)."""
+        if self._password_cache is None:
             return None
         try:
-            info = os.stat(self._runtime_root / operator_auth.PASSWORD_FILE, follow_symlinks=False)
-            key = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode, info.st_uid)
-        except FileNotFoundError:
-            self._password_key, self._password, self._password_error = None, None, None
-            return None
-        except OSError as exc:
-            raise operator_auth.OperatorTokenError(f"cannot stat password file: {exc}") from None
-        if key != self._password_key:
-            self._password, self._password_error = None, None
-            try:
-                self._password = operator_auth.load_password(self._runtime_root)
-            except operator_auth.OperatorTokenError as exc:
-                self._password_error = exc
+            record = self._password_cache.get()
+            self._password_reported = None
+            return record
+        except operator_auth.OperatorTokenError as exc:
+            if str(exc) != self._password_reported:
                 logger.error("%s", exc)
-            self._password_key = key
-        if self._password_error:
-            raise self._password_error
-        return self._password
+                self._password_reported = str(exc)
+            raise
 
     def _session_cookie_name(self) -> str:
-        return f"looper_session_{self._port}"
+        return operator_auth.session_cookie_name(self._port)
 
-    def _is_operator(self, headers: Mapping[str, str], *, browser: bool = False) -> bool:
-        credentials = {key: value for key, value in headers.items() if key != "authorization"} if browser else headers
-        if operator_auth.is_operator(credentials, token=self._operator_token, port=self._port):
-            return True
-        return self._has_password_session(headers)
+    async def _is_operator(self, headers: Mapping[str, str]) -> bool:
+        return (operator_auth.is_operator(headers, token=self._operator_token)
+                or await self._has_session(headers))
 
-    def _has_password_session(self, headers: Mapping[str, str]) -> bool:
+    async def _has_session(self, headers: Mapping[str, str]) -> bool:
         session_id = operator_auth.cookie(headers, self._session_cookie_name())
         if session_id is None:
             return False
+        # The session store and the password record are files read on every check; one thread hop does both.
+        return await asyncio.to_thread(self._has_session_blocking, session_id)
+
+    def _has_session_blocking(self, session_id: str) -> bool:
+        if self._sessions.valid(session_id, operator_auth.LINK_SESSION):
+            return True
         try:
             record = self._password_record()
         except operator_auth.OperatorTokenError:
             return False
         return record is not None and self._sessions.valid(session_id, record.hash)
 
-    def _can_sign_out(self, headers: Mapping[str, str]) -> bool:
-        """True for a browser that signed in with the password and holds no token cookie: signing out ends it. A
-        token session (the local browser's auto-login) has nothing to sign out of: /login would sign it in again."""
-        browser = {key: value for key, value in headers.items() if key != "authorization"}
-        return (self._has_password_session(headers)
-                and not operator_auth.is_operator(browser, token=self._operator_token, port=self._port))
+    def _session_cookie(self, session_id: str) -> str:
+        return (f"{self._session_cookie_name()}={session_id}; Path=/; HttpOnly; SameSite=Strict; "
+                f"Max-Age={operator_auth.SESSION_TTL_SECONDS}")
+
+    def _expired_token_cookie(self, headers: Mapping[str, str]) -> tuple[str, ...]:
+        name = operator_auth.token_cookie_name(self._port)
+        return () if operator_auth.cookie(headers, name) is None else (operator_auth.expired_cookie(name),)
+
+    async def _sign_in_link(self, method: str, headers: Mapping[str, str], peer_host: str | None,
+                            writer: asyncio.StreamWriter) -> None:
+        """A one-time sign-in link, for the operator token's holder on this machine; a session can't make more."""
+        if method != "POST":
+            status, answer = HTTP_405, {"error": "use POST"}
+        elif not (operator_auth.is_operator(headers, token=self._operator_token)
+                  and operator_auth.direct_loopback(headers, peer_host=peer_host)):
+            status, answer = HTTP_403, {"error": "a sign-in link needs the operator token on the server's machine"}
+        else:
+            status, answer = HTTP_200, {"path": f"/login?code={self._sign_in_codes.create()}",
+                                        "expires_in": operator_auth.SIGN_IN_CODE_TTL_SECONDS}
+        writer.write(_json_response(status, answer, headers=V1_HEADERS))
+        await writer.drain()
 
     async def _sign_in_response(self, writer: asyncio.StreamWriter, status: str, body: str = "", *,
                                 headers: Mapping[str, str] | None = None, cookies: tuple[str, ...] = ()) -> None:
@@ -2015,10 +2063,10 @@ class AgentHTTPServer:
         await writer.drain()
 
     async def _login_page(self, writer: asyncio.StreamWriter, status: str = HTTP_200, error: str = "", *,
-                          headers: Mapping[str, str] | None = None) -> None:
+                          headers: Mapping[str, str] | None = None, cookies: tuple[str, ...] = ()) -> None:
         unusable = False
         try:
-            record = self._password_record()
+            record = await asyncio.to_thread(self._password_record)
         except operator_auth.OperatorTokenError:
             record = None
             unusable = True
@@ -2027,31 +2075,56 @@ class AgentHTTPServer:
                 "<input name=\"username\" value=\"admin\" autocomplete=\"username\" required></label>"
                 "<label>Password<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required>"
                 "</label><button type=\"submit\">Sign in</button></form>") if record else (
-                "<p>No password is set. On the server's machine run <code>looper auth set-password</code>, "
-                "or open the dashboard there.</p>" if not unusable else "")
-        page = ("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
+                "<p>No password is set. To sign in from another machine, run <code>looper auth set-password</code> "
+                "on the server's machine.</p>" if not unusable else "")
+        local = "<p>On the server's machine, run <code>looper dashboard</code> to open a signed-in dashboard.</p>"
+        await self._sign_in_response(writer, status, self._sign_in_html(
+            (f"<p class=\"error\">{html.escape(error)}</p>" if error else "") + form + local),
+            headers=headers, cookies=cookies)
+
+    @staticmethod
+    def _sign_in_html(content: str, *, head: str = "") -> str:
+        return ("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">" + head +
                 "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Looper</title>"
                 "<link rel=\"manifest\" href=\"/manifest.webmanifest\"><meta name=\"theme-color\" content=\"#0a0a0f\">"
                 "<style>:root{color-scheme:light dark;font:16px system-ui;background:#f4f5f7;color:#202124}"
                 "body{max-width:24rem;margin:12vh auto;padding:2rem}form,label{display:grid;gap:.6rem}"
                 "form{gap:1.2rem}input,button{font:inherit;padding:.7rem;border:1px solid #888;border-radius:.4rem}"
                 ".error{color:#b3261e}@media(prefers-color-scheme:dark){:root{background:#18191b;color:#eee}"
-                ".error{color:#ffb4ab}}</style><h1>Looper</h1>"
-                + (f"<p class=\"error\">{html.escape(error)}</p>" if error else "") + form + "</html>")
-        await self._sign_in_response(writer, status, page, headers=headers)
+                ".error{color:#ffb4ab}}</style><h1>Looper</h1>" + content + "</html>")
 
-    async def _handle_sign_in(self, method: str, path: str, headers: Mapping[str, str], body: bytes,
-                              peer_host: str | None, writer: asyncio.StreamWriter) -> None:
+    async def _session_not_saved(self, writer: asyncio.StreamWriter, exc: Exception) -> None:
+        logger.error("sign-in failed: %s", exc)
+        await self._login_page(writer, HTTP_503, "the server could not save the session; see the server log")
+
+    async def _handle_sign_in(self, method: str, path: str, query: Mapping[str, str], headers: Mapping[str, str],
+                              body: bytes, peer_host: str | None, writer: asyncio.StreamWriter) -> None:
         if method == "GET" and path == "/login":
-            cookies = ()
-            signed_in = self._is_operator(headers, browser=True)
-            if not signed_in and self._operator_token and operator_auth.signs_in(headers, peer_host=peer_host):
-                signed_in = True
-                cookies = (operator_auth.set_cookie(self._operator_token, port=self._port),)
-            if signed_in:
-                await self._sign_in_response(writer, HTTP_303, headers={"Location": "/"}, cookies=cookies)
+            code = query.get("code")
+            old = self._expired_token_cookie(headers)
+            signed_in = await self._has_session(headers)
+            if (code is not None and not signed_in and self._operator_token
+                    and operator_auth.direct_loopback(headers, peer_host=peer_host)
+                    and self._sign_in_codes.redeem(code)):
+                try:
+                    session_id = await asyncio.to_thread(self._sessions.create, operator_auth.LINK_SESSION)
+                except operator_auth.OperatorTokenError as exc:
+                    await self._session_not_saved(writer, exc)
+                    return
+                logger.info("sign-in from %s with a link succeeded", peer_host)
+                # A page of this server moves on, not a redirect: whoever opened the link (a file, another program),
+                # the next request then starts here and carries the SameSite=Strict cookie.
+                page = self._sign_in_html("<p>Signed in. <a href=\"/\">Open the dashboard</a></p>",
+                                          head="<meta http-equiv=\"refresh\" content=\"0;url=/\">")
+                await self._sign_in_response(writer, HTTP_200, page,
+                                             cookies=(self._session_cookie(session_id), *old))
+            elif signed_in:
+                await self._sign_in_response(writer, HTTP_303, headers={"Location": "/"}, cookies=old)
+            elif code is not None:
+                await self._login_page(writer, HTTP_401, "this sign-in link has expired or was already used, "
+                                       "or was not opened directly on the server's machine", cookies=old)
             else:
-                await self._login_page(writer)
+                await self._login_page(writer, cookies=old)
             return
         if method != "POST":
             await self._sign_in_response(writer, HTTP_405)
@@ -2059,13 +2132,28 @@ class AgentHTTPServer:
         origin = urllib.parse.urlsplit(headers.get("origin") or "")
         host = headers.get("host", "").lower()
         scheme = "https" if (self._dashboard_url or "").startswith("https://") else "http"
-        if not host or origin.scheme != scheme or origin.netloc.lower() != host:
+        schemes = {scheme}
+        # A sign-in link's session lives on this machine's http address, whatever the public one is.
+        if path == "/logout" and operator_auth.direct_loopback(headers, peer_host=peer_host):
+            schemes.add("http")
+        if not host or origin.scheme not in schemes or origin.netloc.lower() != host:
             await self._sign_in_response(writer, HTTP_403)
             return
         if path == "/logout":
-            self._sessions.end(operator_auth.cookie(headers, self._session_cookie_name()) or "")
-            cookies = tuple(f"{name}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict" for name in (
-                self._session_cookie_name(), operator_auth.cookie_name(self._port)))
+            try:
+                record = await asyncio.to_thread(self._password_record)
+            except operator_auth.OperatorTokenError:
+                record = None
+            try:
+                await asyncio.to_thread(self._sessions.end,
+                                        operator_auth.cookie(headers, self._session_cookie_name()) or "",
+                                        record.hash if record else None)
+            except operator_auth.OperatorTokenError as exc:
+                logger.error("sign-out failed: %s", exc)
+                await self._login_page(writer, HTTP_503, "could not sign out; see the server log")
+                return
+            cookies = tuple(operator_auth.expired_cookie(name) for name in (
+                self._session_cookie_name(), operator_auth.token_cookie_name(self._port)))
             await self._sign_in_response(writer, HTTP_303, headers={"Location": "/login"}, cookies=cookies)
             return
         # One attempt at a time, so parallel guesses can't all pass the limiter before a failure counts.
@@ -2085,7 +2173,7 @@ class AgentHTTPServer:
                 await self._sign_in_response(writer, HTTP_400)
                 return
             try:
-                record = self._password_record()
+                record = await asyncio.to_thread(self._password_record)
                 if record is None:
                     await self._login_page(writer, HTTP_401)
                     return
@@ -2102,19 +2190,23 @@ class AgentHTTPServer:
                 await self._login_page(writer, HTTP_401, "wrong user name or password")
                 return
             self._login_limiter.success(peer_host)
+            try:
+                session_id = await asyncio.to_thread(self._sessions.create, record.hash)
+            except operator_auth.OperatorTokenError as exc:
+                await self._session_not_saved(writer, exc)
+                return
             logger.info("sign-in from %s succeeded", peer_host)
-            session_id = self._sessions.create(record.user, record.hash)
-            cookie = (f"{self._session_cookie_name()}={session_id}; Path=/; HttpOnly; SameSite=Strict; "
-                      f"Max-Age={operator_auth.SESSION_TTL_SECONDS}")
+            cookie = self._session_cookie(session_id)
             if (self._dashboard_url or "").startswith("https://"):
                 cookie += "; Secure"
-            await self._sign_in_response(writer, HTTP_303, headers={"Location": "/"}, cookies=(cookie,))
+            await self._sign_in_response(writer, HTTP_303, headers={"Location": "/"},
+                                         cookies=(cookie, *self._expired_token_cookie(headers)))
 
     # --- Static file serving ---
 
     async def _serve_static(
         self, path: str, writer: asyncio.StreamWriter, *, headers: Mapping[str, str] | None = None,
-        query: Mapping[str, str] | None = None, peer_host: str | None = None,
+        query: Mapping[str, str] | None = None,
     ) -> None:
         page = path in ("/", "/index.html")
         file_path = self._static_dir / ("index.html" if path == "/" else path.lstrip("/"))
@@ -2143,10 +2235,8 @@ class AgentHTTPServer:
             await writer.drain()
             return
 
-        if page and not self._is_operator(headers or {}, browser=True) and not (
-            self._operator_token and operator_auth.signs_in(headers or {}, peer_host=peer_host)
-        ):
-            await self._login_page(writer)
+        if page and not await self._is_operator(headers or {}):
+            await self._login_page(writer, cookies=self._expired_token_cookie(headers or {}))
             return
 
         # Keep the manifest MIME type consistent across host MIME databases.
@@ -2155,10 +2245,7 @@ class AgentHTTPServer:
         if content_type is None:
             content_type = "application/octet-stream"
 
-        data = file_path.read_bytes()
-        cookie = ""
-        if page and self._operator_token and operator_auth.signs_in(headers or {}, peer_host=peer_host):
-            cookie = f"Set-Cookie: {operator_auth.set_cookie(self._operator_token, port=self._port)}\r\n"
+        data = await self._read_static_bytes(file_path, resolved)
         policy = "".join(f"{key}: {value}\r\n" for key, value in DASHBOARD_HEADERS.items())
         response_headers = (
             f"HTTP/1.1 {HTTP_200}\r\n"
@@ -2166,8 +2253,34 @@ class AgentHTTPServer:
             f"Content-Length: {len(data)}\r\n"
             f"Cache-Control: {'no-store' if page else 'public, max-age=3600'}\r\n"
             f"Connection: close\r\n"
-            f"{policy}{cookie}"
+            f"{policy}"
             f"\r\n"
         )
         writer.write(response_headers.encode("utf-8") + data)
         await writer.drain()
+
+    async def _read_static_bytes(self, file_path: Path, resolved: Path) -> bytes:
+        """Return dashboard bytes from the stat-keyed cache.
+
+        One worker-thread hop per request runs the ``os.stat`` (a cold filesystem call can stall
+        for hundreds of milliseconds on this host) and, only on a miss, the blocking open(). The
+        key uses the resolved path from the traversal/symlink checks, so equivalent request
+        spellings of one file share an entry. A changed mtime or size invalidates the entry, so a
+        rebuilt dashboard is picked up without a restart. Files larger than
+        ``_STATIC_CACHE_MAX_FILE_BYTES`` are served but never cached.
+        """
+        key, data = await asyncio.to_thread(
+            _stat_or_read_static, file_path, resolved, frozenset(self._static_cache))
+        if data is None:
+            cached = self._static_cache.pop(key, None)
+            if cached is not None:
+                self._static_cache[key] = cached  # refresh LRU position
+                return cached
+            # The entry was evicted between the key snapshot and this hop; re-read off the loop.
+            data = await asyncio.to_thread(file_path.read_bytes)
+        if len(data) <= _STATIC_CACHE_MAX_FILE_BYTES:
+            self._static_cache[key] = data
+            if len(self._static_cache) > _STATIC_CACHE_MAX_ENTRIES:
+                for stale_key in list(self._static_cache)[:-_STATIC_CACHE_MAX_ENTRIES]:
+                    del self._static_cache[stale_key]
+        return data

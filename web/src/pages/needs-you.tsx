@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Loader2 } from "lucide-react";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
-  attentionSettingsGet, fetchAttention, isAttentionOff, type AttentionItem, type AttentionKind, type AttentionSection,
-  type AttentionSummary,
+  attentionSettingsGet, fetchAttention, isAttentionOff, type AcknowledgedAttentionItem, type AttentionItem,
+  type AttentionKind, type AttentionSection, type AttentionSummary,
 } from "@/lib/api-attention";
 import { displayText as text, plainName } from "@/lib/attention-display";
 import { channelLabel } from "@/lib/chat-channels";
@@ -12,7 +13,7 @@ import { sinceText } from "@/lib/gates";
 import { startPolling } from "@/lib/polling";
 import { errorText } from "@/lib/use-action";
 import { cn } from "@/lib/utils";
-import { callV1, confirmV1, type V1PendingConfirmation } from "@/lib/v1";
+import { callV1, confirmV1, V1Error, type V1PendingConfirmation } from "@/lib/v1";
 
 /** How often the page reads the summary again. */
 const REFRESH_MS = 15_000;
@@ -48,6 +49,19 @@ const HOW: Partial<Record<AttentionKind, string>> = {
   vault_commits: "提交与工作区已保留。先处理知识库里的未提交改动，再检查并合入保留分支；不会自动覆盖你的改动。",
   task_manager_refs: "先在任务页的对话里看每个分支或标签的恢复命令，处理完后点「标为已处理」；Looper 不会自动恢复。",
 };
+
+/** Kinds `attention.ack` accepts. The rest keep their own action and never show 「知道了」. */
+const ACKABLE = new Set<AttentionKind>([
+  "schedules", "logins", "intents", "ledger", "deliveries", "reminders", "vault_commits",
+]);
+
+/** 「知道了」 stops the reminder only. 「拒绝」 rejects the intent. 「完成」 closes the ledger item. */
+const ACK_COPY = "「知道了」只停止提醒，这一项本身不变，可以撤销。";
+const REJECT_COPY = "「拒绝」把意图标成已驳回：同一诉求 30 天内不再提出。";
+const ACK_INTENT_COPY = "只点「知道了」的意图仍是待处理，24 小时后过期。";
+const CLOSE_COPY = "「完成」会关闭这条账本事项。";
+const DISABLE_COPY = "「停用」会关掉这条日程，它离开这个列表。";
+const CHECKED_COPY = "单条投递的「已核对」同样只停止提醒，投递本身不变，可以撤销。";
 
 const ALERTS: Record<string, string> = {
   failures: "failures alert", stale: "no success for too long", deadline: "missed its deadline", overlap: "runs overlap",
@@ -112,6 +126,12 @@ function details(kind: AttentionKind, item: AttentionItem): { line: string; badg
     case "vault_commits":
       return { line: parts(context, text(facts.reason), text(facts.branch), text(facts.worktree)), badges: ["受阻"] };
     case "task_manager_refs":
+      if (text(facts.reason) === "repository_extension")
+        return { line: parts(context, "从仓库配置里删掉或改正后再发消息",
+          Array.isArray(facts.refs) && facts.refs.map((name) => plainName(name)).filter(Boolean).join("、")), badges: [] };
+      if (["ref_symlink", "ref_hardlink", "ref_symref_target", "ref_unchecked"].includes(text(facts.reason)))
+        return { line: parts(context, "删掉或换成普通文件后再发消息",
+          Array.isArray(facts.refs) && facts.refs.map((name) => plainName(name)).filter(Boolean).join("、")), badges: [] };
       return { line: parts(context, `${count(facts.count)} 个分支或标签被改`,
         Array.isArray(facts.refs) && facts.refs.map((name) => plainName(name)).filter(Boolean).slice(0, 5).join("、")), badges: [] };
   }
@@ -121,31 +141,69 @@ function isPending(value: unknown): value is V1PendingConfirmation {
   return Boolean(value) && typeof value === "object" && (value as { status?: string }).status === "needs_confirmation";
 }
 
-function Item({ kind, item, onResumed }: { kind: AttentionKind; item: AttentionItem; onResumed: () => Promise<void> }) {
+/**
+ * A count-mismatch 409 from a bulk filter. The backend's mismatch messages both say "match now" and its own tests
+ * pin that wording; other 409s (the feature off, a section that cannot be read) keep the server's own reason.
+ */
+function isCountConflict(err: unknown): boolean {
+  return err instanceof V1Error && err.status === 409 && /match now/.test(err.message);
+}
+
+function ackCount(section: AttentionSection): number {
+  return section.acknowledged_count ?? section.acknowledged?.length ?? 0;
+}
+
+/** Single deliveries say 「已核对」. Catch-up gaps and message-stream alerts say 「知道了」. Both only stop the reminder. */
+function ackLabel(kind: AttentionKind, item: AttentionItem): string | null {
+  if (!ACKABLE.has(kind)) return null;
+  if (kind === "deliveries" && item.facts.source !== "catchup" && item.facts.source !== "message_stream") return "已核对";
+  return "知道了";
+}
+
+function actionNote(kind: AttentionKind): string | null {
+  if (!ACKABLE.has(kind)) return null;
+  if (kind === "intents") return `${ACK_COPY}${ACK_INTENT_COPY}${REJECT_COPY}「建任务」按这条意图建一个任务。`;
+  if (kind === "ledger") return `${ACK_COPY}${CLOSE_COPY}`;
+  if (kind === "schedules") return `${ACK_COPY}${DISABLE_COPY}`;
+  if (kind === "deliveries") return `${ACK_COPY}${CHECKED_COPY}`;
+  return ACK_COPY;
+}
+
+function namedId(item: AttentionItem, prefix: string, pattern: RegExp): string {
+  if (item.ref && pattern.test(item.ref.trim())) return item.ref.trim();
+  return item.key.startsWith(prefix) ? item.key.slice(prefix.length) : item.key;
+}
+
+interface AckResult { count: number; not_ackable: { use?: string }[] }
+
+function isAckResult(value: unknown): value is AckResult {
+  return Boolean(value) && typeof value === "object" && Array.isArray((value as AckResult).not_ackable)
+    && typeof (value as AckResult).count === "number";
+}
+
+function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionItem; onChanged: () => Promise<void> }) {
   const { line, badges } = details(kind, item);
   const paused = kind === "schedules" && Array.isArray(item.facts.alerts) && item.facts.alerts.includes("unanswered");
-  const scheduleId = item.key.startsWith("schedule:") ? item.key.slice("schedule:".length) : "";
+  const scheduleId = kind === "schedules" && item.key.startsWith("schedule:") ? item.key.slice("schedule:".length) : "";
   const reportId = kind === "task_manager_refs" && item.key.startsWith("tm_refs:") ? Number(item.key.slice("tm_refs:".length)) : 0;
+  const label = ackLabel(kind, item);
   const [busy, setBusy] = useState(false);
   const [resumeError, setResumeError] = useState("");
-  async function resolve() {
+  async function operate(path: string, body: unknown, stuck: string) {
     setBusy(true); setResumeError("");
     try {
-      await callV1("/api/v1/tasks/task_manager_ref_report_resolve", { report_id: reportId });
-      await onResumed();
-    } catch (err) { setResumeError(errorText(err)); }
-    finally { setBusy(false); }
-  }
-  async function resume() {
-    setBusy(true); setResumeError("");
-    try {
-      const result = await callV1("/api/v1/schedule_admin/update",
-        { schedule_id: scheduleId, fields: { enabled: true } });
+      const result = await callV1(path, body);
       if (isPending(result)) {
         const confirmed = await confirmV1(result.confirmation_id, result.session);
-        if (isPending(confirmed)) { setResumeError("仍需要确认后才能恢复。"); return; }
+        if (isPending(confirmed)) { setResumeError(stuck); return; }
+      } else if (isAckResult(result)) {
+        const refused = result.not_ackable.map((row) => row.use).filter(Boolean).join(" ");
+        if (refused) setResumeError(refused);
+        else if (result.count === 0) setResumeError("这一项已经不在列表里。");
+        if (result.count > 0) await onChanged();
+        return;
       }
-      await onResumed();
+      await onChanged();
     } catch (err) { setResumeError(errorText(err)); }
     finally { setBusy(false); }
   }
@@ -176,30 +234,153 @@ function Item({ kind, item, onResumed }: { kind: AttentionKind; item: AttentionI
           {sinceText(item.since)} ago
         </time>
       )}
-      {paused && (
-        <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
-          onClick={() => void resume()}>恢复</Button>
-      )}
-      {reportId > 0 && (
-        <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
-          onClick={() => void resolve()}>标为已处理</Button>
-      )}
+      <div className="flex shrink-0 flex-wrap gap-2">
+        {kind === "intents" && (
+          <Button type="button" size="sm" className="shrink-0" disabled={busy}
+            onClick={() => void operate("/api/v1/intents/build",
+              { intent_id: namedId(item, "intent:", /^(?:[Ii]-)?\d{1,18}$/) }, "仍需要确认后才能建任务。")}>建任务</Button>
+        )}
+        {kind === "intents" && (
+          <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
+            onClick={() => void operate("/api/v1/intents/reject",
+              { intent_id: namedId(item, "intent:", /^(?:[Ii]-)?\d{1,18}$/) }, "仍需要确认后才能拒绝。")}>拒绝</Button>
+        )}
+        {kind === "ledger" && (
+          <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
+            onClick={() => void operate("/api/v1/ledger/action",
+              { item: namedId(item, "ledger:", /^(?:[Ll]-)?\d{1,18}$/), action: "close" }, "仍需要确认后才能完成。")}>完成</Button>
+        )}
+        {scheduleId && !paused && (
+          <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
+            onClick={() => void operate("/api/v1/schedule_admin/update",
+              { schedule_id: scheduleId, fields: { enabled: false } }, "仍需要确认后才能停用。")}>停用</Button>
+        )}
+        {paused && (
+          <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
+            onClick={() => void operate("/api/v1/schedule_admin/update",
+              { schedule_id: scheduleId, fields: { enabled: true } }, "仍需要确认后才能恢复。")}>恢复</Button>
+        )}
+        {reportId > 0 && (
+          <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
+            onClick={() => void operate("/api/v1/tasks/task_manager_ref_report_resolve",
+              { report_id: reportId }, "仍需要确认后才能标为已处理。")}>标为已处理</Button>
+        )}
+        {label && (
+          <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
+            onClick={() => void operate("/api/v1/attention/ack", { keys: [item.key] }, "仍需要确认后才能知道了。")}>{label}</Button>
+        )}
+      </div>
       {resumeError && <p role="alert" className="w-full min-w-0 text-xs text-destructive [overflow-wrap:anywhere]">{text(resumeError)}</p>}
     </li>
   );
 }
 
-function Section({ section, onResumed }: { section: AttentionSection; onResumed: () => Promise<void> }) {
+function Acknowledged({ items, total, onChanged }: {
+  items: AcknowledgedAttentionItem[]; total: number; onChanged: () => Promise<void>;
+}) {
+  const [busyKey, setBusyKey] = useState("");
+  const [problem, setProblem] = useState("");
+  async function undo(item: AcknowledgedAttentionItem) {
+    setBusyKey(item.key); setProblem("");
+    try {
+      await callV1("/api/v1/attention/undo", { keys: [item.key] });
+      await onChanged();
+    } catch (err) { setProblem(errorText(err)); }
+    finally { setBusyKey(""); }
+  }
+  const hidden = Math.max(0, total - items.length);
+  return (
+    <details className="mt-3 border-t border-border pt-2">
+      <summary className={cn(
+        "cursor-pointer rounded-sm text-xs text-muted-foreground pointer-coarse:flex pointer-coarse:min-h-11 pointer-coarse:items-center",
+        linkClass)}>已确认（{total}）</summary>
+      <ul className="mt-1 divide-y divide-border">
+        {items.map((item) => (
+          <li key={item.key} className="flex min-w-0 flex-wrap items-center gap-2 py-2 text-sm">
+            <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{text(item.title)}</span>
+            <Button type="button" variant="outline" size="sm" disabled={busyKey === item.key}
+              onClick={() => void undo(item)}>撤销</Button>
+          </li>
+        ))}
+      </ul>
+      {hidden > 0 && (
+        <p className="mt-1 text-xs text-muted-foreground">
+          另有 {hidden} 项已确认；这里只展示最近 {items.length} 项，超出的项没有逐条撤销入口。
+        </p>
+      )}
+      {problem && <p role="alert" className="mt-1 text-xs text-destructive [overflow-wrap:anywhere]">{text(problem)}</p>}
+    </details>
+  );
+}
+
+/** What the bulk dialog freezes when it opens: a 15-second poll must not change what the operator confirms. */
+interface BulkAsk {
+  mode: "ack" | "reject";
+  count: number;
+  items: AttentionItem[];
+  more: number;
+}
+
+function Section({ section, onChanged }: {
+  section: AttentionSection; onChanged: () => Promise<void>;
+}) {
   const { kind, state, items } = section;
-  const more = section.count - items.length;
+  const more = Math.max(0, section.count - items.length);
   const how = kind === "deliveries" && items.some((item) => item.facts.source === "message_stream")
     ? "消息流问题请按各项建议检查；投递结果未知的通知不会自动重发，请核对聊天。" : HOW[kind];
+  const note = state === "ok" ? actionNote(kind) : null;
+  const acknowledged = section.acknowledged ?? [];
+  const acknowledgedTotal = ackCount(section);
+  const [ask, setAsk] = useState<BulkAsk | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  function openBulk(mode: BulkAsk["mode"]) {
+    setProblem("");
+    setAsk({ mode, count: section.count, items, more });
+  }
+  async function sendBulk() {
+    if (!ask) return;
+    setBusy(true); setProblem("");
+    const path = ask.mode === "ack" ? "/api/v1/attention/ack" : "/api/v1/attention/intents_reject";
+    const body = ask.mode === "ack"
+      ? { filter: { kinds: [kind] }, expect_count: ask.count }
+      : { filter: { kinds: ["intents"] }, expect_count: ask.count };
+    try {
+      const result = await callV1(path, body);
+      if (isPending(result)) {
+        const confirmed = await confirmV1(result.confirmation_id, result.session);
+        if (isPending(confirmed)) { setProblem("仍需要确认后才能继续。"); return; }
+      }
+      setAsk(null);
+      await onChanged();
+    } catch (err) {
+      if (isCountConflict(err)) {
+        // The snapshot stays: the list behind it is re-read, and the operator cancels and reopens to review.
+        setProblem("列表已经变了，请取消后重新核对。");
+        await onChanged();
+      } else setProblem(errorText(err));
+    } finally { setBusy(false); }
+  }
   return (
     <section aria-label={TITLES[kind]} className="rounded-lg border border-border bg-card px-5 py-4">
-      <h2 className="flex items-baseline gap-2 text-sm font-semibold">
-        {TITLES[kind]}
-        {state === "ok" && <span className="tabular-nums text-muted-foreground">{section.count}</span>}
-      </h2>
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="flex items-baseline gap-2 text-sm font-semibold">
+          {TITLES[kind]}
+          {state === "ok" && section.count > 0 && (
+            <span className="tabular-nums text-muted-foreground">{section.count}</span>
+          )}
+        </h2>
+        {state === "ok" && section.count > 0 && ACKABLE.has(kind) && (
+          <div className="flex flex-wrap gap-2">
+            {kind === "intents" && (
+              <Button type="button" variant="outline" size="sm" disabled={busy}
+                onClick={() => openBulk("reject")}>全部拒绝（{section.count}）</Button>
+            )}
+            <Button type="button" variant="outline" size="sm" disabled={busy}
+              onClick={() => openBulk("ack")}>全部知道了（{section.count}）</Button>
+          </div>
+        )}
+      </div>
       {state === "error" ? (
         <p role="alert" className="mt-2 flex gap-2 text-sm text-destructive [overflow-wrap:anywhere]">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
@@ -208,11 +389,34 @@ function Section({ section, onResumed }: { section: AttentionSection; onResumed:
       ) : (
         <>
           {how && <p className="mt-1 text-xs text-muted-foreground">{how}</p>}
+          {note && <p className="mt-1 text-xs text-muted-foreground">{note}</p>}
           <ul className="mt-1 divide-y divide-border">
-            {items.map((item) => <Item key={item.key} kind={kind} item={item} onResumed={onResumed} />)}
+            {items.map((item) => <Item key={item.key} kind={kind} item={item} onChanged={onChanged} />)}
           </ul>
           {more > 0 && <p className="mt-1 text-xs text-muted-foreground">and {more} more</p>}
+          {acknowledgedTotal > 0 && (
+            <Acknowledged items={acknowledged} total={acknowledgedTotal} onChanged={onChanged} />
+          )}
         </>
+      )}
+      {ask && (
+        <ConfirmDialog title={ask.mode === "ack" ? `全部知道了（${ask.count}）` : `全部拒绝（${ask.count}）`}
+          onClose={() => { if (!busy) setAsk(null); }}>
+          <p className="text-sm text-muted-foreground">
+            {ask.mode === "ack" ? ACK_COPY : `${REJECT_COPY}${ACK_INTENT_COPY}`}
+          </p>
+          <ul className="list-disc space-y-1 pl-5 text-sm">
+            {ask.items.map((item) => <li key={item.key} className="[overflow-wrap:anywhere]">{text(item.title)}</li>)}
+          </ul>
+          {ask.more > 0 && (
+            <p className="text-xs text-muted-foreground">另有 {ask.more} 项不在上面的标题里。发送时按 {ask.count} 项核对数目。</p>
+          )}
+          {problem && <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">{text(problem)}</p>}
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button type="button" variant="outline" disabled={busy} onClick={() => setAsk(null)}>取消</Button>
+            <Button type="button" disabled={busy} onClick={() => void sendBulk()}>{ask.mode === "ack" ? "知道了" : "拒绝"}</Button>
+          </div>
+        </ConfirmDialog>
       )}
     </section>
   );
@@ -250,8 +454,8 @@ export function NeedsYouPage() {
   // Failing logins that were read are left to the banner every page shows (ClaudeCheckBanner reads the same
   // checks); /todo lists them. A logins section that could not be read stays.
   const sections = summary?.sections.filter((s) => s.kind !== "logins" || s.state !== "ok") ?? [];
-  const shown = sections.filter((s) => s.state === "error" || (s.state === "ok" && s.count > 0));
-  const clear = sections.filter((s) => s.state === "ok" && s.count === 0);
+  const shown = sections.filter((s) => s.state === "error" || (s.state === "ok" && (s.count > 0 || ackCount(s) > 0)));
+  const clear = sections.filter((s) => s.state === "ok" && s.count === 0 && ackCount(s) === 0);
   const unknown = sections.filter((s) => s.state === "unknown");
   const total = shown.reduce((sum, s) => sum + (s.state === "ok" ? s.count : 0), 0);
   // "Nothing waits" only when every source was read; otherwise the ones not read are named below.
@@ -293,7 +497,9 @@ export function NeedsYouPage() {
         </p>
       )}
 
-      {shown.map((section) => <Section key={section.kind} section={section} onResumed={() => read()} />)}
+      {shown.map((section) => (
+        <Section key={section.kind} section={section} onChanged={() => read()} />
+      ))}
 
       {summary && (clear.length > 0 || unknown.length > 0) && (
         <div className="space-y-1 text-xs text-muted-foreground">

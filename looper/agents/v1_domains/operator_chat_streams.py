@@ -3,6 +3,7 @@
 import base64
 import binascii
 import json
+import logging
 import shutil
 from uuid import uuid4
 
@@ -17,6 +18,7 @@ from ..task_manager_project_instructions import SKIPPED_NOTICE
 from ..task_manager_refs import NOTICES, Change, NotRestorable
 
 
+logger = logging.getLogger(__name__)
 _ID = {"type": "string", "minLength": 1}
 _NULL_STR = {"type": ["string", "null"]}
 _REF_CHANGE = _object({"ref": _STR, "change": {"enum": [change.value for change in Change]},
@@ -35,7 +37,8 @@ SCHEMAS = {
     "OperatorChatAnswerDelta": _object({"text": _STR}, closed=True),
     "OperatorChatAnswerFinal": _object({"text": _STR,
         "response": _object({"message": _STR}, closed=True), "outcome": _STR}, closed=True),
-    "OperatorChatAgentPhase": _object({"label": _STR, "activity": _STR, "tool": _STR}, ["label"], closed=True),
+    "OperatorChatAgentPhase": _object({"label": _STR, "activity": _STR, "tool": _STR,
+        "steer": {"enum": ["merged", "queued"]}}, ["label"], closed=True),
     "OperatorChatAgentTool": _object({"tool_use_id": _STR, "name": _STR, "args": _STR, "result": _STR,
         "is_error": {"type": "boolean"}}, closed=True),
     "OperatorChatTaskEvent": {"oneOf": [
@@ -72,7 +75,7 @@ SCHEMAS = {
         _object({"kind": {"const": "refused"}, "reason": {"enum": [
             "work_mode_off", "runtime_unsupported", "budget", "outbound_review_unavailable", "workspace",
             "shutting_down", "review_hook_disabled", "cli_unverified", "manager_answers_off", "mcp_unresolved",
-            "sandbox_unavailable", "readback_unavailable", "launch_setting_mismatch", "mcp_set_mismatch", "mcp_launcher_unsafe", "network_policy_invalid", "workspace_not_repo_root", "workspace_is_home", "workspace_contains_trusted_config", "workspace_in_system_dir", "workspace_overlaps_session", "workspace_unavailable", "worktree_unsupported", "head_moved", "head_detached", "private_tmpdir_unusable"]}}, closed=True),
+            "sandbox_unavailable", "readback_unavailable", "launch_setting_mismatch", "mcp_set_mismatch", "mcp_launcher_unsafe", "network_policy_invalid", "workspace_not_repo_root", "workspace_is_home", "workspace_contains_trusted_config", "workspace_in_system_dir", "workspace_overlaps_session", "workspace_unavailable", "worktree_unsupported", "head_moved", "head_detached", "private_tmpdir_unusable", "ref_symlink"]}}, closed=True),
     ]},
     "OperatorChatMessage": _object({"message_id": _STR, "role": {"const": "assistant"},
         "content": _STR, "created_at": _STR}, closed=True),
@@ -99,11 +102,14 @@ OPERATIONS = (
     Operation("operator_chat.send", "POST", "/api/v1/operator_chat/send", "Send a dashboard chat message.",
         "Send a dashboard chat message. Send to a Manager (default) or a running task's Planner, saving the user "
         "message once. Planner messages use the shared durable supplement dispatch. "
-        "new_session_profile_id requires /new to a Manager. "
+        "new_session_profile_id requires /new to a Manager. delivery=steer asks to join the default Manager's "
+        "running reply now (queue, the default, waits for its own turn); it conflicts with mid_turn_input_off when "
+        "mid-turn input is off and is invalid with attachments or for any other target. "
         "Returns correlation_id for reply_events; a thread owned by another Manager returns conflict with manager_id.",
         _object({"text": {"type": "string", "minLength": 1, "maxLength": 32000}, "session_id": _STR,
             "message_id": _STR, "target": CHAT_TARGET, "new_session_profile_id": _STR,
-            "language": {"enum": ["zh", "en"]}, "goal_id": _STR, "attachments": {
+            "language": {"enum": ["zh", "en"]}, "goal_id": _STR,
+            "delivery": {"enum": ["queue", "steer"]}, "attachments": {
                 **_array(_object({"filename": {"type": "string", "minLength": 1, "maxLength": 255},
                     "content_base64": {"type": "string", "maxLength": 4 * ((WEB_TOTAL_MAX_BYTES + 2) // 3)}},
                     ["filename", "content_base64"], closed=True)), "maxItems": PER_MESSAGE_MAX}},
@@ -129,6 +135,18 @@ async def run(server, operation, arguments, principal, headers):
         target = await resolve_chat_target(arguments.get("target"), server._task_router, server._managers)
     except ChatTargetError as exc:
         raise OpError(ErrorCode.CONFLICT if exc.status == HTTP_409 else ErrorCode.INVALID, str(exc)) from None
+    delivery = arguments.get("delivery")
+    if delivery == "steer":
+        from ..managers_api import DEFAULT_MANAGER_ID
+        from ..mid_turn_input import MidTurnMode, mode
+
+        if target.agent_type != "manager" or target.agent_id != DEFAULT_MANAGER_ID:
+            raise OpError(ErrorCode.INVALID, "delivery=steer goes only to the default Manager", field="delivery")
+        if arguments.get("attachments"):
+            raise OpError(ErrorCode.INVALID, "delivery=steer cannot carry attachments", field="delivery")
+        if mode(target.agent_id) is MidTurnMode.OFF:
+            logger.info("steer message refused: mid-turn input is off")
+            raise OpError(ErrorCode.MID_TURN_INPUT_OFF, "Mid-turn input is off; the message was not sent.")
     profile = arguments.get("new_session_profile_id")
     if profile is not None:
         if target.agent_type != "manager" or not is_new_session_command(text):
@@ -149,6 +167,17 @@ async def run(server, operation, arguments, principal, headers):
         owner = await server._thread_owner_for_send(session_id, target.agent_id)
         if owner != target.agent_id:
             raise await server._foreign_thread_error(owner)
+    if target.agent_type == "manager" and session_id:
+        from ...db import operator_sessions
+        from ..managers_api import DEFAULT_MANAGER_ID
+        from ..session_routing import OPERATOR_THREAD
+
+        # A message to an archived operator session is refused before anything is saved.
+        if target.agent_id == DEFAULT_MANAGER_ID and OPERATOR_THREAD.fullmatch(session_id):
+            row = await operator_sessions.get(target.agent_id, session_id)
+            if row is not None and row["state"] == "archived":
+                raise OpError(ErrorCode.CONFLICT, "session_archived: this dashboard session is archived; restore it "
+                              "before sending", details={"state": "archived", "reason": "session_archived"})
     attachments = arguments.get("attachments")
     if attachments:
         if target.agent_type != "manager":
@@ -176,7 +205,8 @@ async def run(server, operation, arguments, principal, headers):
     delivered = raw_text if target.agent_type == "task_manager" else text
     return await server._deliver_chat(text=delivered, target=target, session_id=session_id,
         message_id=arguments.get("message_id"), language=arguments.get("language", "zh"),
-        goal_id=arguments.get("goal_id"), attachments=attachments, new_session_profile_id=profile)
+        goal_id=arguments.get("goal_id"), attachments=attachments, new_session_profile_id=profile,
+        **({"delivery": delivery} if delivery is not None else {}))
 
 
 async def stream(server, operation, arguments, principal, headers, writer):

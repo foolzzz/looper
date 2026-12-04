@@ -1,13 +1,21 @@
 """Manager session profiles and operator chat controls, backed by the existing services."""
 
-from .. import api_v1, chat_settings, profile_registry, task_conversations_settings
+from .. import api_v1, chat_settings, mid_turn_input, profile_registry, task_conversations_settings
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
+from ..model_uses import Incompatibility
 from ..ops import ErrorCode, OpError
 
 
 def _nullable(schema):
     return {**schema, "type": ["object", "null"]}
+
+
+_SETTING_WARNING = _object({
+    "reason": {"type": "string", "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value]},
+    "message": _STR, "fixes": _array(_STR),
+}, closed=True)
+_SETTING_WARNINGS = _array(_SETTING_WARNING)
 
 
 EFFECT = {"type": "string", "enum": ["current", "resumes", "new_session", "starts"]}
@@ -29,15 +37,17 @@ SESSION_VIEW = _object({
 })
 CHAT_TURN = _object({"message_id": _STR, "client_message_id": _NULL_STR, "channel": _STR,
                      "started_at": _STR, "state": _STR, "method": _NULL_STR,
-                     "stopping": _BOOL, "can_interrupt": _BOOL})
+                     "stopping": _BOOL, "can_interrupt": _BOOL, "can_steer": _BOOL})
 COMPLETION_TURNS = {"type": "string", "enum": [turns.value for turns in chat_settings.CompletionTurns]}
 _MISSING_BOT = _object({"channel_id": _STR, "channel_type": _STR, "name": _STR}, closed=True)
 _MAX_RESIDENT = {"type": "integer", "minimum": chat_settings.session_routing.MAX_RESIDENT_RANGE[0],
                  "maximum": chat_settings.session_routing.MAX_RESIDENT_RANGE[1]}
-CHAT_SETTINGS = _object({"stop_enabled": _BOOL, "completion_turns": COMPLETION_TURNS, "research_order": _BOOL,
-                         "ledger_enabled": _BOOL})
-SESSION_ROUTING = _object({"session_routing_enabled": _BOOL, "max_resident": _MAX_RESIDENT})
-SESSION_ROUTING_UPDATED = _object({**SESSION_ROUTING["properties"], "missing_operator_ids": _array(_MISSING_BOT)},
+CHAT_SETTINGS = _object({"stop_enabled": _BOOL, "completion_turns": COMPLETION_TURNS,
+                         "completion_turns_is_default": _BOOL, "research_order": _BOOL, "ledger_enabled": _BOOL})
+SESSION_ROUTING = _object({"session_routing_enabled": _BOOL, "max_resident": _MAX_RESIDENT,
+                          "group_turns_isolated": _BOOL, "group_isolation_reason": _NULL_STR})
+SESSION_ROUTING_UPDATED = _object({**SESSION_ROUTING["properties"], "missing_operator_ids": _array(_MISSING_BOT),
+                                   "warnings": _SETTING_WARNINGS},
                                   required=SESSION_ROUTING["required"])
 CHAT_SETTINGS_UPDATED = _object({**CHAT_SETTINGS["properties"], "missing_operator_ids": _array(_MISSING_BOT)},
                                 required=CHAT_SETTINGS["required"])
@@ -118,7 +128,9 @@ async def impact(server, operation, arguments, principal, headers):
         changes.append(f"Set manager.completion_turns to {turns}{' (built-in default)' if value is None else ''}? "
                        + ("From the next task end, the Manager tells direct chats and the dashboard chat that a task "
                           "ended, in a read-only turn of its own, instead of the code notice; a group chat still "
-                          "gets the code notice." if turns != "off" else
+                          "gets the code notice. " + ("Scheduled runs are excluded under the built-in default."
+                                                      if value is None else "Scheduled runs are included.")
+                          if turns != "off" else
                           "From the next task end, every chat gets the code notice again."))
     if "research_order" in values:
         value = values["research_order"]
@@ -159,7 +171,8 @@ async def impact(server, operation, arguments, principal, headers):
         else:
             changes.append(f"Set manager.session_routing.enabled to false"
                            f"{' (built-in default)' if value is None else ''}? New messages go to the main session "
-                           "again; replies under way finish, and the other sessions stop once idle.")
+                           "again; replies under way finish, and the other sessions stop once idle."
+                           + _isolation_tail())
     if "max_resident" in values:
         value = values["max_resident"]
         count = chat_settings.session_routing.DEFAULT_MAX_RESIDENT if value is None else value
@@ -167,6 +180,21 @@ async def impact(server, operation, arguments, principal, headers):
                        "At most this many sessions keep a process running; an idle one beyond it is stopped and "
                        "resumes on its next message.")
     return " ".join(changes)
+
+
+def _isolation_tail() -> str:
+    """What switching routing off does not undo: group turns stay out of main while the operator profile keeps them
+    there (the switch says 'back to main' only when that is true)."""
+    from ..managers_api import DEFAULT_MANAGER_ID
+
+    reason = chat_settings.session_routing.profile_reason(DEFAULT_MANAGER_ID)
+    if reason is chat_settings.session_routing.IsolationReason.PROFILE_ON:
+        return (" Group turns do not go back to main: the operator profile is on, so they stay in sessions of their "
+                "own (each group's own session, never main).")
+    if reason is chat_settings.session_routing.IsolationReason.MAIN_HOLDS_PROFILE:
+        return (" Group turns do not go back to main: main's current session still holds the operator profile. "
+                "They return after main starts a new session (/new).")
+    return ""
 
 
 def _check_operator(values, principal):
@@ -242,7 +270,8 @@ async def run(server, operation, arguments, principal, headers):
             "message_id": current.message_id, "client_message_id": current.client_message_id,
             "channel": current.channel, "started_at": current.received_at.isoformat(), "state": current.phase.value,
             "method": getattr(current.method, "value", current.method), "stopping": current.stop is not None,
-            "can_interrupt": agent.can_interrupt or current.admission_waiting}}
+            "can_interrupt": agent.can_interrupt or current.admission_waiting,
+            "can_steer": mid_turn_input.can_steer(agent)}}
     if name == "operator_chat.stop" and task_conversations_settings.enabled():
         from ..tiers.task_manager import current_pool
         pool = current_pool()

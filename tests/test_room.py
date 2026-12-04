@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import re
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from datetime import datetime, timezone
@@ -22,6 +24,7 @@ from looper.agents.room import (
     RoomService,
     Seat,
     Target,
+    _commit_exists,
     addressed,
     check_scope,
     members,
@@ -616,7 +619,8 @@ def test_room_push_requires_an_opted_in_runtime_with_input(monkeypatch, runtime,
 
 
 def test_kept_run_sessions_go_with_their_task(tmp_path: Any) -> None:
-    from looper.agents.room import remove_run_sessions, run_session_dir, sweep_run_sessions
+    from looper.agents.room import (
+        remove_run_sessions, run_session_dir, stage_expired_run_sessions, sweep_run_sessions)
 
     assert run_session_dir(tmp_path, "claude-code", "task-a", "worker-1") is None  # it keeps its own
     dirs = {(kind, task): run_session_dir(tmp_path, kind, task, "worker-1")
@@ -626,7 +630,8 @@ def test_kept_run_sessions_go_with_their_task(tmp_path: Any) -> None:
         directory.mkdir(parents=True)
     remove_run_sessions(tmp_path, "task-a")
     assert not any(dirs[(kind, "task-a")].exists() for kind in ("codex", "omp", "pi"))
-    removed = sweep_run_sessions(tmp_path, keep=["task-b"])
+    stage_expired_run_sessions(tmp_path, keep=["task-b"])
+    removed = sweep_run_sessions(tmp_path)
     assert sorted(p.name for p in removed) == ["task-c", "task-c", "task-c"]
     assert all(dirs[(kind, "task-b")].exists() for kind in ("codex", "omp", "pi"))
 
@@ -858,3 +863,244 @@ def test_confirmation_failure_does_not_interrupt_the_stream(tmp_path, caplog):
         assert 'failed to confirm room delivery through 42' in caplog.text
 
     asyncio.run(run())
+
+
+def _commit_repo(tmp_path: Path) -> tuple[Path, str, str]:
+    """A repository with two commits. Returns it, the older commit and the tip."""
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        done = subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "user.email=t@example.com", "-c", "user.name=t",
+             "-C", str(repo), *args],
+            check=True, capture_output=True, text=True)
+        return done.stdout.strip()
+
+    git("init", "-q", "-b", "main")
+    (repo / "f").write_text("one\n")
+    git("add", "f")
+    git("commit", "-qm", "one")
+    first = git("rev-parse", "HEAD")
+    (repo / "f").write_text("two\n")
+    git("commit", "-qam", "two")
+    return repo, first, git("rev-parse", "HEAD")
+
+
+def test_a_commit_named_in_a_message_is_not_a_file_in_the_git_directory(tmp_path: Path,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """A short or full commit id is the object. A file of that name in the git directory is not the commit."""
+    from looper.agents import git_safe
+
+    repo, first, tip = _commit_repo(tmp_path)
+    prefix = tip[:4]
+    for length in range(4, len(tip) + 1):
+        candidate = tip[:length]
+        listed = subprocess.run(["git", "-C", str(repo), "rev-parse", f"--disambiguate={candidate}"],
+                                capture_output=True, text=True, check=False)
+        if [line for line in listed.stdout.splitlines() if line] == [tip]:
+            prefix = candidate
+            break
+    (repo / ".git" / prefix).write_text(first + "\n")
+    decoy = next(name for name in ("abcd", "ffff", "0000", "1111")
+                 if name != prefix and not first.startswith(name) and not tip.startswith(name))
+    (repo / ".git" / decoy).write_text(tip + "\n")
+    bare = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", f"{prefix}^{{commit}}"],
+                          capture_output=True, text=True, check=True)
+    assert bare.stdout.strip() == first  # bare git reads the file, not the object the prefix names
+
+    calls: list[tuple[Any, ...]] = []
+    original = git_safe.run
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", spy)
+    seat = Seat("worker@s1", "worker", MemberKind.WORK, work_dir=str(repo))
+    room = RoomService()
+    assert asyncio.run(room._refs(seat, (), (prefix,))) == [{"commit": prefix, "resolved": True}]
+    assert _commit_exists(str(repo), tip) is True
+    assert asyncio.run(room._refs(seat, (), (decoy,))) == [{"commit": decoy, "resolved": False}]
+    with pytest.raises(OpError, match="not a commit id"):
+        asyncio.run(room._refs(seat, (), ("notes",)))
+
+    revisions = []
+    for args in calls:
+        if "--end-of-options" in args:
+            revisions.append(args[args.index("--end-of-options") + 1])
+    assert f"{tip}^{{commit}}" in revisions
+    assert f"{prefix}^{{commit}}" not in revisions
+    assert f"{decoy}^{{commit}}" not in revisions
+    wide = "ab" * 32  # 64 hex: a full id only in SHA-256, so a SHA-1 room refuses it
+    with pytest.raises(OpError, match=r"not a commit id \(4 to 40 hex digits\)"):
+        asyncio.run(room._refs(seat, (), (wide,)))
+    assert not any(wide in str(arg) for args in calls for arg in args)
+
+
+def _format_repo(tmp_path: Path, object_format: str) -> tuple[Path, str, str]:
+    """A repository of ``object_format`` with two commits: the older one and the tip."""
+    repo = tmp_path / f"fmt-{object_format}"
+    repo.mkdir()
+    args = ["init", "-q", "-b", "main"]
+    if object_format != "sha1":
+        args.append(f"--object-format={object_format}")
+    try:
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "user.email=t@example.com", "-c", "user.name=t",
+             "-C", str(repo), *args],
+            check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError:
+        pytest.skip(f"this git cannot make a {object_format} repository")
+
+    def git(*cmd: str) -> str:
+        done = subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "user.email=t@example.com", "-c", "user.name=t",
+             "-C", str(repo), *cmd],
+            check=True, capture_output=True, text=True)
+        return done.stdout.strip()
+
+    (repo / "f").write_text("one\n")
+    git("add", "f")
+    git("commit", "-qm", "one")
+    first = git("rev-parse", "HEAD")
+    (repo / "f").write_text("two\n")
+    git("commit", "-qam", "two")
+    return repo, first, git("rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize(("object_format", "foreign_len"), [("sha1", 64), ("sha256", 40)])
+def test_a_commit_id_of_the_wrong_length_is_not_a_file_in_the_git_directory(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, object_format: str, foreign_len: int) -> None:
+    """A same-named file is not a commit when the hex length is not this repository's object id."""
+    from looper.agents import git_safe
+
+    repo, first, tip = _format_repo(tmp_path, object_format)
+    assert len(tip) == (40 if object_format == "sha1" else 64)
+    foreign = "ab" * (foreign_len // 2)
+    listed = subprocess.run(["git", "-C", str(repo), "rev-parse", f"--disambiguate={foreign}"],
+                            capture_output=True, text=True, check=False)
+    assert listed.stdout.strip() == ""
+    (repo / ".git" / foreign).write_text(first + "\n")
+    bare = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", f"{foreign}^{{commit}}"],
+                          capture_output=True, text=True, check=True)
+    assert bare.stdout.strip() == first
+
+    calls: list[tuple[Any, ...]] = []
+    original = git_safe.run
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", spy)
+    seat = Seat("worker@s1", "worker", MemberKind.WORK, work_dir=str(repo))
+    room = RoomService()
+    if object_format == "sha1":
+        with pytest.raises(OpError, match=r"not a commit id \(4 to 40 hex digits\)"):
+            asyncio.run(room._refs(seat, (), (foreign,)))
+    else:
+        assert asyncio.run(room._refs(seat, (), (foreign,))) == [{"commit": foreign, "resolved": False}]
+        assert asyncio.run(room._refs(seat, (), (tip,))) == [{"commit": tip, "resolved": True}]
+    assert not any(f"{foreign}^{{commit}}" in args for args in calls)
+
+
+def _unreadable_object_format(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    """Git fails only while reading the object format: a timeout, or a repository it will not open."""
+    from looper.agents import git_safe
+
+    original = git_safe.run
+
+    def run(directory: str | Path, *args: str, **kwargs: Any) -> Any:
+        if "--show-object-format" in args:
+            if kind == "timeout":
+                raise subprocess.TimeoutExpired(["git"], 10)
+            raise git_safe.RepositoryRefused(
+                "attributes_driver", directory, "info/attributes assigns a filter, diff or merge driver")
+        return original(directory, *args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", run)
+
+
+@pytest.mark.parametrize("kind", ["timeout", "refused"])
+def test_an_unreadable_object_format_does_not_mark_a_full_length_id_resolved(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    """A full-length id stays unchecked when the object format cannot be read.
+
+    A missing id is still unresolved once the format can be read. Assuming 40 hex digits would mark the
+    repository's own commit resolved.
+    """
+    repo, _first, tip = _commit_repo(tmp_path)
+    assert len(tip) == 40
+    missing = "ab" * 20
+    other = "cd" * 32
+    assert len(other) == 64
+    seat = Seat("worker@s1", "worker", MemberKind.WORK, work_dir=str(repo))
+    room = RoomService()
+    assert asyncio.run(room._refs(seat, (), (missing,))) == [{"commit": missing, "resolved": False}]
+
+    _unreadable_object_format(monkeypatch, kind)
+    assert asyncio.run(room._refs(seat, (), (tip,))) == [{"commit": tip, "resolved": None}]
+    assert asyncio.run(room._refs(seat, (), (other,))) == [{"commit": other, "resolved": None}]
+
+
+def test_the_object_format_is_read_only_when_a_message_names_commits(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A message that names no commit does not ask git for the object format."""
+    from looper.agents import git_safe
+
+    repo, _first, tip = _commit_repo(tmp_path)
+    calls: list[tuple[Any, ...]] = []
+    original = git_safe.run
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        if "--show-object-format" in args:
+            calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", spy)
+    seat = Seat("worker@s1", "worker", MemberKind.WORK, work_dir=str(repo))
+    room = RoomService()
+    assert asyncio.run(room._refs(seat, ("f",), ())) == [{"file": "f", "work_dir": str(repo)}]
+    assert calls == []
+    assert asyncio.run(room._refs(seat, (), (tip,))) == [{"commit": tip, "resolved": True}]
+    assert calls
+
+
+def _timeout_after_format(monkeypatch: pytest.MonkeyPatch, which: str) -> dict[str, int]:
+    """The object format is read. Then ``which`` (``show-ref`` or ``disambiguate``) times out."""
+    from looper.agents import git_safe
+
+    original = git_safe.run
+    seen = {"show-ref": 0, "disambiguate": 0}
+
+    def run(directory: str | Path, *args: str, **kwargs: Any) -> Any:
+        if args and args[0] == "show-ref":
+            seen["show-ref"] += 1
+            if which == "show-ref":
+                raise subprocess.TimeoutExpired(["git"], 10)
+        if any(str(arg).startswith("--disambiguate=") for arg in args):
+            seen["disambiguate"] += 1
+            if which == "disambiguate":
+                raise subprocess.TimeoutExpired(["git"], 10)
+        return original(directory, *args, **kwargs)
+
+    monkeypatch.setattr(git_safe, "run", run)
+    return seen
+
+
+@pytest.mark.parametrize("which", ["show-ref", "disambiguate"])
+def test_a_lookup_timeout_after_the_format_was_read_leaves_the_commit_unchecked(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, which: str) -> None:
+    """A timeout of show-ref or --disambiguate, after the format was read, leaves the commit unchecked."""
+    repo, _first, tip = _commit_repo(tmp_path)
+    prefix = tip[:8]
+    seat = Seat("worker@s1", "worker", MemberKind.WORK, work_dir=str(repo))
+    room = RoomService()
+    assert asyncio.run(room._refs(seat, (), (prefix,))) == [{"commit": prefix, "resolved": True}]
+
+    seen = _timeout_after_format(monkeypatch, which)
+    assert asyncio.run(room._refs(seat, (), (prefix,))) == [{"commit": prefix, "resolved": None}]
+    assert seen[which] >= 1

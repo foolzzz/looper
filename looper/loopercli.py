@@ -15,6 +15,7 @@ import base64
 import contextlib
 import errno
 import getpass
+import hashlib
 import http.client
 import importlib.resources
 import ipaddress
@@ -25,6 +26,7 @@ import secrets
 import shlex
 import stat
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -33,6 +35,7 @@ import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -85,14 +88,22 @@ class Unreachable(CliError):
 # --- the client file ---
 
 
-def client_file(override: str | None = None) -> Path:
+def client_dir(environment: Mapping[str, str]) -> Path:
+    """The ``looper`` directory under the configuration base, where the client file is unless one is named."""
+    config = environment.get("XDG_CONFIG_HOME")
+    home = environment.get("HOME")
+    base = Path(config) if config else (Path(home) if home else Path.home()) / ".config"
+    return base / "looper"
+
+
+def client_file(override: str | None = None, environment: Mapping[str, str] | None = None) -> Path:
+    """The client file of ``environment`` (this process's by default); ``override`` is ``--client-file``."""
     if override:
         return Path(override).expanduser()
-    if os.environ.get("LOOPER_CLIENT_FILE"):
-        return Path(os.environ["LOOPER_CLIENT_FILE"]).expanduser()
-    config = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(config) if config else Path.home() / ".config"
-    return base / "looper" / "client.json"
+    environment = os.environ if environment is None else environment
+    if environment.get("LOOPER_CLIENT_FILE"):
+        return Path(environment["LOOPER_CLIENT_FILE"]).expanduser()
+    return client_dir(environment) / "client.json"
 
 
 def check_url(url: str) -> str:
@@ -486,7 +497,7 @@ def _operator_arguments(parser: Parser) -> None:
 
 def _auth_arguments(parser: Parser) -> None:
     commands = parser.add_subparsers(dest="auth_command", required=True)
-    for name in ("set-password", "clear-password"):
+    for name in ("set-password", "clear-password", "sign-out-everywhere"):
         sub = commands.add_parser(name)
         _operator_arguments(sub)
         if name == "set-password":
@@ -1117,23 +1128,540 @@ def _skill_directory() -> Path:
     return directory
 
 
+SKILL_NAME = "looper-skill"
+SKILL_MARKER = ".looper-skill-installed"  # in a copy made by ``skill install --copy``: JSON with each file's sha256
+SKILL_AGENTS = ("claude", "codex", "dsh", "agents")
+_SKILL_HOSTS = ("claude", "codex", "dsh")  # what ``install --agent all`` covers; ``agents`` is the shared directory
+_SKILL_DEFAULT_HOME = {"claude": ("CLAUDE_CONFIG_DIR", ".claude"), "codex": ("CODEX_HOME", ".codex"),
+                       "dsh": ("DSH_HOME", ".dsh"), "agents": ("DSH_AGENTS_HOME", ".agents")}
+_SKILL_STATES = {"not_installed": "not installed", "linked": "linked", "copied": "copied",
+                 "other": "other content present", "agent_missing": "agent home missing"}
+
+
 def _skill_arguments(parser: Parser) -> None:
     operations = parser.add_subparsers(dest="skill_operation", required=True, metavar="OPERATION")
     operations.add_parser("path", help="print the directory of the packaged skill")
     operations.add_parser("show", help="print the skill's SKILL.md")
+    for name, text in (("install", "link (or --copy) the packaged skill into host agents' skill directories"),
+                       ("status", "show where the skill is installed and whether a copy is stale"),
+                       ("uninstall", "remove the link or copy that install made")):
+        sub = operations.add_parser(name, help=text)
+        sub.add_argument("--agent", choices=(*SKILL_AGENTS, "all"), default="all",
+                         help="claude: $CLAUDE_CONFIG_DIR or ~/.claude; codex: $CODEX_HOME or ~/.codex; "
+                              "dsh: $DSH_HOME or ~/.dsh (only DSH reads it); agents: the shared $DSH_AGENTS_HOME or "
+                              "~/.agents (DSH and Codex both read it). 'all' is claude, codex and dsh for install and "
+                              "all four for status and uninstall; install leaves out 'agents' because Codex and DSH "
+                              "would then see two copies")
+        if name == "install":
+            sub.add_argument("--copy", action="store_true", help="copy the skill instead of linking it")
+        if name != "status":
+            sub.add_argument("--force", action="store_true",
+                             help="go on past a link pointing elsewhere or a copy whose files were changed; only the "
+                                  "files install wrote are replaced or removed, any other file stays")
+
+
+def _skill_absolute(value: str, label: str) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise CliError(f"{label} must be an absolute path, got {value!r}")
+    return path
+
+
+def _skill_home(agent: str) -> Path:
+    variable, default = _SKILL_DEFAULT_HOME[agent]
+    if value := os.environ.get(variable):
+        return _skill_absolute(value, variable)
+    return _skill_absolute(os.path.expanduser("~"), "HOME") / default
+
+
+def _skill_hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _skill_walk(root: Path) -> dict[str, str]:
+    """Every entry under ``root`` without following links: a file's sha256, ``link:<target>`` or ``dir``."""
+    found: dict[str, str] = {}
+    for current, directories, files in os.walk(root, followlinks=False):
+        base = Path(current)
+        for name in (*directories, *files):
+            item = base / name
+            key = str(item.relative_to(root))
+            if item.is_symlink():
+                found[key] = f"link:{os.readlink(item)}"
+            elif item.is_dir():
+                found[key] = "dir"
+            else:
+                found[key] = _skill_hash(item)
+    return found
+
+
+def _skill_files(packaged: Path) -> dict[str, str]:
+    return {key: value for key, value in _skill_walk(packaged).items() if value != "dir"}
+
+
+_SKILL_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def _skill_key_ok(key: object) -> bool:
+    """A manifest key is a plain relative path inside the skill directory: no '..', '.', empty or absolute parts."""
+    if not isinstance(key, str) or not key or key.startswith("/") or "\\" in key or "\0" in key:
+        return False
+    return all(part not in ("", ".", "..") for part in key.split("/")) and key != SKILL_MARKER
+
+
+def _skill_manifest(path: Path) -> dict[str, str] | None:
+    """The marker's files, or None when the marker is missing, not JSON, or has any key or digest of a wrong form."""
+    try:
+        data = json.loads((path / SKILL_MARKER).read_text(encoding="utf-8"))
+        files = data["files"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(files, dict) or not files:
+        return None
+    if not all(_skill_key_ok(k) and isinstance(v, str) and _SKILL_DIGEST.fullmatch(v) for k, v in files.items()):
+        return None
+    return files
+
+
+def _skill_problems(path: Path, manifest: dict[str, str]) -> list[str]:
+    """What in the directory is not what install wrote: changed or missing files, and files it did not write."""
+    actual = _skill_walk(path)
+    parents = {str(parent) for key in manifest for parent in map(str, Path(key).parents) if parent != "."}
+    problems = [f"{key} (changed)" if key in actual else f"{key} (missing)"
+                for key, digest in manifest.items() if actual.get(key) != digest]
+    problems += [f"{key} (not written by install)" for key in actual
+                 if key not in manifest and key != SKILL_MARKER and key not in parents]
+    return sorted(problems)
+
+
+def _skill_inspect(agent: str, home: Path, packaged: Path) -> dict[str, Any]:
+    path = home / "skills" / SKILL_NAME
+    entry: dict[str, Any] = {"agent": agent, "path": str(path), "state": "not_installed", "stale": False,
+                             "owned": False}
+    if path.is_symlink():
+        if path.resolve() == packaged.resolve():
+            entry["state"] = "linked"
+        else:
+            entry.update(state="other", detail=f"a link to {os.readlink(path)}", replaceable=True)
+    elif path.is_dir():
+        manifest = _skill_manifest(path)
+        if manifest is None:
+            entry.update(state="other", detail="a directory that install did not write")
+        elif problems := _skill_problems(path, manifest):
+            entry.update(state="other", owned=True, problems=problems,
+                         detail="a copy that was changed: " + ", ".join(problems))
+        else:
+            entry.update(state="copied", owned=True, stale=manifest != _skill_files(packaged))
+    elif path.exists():
+        entry.update(state="other", detail="a file")
+    elif not home.is_dir():
+        entry["state"] = "agent_missing"
+    return entry
+
+
+def _skill_inside(root: Path, item: Path) -> None:
+    """Raise unless every directory from ``item``'s parent up to ``root`` is a real directory (no link)."""
+    for parent in (item.parent, *item.parent.parents):
+        if parent.is_symlink():
+            raise CliError(f"{parent} is a link; nothing was written or removed through it")
+        if parent == root:
+            return
+    raise CliError(f"{item} is outside {root}; nothing was written or removed")
+
+
+def _skill_present(directory: Path, key: str) -> bool:
+    """Whether a manifest file is still there; one reached only through a link is not in this directory."""
+    item = directory / key
+    if any((directory / parent).is_symlink() for parent in Path(key).parents if str(parent) != "."):
+        return False
+    try:
+        return not stat.S_ISDIR(item.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
+_SKILL_FIXED = sum(getattr(stat, name, 0) for name in ("UF_IMMUTABLE", "UF_APPEND", "SF_IMMUTABLE", "SF_APPEND"))
+
+
+def _skill_fixed(item: Path) -> bool:
+    try:
+        return bool(getattr(item.lstat(), "st_flags", 0) & _SKILL_FIXED)
+    except OSError:
+        return False
+
+
+def _skill_locked(directory: Path) -> bool:
+    """Whether entries of ``directory`` cannot be added or removed."""
+    return not os.access(directory, os.W_OK | os.X_OK) or _skill_fixed(directory)
+
+
+def _skill_survey(path: Path, drop: set[str]) -> tuple[set[str], list[str]]:
+    """What removing the files ``drop`` would take away (them, and each of their directories left empty), and what
+    stands in the way. Changes nothing."""
+    ours = {str(parent) for key in drop for parent in Path(key).parents if str(parent) != "."}
+    gone: set[str] = set()
+    blocked: list[str] = []
+
+    def unreadable(error: OSError) -> None:
+        item = Path(str(error.filename))
+        if item == path or str(item.relative_to(path)) in ours:  # any other directory is not ours to look into
+            blocked.append(f"{item} (cannot be read)")
+
+    for current, directories, files in os.walk(path, topdown=False, onerror=unreadable, followlinks=False):
+        base = Path(current)
+        for name in (*files, *directories):
+            item = base / name
+            key = str(item.relative_to(path))
+            if item.is_dir() and not item.is_symlink():
+                if key not in ours or not os.access(item, os.R_OK) \
+                        or not all(f"{key}/{child}" in gone for child in os.listdir(item)):
+                    continue
+            elif key not in drop:
+                continue
+            gone.add(key)
+            if _skill_locked(base):
+                blocked.append(f"{item} ({base} is not writable)")
+            elif _skill_fixed(item):
+                blocked.append(f"{item} (marked as unchangeable)")
+    return gone, blocked
+
+
+def _skill_blocked(path: Path, blocked: list[str]) -> None:
+    if blocked:
+        raise CliError(f"{path} could not be changed as a whole, so nothing was touched: {', '.join(blocked)}")
+
+
+def _skill_check_remove(path: Path, must_go: bool) -> None:
+    """Raise unless everything ``_skill_remove`` is about to do can be done; ``must_go``: the directory has to go too."""
+    if path.is_symlink() or not path.is_dir():
+        raise CliError(f"{path} is not a directory install made; nothing was removed")
+    gone, blocked = _skill_survey(path, {*(_skill_manifest(path) or {}), SKILL_MARKER})
+    stays = [name for name in os.listdir(path) if name not in gone] if os.access(path, os.R_OK) else []
+    if not stays and _skill_locked(path.parent):
+        blocked.append(f"{path} ({path.parent} is not writable)")
+    elif must_go and stays:
+        blocked.append(f"{path} would still hold {', '.join(sorted(stays))}")
+    _skill_blocked(path, blocked)
+
+
+def _skill_delete(path: Path, drop: set[str]) -> list[str]:
+    """Remove the files ``drop`` and their emptied directories, starting from what is actually in the directory; return
+    what could not be removed.
+
+    ``drop`` only says which actual entries are ours; it never builds a path to remove. Links are removed as files and
+    never followed, and every parent is checked not to be a link."""
+    ours = {str(parent) for key in drop for parent in Path(key).parents if str(parent) != "."}
+    failed: list[str] = []
+    for current, directories, files in os.walk(path, topdown=False, followlinks=False):
+        base = Path(current)
+        for name in (*files, *(d for d in directories if (base / d).is_symlink())):
+            item = base / name
+            if str(item.relative_to(path)) not in drop:
+                continue
+            _skill_inside(path, item)
+            try:
+                item.unlink()
+            except OSError as exc:
+                failed.append(f"{item} ({exc.strerror})")
+        if base != path and str(base.relative_to(path)) in ours and not base.is_symlink():
+            try:
+                base.rmdir()
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):  # one that holds other files is simply kept
+                    failed.append(f"{base} ({exc.strerror})")
+    reported = {entry.rsplit(" (", 1)[0] for entry in failed}
+    failed += [f"{path / key} (still there)" for key in sorted(drop)
+               if _skill_present(path, key) and str(path / key) not in reported]
+    return failed
+
+
+def _skill_remove(path: Path) -> list[str]:
+    """Remove the files install wrote, then the marker, then the directory if it is empty. Returns what could not be
+    removed; the marker stays (or is put back) while anything install made remains."""
+    if path.is_symlink() or not path.is_dir():
+        raise CliError(f"{path} is not a directory install made; nothing was removed")
+    if failed := _skill_delete(path, set(_skill_manifest(path) or {})):
+        return failed
+    marker = path / SKILL_MARKER
+    try:
+        kept = marker.read_bytes() if marker.is_file() else None
+        marker.unlink(missing_ok=True)
+    except OSError as exc:
+        return [f"{marker} ({exc.strerror})"]
+    if any(path.iterdir()):
+        return []
+    try:
+        path.rmdir()
+    except OSError as exc:
+        if kept is not None:
+            marker.write_bytes(kept)
+        return [f"{path} ({exc.strerror})"]
+    return []
+
+
+def _skill_check_write(directory: Path, packaged: Path) -> None:
+    """Raise, before anything changes, unless the directory can be turned into the packaged copy in place."""
+    files, old = _skill_files(packaged), _skill_manifest(directory) or {}
+    for key in files:  # first: nothing is looked at or written through a link
+        _skill_inside(directory, directory / key)
+    gone, blocked = _skill_survey(directory, set(old) - set(files))
+    if _skill_locked(directory):
+        blocked.append(f"{directory} (not writable)")
+    for key, digest in files.items():
+        item = directory / key
+        for parent in (p for p in Path(key).parents if str(p) != "."):
+            if str(parent) not in gone and (directory / parent).is_file():
+                blocked.append(f"{directory / parent} (a file where a directory is needed)")
+        existing = next(parent for parent in item.parents if parent.is_dir())
+        if _skill_locked(existing):
+            blocked.append(f"{item} ({existing} is not writable)")
+            continue
+        if _skill_fixed(item):
+            blocked.append(f"{item} (marked as unchangeable)")
+        if item.is_dir() and not item.is_symlink():
+            if key not in gone:
+                blocked.append(f"{item} (a directory where a file is needed)")
+        elif key not in old and os.path.lexists(item) and (item.is_symlink() or not item.is_file()
+                                                           or _skill_hash(item) != digest):
+            blocked.append(f"{item} (not written by install; it would be overwritten)")
+    if _skill_fixed(directory / SKILL_MARKER):
+        blocked.append(f"{directory / SKILL_MARKER} (marked as unchangeable)")
+    _skill_blocked(directory, list(dict.fromkeys(blocked)))
+
+
+def _skill_write_copy(directory: Path, packaged: Path) -> list[str]:
+    """Write the packaged skill into ``directory`` in place and drop the files only the old copy had. Returns what
+    failed; the marker then still lists every file install made that is there, and any it could not write."""
+    files = _skill_files(packaged)
+    _skill_check_write(directory, packaged)  # all of it first, so a refusal changes nothing
+    old = _skill_manifest(directory) or {}
+    failed = _skill_delete(directory, set(old) - set(files))
+    written: dict[str, str] = {}
+    for key, digest in files.items():
+        item = directory / key
+        try:
+            item.parent.mkdir(parents=True, exist_ok=True)
+            item.unlink(missing_ok=True)
+            item.write_bytes((packaged / key).read_bytes())
+            written[key] = digest
+        except OSError as exc:
+            failed.append(f"{item} ({exc.strerror})")
+    left = {key: old.get(key) or files[key] for key in files if key not in written}
+    left |= {key: old[key] for key in set(old) - set(files) if _skill_present(directory, key)}
+    marker = {"installed_by": f"loopercli skill install {__version__}", "files": {**left, **written}}
+    temporary = None
+    try:  # replaced in one step: never missing, and never written through a link
+        handle, temporary = tempfile.mkstemp(prefix=f"{SKILL_MARKER}.", dir=directory)
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(marker, indent=2, sort_keys=True) + "\n")
+        os.replace(temporary, directory / SKILL_MARKER)
+    except OSError as exc:
+        failed.append(f"{directory / SKILL_MARKER} ({exc.strerror})")
+        if temporary:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
+    return failed
+
+
+class _SkillIncomplete(Exception):
+    """Something changed, or was meant to, and these items failed."""
+
+
+def _skill_check_entry(path: Path) -> None:
+    """Raise unless an entry can be made or removed at ``path``."""
+    _skill_blocked(path, [f"{path} ({path.parent} is not writable)"] if _skill_locked(path.parent) else [])
+
+
+def _skill_replace(path: Path, packaged: Path, copy: bool) -> None:
+    """``_skill_place`` after the old install is gone: whatever stops it now has already changed something."""
+    try:
+        _skill_place(path, packaged, copy)
+    except (CliError, _SkillIncomplete, OSError) as exc:
+        raise _SkillIncomplete(f"the old install at {path} was removed, but the new one was not made: {exc}") from exc
+
+
+def _skill_place(path: Path, packaged: Path, copy: bool) -> None:
+    """Put a link or a copy where nothing is."""
+    skills = path.parent
+    if not skills.is_dir():
+        if skills.exists() or skills.is_symlink():
+            raise CliError(f"{skills} exists but is not a directory (a file or a broken link); move it away first")
+        try:
+            skills.mkdir(mode=0o700)  # never its parent, the agent's own home
+        except OSError as exc:
+            raise CliError(f"cannot create {skills}: {exc.strerror}") from exc
+    _skill_check_entry(path)
+    if not copy:
+        path.symlink_to(packaged, target_is_directory=True)
+        return
+    staging = skills / f".{SKILL_NAME}.{os.getpid()}.tmp"
+    staging.mkdir(mode=0o700)
+    done = False
+    try:
+        if failed := _skill_write_copy(staging, packaged):
+            raise _SkillIncomplete(f"no copy was made; failed: {', '.join(failed)}")
+        staging.rename(path)
+        done = True
+    finally:
+        if not done:  # all of the staging directory is ours, with or without a marker
+            left = _skill_delete(staging, {*_skill_files(packaged), SKILL_MARKER})
+            try:
+                staging.rmdir()
+            except OSError as exc:
+                raise _SkillIncomplete(f"no copy was made, and {staging} could not be removed: "
+                                       f"{', '.join(left) or exc.strerror}") from exc
+
+
+def _skill_install_one(entry: dict[str, Any], packaged: Path, copy: bool, force: bool) -> None:
+    path = Path(entry["path"])
+    state = entry["state"]
+    if state == "agent_missing":
+        entry.update(action="skipped", message=f"agent not found: {path.parent.parent} does not exist")
+        return
+    wanted = "copied" if copy else "linked"
+    if state == wanted and not entry["stale"]:
+        entry.update(action="unchanged", message="already installed")
+        return
+    if state == "other":
+        if not (entry.get("replaceable") or entry["owned"]):
+            entry.update(action="refused", message=f"other content present ({entry['detail']}); "
+                         "it is not ours to replace; move it away yourself")
+            return
+        if not force:
+            entry.update(action="refused", message=f"other content present ({entry['detail']}); --force replaces it")
+            return
+    if path.is_symlink():
+        _skill_check_entry(path)
+        path.unlink()
+        _skill_replace(path, packaged, copy)
+    elif entry["owned"] and copy:
+        if failed := _skill_write_copy(path, packaged):
+            raise _SkillIncomplete(f"the copy was only partly rewritten; failed: {', '.join(failed)}; "
+                                   "fix that, then run install --copy --force")
+    elif entry["owned"]:
+        if extra := [p for p in entry.get("problems", []) if p.endswith("(not written by install)")]:
+            entry.update(action="refused", message=f"{path} holds files install did not write "
+                         f"({', '.join(extra)}); they are kept, so it cannot become a link")
+            return
+        _skill_check_remove(path, must_go=True)
+        if failed := _skill_remove(path):
+            raise _SkillIncomplete(f"no link was made; could not remove {', '.join(failed)}; "
+                                   "fix that, then run install --force")
+        _skill_replace(path, packaged, copy)
+    else:
+        _skill_place(path, packaged, copy)
+    entry.update(action=wanted, state=wanted, stale=False, message=wanted)
+
+
+def _skill_uninstall_one(entry: dict[str, Any], force: bool) -> None:
+    path = Path(entry["path"])
+    if entry["state"] in ("not_installed", "agent_missing"):
+        entry.update(action="unchanged", message="not installed")
+    elif entry["state"] == "linked":
+        _skill_check_entry(path)
+        path.unlink()
+        entry.update(action="removed", state="not_installed", message="removed")
+    elif entry["state"] == "copied" or (entry["owned"] and force):
+        _skill_check_remove(path, must_go=False)
+        if failed := _skill_remove(path):
+            raise _SkillIncomplete(f"could not remove {', '.join(failed)}; the marker is kept; "
+                                   "fix that, then run uninstall --force")
+        kept = path.exists()
+        entry.update(action="removed", state="other" if kept else "not_installed", message=(
+            f"removed the files install wrote; {path} is kept because it holds other files" if kept else "removed"))
+    elif entry["owned"]:
+        entry.update(action="refused", message=f"{entry['detail']}; --force removes only the files install wrote")
+    else:
+        entry.update(action="refused", message=f"other content present ({entry['detail']}); not ours to remove")
+
+
+def _skill_apply(entry: dict[str, Any], packaged: Path, change: Callable[[], None]) -> None:
+    """Run one target's change. A failure becomes that target's answer, so every other target is still reported."""
+    try:
+        change()
+        return
+    except CliError as exc:
+        action, message = "refused", str(exc)
+    except _SkillIncomplete as exc:
+        action, message = "failed", str(exc)
+    except OSError as exc:
+        action, message = "failed", f"{exc.filename or entry['path']}: {exc.strerror or exc}"
+    try:  # what is there now
+        now = _skill_inspect(entry["agent"], Path(entry["path"]).parent.parent, packaged)
+        for key in ("detail", "problems", "replaceable"):
+            entry.pop(key, None)
+        entry.update(now)
+    except OSError:
+        pass
+    entry.update(action=action, message=message)
+
+
+def _skill_notes(by_agent: dict[str, dict[str, Any]]) -> list[str]:
+    installed = {agent for agent, entry in by_agent.items() if entry["state"] in ("linked", "copied")}
+    if "agents" in installed and installed & {"codex", "dsh"}:
+        both = " and ".join(agent for agent in ("codex", "dsh") if agent in installed)
+        return [f"installed in the shared agents directory and in {both}: Codex and DSH read the shared directory "
+                "too and will see two copies; remove one with uninstall --agent"]
+    return []
 
 
 def _skill(args: argparse.Namespace, ctx: Context) -> int:
-    directory = _skill_directory()
-    if args.skill_operation == "path":
-        print(directory)
+    packaged = _skill_directory().resolve()
+    operation = args.skill_operation
+    if operation == "path":
+        print(packaged)
+        return EXIT_OK
+    if operation == "show":
+        sys.stdout.write((packaged / "SKILL.md").read_text(encoding="utf-8"))
+        return EXIT_OK
+    install = operation == "install"
+    agents = (_SKILL_HOSTS if install else SKILL_AGENTS) if args.agent == "all" else (args.agent,)
+    entries = [_skill_inspect(agent, _skill_home(agent), packaged) for agent in agents]
+    if install:
+        for entry in entries:
+            _skill_apply(entry, packaged, partial(_skill_install_one, entry, packaged, args.copy, args.force))
+    elif operation == "uninstall":
+        for entry in entries:
+            _skill_apply(entry, packaged, partial(_skill_uninstall_one, entry, args.force))
+    notes: list[str] = []
+    if args.agent == "all" or "agents" in agents:
+        every = {entry["agent"]: entry for entry in entries}
+        for agent in (agent for agent in SKILL_AGENTS if agent not in every):
+            # the duplicate warning needs the targets this run did not touch; one that cannot be looked at must not
+            # cost the report of what this run changed
+            with contextlib.suppress(CliError, OSError):
+                every[agent] = _skill_inspect(agent, _skill_home(agent), packaged)
+        notes = _skill_notes(every)
+    # A refusal is an error; a missing agent is one only when the user named that agent.
+    problems = [entry for entry in entries if operation != "status"
+                and (entry["action"] in ("refused", "failed")
+                     or (entry["action"] == "skipped" and args.agent != "all"))]
+    message = "; ".join(f"{entry['agent']}: {entry['message']}" for entry in problems)
+    if ctx.as_json:
+        answer: dict[str, Any] = {"status": "error" if problems else "ok", "result": {"targets": entries,
+                                                                                     "notes": notes}}
+        if problems:
+            failed = any(entry["action"] == "failed" for entry in problems)
+            answer["error"] = {"code": "skill_failed" if failed else "skill_refused", "message": message}
+        print(json.dumps(answer, ensure_ascii=False, indent=2))
     else:
-        sys.stdout.write((directory / "SKILL.md").read_text(encoding="utf-8"))
-    return EXIT_OK
+        for entry in entries:
+            words = entry.get("message") or _SKILL_STATES[entry["state"]]
+            if operation == "status":
+                words = _SKILL_STATES[entry["state"]] + (f" ({entry['detail']})" if entry.get("detail") else "")
+                words += "; stale: differs from the packaged skill, run install again" if entry["stale"] else ""
+            print(f"{entry['agent']:<7} {entry['path']}  {words}")
+        for note in notes:
+            print(f"note: {note}")
+    if problems:
+        print("error: " + message, file=sys.stderr)
+    return EXIT_ERROR if problems else EXIT_OK
 
 
 HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
-    HandCommand("auth", "Manage the password using a transient operator token", _auth_arguments, _auth),
+    HandCommand("auth", "Manage the password and browser sessions using a transient operator token", _auth_arguments, _auth),
     HandCommand("clients", "Manage API clients using a transient operator token", _clients_arguments, _clients),
     HandCommand("doctor", "Run the service's self checks, including pg_dump", _doctor_arguments, _doctor),
     HandCommand("config", "Export or preview and apply configuration through the running service",
@@ -1150,7 +1678,7 @@ HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
     HandCommand("wait", "Wait until a task needs you, ends, or the timeout passes (exit 6)", _wait_arguments, _wait),
     HandCommand("schedule-log", "Print a command schedule run's log as it was written (--tail N: its last N lines)",
                 _schedule_log_arguments, _schedule_log),
-    HandCommand("skill", "Print the directory (path) or the text (show) of the skill packaged with Looper",
+    HandCommand("skill", "Print (path, show), install, check (status) or remove (uninstall) the packaged skill",
                 _skill_arguments, _skill),
 )}
 
@@ -1231,7 +1759,8 @@ def _add_property(parser: Parser, name: str, schema: Mapping[str, Any]) -> None:
         parser.add_argument(flag, type=_json_value, metavar="JSON", **common)
 
 
-def _add_operation(parser: Parser, operation: Generated, *, help_texts: Mapping[str, str] | None = None) -> None:
+def _add_operation(parser: Parser, operation: Generated, *, help_texts: Mapping[str, str] | None = None,
+                   omit: tuple[str, ...] = ()) -> None:
     parser.set_defaults(_generated=operation)
     if operation.operator_only:
         if "url" in operation.properties:
@@ -1246,7 +1775,7 @@ def _add_operation(parser: Parser, operation: Generated, *, help_texts: Mapping[
     parser.add_argument("--body", metavar="PATH", default=argparse.SUPPRESS,
                         help="a JSON object (file, or '-' for stdin) used as the base; options override its keys")
     for name, schema in operation.properties.items():
-        if name not in ("body", "help"):
+        if name not in ("body", "help", *omit):
             if operation.path == API_PREFIX + "/llmrec_settings/update" and name == "enabled":
                 # Accept the documented explicit value while keeping the existing switch forms.
                 parser.add_argument("--enabled", type=_boolean_value, nargs="?", const=True,
@@ -1393,7 +1922,7 @@ def _create_title(requirement: str) -> str:
 def _run_create(args: argparse.Namespace, ctx: Context) -> int:
     operation: Generated = args._generated
     start: Generated | None = args._start_operation
-    if args.start and start is None:
+    if args.start_after and start is None:
         raise UsageError("this Looper version has no task_control.start operation; upgrade the service")
     body = request_body(args, operation)
     if not isinstance(body.get("project"), str) or not body["project"].strip():
@@ -1408,12 +1937,12 @@ def _run_create(args: argparse.Namespace, ctx: Context) -> int:
         raise CliError("the create response has no task id; cannot identify the new task")
     if answer.get("status") == "ok" and not ctx.as_json:
         print(task_id, flush=True)
-        if not args.start:
+        if not args.start_after:
             print(f"ready; start it with: loopercli start {task_id}")
             return EXIT_OK
-    if not args.start or answer.get("status") != "ok":
+    if not args.start_after or answer.get("status") != "ok":
         code = finish(status, answer, ctx.as_json, ctx.session)
-        if args.start and answer.get("status") == "needs_confirmation":
+        if args.start_after and answer.get("status") == "needs_confirmation":
             print("--start applies after loopercli confirm; then run loopercli start TASK with the new task id.",
                   file=sys.stderr if ctx.as_json else sys.stdout)
         return code
@@ -1489,8 +2018,9 @@ def _add_aliases(commands: Any, found: Mapping[tuple[str, str], Generated], take
                               "Omit for the project's default.",
             "base": "Branch, tag or commit for a worktree task (default: the directory's checked-out revision).",
             "profiles": "Agent Profile ids or names for the task's roles (JSON object).",
-        })
-        sub.add_argument("--start", action="store_true", help="start the new task after successful creation")
+        }, omit=("start",))  # --start below creates, then starts with task_control.start
+        sub.add_argument("--start", dest="start_after", action="store_true",
+                         help="start the new task after successful creation")
         sub.set_defaults(_run=_run_create, _start_operation=found.get(("task-control", "start")),
                          _usage=sub.format_usage())
     if (sub := alias("list", ("tasks", "list"), "List tasks (the options of tasks list)")) is not None:

@@ -23,7 +23,7 @@ from ..db import agent_spawns, llm_records, role_configs
 from ..db.connection import get_pool
 from ..db.agent_spawns import FINISHED, CancelReason, SpawnState
 from ..db.tasks import ACTIVE_STATUSES
-from . import admission, spawn
+from . import admission, git_jail, spawn
 from .agent_settings import Access, AgentType, Launch, load_agent_settings
 from .run_usage import CostStatus, cost_status
 from .runtimes import ReadOnly
@@ -141,7 +141,7 @@ class SpawnService:
             if caller.parent.task_id:
                 try:
                     await activity.insert_activity(task_id=caller.parent.task_id,
-                        worker=caller.seat or caller.role, kind="subagent_refused", summary=str(exc),
+                        worker=caller.seat or caller.role, kind="subagent_refused", category=activity.ActivityCategory.PROGRESS, summary=str(exc),
                         metadata={"reason": exc.reason.value}, pool=self.pool)
                 except (asyncpg.PostgresError, asyncpg.InterfaceError, TimeoutError, OSError):
                     logger.warning("could not record explorer refusal", exc_info=True)
@@ -292,6 +292,7 @@ class SpawnService:
                                              notes=ProjectExecution.from_row(project).notes_on)
             launch = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE)
             if launch.read_only_mode is ReadOnly.TOOLS:
+                git_jail.add_workspace_root(self.runtime_root)
                 checkout = await asyncio.to_thread(explorer_checkout.prepare, directory,
                     self.runtime_root / ".local" / "explorers" / str(spawn_id))
                 directory = checkout.cwd
@@ -320,7 +321,7 @@ class SpawnService:
                     async def on_wait(message):
                         from ..db import activity
                         await activity.insert_activity(task_id=row["task_id"], worker=child.agent_id,
-                            kind="subagent_wait", summary=f"Explorer {spawn_id}: {message}",
+                            kind="subagent_wait", category=activity.ActivityCategory.PROGRESS, summary=f"Explorer {spawn_id}: {message}",
                             metadata={"spawn_id": spawn_id}, pool=self.pool)
 
                     admission_stack = AsyncExitStack()
@@ -588,7 +589,7 @@ class SpawnService:
         handle = None
         admitted = False
         try:
-            manifest = keeper_module.read_json(directory / keeper_module.MANIFEST) or {}
+            manifest = await keeper_module.read_json_off_loop(directory / keeper_module.MANIFEST) or {}
             if (manifest.get("role") != "explorer" or manifest.get("record_id") != row["child_record_id"]
                     or manifest.get("task_id") != row["task_id"]):
                 return False

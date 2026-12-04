@@ -104,7 +104,7 @@
     "dsh/planner": "0faad4cc7fe268ef44948b6f7d8b0c63e2e80051c69ea7d6732af84b7dae2319",
     "dsh/worker": "bcb5c3ee85ee359f803eb655124cc6f90bedb420dad446a879256734934ddf1c",
     "dsh/reviewer": "bcb5c3ee85ee359f803eb655124cc6f90bedb420dad446a879256734934ddf1c",
-    "dsh/processor": "15076fde132a83ccc81b98a09faba375f6cd6cccf22c2c7b98c0b9c95a32622b",
+    "dsh/processor": "d189f126181f64d67835f9ad32fab2c4e3a2438b95f5436f34c9651d47ce5aa5",
     "dsh/none": "bcb5c3ee85ee359f803eb655124cc6f90bedb420dad446a879256734934ddf1c",
     "dsh/consult": "28643073ac33ff99941bd85872efb1c0084350640daf6c244cb0b959d8b6f14d",
     "grok/manager": "b3604d7ea4b7d6ce7eed08e783b522ac3648c208620c47bf0845a7b0eded5a0b",

@@ -37,11 +37,11 @@ RUNTIME_TYPE = _object({
     "auth_kinds": _array(PROVIDER_AUTH), "supported_models": _NULL_STRINGS,
     "effort_levels": _NULL_STRINGS, "in_process": _BOOL,
     "can_replace_system_prompt": _BOOL, "replace_system_prompt_refusal": _NULL_STR,
-    "loads_operator_config": _BOOL,
+    "replaces_prompt_without_tools": _BOOL, "loads_operator_config": _BOOL,
     "can_interrupt": _BOOL, "probe_error": _NULL_STR,
 }, ["type", "label", "default_executable", "runtime_id", "protocols", "translated_protocols", "capabilities", "roles",
     "auth_kinds", "supported_models", "in_process", "can_replace_system_prompt",
-    "replace_system_prompt_refusal", "can_interrupt", "loads_operator_config"], closed=True)
+    "replace_system_prompt_refusal", "replaces_prompt_without_tools", "can_interrupt", "loads_operator_config"], closed=True)
 RUNTIME = _object({
     "runtime_id": _STR, "name": _STR, "type": _STR, "type_label": _STR, "launcher": _STR,
     "executable": _STR, "default_executable": _NULL_STR, "path": _NULL_STR,
@@ -96,10 +96,15 @@ PROFILE_MODEL = _object({name: MODEL["properties"][name]
                          for name in ("model_id", "name", "protocol", "provider_id")}, closed=True)
 PROFILE_PROVIDER = _object({name: PROVIDER["properties"][name]
                             for name in ("provider_id", "name", "vendor_type", "auth", "enabled")}, closed=True)
+PLUGIN_VIEW = _object({"id": _STR, "name": _STR, "version": _STR, "fingerprint": _STR, "config_sha256": _STR},
+                      closed=True)
+# What a read shows of a profile's engine options: plugin names, versions and short fingerprints, never the config.
+ENGINE_OPTIONS_VIEW = _object({"dsh_plugins": _array(PLUGIN_VIEW), "unreadable": _STR}, ["dsh_plugins"], closed=True)
 AGENT_PROFILE = _object({
     "profile_id": _STR, "name": _STR, "model_id": _STR, "model": PROFILE_MODEL,
     "model_path": {"type": "string", "enum": ["direct", "translated"]},
     "effort": _NULL_STR, "agent_teams": _BOOL, "web_search": _BOOL, "custom_prompt": _STR, "fallback_profile_id": _NULL_STR,
+    "engine_options": ENGINE_OPTIONS_VIEW,
     "runtime_id": _STR, "runtime_name": _STR, "runtime_type": _STR,
     "provider_id": _STR, "provider_name": _STR, "provider": PROFILE_PROVIDER,
     "builtin": _BOOL, "roles": _array(ROLE), "used_by": PROFILE_USED_BY,

@@ -1,0 +1,643 @@
+import { useCallback, useEffect, useId, useState } from "react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  Ban,
+  CheckCircle2,
+  ChevronDown,
+  ExternalLink,
+  Link2,
+  Loader2,
+  Puzzle,
+  RefreshCw,
+} from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardHeader } from "@/components/ui/card";
+import {
+  fetchModelUses,
+  type ModelUseFollows,
+  type ModelUseItem,
+  type ModelUseOverrides,
+} from "@/lib/api-model-uses";
+import { settingsHref } from "@/lib/settings-pages";
+import { settingsTargetHash } from "@/lib/settings-target";
+import { cn } from "@/lib/utils";
+
+const GROUP_ORDER = [
+  "conversation",
+  "task_execution",
+  "message_processing",
+  "review_advice",
+  "memory",
+] as const;
+
+const GROUP_LABELS: Record<string, { title: string; hint: string }> = {
+  conversation: { title: "对话", hint: "与操作者交互的常驻管家会话及其派生回合" },
+  task_execution: { title: "任务执行", hint: "任务规划、步骤执行、评审、咨询、探索与任务管家" },
+  message_processing: { title: "消息处理", hint: "消息订阅读取、线索提取、意图分类与回溯（processor 共用同一角色配置）" },
+  review_advice: { title: "建议与审查", hint: "运行建议、建议核验与对外动作审查" },
+  memory: { title: "记忆", hint: "私密运行中的记忆起草与记忆复盘" },
+};
+
+const USE_COPY: Record<string, { title: string; purpose: string }> = {
+  manager: { title: "管家", purpose: "与操作者对话的常驻会话。" },
+  "manager.background": { title: "管家后台巡检", purpose: "会话空闲时自动执行的管家回合。" },
+  "manager.handoff": { title: "管家切换交接", purpose: "当前管家会话切换至另一 Profile 前写出的交接回合。" },
+  planner: { title: "规划者", purpose: "拆解任务计划并维持任务的常驻会话。" },
+  worker: { title: "执行者", purpose: "执行任务的单个步骤。" },
+  reviewer: { title: "评审者", purpose: "验收任务的单个步骤。" },
+  consult: { title: "房间咨询", purpose: "以所跟随的执行者或评审者座位身份回答只读问题。" },
+  explorer: { title: "探索者", purpose: "在不修改项目的前提下只读探索项目。" },
+  task_manager: { title: "任务管家", purpose: "运行在 Claude Code 沙箱内的操作者任务管家。" },
+  gate: { title: "关卡答复", purpose: "规划者响应用户关卡的回合。" },
+  "processor.subscription": { title: "消息处理 · 订阅", purpose: "不带工具读取订阅的新消息。" },
+  "processor.extraction": { title: "消息处理 · 线索提取", purpose: "不带工具从消息中提取线索。" },
+  "processor.intent_recognition": { title: "消息处理 · 意图识别", purpose: "不带工具对消息意图进行分类。" },
+  "processor.leads_backfill": { title: "消息处理 · 线索回溯", purpose: "不带工具从历史消息中回溯线索。" },
+  leads_check: { title: "线索核验", purpose: "不带工具复核线索提取的结果。" },
+  advisor: { title: "顾问", purpose: "不带工具为其他运行提供建议。" },
+  advice_check: { title: "建议核验", purpose: "不带工具核验另一运行拟采纳的建议。" },
+  outbound_check: { title: "对外动作审查", purpose: "在对外动作发出前进行审查。" },
+  memory_draft: { title: "记忆草稿", purpose: "在私密运行中不带工具起草记忆笔记。" },
+  memory_retro: { title: "记忆复盘", purpose: "在私密运行中复盘记忆，无内置默认 Profile。" },
+};
+
+const FOLLOWS_LABELS: Record<ModelUseFollows, string> = {
+  manager: "管家 (manager)",
+  previous_session: "旧会话",
+  seat: "执行者 / 评审者座位",
+  planner: "规划者 (planner)",
+};
+
+const REQUIREMENT_LABELS: Record<string, string> = {
+  NO_TOOLS: "需无工具模式",
+  RESIDENT_SESSION: "需常驻会话",
+  READ_ONLY_ENFORCED: "需强制只读",
+  CLAUDE_CODE_SANDBOX: "仅限 Claude Code 沙箱",
+  NOT_GATEWAY_TRANSLATED: "禁止网关翻译",
+  PLATFORM_TOOLS: "需平台工具模式",
+};
+
+const SIDE_EFFECT_LABELS: Record<string, string> = {
+  INVALIDATES_SUBSCRIPTIONS: "修改会使已确认订阅失效",
+  OPERATOR_ONLY: "仅操作者可改",
+  RUNNING_STEPS_KEEP_OLD: "运行中的步骤沿用旧配置",
+};
+
+const INCOMPATIBILITY_LABELS: Record<string, string> = {
+  runtime_lacks_no_tools: "运行时不支持无工具模式",
+  runtime_lacks_resident_session: "运行时不支持常驻会话",
+  read_only_not_enforced: "运行时无法强制只读",
+  not_claude_code: "仅支持 Claude Code 运行时",
+  gateway_translated: "不支持经本地网关翻译的 Profile",
+  runtime_lacks_role_capabilities: "运行时缺少该角色所需能力",
+  runtime_excludes_role: "运行时不支持该角色",
+  runtime_unknown: "未知运行时",
+  binding_invalid: "Profile 绑定配置无效",
+  provider_disabled: "Provider 已停用",
+  api_key_missing: "Provider 未配置 API Key",
+  price_blocks_cap: "模型缺少完整价格，无法执行费用上限",
+  restricted_sessions_unsupported: "运行时不支持受限会话（仅平台工具）",
+};
+
+const OVERRIDE_LAYERS: readonly {
+  key: keyof ModelUseOverrides;
+  label: string;
+  href: string;
+  linkText: string;
+}[] = [
+  { key: "project", label: "项目覆盖", href: settingsHref("profiles"), linkText: "前往 Agent Profiles 查看项目引用" },
+  { key: "task", label: "任务覆盖", href: "#tasks", linkText: "前往任务页" },
+  { key: "schedule", label: "定时任务覆盖", href: "#schedules", linkText: "前往定时任务页" },
+  { key: "manager", label: "场景管家覆盖", href: settingsHref("managers"), linkText: "前往 Managers 设置" },
+  { key: "conversation", label: "对话会话覆盖", href: "#chat", linkText: "前往对话页" },
+];
+
+/** Roles that have an existing row on Settings → Roles. */
+const ROLES_ON_ROLES_PAGE = new Set([
+  "manager",
+  "planner",
+  "worker",
+  "reviewer",
+  "processor",
+  "advisor",
+  "advice_check",
+  "leads_check",
+  "outbound_check",
+  "memory_retro",
+]);
+
+function isUnconfigured(use: ModelUseItem): boolean {
+  return use.no_default && (use.layer === "builtin" || use.layer === null || use.profile === null);
+}
+
+function overrideTotal(overrides: ModelUseOverrides): number {
+  return overrides.project + overrides.task + overrides.schedule + overrides.manager + overrides.conversation;
+}
+
+function problemText(problem: string): string {
+  const translated = INCOMPATIBILITY_LABELS[problem];
+  if (translated) return `${translated}（${problem}）`;
+  // The server can also phrase the check as a sentence ending in one or more typed reason codes.
+  const prefix = "the profile is incompatible with this use: ";
+  if (problem.startsWith(prefix)) {
+    const codes = problem.slice(prefix.length).split(", ");
+    if (codes.every((code) => code in INCOMPATIBILITY_LABELS)) {
+      return prefix + codes.map((code) => `${INCOMPATIBILITY_LABELS[code]}（${code}）`).join(", ");
+    }
+  }
+  return problem;
+}
+
+function groupUses(uses: ModelUseItem[]): { id: string; uses: ModelUseItem[] }[] {
+  const buckets = new Map<string, ModelUseItem[]>();
+  for (const id of GROUP_ORDER) buckets.set(id, []);
+  for (const item of uses) {
+    const list = buckets.get(item.group);
+    if (list) list.push(item);
+    else buckets.set(item.group, [item]);
+  }
+  const result: { id: string; uses: ModelUseItem[] }[] = [];
+  for (const [id, list] of buckets.entries()) {
+    if (list.length > 0) result.push({ id, uses: list });
+  }
+  return result;
+}
+
+function SourceLayer({ use, unconfigured }: { use: ModelUseItem; unconfigured: boolean }) {
+  if (unconfigured) {
+    return <span className="text-warning">无内置默认（未配置）</span>;
+  }
+  if (use.layer === "system") {
+    return (
+      <a
+        href={settingsHref("roles", "shared")}
+        className="text-foreground underline decoration-border underline-offset-2 hover:decoration-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        共享默认 (system)
+      </a>
+    );
+  }
+  if (use.layer === "role") {
+    if (ROLES_ON_ROLES_PAGE.has(use.role)) {
+      return (
+        <a
+          href={settingsHref("roles", use.role)}
+          className="text-foreground underline decoration-border underline-offset-2 hover:decoration-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          角色设置 (role)
+        </a>
+      );
+    }
+    return <span className="text-foreground">角色设置 (role)</span>;
+  }
+  if (use.layer === "builtin") {
+    return <span className="text-muted-foreground">内置默认 (builtin)</span>;
+  }
+  if (use.follows === "seat") {
+    return <span className="text-muted-foreground">{use.profile ? "跟随座位（来源不同）" : "按座位分别解析"}</span>;
+  }
+  return <span className="text-muted-foreground">未知来源</span>;
+}
+
+function ModelUseRow({ use }: { use: ModelUseItem }) {
+  const baseId = useId();
+  const [overridesOpen, setOverridesOpen] = useState(false);
+  const [compatOpen, setCompatOpen] = useState(false);
+
+  const copy = USE_COPY[use.id];
+  const title = copy?.title ?? use.id;
+  const purpose = copy?.purpose ?? use.purpose;
+  const unconfigured = isUnconfigured(use);
+  const totalOverrides = overrideTotal(use.overrides);
+  const compatible = use.compatible_profiles.filter((item) => item.compatible);
+  const incompatible = use.compatible_profiles.filter((item) => !item.compatible);
+  const plugins = use.profile?.engine_options?.dsh_plugins ?? [];
+  const unreadableOptions = use.profile?.engine_options?.unreadable;
+
+  const overridesPanelId = `${baseId}-overrides`;
+  const compatPanelId = `${baseId}-compat`;
+
+  return (
+    <li data-model-use-id={use.id} className="space-y-3 px-5 py-4">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold text-foreground">{title}</h3>
+            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">{use.id}</code>
+            {use.follows && (
+              <Badge variant="outline" className="gap-1">
+                <Link2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                跟随 {FOLLOWS_LABELS[use.follows] ?? use.follows}
+              </Badge>
+            )}
+          </div>
+          <p className="text-xs text-muted-foreground">
+            {purpose}
+            {use.id.startsWith("processor.") && <span className="ml-1.5 text-muted-foreground/80">（共用 processor 角色设置）</span>}
+            {use.follows && <span className="ml-1.5 text-muted-foreground/80">（派生使用点，不可单独配置）</span>}
+          </p>
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {unconfigured ? (
+            <Badge variant="warning" className="gap-1">
+              <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+              未配置，不会运行
+            </Badge>
+          ) : use.problem ? (
+            <Badge variant="destructive" className="gap-1">
+              <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
+              不可运行
+            </Badge>
+          ) : use.profile === null && use.follows === "seat" ? (
+            <Badge variant="outline">按座位检查</Badge>
+          ) : (
+            <Badge variant="success" className="gap-1">
+              <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+              静态检查通过
+            </Badge>
+          )}
+        </div>
+      </div>
+
+      {/* Effective Profile & Source Layer */}
+      <div className="rounded-md border border-border/80 bg-muted/40 px-3.5 py-2.5 text-xs">
+        {use.profile ? (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+              <span className="text-muted-foreground">生效 Profile：</span>
+              {use.profile.profile_id ? (
+                <a
+                  href={settingsTargetHash("profile", use.profile.profile_id)}
+                  className="font-medium text-foreground underline decoration-border underline-offset-2 hover:decoration-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  {use.profile.name}
+                </a>
+              ) : (
+                <span className="font-medium text-foreground">{use.profile.name}</span>
+              )}
+              <span className="text-muted-foreground" aria-hidden="true">·</span>
+              <span className="text-muted-foreground">
+                运行时 <span className="text-foreground">{use.profile.runtime}</span>
+              </span>
+              <span className="text-muted-foreground" aria-hidden="true">·</span>
+              <span className="min-w-0 break-all text-muted-foreground">
+                模型 <code className="font-mono text-foreground">{use.profile.model}</code>
+              </span>
+              <span className="text-muted-foreground" aria-hidden="true">·</span>
+              {use.profile.effort === "off" ? (
+                <Badge variant="outline" className="font-mono">推理关闭 (off)</Badge>
+              ) : (
+                <span className="text-muted-foreground">
+                  推理强度 <span className="font-mono text-foreground">{use.profile.effort ?? "默认"}</span>
+                </span>
+              )}
+              <span className="text-muted-foreground" aria-hidden="true">·</span>
+              <span className="text-muted-foreground">
+                来源：<SourceLayer use={use} unconfigured={unconfigured} />
+              </span>
+            </div>
+
+            {plugins.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <span className="inline-flex items-center gap-1 text-muted-foreground">
+                  <Puzzle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  DSH 插件：
+                </span>
+                {plugins.map((plugin) => (
+                  <Badge
+                    key={plugin.id}
+                    variant="outline"
+                    className="font-mono"
+                    title={`id: ${plugin.id} · fingerprint: ${plugin.fingerprint}`}
+                  >
+                    {plugin.name}@{plugin.version}
+                  </Badge>
+                ))}
+              </div>
+            )}
+
+            {unreadableOptions && (
+              <p className="flex items-start gap-1.5 text-warning">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>引擎选项无法读取：{unreadableOptions}</span>
+              </p>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+            <span>
+              {use.follows === "seat"
+                ? "跟随执行者 / 评审者座位（两者当前配置不同，按实际座位解析）"
+                : "当前无生效 Profile"}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              来源：<SourceLayer use={use} unconfigured={unconfigured} />
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Prominent no_default + unconfigured warning */}
+      {unconfigured && (
+        <div
+          data-unconfigured-warning="true"
+          role="status"
+          className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-xs text-warning"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <div className="min-w-0 space-y-0.5">
+            <p className="font-medium">未配置，不会运行：此使用点无内置默认 Profile，必须显式选择兼容的 Agent Profile 才会运行。</p>
+            {use.problem && <p className="break-words text-warning/90">{problemText(use.problem)}</p>}
+          </div>
+        </div>
+      )}
+
+      {/* Non-runnable problem callout (when not solely covered by unconfigured warning) */}
+      {use.problem && !unconfigured && (
+        <div
+          data-problem-alert="true"
+          role="status"
+          className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <div className="min-w-0 space-y-0.5">
+            <p className="font-medium">当前不可运行</p>
+            <p className="break-words">{problemText(use.problem)}</p>
+          </div>
+        </div>
+      )}
+
+      {/* Constraints & Side effects */}
+      {(use.requires.length > 0 || use.side_effects.length > 0) && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          {use.requires.map((req) => (
+            <Badge key={req} variant="outline" className="text-[11px] font-normal">
+              {REQUIREMENT_LABELS[req] ?? req}
+            </Badge>
+          ))}
+          {use.side_effects.map((effect) => (
+            <Badge
+              key={effect}
+              variant={effect === "INVALIDATES_SUBSCRIPTIONS" ? "warning" : "outline"}
+              className="text-[11px] font-normal"
+            >
+              {SIDE_EFFECT_LABELS[effect] ?? effect}
+            </Badge>
+          ))}
+        </div>
+      )}
+
+      {/* Expandable disclosures: Overrides & Compatibility */}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
+        {totalOverrides > 0 ? (
+          <button
+            type="button"
+            data-toggle="overrides"
+            aria-expanded={overridesOpen}
+            aria-controls={overridesPanelId}
+            onClick={() => setOverridesOpen((open) => !open)}
+            className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 pointer-coarse:min-h-11 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <ChevronDown
+              aria-hidden="true"
+              className={cn(
+                "h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none",
+                !overridesOpen && "-rotate-90",
+              )}
+            />
+            另有 {totalOverrides} 处覆盖
+          </button>
+        ) : (
+          <span className="px-1 text-muted-foreground">无其他层覆盖</span>
+        )}
+
+        {use.compatible_profiles.length > 0 && (
+          <button
+            type="button"
+            data-toggle="compatibility"
+            aria-expanded={compatOpen}
+            aria-controls={compatPanelId}
+            onClick={() => setCompatOpen((open) => !open)}
+            className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 pointer-coarse:min-h-11 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <ChevronDown
+              aria-hidden="true"
+              className={cn(
+                "h-3.5 w-3.5 shrink-0 transition-transform duration-150 motion-reduce:transition-none",
+                !compatOpen && "-rotate-90",
+              )}
+            />
+            <span>
+              可选 Profile：{compatible.length} 兼容
+              {incompatible.length > 0 ? ` · ${incompatible.length} 个不兼容` : " · 全部兼容"}
+            </span>
+          </button>
+        )}
+      </div>
+
+      {/* Overrides expanded panel */}
+      {totalOverrides > 0 && (
+        <div
+          id={overridesPanelId}
+          data-panel="overrides"
+          hidden={!overridesOpen}
+          className="rounded-md border border-border bg-background/60 px-3.5 py-2.5 text-xs"
+        >
+          <ul className="space-y-1.5">
+            {OVERRIDE_LAYERS.filter(({ key }) => use.overrides[key] > 0).map(({ key, label, href, linkText }) => (
+              <li key={key} className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-muted-foreground">
+                  {label}：<span className="font-medium text-foreground tabular-nums">{use.overrides[key]}</span> 处
+                </span>
+                <a
+                  href={href}
+                  className="inline-flex items-center gap-1 pointer-coarse:min-h-11 text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  {linkText}（{use.overrides[key]}）
+                  <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                </a>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {/* Compatibility expanded panel */}
+      {use.compatible_profiles.length > 0 && (
+        <div
+          id={compatPanelId}
+          data-panel="compatibility"
+          hidden={!compatOpen}
+          className="space-y-2 rounded-md border border-border bg-background/60 px-3.5 py-3 text-xs"
+        >
+          {compatible.length > 0 && (
+            <div className="space-y-1">
+              <p className="text-[11px] font-medium text-muted-foreground">兼容的 Profile（{compatible.length}）</p>
+              <ul className="flex flex-wrap gap-1.5">
+                {compatible.map((item) => (
+                  <li key={`${item.profile_id}-${item.name}`}>
+                    <Badge variant="success" className="gap-1 font-normal">
+                      <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      {item.name}
+                    </Badge>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {incompatible.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-medium text-muted-foreground">不兼容的 Profile（{incompatible.length}，不可选择）</p>
+              <ul className="divide-y divide-border/60 rounded-md border border-border/70">
+                {incompatible.map((item) => (
+                  <li
+                    key={`${item.profile_id}-${item.name}`}
+                    className="flex flex-col gap-1.5 px-3 py-2 text-muted-foreground opacity-80 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-1.5 break-words">
+                      <Ban className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span className="font-medium">{item.name || item.profile_id || "未命名 Profile"}</span>
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {item.reasons.map((reason) => (
+                        <Badge key={reason} variant="outline" className="text-[11px] font-normal text-muted-foreground">
+                          {INCOMPATIBILITY_LABELS[reason] ?? reason}
+                        </Badge>
+                      ))}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}
+
+/** Settings → 模型使用 (read-only): lists every model use point grouped by group, reading model_uses.list only. */
+export function ModelUsesSection() {
+  const [uses, setUses] = useState<ModelUseItem[] | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+
+  const reload = useCallback(() => {
+    setLoading(true);
+    setError("");
+    setRevision((value) => value + 1);
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchModelUses(controller.signal)
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        setUses(result.uses);
+        setError("");
+      })
+      .catch((reason: unknown) => {
+        if (controller.signal.aborted) return;
+        setError(reason instanceof Error ? reason.message : String(reason));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [revision]);
+
+  if (loading && !uses) {
+    return (
+      <div role="status" aria-label="正在读取模型使用" className="flex h-32 items-center justify-center gap-2 text-sm text-muted-foreground">
+        <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+        <span>正在读取模型使用…</span>
+      </div>
+    );
+  }
+
+  if (error && !uses) {
+    return (
+      <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/50 bg-destructive/10 px-5 py-4 text-sm text-destructive">
+        <span>无法读取模型使用列表：{error}</span>
+        <Button type="button" variant="outline" size="sm" onClick={reload}>
+          重试
+        </Button>
+      </div>
+    );
+  }
+
+  const items = uses ?? [];
+  if (items.length === 0) {
+    return (
+      <Card className="px-5 py-6 text-sm text-muted-foreground">
+        未找到任何模型使用点。
+      </Card>
+    );
+  }
+
+  const groups = groupUses(items);
+  const attentionCount = items.filter((item) => item.problem !== null || isUnconfigured(item)).length;
+
+  return (
+    <div className="max-w-5xl space-y-5">
+      <div className="flex flex-col gap-3 rounded-lg border border-border bg-card px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0 space-y-1 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-medium text-foreground tabular-nums">共 {items.length} 处模型使用点</span>
+            {attentionCount > 0 && (
+              <Badge variant="warning" className="gap-1 tabular-nums">
+                <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                {attentionCount} 处当前不可运行或未配置
+              </Badge>
+            )}
+          </div>
+          <p className="text-muted-foreground">
+            静态检查覆盖 Profile 能力、API Key 是否已存、网关翻译与费用上限要求；不含本机登录状态、CLI 是否安装与角色启用开关。
+          </p>
+        </div>
+        <Button type="button" variant="outline" size="sm" onClick={reload} disabled={loading} className="shrink-0 self-start sm:self-center">
+          <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} aria-hidden="true" />
+          刷新
+        </Button>
+      </div>
+
+      {error && (
+        <div role="alert" className="rounded-lg border border-destructive/50 bg-destructive/10 px-4 py-3 text-xs text-destructive">
+          刷新失败（当前展示上次读取结果）：{error}
+        </div>
+      )}
+
+      {groups.map((group) => {
+        const meta = GROUP_LABELS[group.id];
+        return (
+          <section key={group.id} data-model-use-group={group.id}>
+            <Card>
+              <CardHeader className="border-b border-border py-3.5">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <h2 className="text-sm font-semibold text-foreground">
+                    {meta?.title ?? group.id}
+                    <span className="ml-2 text-xs font-normal text-muted-foreground tabular-nums">
+                      ({group.uses.length})
+                    </span>
+                  </h2>
+                  {meta?.hint && <p className="text-xs text-muted-foreground">{meta.hint}</p>}
+                </div>
+              </CardHeader>
+              <ul className="divide-y divide-border">
+                {group.uses.map((item) => (
+                  <ModelUseRow key={item.id} use={item} />
+                ))}
+              </ul>
+            </Card>
+          </section>
+        );
+      })}
+    </div>
+  );
+}

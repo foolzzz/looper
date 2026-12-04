@@ -38,7 +38,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from . import git_safe
+from . import git_jail, git_safe
 from ..db.tasks import TaskFilter
 from . import step_workspaces as ws
 from .operator_notes import notes_key, notes_view
@@ -190,8 +190,13 @@ async def _repository(workspace: str) -> _Repository | None:
     if not Path(workspace).is_dir():
         return None  # nothing there is no repository; the task runs in place (not_git)
     try:
-        where = await ws._git(workspace, "rev-parse", "--show-toplevel", "--show-prefix", check=False,
-                              env={"GIT_DISCOVERY_ACROSS_FILESYSTEM": "1"})
+        try:
+            where = await ws._git(workspace, "rev-parse", "--show-toplevel", "--show-prefix", check=False,
+                                  env={"GIT_DISCOVERY_ACROSS_FILESYSTEM": "1"})
+        except ws.GitError as exc:
+            if exc.reason == "repository_refused:sandbox_denied" and await asyncio.to_thread(_outside_git, workspace):
+                return None
+            raise
         if where.returncode != 0:
             # Only complete discovery proves there is no parent repository; a mount-point stop does not. An invalid
             # explicit git directory ("not a git repository: ...") is still an error.
@@ -216,12 +221,63 @@ async def _repository(workspace: str) -> _Repository | None:
     return _Repository(toplevel, subdir, head.text, branch.text if branch.returncode == 0 else "")
 
 
+def _outside_git(workspace: str) -> bool:
+    """Whether ``workspace`` is a directory in Looper's own locations with no ``.git`` in it or around it: the jail
+    keeps git from looking there, and there is no repository whose directories it could be let read."""
+    here = Path(os.path.realpath(workspace))
+    return (git_jail.in_looper_location(str(here))
+            and not any(os.path.lexists(place / ".git") for place in (here, *here.parents)))
+
+
+# What a task base may be. The error names these; anything else is refused and is not passed to git.
+_BASE_ACCEPTED = (
+    "Accepted: a branch name, refs/heads/<name>, a tag name, refs/tags/<name>, HEAD, "
+    "or a hex commit id that names one object (a full id is 40 hex digits in a SHA-1 "
+    "repository and 64 in a SHA-256 repository)"
+)
+
+
+def _base_refused(base: str, toplevel: str) -> str:
+    return f"the base {base!r} is not a branch, tag or commit of {toplevel}. {_BASE_ACCEPTED}"
+
+
+def _base_unchecked(base: str, toplevel: str, *, format_read: bool = False) -> str:
+    reason = ("git did not finish checking that name" if format_read
+              else "the repository's object format could not be read")
+    return (f"could not check whether the base {base!r} is a branch, tag or commit of {toplevel}: {reason}")
+
+
 async def _base_commit(repo: _Repository, base: str) -> str:
+    """The commit ``base`` names: a full object id, ``HEAD``, or the object id of a branch or tag.
+
+    A short name is never passed to git. Git would read a file of that name in the git directory before the
+    branch, so the revision is the unambiguous form (``HEAD`` is the branch it names, or the detached commit;
+    a branch or tag is the object id ``show-ref --verify`` prints) and ``--end-of-options`` comes before it.
+    Raises ``TaskWorkspaceError`` when ``base`` is not one of those. A different error, starting with
+    "could not check", is raised when the object format could not be read, and when a git call that names
+    the revision times out after it was read, including the final ``rev-parse`` of the resolved name and the
+    repository check that runs before that command: git did not say the name is absent. Only the format-unread
+    case says the object format could not be read. Any other ``GitError`` from that rev-parse, including a
+    repository this helper refuses, is re-raised with its reason unchanged.
+    """
     if not base:
         return repo.head
-    run = await ws._git(repo.toplevel, "rev-parse", "--verify", "-q", f"{base}^{{commit}}", check=False)
+    try:
+        revision = await asyncio.to_thread(git_safe.unambiguous_revision, repo.toplevel, base)
+    except git_safe.ObjectFormatUnread as exc:
+        raise TaskWorkspaceError(
+            _base_unchecked(base, repo.toplevel, format_read=exc.format_read)) from None
+    if revision is None:
+        raise TaskWorkspaceError(_base_refused(base, repo.toplevel))
+    try:
+        run = await ws._git(repo.toplevel, "rev-parse", "--verify", "-q", "--end-of-options",
+                            f"{revision}^{{commit}}", check=False)
+    except ws.GitError as exc:
+        if str(exc).startswith("git rev-parse timed out"):
+            raise TaskWorkspaceError(_base_unchecked(base, repo.toplevel, format_read=True)) from None
+        raise
     if run.returncode != 0:
-        raise TaskWorkspaceError(f"the base {base!r} is not a branch, tag or commit of {repo.toplevel}")
+        raise TaskWorkspaceError(_base_refused(base, repo.toplevel))
     return run.text
 
 
@@ -329,6 +385,7 @@ Note = Callable[[str, str], Awaitable[None]]  # (kind, text) into the task's act
 
 
 def _worktree_path(runtime_root: Path, task_id: str) -> Path:
+    git_jail.add_workspace_root(runtime_root)
     return runtime_root / TASK_WORKTREES_DIR / task_id
 
 
@@ -492,7 +549,7 @@ async def sweep(runtime_root: Path) -> int:
             try:
                 await finish(str(row["task_id"]), completed=True)
                 removed += 1
-            except TaskWorkspaceError:
+            except (TaskWorkspaceError, ws.GitError, OSError, asyncio.TimeoutError):  # one does not stop the others
                 logger.warning("cannot finish the worktree of task %s", row["task_id"], exc_info=True)
     root = runtime_root / TASK_WORKTREES_DIR
     if root.is_dir():

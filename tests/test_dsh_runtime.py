@@ -81,11 +81,9 @@ def test_dsh_only_server_health_tracks_the_listener_not_claude(tmp_path, monkeyp
 
 def test_registry_exposes_exact_dsh_models_and_replace_refusal():
     from looper.agents.profile_registry import type_view
-    from looper.agents.runtimes.dsh import MODEL_MAP
 
     view = type_view(runtimes.adapter("dsh"))
-    assert view["supported_models"] == sorted(MODEL_MAP)
-    assert set(view["supported_models"]) == set(MODELS)
+    assert view["supported_models"] is None  # any model of a Messages provider, as for the other runtimes
     assert view["auth_kinds"] == ["api_key"]
     assert view["protocols"] == ["anthropic-messages"]
     assert view["can_replace_system_prompt"] is False
@@ -281,6 +279,8 @@ def dsh_policy(monkeypatch: pytest.MonkeyPatch):
 # The model and the effort are checked apart: every model and every effort once, none of them crossed.
 @pytest.mark.parametrize("model,effort", [
     (MODELS[0], None), (MODELS[1], ""), (MODELS[2], "low"), (MODELS[3], "high"), (MODELS[0], "max"),
+    (MODELS[1], "off"),  # thinking off: sent as is, the default (high) is unchanged
+    ("gateway/custom-model-v2", "high"),
 ])
 def test_dsh_pairing_and_binding_accept_exact_models_without_reading_a_key(dsh_policy, model, effort):
     from looper.agents.runtimes.dsh import validate_provider
@@ -289,9 +289,7 @@ def test_dsh_pairing_and_binding_accept_exact_models_without_reading_a_key(dsh_p
     check_pairing(RuntimeSpec("test", "test", dsh_policy.type), provider, model, effort)
     policy = validate_provider(provider, model, effort)
     assert policy.route == "deepseek-official"
-    assert policy.model == {"deepseek-flash": "deepseek-flash", "deepseek-flash[1m]": "deepseek-flash",
-                            "deepseek-v4-pro": "deepseek-v4-pro",
-                            "deepseek-v4-pro[1m]": "deepseek-v4-pro"}[model]
+    assert policy.model == model.removesuffix("[1m]")  # only the catalog alias differs on the wire
     assert policy.effort == (effort or "high")
     assert policy.base_url == provider.base_url
     binding = dsh_policy.bind_provider(replace(provider, api_key=PROVIDER.api_key), model, effort)
@@ -303,12 +301,8 @@ def test_dsh_pairing_and_binding_accept_exact_models_without_reading_a_key(dsh_p
     ({"auth": AuthKind.OAUTH, "oauth_runtime_type": "dsh-policy-test"}, "deepseek-flash", None),
     ({"protocols": frozenset({ApiProtocol.OPENAI_CHAT})}, "deepseek-flash", None),
     ({"protocols": frozenset({ApiProtocol.OPENAI_RESPONSES})}, "deepseek-flash", None),
-    ({}, "gpt-6.1-sol", None),
-    ({}, "deepseek-chat", None),
-    ({}, "deepseek-flash-20261020", None),
-    ({}, "deepseek-flash[1m][1m]", None),
-    ({}, "DeepSeek-flash", None),
-    ({}, "deepseek-flash", "off"),
+    ({}, "", None),
+    ({}, "   ", None),
     ({}, "deepseek-flash", "medium"),
     ({}, "deepseek-flash", "xhigh"),
     ({"base_url": "ftp://gateway.example"}, "deepseek-flash", None),
@@ -955,6 +949,25 @@ def _run_launch(tmp_path, *, budget=None, role="worker", model="deepseek-flash")
                   AgentLibrary(mcp_config=str(source), role=role), role=AgentType(role))
 
 
+@pytest.mark.parametrize("window", [200_000, 100_000, None])
+def test_dsh_cli_launch_sends_a_gateway_model_id_base_url_and_window(tmp_path, window):
+    from looper.agents.runtimes import dsh
+
+    launch = _run_launch(tmp_path, model="gateway/custom-model-v2")
+    profile = launch.settings.profile
+    resolved = profile.resolved_model
+    profile = replace(profile, resolved_model=replace(
+        resolved, model=replace(resolved.model, context_window=window),
+        endpoint=replace(resolved.endpoint, base_url="https://gateway.example/llm/v1")))
+    launch = replace(launch, settings=replace(launch.settings, profile=profile))
+    configs = {row["id"]: row["config"] for row in dsh._launch_patch(launch, tmp_path) if "config" in row}
+    assert configs["agent-default-model"] == {"provider": "deepseek-official", "model": "gateway/custom-model-v2"}
+    assert configs["llm-deepseek"]["baseURL"] == "https://gateway.example/llm/v1"
+    assert configs["llm-deepseek"]["models"] == [
+        {"id": "gateway/custom-model-v2", **({"contextWindow": window} if window else {})}]
+    assert configs["compaction-basic"]["summarizationModel"] == "gateway/custom-model-v2"
+
+
 @pytest.mark.parametrize("platform_bridge", [False, True])
 def test_dsh_roleless_launch_has_no_platform_tools(tmp_path, platform_bridge):
     from looper.agents.runtimes import dsh
@@ -1477,9 +1490,10 @@ def test_dsh_is_registered_with_only_implemented_capabilities():
     runtime = runtimes.adapter("dsh")
     assert isinstance(runtime, DshRuntime)
     assert runtime.default_executable == "dsh"
-    assert runtime.capabilities == frozenset({Capability.RUN, Capability.MCP,
-                                              Capability.RESIDENT_SESSION, Capability.RESUME})
+    assert runtime.capabilities == frozenset({Capability.RUN, Capability.MCP, Capability.RESIDENT_SESSION,
+                                              Capability.RESUME, Capability.NO_TOOLS})
     assert not runtime.run_input and not runtime.can_replace_system_prompt
+    assert runtime.replaces_prompt_without_tools
     assert runtime.resident_transport is ResidentTransport.PER_TURN
     from looper.agents.runtimes.dsh import ResidentDsh
     assert isinstance(runtime.resident_session("owner"), ResidentDsh)

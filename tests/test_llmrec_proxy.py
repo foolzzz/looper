@@ -360,7 +360,7 @@ def test_recording_uses_launch_proxy_not_server_proxy(tmp_path, monkeypatch, sou
                 await writer.wait_closed()
 
         server = await asyncio.start_server(forward, '127.0.0.1', 0)
-        proxy = Proxy(tmp_path, sink=Sink(), connect_s=0.2)
+        proxy = Proxy(tmp_path, sink=Sink())
         await proxy.start()
         try:
             profile = builtin_resolved_profile()
@@ -423,7 +423,7 @@ def test_route_proxy_bypass_and_explicit_empty_environment(tmp_path, monkeypatch
             value = replace(route(tmp_path, upstream.base_url), proxy_env=proxy_env)
             assert _upstream_proxy(value, 'http://model.example.invalid') == external_proxy
             value.write(tmp_path / ROUTES_DIR / f'{value.id}.json')
-            proxy = Proxy(tmp_path, sink=Sink(), connect_s=0.2)
+            proxy = Proxy(tmp_path, sink=Sink())
             await proxy.start()
             try:
                 async with httpx.AsyncClient(trust_env=False) as client:
@@ -431,6 +431,24 @@ def test_route_proxy_bypass_and_explicit_empty_environment(tmp_path, monkeypatch
                                                 headers={'authorization': 'Bearer test-key'}, json={})
                 assert response.status_code == 200
                 assert len(upstream.requests) == 1
+            finally:
+                await proxy.close(grace_s=0)
+    asyncio.run(asyncio.wait_for(check(), 5))
+
+
+def test_root_upstream_receives_the_messages_codec_path(tmp_path):
+    """The api runtime's Messages codec requests <route>/v1/messages; an upstream saved as the root gets /v1/messages."""
+    async def check():
+        async with FakeModelAPI([ResponseScript(events=events())]) as upstream:
+            value = route(tmp_path, upstream.base_url.removesuffix('/v1'))
+            proxy = Proxy(tmp_path, sink=Sink())
+            await proxy.start()
+            try:
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    response = await client.post(f'http://127.0.0.1:{proxy.port}/r/{value.id}/v1/messages',
+                                                headers={'authorization': 'Bearer test-key'}, json={})
+                assert response.status_code == 200
+                assert [request.path for request in upstream.requests] == ['/v1/messages']
             finally:
                 await proxy.close(grace_s=0)
     asyncio.run(asyncio.wait_for(check(), 5))

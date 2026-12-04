@@ -33,10 +33,39 @@ MAX_MERGED = 3
 MERGED_REPLY = "（已并入上一条的回复）"
 
 
-def enabled(manager_id: str) -> bool:
+class MidTurnMode(str, Enum):
+    OFF = "off"  # nothing joins a running turn
+    ON_DEMAND = "on_demand"  # only a message sent with delivery=steer may join
+    ALL = "all"  # every eligible operator message may join, with or without the field
+
+
+def mode(manager_id: str) -> MidTurnMode:
     from .managers_api import DEFAULT_MANAGER_ID
 
-    return manager_id == DEFAULT_MANAGER_ID and chat_settings.mid_turn_input_enabled()
+    if manager_id != DEFAULT_MANAGER_ID:
+        return MidTurnMode.OFF
+    if chat_settings.mid_turn_input_enabled():
+        return MidTurnMode.ALL
+    return MidTurnMode.ON_DEMAND if chat_settings.mid_turn_on_demand() else MidTurnMode.OFF
+
+
+def enabled(manager_id: str) -> bool:
+    return mode(manager_id) is not MidTurnMode.OFF
+
+
+def _delivery(envelope: MessageEnvelope) -> str | None:
+    value = envelope.payload.get("delivery")
+    return value if value in ("queue", "steer") else None
+
+
+def can_steer(agent: ManagerAgent) -> bool:
+    """Whether a message sent with delivery=steer to this Manager may join its running turn right now."""
+    session_now = getattr(agent, "_session_now", None)
+    session = session_now() if session_now is not None else None
+    if session is None:
+        return False
+    return (enabled(agent.agent_id) and Capability.MID_TURN_INPUT in session.claude_runtime.capabilities
+            and isinstance(session.claude, MidTurnInput))
 
 
 class MergedKind(str, Enum):
@@ -64,10 +93,13 @@ class MergedInput:
     input_text: str
     kind: MergedKind = MergedKind.OPERATOR_MESSAGE
     delivered: bool = False
+    delivery: str | None = None
 
     def metadata(self, *, delivery: turn_metrics.TurnDelivery, started_at: datetime) -> dict[str, Any]:
         result = {"message_id": self.envelope.message_id, "chat": self.chat,
                   "received_at": self.envelope.timestamp, "kind": self.kind.value}
+        if self.delivery is not None:
+            result["delivery"] = self.delivery
         times = self.token.times
         if times is not None:
             from .tiers.manager import _message_origin
@@ -242,6 +274,14 @@ class MidTurnInputs:
             if previous is not None:
                 await asyncio.shield(previous)
             if not await self._try_merge(session, envelope) and self.agent._running:
+                if _delivery(envelope) == "steer":
+                    logger.info("steer message %s was not merged; queued for its own turn", envelope.message_id)
+                    try:
+                        async with asyncio.timeout(5):
+                            await self.agent._send_status(envelope, "已排队", phase=True, steer="queued")
+                    except Exception:
+                        logger.warning("could not show that steer message %s is queued", envelope.message_id,
+                                       exc_info=True)
                 self.agent._router.dispatch(session, envelope)
 
         task = asyncio.create_task(settle())
@@ -259,6 +299,17 @@ class MidTurnInputs:
         task.add_done_callback(finished)
         return True  # this task now owns dispatch or merged delivery
 
+    async def _mark_consumed(self, envelope: MessageEnvelope, token: TurnToken) -> None:
+        """Make the consumption durable; a failure leaves today's at-least-once replay in charge."""
+        bus = getattr(self.agent, "_bus", None)
+        if bus is None:
+            return
+        try:
+            await bus.mark_consumed(envelope, token.message_id)
+        except Exception:
+            logger.warning("could not record that %s was consumed into %s", envelope.message_id, token.message_id,
+                           exc_info=True)
+
     async def _try_merge(self, session: ManagerSession, envelope: MessageEnvelope) -> bool:
         try:
             return await self._merge(session, envelope)
@@ -267,7 +318,11 @@ class MidTurnInputs:
             return False
 
     async def _merge(self, session: ManagerSession, envelope: MessageEnvelope) -> bool:
-        if not enabled(self.agent.agent_id) or envelope.message_type is not MessageType.USER_MESSAGE:
+        current = mode(self.agent.agent_id)
+        delivery = _delivery(envelope)
+        # Decided here, behind the settlement chain, so a message queued behind an unsettled steer keeps its order.
+        if (current is MidTurnMode.OFF or envelope.message_type is not MessageType.USER_MESSAGE
+                or delivery == "queue" or (delivery is None and current is not MidTurnMode.ALL)):
             return False
         token = session.running_token
         running = self._turns.get(token.message_id) if token is not None else None
@@ -315,7 +370,7 @@ class MidTurnInputs:
             merged_token = self.agent._turns.find(envelope.message_id) or self.agent._register_turn(envelope)
             # A stop from the addition's chat must reach the original even while stdin drains.
             self._parents[envelope.message_id] = token.message_id
-            item = MergedInput(envelope, merged_token, self._chat(envelope)[2] or "", message)
+            item = MergedInput(envelope, merged_token, self._chat(envelope)[2] or "", message, delivery=delivery)
             pending = PendingInput(item)
             running.pending[envelope.message_id] = pending
         written = False
@@ -363,6 +418,8 @@ class MidTurnInputs:
                             self.agent.ops.stop_turn(turn)
                         self.agent.ops.begin_turn(turn, merged_token.binding, session_key=session.key)
                         self.agent.ops.publish_binding(merged_token.binding, session_key=session.key)
+                    # Once B's tool binding exists: a restart from here on must not replay what B already ran.
+                    await self._mark_consumed(envelope, token)
                 if event.get("type") == "result" and event.get("parent_tool_use_id") is None:
                     native.completed = True
                     await self._release_admission(envelope.message_id)
@@ -385,11 +442,13 @@ class MidTurnInputs:
                 return False
             pending.state = InputState.CONFIRMED
             running.inputs.append(item)
+            await self._mark_consumed(envelope, token)
             # After confirmed consumption, never queue a duplicate because a chat/metrics write failed.
             try:
                 async with asyncio.timeout(10):
                     await self.agent._persist_user(envelope, text)
-                    await self.agent._send_status(envelope, "已并入当前回复", phase=True)
+                    await self.agent._send_status(envelope, "已并入当前回复", phase=True,
+                                                  **({"steer": "merged"} if delivery == "steer" else {}))
             except Exception:
                 logger.warning("could not persist/show merged input %s", envelope.message_id, exc_info=True)
             if chat_settings.metrics_enabled():

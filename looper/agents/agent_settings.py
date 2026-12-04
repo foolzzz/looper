@@ -160,8 +160,10 @@ class AgentType(str, Enum):
     EXPLORER = "explorer"
 
 
-# The task Manager has dedicated operator controls, outside shared role discovery.
-GLOBAL_ROLES = tuple(role for role in AgentType if role is not AgentType.TASK_MANAGER)
+# The task Manager's global default is its role layer, set where the other roles are set. It does not inherit the
+# shared default's profile (``resolve`` keeps only the role layer and a task override). The Manager settings tool
+# stays on ``TOOL_ROLES`` and does not gain this role.
+GLOBAL_ROLES = tuple(role for role in AgentType if role is not AgentType.TASK_MANAGER) + (AgentType.TASK_MANAGER,)
 TASK_ROLES = (AgentType.PLANNER, AgentType.WORKER, AgentType.REVIEWER)
 # The roles whose runs another run starts, with no tool (``spawn``, the advisor RFC): only their role layer chooses
 # their profile and environment (the shared defaults are for the roles with tools, and a project sets their limits in
@@ -231,7 +233,11 @@ class Layer(str, Enum):
 
 
 class SettingsError(ValueError):
-    """A settings value the API refuses (answered with 400)."""
+    """A settings value the API refuses (answered with 400). ``details`` is the typed reason, when it has one."""
+
+    def __init__(self, message: str = "", *, details: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.details = dict(details) if details is not None else None
 
 
 class SettingsNotFound(LookupError):
@@ -788,6 +794,7 @@ async def load_agent_settings(
     role: AgentType | str, project_id: str | None = None, task_id: str | None = None, step_id: str | None = None,
     task_role: tuple[str, int] | None = None, manager_session: bool = True, manager_id: str = "manager",
     *, profile_id: str | None = None, wait: bool = True, schedule_id: str | None = None,
+    static: bool = False,
 ) -> AgentSettings:
     """``role``'s settings in ``project_id`` (or outside any project) and, with ``task_id``, the profile that task
     and its Planner chose for it (with ``step_id``, the Planner's choice for that step too; with ``task_role``, a
@@ -796,7 +803,9 @@ async def load_agent_settings(
     ``manager_session`` is False, the profile chosen for its session; the processor's, with ``schedule_id``, the
     profile that schedule chose for it. ``profile_id`` pins an existing run's
     recorded profile when adopting it, ahead of the current selection. Views pass ``wait=False`` to use cached
-    login checks; launches wait for a current answer by default."""
+    login checks; launches wait for a current answer by default. ``static`` reports only ``profile_problem``
+    after the layers and the memory_retro rule resolve: it does not start a login check, read an API key or
+    refresh prices, and it ignores ``wait``."""
     from ..db import agent_setting_layers, profile_registry
 
     extra: dict[str, Any] = {}
@@ -844,7 +853,36 @@ async def load_agent_settings(
             return replace(settings, profile=builtin_resolved_profile(),
                            profile_error=f"cannot read the built-in model binding ({type(exc).__name__})")
         settings = replace(settings, profile=profile)
+    if profile_id is None and (problem := _inherited_processor_problem(AgentType(role), settings)):
+        return replace(settings, profile_error=problem)
+    if static:
+        return replace(settings, profile_error=profile_problem(settings.profile, AgentType(role)))
     return await _check_profile_settings(settings, AgentType(role), wait=wait)
+
+
+def _inherited_processor_problem(role: AgentType, settings: AgentSettings) -> str | None:
+    """Why the processor refuses a profile it only inherits (the shared or the project default), None otherwise.
+
+    A runtime that declares the roles it serves took the processor's extraction shape in later: the processor runs on
+    it only when it is chosen for the processor (its role, in a project, or by a schedule). The shared and the project
+    default are not validated for the processor when they are saved, so an installation whose default is such a
+    profile keeps refusing the processor as before, instead of sending chat messages to another provider. The
+    reason is the one the runtime gave before it served the shape."""
+    from .runtimes import ADAPTERS, ROLE_RESULT_SHAPES, ResultShape, serves_role, served_roles
+
+    if role is not AgentType.PROCESSOR or settings.profile_source not in (Layer.SYSTEM, Layer.PROJECT):
+        return None
+    adapter = ADAPTERS.get(settings.profile.runtime.type)
+    if adapter is None or not serves_role(adapter, role.value):
+        return None  # served by every runtime, or refused by the usual check
+    served = served_roles(adapter)
+    if served is None:  # a runtime that declares no shapes runs every role as before
+        return None
+    others = sorted(r for r in served if ROLE_RESULT_SHAPES[r] is not ResultShape.EXTRACTION)
+    if not others:
+        return None
+    return (f"Agent Profile {settings.profile.name!r} cannot run the processor: its runtime "
+            f"{settings.profile.runtime.type!r} runs only the {', '.join(others)}")
 
 
 async def fallback_settings(settings: AgentSettings, role: AgentType) -> AgentSettings | None:
@@ -928,6 +966,18 @@ async def _login_problem(profile: AgentProfile, *, wait: bool = True) -> str | N
     return f"Agent Profile {profile.name!r} cannot run: {problem}" if problem else None
 
 
+def api_key_missing(profile: AgentProfile, present: frozenset[str]) -> bool:
+    """Whether ``profile`` authenticates with an API key that ``present`` says is not stored.
+
+    ``present`` is the set of provider ids from ``db.profile_registry.api_keys_set``. This does not read a key value.
+    """
+    resolved = getattr(profile, "resolved_model", None)
+    provider = resolved.provider if resolved is not None else getattr(profile, "provider", None)
+    if provider is None or provider.auth is not AuthKind.API_KEY:
+        return False
+    return provider.id not in present
+
+
 async def _with_api_key(settings: AgentSettings) -> tuple[AgentSettings, str | None]:
     """``settings`` with its profile's provider carrying its API key, read now (the only place a key is read for a
     run); or why the run cannot start without one."""
@@ -1009,10 +1059,26 @@ class Launch:
     llmrec: LlmrecRoute | LlmrecSkip | None = None
     # The outbound review's PreToolUse hook (``outbound_hook.ToolHook``) on a runtime with one; None: no hook.
     tool_hook: Any = None
+    # The default Manager's optional shell sandbox (``task_manager_sandbox.ShellSandbox``); None: not sandboxed.
+    shell_sandbox: Any = None
     # Frozen only for ACP; existing launch signatures and records do not include it.
     acp_reviewer: AcpReviewerSettings | None = None
+    # The audit line of a launch that ran without its profile's DSH plugins (an explorer or a consult, which use the
+    # writable role's profile); None when it dropped nothing.
+    plugins_dropped: str | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
+        profile = self.settings.profile
+        options = getattr(profile, "engine_options", None)
+        if options is not None and options.dsh_plugins and (
+                self.role is AgentType.EXPLORER or self.access in (Access.EXPLORE, Access.CONSULT)):
+            from . import engine_options
+
+            line = engine_options.audit_line(profile.name, self.role.value if self.role else "run", options)
+            logger.info(line)
+            object.__setattr__(self, "plugins_dropped", line)
+            object.__setattr__(self, "settings", replace(self.settings, profile=replace(
+                profile, engine_options=engine_options.strip(options))))
         if self.explore:
             from .runtimes import RuntimeUnsupported
 
@@ -1052,10 +1118,10 @@ class Launch:
         # A consult resumes a seat's session and is read-only: it appends, whatever the seat's role.
         if self.role is None or self.consult:
             return SystemPromptMode.APPEND
-        from .runtimes import ADAPTERS
+        from .runtimes import ADAPTERS, can_replace_for
 
         adapter = ADAPTERS.get(self.profile.runtime.type)
-        if adapter is None or not adapter.can_replace_system_prompt:
+        if adapter is None or not can_replace_for(adapter, self):
             return SystemPromptMode.APPEND
         return self.settings.system_prompt_mode
 
@@ -1262,6 +1328,9 @@ class Launch:
                 "builtin": {name: value.view() for name, value in price.builtin.items()},
                 "aliases": dict(price.aliases)} if price is not None else {}),
         }
+        if self.plugins_dropped:
+            # The durable audit of a launch that ran without its profile's plugins (explorer, consult).
+            record["plugins_dropped"] = self.plugins_dropped
         if self.read_only:
             record["read_only"] = self.read_only_mode.value  # how it is kept from changing files
         if self.explore:
@@ -1362,11 +1431,12 @@ async def settings_view() -> dict[str, Any]:
     }
 
 
-async def _existing_project(project_id: str) -> None:
+async def _existing_project(project_id: str) -> dict[str, Any]:
     from ..db import projects
 
-    if await projects.get_project(project_id) is None:
+    if (project := await projects.get_project(project_id)) is None:
         raise SettingsNotFound(f"project {project_id!r} not found")
+    return project
 
 
 async def project_settings_view(project_id: str) -> dict[str, Any]:
@@ -1388,37 +1458,126 @@ async def project_settings_view(project_id: str) -> dict[str, Any]:
 
 
 async def _check_profile(values: Mapping[str, Any], roles: Iterable[AgentType]) -> None:
-    """Refuse a layer's profile that is not registered, or that cannot run one of the layer's ``roles``."""
-    from .profile_registry import RegistryError, check_selection
+    """Refuse a layer's profile that is not registered, or that cannot run one of the layer's ``roles``.
 
-    if values.get("profile_id"):
-        try:
-            await check_selection(values["profile_id"], [role.value for role in roles])
-        except RegistryError as exc:
-            raise SettingsError(str(exc)) from None
+    A task Manager profile that is not Claude Code is refused here, before it is stored: launch would refuse it
+    later, and ``check_roles`` only sees capabilities, which a non-Claude runtime can still have.
+    """
+    from .profile_registry import AgentProfile, RegistryError, check_selection
+
+    profile_id = values.get("profile_id")
+    if not profile_id:
+        return
+    role_list = list(roles)
+    if AgentType.TASK_MANAGER in role_list:
+        from ..db import profile_registry as db
+
+        row = await db.get_profile(profile_id)
+        if row is not None:
+            try:
+                chosen = AgentProfile.from_row(row)
+            except (KeyError, TypeError, ValueError):
+                chosen = None
+            if chosen is not None and chosen.runtime.type != "claude-code":
+                raise SettingsError(
+                    f"Agent Profile {chosen.name!r} cannot run the task Manager: it runs only on Claude Code",
+                    details={"reason": "not_claude_code"})
+    try:
+        await check_selection(profile_id, [role.value for role in role_list])
+    except RegistryError as exc:
+        raise SettingsError(str(exc)) from None
 
 
-async def update_system(data: Any) -> dict[str, Any]:
+async def update_system(data: Any, *, expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
     from ..db import agent_setting_layers
 
     values = layer_update(data, Layer.SYSTEM)
-    # The processor inherits the shared defaults too, but they need not run it: its launch says why when they cannot.
+    # The processor and the other tool-less uses inherit the shared defaults too: ``_check_system_uses`` refuses a
+    # profile that cannot run one of them while no role layer of its own overrides it.
     await _check_profile(values, TOOL_ROLES)
-    await agent_setting_layers.put_layer(Layer.SYSTEM.value, None, None, values)
+    await _check_system_uses(values)
+    await agent_setting_layers.put_layer(Layer.SYSTEM.value, None, None, values, expected_env=expected_env)
     return await settings_view()
 
 
-async def update_role(role: str, data: Any) -> dict[str, Any]:
+async def _check_system_uses(values: Mapping[str, Any]) -> None:
+    """Refuse a shared default that a use point inheriting it could not run, naming those points.
+
+    A use inherits the system layer when its chain has one and its own role layer chooses no profile. A role layer
+    with a profile of its own shadows the shared default, so it is not affected. The cap-price and key checks of a
+    launch are not made here: they depend on the provider's price list and key, not on the profile's shape.
+    """
+    if not values.get("profile_id"):
+        return
+    from ..db import agent_setting_layers, profile_registry
+    from .model_uses import REGISTRY, Incompatibility, _parse_profile, incompatibilities
+
+    # What depends on the provider's key, price list or switch is the launch's to say, not the profile's shape.
+    _LAUNCH_ONLY = (Incompatibility.PRICE_BLOCKS_CAP, Incompatibility.API_KEY_MISSING,
+                    Incompatibility.PROVIDER_DISABLED)
+
+    row = await profile_registry.get_profile(values["profile_id"])
+    profile = _parse_profile(row) if row else None
+    if profile is None:
+        return  # ``_check_profile`` already refused an unregistered or unreadable one
+    layers = index_layers(await agent_setting_layers.list_layers(None), None)
+    affected: dict[str, tuple[Incompatibility, ...]] = {}
+    for use in REGISTRY:
+        # Explorer and the task Manager list the system layer in their chain, but ``resolve`` takes their profile
+        # from their own role layer alone.
+        if (use.follows is not None or Layer.SYSTEM not in use.layers
+                or use.role in (AgentType.EXPLORER, AgentType.TASK_MANAGER, *TOOL_ROLES)):
+            continue  # a tool role's default is already checked by ``_check_profile``
+        if layers.get((Layer.ROLE, use.role), EMPTY_LAYER).profile is not None:
+            continue
+        reasons = tuple(reason for reason in incompatibilities(use, profile) if reason not in _LAUNCH_ONLY)
+        if reasons:
+            affected[use.id] = reasons
+    if affected:
+        codes = sorted({reason.value for reasons in affected.values() for reason in reasons})
+        raise SettingsError(
+            f"this default profile cannot run {', '.join(affected)} ({', '.join(codes)}): choose a profile "
+            "that can, or give those roles a profile of their own",
+            details={"reason": "default_cannot_run_uses", "affected_uses": list(affected), "reasons": codes})
+
+
+async def update_role(role: str, data: Any, *,
+                      expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
     from ..db import agent_setting_layers
 
     agent = _role(role)
     values = layer_update(data, Layer.ROLE, agent)
     await _check_profile(values, [agent])
-    await agent_setting_layers.put_layer(Layer.ROLE.value, agent.value, None, values)
-    return await settings_view()
+    # A save that sets or clears the processor's profile says which provider the subscriptions' next runs go to.
+    before = await _provider_snapshot() if agent is AgentType.PROCESSOR and "profile_id" in values else None
+    await agent_setting_layers.put_layer(Layer.ROLE.value, agent.value, None, values, expected_env=expected_env)
+    view = await settings_view()
+    if agent is AgentType.MANAGER and "profile_id" in values:
+        # The default Manager's Agent Profile save: warn, never refuse, when its runtime cannot run the
+        # restricted (platform-tools-only) sessions that routing or the operator profile can now start.
+        from .model_uses import manager_restricted_session_warning
+
+        if warning := await manager_restricted_session_warning():
+            view["warnings"] = [warning]
+    return {**view, **await _provider_notices(before)}
 
 
-async def update_project(project_id: str, data: Any, role: str | None = None) -> dict[str, Any]:
+async def _provider_snapshot(project_id: str | None = None) -> Any:
+    from .processor_provider_notice import snapshot
+
+    return await snapshot(project_id=project_id)
+
+
+async def _provider_notices(before: Any, project_id: str | None = None) -> dict[str, Any]:
+    if before is None:
+        return {}
+    from .processor_provider_notice import notices
+
+    return await notices(before, project_id=project_id)
+
+
+async def update_project(project_id: str, data: Any, role: str | None = None, *,
+                         expected_env: Mapping[str, str | None] | None = None) -> dict[str, Any]:
     """Set the project's layer, or with ``role`` that role's layer in the project."""
     import asyncpg
 
@@ -1427,14 +1586,26 @@ async def update_project(project_id: str, data: Any, role: str | None = None) ->
     agent = _role(role, PROJECT_ROLES) if role is not None else None
     scope = Layer.ROLE_PROJECT if agent else Layer.PROJECT
     values = layer_update(data, scope, agent)
-    await _existing_project(project_id)
+    project = await _existing_project(project_id)
     # As for the shared defaults, the project layer's profile need not run the processor.
     await _check_profile(values, [agent] if agent else TASK_ROLES)
+    if agent in (None, AgentType.WORKER) and values.get("profile_id"):
+        # A plugin profile cannot be this project's Worker while its agent room is on (the launch checks again).
+        from .profile_registry import RegistryError, check_plugin_room
+        from .project_execution import ProjectExecution
+
+        try:
+            await check_plugin_room(values["profile_id"], ProjectExecution.from_row(project).room_on)
+        except RegistryError as exc:
+            raise SettingsError(str(exc)) from None
+    before = (await _provider_snapshot(project_id)
+              if agent is AgentType.PROCESSOR and "profile_id" in values else None)
     try:
-        await agent_setting_layers.put_layer(scope.value, agent.value if agent else None, project_id, values)
+        await agent_setting_layers.put_layer(scope.value, agent.value if agent else None, project_id, values,
+                                             expected_env=expected_env)
     except asyncpg.ForeignKeyViolationError:  # deleted meanwhile
         raise SettingsNotFound(f"project {project_id!r} not found") from None
-    return await project_settings_view(project_id)
+    return {**await project_settings_view(project_id), **await _provider_notices(before, project_id)}
 
 
 _MOVED_ROLE_FIELDS = ("harness_prompt", "model", "max_concurrency")

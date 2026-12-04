@@ -1,13 +1,15 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Markdown } from "@/components/markdown";
-import { TaskGates } from "@/components/task-gates";
 import { Button } from "@/components/ui/button";
 import { fetchTaskActivityWindow, isActiveTask, streamTaskActivity, type ActivityEvent, type TaskDetail, type UserGate } from "@/lib/api";
-import { formatWhen } from "@/lib/work";
+import { formatWhen, noteWorkActivity } from "@/lib/work";
 import { gateAnchor, isGateShown } from "@/lib/gates";
 import { cn } from "@/lib/utils";
+import type { SteerState } from "@/lib/composer";
 import type { WorkIdentity, WorkPaneMessage } from "./work-conversation";
 import { useWorkConversationStore, workConversationKey } from "@/lib/use-work-conversation-state";
+import { WorkNow } from "./work-now";
 
 /** Presentation records only. The task-thread adapter owns decoding server events. */
 export type WorkFeedRecord =
@@ -28,6 +30,128 @@ const timestamp = (iso?: string | null) => {
 const bySeq = (events: ActivityEvent[]) => [...new Map(events.map(event => [event.seq, event])).values()];
 const text = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value, null, 2);
 
+/** A step boundary the default view keeps. Progress polls ("进度更新: n/m 完成") do not match. */
+export const isStepMilestone = (summary: string | null | undefined) =>
+  /\b(?:started|finished|failed|dispatched)\b/i.test(summary ?? "");
+
+const phaseSummary = (event: ActivityEvent) => event.summary ?? "";
+
+type FeedDisplay =
+  | { kind: "item"; row: WorkFeedRow }
+  | { kind: "phases"; seqs: number[]; shown: ActivityEvent[]; latest: ActivityEvent };
+
+/** The key a phase run first showed. Later pages and live phases keep it, so an open row stays open. */
+function phaseRunAnchor(seqs: number[], memory: Map<number, number>): number {
+  const present = new Set(seqs);
+  let anchor: number | undefined;
+  for (const seq of seqs) {
+    const known = memory.get(seq);
+    if (known !== undefined && present.has(known)) {
+      anchor = known;
+      break;
+    }
+  }
+  if (anchor === undefined) anchor = seqs[0];
+  for (const seq of seqs) {
+    if (!memory.has(seq)) memory.set(seq, anchor);
+  }
+  return anchor;
+}
+
+/** The page leaves a fixed slot for this block. Without that slot, the block stays with the feed.
+ * Children mount only after the slot is known, so a gate thread is not opened twice. */
+function PlaceNow({ children }: { children: ReactNode }) {
+  const [slot, setSlot] = useState<HTMLElement | null | undefined>(undefined);
+  useLayoutEffect(() => {
+    const next = document.querySelector<HTMLElement>("[data-work-now]");
+    setSlot(current => current === next ? current : next);
+  });
+  if (slot === undefined) return null;
+  const frame = (
+    <div className={slot
+      ? "bg-background max-[800px]:static"
+      : "sticky top-0 z-10 border-b border-border bg-background max-[800px]:static"}>
+      {children}
+    </div>
+  );
+  if (slot) return createPortal(frame, slot);
+  return frame;
+}
+
+const activityRow = (event: ActivityEvent): WorkFeedRow => ({
+  source: "activity", id: event.seq, key: `activity:${event.seq}`, time: timestamp(event.created_at), activity: event,
+});
+
+/** Other activity, tool calls and task events stay behind the toggle. Errors stay visible. */
+const isDetailRow = (row: WorkFeedRow) => {
+  if (row.source === "tool" || row.source === "task-event") return true;
+  if (row.source !== "activity" || row.activity.kind === "phase" || row.activity.kind === "error") return false;
+  return !isStepMilestone(row.activity.summary);
+};
+
+/** Consecutive phases become one row. An identical summary is kept once; its newest time is the title. */
+function foldPhaseRun(run: ActivityEvent[], out: FeedDisplay[]) {
+  let segment: ActivityEvent[] = [];
+  const flush = () => {
+    if (!segment.length) return;
+    const shown: ActivityEvent[] = [];
+    for (let i = 0; i < segment.length; i += 1) {
+      if (i > 0 && phaseSummary(segment[i]) === phaseSummary(segment[i - 1])) continue;
+      shown.push(segment[i]);
+    }
+    out.push({ kind: "phases", seqs: segment.map((event) => event.seq), shown, latest: segment[segment.length - 1] });
+    segment = [];
+  };
+  for (let i = 0; i < run.length; i += 1) {
+    const event = run[i];
+    // The same sentence as the previous phase is not another card, including a repeated step line.
+    if (i > 0 && phaseSummary(event) === phaseSummary(run[i - 1])) {
+      if (segment.length) segment.push(event);
+      else {
+        const last = out[out.length - 1];
+        if (last?.kind === "item" && last.row.source === "activity") {
+          last.row = { ...last.row, activity: { ...last.row.activity, created_at: event.created_at } };
+        }
+      }
+      continue;
+    }
+    if (isStepMilestone(event.summary)) {
+      flush();
+      out.push({ kind: "item", row: activityRow(event) });
+      continue;
+    }
+    segment.push(event);
+  }
+  flush();
+}
+
+/**
+ * Phase runs fold across rows this view does not draw.
+ * While "显示全部活动" is off, a tool call, task event or other detail row stays hidden and does not split the run.
+ * A row that is drawn — a message, an error, a step line, or any of those details once the toggle is on — ends the run.
+ * Gate rows are drawn in the "现在" block, not here, so they never split a run.
+ */
+export function displayFeed(rows: WorkFeedRow[], showAll: boolean): FeedDisplay[] {
+  const out: FeedDisplay[] = [];
+  let run: ActivityEvent[] = [];
+  const flush = () => {
+    if (!run.length) return;
+    foldPhaseRun(run, out);
+    run = [];
+  };
+  for (const row of rows) {
+    if (row.source === "activity" && row.activity.kind === "phase") {
+      run.push(row.activity);
+      continue;
+    }
+    if (row.source === "gates" || (!showAll && isDetailRow(row))) continue;
+    flush();
+    out.push({ kind: "item", row });
+  }
+  flush();
+  return out;
+}
+
 /** Right-column summaries locate the existing editor; they never mount a second gate. */
 export function openWorkGate(step: string, scope: ParentNode = document): boolean {
   const anchor = [...scope.querySelectorAll<HTMLElement>("[id]")].find(node => node.id === gateAnchor(step));
@@ -40,16 +164,29 @@ export function openWorkGate(step: string, scope: ParentNode = document): boolea
   return true;
 }
 
+const WORK_STEER_LABELS: Record<SteerState, string> = {
+  merging: "并入中…",
+  merged: "已并入本轮",
+  queued: "排队中",
+  disconnected: "连接中断，未确认是否回答；没看到回答请重发",
+};
+
 export function WorkMessageRow({ message }: { message: WorkPaneMessage }) {
   const known = message.role === "user" || message.role === "assistant";
   return (
-    <div data-message-id={message.id} data-role={message.role}
+    <div data-message-id={message.id} data-role={message.role} data-steer-state={message.steerState}
       className={cn("flex", message.role === "user" ? "justify-end" : "justify-start")}>
       <div className={cn("min-w-0 max-w-[85%] rounded-lg px-4 py-2.5 text-sm [overflow-wrap:anywhere]",
         message.role === "user" ? "border border-border bg-card text-card-foreground"
           : known ? "bg-muted text-foreground" : "text-muted-foreground")}>
         {message.role === "assistant" ? <Markdown>{message.content}</Markdown>
           : <p className="whitespace-pre-wrap">{message.content}</p>}
+        {message.steerState && (
+          <p role="status" className={cn("mt-1.5 text-xs",
+            message.steerState === "disconnected" ? "text-destructive" : "text-muted-foreground")}>
+            {WORK_STEER_LABELS[message.steerState]}
+          </p>
+        )}
         {message.outcome === "stopped" && <p className="mt-1.5 text-xs text-muted-foreground">已停止</p>}
       </div>
     </div>
@@ -127,6 +264,7 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
         const cursor = Math.max(0, ...events.map(event => event.seq));
         stop = streamTaskActivity(taskId, cursor, event => {
           if (!valid() || event.task_id !== taskId) return;
+          noteWorkActivity(taskId, event.seq);
           setState(value => ({ ...value, events: bySeq([...value.events, event]) }));
         }, () => {
           if (valid()) setState(value => ({ ...value, error: "live" }));
@@ -157,8 +295,28 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
     || SOURCE_ORDER[a.source] - SOURCE_ORDER[b.source]
     || (typeof a.id === "number" && typeof b.id === "number" ? a.id - b.id : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
+  const [showAll, setShowAll] = useState(false);
+  const phaseKeys = useRef(new Map<number, number>());
+  const phaseOwner = useRef(owner);
+  if (phaseOwner.current !== owner) {
+    phaseOwner.current = owner;
+    phaseKeys.current.clear();
+  }
+  const shown = displayFeed(rows, showAll);
+  const activityBody = (activity: ActivityEvent, phase: boolean) => (
+    <p className="px-3 pb-2 whitespace-pre-wrap [overflow-wrap:anywhere]">
+      {activity.kind} · {activity.worker || "系统"} · {formatWhen(activity.created_at)}
+      {phase && `\n${activity.summary}`}
+      {activity.detail && `\n${activity.detail}`}
+    </p>
+  );
+
   return (
     <>
+      {shared && <PlaceNow><WorkNow task={shared} messages={messages} onGateChanged={onGateChanged} /></PlaceNow>}
+      {taskId && <div className="border-b border-border">
+        <Button type="button" variant="outline" className="my-2" aria-pressed={showAll} onClick={() => setShowAll(value => !value)}>显示全部活动</Button>
+      </div>}
       {taskId && view.loading && <p role="status" data-work-rows-loading className="text-xs text-muted-foreground">正在加载活动…</p>}
       {taskId && !view.loading && !view.error && !view.events.length && <p role="status" className="text-xs text-muted-foreground">暂无活动</p>}
       {view.error && <p role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
@@ -167,7 +325,22 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
       {view.hasMore && <Button variant="outline" disabled={view.loading || view.earlier} onClick={() => earlierRequest.current?.()}>
         {view.earlier ? "正在加载活动…" : "加载更早活动"}
       </Button>}
-      {rows.map(row => {
+      {shown.map(entry => {
+        if (entry.kind === "phases") {
+          const key = `activity:${phaseRunAnchor(entry.seqs, phaseKeys.current)}`;
+          return <div key={key} data-feed-key={key} data-phase-count={entry.shown.length} data-row-time={timestamp(entry.latest.created_at)} className="relative min-w-0 shrink-0">
+            {dividerBefore === key && <WorkSinceAway />}
+            <details className="rounded border border-border text-xs text-muted-foreground">
+              <summary className="min-h-11 cursor-pointer px-3 py-2 [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-ring">
+                {entry.latest.summary || "活动事件"} · {formatWhen(entry.latest.created_at)} · 共 {entry.shown.length} 条
+              </summary>
+              <ul className="space-y-2 border-t border-border py-2">
+                {entry.shown.map(event => <li key={event.seq}>{activityBody(event, true)}</li>)}
+              </ul>
+            </details>
+          </div>;
+        }
+        const row = entry.row;
         if (row.source === "tool") return <Fragment key={row.key}>
           {dividerBefore === row.key && <WorkSinceAway />}
           <details data-feed-key={row.key} data-row-time={Number.isFinite(row.time) ? row.time : undefined} className="shrink-0 rounded-lg border border-border text-xs">
@@ -179,28 +352,23 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
             {row.result !== undefined && <pre className="whitespace-pre-wrap [overflow-wrap:anywhere]">{text(row.result)}</pre>}
           </div>
         </details></Fragment>;
-        // Contain TaskGates' absolute sr-only label inside the row, even far down a long feed.
         return <div key={row.key} data-feed-key={row.key} data-row-time={Number.isFinite(row.time) ? row.time : undefined} data-activity-seq={row.source === "activity" ? row.id : undefined} className="relative min-w-0 shrink-0">
           {dividerBefore === row.key && <WorkSinceAway />}
           {row.source === "message" ? <WorkMessageRow message={row.message} />
-            : row.source === "gates" ? <TaskGates task={shared!} onChanged={onGateChanged!} language="zh-CN" />
-              : row.source === "task-event" ? <details className="rounded border border-border text-xs text-muted-foreground">
-                  <summary className="min-h-11 cursor-pointer px-3 py-2 focus-visible:ring-2 focus-visible:ring-ring">任务事件</summary>
-                  <p className="px-3 pb-2 whitespace-pre-wrap [overflow-wrap:anywhere]">{row.kind} · {row.text}</p>
-                  {row.code?.map((command) => (
-                    <code key={command} className="mx-3 mb-2 block whitespace-pre-wrap rounded bg-muted px-2 py-1 font-mono [overflow-wrap:anywhere]">{command}</code>
-                  ))}
-                </details>
-                : <details className="rounded border border-border text-xs text-muted-foreground">
+            : row.source === "task-event" ? <details className="rounded border border-border text-xs text-muted-foreground">
+                <summary className="min-h-11 cursor-pointer px-3 py-2 focus-visible:ring-2 focus-visible:ring-ring">任务事件</summary>
+                <p className="px-3 pb-2 whitespace-pre-wrap [overflow-wrap:anywhere]">{row.kind} · {row.text}</p>
+                {row.code?.map((command) => (
+                  <code key={command} className="mx-3 mb-2 block whitespace-pre-wrap rounded bg-muted px-2 py-1 font-mono [overflow-wrap:anywhere]">{command}</code>
+                ))}
+              </details>
+              : row.source === "activity" ? <details className="rounded border border-border text-xs text-muted-foreground">
                   <summary className="min-h-11 cursor-pointer px-3 py-2 [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-ring">
-                    {row.activity.kind === "phase" ? "进度更新" : row.activity.summary || "活动事件"}
+                    {row.activity.summary || "活动事件"} · {formatWhen(row.activity.created_at)}
                   </summary>
-                  <p className="px-3 pb-2 whitespace-pre-wrap [overflow-wrap:anywhere]">
-                    {row.activity.kind} · {row.activity.worker || "系统"} · {formatWhen(row.activity.created_at)}
-                    {row.activity.kind === "phase" && `\n${row.activity.summary}`}
-                    {row.activity.detail && `\n${row.activity.detail}`}
-                  </p>
-                </details>}
+                  {activityBody(row.activity, row.activity.kind === "phase")}
+                </details>
+                : null}
         </div>;
       })}
     </>

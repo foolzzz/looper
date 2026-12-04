@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   composerKeyAction,
   historyFrom,
+  isMacPlatform,
   isStopCommand,
   joinStaged,
   pullBack,
+  steerShortcutLabel,
   turnAnswers,
   type ComposerKey,
   type ComposerState,
@@ -186,5 +188,71 @@ describe("turnAnswers", () => {
   it("does not match a missing client id or no turn", () => {
     expect(turnAnswers({ ...turn, client_message_id: null }, ["null", ""])).toBe(false);
     expect(turnAnswers(null, ["env"])).toBe(false);
+  });
+});
+
+describe("Ctrl/Cmd+Enter steer rule", () => {
+  it("does nothing during IME composition or Safari keyCode 229 even with Ctrl/Cmd+Enter", () => {
+    const s = st({ draft: "你好", replying: true, hasSteer: true, canSteer: true });
+    for (const mod of [{ ctrlKey: true }, { metaKey: true }] as const) {
+      expect(composerKeyAction(s, key("Enter", { ...mod, isComposing: true }))).toEqual({ type: "none" });
+      expect(composerKeyAction(s, key("Enter", { ...mod, keyCode: 229 }))).toEqual({ type: "none" });
+    }
+  });
+
+  it("ignores Shift, Alt, and repeat on Ctrl/Cmd+Enter", () => {
+    const s = st({ draft: "hi", replying: true, hasSteer: true, canSteer: true });
+    expect(composerKeyAction(s, key("Enter", { ctrlKey: true, shiftKey: true }))).toEqual({ type: "none" });
+    expect(composerKeyAction(s, key("Enter", { metaKey: true, shiftKey: true }))).toEqual({ type: "none" });
+    expect(composerKeyAction(s, key("Enter", { ctrlKey: true, altKey: true }))).toEqual({ type: "none" });
+    expect(composerKeyAction(s, key("Enter", { altKey: true }))).toEqual({ type: "none" });
+    expect(composerKeyAction(s, key("Enter", { ctrlKey: true, repeat: true }))).toEqual({ type: "none" });
+    expect(composerKeyAction(s, key("Enter", { metaKey: true, repeat: true }))).toEqual({ type: "none" });
+  });
+
+  it("steers staged + draft in joinStaged order when replying and canSteer", () => {
+    const s = st({ draft: " third ", staged: ["first", "second"], replying: true, hasSteer: true, canSteer: true });
+    expect(composerKeyAction(s, key("Enter", { ctrlKey: true }))).toEqual({ type: "steer", text: "first\n\nsecond\n\nthird" });
+    expect(composerKeyAction(s, key("Enter", { metaKey: true }))).toEqual({ type: "steer", text: "first\n\nsecond\n\nthird" });
+  });
+
+  it("steers staged-only when draft is blank, and ignores when both staged and draft are blank", () => {
+    expect(composerKeyAction(st({ draft: "  ", staged: ["only"], replying: true, hasSteer: true, canSteer: true }),
+      key("Enter", { ctrlKey: true }))).toEqual({ type: "steer", text: "only" });
+    expect(composerKeyAction(st({ draft: "  ", staged: [], replying: true, hasSteer: true, canSteer: true }),
+      key("Enter", { ctrlKey: true }))).toEqual({ type: "ignore" });
+  });
+
+  it("reports steer_unavailable when replying with hasSteer=true and canSteer=false", () => {
+    const s = st({ draft: "keep me", replying: true, hasSteer: true, canSteer: false });
+    expect(composerKeyAction(s, key("Enter", { ctrlKey: true }))).toEqual({ type: "steer_unavailable" });
+    expect(composerKeyAction(s, key("Enter", { metaKey: true }))).toEqual({ type: "steer_unavailable" });
+  });
+
+  it("sends normally like Enter when idle and hasSteer=true (regardless of canSteer)", () => {
+    for (const canSteer of [false, true]) {
+      const s = st({ draft: "c", staged: ["a", "b"], replying: false, hasSteer: true, canSteer });
+      expect(composerKeyAction(s, key("Enter", { ctrlKey: true }))).toEqual({ type: "send", text: "a\n\nb\n\nc" });
+      expect(composerKeyAction(s, key("Enter", { metaKey: true }))).toEqual({ type: "send", text: "a\n\nb\n\nc" });
+      expect(composerKeyAction(st({ draft: " ", replying: false, hasSteer: true, canSteer }),
+        key("Enter", { ctrlKey: true }))).toEqual({ type: "ignore" });
+    }
+  });
+
+  it("leaves inputs without a steer entry (Planner/task/draft) completely unchanged on Ctrl/Cmd+Enter", () => {
+    for (const replying of [false, true]) {
+      const s = st({ draft: "x", replying, hasSteer: false, canSteer: true });
+      expect(composerKeyAction(s, key("Enter", { ctrlKey: true }))).toEqual({ type: "none" });
+      expect(composerKeyAction(s, key("Enter", { metaKey: true }))).toEqual({ type: "none" });
+    }
+  });
+
+  it("detects Mac platform for shortcut labels", () => {
+    expect(isMacPlatform({ platform: "MacIntel" })).toBe(true);
+    expect(isMacPlatform({ platform: "Win32" })).toBe(false);
+    expect(isMacPlatform({ userAgentData: { platform: "macOS" } })).toBe(true);
+    expect(isMacPlatform({ userAgent: "Mozilla/5.0 (X11; Linux x86_64)" })).toBe(false);
+    expect(steerShortcutLabel(true)).toBe("⌘+Enter");
+    expect(steerShortcutLabel(false)).toBe("Ctrl+Enter");
   });
 });

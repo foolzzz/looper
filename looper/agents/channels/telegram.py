@@ -227,7 +227,8 @@ class TelegramChannelAdapter(ChannelAdapter):
             self._app.add_handler(CommandHandler("gates", self._durable(self._cmd_gates)))
             self._app.add_handler(CommandHandler("gate", self._durable(self._cmd_gate)))
             self._app.add_handler(CommandHandler("profile", self._durable(self._cmd_profile)))
-            self._app.add_handler(CommandHandler("todo", self._durable(self._cmd_todo), has_args=False))
+            # "/todo 知道了 <分类>" and "/todo 撤销" take arguments; _cmd_todo drops any other "/todo ...".
+            self._app.add_handler(CommandHandler("todo", self._durable(self._cmd_todo)))
             self._app.add_handler(
                 MessageHandler(filters.TEXT & ~filters.COMMAND, self._durable(self._on_message))
             )
@@ -326,18 +327,24 @@ class TelegramChannelAdapter(ChannelAdapter):
     async def notify(self, chat: str, text: str, *, idempotency_key: str | None = None) -> DeliveryReceipt:
         """Send ``text`` as plain text to Telegram chat ``chat`` (a user's private chat has the user's id)."""
         if self._app is None:
-            return DeliveryReceipt(channel="telegram", success=False, error="the Telegram bot is not started")
+            return DeliveryReceipt(channel="telegram", success=False, error="the Telegram bot is not started",
+                                   outcome=PostOutcome.REJECTED)
         text = self._redact(text)
         if chat_settings.outbound_enabled():
             receipt = await self._outbox_messages(chat, text, key=idempotency_key, source=OutboxSource.NOTIFY)
             return self._delivery_receipt(receipt)
+        sent_id: str | None = None
         try:
             for chunk in self._split_message(text, max_len=4000):
                 msg = await self._app.bot.send_message(chat_id=int(chat), text=chunk)
-            return DeliveryReceipt(channel="telegram", success=True, external_id=str(msg.message_id))
+                sent_id = str(msg.message_id)
+            return DeliveryReceipt(channel="telegram", success=True, external_id=sent_id)
         except Exception as exc:
             logger.warning("telegram notification to %s failed: %s", chat, exc)
-            return DeliveryReceipt(channel="telegram", success=False, error=redact(str(exc)), outcome=_post_outcome(exc))
+            # A later part failing after an earlier one left is not a refusal: that message may be in the chat.
+            outcome = PostOutcome.UNKNOWN if sent_id is not None else _post_outcome(exc)
+            return DeliveryReceipt(channel="telegram", success=False, error=redact(str(exc)),
+                                   external_id=sent_id, outcome=outcome)
 
     async def post(self, target: NotifyTarget, text: str, *, reply_to: str | None = None,
                    idempotency_key: str | None = None) -> PostReceipt:
@@ -578,9 +585,14 @@ class TelegramChannelAdapter(ChannelAdapter):
 
     @staticmethod
     def _delivery_receipt(receipt: PostReceipt) -> DeliveryReceipt:
+        # A failure that names nothing is unknown (it may have been queued). Any id already kept means a part left.
+        outcome = None
+        if not receipt.success:
+            outcome = PostOutcome.UNKNOWN if receipt.external_ids else receipt.result
         return DeliveryReceipt(channel='telegram', success=receipt.success,
                                external_id=receipt.external_ids[-1] if receipt.external_ids else None,
-                               error=redact(receipt.error) if receipt.error else None)
+                               error=redact(receipt.error) if receipt.error else None,
+                               outcome=outcome)
 
     async def _outbox_messages(self, chat: str, text: str, *, key: str | None = None,
                                message_id: str | None = None, reply_to: int | None = None,
@@ -604,11 +616,15 @@ class TelegramChannelAdapter(ChannelAdapter):
             receipt = await self._channel_outbox.send('send', chat, body, None, part_key, source)
             if formatted and receipt.result == PostOutcome.REJECTED:
                 body.pop('parse_mode')
+                formatted = False  # nor the rest: half of a message rendered as Markdown could hide what it quotes
                 receipt = await self._channel_outbox.send('send', chat, body, None, part_key, source,
                                                          replace_rejected=True)
             sent.extend(receipt.external_ids)
             if not receipt.success:
-                return replace(receipt, external_ids=tuple(sent), error=redact(receipt.error or 'delivery failed'))
+                # Any part already handed over may be in the chat, so the whole message is not asked again.
+                outcome = PostOutcome.UNKNOWN if sent else receipt.outcome
+                return replace(receipt, external_ids=tuple(sent),
+                               error=redact(receipt.error or 'delivery failed'), outcome=outcome)
         return PostReceipt(True, external_ids=tuple(sent))
 
     async def _send_answer(self, chat_id: int, text: str, *, message_id: str | None = None,
@@ -859,7 +875,7 @@ class TelegramChannelAdapter(ChannelAdapter):
         except Exception:
             logger.warning("%s: cannot read whether /todo is on; dropped", self._channel_id, exc_info=True)
             return
-        if on:
+        if on and attention.is_command(update.message.text or ""):
             await self._forward_command(update)
 
     async def _on_message(self, update: Any, context: Any) -> None:

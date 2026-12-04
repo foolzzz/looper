@@ -62,12 +62,18 @@ def system_responses(monkeypatch):
         _web_adapter=SimpleNamespace(healthcheck=lambda: {
             "channel": "web", "healthy": True, "active_sse_streams": 0}),
         _drain=DrainState(), _checks_now=AsyncMock(return_value=[]),
-        _can_sign_out=lambda headers: False, _managers=None, _manager_ops=None,
+        _has_session=AsyncMock(return_value=False), _managers=None, _manager_ops=None,
         _started_at=datetime.now(timezone.utc), _scheduler=None, _worker_pool=None)
     # Use the handlers' result shapes: only health identifies the serving process.
     dashboard = asyncio.run(AgentHTTPServer._status_result(server, {}))
     health = asyncio.run(status.run(server, SimpleNamespace(operation_id="system.health"), {}, None, {}))
     return SimpleNamespace(status=dashboard, health=lambda pid: {**health, "pid": pid})
+
+
+@pytest.fixture(autouse=True)
+def _no_target_ops_check(monkeypatch):
+    # These fake hosts cannot export a target's sources; the check is covered by test_service_upgrade_ops_check.py.
+    monkeypatch.setattr(service, "_check_target_ops_file", lambda *args, **kwargs: None)
 
 
 @pytest.fixture
@@ -181,7 +187,7 @@ def report(deployment):
 def test_service_deployment_uses_configured_ipv6_host(deployment, monkeypatch, capsys, mode):
     case = deployment
     mgr = service.manager(case.host, "test")
-    mgr.ops = lambda: SimpleNamespace(host="::")
+    mgr.ops = lambda: SimpleNamespace(host="::", path=None)
     operation = case.host.system_operation
     requests, connections = [], []
 
@@ -1165,7 +1171,7 @@ def test_wheel_dashboard_is_staged_and_published_atomically_while_http_serves(
 
             def read(path):
                 return asyncio.run_coroutine_threadsafe(_send_raw(server, "GET " + path,
-                    {"Cookie": f"looper_operator_{server._port}={TOKEN}"}), loop).result(2)
+                    {"Authorization": f"Bearer {TOKEN}"}), loop).result(2)
 
             def publish(staged, destination):
                 assert destination == static

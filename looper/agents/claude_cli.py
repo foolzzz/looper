@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
-from . import failures, live_runs, proc_tree
+from . import failures, live_runs, output_gate, proc_tree
 from .live_runs import LiveRun
 from .run_usage import CostStatus, Price, Usage, compaction, reported_totals, request_context, request_tokens, run_usage
 from .system_prompt_mode import SystemPromptMode
@@ -164,7 +164,8 @@ def operator_settings_args(settings_dir: Path, content: Mapping[str, Any]) -> li
 
 def isolation_args(cwd: str | os.PathLike[str], *, env: dict[str, str] | None = None,
                    settings_dir: Path | None = None, sealed: bool = False,
-                   hooks: dict[str, Any] | None = None) -> list[str]:
+                   hooks: dict[str, Any] | None = None,
+                   sandbox: Mapping[str, Any] | None = None) -> list[str]:
     """The flags that keep the operator's personal Claude Code configuration out of an agent run in ``cwd``.
 
     Every agent's command carries them, so the agents cannot diverge. A run
@@ -185,6 +186,9 @@ def isolation_args(cwd: str | os.PathLike[str], *, env: dict[str, str] | None = 
     ``hooks`` (the outbound review's, ``outbound_hook``) go in the settings, and then no settings file loads:
     verified against 2.1.329, under ``--setting-sources project`` a ``.claude/settings.json`` the run writes with
     ``disableAllHooks`` turns them off at once, and under ``--setting-sources ""`` it does not.
+    ``sandbox`` (the Manager's optional shell sandbox, ``task_manager_sandbox.ShellSandbox.settings``) goes in the
+    settings too, which then are a private file, and no settings file loads: a project's hooks run outside the
+    sandbox. ``disableAllHooks`` would also turn off the outbound review's hook, so it is not used for this.
     """
     settings: dict[str, Any] = {"autoMemoryEnabled": False,
                                 "claudeMdExcludes": _outside_memory(Path(cwd), repository=not sealed),
@@ -193,13 +197,15 @@ def isolation_args(cwd: str | os.PathLike[str], *, env: dict[str, str] | None = 
         settings["env"] = env
     if hooks is not None:
         settings["hooks"] = hooks
+    if sandbox is not None:
+        settings.update(sandbox)
     content = json.dumps(settings, ensure_ascii=False, separators=(",", ":"))
-    if env is not None:
+    if env is not None or sandbox is not None:
         if settings_dir is None:
             raise ValueError("runtime settings with environment values require a private settings directory")
         content = str(_private_settings_file(settings_dir, content))
     return [
-        "--setting-sources", "" if sealed or hooks is not None else "project",
+        "--setting-sources", "" if sealed or hooks is not None or sandbox is not None else "project",
         "--strict-mcp-config",
         "--settings", content,
     ]
@@ -497,11 +503,17 @@ async def iter_lines(stream: asyncio.StreamReader) -> AsyncIterator[bytes]:
     as is.
     """
     pending = bytearray()
-    while chunk := await stream.read(_READ_CHUNK):
+    # While the control plane cannot confirm its lock, nothing is read or handed on (output_gate): the persist
+    # that follows would be refused and dropped. The child blocks on a full pipe instead.
+    while True:
+        await output_gate.wait_open()
+        if not (chunk := await stream.read(_READ_CHUNK)):
+            break
         search_from = len(pending)  # earlier bytes were already searched
         pending += chunk
         start = 0
         while (end := pending.find(b"\n", search_from)) != -1:
+            await output_gate.wait_open()
             yield bytes(pending[start:end + 1])
             start = search_from = end + 1
         del pending[:start]
@@ -717,6 +729,7 @@ class _UserTurn:
     input_phase: _InputPhase = _InputPhase.OPEN
     input_receipts: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
     input_owners: dict[str, _QueuedInput] = field(default_factory=dict)
+    note_init: Callable[[], Awaitable[None]] | None = None  # snapshot when init arrives after a stop
 
     def observe_input(self, event: dict[str, Any]) -> bool:
         """Observe native input ownership before callbacks; close admission at every fold boundary."""
@@ -780,6 +793,7 @@ class _Output:
         # Whether this Claude has marked a user turn (lifecycle events, replays). Until it has (the
         # first events of a process, a stand-in), the pending message's turn starts with the next event.
         self._marks_turns = False
+        self.seen_init = False  # this process has emitted system/init; later turns are warm
         self._between: deque[dict[str, Any]] = deque(maxlen=_BETWEEN_LIMIT)  # events outside any turn
         self._own_open = False  # a turn of Claude's own is running
         self._own: AutonomousTurn | None = None  # its owner's handler, if any
@@ -818,6 +832,8 @@ class _Output:
     async def _dispatch(self, event: dict[str, Any], *, replaying: bool = False) -> None:
         if self._capped or self.discard:
             return  # what Claude writes before it is killed: the turn has ended
+        if _is_init(event):
+            self.seen_init = True
         if not replaying:
             self._track_jobs(event)
         if event.get("type") == "control_response":
@@ -875,6 +891,9 @@ class _Output:
                         self.queued[owner.message_id] = owner
             if _is_init(event):
                 turn.session_started = True
+                # A stop drops the event, but a cold start's tools are in the tree only once init arrives.
+                if turn.stopping and turn.note_init is not None:
+                    await turn.note_init()
             if event.get("type") == "result":
                 turn.result_received = True
             if not turn.stopping:
@@ -1030,6 +1049,10 @@ class _Output:
         self._between.clear()
 
 
+# A check of a resident process before a user turn: the process and ``launch``, ``resume`` or ``turn``.
+TurnGuard = Callable[["ResidentClaude", str], Awaitable[None]]
+
+
 class ControlUnavailable(Exception):
     """A control request got no usable answer (no process, closing stdin, a timeout or an error response)."""
 
@@ -1082,6 +1105,8 @@ class ResidentClaude:
         self._withdrawals: dict[str, asyncio.Task[bool]] = {}
         self._stderr_tail = b""
         self._stderr_reader: asyncio.Task[None] | None = None
+        self._guard: TurnGuard | None = None  # checks the process before each user turn
+        self._guard_passed = False
 
     @property
     def label(self) -> str:
@@ -1135,7 +1160,7 @@ class ResidentClaude:
     async def start(
         self, command: list[str], *, cwd: str, signature: Any, env: dict[str, str] | None = None,
         totals: Usage | None = None, autonomous: AutonomousHandler | None = None, price: Price | None = None,
-        capture_stderr: bool = False,
+        capture_stderr: bool = False, guard: TurnGuard | None = None,
     ) -> None:
         """Start the process (with ``env``, else the server's environment); raises ``OSError`` when it cannot run.
 
@@ -1144,7 +1169,9 @@ class ResidentClaude:
         turn Claude runs on its own; without it, such a turn only counts
         toward the totals. ``price`` prices the totals' tokens at the
         provider's prices (``Launch.price``); without it, their cost is
-        Claude Code's ``total_cost_usd``.
+        Claude Code's ``total_cost_usd``. ``guard`` is awaited before each user turn's message is written, with
+        ``launch`` or ``resume`` the first time and ``turn`` after; when it raises, the process is killed, the
+        message is not written and the error propagates.
         """
         process = await proc_tree.spawn(
             *command,
@@ -1158,6 +1185,7 @@ class ResidentClaude:
         self._stderr_reader = asyncio.create_task(self._read_stderr(process.stderr)) if process.stderr else None
         assert process.stdout is not None
         self._process, self._command, self._signature = process, command, signature
+        self._guard, self._guard_passed = guard, False
         self._cwd = cwd
         self._totals, self._price = totals or Usage(), price
         self._output = _Output(self, process.stdout, autonomous)
@@ -1228,21 +1256,40 @@ class ResidentClaude:
         if cancel.requested:
             await self.discard_reserved_input(message_id)
             return ResidentTurn(user_stop_result(), stopped=StopMethod.KILL, prompt_sent=False, usage=Usage())
+        # An input already written into the process (``queued``) belongs to a turn that was checked.
+        if self._guard is not None and output.queued.get(message_id) is None:
+            phase = "turn" if self._guard_passed else "resume" if "--resume" in self._command else "launch"
+            try:
+                await self._guard(self, phase)
+            except BaseException:
+                await self.stop(kill=True)
+                raise
+            self._guard_passed = True
+            if cancel.requested:
+                return ResidentTurn(user_stop_result(), stopped=StopMethod.KILL, prompt_sent=False, usage=Usage())
         checkpoint: frozenset[int] | None = None
         checkpoint_taken = False
+        early: frozenset[int] | None = None
+
+        async def take_init_checkpoint() -> None:
+            nonlocal checkpoint, checkpoint_taken
+            if checkpoint_taken:
+                return
+            checkpoint_taken = True
+            # Cold-start stdio tools belong to the resident, before this turn's work.
+            checkpoint = await self._tree.checkpoint() if self._tree is not None else None
 
         async def tracked_event(event: dict[str, Any]) -> None:
-            nonlocal checkpoint, checkpoint_taken
-            if _is_init(event) and not checkpoint_taken:
-                checkpoint_taken = True
-                # Cold-start stdio tools belong to the resident, before this turn's work.
-                checkpoint = await self._tree.checkpoint() if self._tree is not None else None
+            if _is_init(event):
+                await take_init_checkpoint()
             await on_event(event)
 
         queued = output.queued.get(getattr(tag, "message_id", None))
         turn = _UserTurn(uuid=queued.uuid if queued is not None else str(uuid4()), text=text, tag=tag,
                          on_event=on_event if cancel.cleanup is StopCleanup.NONE else tracked_event,
                          done=asyncio.get_running_loop().create_future(), stop=stop)
+        if cancel.cleanup is not StopCleanup.NONE:
+            turn.note_init = take_init_checkpoint
         input_lost = False
         self._user_turn, self._cancel, self._interrupting = turn, cancel, None
         unregister = cancel.on_request(self._on_stop)  # (called at once if the request came meanwhile)
@@ -1252,6 +1299,9 @@ class ResidentClaude:
                 output.drop_turn()  # nothing more will come
             output.read()
             try:
+                if queued is None and output.seen_init and cancel.cleanup is not StopCleanup.NONE:
+                    # Warm: startup tools are already in the tree. Used only when init never supplies one.
+                    early = await self._tree.checkpoint() if self._tree is not None else None
                 if queued is None:
                     await write_user_turn(process.stdin, text, uuid=turn.uuid)
                 else:
@@ -1274,7 +1324,8 @@ class ResidentClaude:
                 await asyncio.gather(*(asyncio.shield(task) for task in pending))
             method = await self._stopped_by_user()
             if method is StopMethod.CONTROL and cancel.cleanup is StopCleanup.REQUIRED:
-                if self._tree is None or not await self._tree.end_since(checkpoint):
+                boundary = checkpoint if checkpoint_taken else early
+                if self._tree is None or not await self._tree.end_since(boundary):
                     logger.warning("%s: cannot isolate the preempted turn's children; killing the resident", self._label)
                     await self.stop(kill=True)
                     method = StopMethod.KILL
@@ -1493,6 +1544,17 @@ class ResidentClaude:
             pending = asyncio.create_task(self._request_cancel_input(uuid))
             self._withdrawals[uuid] = pending
         return await asyncio.shield(pending)
+
+    async def exited(self, timeout: float) -> bool:
+        """Whether the process has exited, waiting up to ``timeout`` seconds for it."""
+        if self._process is None:
+            return True
+        try:
+            async with asyncio.timeout(timeout):
+                await self._process.wait()
+        except TimeoutError:
+            return False
+        return True
 
     async def control(self, request: dict[str, Any], *, timeout: float = CONTROL_TIMEOUT_SEC) -> dict[str, Any]:
         """Send one control request and return the body of its success response.
@@ -1974,6 +2036,8 @@ class ClaudeRunRecorder:
         self._compacting = False  # an unresolved attempt may have made a hidden summary request
         self._started = _clock()
         self._last_heartbeat = float("-inf")
+        # Called when a record write failed and was dropped; the owner marks the run's handle not clean.
+        self.on_persist_failure: Callable[[], None] | None = None
         # What the run spent so far at its provider's prices, from its usage events, against its per-run cap;
         # None when its runtime's own figure is its cost.
         self._spend: RunSpend | None = None
@@ -2033,10 +2097,15 @@ class ClaudeRunRecorder:
     def task_id(self) -> str | None:
         return self._task_id
 
+    def _given_instructions(self) -> list[dict[str, Any]]:
+        given = self._system_prompt.project_instructions if self._system_prompt is not None else None
+        if given is not None:
+            return list(given)
+        return self._launch.runtime.given_instructions(self._cwd, self._command)
+
     async def start(self) -> None:
         from ..db import llm_records
         from . import admission, cost_guard
-        from .runtimes.instructions import record as instructions_record
 
         role = getattr(self._launch, "role", None)
         kind = self._run_kind or ("consult" if getattr(self._launch, "consult", False) else
@@ -2071,14 +2140,13 @@ class ClaudeRunRecorder:
                 metadata={
                     "command": self._command,
                     **admission.record_metadata(),
-                    # What Looper appended (its file holds the same text); Claude Code's own prompt is not included.
+                    # What Looper composed to append (project instructions it adds for a runtime are named below);
+                    # Claude Code's own prompt is not included.
                     **(self._system_prompt.record() if self._system_prompt is not None else {}),
                     # The model asked for and where it came from; the variables' names, not their values.
                     **(await asyncio.to_thread(self._launch.record) if self._launch is not None else {}),
-                    # The repository's own CLAUDE.md and AGENTS.md the runtime was given, and how.
-                    **({"project_instructions": instructions_record(
-                        self._launch.runtime.instruction_files(self._cwd), self._cwd)}
-                       if self._launch is not None else {}),
+                    # The project's own instruction files this run is given, and how.
+                    **({"project_instructions": self._given_instructions()} if self._launch is not None else {}),
                     "cwd": self._cwd,
                     # The task step a Worker or Reviewer ran, so its run stays tied to that step.
                     **({"step_id": self._step_id} if self._step_id else {}),
@@ -2179,9 +2247,13 @@ class ClaudeRunRecorder:
             self._compactions.append(compacted)
 
     async def persist(self, event: dict[str, Any]) -> None:
-        """Write ``event``, once ``account`` has taken it, to the run's record."""
+        """Write ``event``, once ``account`` has taken it, to the run's record.
+
+        Every runtime's consumer writes run output here, so this is where it waits while the control plane cannot
+        confirm its lock (``output_gate``): the consumer stops taking events, and nothing it read is dropped."""
         from . import limit_signals
 
+        await output_gate.wait_open()
         if event.get("type") in ("rate_limit_event", limit_signals.CODEX_EVENT):
             await limit_signals.observe(event, self._provider().id, self._record_id)
         if event.get("type") == limit_signals.CODEX_EVENT:
@@ -2191,20 +2263,28 @@ class ClaudeRunRecorder:
             return
         if self._keep is not None and (event := self._keep(event)) is None:
             return
+        from asyncpg import UniqueViolationError
+
         from ..db import llm_records
 
         compact = _compact_event(event)
         thinking = _is_thinking_progress(event)
+        record_id, seq = self._record_id, self._seq
         try:
-            if thinking and self._thinking_seq is not None and self._thinking_seq == self._seq:
+            if thinking and self._thinking_seq is not None and self._thinking_seq == seq:
                 # One row per thinking phase: keep its latest token estimate.
-                await llm_records.update_event(self._record_id, self._seq, compact)
+                await output_gate.durable(lambda: llm_records.update_event(record_id, seq, compact))
                 return
-            self._seq += 1
-            self._thinking_seq = self._seq if thinking else None
-            await llm_records.append_events(self._record_id, [(self._seq, compact)])
+            self._seq = seq = seq + 1
+            self._thinking_seq = seq if thinking else None
+            # Retried with the same seq if the degraded state began while it was under way; a key conflict on
+            # the retry means the first attempt committed before its connection was ended.
+            await output_gate.durable(lambda: llm_records.append_events(record_id, [(seq, compact)]),
+                                      stored_if=UniqueViolationError)
         except Exception:
             logger.warning("could not record event for %s", self._agent_id, exc_info=True)
+            if self.on_persist_failure is not None:
+                self.on_persist_failure()
 
     @property
     def cap_stop(self) -> CapStop | None:
@@ -2283,7 +2363,7 @@ class ClaudeRunRecorder:
             logger.warning("%s: %s", self._agent_id, warning)
             if self._task_id:
                 try:
-                    await activity.insert_activity(task_id=self._task_id, worker=self._agent_id, kind="error",
+                    await activity.insert_activity(task_id=self._task_id, worker=self._agent_id, kind="error", category=activity.ActivityCategory.PROGRESS,
                                                    summary=f"Warning: {warning}"[:500])
                 except Exception:
                     logger.warning("could not record the warning for %s", self._agent_id, exc_info=True)
@@ -2296,10 +2376,13 @@ class ClaudeRunRecorder:
         self._last_heartbeat = now
         from ..db import llm_records
 
+        record_id = self._record_id
         try:
-            await llm_records.touch_record(self._record_id)
+            await output_gate.durable(lambda: llm_records.touch_record(record_id))
         except Exception:
             logger.warning("could not record heartbeat for %s", self._agent_id, exc_info=True)
+            if self.on_persist_failure is not None:
+                self.on_persist_failure()
 
     @property
     def _usage_so_far(self) -> Usage:
@@ -2329,8 +2412,9 @@ class ClaudeRunRecorder:
         bill = self._interrupted_bill()
         if bill.usage == Usage():
             return
+        record_id = self._record_id
         try:
-            await llm_records.checkpoint_usage(self._record_id, bill.usage, bill.source.value)
+            await output_gate.durable(lambda: llm_records.checkpoint_usage(record_id, bill.usage, bill.source.value))
         except Exception:
             logger.warning("could not checkpoint llm usage for %s", self._agent_id, exc_info=True)
 

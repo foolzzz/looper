@@ -72,6 +72,7 @@ class ErrorCode(str, Enum):
     CONFLICT = "conflict"  # the target's state does not allow it (an ended task, a task not started)
     REQUIREMENT_CHANGED = "requirement_changed"  # a conditional requirement edit has an obsolete version
     TASK_MANAGER_OFF = "task_manager_off"  # tasks.conversations.manager_answers is off: no message goes to a task Manager
+    MID_TURN_INPUT_OFF = "mid_turn_input_off"  # delivery=steer while mid-turn input is off: nothing was stored or sent
     TASK_MANAGER_BUSY = "task_manager_busy"  # stop the task Manager's active turn before changing its profile
     TASK_MANAGER_RUNTIME_UNSUPPORTED = "task_manager_runtime_unsupported"  # v0 requires Claude Code
     NETWORK_POLICY_INVALID = "network_policy_invalid"  # a task Manager sandbox allowlist entry validation refused
@@ -91,6 +92,9 @@ class ErrorDetails(TypedDict, total=False):
     method: str | None
     requested_runtime: str
     supported: str
+    reason: str  # a model_uses refusal's code (the use or profile cannot take this change)
+    reasons: list[str]  # the profile's typed incompatibilities for the use
+    affected_uses: list[str]  # the use points a refused shared default would break
 
 
 class OpError(Exception):
@@ -130,6 +134,12 @@ class TurnOrigin(str, Enum):
     COMPLETION = "completion"
     IDLE_CHECK = "idle_check"
     TRIAGE = "triage"
+
+
+class QuotingBlock(str):
+    """A confirmation among ``Turn.blocks`` that quotes texts. The reply shows it before everything else, so that
+    nothing the model or another line leaves open (a code fence, an HTML block) changes how its quotes are
+    rendered."""
 
 
 @dataclass
@@ -215,6 +225,12 @@ class Call:
     scope: OpsScope = None  # type: ignore[assignment]
     # Trusted state captured while composing a confirmation, carried to its execution; never tool arguments.
     confirmation: dict[str, Any] = field(default_factory=dict)
+    # The marks of outside content the turn holds (``ManagerOps._outside_content``), set for the tools that write
+    # prompt texts (``prompt_fields``); empty for none.
+    outside: tuple[str, ...] = ()
+    # Marks a task as having taken leads (``ManagerOps._mark_task``); a task started as it is created needs the mark
+    # written before the start. None where there is nothing to mark (a Planner's tool, a test).
+    mark_task: Callable[[str | None], Awaitable[None]] | None = None
 
     def __post_init__(self) -> None:
         if self.scope is None:

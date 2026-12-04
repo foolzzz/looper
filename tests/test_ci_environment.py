@@ -46,14 +46,24 @@ def test_parallel_database_jobs_raise_postgres_lock_capacity(workflow: str, job_
     configure = re.search(
         r"      - name: Increase PostgreSQL lock capacity\n"
         r"(?:        if: needs.changes.outputs.docs_only != 'true'\n)?"
+        r"(?:        env:\n(?:          \S.*\n)+)?"  # the agent shards pass the runner label and the service id
         r"        run: \|\n((?:          .*\n)+)", job)
     assert configure, job
     assert ("if: needs.changes.outputs.docs_only != 'true'" in configure.group(0)) == (workflow == "python-tests")
     script = configure.group(1)
     assert "ALTER SYSTEM SET max_locks_per_transaction = 1024" in script
-    assert script.index("ALTER SYSTEM") < script.index("docker restart") < script.index("pg_isready")
-    assert 'test "$(docker exec' in script and 'SHOW max_locks_per_transaction' in script
-    assert script.rstrip().endswith('= 1024')
+    assert script.index("ALTER SYSTEM") < script.index("docker restart")
+    if job_name == "agent-system":
+        # Pool shards keep the database on a tmpfs that a restart empties: the setting then comes from an init script,
+        # and the wait is over TCP for the final server. Both paths end with the same assertion.
+        assert "docker-entrypoint-initdb.d" in script and "max_locks_per_transaction = 1024" in script
+        assert script.index("docker restart") < script.index("-h 127.0.0.1")
+        final = script[script.index('test "$(docker exec'):].splitlines()[0]
+        assert 'SHOW max_locks_per_transaction' in final and final.endswith('= 1024')
+    else:
+        assert script.index("docker restart") < script.index("pg_isready")
+        assert 'test "$(docker exec' in script and 'SHOW max_locks_per_transaction' in script
+        assert script.rstrip().endswith('= 1024')
     assert configure.start() < job.index("python -m pytest"), job
 
 
@@ -68,3 +78,40 @@ def test_settings_comparison_ignores_the_hosts_temp_root_ancestors(ancestors: tu
     pinned = json.dumps({"claudeMdExcludes": [f"<root>/{n}" for n in NAMES] + [f"<above>/{n}" for n in NAMES]
                          + ["<root>/home/.claude/CLAUDE.md"]}, separators=(",", ":"))
     assert above_root_normalized(text, root) == above_root_normalized(pinned, root) == pinned
+
+
+def _workflow_jobs():
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        doc = yaml.safe_load(path.read_text())
+        top = doc.get("permissions")
+        for name, job in doc["jobs"].items():
+            yield path.name, name, job, job.get("permissions", top)
+
+
+def _uses_dependency_cache(job: dict) -> bool:
+    for step in job.get("steps", []):
+        with_ = step.get("with") or {}
+        if str(step.get("uses", "")).startswith("actions/cache") or with_.get("cache"):
+            return True
+    return False
+
+
+def _can_write(permissions) -> bool:
+    if permissions == "write-all":
+        return True
+    return isinstance(permissions, dict) and "write" in permissions.values()
+
+
+def test_jobs_with_a_write_token_never_use_the_dependency_cache() -> None:
+    # A cache written by another run must never feed a job that can publish.
+    jobs = list(_workflow_jobs())
+    assert any(_uses_dependency_cache(job) for *_, job, _p in jobs)
+    offenders = [f"{f}:{n}" for f, n, job, perms in jobs
+                 if _can_write(perms) and _uses_dependency_cache(job)]
+    assert not offenders, offenders
+
+
+def test_uv_cache_key_includes_the_python_version() -> None:
+    keys = [step["with"]["key"] for *_, job, _p in _workflow_jobs() for step in job.get("steps", [])
+            if str(step.get("uses", "")).startswith("actions/cache")]
+    assert keys and all("py3.11" in key for key in keys), keys

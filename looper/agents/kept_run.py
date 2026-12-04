@@ -15,13 +15,28 @@ from enum import StrEnum
 from pathlib import Path
 
 import looper
-from . import keeper, proc_tree
+from . import keeper, output_gate, proc_tree
 from .agent_settings import AgentType
 from .keeper.client import KeeperClient, KeeperGone
 from .keeper.protocol import ErrorCode, KeeperError, MAX_STDIN_BYTES, Stream
 from .runtimes.channel import RunStartError, RunStartTimeout
 
 logger = logging.getLogger(__name__)
+
+# How long a kept run waits for its keeper to open the control socket.
+KEEPER_START_TIMEOUT_S = 30
+_KEEPER_LOG_TAIL_BYTES = 4096
+
+
+def _keeper_log_tail(path: Path) -> str:
+    try:
+        with path.open("rb") as source:
+            source.seek(0, os.SEEK_END)
+            size = source.tell()
+            source.seek(max(0, size - _KEEPER_LOG_TAIL_BYTES))
+            return source.read().decode("utf-8", errors="replace")
+    except OSError as exc:
+        return f"<unreadable: {exc}>"
 
 
 class KeptRunState(StrEnum):
@@ -250,7 +265,11 @@ class KeptRun:
         self._epoch, self._on_stale = epoch, on_stale
         self._grant = grant
         self.state = KeptRunState.STARTING
+        # False once a write of what this run's output produced failed and was dropped: the delivered offset then
+        # runs ahead of what is stored, so ``detach`` must not record it.
+        self.clean = True
         self._client = KeeperClient()
+        self._client.hold = output_gate.wait_open
         self._process = KeptProcess(self)
         self._keeper_process = self._channel = None
         self._finished = asyncio.Event()
@@ -300,9 +319,9 @@ class KeptRun:
     @classmethod
     async def attach(cls, run_dir, *, runtime, launch, epoch, on_stale, label):
         run_dir = Path(run_dir)
-        manifest = keeper.read_json(run_dir / keeper.MANIFEST)
-        state = keeper.read_json(run_dir / keeper.STATE)
-        detach = keeper.read_json(run_dir / keeper.DETACH)
+        manifest = await keeper.read_json_off_loop(run_dir / keeper.MANIFEST)
+        state = await keeper.read_json_off_loop(run_dir / keeper.STATE)
+        detach = await keeper.read_json_off_loop(run_dir / keeper.DETACH)
         try:
             if manifest is None or state is None or detach is None:
                 raise ValueError("missing or invalid keeper files")
@@ -349,7 +368,7 @@ class KeptRun:
                     await run._client.connect(run_dir / keeper.SOCKET)
                 except (ConnectionError, OSError):
                     # The keeper can finish normally between the state read and connect.
-                    latest = keeper.read_json(run_dir / keeper.STATE)
+                    latest = await keeper.read_json_off_loop(run_dir / keeper.STATE)
                     if not latest or latest.get("state") != keeper.KeeperState.EXITED:
                         raise
                     state, child_state = latest, keeper.KeeperState.EXITED
@@ -396,6 +415,11 @@ class KeptRun:
     def _active(self):
         return self.state in (KeptRunState.STARTING, KeptRunState.ATTACHED)
 
+    async def _start_timeout_evidence(self) -> str:
+        tail = await asyncio.to_thread(_keeper_log_tail, self.run_dir / keeper.LOG)
+        state = await keeper.read_json_off_loop(self.run_dir / keeper.STATE)
+        return f"state={state!r} keeper.log={' '.join(tail.split())!r}"
+
     def _stale(self):
         if self._active():
             self.fence()
@@ -421,6 +445,7 @@ class KeptRun:
                 keeper.write_json(self.run_dir / keeper.GRANT, self._grant)
             fd = os.open(self.run_dir / keeper.LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
+                spawned = asyncio.get_running_loop().time()
                 self._keeper_process = await asyncio.create_subprocess_exec(
                     *keeper.boot_argv(sys.executable, Path(looper.__file__).resolve().parent.parent,
                                       self.run_dir, self._runtime_root, str(self._cwd), self.command),
@@ -428,19 +453,27 @@ class KeptRun:
                     stdout=asyncio.subprocess.DEVNULL, stderr=fd, cwd=self.run_dir, start_new_session=True)
             finally:
                 os.close(fd)
-            deadline = asyncio.get_running_loop().time() + 10
+            deadline = spawned + KEEPER_START_TIMEOUT_S
             while True:
                 self._check_launch()
                 if self._keeper_process.returncode is not None:
-                    state = keeper.read_json(self.run_dir / keeper.STATE) or {}
-                    raise RunStartError(state.get("error") or "keeper exited before connecting")
+                    code = self._keeper_process.returncode
+                    state = await keeper.read_json_off_loop(self.run_dir / keeper.STATE) or {}
+                    detail = state.get("error") or "keeper exited before connecting"
+                    raise RunStartError(f"{detail} (exit status {code})")
                 try:
                     await self._client.connect(self.run_dir / keeper.SOCKET, timeout=0.1)
                     break
                 except OSError:
                     if asyncio.get_running_loop().time() >= deadline:
-                        raise RunStartTimeout("keeper did not open its control socket within 10 s") from None
+                        evidence = await self._start_timeout_evidence()
+                        logger.error("keeper did not open its control socket for %s within %s s; %s",
+                                     self._label, KEEPER_START_TIMEOUT_S, evidence)
+                        raise RunStartTimeout(
+                            "keeper did not open its control socket within "
+                            f"{KEEPER_START_TIMEOUT_S} s for {self._label}; {evidence}") from None
                     await asyncio.sleep(0.05)
+            socket_ms = int((asyncio.get_running_loop().time() - spawned) * 1000)
             self._check_launch()
             result = await self._client.initialize(epoch=self._epoch, looper_version=looper.__version__)
             self._check_launch()
@@ -454,17 +487,22 @@ class KeptRun:
             self.state = KeptRunState.ATTACHED
             self._channel = self._runtime.run_channel(self._process, launch=self._launch, cwd=self._cwd,
                                                       session_dir=self._session_dir)
+            logger.info("keeper control socket open for %s (run %s) in %d ms",
+                        self._label, self.run_dir.name, socket_ms)
         except BaseException as exc:
             if isinstance(exc, KeeperError) and exc.code == ErrorCode.STALE_CONTROLLER:
                 self._stale()
             await self.end()
             message = str(exc)
-            if created and isinstance(exc, KeeperGone):
-                # A failed spawn can close an already connected socket before initialize replies.
-                state = keeper.read_json(self.run_dir / keeper.STATE) or {}
-                message = state.get("error") or message
-            if created:
-                await asyncio.to_thread(self.release)
+            try:
+                if created and isinstance(exc, KeeperGone):
+                    # A failed spawn can close an already connected socket before initialize replies.
+                    state = await keeper.read_json_off_loop(self.run_dir / keeper.STATE) or {}
+                    message = state.get("error") or message
+            finally:
+                # Cancellation of that read must not skip removing the directory.
+                if created:
+                    await asyncio.to_thread(self.release)
             if isinstance(exc, (OSError, KeeperError, KeeperGone, TimeoutError)):
                 raise RunStartError(message) from exc
             raise
@@ -498,26 +536,35 @@ class KeptRun:
                     stream.feed(stream.offset, data)
         stream.feed_eof(stream.offset)
 
-    def _take_exit(self) -> bool:
+    async def _take_exit(self, *, ending: bool = False) -> bool:
         """Settle an exit reported by child/exited or recorded by the keeper.
 
         A lost connection says nothing about the child. Output that was not
-        delivered is read from the log.
+        delivered is read from the log. The state file is read off the loop.
+        A run that is no longer active, whose ending flag changed during that
+        read, or that already has an exit, is left as it is.
         """
         if self._process.returncode is None:
-            state = keeper.read_json(self.run_dir / keeper.STATE) or {}
-            exit_code, sig = state.get("exit_code"), state.get("signal")
-            if (state.get("state") != keeper.KeeperState.EXITED
-                    or (type(exit_code) is not int and type(sig) is not int)):
+            state = await keeper.read_json_off_loop(self.run_dir / keeper.STATE) or {}
+            if not self._active() or self._ending != ending:
                 return False
-            logger.warning("keeper connection lost before an exit arrived for %s; using the keeper's record",
-                           self._label)
-            self._exited(exit_code, sig)
+            if self._process.returncode is None:
+                exit_code, sig = state.get("exit_code"), state.get("signal")
+                if (state.get("state") != keeper.KeeperState.EXITED
+                        or (type(exit_code) is not int and type(sig) is not int)):
+                    return False
+                logger.warning("keeper connection lost before an exit arrived for %s; using the keeper's record",
+                               self._label)
+                self._exited(exit_code, sig)
         self._finish_output((self.run_dir / keeper.STDOUT).stat().st_size)
         return True
 
     async def _closed(self):
-        if not self._active() or self._ending or self._take_exit():
+        if not self._active() or self._ending:
+            return
+        if await self._take_exit():
+            return
+        if not self._active() or self._ending or self._process.returncode is not None:
             return
         self.state = KeptRunState.LOST
         self._process.stdout.feed_eof(self._process.stdout.offset)
@@ -526,21 +573,33 @@ class KeptRun:
         finally:
             self._finished.set()
 
+    def _orphan_fenced(self) -> bool:
+        return self.state in (KeptRunState.FENCED, KeptRunState.DETACHED) or proc_tree.spawns_fenced()
+
     async def _end_orphan(self):
-        if self.state in (KeptRunState.FENCED, KeptRunState.DETACHED):
+        if self._orphan_fenced():
             return
-        state = keeper.read_json(self.run_dir / keeper.STATE) or {}
+        state = await keeper.read_json_off_loop(self.run_dir / keeper.STATE) or {}
+        if self._orphan_fenced():
+            return
         if state.get("child_pid") and state.get("child_started"):
             await proc_tree.end_orphan(state["child_pid"], state["child_started"], label=self._label)
+            if self._orphan_fenced():
+                return
             path = self._runtime_root / proc_tree.RECORDS_DIR / f"{state['child_pid']}.json"
-            record = keeper.read_json(path) or {}
+            record = await keeper.read_json_off_loop(path) or {}
+            if self._orphan_fenced():
+                return
             if record.get("started") == state["child_started"]:
                 path.unlink(missing_ok=True)
+
+    def mark_dirty(self) -> None:
+        self.clean = False
 
     async def detach(self, *, epoch: int, timeout: float) -> DetachOutcome:
         if self.state is not KeptRunState.ATTACHED:
             return DetachOutcome(DetachKind.LOST if self.state is KeptRunState.LOST else DetachKind.NOT_ATTACHED)
-        if self._ending:
+        if self._ending or not self.clean:
             return DetachOutcome(DetachKind.BUSY)
         stream, stdin = self._process.stdout, self._process.stdin
         if stdin.inflight is not None:
@@ -590,6 +649,7 @@ class KeptRun:
         if self._ending:
             return
         self._ending = True
+        interrupted = False
         try:
             if self.state == KeptRunState.STARTING:
                 process = self._keeper_process
@@ -614,7 +674,8 @@ class KeptRun:
                     # Deliver the queued notifications before judging the exit.
                     await self._client.close()
                     await self._client.wait_closed()
-                    if self._active() and not self._take_exit():
+                    settled = await self._take_exit(ending=True)
+                    if not settled and self._active() and self._process.returncode is None:
                         self.state = KeptRunState.LOST
                         self._finished.set()
                         await self._end_orphan()
@@ -623,18 +684,26 @@ class KeptRun:
             if self._keeper_process is not None:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._keeper_process.wait(), 10)
+        except asyncio.CancelledError:
+            interrupted = True
+            raise
         except Exception:
             logger.exception("could not end %s", self._label)
         finally:
             # Preserve LOST so wait() cannot mistake a missing supervisor for a normal exit.
-            if self.state not in (KeptRunState.LOST, KeptRunState.FENCED, KeptRunState.DETACHED):
+            # A cancellation before the exit is known must not publish ENDED. The next end()
+            # can still stop the child, and wait() must not report an exit that was not observed.
+            preserved = self.state in (KeptRunState.LOST, KeptRunState.FENCED, KeptRunState.DETACHED)
+            if interrupted and self._process.returncode is None and not preserved:
+                self._finished.set()
+            elif not preserved:
                 self.state = KeptRunState.ENDED
             self._process.stdout.feed_eof(self._process.stdout.offset)
             self._ending = False
 
     async def wait(self) -> int:
         await self._finished.wait()
-        if self.state == KeptRunState.LOST:
+        if self.state == KeptRunState.LOST or self._process.returncode is None:
             raise KeeperLost("the run's keeper process ended unexpectedly")
         # The result publisher may release the logs as soon as wait returns.
         # Drain final callbacks and reap the keeper before allowing that removal.

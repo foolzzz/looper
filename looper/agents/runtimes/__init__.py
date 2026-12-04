@@ -53,20 +53,24 @@ Planner's session by resuming it on every turn (``per_turn.PerTurnSession``);
 Grok keeps one process for it over ACP (``grok_acp``), per turn when it cannot.
 
 The types: ``claude-code`` (``claude_code``), ``codex`` (``codex``), ``omp``
-(``omp``), ``grok`` (``grok``), ``dsh`` (``dsh``), ``pi`` (``pi``) and ``api`` (``api``).
+(``omp``), ``grok`` (``grok``), ``dsh`` (``dsh``), ``pi`` (``pi``) and ``api`` (``api``), and ``agy`` (``agy``)
+when the operator switches it on.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
 
+from ... import child_env
 from ..chat_scopes import LaunchMode
 from ..system_prompt_mode import SystemPromptMode as SystemPromptMode
 from .channel import RunChannel as RunChannel, StreamChannel as StreamChannel
@@ -94,6 +98,20 @@ class ApiFamily(str, Enum):
     @property
     def label(self) -> str:
         return {self.ANTHROPIC: "Anthropic", self.OPENAI: "OpenAI"}[self]
+
+
+def anthropic_root(base_url: str) -> str:
+    """The endpoint root without a trailing ``/v1``: the form Claude Code and the presets save.
+
+    Only the exact last path segment ``v1`` is dropped; ``/v1beta`` and ``/api/v1x`` stay.
+    """
+    root = base_url.rstrip("/")
+    return root[:-3].rstrip("/") if root.rsplit("/", 1)[-1] == "v1" and urlsplit(root).path else root
+
+
+def anthropic_url(base_url: str, resource: str) -> str:
+    """``<root>/v1/<resource>`` for an anthropic-messages endpoint, whether or not the saved base_url ends in /v1."""
+    return f"{anthropic_root(base_url)}/v1/{resource}"
 
 
 class ApiProtocol(str, Enum):
@@ -275,6 +293,55 @@ ROLE_CAPABILITIES: Mapping[str, frozenset[Capability]] = {
     "memory_draft": frozenset({Capability.RUN, Capability.NO_TOOLS}),
     "memory_retro": frozenset({Capability.RUN, Capability.NO_TOOLS}),
 }
+
+
+class ResultShape(str, Enum):
+    """What a role hands back, which a runtime must have been verified to deliver (``result_shapes``).
+
+    A capability says what a runtime can do; a shape says which of the ways Looper reads a run's result it has
+    been checked against. A role needs one shape (``ROLE_RESULT_SHAPES``).
+    """
+
+    MANAGER_TURNS = "manager_turns"  # the Manager's resident session
+    TASK_MANAGER_TURNS = "task_manager_turns"  # a task's own Manager session
+    PLANNER_TURNS = "planner_turns"  # a Planner's resident session
+    WORK_RUN = "work_run"  # one run that works with tools and ends with its report (a Worker, an Explorer)
+    REVIEW_RUN = "review_run"  # one run that ends with a review verdict (a Reviewer)
+    REPLY_TEXT = "reply_text"  # a spawned run's one final text reply, which the role's own parser reads
+    EXTRACTION = "extraction"  # the processor's run over a batch of messages, read as extracted items
+
+
+ROLE_RESULT_SHAPES: Mapping[str, ResultShape] = {
+    "manager": ResultShape.MANAGER_TURNS,
+    "task_manager": ResultShape.TASK_MANAGER_TURNS,
+    "planner": ResultShape.PLANNER_TURNS,
+    "worker": ResultShape.WORK_RUN,
+    "explorer": ResultShape.WORK_RUN,
+    "reviewer": ResultShape.REVIEW_RUN,
+    "processor": ResultShape.EXTRACTION,
+    "leads_check": ResultShape.EXTRACTION,
+    "advisor": ResultShape.REPLY_TEXT,
+    "advice_check": ResultShape.REPLY_TEXT,
+    "outbound_check": ResultShape.REPLY_TEXT,
+    "memory_draft": ResultShape.REPLY_TEXT,
+    "memory_retro": ResultShape.REPLY_TEXT,
+}
+
+
+def serves_role(adapter: "RuntimeAdapter", role: str) -> bool:
+    """False when ``adapter`` declares the shapes it was verified for and ``role``'s shape is not among them.
+
+    Capabilities (``ROLE_CAPABILITIES``) are checked separately, against the stored runtime."""
+    return adapter.result_shapes is None or ROLE_RESULT_SHAPES[role] in adapter.result_shapes
+
+
+def served_roles(adapter: "RuntimeAdapter") -> tuple[str, ...] | None:
+    """The roles ``adapter``'s shapes allow, in role order; None when it declares no limit."""
+    if adapter.result_shapes is None:
+        return None
+    return tuple(role for role in ROLE_RESULT_SHAPES if serves_role(adapter, role))
+
+
 # The roles whose runs have tools: every role but the processor. A profile chosen for all of them at once (the
 # shared defaults) or as another profile's fallback is checked against these; a profile is checked for the processor
 # where it is chosen for it (its role, in a project, by a schedule) and again when the processor launches.
@@ -474,8 +541,9 @@ class RuntimeAdapter(ABC):
     default_executable: ClassVar[str]
     capabilities: ClassVar[frozenset[Capability]]
     image_input: ClassVar[ImageInput] = ImageInput.NONE
-    # The only roles allowed; None leaves ROLE_CAPABILITIES to decide.
-    roles: ClassVar[frozenset[str] | None] = None
+    # The result shapes it was verified for (a role needs one, ``ROLE_RESULT_SHAPES``); None leaves
+    # ROLE_CAPABILITIES to decide.
+    result_shapes: ClassVar[frozenset[ResultShape] | None] = None
     # Runs and calls tools inside looper serve, with no executable to find or probe.
     in_process: ClassVar[bool] = False
     platform_tools_in_process: ClassVar[bool] = False
@@ -510,6 +578,9 @@ class RuntimeAdapter(ABC):
     supported_models: ClassVar[frozenset[str] | None] = None
     # None uses the registry's shared effort levels; a tuple is this adapter's exact choices.
     effort_levels: ClassVar[tuple[str, ...] | None] = None
+    # Loads the local DSH plugins an Agent Profile's engine options name (``engine_options``): only the DSH runtime,
+    # and only on its sdk entry.
+    supports_plugins: ClassVar[bool] = False
     isolation_id: ClassVar[str]  # names its isolation flags in each run's record
     # The environment variables its provider binding owns: a provider's own variables (``ProviderSpec.env``)
     # cannot set them.
@@ -529,6 +600,13 @@ class RuntimeAdapter(ABC):
     # Claude Code's does (``--max-budget-usd``); a runtime that reports its cost only when a run ends has no cap.
     runtime_cost_capped: ClassVar[bool] = True
     can_replace_system_prompt: ClassVar[bool] = False
+    # Whether its usage never splits cache writes by duration and its writes have one price (DSH): a cost at its
+    # provider's prices is then exact without the split. False for every other runtime.
+    cache_writes_untimed: ClassVar[bool] = False
+    # Whether a launch with no tool (``Launch.no_tools``) replaces the system prompt although a launch with tools
+    # cannot: the runtime's own prompt describes tools the run does not have. A narrower claim than
+    # ``can_replace_system_prompt``, which also decides a Manager's, Planner's or Worker's mode (``can_replace_for``).
+    replaces_prompt_without_tools: ClassVar[bool] = False
     # Its runs load the operator's personal configuration (they keep the operator's HOME), and nothing turns that off.
     loads_operator_config: ClassVar[bool] = False
     # How its resident sessions run. A runtime with ACP falls back to a process per turn when it cannot serve one.
@@ -537,6 +615,22 @@ class RuntimeAdapter(ABC):
     # the user can stop the Manager's reply. A session run per turn has no such channel: a stop is refused, never
     # turned into a kill (``ResidentSession.can_interrupt`` says it of a running session).
     can_interrupt: ClassVar[bool] = False
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Every adapter's ``environment`` comes out without the knowledge vault's variables (``OBS_*``), whichever
+        layer set them (Agent settings, a provider's variables). Wrapped here once, so a runtime added later has it
+        too; an adapter that extends another one (Coco, the DSH and pi runners) is wrapped again, which is harmless."""
+        super().__init_subclass__(**kwargs)
+        own = cls.__dict__.get("environment")
+        if own is None or getattr(own, "vault_free", False):
+            return
+
+        @functools.wraps(own)
+        def environment(self: RuntimeAdapter, launch: Launch) -> dict[str, str]:
+            return child_env.without_vault(own(self, launch))
+
+        environment.vault_free = True  # type: ignore[attr-defined]
+        cls.environment = environment  # type: ignore[method-assign]
 
     def is_model_event(self, event: Mapping[str, Any]) -> bool:
         """A response or nonzero token usage; launcher initialization alone is not evidence."""
@@ -751,6 +845,21 @@ class RuntimeAdapter(ABC):
         """Why a run failed, from what its runtime reported (``failures``); None when it does not say."""
         return None
 
+    # --- Reading a finished run's result (the defaults are Claude Code's result shape) ---
+
+    def refused(self, result: Mapping[str, Any]) -> bool:
+        """Whether the model refused to answer, as the result says."""
+        return result.get("stop_reason") == "refusal"
+
+    def rate_limited(self, result: Mapping[str, Any]) -> bool:
+        """Whether the model's rate limit or quota stopped the run, as the result says."""
+        return result.get("api_error_status") == 429
+
+    def answered_models(self, result: Mapping[str, Any]) -> tuple[str, ...] | None:
+        """The models that answered, sorted, as the result's usage names them; None when the runtime does not
+        report which model answered (the check that another model answered cannot be made)."""
+        return tuple(sorted(str(name) for name in (result.get("modelUsage") or {})))
+
     # --- Its own login ---
 
     # The models the Agent Profile form suggests with the runtime's own login (any model is taken).
@@ -774,6 +883,13 @@ class RuntimeAdapter(ABC):
     def instruction_files(self, cwd: str | Path) -> tuple[InstructionFile, ...]:
         """Which of its project's own instruction files (``CLAUDE.md``, ``AGENTS.md``) a run in ``cwd`` is given,
         and how (``instructions``)."""
+
+    def given_instructions(self, cwd: str | Path, command: Sequence[str]) -> list[dict[str, Any]]:
+        """What the record of a run of ``command`` in ``cwd`` says of the project's instruction files
+        (``instructions.record``): those that run is given."""
+        from .instructions import record
+
+        return record(self.instruction_files(cwd), cwd)
 
     # --- The record ---
 
@@ -808,6 +924,12 @@ def waits_without_turns(runtime: RuntimeAdapter) -> bool:
     return runtime.run_input and Capability.AUTONOMOUS_TURNS in runtime.capabilities
 
 
+def can_replace_for(adapter: RuntimeAdapter, launch: Launch) -> bool:
+    """Whether ``launch`` replaces ``adapter``'s default system prompt: the runtime can in every launch, or only in
+    one without tools (``replaces_prompt_without_tools``)."""
+    return adapter.can_replace_system_prompt or (launch.no_tools and adapter.replaces_prompt_without_tools)
+
+
 def replace_refusal(adapter: RuntimeAdapter) -> str | None:
     """The shared API and dashboard reason a runtime cannot replace its default prompt."""
     if not adapter.can_replace_system_prompt:
@@ -817,6 +939,7 @@ def replace_refusal(adapter: RuntimeAdapter) -> str | None:
 
 def _adapters() -> dict[str, RuntimeAdapter]:
     from .acp import AcpRuntime
+    from .agy import AgyRuntime, enabled as agy_enabled
     from .api import ApiRuntime
     from .claude_code import ClaudeCodeRuntime
     from .coco import CocoRuntime
@@ -827,8 +950,10 @@ def _adapters() -> dict[str, RuntimeAdapter]:
     from .omp import OmpRuntime
     from .pi import PiRuntime
 
-    return {adapter.type: adapter for adapter in (
-        ClaudeCodeRuntime(), CocoRuntime(), CodexRuntime(), OmpRuntime(), GrokRuntime(), CursorAgentRuntime(), DshRuntime(), PiRuntime(), ApiRuntime(), AcpRuntime())}
+    found = (ClaudeCodeRuntime(), CocoRuntime(), CodexRuntime(), OmpRuntime(), GrokRuntime(), CursorAgentRuntime(),
+             DshRuntime(), PiRuntime(), ApiRuntime(), AcpRuntime())
+    # Agy is off until the operator sets LOOPER_AGY_RUNTIME: absent here, nothing registers, probes or lists it.
+    return {adapter.type: adapter for adapter in (*found, *((AgyRuntime(),) if agy_enabled() else ()))}
 
 
 # The runtime types, by type id. Code owns this set: a registered runtime of a type missing here cannot run.

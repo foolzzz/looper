@@ -40,7 +40,8 @@ if TYPE_CHECKING:
 from .. import ops_config
 from ..ops_config import KeeperMode, OpsConfig
 from ..db import connection
-from .control_plane import ControlPlaneLease, EXIT_LOCK_LOST, LockHeld
+from .control_plane import ControlPlaneLease, EXIT_LOCK_LOST, LockHeld, LossKind
+from . import manager_shell_sandbox
 from .broadcast import Broadcaster
 from .bus import MessageBus
 from .channels.allowlist import SenderAllowlist, allowlist_from_config, start_problem
@@ -52,7 +53,7 @@ from .channels.registry import ChannelRegistry
 from .channels.chat_routing import ChatResolver, ChatStop
 from .channels.telegram import TelegramChannelAdapter
 from .channels.web import WebChannelAdapter
-from . import admission, db_backup, keeper, self_check
+from . import admission, db_backup, keeper, output_gate, overload_recovery, self_check
 from .kept_run import KeeperSettings
 from .gate_courier import GateCourier
 from .gate_service import GateReminders
@@ -71,14 +72,14 @@ from .idle_checks import IdleCheckService, PostFn
 from .morning_brief import MorningBriefService
 from .metrics_alerts import MetricsAlertService
 from .http_server import AgentHTTPServer
-from .loop_watch import LoopWatch
+from .loop_watch import LoopWatch, LoopWatchConfig
 from .log_redaction import log_to_stderr
 from .scheduler import Scheduler
 from .message import MessageEnvelope, MessageType, TASK_ROUTER_ADDRESS, planner_address
 from .runtimes.runner.supervisor import RunnerSupervisor
 from .supervisor import AgentSupervisor, cancel_tasks
 from .tiers import triage_background
-from .tiers.manager import ManagerConfig
+from .tiers.manager import DEFAULT_MANAGER_ID, ManagerConfig
 from .tiers.task import TaskRouter
 from .tiers.worker import WorkerConfig, WorkerPool
 
@@ -184,7 +185,10 @@ def _lark_adapter_from_config(config: dict[str, Any], runtime_root: Path, *,
     async def rejected(sender_id: str, chat_id: str | None) -> None:
         await record_rejected(channel_id, sender_id, chat_id=chat_id)
 
+    from .channels.lark_transport import event_line_cap
+
     return LarkChannelAdapter(profile=config.get("profile") or "", runtime_root=runtime_root, allowlist=allowlist,
+                              max_event_bytes=event_line_cap(config.get("max_event_bytes")),
                               on_rejected=rejected, bot_open_id=bot_open_id, bot_app_id=bot_app_id, channel_id=channel_id,
                               manager_id=manager_id, manager_running=manager_running,
                               resolve_chat=resolve_chat, stop_chat=stop_chat)
@@ -582,14 +586,85 @@ async def tasks_left_running(pool: Any) -> LeftRunning:
     return LeftRunning(resumable, starting)
 
 
-async def carry_on_tasks(task_router: TaskRouter, left: LeftRunning) -> None:
-    """Resume the tasks with a live plan and start those the previous server had not given a Planner yet."""
+async def carry_on_tasks(task_router: TaskRouter, left: LeftRunning, *,
+                         after_overload: list[asyncio.Task[None]] | None = None,
+                         after_resume: Callable[[], None] | None = None,
+                         streams_paused_seconds: float = 0.0) -> None:
+    """Resume the tasks with a live plan and start those the previous server had not given a Planner yet.
+    With ``after_overload`` (the previous server exited because the host was too overloaded to confirm its lock)
+    they resume in a background task that waits for the host first; the task is appended to that list, and
+    ``after_resume`` runs once they have resumed (the candidates' adoption window starts then, not before)."""
+    if after_overload is not None:
+        after_overload.append(asyncio.create_task(carry_on_after_overload(
+            task_router, left, after_resume=after_resume, streams_paused_seconds=streams_paused_seconds)))
+        return
+    await resume_left_running(task_router, left)
+
+
+async def resume_left_running(task_router: TaskRouter, left: LeftRunning) -> None:
     if left.resumable:
         logger.info("resuming %d task(s) from their saved plans", len(left.resumable))
         await task_router.resume_tasks(left.resumable)
     if left.starting:
         logger.info("starting %d task(s) the previous server had not given a Planner yet", len(left.starting))
         await task_router.start_tasks(left.starting)
+
+
+async def _interrupted_steps(left: LeftRunning) -> dict[str, list[str]]:
+    """Per task the previous server was running: the steps it had dispatched, by key (or index)."""
+    from ..db import plans as db_plans
+
+    found: dict[str, list[str]] = {}
+    for task_id in [*left.resumable, *left.starting]:
+        try:
+            saved = await db_plans.load(task_id)
+        except Exception:
+            logger.exception("cannot read the plan of task %s", task_id)
+            continue
+        found[task_id] = [str(step.get("step_key") or step["step_index"]) for step in (saved or {}).get("steps", [])
+                          if step.get("status") == "dispatched"]
+    return found
+
+
+async def carry_on_after_overload(task_router: TaskRouter, left: LeftRunning, *,
+                                  wait: Callable[[], Awaitable[tuple[float, bool]]] | None = None,
+                                  after_resume: Callable[[], None] | None = None,
+                                  streams_paused_seconds: float = 0.0) -> None:
+    """The previous server exited because the host was too overloaded to confirm its lock: hold the interrupted
+    tasks back while the host stays overloaded (bounded), resume them, and tell each task what was delayed."""
+    from ..db import activity as db_activity
+
+    steps = await _interrupted_steps(left)
+    waited, recovered = await (wait or overload_recovery.wait_for_recovery)()
+    logger.warning("resuming interrupted tasks after a host-overload exit (waited %.0f s, recovered=%s)",
+                   waited, recovered)
+    try:
+        await resume_left_running(task_router, left)
+    finally:
+        if after_resume is not None:
+            after_resume()
+    for task_id, keys in steps.items():
+        try:
+            await db_activity.insert_activity(
+                task_id=task_id, kind="notice", category=db_activity.ActivityCategory.MESSAGE,
+                summary=overload_recovery.delay_note(keys, waited, recovered, streams_paused_seconds),
+                metadata={"streams_paused_seconds": round(streams_paused_seconds, 1)})
+        except Exception:
+            logger.exception("cannot record the overload delay note for task %s", task_id)
+
+
+async def note_proven_exit(left: LeftRunning, streams_paused_seconds: float) -> None:
+    """The previous server exited on proof that it lost its lock: tell each interrupted task."""
+    from ..db import activity as db_activity
+
+    for task_id, keys in (await _interrupted_steps(left)).items():
+        try:
+            await db_activity.insert_activity(
+                task_id=task_id, kind="notice", category=db_activity.ActivityCategory.MESSAGE,
+                summary=overload_recovery.proven_note(keys, streams_paused_seconds),
+                metadata={"streams_paused_seconds": round(streams_paused_seconds, 1)})
+        except Exception:
+            logger.exception("cannot record the lock loss note for task %s", task_id)
 
 
 # How long a shutdown may take before the server exits without finishing it: under the configured 30 s service budget
@@ -618,6 +693,8 @@ class Fence:
     worker_pool: WorkerPool | None = None
     recording_proxy: ProxyControl | None = None
     exit_now: Callable[[int], Any] = os._exit
+    runtime_root: Path | None = None
+    lease: ControlPlaneLease | None = None
     _lost: bool = False
     _backstop: asyncio.TimerHandle | None = None
     _ending: asyncio.Task | None = None
@@ -629,6 +706,9 @@ class Fence:
         from . import proc_tree
 
         proc_tree.fence_spawns()
+        if self.lease is not None and self.lease.loss_kind is not None and self.runtime_root is not None:
+            overload_recovery.write(self.runtime_root, self.lease.loss_kind.value,
+                                    streams_paused_seconds=output_gate.current_pause_seconds())
         loop = asyncio.get_running_loop()
         self._backstop = loop.call_later(SHUTDOWN_DEADLINE_SEC, self.exit, EXIT_LOCK_LOST)
         connection.fence()
@@ -721,29 +801,42 @@ async def _run_agent_system(
     kwargs = dict(ops=ops, runtime_root=runtime_root, work_dir=work_dir,
                   claude_bin=claude_bin, skip_backup=skip_backup)
     supervisors = [runner_supervisor] if runner_supervisor is not None else []
-    if runner_supervisor is None:
-        from .runtimes import pi_runner, dsh_runner
+    sdk_manager = None
+    try:
+        if runner_supervisor is None:
+            from .runtimes import pi_runner, dsh_runner
 
-        if ops.pi_runtime == "runner":
-            try:
-                pi_executable = await pi_runner.configured_executable(ops.database_url)
-            except pi_runner.PiRuntimeConflict as exc:
-                raise StartupCheckFailed(str(exc)) from exc
-            if supervisor := pi_runner.enable(runtime_root, pi_executable):
-                supervisors.append(supervisor)
-        if ops.dsh_runtime == "runner":
-            if supervisor := dsh_runner.enable(runtime_root):
-                supervisors.append(supervisor)
-    if not supervisors:
-        await _run_agent_system_owned(**kwargs)
-        return
-    from ..db import close_pool
-    async with contextlib.AsyncExitStack() as ownership:
-        ownership.push_async_callback(close_pool)
-        for supervisor in supervisors:
-            ownership.push_async_callback(supervisor.stop)
-        await _run_agent_system_owned(**kwargs, runner_supervisors=tuple(supervisors), ownership=ownership)
-        ownership.pop_all()  # The normal shutdown already stopped these owners and closed the database.
+            if ops.pi_runtime == "runner":
+                try:
+                    pi_executable = await pi_runner.configured_executable(ops.database_url)
+                except pi_runner.PiRuntimeConflict as exc:
+                    raise StartupCheckFailed(str(exc)) from exc
+                if supervisor := pi_runner.enable(runtime_root, pi_executable):
+                    supervisors.append(supervisor)
+            if ops.dsh_runtime == "runner":
+                if supervisor := dsh_runner.enable(runtime_root):
+                    supervisors.append(supervisor)
+            elif ops.dsh_runtime == "sdk":
+                from .runtimes.dsh_sdk import enable as enable_dsh_sdk
+                worker = ops.dsh_sdk_worker == "on"
+                if worker:
+                    # Every other role stays on the runner pool; only the Worker's runs take the sdk entry.
+                    if supervisor := dsh_runner.enable(runtime_root):
+                        supervisors.append(supervisor)
+                sdk_manager = enable_dsh_sdk(runtime_root, worker=worker)
+        if not supervisors:
+            await _run_agent_system_owned(**kwargs)
+            return
+        from ..db import close_pool
+        async with contextlib.AsyncExitStack() as ownership:
+            ownership.push_async_callback(close_pool)
+            for supervisor in supervisors:
+                ownership.push_async_callback(supervisor.stop)
+            await _run_agent_system_owned(**kwargs, runner_supervisors=tuple(supervisors), ownership=ownership)
+            ownership.pop_all()  # The normal shutdown already stopped these owners and closed the database.
+    finally:
+        if sdk_manager is not None:
+            await sdk_manager.stop()
 
 
 async def _run_agent_system_owned(
@@ -764,7 +857,7 @@ async def _run_agent_system_owned(
     previous_lanes = lanes_settings.enabled()
     previous_routing = session_routing.routing_enabled()
     previous_max_resident = session_routing.max_resident()
-    loop_watch = LoopWatch()
+    loop_watch = LoopWatch(LoopWatchConfig(ops.loop_stack_seconds, ops.loop_count_seconds))
     loop_watch.start()  # Observe synchronous startup work before the first await.
     try:
         await _run_agent_system_watched(ops=ops, runtime_root=runtime_root, work_dir=work_dir,
@@ -787,16 +880,28 @@ async def _run_agent_system_watched(
 ) -> None:
     # --- Database (required) ---
     from ..db import init_pool, ensure_schema, close_pool
+    from .runtimes.runner import turn as runner_turn
 
+    runner_turn.reset_service_shutdown()
     from . import chat_settings, links, operator_notes, persona, projects, scheduler_settings, waits
+    from . import git_confinement, git_jail, manager_work_dir
     from .runtimes import instructions
     host, port = ops.host, ops.port
     dashboard_url = links.dashboard_url(host=host, port=port, public_url=ops.public_url)
     operator_notes.configure_root(ops.operator_notes_root)
     projects.configure_root(ops.projects_root)
     instructions.configure_runtime_root(runtime_root)
+    git_jail.configure(runtime_root, ops.path, ops.projects_root)
+    git_confinement.serving()
     from .. import _PROCESS_STARTED_AT
     startup = _StartupSteps(_PROCESS_STARTED_AT)
+    manager_work_base: Path | None = None
+    if ops.manager_work_dir:
+        try:
+            manager_work_base = manager_work_dir.validate(Path(ops.manager_work_dir), runtime_root)
+        except manager_work_dir.ManagerWorkDirError as exc:
+            raise StartupCheckFailed(str(exc)) from None
+        logger.info("manager work dir base=%s", manager_work_base)
     if ops.projects_root:
         logger.info("projects root=%s", ops.projects_root)
     else:
@@ -814,9 +919,15 @@ async def _run_agent_system_watched(
         database_check = await self_check.check_database(dsn)
     if database_check.status != self_check.OK:
         raise StartupCheckFailed(self_check.format_checks([database_check]))
-    fence = Fence(exit_now=exit_now)
+    fence = Fence(exit_now=exit_now, runtime_root=runtime_root)
+    # Kept until the interrupted tasks are scheduled: a start that fails first leaves it for the next one.
+    overload_exit = overload_recovery.read(runtime_root, consume=False)
+    if overload_exit is not None:
+        logger.warning("the previous server exited after losing its control plane lock (%s; load per CPU %.2f then)",
+                       overload_exit.kind, overload_exit.load_per_cpu)
     lease = None
     advisory_checks: asyncio.Task[None] | None = None
+    delayed_carry_on: list[asyncio.Task[None]] = []
     http_server: AgentHTTPServer | None = None
     control = None
     recognition_service: intent_recognition.IntentRecognitions | None = None
@@ -833,6 +944,9 @@ async def _run_agent_system_watched(
                 raise StartupCheckFailed(
                     f"another looper serve already runs on this database: {exc.holder.describe()}. "
                     "Stop it first: one database runs one control plane.") from None
+            fence.lease = lease
+            lease.on_recovered = lambda seconds, paused: delayed_carry_on.append(
+                asyncio.ensure_future(overload_recovery.note_lease_episode(seconds, paused)))
     try:
         if ops.keeper_mode is KeeperMode.ON:
             n = len(str(runtime_root / keeper.RUNS_DIR / ("reviewer-" + "0" * 12) / keeper.SOCKET).encode())
@@ -863,6 +977,9 @@ async def _run_agent_system_watched(
                 await session_tools_settings.load()
                 from . import task_conversations_settings
                 await task_conversations_settings.load()
+                await git_confinement.load()
+                await git_confinement.load_profile_denies(runtime_root, ops.path)
+                await git_confinement.report_unconfined()
                 await admission.initialize()
                 await persona.load()
                 from .channels import down_alert_settings
@@ -983,15 +1100,25 @@ async def _run_agent_system_watched(
         with startup.measure("reclaim_unused"):
             from .read_only_copies import reclaim_unused
             await reclaim_unused(runtime_root)
-        # The sessions the agent room's runs kept (Codex, OMP) of tasks gone or ended over a week ago.
+        # Kept run sessions of tasks that are gone or ended over a week ago.
+        # Resolve the keep set and rename expired directories aside before HTTP
+        # listens and before any task can be created or resumed. Only that rename
+        # is in the run_sessions timing. Deletion of the renamed directories
+        # starts after listening. A failure to read the keep set moves nothing
+        # and deletes nothing.
+        keep_sessions = None
         with startup.measure("run_sessions"):
-            from .room import RUN_SESSIONS_KEPT_DAYS, sweep_run_sessions
+            from .room import RUN_SESSIONS_KEPT_DAYS, stage_expired_run_sessions
             try:
                 from ..db import room as db_room
                 keep_sessions = await db_room.tasks_keeping_sessions(days=RUN_SESSIONS_KEPT_DAYS)
-                await asyncio.to_thread(sweep_run_sessions, runtime_root, keep_sessions)
             except Exception:
                 logger.warning("could not remove the kept sessions of ended tasks", exc_info=True)
+            else:
+                try:
+                    await asyncio.to_thread(stage_expired_run_sessions, runtime_root, keep_sessions)
+                except Exception:
+                    logger.warning("could not move expired run sessions aside", exc_info=True)
 
         logger.info("database initialised")
 
@@ -1018,9 +1145,16 @@ async def _run_agent_system_watched(
         # --- Agent Tiers ---
 
         with startup.measure("agent_tiers"):
+            default_work_dir = work_dir
+            if manager_work_base is not None:
+                default_work_dir = manager_work_dir.manager_dir(manager_work_base, DEFAULT_MANAGER_ID, runtime_root)
+            manager_shell_sandbox.configure(default_work_dir, runtime_root)
             manager_config = ManagerConfig(
                 claude_bin=claude_bin,
                 work_dir=work_dir,
+                work_dir_base=manager_work_base,
+                source_dir=manager_work_dir.source_dir() if manager_work_base is not None else None,
+                ops_file=ops.path,
                 http_ready=asyncio.Event(),
                 dashboard_url=dashboard_url,
             )
@@ -1030,7 +1164,7 @@ async def _run_agent_system_watched(
             drain = DrainState()  # A new control plane always starts serving; drain is never stored.
             admission.configure_drain(lambda: drain.draining)
             drain.add_waker(lambda: asyncio.create_task(admission.wake()))
-            scheduler = Scheduler(bus=bus, sender=registry.notify, dashboard_url=dashboard_url,
+            scheduler = Scheduler(bus=bus, sender=registry.notify_outcome, dashboard_url=dashboard_url,
                                   runtime_root=runtime_root, drain=drain, poster=registry.post,
                                   claude_bin=claude_bin, own_apps=own_bot_app_ids,
                                   message_backup=db_backup.message_backup_for(ops, runtime_root))
@@ -1239,6 +1373,9 @@ async def _run_agent_system_watched(
         with startup.measure("http"):
             await http_server.start()
         logger.info("startup steps: %s", startup.finish())
+        if keep_sessions is not None:
+            from .room import start_run_session_sweep
+            start_run_session_sweep(runtime_root)
         advisory_checks = asyncio.create_task(_advisory_startup_checks(
             checks, database_check, claude_bin=claude_bin, lark_enabled=lark_enabled,
             projects_root=ops.projects_root), name="advisory-startup-checks")
@@ -1258,10 +1395,27 @@ async def _run_agent_system_watched(
             idle_check_service = await _prepare_idle_checks(bus, fleet, drain, post=registry.post)
             await supervisor.start_all()
             await fleet.sweep()
-            await carry_on_tasks(task_router, left_running)
+            expiry = worker_pool.schedule_candidate_expiry if lease is not None else None
+            delayed = overload_exit is not None and overload_exit.kind == LossKind.UNCONFIRMED.value
+
+            def after_delayed_resume() -> None:
+                # The exit record goes only once the delayed resume ran: a server that exits again while it
+                # waits leaves the record, so the next start delays too.
+                overload_recovery.clear(runtime_root)
+                if expiry is not None:
+                    expiry()
+
+            await carry_on_tasks(task_router, left_running,
+                                 after_overload=delayed_carry_on if delayed else None,
+                                 after_resume=after_delayed_resume if delayed else None,
+                                 streams_paused_seconds=overload_exit.streams_paused_seconds if delayed else 0.0)
+            if overload_exit is not None and not delayed:  # proven loss: resumed at once, the operator still told
+                await note_proven_exit(left_running, overload_exit.streams_paused_seconds)
+            if overload_exit is not None and not delayed:
+                overload_recovery.clear(runtime_root)
             await failure_service.restore()
-            if lease is not None:
-                worker_pool.schedule_candidate_expiry()
+            if expiry is not None and not delayed:
+                expiry()
         except BaseException:
             await http_server.stop()
             raise
@@ -1303,6 +1457,7 @@ async def _run_agent_system_watched(
             nonlocal mode
             mode = shutdown_mode(keeper_on=lease is not None, drain=drain, sig=sig)
             logger.info("shutdown mode=%s", mode)
+            runner_turn.begin_service_shutdown()
             registry.prepare_stop_all()
 
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -1334,6 +1489,10 @@ async def _run_agent_system_watched(
         # --- Shutdown ---
 
         async def shut_down() -> None:
+            from .room import stop_run_session_sweep
+            # Before any agent closes its runner turn: those waits add to the downtime of this stop.
+            runner_turn.begin_service_shutdown()
+            stop_run_session_sweep()
             await task_managers.shutdown()
             await stop_advisory_checks(advisory_checks)
             if mode is ShutdownMode.DETACH_KEPT:
@@ -1344,6 +1503,7 @@ async def _run_agent_system_watched(
             if end_explorers in task_rows.task_ended_listeners:
                 task_rows.task_ended_listeners.remove(end_explorers)
             logger.info("shutting down agent system...")
+            await cancel_tasks(delayed_carry_on)
             if mode is not ShutdownMode.DETACH_KEPT:
                 await explorers.stop()
             await consults.stop()
@@ -1390,7 +1550,9 @@ async def _run_agent_system_watched(
     finally:
         from . import managers_api
         from .llmrec.control import install
+        from .room import stop_run_session_sweep
 
+        stop_run_session_sweep()
         managers_api.set_change_listener(None)
         install(None)
         if control is not None:
@@ -1431,6 +1593,9 @@ def _pending_advisory_checks() -> list[list[self_check.Check]]:
         (("lark_cli", "Lark channel"),), (("git", "git"),), (("projects_root", "Projects root"),),
         (("provider_limits", "Provider quotas"),),
     )
+    from .runtimes import agy as agy_runtime
+    if agy_runtime.enabled():
+        groups += ((("agy_login", "Agy login"),),)
     if admission.enabled():
         groups += ((("admission", "Account admission"),),)
     from . import failure_handling, failures
@@ -1472,6 +1637,9 @@ async def _advisory_startup_checks(snapshot: list[dict[str, str]], database: sel
             self_check.provider_limit_checks(),
         )
         # Keep the disabled path's checks unchanged; every enabled probe needs its own slots.
+        from .runtimes import agy as agy_runtime
+        if agy_runtime.enabled():
+            probes += (self_check.agy_login_check(),)
         if admission.enabled():
             probes += (self_check.admission_checks(),)
         from . import failure_handling, failures

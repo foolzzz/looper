@@ -9,7 +9,7 @@ export interface SystemStatus {
   channels: { web: WebHealth };
   /** The startup self-check, as `looper doctor` prints it. */
   checks: SelfCheck[];
-  /** True for a password session, which can sign out; false for the local browser's auto-login. */
+  /** True for a browser session (password or sign-in link), which can sign out. */
   can_sign_out: boolean;
   drain?: { phase: "serving" | "draining" | "drained" };
   turn_binding?: TurnBindingStatus;
@@ -594,16 +594,20 @@ export async function fetchChatTargets(signal?: AbortSignal): Promise<ChatTarget
   return result.targets;
 }
 
+/** How a dashboard message to the default Manager is delivered when a reply is already running. */
+export type ChatDelivery = "queue" | "steer";
+
 export async function sendChat(
   text: string,
   sessionId?: string,
   messageId?: string,
   target: ChatTarget = { kind: "manager" },
-  options?: { newSessionProfileId?: string; signal?: AbortSignal },
+  options?: { newSessionProfileId?: string; delivery?: ChatDelivery; signal?: AbortSignal },
 ): Promise<ChatSendResponse> {
   const result = await callV1<ChatSendResponse>("/api/v1/operator_chat/send", {
     text, session_id: sessionId, message_id: messageId, target,
     ...(options?.newSessionProfileId ? { new_session_profile_id: options.newSessionProfileId } : {}),
+    ...(options?.delivery ? { delivery: options.delivery } : {}),
   }, { signal: options?.signal });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
@@ -625,6 +629,8 @@ export interface ChatTurn {
   stopping: boolean;
   /** Whether the Manager's runtime can interrupt the reply (Claude Code, Grok); a runtime run per turn cannot. */
   can_interrupt: boolean;
+  /** Whether this running turn accepts per-message steer (`delivery: "steer"`). Absent on older servers. */
+  can_steer?: boolean;
 }
 
 /** Stop the Manager's reply to a message. A 409 (no turn running, or another message's turn) resolves with its
@@ -657,8 +663,10 @@ export interface MissingOperatorBot {
 export interface ChatSettings {
   /** Whether a reply can be stopped (Esc, the Stop button, /stop). Experimental; off by default. */
   stop_enabled: boolean;
-  /** Whether the Manager tells direct chats and the dashboard chat of a task's end (off by default). */
+  /** Whether the Manager tells direct chats and the dashboard chat of a task's end (the effective value). */
   completion_turns: CompletionTurns;
+  /** True when no value is stored: the built-in default applies (``dm_only``, scheduled runs excluded). */
+  completion_turns_is_default: boolean;
   /** Whether the ledger records what waits, what was decided and who does what. Off by default. */
   ledger_enabled: boolean;
   /** Present when an update turns the ledger on: bots with no operator id. */
@@ -671,6 +679,13 @@ export interface ChatSettingsUpdate {
   ledger_enabled?: boolean | null;
 }
 
+/** A typed, non-blocking warning returned next to a successful settings save. */
+export interface SettingWarning {
+  reason: string;
+  message: string;
+  fixes: string[];
+}
+
 /** Operator-only session routing controls, independent of client chat settings. */
 export interface SessionRoutingSettings {
   /** Whether the default Manager gives each group and each other sender's direct chat a session of its own. Off by default. */
@@ -679,6 +694,8 @@ export interface SessionRoutingSettings {
   max_resident: number;
   /** Present when an update turns session routing on: bots with no operator id. Empty when every bot has one. */
   missing_operator_ids?: MissingOperatorBot[];
+  /** Present when an update enables a setting whose restricted sessions the current runtime cannot start. */
+  warnings?: SettingWarning[];
 }
 
 export interface SessionRoutingSettingsUpdate {
@@ -1593,6 +1610,8 @@ export interface ScheduleRunInfo {
 }
 
 export interface ScheduleInfo {
+  /** Only the answer of a save that moved the processor to another provider. */
+  notices?: ProviderNotice[];
   kind: ScheduleKind;
   /** A subscription schedule's stream. */
   subscription?: SubscriptionInfo;
@@ -1827,10 +1846,10 @@ export async function fetchSchedule(scheduleId: string): Promise<ScheduleInfo> {
 
 /** Send only the fields to change; enabling sets the next fire time from now, disabling clears it. */
 export async function updateSchedule(scheduleId: string, fields: ScheduleUpdate): Promise<ScheduleInfo> {
-  const result = await callV1<{ schedule: ScheduleInfo }>(
+  const result = await callV1<{ schedule: ScheduleInfo; notices?: ProviderNotice[] }>(
     "/api/v1/schedule_admin/update", { schedule_id: scheduleId, fields });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
-  return result.schedule;
+  return result.notices ? { ...result.schedule, notices: result.notices } : result.schedule;
 }
 
 /** The operator's word on a subscription's push target as it is now (they were shown `subscription.confirmation`). */
@@ -4110,6 +4129,8 @@ export interface RuntimeType {
   /** Accepted effort levels, or null when the runtime uses the registry-wide choices. */
   effort_levels?: string[] | null;
   can_replace_system_prompt: boolean;
+  /** Whether a run with no tool replaces the system prompt although a run with tools appends to it. */
+  replaces_prompt_without_tools: boolean;
   loads_operator_config: boolean;
   replace_system_prompt_refusal: string | null;
   /** Whether its Manager or Planner session can interrupt a reply (a user's stop is offered). */
@@ -4289,6 +4310,31 @@ export interface VendorType {
   requires_url_confirmation: boolean;
 }
 
+export interface ProfileDshPluginView {
+  id: string;
+  name: string;
+  version: string;
+  fingerprint: string;
+  config_sha256: string;
+}
+
+export interface ProfileDshPluginInput {
+  id: string;
+  name: string;
+  version: string;
+  fingerprint: string;
+  config?: Record<string, unknown>;
+}
+
+export interface ProfileEngineOptionsView {
+  dsh_plugins: ProfileDshPluginView[];
+  unreadable?: string;
+}
+
+export interface ProfileEngineOptionsInput {
+  dsh_plugins?: ProfileDshPluginInput[];
+}
+
 export interface AgentProfile {
   fallback_profile_id?: string | null;
   profile_id: string;
@@ -4300,6 +4346,7 @@ export interface AgentProfile {
   agent_teams: boolean;
   web_search: boolean;
   custom_prompt: string;
+  engine_options?: ProfileEngineOptionsView;
   runtime_id: string;
   runtime_name: string;
   runtime_type: string;
@@ -4343,6 +4390,7 @@ export interface ProfileFields {
   agent_teams?: boolean;
   web_search?: boolean;
   custom_prompt?: string;
+  engine_options?: ProfileEngineOptionsInput;
 }
 
 /** Mutable model settings. Empty numeric inputs clear overrides; invalid text is validated by the server. */
@@ -4640,15 +4688,36 @@ export interface LayerState {
 }
 
 /** Settings (the system layer) and each role's layer, with what applies to each role outside any project. */
+/** A save of the processor's Agent Profile moved a subscription's next run to another provider (a fact, not a
+ * warning): its pending messages, at most `max_events` of the last `max_age_minutes`, go to `provider`. */
+export interface ProviderNotice {
+  kind: "processor_provider_change";
+  provider_id: string;
+  provider: string;
+  previous_provider: string | null;
+  schedule_id: string;
+  schedule_name: string;
+  project_id: string;
+  max_events: number;
+  max_age_minutes: number;
+}
+
 export interface AgentSettings {
+  /** Only a save of the processor's profile carries these, and only when a provider changed. */
+  notices?: ProviderNotice[];
+  notices_omitted?: number;
   limits: SettingLimits;
   /** `boundaries`: what the runs of roles a task's Planner defines end with, and where it comes from. */
   system: LayerState & { boundaries: { value: string; source: "builtin" | "system" } };
   roles: Record<AgentRole, LayerState>;
+  /** Present when a role-layer save would start restricted sessions the chosen runtime cannot run. */
+  warnings?: SettingWarning[];
 }
 
 /** A project's layer and its roles' layers, with what applies to each role in the project. */
 export interface ProjectAgentSettings {
+  notices?: ProviderNotice[];
+  notices_omitted?: number;
   project_id: string;
   limits: SettingLimits;
   project: { values: LayerValues };
@@ -4672,8 +4741,8 @@ export async function updateSystemSettings(fields: LayerUpdate): Promise<AgentSe
   return result;
 }
 
-/** A role's layer (Settings → Roles). */
-export async function updateRoleSettings(role: AgentRole, fields: LayerUpdate): Promise<AgentSettings> {
+/** A role's layer (Settings → Roles). ``role`` is the server's role id, including the task Manager. */
+export async function updateRoleSettings(role: string, fields: LayerUpdate): Promise<AgentSettings> {
   const result = await callV1<AgentSettings>("/api/v1/agent_settings/update_role", { role, values: fields });
   if ("status" in result) throw new V1Error(202, "unavailable", "Settings update needs explicit confirmation.");
   return result;
@@ -5293,6 +5362,17 @@ export interface VaultSettings {
   worktree_root?: string | null;
   git: boolean;
   problem: string | null;
+  /** Present for the obs-srv backend. The token itself is never returned, only whether one is configured. */
+  backend?: "obs-srv";
+  obs_srv_url?: string | null;
+  token_configured?: boolean;
+  obs_srv_token_file?: string | null;
+  obs_srv_vault?: string | null;
+  /** The vault server's admin address, when the setting names one (the settings page does not edit it). */
+  obs_srv_admin_url?: string | null;
+  /** The folder the obs-srv backend is confined to, and the scope in force (null: not configured, refused for use). */
+  obs_srv_root?: string | null;
+  obs_srv_scope?: "root" | "whole_vault" | null;
 }
 
 export async function fetchVaultSettings(): Promise<VaultSettings> {
@@ -5302,7 +5382,15 @@ export async function fetchVaultSettings(): Promise<VaultSettings> {
 }
 
 export async function updateVaultSettings(body: {
-  path: string | null;
+  path?: string | null;
+  backend?: "files" | "obs-srv";
+  obs_srv_url?: string;
+  /** Write-only: sent to set or replace the token, omitted to keep the stored one. */
+  obs_srv_token?: string;
+  obs_srv_token_file?: string;
+  obs_srv_vault?: string | null;
+  obs_srv_root?: string | null;
+  obs_srv_scope?: "whole_vault";
   writable?: string[];
   rules_file?: string | null;
   profile_source?: string;
@@ -5314,14 +5402,25 @@ export async function updateVaultSettings(body: {
   return result;
 }
 
-export async function fetchResidentProfileSettings(): Promise<{ enabled: boolean }> {
-  const result = await callV1<{ enabled: boolean }>("/api/v1/profile_settings/get", {});
+export interface ResidentProfileSettings {
+  enabled: boolean;
+  /** Group turns run outside the main session: the profile is on, or main's session still holds it. */
+  group_turns_isolated: boolean;
+  group_isolation_reason: "routing" | "profile_on" | "main_holds_profile" | null;
+  /** Present only while the stored switch is on: enabled bots with no operator id. */
+  missing_operator_ids?: MissingOperatorBot[];
+  /** Present when turning the profile on would start restricted sessions the current runtime cannot run. */
+  warnings?: SettingWarning[];
+}
+
+export async function fetchResidentProfileSettings(): Promise<ResidentProfileSettings> {
+  const result = await callV1<ResidentProfileSettings>("/api/v1/profile_settings/get", {});
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
 
-export async function updateResidentProfileSettings(enabled: boolean): Promise<{ enabled: boolean }> {
-  const result = await callV1<{ enabled: boolean }>("/api/v1/profile_settings/update", { enabled });
+export async function updateResidentProfileSettings(enabled: boolean): Promise<ResidentProfileSettings> {
+  const result = await callV1<ResidentProfileSettings>("/api/v1/profile_settings/update", { enabled });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }

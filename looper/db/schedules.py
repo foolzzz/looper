@@ -826,29 +826,46 @@ async def fail_gating_runs(conn: Db, at: datetime) -> int:
     return len(rows)
 
 
-async def set_alert(conn: Db, schedule_id: str, column: str, at: datetime | None) -> bool:
-    """Start (``at``) or end (None) an alert, once: False when it already was in that state."""
+async def set_alert(conn: Db, schedule_id: str, column: str, at: datetime | None) -> int:
+    """Start (``at``) or end (None) an alert, once. Answers the notice episode the switch opened or closed
+    (``schedule_notice_retries.flip``), or 0 when the alert already was in that state."""
     if column not in ("failures_alert_at", "stale_alert_at", "deadline_alert_at", "overlap_alert_at"):
         raise ValueError(f"not an alert column: {column}")
     condition = f"{column} IS NULL" if at is not None else f"{column} IS NOT NULL"
-    return await conn.execute(f"UPDATE schedules SET {column} = $2 WHERE id = $1 AND {condition}",
-                              schedule_id, at) == "UPDATE 1"
+    return await _flip_alert(conn, schedule_id, column, at,
+                             f"UPDATE schedules SET {column} = $2 WHERE id = $1 AND {condition}", schedule_id, at)
 
 
-async def start_stale_alert(conn: Db, schedule_id: str, at: datetime, *, last_ok_at: datetime | None) -> bool:
+async def _flip_alert(conn: Db, schedule_id: str, column: str, at: datetime | None, update: str, *args: Any) -> int:
+    """Run the switch's ``update`` and, when it changed the schedule, record the notice episode with it."""
+    from .schedule_notice_retries import _transaction, flip
+
+    async with _transaction(conn) as tx:
+        row = await tx.fetchrow(f"{update} RETURNING consecutive_failures", *args)
+        if row is None:
+            return 0
+        kind = column.removesuffix("_alert_at")
+        return await flip(tx, schedule_id, kind, opened=at is not None, now=at,
+                          failures=row["consecutive_failures"] if kind == "failures" and at is not None else None)
+
+
+async def start_stale_alert(conn: Db, schedule_id: str, at: datetime, *, last_ok_at: datetime | None) -> int:
     """Start the stale alert, once, while the schedule's latest ok run is still ``last_ok_at``, the one its deadline
-    was found from: False when it already started, or when a run went well since (a long run that succeeded after
-    the pass read the schedule), which leaves it not stale."""
-    return await conn.execute(
+    was found from: 0 when it already started, or when a run went well since (a long run that succeeded after
+    the pass read the schedule), which leaves it not stale. Otherwise the notice episode it opened."""
+    return await _flip_alert(
+        conn, schedule_id, "stale_alert_at", at,
         "UPDATE schedules SET stale_alert_at = $2 WHERE id = $1 AND stale_alert_at IS NULL "
-        "AND last_ok_at IS NOT DISTINCT FROM $3", schedule_id, at, last_ok_at) == "UPDATE 1"
+        "AND last_ok_at IS NOT DISTINCT FROM $3", schedule_id, at, last_ok_at)
 
 
-async def start_deadline_alert(conn: Db, schedule_id: str, at: datetime, *, last_ok_at: datetime | None) -> bool:
-    """Start the deadline alert once, unless a successful run has finished since the candidate was read."""
-    return await conn.execute(
+async def start_deadline_alert(conn: Db, schedule_id: str, at: datetime, *, last_ok_at: datetime | None) -> int:
+    """Start the deadline alert once, unless a successful run has finished since the candidate was read. Answers the
+    notice episode it opened, or 0."""
+    return await _flip_alert(
+        conn, schedule_id, "deadline_alert_at", at,
         "UPDATE schedules SET deadline_alert_at = $2 WHERE id = $1 AND deadline_alert_at IS NULL "
-        "AND last_ok_at IS NOT DISTINCT FROM $3", schedule_id, at, last_ok_at) == "UPDATE 1"
+        "AND last_ok_at IS NOT DISTINCT FROM $3", schedule_id, at, last_ok_at)
 
 
 async def add_overlap(conn: Db, schedule_id: str) -> int:
@@ -858,13 +875,18 @@ async def add_overlap(conn: Db, schedule_id: str) -> int:
         "RETURNING consecutive_overlaps", schedule_id)
 
 
-async def reset_overlaps(conn: Db, schedule_id: str) -> bool:
-    """Reset the streak for a started run, returning whether its overlap alert needs recovery."""
-    # A notification's foreign key holds KEY SHARE; resetting non-key columns must not wait on it.
-    return await conn.fetchval(
-        "UPDATE schedules s SET consecutive_overlaps = 0, overlap_alert_at = NULL "
-        "FROM (SELECT overlap_alert_at AS was FROM schedules WHERE id = $1 FOR NO KEY UPDATE) old "
-        "WHERE s.id = $1 RETURNING old.was IS NOT NULL", schedule_id)
+async def reset_overlaps(conn: Db, schedule_id: str) -> int:
+    """Reset the streak for a started run. Answers the notice episode this closed when the overlap alert needs its
+    recovery, otherwise 0."""
+    from .schedule_notice_retries import _transaction, flip
+
+    async with _transaction(conn) as tx:
+        # A notification's foreign key holds KEY SHARE; resetting non-key columns must not wait on it.
+        was = await tx.fetchval(
+            "UPDATE schedules s SET consecutive_overlaps = 0, overlap_alert_at = NULL "
+            "FROM (SELECT overlap_alert_at AS was FROM schedules WHERE id = $1 FOR NO KEY UPDATE) old "
+            "WHERE s.id = $1 RETURNING old.was IS NOT NULL", schedule_id)
+        return await flip(tx, schedule_id, "overlap", opened=False, now=None) if was else 0
 
 
 async def insert_notification(conn: Db, *, schedule_id: str, run_id: str | None, kind: str, channel: str | None,
@@ -927,12 +949,15 @@ async def prune_runs(conn: Db, before: datetime) -> int:
 
 
 async def prune_notifications(conn: Db, before: datetime) -> int:
-    """Delete one batch of notifications older than the retention cutoff."""
+    """Delete one batch of notifications older than the retention cutoff, and the same batch of settled notice
+    retries (a pending or in-flight retry stays). The count is the notifications removed."""
     from ..agents.housekeeping import PRUNE_BATCH
+    from .schedule_notice_retries import prune_settled
 
     result = await conn.execute(
         "DELETE FROM schedule_notifications WHERE id IN ("
         "SELECT id FROM schedule_notifications WHERE created_at < $1 LIMIT $2)", before, PRUNE_BATCH)
+    await prune_settled(conn, before, PRUNE_BATCH)
     return int(result.split()[-1])
 
 
@@ -963,21 +988,42 @@ async def first_run_at(conn: Db, schedule_id: str) -> datetime | None:
     return await conn.fetchval("SELECT min(scheduled_for) FROM schedule_runs WHERE schedule_id = $1", schedule_id)
 
 
+# The one definition of a failing schedule, used by the Schedules page and by the work list's total.
+# A schedule the operator turned off is not failing, even with counters or alerts still set: enabled is
+# false and pause_reason is empty (the dashboard writes no reason) or 'operator' (PauseReason.OPERATOR).
+# The pause Looper writes itself stays failing: 'unanswered' (PauseReason.UNANSWERED, written by
+# unanswered_pushes.claim_pause). 'budget' and 'quota' are not an operator turn-off, so a counter on them
+# still counts; no writer sets those two reasons on a schedule.
+_NOT_OPERATOR_OFF = "(s.enabled OR (s.pause_reason IS NOT NULL AND s.pause_reason <> 'operator'))"
+FAILING_PREDICATE = (
+    f"({_NOT_OPERATOR_OFF} AND ("
+    "s.consecutive_failures > 0 OR s.failures_alert_at IS NOT NULL OR s.stale_alert_at IS NOT NULL "
+    "OR s.deadline_alert_at IS NOT NULL OR s.overlap_alert_at IS NOT NULL "
+    "OR (NOT s.enabled AND s.pause_reason = 'unanswered')))")
+
+
+async def failing_count(*, project_id: str | None = None, db: Db | None = None) -> int:
+    """How many schedules ``failing`` lists, optionally of one project."""
+    db = db or get_pool()
+    return await db.fetchval(
+        f"SELECT count(*) FROM schedules s WHERE {FAILING_PREDICATE} AND ($1::text IS NULL OR s.project_id = $1)",
+        project_id)
+
+
 async def failing(*, db: Db | None = None) -> list[dict[str, Any]]:
-    """The failing schedules (failures in a row, or an alert active), those with an alert first, each with its
-    project and the status of its last finished run."""
+    """The failing schedules (failures in a row, an alert active, or paused as unanswered), those with an alert
+    first, each with its project and the status of its last finished run. A schedule the operator turned off is
+    not included."""
     db = db or get_pool()
     rows = await db.fetch(
-        """
+        f"""
         SELECT s.id, s.name, s.project_id, p.name AS project_name, s.timezone, s.consecutive_failures,
                s.failures_alert_at, s.stale_alert_at, s.deadline_alert_at, s.overlap_alert_at, s.last_success_at, s.last_ok_at,
                s.pause_reason, s.paused_at,
                (SELECT r.status FROM schedule_runs r WHERE r.schedule_id = s.id AND NOT (r.status = ANY($1::text[]))
                 ORDER BY r.created_at DESC, r.id DESC LIMIT 1) AS last_status
         FROM schedules s JOIN projects p ON p.id = s.project_id
-        WHERE s.consecutive_failures > 0 OR s.failures_alert_at IS NOT NULL OR s.stale_alert_at IS NOT NULL
-              OR s.deadline_alert_at IS NOT NULL OR s.overlap_alert_at IS NOT NULL
-              OR (NOT s.enabled AND s.pause_reason = 'unanswered')
+        WHERE {FAILING_PREDICATE}
         ORDER BY (s.failures_alert_at IS NULL AND s.stale_alert_at IS NULL
                   AND s.deadline_alert_at IS NULL AND s.overlap_alert_at IS NULL),
                  s.consecutive_failures DESC, lower(s.name)

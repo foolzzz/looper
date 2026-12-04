@@ -57,7 +57,7 @@ from typing import TYPE_CHECKING, Any
 
 from .run_usage import CostStatus, cost_status
 from .supervisor import RECANCEL_SEC, cancel_tasks
-from . import git_safe
+from . import git_jail, git_safe
 from .llmrec import control as llmrec
 from ..db import llm_records as db_llm_records, projects as db_projects, room as db_room, steps as db_steps
 from ..db import tasks as db_tasks
@@ -343,10 +343,9 @@ class ConsultService:
         budget = min(limits.consult_budget_usd, settings.max_budget_usd or limits.consult_budget_usd)
         launch = Launch(replace(settings, max_budget_usd=budget), role=agent, access=Access.CONSULT)
         launch = await llmrec.attach(launch, agent_id=run_id, task_id=task_id)
-        from .profile_registry import cost_basis
+        from .llmrec.gateway import price_blocks_cap
 
-        basis = cost_basis(launch.profile)
-        if basis["source"] == "provider_price" and launch.model in basis["unpriced"]:
+        if price_blocks_cap(launch.profile):
             raise _Failed(FallbackReason.BUDGET_UNAVAILABLE, "its model has no full price with its provider, so "
                                                          "room_consult_budget_usd cannot hold")
         runtime = launch.runtime
@@ -359,6 +358,7 @@ class ConsultService:
             cwd = str(task.get("work_dir") or "")
         if not cwd or not Path(cwd).is_dir():
             raise _Failed(FallbackReason.NO_SNAPSHOT, "the directory its step ran in, and its task's, are gone")
+        git_jail.add_workspace_root(self.runtime_root)
         fork_dir = self.runtime_root.absolute() / ".local" / runtime.type / "consult-sessions" / task_id / run_id
         try:
             read_only = "runtime"
@@ -584,7 +584,7 @@ class ConsultService:
         from ..db import activity as db_activity
 
         try:
-            await db_activity.insert_activity(task_id=task_id, worker=worker, kind="phase", summary=summary[:500])
+            await db_activity.insert_activity(task_id=task_id, worker=worker, kind="phase", category=db_activity.ActivityCategory.PROGRESS, summary=summary[:500])
         except Exception:
             logger.debug("could not note a consult", exc_info=True)
 
@@ -671,6 +671,7 @@ def _cleanup(snapshot: tuple[Path, Path, Path] | None, fork_dir: Path) -> None:
 
 def _sweep(runtime_root: Path) -> None:
     """Remove leftover consult checkouts and forks; no consult runs yet when startup calls this."""
+    git_jail.add_workspace_root(runtime_root)
     for target in (runtime_root / ".local" / "consults").glob("*"):
         if target.is_dir():
             try:

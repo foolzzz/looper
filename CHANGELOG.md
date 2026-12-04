@@ -18,6 +18,196 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.56] - 2026-12-03
+
+Frozen at `af1762628` (the merge of [#2054](https://github.com/foolzzz/looper/pull/2054)): everything merged to main after the v2.15.55 scope freeze `6cd3696d1` except [#2075](https://github.com/foolzzz/looper/pull/2075), which shipped in v2.15.55, and the v2.15.55 release merge ([#2082](https://github.com/foolzzz/looper/pull/2082)), three pull requests. The release body is [docs/releases/v2.15.56.md](docs/releases/v2.15.56.md). No database migration and no dependency change.
+
+### Fixed
+
+- **Status-poll credential and proxy-state reads without a file open per poll** ([#2073](https://github.com/foolzzz/looper/pull/2073)): the session store, the password record and the recording proxy state file are read through one held read-only descriptor each and re-read in full on every call; a parsed value is reused only for identical bytes. Responses are unchanged.
+
+### Changed
+
+- **`looper service upgrade` (and `--dry-run`, and a rollback with `--to <older ref or wheel>`) now checks the service's ops file with the target's own reader before anything is stopped or installed** ([#2065](https://github.com/foolzzz/looper/pull/2065)). A target that does not know a section or key of the file is refused, naming its message and what to remove, and nothing on the host changes. A target that cannot offer the check is refused unless the new `--skip-ops-check` is given (default off). The check runs in the installed version's upgrade code, so it protects upgrades and rollbacks that start from a version that has it (v2.15.56 on); it does not cover the upgrade to v2.15.56, and rolling back from v2.15.54 or v2.15.55 to v2.15.53 still needs the `[manager]` section removed from the ops file by hand first.
+
+### Added
+
+- **Bots without an operator id are named while the operator profile is on** ([#2054](https://github.com/foolzzz/looper/pull/2054)): `profile_settings.get` and `profile_settings.update` carry an optional `missing_operator_ids` list, the dashboard shows an alert under the profile switch, and the enable confirmation explains the restricted shared session; with `manager.profile.enabled` off nothing changes.
+
+## [2.15.55] - 2026-12-03
+
+Frozen at `6cd3696d1` (the merge of [#2063](https://github.com/foolzzz/looper/pull/2063)), plus [#2075](https://github.com/foolzzz/looper/pull/2075) at its reviewed head `2d3e13efd` (merge `4e976c22d`), which ships with [#2062](https://github.com/foolzzz/looper/pull/2062): everything merged to main after tag `v2.15.54`, twenty-five pull requests besides the v2.15.54 release merge ([#2043](https://github.com/foolzzz/looper/pull/2043)) and a correction of its notes ([#2061](https://github.com/foolzzz/looper/pull/2061)). The release body is [docs/releases/v2.15.55.md](docs/releases/v2.15.55.md). One additive database migration (2280 `attention_acks`) and no dependency change. Rolling back with a Lark (lark-cli) channel needs one manual step; read the release body first.
+
+### Fixed
+
+- **Agent process records are written atomically** ([#2078](https://github.com/foolzzz/looper/pull/2078)): a record read during a rewrite is never empty, the startup sweep no longer deletes the record of a running agent, and a replaced record keeps its permissions, owner and group.
+- **Event-loop stalls** ([#2044](https://github.com/foolzzz/looper/pull/2044), [#2055](https://github.com/foolzzz/looper/pull/2055), [#2063](https://github.com/foolzzz/looper/pull/2063)): agent record file I/O, the recording proxy controller's state reads and dashboard static file reads run in worker threads; static files up to 512 KiB are cached in memory (at most 64 MiB). Starting the agent process itself still runs on the loop.
+- **Lark (lark-cli) messages above 64 KiB are delivered** ([#2068](https://github.com/foolzzz/looper/pull/2068)); above the 4 MiB default cap (`max_event_bytes`) they are fetched by id, or the sender gets one reply and the operator a content-free `too_large` record.
+- **A refused restricted Manager session names its real cause** ([#2046](https://github.com/foolzzz/looper/pull/2046)), with `details.reason` on the reply envelope.
+- **The quota self-check stays quiet for accounts that never report quota** ([#2034](https://github.com/foolzzz/looper/pull/2034)), while quota signal collection is on.
+
+### Changed
+
+- **DSH runs the processor and the leads check** ([#2062](https://github.com/foolzzz/looper/pull/2062)), only when DSH is chosen at the processor's own level; a save that moves a processor's subscriptions to another provider answers with a typed `processor_provider_change` notice ([#2075](https://github.com/foolzzz/looper/pull/2075)).
+- **DSH runs the outbound check and the two memory roles** ([#2042](https://github.com/foolzzz/looper/pull/2042)); roles are matched to runtimes by declared result shape.
+- **A global default profile for the task Manager** ([#2059](https://github.com/foolzzz/looper/pull/2059)), Claude Code only; DSH no longer claims the role.
+- **A configuration-time warning when the default Manager's runtime cannot run restricted sessions** ([#2058](https://github.com/foolzzz/looper/pull/2058)), only while session routing or the operator profile is on.
+- **Looper's sandboxes deny the vault client's keys, other agent CLIs' configuration homes and the container engine's sockets; the Manager's shell sandbox also denies the obs-srv vault server** ([#2004](https://github.com/foolzzz/looper/pull/2004)); new optional setting `obs_srv_admin_url`.
+
+### Added
+
+- **Acknowledging Needs you items** ([#2027](https://github.com/foolzzz/looper/pull/2027), [#2029](https://github.com/foolzzz/looper/pull/2029); migration 2280): `attention.ack`, `attention.undo`, `attention.intents_reject`, `/todo 知道了 <分类>` and `/todo 撤销`, and the page's acknowledge, undo and action buttons, behind `attention.enabled`.
+- **The Manager can acknowledge or reject Needs you items for the operator** ([#2036](https://github.com/foolzzz/looper/pull/2036)), behind its own switch `attention.manager_ack.enabled`, default off.
+- **Experimental, default off:** the DSH sdk path's admission gateway ([#2023](https://github.com/foolzzz/looper/pull/2023)) and platform tools plugin ([#2018](https://github.com/foolzzz/looper/pull/2018)); the first part of an optional `agy` runtime ([#2067](https://github.com/foolzzz/looper/pull/2067)).
+
+### Tests and CI
+
+- Database tests copy a migrated schema template ([#2050](https://github.com/foolzzz/looper/pull/2050)); opt-in duration-based CI sharding ([#2051](https://github.com/foolzzz/looper/pull/2051)); runner supervisor gate tests release their gate on failure ([#2079](https://github.com/foolzzz/looper/pull/2079)); CI shards dump a hanging test's stack before the job limit ([#2077](https://github.com/foolzzz/looper/pull/2077)); a dispatch-only review test workflow ([#2047](https://github.com/foolzzz/looper/pull/2047), [#2076](https://github.com/foolzzz/looper/pull/2076)); no runtime change.
+
+## [2.15.54] - 2026-12-03
+
+Frozen at `e698e4ab3` (the merge of [#2032](https://github.com/foolzzz/looper/pull/2032), the v2.15.53 release pull request): everything merged to main after the v2.15.53 scope freeze `caaa0efc5` that is not in the `v2.15.53` tag, seven pull requests. The release body is [docs/releases/v2.15.54.md](docs/releases/v2.15.54.md). No database migration and no dependency change.
+
+### Fixed
+
+- **A Manager whose Agent Profile runs on DSH answers restricted sessions with Looper's platform tools only** ([#2035](https://github.com/foolzzz/looper/pull/2035), fixes [#2033](https://github.com/foolzzz/looper/issues/2033)): shared group turns and routed chats were refused since v2.15.30. The refusal text, a configuration-time warning and the other runtimes (Codex, Grok, OMP, pi, Cursor Agent, Coco, the ACP reviewer, and DSH on its CLI path) are not part of this release.
+
+### Changed
+
+- **Launched agents load no user-level MCP servers and see no `OBS_*` variables** ([#2006](https://github.com/foolzzz/looper/pull/2006)); on macOS a Cursor Agent run (native and TTADK) gets a private home, so personal Cursor and Claude Code rules, skills, hooks and plugins no longer apply to it.
+- **`model_uses.set` and `model_uses.clear`** ([#2017](https://github.com/foolzzz/looper/pull/2017)) set or clear the global Agent Profile of a model use; `agent_settings.update_system` now refuses a shared default profile that a use inheriting it cannot run.
+
+### Added
+
+- **An optional work directory per Manager** ([#2021](https://github.com/foolzzz/looper/pull/2021)): the file-only ops key `[manager] work_dir`, off unless set; turning it on needs the key and a restart.
+- **A per-message steer shortcut and button on the Chat and Work pages' Manager conversations** ([#2020](https://github.com/foolzzz/looper/pull/2020)), shown only while a steer is allowed.
+
+### Tests and evaluation tooling
+
+- Model-launch call sites ratcheted to the model-uses registry ([#2024](https://github.com/foolzzz/looper/pull/2024)) and the `client_relay_cancel` eval dialog matched to the API client session contract ([#2014](https://github.com/foolzzz/looper/pull/2014)); no runtime change.
+
+## [2.15.53] - 2026-12-03
+
+Frozen at `caaa0efc5` (the merge of [#2005](https://github.com/foolzzz/looper/pull/2005)): everything merged to main after tag `v2.15.51`, up to that commit; it includes v2.15.52's frontend changes. The release body is [docs/releases/v2.15.53.md](docs/releases/v2.15.53.md). Two additive database migrations (2260 `activity_category`, 2270 `profile_engine_options`) and no dependency change. Read Before you upgrade in the release body first.
+
+### Added
+
+- **An obs-srv backend for the knowledge vault** ([#1973](https://github.com/foolzzz/looper/pull/1973), [#2005](https://github.com/foolzzz/looper/pull/2005)): optional, off by default, confined to a root folder (or an explicit whole-vault choice), with a probe on save. The vault tools and the operator profile work on it; memory and a project's `knowledge_dir` need the local files backend.
+- **Settings → 模型使用** ([#2013](https://github.com/foolzzz/looper/pull/2013)): a read-only page of every place Looper calls a model.
+- **Experimental, default off:** a sandbox for the default Manager's shell on macOS ([#1970](https://github.com/foolzzz/looper/pull/1970), [#1986](https://github.com/foolzzz/looper/pull/1986)); a per-message steer, backend only ([#2008](https://github.com/foolzzz/looper/pull/2008)); the DSH sdk transport and local DSH plugins ([#1989](https://github.com/foolzzz/looper/pull/1989), [#1990](https://github.com/foolzzz/looper/pull/1990), [#1991](https://github.com/foolzzz/looper/pull/1991), [#1993](https://github.com/foolzzz/looper/pull/1993), [#1995](https://github.com/foolzzz/looper/pull/1995), [#1999](https://github.com/foolzzz/looper/pull/1999), [#2007](https://github.com/foolzzz/looper/pull/2007), [#2011](https://github.com/foolzzz/looper/pull/2011)).
+
+### Changed
+
+- **The work list groups tasks by whether they need a reply, its columns resize, and unread marks follow notifying activity only** ([#2001](https://github.com/foolzzz/looper/pull/2001), [#2003](https://github.com/foolzzz/looper/pull/2003), [#1976](https://github.com/foolzzz/looper/pull/1976); migration 2260).
+- **One confirmation creates and starts a task** ([#1984](https://github.com/foolzzz/looper/pull/1984)); an API client's relay creates a task only when it says the user agreed ([#1996](https://github.com/foolzzz/looper/pull/1996)).
+- **Prompt texts, settings-layer environment variables and provider routes need confirmation or the operator** ([#1958](https://github.com/foolzzz/looper/pull/1958), [#1959](https://github.com/foolzzz/looper/pull/1959), [#1963](https://github.com/foolzzz/looper/pull/1963)): a client token can no longer change them.
+- **Group turns stay out of the session that holds the resident operator profile** ([#1971](https://github.com/foolzzz/looper/pull/1971), [#1982](https://github.com/foolzzz/looper/pull/1982)); runs under the outbound review hook get the project's instruction files ([#1972](https://github.com/foolzzz/looper/pull/1972)); mid-turn input fixes ([#1988](https://github.com/foolzzz/looper/pull/1988)).
+- **A kept run waits up to 30 s for its keeper** ([#1997](https://github.com/foolzzz/looper/pull/1997)); a timed-out schedule alert is resent after a delivery outage ([#1980](https://github.com/foolzzz/looper/pull/1980)); lane preemption no longer restarts the resident in the early window ([#2000](https://github.com/foolzzz/looper/pull/2000)); operator sign-in file reads leave the event loop ([#2002](https://github.com/foolzzz/looper/pull/2002)); a schedule you turned off no longer counts as failing ([#2016](https://github.com/foolzzz/looper/pull/2016)).
+
+## [2.15.52] - 2026-12-01
+
+A frontend-only patch release on top of v2.15.51, cut from the `v2.15.51` tag with the three work-page pull requests below. The release body is [docs/releases/v2.15.52.md](docs/releases/v2.15.52.md). No backend, API, database or dependency change; a v2.15.51 backend serves it.
+
+### Changed
+
+- **The work page shows the current state and folds repeated progress** ([#1975](https://github.com/foolzzz/looper/pull/1975)): a "现在" block states what the task waits for, the latest conclusion and what you need to do; consecutive progress updates are one row; by default only messages, gates, step lines and errors are shown.
+- **The work page's right column leads with the plan and shows only usable controls** ([#1977](https://github.com/foolzzz/looper/pull/1977)): steps, then controls, then the requirement; the hint above the message box says whether the message can reach the task's planner.
+- **Four follow-up fixes to the "现在" block and the folded progress** ([#1978](https://github.com/foolzzz/looper/pull/1978)): hidden rows no longer split a run, an expanded row stays open, the block fits a phone with an open gate, and a failed wait check shows one short line.
+
+## [2.15.51] - 2026-12-01
+
+Frozen at `e469b43c2` (the merge of [#1960](https://github.com/foolzzz/looper/pull/1960)): everything merged to main after tag `v2.15.50`, up to that commit. The release body is [docs/releases/v2.15.51.md](docs/releases/v2.15.51.md). No database migration and no dependency change. Read Before you upgrade in the release body first.
+
+### Changed
+
+- **The dashboard signs a browser in only on an explicit sign-in** ([#1960](https://github.com/foolzzz/looper/pull/1960)): a page load never signs a browser in. `looper dashboard` (`--print` prints the one-time link) or the password signs in; sessions last 7 days, survive restarts and end with `looper auth sign-out-everywhere`, a password change or clear, or a new operator token. Every browser signed in before the upgrade must sign in again once, and the old token cookie no longer signs in.
+- **The git confinement denies reading other processes' information** ([#1968](https://github.com/foolzzz/looper/pull/1968)) from this release on; v2.15.49 and v2.15.50 did not. The confinement is inactive on the default configuration.
+- **The direct-session sandbox also denies the CLI client credential directory** ([#1964](https://github.com/foolzzz/looper/pull/1964)), also when `XDG_CONFIG_HOME` moves it.
+
+### Added
+
+- **`loopercli model-uses list`** ([#1957](https://github.com/foolzzz/looper/pull/1957)), read-only: where Looper calls a model, which global Agent Profile applies and why another would not.
+
+### Fixed
+
+- **A schedule notice whose send outcome is unknown is logged as "may not have been sent"** ([#1969](https://github.com/foolzzz/looper/pull/1969)); it is not sent again, behaviour unchanged.
+
+### Tests and evaluation tooling
+
+- Assistant experience eval `--stable-context` ([#1961](https://github.com/foolzzz/looper/pull/1961)) and settling an eval launch at its reported cost when only `command_lifecycle` follows the result ([#1967](https://github.com/foolzzz/looper/pull/1967)); no runtime change.
+
+## [2.15.50] - 2026-12-01
+
+Frozen at `dbc9453f7` (the merge of [#1948](https://github.com/foolzzz/looper/pull/1948)): everything merged to main after tag `v2.15.49`, up to that commit, including [#1937](https://github.com/foolzzz/looper/pull/1937) (tests only). The release body is [docs/releases/v2.15.50.md](docs/releases/v2.15.50.md). No database migration and no dependency change. Read Before you upgrade in the release body first.
+
+### Changed
+
+- **Looper checks a repository's git directory before it runs git** ([#1916](https://github.com/foolzzz/looper/pull/1916)), on by default: unaccepted links, symbolic refs and repository format extensions are refused; linked ref files, a linked `.git/config` and branch symbolic refs pointing elsewhere under `refs/` run with a warning.
+- **A task base is a branch, tag, `HEAD` or commit id** ([#1926](https://github.com/foolzzz/looper/pull/1926)). Spellings such as `origin/main` or `HEAD~1` are refused, and a git timeout while a base is checked is a typed error.
+- **Expired kept run sessions are deleted after listening** ([#1954](https://github.com/foolzzz/looper/pull/1954)); before it they are only renamed aside.
+
+### Fixed
+
+- **Periodic request-recording state reads run off the event loop** ([#1955](https://github.com/foolzzz/looper/pull/1955)); the controller's start and stop paths still read on it.
+- **Keeper state reads run off the event loop** ([#1936](https://github.com/foolzzz/looper/pull/1936)).
+- **A cancelled stop of a kept run no longer leaves waiters blocked** ([#1956](https://github.com/foolzzz/looper/pull/1956)), and an unknown exit is reported as lost.
+- **Task worktrees finish under git confinement** ([#1952](https://github.com/foolzzz/looper/pull/1952)) for repositories inside Looper's own locations; the confinement is inactive on the default configuration.
+
+### Tests and evaluation tooling
+
+- A request-recording proxy test fix ([#1953](https://github.com/foolzzz/looper/pull/1953)), a check against new `asyncio.wait_for` calls ([#1937](https://github.com/foolzzz/looper/pull/1937)) and one spend rule for evaluation launches ([#1948](https://github.com/foolzzz/looper/pull/1948)).
+
+## [2.15.49] - 2026-11-30
+
+Frozen at `7543b5a20` (the merge of [#1946](https://github.com/foolzzz/looper/pull/1946)): everything merged to main after tag `v2.15.48`, up to that commit. [#1937](https://github.com/foolzzz/looper/pull/1937) merged after the freeze and is not in this release, so tag this release PR's own head after merge. The release body is [docs/releases/v2.15.49.md](docs/releases/v2.15.49.md). Four additive database migrations (2200, 2210, 2220, 2230) and no dependency change. Read Before you upgrade in the release body first.
+
+### Added
+
+- **`loopercli skill install`, `status` and `uninstall`** ([#1946](https://github.com/foolzzz/looper/pull/1946)) put the packaged skill into the Claude Code, Codex, DSH or shared agents skill directory as a link or a copy, and never replace or remove what is not Looper's own.
+- **Browser and desktop tables and a nullable `tasks.initiator`** ([#1930](https://github.com/foolzzz/looper/pull/1930)), unused; task JSON is unchanged. Migrations 2210, 2220 and 2230.
+
+### Changed
+
+- **Looper's git is confined on repositories a direct session may have written** ([#1922](https://github.com/foolzzz/looper/pull/1922)), on macOS, when `tasks.conversations.manager_answers` is on or a direct session is on record (permanent). With neither, git runs as before. `looper leads eval-export` now needs the database before its path check. Migration 2200.
+
+### Fixed
+
+- **lark-cli starts and managed-hooks reads run off the event loop** ([#1928](https://github.com/foolzzz/looper/pull/1928)). A send or reply that already succeeded keeps its result when a cancellation overtakes it.
+
+## [2.15.48] - 2026-11-30
+
+Frozen at `38405ac0b` (the merge of [#1913](https://github.com/foolzzz/looper/pull/1913)): everything merged to main after tag `v2.15.47`, up to that commit. [#1930](https://github.com/foolzzz/looper/pull/1930) merged after the freeze and is not in this release, so tag this release PR's own head after merge. The release body is [docs/releases/v2.15.48.md](docs/releases/v2.15.48.md). One database migration (2190, two new empty tables) and no dependency change. Read Before you upgrade in the release body first.
+
+### Changed
+
+- **An anthropic-messages `base_url` is the endpoint root** ([#1940](https://github.com/foolzzz/looper/pull/1940)). For the `api` runtime and "Fetch models", an address ending in `/v1` is used as is and `/v1` is appended to any other. The `api` runtime used to request `<base_url>/messages` for an address without `/v1`; it now requests `<base_url>/v1/messages`.
+- **A DSH Agent Profile can serve the advisor and its judge** ([#1945](https://github.com/foolzzz/looper/pull/1945), on the tool-less launch of [#1944](https://github.com/foolzzz/looper/pull/1944)). The other tool-less roles stay refused for DSH. Spawned runs now use a working directory directly under the system temporary directory.
+- **Refusal, rate limit and answering models are read through each runtime** ([#1943](https://github.com/foolzzz/looper/pull/1943)). A DSH run stopped by a rate limit is classified `rate_limit` instead of `unknown`; Claude Code reads as before.
+
+### Fixed
+
+- **A refused schedule alert or recovery is retried** ([#1913](https://github.com/foolzzz/looper/pull/1913)), at most 3 times, and a recovery says when its alert did not, or may not have, reached the chat. A send that may have arrived is not repeated. Migration 2190.
+- **Bridge directory listing and certificate loads run off the event loop** ([#1934](https://github.com/foolzzz/looper/pull/1934)).
+
+## [2.15.47] - 2026-11-30
+
+Frozen at `2f302d14c` (the merge of [#1939](https://github.com/foolzzz/looper/pull/1939)): everything merged to main after v2.15.46's freeze `d7b909b6a`, up to that commit. Tag this release PR's own head after merge if main has moved beyond the freeze. The release body is [docs/releases/v2.15.47.md](docs/releases/v2.15.47.md). No database migration and no dependency change. Read Before you upgrade in the release body first.
+
+### Changed
+
+- **DSH accepts any saved model id** ([#1938](https://github.com/foolzzz/looper/pull/1938)). A DSH Agent Profile no longer has to use one of four DeepSeek names: any model saved for a Messages-compatible provider is accepted and its id is sent unchanged (only `deepseek-flash[1m]` and `deepseek-v4-pro[1m]` lose the suffix). The registry's DSH `supported_models` is now `null`, and the CLI path passes the model's saved context window.
+- **A Grok Profile with an unsupported effort is refused when it is saved** ([#1939](https://github.com/foolzzz/looper/pull/1939)). Only `low`, `medium`, `high` and `xhigh` are accepted. Profiles saved earlier with another effort stay readable; while one exists, updating its model or provider is refused until its effort is changed.
+- **Task Manager ref report, off by default** ([#1894](https://github.com/foolzzz/looper/pull/1894)): symbolic refs are followed hop by hop, an undecided fast-forward walk is reported as `fast_forward_unverified`, a report entry has a restore command or a typed `not_restorable` reason, and restore commands are given only where the repository keeps its refs in files (a reftable repository gets an informational report).
+- **Browser system settings, default off** ([#1919](https://github.com/foolzzz/looper/pull/1919)): `browser.enabled`, `browser.user_chrome`, `browser.desktop` and `browser.retention_days` are stored and read; nothing consumes them yet, so prompts, tool lists, launch arguments and the OpenAPI document do not change.
+
+### Fixed
+
+- **A kept run whose child exited keeps its reported exit when the connection fails** ([#1933](https://github.com/foolzzz/looper/pull/1933)): the frames that had already arrived are delivered first, and the verdict falls back to the exit the keeper recorded, so the run is no longer recorded as lost and retried.
+
+### Internal
+
+- A spending cap for real-mode evaluations ([#1927](https://github.com/foolzzz/looper/pull/1927); `evals/` and `examples/`, outside the wheel); a test wait for the created intent-rule notice ([#1935](https://github.com/foolzzz/looper/pull/1935)).
+
 ## [2.15.46] - 2026-11-28
 
 Frozen at `d7b909b6a` (the merge of [#1931](https://github.com/foolzzz/looper/pull/1931)): everything merged to main after v2.15.45's freeze `946876e38`, up to that commit. Tag this release PR's own head after merge if main has moved beyond the freeze. The release body is [docs/releases/v2.15.46.md](docs/releases/v2.15.46.md). No database migration and no dependency change. Read Before you upgrade in the release body first.

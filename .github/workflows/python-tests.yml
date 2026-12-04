@@ -8,12 +8,19 @@ name: Python Tests
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Where the agent test shards run: hosted, phy (the self-hosted pool) or auto (pool when it has room)"
+        type: choice
+        options: [auto, hosted, phy]
+        default: auto
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # The runner input is part of the group so a hosted and a pool dispatch of one branch can run side by side.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.runner }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -55,18 +62,60 @@ jobs:
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
           echo "web=$web" >> "$GITHUB_OUTPUT"
 
-  agent-system:
-    name: Agent system tests (shard ${{ matrix.shard }}/8)
-    needs: changes
-    # Keep the runner's PostgreSQL 16 client package available alongside the service.
+  route:
+    # Always hosted: it must work when the self-hosted pool is down. Fork pull requests, and anything the pool
+    # cannot take right now, get hosted runners; see scripts/ci/phy_route.py. The name is read by that script.
+    name: Pick shard runners
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # One group per run: a group shared by all runs keeps only one WAITING job, so two runs routed together cancelled
+    # each other's route job. Runs are no longer serialized; instead each route job counts the other runs' route jobs
+    # that are still running or just finished as reserved pool slots (scripts/ci/phy_route.py, pool_state). Only a route
+    # job that has not started yet is invisible to another one, see docs/ci-runner-pool.md.
+    concurrency:
+      group: phy-route-${{ github.run_id }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      matrix: ${{ steps.route.outputs.matrix }}
+      summary_runner: ${{ steps.route.outputs.summary_runner }}
+      pool: ${{ steps.route.outputs.pool }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            scripts/ci
+            .github/workflows/python-tests.yml
+      - name: Route
+        id: route
+        continue-on-error: true
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          REQUESTED_RUNNER: ${{ inputs.runner }}
+          ACTOR: ${{ github.actor }}
+          PHY_POD_CAP: ${{ vars.PHY_POD_CAP }}
+          PHY_RUN_PODS: ${{ vars.PHY_RUN_PODS }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/phy_route.py route
+
+  agent-system:
+    name: Agent system tests (shard ${{ matrix.shard }}/${{ matrix.total }})
+    needs: [changes, route]
+    # Run even when the route job failed: the matrix then falls back to hosted runners.
+    if: ${{ !cancelled() && needs.changes.result == 'success' }}
+    # Keep the runner's PostgreSQL 16 client package available alongside the service.
+    runs-on: ${{ matrix.runner }}
     # Include service setup and dashboard staging, plus headroom for runner variance and
-    # count-based shard imbalance (one shard can run about twice as long as the others).
-    timeout-minutes: 30
+    # count-based shard imbalance (one shard can run about twice as long as the others). 35, not 30: the test step is
+    # interrupted 4 minutes before this limit (to print the tests in flight), and a green shard has taken 26.4 minutes.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+      matrix: ${{ fromJSON(needs.route.outputs.matrix || '{"include":[{"shard":1,"total":8,"runner":"ubuntu-24.04"},{"shard":2,"total":8,"runner":"ubuntu-24.04"},{"shard":3,"total":8,"runner":"ubuntu-24.04"},{"shard":4,"total":8,"runner":"ubuntu-24.04"},{"shard":5,"total":8,"runner":"ubuntu-24.04"},{"shard":6,"total":8,"runner":"ubuntu-24.04"},{"shard":7,"total":8,"runner":"ubuntu-24.04"},{"shard":8,"total":8,"runner":"ubuntu-24.04"}]}') }}
     services:
       postgres:
         image: postgres:16
@@ -79,23 +128,65 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+          ${{ matrix.runner == 'phy-looper' && '--tmpfs /var/lib/postgresql/data:size=10g --memory 13g --memory-swap 13g' || '' }}
     env:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
-      LOOPER_TEST_SHARD: ${{ matrix.shard }}/8
+      LOOPER_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.total }}
+      # setup-python's Linux builds find libpython only under /opt/hostedtoolcache, the hosted runners' own tool cache.
+      # Under any other path a child process started without LD_LIBRARY_PATH (keepers, the MCP server) exits 127.
+      AGENT_TOOLSDIRECTORY: /opt/hostedtoolcache
     steps:
+      - name: Prepare the self-hosted pool's job environment
+        if: needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper'
+        run: |
+          sudo mkdir -p /opt/hostedtoolcache
+          sudo chown "$(id -u):$(id -g)" /opt/hostedtoolcache
+          # The pool image sets no locale; hosted runners do. Tests that compare the child environment need one.
+          echo "LANG=C.UTF-8" >> "$GITHUB_ENV"
+
+      - name: Record the job deadline
+        if: needs.changes.outputs.docs_only != 'true'
+        # Setup time counts against the job limit, so the test step is interrupted relative to the job start.
+        env:
+          JOB_LIMIT_MINUTES: 35
+          INTERRUPT_MARGIN_MINUTES: 4
+        run: echo "TEST_INTERRUPT_AT=$(( $(date +%s) + (JOB_LIMIT_MINUTES - INTERRUPT_MARGIN_MINUTES) * 60 ))" >> "$GITHUB_ENV"
+
       - name: Increase PostgreSQL lock capacity
         if: needs.changes.outputs.docs_only != 'true'
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
+          RUNNER_LABEL: ${{ matrix.runner }}
         run: |
-          # Concurrent schema creation/drop locks every table and index until commit.
-          docker exec "${{ job.services.postgres.id }}" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_locks_per_transaction = 1024"
-          docker restart "${{ job.services.postgres.id }}"
-          for attempt in {1..30}; do
-            if docker exec "${{ job.services.postgres.id }}" pg_isready -U postgres -d postgres; then
+          if [ "$RUNNER_LABEL" = phy-looper ]; then
+            # Pool only. The database's data directory is a tmpfs (see the service options): the pool's shared disk was
+            # the bottleneck when several pods wrote to it. A restart empties a tmpfs, so the settings go into an init
+            # script that lives in the container's own filesystem and appends them to postgresql.conf whenever the
+            # entrypoint initializes the new cluster. The throwaway database needs no crash safety. A pod runs as many
+            # pytest workers as it has CPUs, and the serve tests each open their own pools: the default 100 connections
+            # ran out ("too many clients already").
+            printf '%s\n' '#!/bin/sh' 'cat >> "$PGDATA/postgresql.conf" <<CONF' "max_locks_per_transaction = 1024" \
+              "fsync = off" "synchronous_commit = off" "full_page_writes = off" "max_wal_size = '1GB'" \
+              "shared_buffers = '512MB'" "max_connections = 400" 'CONF' > "$RUNNER_TEMP/zz-tune.sh"
+            chmod 755 "$RUNNER_TEMP/zz-tune.sh"
+            docker cp "$RUNNER_TEMP/zz-tune.sh" "$PG_ID:/docker-entrypoint-initdb.d/zz-tune.sh"
+          else
+            # Concurrent schema creation/drop locks every table and index until commit.
+            docker exec "$PG_ID" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_locks_per_transaction = 1024"
+          fi
+          docker restart "$PG_ID"
+          # Wait on TCP: while a new cluster is initialized only a temporary server answers, and only on the socket.
+          for attempt in {1..60}; do
+            if [ "$(docker exec -e PGPASSWORD=postgres "$PG_ID" psql -h 127.0.0.1 -U postgres -Atc 'SHOW max_locks_per_transaction' 2>/dev/null)" = 1024 ]; then
               break
             fi
             sleep 1
           done
-          test "$(docker exec "${{ job.services.postgres.id }}" psql -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
+          test "$(docker exec -e PGPASSWORD=postgres "$PG_ID" psql -h 127.0.0.1 -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
+          if [ "$RUNNER_LABEL" = phy-looper ]; then
+            docker exec -e PGPASSWORD=postgres "$PG_ID" psql -h 127.0.0.1 -U postgres -Atc "SELECT name || '=' || setting FROM pg_settings WHERE name IN ('fsync','synchronous_commit','full_page_writes','max_wal_size','max_connections')"
+            docker exec "$PG_ID" df -hT /var/lib/postgresql/data | awk 'NR==2{print "pgdata fs=" $2 " size=" $3}'
+          fi
 
       - if: needs.changes.outputs.docs_only != 'true'
         uses: actions/checkout@v7
@@ -115,10 +206,27 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Check that Python starts without LD_LIBRARY_PATH
+        if: needs.changes.outputs.docs_only != 'true'
+        run: env -u LD_LIBRARY_PATH python -c 'import sys; print(sys.version)'
+
       - uses: actions/setup-node@v7
         if: needs.changes.outputs.docs_only != 'true'
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # No uv.lock is committed; pyproject.toml is the manifest uv resolves from.
+      # Only uv's download/build cache is cached, never the .venv itself.
+      - name: Cache uv packages
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py3.11-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py3.11-
 
       - name: Install uv
         if: needs.changes.outputs.docs_only != 'true'
@@ -126,10 +234,13 @@ jobs:
 
       - name: Install PostgreSQL clients matching the service
         if: needs.changes.outputs.docs_only != 'true'
-        # Newer pg_restore can emit settings unsupported by the PostgreSQL 16 server.
+        # Newer pg_restore can emit settings unsupported by the PostgreSQL 16 server. The pool image has no make,
+        # which two eval tests need; hosted images have it.
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
         run: |
           sudo apt-get update
-          sudo apt-get install --yes postgresql-client-16
+          sudo apt-get install --yes postgresql-client-16 $([ "$RUNNER_LABEL" = phy-looper ] && echo make)
           echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
           /usr/lib/postgresql/16/bin/pg_dump --version
           /usr/lib/postgresql/16/bin/pg_restore --version
@@ -149,22 +260,81 @@ jobs:
           # Ubuntu 24.04's AppArmor sysctl hides these namespaces. Other images have no such key.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || test ! -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns
 
+      - name: Pick the pytest worker count
+        if: needs.changes.outputs.docs_only != 'true'
+        # Hosted runners keep `auto`; the self-hosted pool reports 96 CPUs but each pod is limited by its cgroup.
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: echo "PYTEST_WORKERS=$(python scripts/ci/phy_route.py workers)" >> "$GITHUB_ENV"
+
+      - name: Sample the database's tmpfs use
+        if: needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper'
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
+        run: |
+          # A sample every 5 s until the database container is gone; the report step prints the maximum. An empty
+          # tracking id keeps the runner from killing the sampler when this step ends.
+          RUNNER_TRACKING_ID="" setsid nohup bash -c 'while docker exec "$PG_ID" true 2>/dev/null; do docker exec "$PG_ID" df -m /var/lib/postgresql/data 2>/dev/null | awk "NR==2{print \$3}" >> "$RUNNER_TEMP/tmpfs-used.log"; sleep 5; done' </dev/null >/dev/null 2>&1 &
+
       - name: Run the tests
         if: needs.changes.outputs.docs_only != 'true'
-        # Let idle workers take queued slow cases instead of leaving one worker with a long tail.
-        run: uv run --extra test python -m pytest -q -n auto --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -m "not installed and not provenance"
+        # Let idle workers take queued slow cases instead of leaving one worker with a long tail. The partition tests
+        # (tests/test_ci_shards.py, about 11 min of real collections) run in their own job, not on a shard's critical path.
+        # A test running longer than 240 s dumps every thread's stack (no kill). Near the job limit pytest gets SIGINT
+        # so it prints the tests in flight, the durations table and the JUnit file; the step still fails (exit 124 or 130).
+        run: |
+          remaining=$(( TEST_INTERRUPT_AT - $(date +%s) ))
+          if (( remaining < 60 )); then remaining=60; fi
+          timeout --signal=INT --kill-after=60s "${remaining}s" uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -o faulthandler_timeout=240 --ignore=tests/test_ci_shards.py -m "not installed and not provenance"
+
+      - name: Report the pool shard's memory use
+        # Numbers only. The database's tmpfs is charged to the database container's memory cgroup, not to the job's.
+        if: always() && needs.changes.outputs.docs_only != 'true' && matrix.runner == 'phy-looper'
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
+        run: |
+          read_cg() { cat "/sys/fs/cgroup/$1" 2>/dev/null || echo n/a; }
+          echo "job cgroup: memory.max=$(read_cg memory.max) memory.peak=$(read_cg memory.peak) oom_kill=$(grep -h '^oom_kill ' /sys/fs/cgroup/memory.events 2>/dev/null | cut -d' ' -f2)"
+          docker exec "$PG_ID" sh -c 'echo "database container cgroup: memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a) memory.peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) oom_kill=$(grep -h "^oom_kill " /sys/fs/cgroup/memory.events 2>/dev/null | cut -d" " -f2)"' || true
+          docker exec "$PG_ID" df -m /var/lib/postgresql/data | awk 'NR==2{print "database tmpfs: size_mb=" $2 " used_mb=" $3}' || true
+          sort -n "$RUNNER_TEMP/tmpfs-used.log" 2>/dev/null | tail -1 | awk '{print "database tmpfs: peak used_mb=" $1}'
+          echo "docker memory limit of the database container: $(docker inspect -f '{{.HostConfig.Memory}}' "$PG_ID") bytes (0 = none)"
+          grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
 
       - name: Upload shard durations
         if: always() && needs.changes.outputs.docs_only != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: agent-shard-junit-${{ matrix.shard }}-of-8
+          name: agent-shard-junit-${{ matrix.shard }}-of-${{ matrix.total }}
           path: agent-shard-junit.xml
           retention-days: 7
 
       - name: Report docs-only success
         if: needs.changes.outputs.docs_only == 'true'
         run: echo "Docs-only pull request; test steps skipped."
+
+  pool-watchdog:
+    # Hosted, so it still runs when the pool is gone. It exists only in a run whose shards are all on the pool, and
+    # fails (red) when a pool SHARD job queues for too long or does not finish within its timeout plus a margin. It
+    # starts when `changes` is done (the shards are created then), looks at the shard jobs only, and ends as soon as
+    # they have all finished, so slow hosted jobs neither hold it nor turn a healthy run red.
+    name: Pool watchdog
+    needs: [route, changes]
+    if: ${{ !cancelled() && needs.route.outputs.pool == 'true' && needs.changes.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts/ci
+      - name: Watch the pool jobs of this run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BASE_REPO: ${{ github.repository }}
+        run: python3 scripts/ci/phy_route.py watchdog
 
   bridge-schema-pg18:
     name: PostgreSQL 18 bridge upgrades and restarts
@@ -209,6 +379,15 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         with:
           python-version: "3.11"
+      # No uv.lock is committed; pyproject.toml is the manifest uv resolves from.
+      - name: Cache uv packages
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py3.11-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py3.11-
       - name: Install uv
         if: needs.changes.outputs.docs_only != 'true'
         run: python -m pip install uv
@@ -265,6 +444,15 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         with:
           python-version: "3.11"
+      # No uv.lock is committed; pyproject.toml is the manifest uv resolves from.
+      - name: Cache uv packages
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py3.11-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py3.11-
       - name: Install uv
         if: needs.changes.outputs.docs_only != 'true'
         run: python -m pip install uv
@@ -301,6 +489,16 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      # No uv.lock is committed; pyproject.toml is the manifest uv resolves from.
+      - name: Cache uv packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py3.11-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py3.11-
       - name: Install uv
         run: python -m pip install uv
       - name: Build the dashboard
@@ -312,11 +510,35 @@ jobs:
           LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
         run: uv run python examples/release/agent-serve-wheel-smoke.py
 
+  shard-partition:
+    # The CI-shard tests collect the whole suite several times (about 11 min together), which made whichever shard held
+    # them the slowest one. They run here, hosted and in parallel with the shards, which ignore the file.
+    name: Shard partition tests
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        run: python -m pip install uv
+      - name: Run the shard partition tests
+        run: uv run --extra test python -m pytest -q -n 4 --dist worksteal tests/test_ci_shards.py
+
   agent-system-result:
     name: Agent system tests
-    needs: [changes, agent-system, bridge-schema-pg18, provenance, dashboard, wheel-smoke]
+    needs: [changes, route, agent-system, shard-partition, bridge-schema-pg18, provenance, dashboard, wheel-smoke]
     if: always()
-    runs-on: ubuntu-24.04
+    # On the pool only when every shard ran there AND they all succeeded (the pool is then known to be alive, and the
+    # check is not stuck behind a lost pool's queue even though this job runs after a cancel or a failure); hosted
+    # otherwise, and when the route job gave no answer.
+    runs-on: ${{ (needs.route.outputs.summary_runner == 'phy-looper' && needs.agent-system.result == 'success') && 'phy-looper' || 'ubuntu-24.04' }}
+    timeout-minutes: 5
     steps:
       - name: Require shards and any enabled checks to succeed
         env:
@@ -326,12 +548,13 @@ jobs:
           PROVENANCE_RESULT: ${{ needs.provenance.result }}
           DASHBOARD_RESULT: ${{ needs.dashboard.result }}
           WHEEL_RESULT: ${{ needs.wheel-smoke.result }}
+          PARTITION_RESULT: ${{ needs.shard-partition.result }}
         run: |
           echo "Agent system shards: $SHARDS_RESULT"
           test "$CHANGES_RESULT" = success
           test "$SHARDS_RESULT" = success
           # Optional jobs may be skipped by their job conditions, but never fail silently.
-          for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" "$WHEEL_RESULT"; do
+          for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" "$WHEEL_RESULT" "$PARTITION_RESULT"; do
             case "$result" in
               success|skipped) ;;
               *) echo "Enabled check did not succeed: $result"; exit 1 ;;
@@ -357,6 +580,8 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
 
       - name: Run the tests
         if: needs.changes.outputs.docs_only != 'true'

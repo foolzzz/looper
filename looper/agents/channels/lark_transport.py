@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import os
+import re
+import subprocess
+import threading
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, Awaitable, Protocol
 from enum import Enum
@@ -28,6 +33,47 @@ _CONSUMER_STOP_GRACE_SEC = 5.0
 # takes 4–5 s (about 1.5 s of it lark-cli's own start and sign-in, the rest the platform's), the batch read of
 # the same message about 3 s; on a long merged forward the platform sometimes gives up after about 5 s.
 READ_FIRST_SECONDS = 7.0
+# One event is one JSON line on lark-cli's stdout. ASSUMPTION: no official figure for the open platform's event or
+# message body size was found (a text message is documented at roughly 150 KB, a rich post or card at roughly
+# 30 KB); JSON escaping can inflate that several times, so the default cap is 4 MiB. A longer line is never
+# buffered whole and never stops the stream: the transport reports it (``OVERSIZED_EVENT``, with the ids read from
+# the line's first bytes) and the channel fetches that message by id. asyncio's own default (64 KiB) is too small:
+# a pasted long text overran it and the resulting ValueError ended the whole consumer. The channel's
+# ``max_event_bytes`` setting changes the cap within these bounds.
+DEFAULT_MAX_EVENT_BYTES = 4 * 1024 * 1024
+MIN_MAX_EVENT_BYTES = 64 * 1024
+MAX_MAX_EVENT_BYTES = 64 * 1024 * 1024
+MAX_EVENT_LINE_BYTES = DEFAULT_MAX_EVENT_BYTES
+OVERSIZED_EVENT = "looper.oversized_event"
+_OVERSIZED_HEAD_BYTES = 4096
+_FIELD = r'"%s"\s*:\s*"([A-Za-z0-9_.\-]{1,128})"'
+_MESSAGE_ID = re.compile((_FIELD % "message_id").encode())
+_CHAT_ID = re.compile((_FIELD % "chat_id").encode())
+_CHAT_TYPE = re.compile((_FIELD % "chat_type").encode())
+_SENDER_ID = re.compile((_FIELD % "sender_id").encode())
+
+
+def event_line_cap(value: Any) -> int:
+    """The configured ``max_event_bytes`` when it is an integer within bounds; otherwise the default, with one
+    warning (a bad value never stops the channel)."""
+    if value is None:
+        return DEFAULT_MAX_EVENT_BYTES
+    if (isinstance(value, int) and not isinstance(value, bool)
+            and MIN_MAX_EVENT_BYTES <= value <= MAX_MAX_EVENT_BYTES):
+        return value
+    logger.warning("ignoring max_event_bytes=%r (an integer from %s to %s); using %s", value,
+                   MIN_MAX_EVENT_BYTES, MAX_MAX_EVENT_BYTES, DEFAULT_MAX_EVENT_BYTES)
+    return DEFAULT_MAX_EVENT_BYTES
+
+
+def _oversized_event(over: "_Oversized", limit: int) -> dict[str, Any]:
+    """What is known about a skipped line, from its bounded prefix only; a field cut by the prefix is unknown."""
+    def field(pattern: re.Pattern[bytes]) -> str:
+        found = pattern.search(over.head)
+        return found.group(1).decode("ascii") if found else ""
+
+    return {"type": OVERSIZED_EVENT, "message_id": field(_MESSAGE_ID), "chat_id": field(_CHAT_ID),
+            "chat_type": field(_CHAT_TYPE), "sender_id": field(_SENDER_ID), "size": over.size, "limit": limit}
 
 
 class LarkTransportKind(str, Enum):
@@ -75,7 +121,171 @@ def _batch_items(batch: asyncio.Future[dict[str, Any]], message_id: str) -> list
     return items
 
 
-async def _stop_consumer(process: asyncio.subprocess.Process) -> None:
+class _Child(Protocol):
+    stdin: Any
+    returncode: int | None
+
+    def terminate(self) -> None: ...
+    def kill(self) -> None: ...
+    async def wait(self) -> int: ...
+
+
+class _Stdin:
+    """The write end of a consumer's stdin, closed once so lark-cli sees EOF."""
+
+    def __init__(self, popen: subprocess.Popen[bytes]) -> None:
+        self._popen = popen
+        self._closed = False
+
+    def is_closing(self) -> bool:
+        pipe = self._popen.stdin
+        return self._closed or pipe is None or pipe.closed
+
+    def close(self) -> None:
+        self._closed = True
+        pipe = self._popen.stdin
+        if pipe is not None and not pipe.closed:
+            pipe.close()
+
+
+class _OffLoopProcess:
+    """A ``Popen`` started off the loop, with stdout and stderr the consumer can iterate.
+
+    The pipes stay in ``Popen`` (detaching them makes its cleanup touch a dead wrapper). The loop only
+    ``os.read``s the non-blocking descriptors into ``StreamReader``s; it never calls ``communicate``.
+    """
+
+    def __init__(self, popen: subprocess.Popen[bytes]) -> None:
+        self._popen = popen
+        self._loop = asyncio.get_running_loop()
+        self.stdin = _Stdin(popen)
+        self.stdout = asyncio.StreamReader()
+        self.stderr = asyncio.StreamReader()
+        self._pipes: list[tuple[int, asyncio.StreamReader]] = []
+        for pipe, reader in ((popen.stdout, self.stdout), (popen.stderr, self.stderr)):
+            if pipe is None:
+                continue
+            fd = pipe.fileno()
+            os.set_blocking(fd, False)
+            self._loop.add_reader(fd, self._on_readable, fd, reader)
+            self._pipes.append((fd, reader))
+
+    def _on_readable(self, fd: int, reader: asyncio.StreamReader) -> None:
+        try:
+            chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            chunk = b""
+        if not chunk:
+            if not reader.at_eof():
+                reader.feed_eof()
+            self._loop.remove_reader(fd)
+            return
+        reader.feed_data(chunk)
+
+    @property
+    def returncode(self) -> int | None:
+        return self._popen.poll()
+
+    def terminate(self) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            self._popen.terminate()
+
+    def kill(self) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            self._popen.kill()
+
+    async def wait(self) -> int:
+        """Wait until the child exits. Cancellation stops this wait; it does not kill the child."""
+        cancel = threading.Event()
+
+        def poll_until() -> int | None:
+            while True:
+                code = self._popen.poll()
+                if code is not None or cancel.is_set():
+                    return code
+                cancel.wait(0.05)
+
+        try:
+            code = await lark_cli._off_loop(poll_until)
+        except asyncio.CancelledError:
+            cancel.set()
+            raise
+        if code is None:
+            raise asyncio.CancelledError
+        return code
+
+    def close_pipes(self) -> None:
+        """Drain what the child already wrote, then close the parent's pipe ends."""
+        for fd, reader in self._pipes:
+            while True:
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    break
+                reader.feed_data(chunk)
+            if not reader.at_eof():
+                reader.feed_eof()
+            with contextlib.suppress(Exception):
+                self._loop.remove_reader(fd)
+        for pipe in (self._popen.stdout, self._popen.stderr, self._popen.stdin):
+            if pipe is None:
+                continue
+            with contextlib.suppress(OSError):
+                pipe.close()
+        self._pipes.clear()
+
+
+@dataclass(frozen=True)
+class _Oversized:
+    """A line over the bound: its size and its first bytes (enough to name the message)."""
+    size: int
+    head: bytes
+
+
+async def _bounded_lines(reader: asyncio.StreamReader, limit: int) -> AsyncIterator[bytes | _Oversized]:
+    """Yield each newline-terminated line of ``reader``; a line longer than ``limit`` bytes is dropped while it
+    streams in (never held whole) and reported as one ``_Oversized``. The last line may lack its newline."""
+    line = bytearray()
+    skipped = 0
+    head = b""
+    while chunk := await reader.read(65536):
+        while chunk:
+            end = chunk.find(b"\n")
+            piece, chunk = (chunk, b"") if end < 0 else (chunk[:end], chunk[end + 1:])
+            if skipped:
+                skipped += len(piece)
+            else:
+                line += piece
+                if len(line) > limit:
+                    skipped, head = len(line), bytes(line[:_OVERSIZED_HEAD_BYTES])
+                    line.clear()
+            if end >= 0:
+                if skipped:
+                    yield _Oversized(skipped, head)
+                    skipped = 0
+                else:
+                    yield bytes(line)
+                    line.clear()
+    if skipped:
+        yield _Oversized(skipped, head)
+    elif line:
+        yield bytes(line)
+
+
+async def _spawn_consumer(argv: list[str], env: Mapping[str, str]) -> _OffLoopProcess:
+    """Start ``lark-cli event consume`` off the loop thread (see ``lark_cli._spawn``)."""
+    popen = await lark_cli._spawn(
+        *argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return _OffLoopProcess(popen)
+
+
+async def _stop_consumer(process: _Child) -> None:
     """Stop ``lark-cli event consume`` the way it asks: close its stdin, then SIGTERM; SIGKILL only if both fail
     (it skips lark-cli's cleanup of the server-side subscription)."""
     if process.returncode is not None:
@@ -98,7 +308,12 @@ async def _stop_consumer(process: asyncio.subprocess.Process) -> None:
         process.kill()
     except ProcessLookupError:
         pass
-    await process.wait()
+    # Same grace as the earlier steps. A child that ignores SIGKILL must not leave the caller waiting on it.
+    try:
+        async with asyncio.timeout(_CONSUMER_STOP_GRACE_SEC):  # wait_for would drop a cancel arriving with the exit
+            await process.wait()
+    except asyncio.TimeoutError:
+        return
 
 
 class CliTransport:
@@ -106,8 +321,9 @@ class CliTransport:
 
     kind = LarkTransportKind.CLI
 
-    def __init__(self, profile: str = "") -> None:
+    def __init__(self, profile: str = "", *, max_event_bytes: int = DEFAULT_MAX_EVENT_BYTES) -> None:
         self._profile = profile
+        self._max_event_bytes = max_event_bytes
         self.consumer_started = asyncio.Event()
         self._history_chat_types: dict[str, str] = {}
         self.on_thread_activity: Callable[[str, str], Awaitable[None]] | None = None
@@ -253,7 +469,7 @@ class CliTransport:
     async def _message(self, argv: list[str], *, return_id: bool, resolve_thread: bool = False) -> str | None:
         """Remember successful thread sends without turning a bookkeeping error into a send retry."""
         if return_id or self.on_thread_activity is not None:
-            answer = await lark_cli.run_json(argv)
+            answer = await lark_cli.run_json(argv, keep_result=True)
             data = answer.get("data", answer)
             if self.on_thread_activity is not None:
                 try:
@@ -272,7 +488,7 @@ class CliTransport:
             if isinstance(data, dict) and data.get("message_id") == lark_cli.sent_message_id(answer):
                 capture_sent(data)
             return lark_cli.sent_message_id(answer) if return_id else None
-        await lark_cli.run(argv)
+        await lark_cli.run(argv, keep_result=True)
         return None
 
     async def edit(self, message_id: str, *, text: str | None = None, markdown: str | None = None) -> None:
@@ -308,12 +524,7 @@ class CliTransport:
     async def events(self) -> AsyncIterator[dict[str, Any]]:
         """Keep stdin open until cancellation, then let lark-cli end its subscription."""
         self.consumer_started.clear()
-        process = await asyncio.create_subprocess_exec(
-            *lark_cli.consume_command(self._profile), env=lark_cli.environment(),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        process = await _spawn_consumer(lark_cli.consume_command(self._profile), lark_cli.environment())
         assert process.stdout is not None and process.stderr is not None
         stderr_tail: deque[str] = deque(maxlen=_CONSUMER_STDERR_LINES)
 
@@ -329,8 +540,12 @@ class CliTransport:
         stderr_task = asyncio.create_task(_read_stderr())
         stopped = False
         try:
-            async for raw_line in process.stdout:
+            async for raw_line in _bounded_lines(process.stdout, self._max_event_bytes):
                 read_at = datetime.now(timezone.utc).isoformat() if chat_settings.metrics_enabled() else None
+                if isinstance(raw_line, _Oversized):
+                    # Handed to the channel, which fetches the message by id (or tells the sender); never silent.
+                    yield _oversized_event(raw_line, self._max_event_bytes)
+                    continue
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
@@ -350,6 +565,9 @@ class CliTransport:
         finally:
             self.consumer_started.clear()
             await _stop_consumer(process)
+            close_pipes = getattr(process, "close_pipes", None)
+            if close_pipes is not None:
+                close_pipes()
             stderr_task.cancel()
             try:
                 await stderr_task

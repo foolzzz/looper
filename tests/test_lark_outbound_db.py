@@ -118,6 +118,28 @@ def test_crash_recovers_keyed_send_without_new_message(monkeypatch, lark_cli_sta
     run_db(check, monkeypatch)
 
 
+def test_a_schedule_notice_key_is_derived_when_the_gateway_is_on(monkeypatch, lark_cli_stand_in):
+    from looper.agents import chat_settings
+    from looper.agents.channels.allowlist import SenderAllowlist
+    from looper.agents.channels.lark import LarkChannelAdapter
+    from looper.agents.channels.outbound import derived_key
+
+    async def check(pool):
+        monkeypatch.setattr(chat_settings, '_outbound_enabled', True)
+        adapter = LarkChannelAdapter(allowlist=SenderAllowlist('lark', frozenset([OPEN_ID])))
+        try:
+            assert (await adapter.notify('oc_synthetic', '告警', idempotency_key='looper-notice-7')).success
+            row, = await pool.fetch('SELECT idempotency_key FROM channel_outbox')
+            derived = derived_key(adapter.channel_id, 'looper-notice-7', 0)
+            assert row['idempotency_key'] == derived and derived != 'looper-notice-7'
+            calls = [json.loads(line) for line in lark_cli_stand_in.read_text().splitlines()]
+            sends = [call for call in calls if '+messages-send' in call]
+            assert sends[-1][sends[-1].index('--idempotency-key') + 1] == derived
+        finally:
+            await adapter._channel_outbox.stop()
+    run_db(check, monkeypatch)
+
+
 def test_disabled_transport_calls_are_pinned(monkeypatch, lark_cli_stand_in):
     from looper.agents import chat_settings
     from looper.agents.channels.allowlist import SenderAllowlist

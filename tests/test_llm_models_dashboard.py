@@ -30,6 +30,7 @@ import pytest
 from evals.prompt_regression.runner import Api, EvalError, fresh_database, free_port
 from looper import ops_config
 from looper.agents import operator_auth
+from tests.dashboard_sign_in import sign_in_playwright
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SEED_NAME = "Isolated browser smoke project"
@@ -193,6 +194,7 @@ def dashboard_page(chromium_browser, dashboard_server):
         page = context.new_page()
         page.set_default_timeout(30000)
         page.set_default_navigation_timeout(45000)
+        sign_in_playwright(page, dashboard_server.api.base_url, dashboard_server.api.token)
         yield page
     finally:
         context.close()
@@ -1053,7 +1055,7 @@ def test_pi_and_dsh_profile_choices_match_their_typed_runtime_contract(dashboard
     expect(protocol).to_have_value("")
     for name, wire_protocol, efforts in (
         ("pi", "openai-responses", ("off", "minimal", "low", "medium", "high", "xhigh", "max")),
-        ("dsh", "anthropic-messages", ("low", "high", "max")),
+        ("dsh", "anthropic-messages", ("off", "low", "high", "max")),
     ):
         protocol.select_option(wire_protocol)
         expect(providers).to_have_value(pid)

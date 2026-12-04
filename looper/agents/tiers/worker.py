@@ -46,7 +46,7 @@ import subprocess
 import time
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum, StrEnum
@@ -59,12 +59,12 @@ from ..agent_settings import AgentSettings, AgentType, Launch, fallback_settings
 from ..bus import MessageBus
 from ..claude_cli import ClaudeRunRecorder, RecordNotResumable, TurnBlocked, budget_error, ended_by, prompt_block
 from .. import admission, attempts, cost_guard, cost_dispatch, failures, outbound_hook, proc_tree, reported_files, vault
-from .. import git_safe
+from .. import git_jail, git_safe, ref_links
 from ...db import tasks as db_tasks
 from ...db import memory_lesson_injection as db_lesson_injection
 from .. import memory_lesson_injection as lesson_injection
 from ..memory_model import format_id
-from .. import keeper, kept_dirs
+from .. import keeper, kept_dirs, output_gate
 from .. import worker_interruption
 from ..keeper.client import KeeperGone
 from ..keeper.protocol import ErrorCode, KeeperError
@@ -342,6 +342,56 @@ def _git_head(work_dir: str | Path) -> str | None:
         return None
 
 
+_REF_PROBLEMS = {
+    "ref_symlink": ("holds a symbolic link at", "Replace it with a real file or directory"),
+    "ref_hardlink": ("holds a hard-linked file at", "Replace it with a copy of its own"),
+    "ref_symref_target": ("holds a symbolic ref Looper does not accept at", "Point it at a branch or remove it"),
+    "repository_extension": ("is configured with a repository format extension or value Looper does not accept:",
+                             "Remove it from the repository's configuration or give it an accepted value"),
+}
+
+
+_WARNINGS_SHOWN = 2
+
+
+def _git_dir_warning(warnings: Sequence[ref_links.Finding]) -> str:
+    """The one warning for a step that runs although its git directory holds what ``ref_links`` warns about."""
+    said = []
+    for item in warnings[:_WARNINGS_SHOWN]:
+        found, fix = _REF_PROBLEMS[item.kind.value]
+        if item.kind is ref_links.Kind.SYMREF_TARGET:
+            found = "holds a symbolic ref that points outside the branches at"
+        said.append(f"its git directory {found} {item.path}. {fix}.")
+    if len(warnings) > _WARNINGS_SHOWN:
+        said.append(f"More such places: {len(warnings) - _WARNINGS_SHOWN}.")
+    return "Warning: Looper ran git anyway in the work directory: " + " ".join(said)
+
+
+async def _git_dir_refusal(work_dir: str | Path, warnings: list[ref_links.Finding] | None = None) -> str | None:
+    """The full walk at the start and end of a step: why ``work_dir``'s git directory is refused (``REF_REASONS``),
+    else None; what the walk only warns about is added to ``warnings``. Any other outcome of the check is left to the
+    git commands themselves. A directory with no ``.git`` at or above it starts no process."""
+    try:
+        here = Path(work_dir).resolve()
+        if not any(os.path.lexists(place / ".git") for place in (here, *here.parents)):
+            return None
+        inspection = await git_safe.check_repository_async(work_dir)
+        if warnings is not None and inspection is not None:
+            warnings.extend(inspection.warnings)
+    except git_safe.RepositoryRefused as exc:
+        if exc.reason in git_safe.REF_REASONS:
+            if exc.cause is None:
+                found, fix = _REF_PROBLEMS[exc.reason]
+                problem = f"{found} {exc.path}. {fix}"
+            else:
+                why, fix = git_safe.UNCHECKED_DETAILS[exc.cause]
+                problem = f"could not be accepted at {exc.path}: {why}. To fix it, {fix}"
+            return f"Looper does not run git in the work directory: its git directory {problem}, then retry."
+    except Exception:
+        logger.warning("could not check the work directory's git directory", exc_info=True)
+    return None
+
+
 WAITING_CHECK_SECONDS = (30, 1800)
 WAITING_FOR_MAX_CHARS = 300
 
@@ -610,7 +660,7 @@ class ProcessRun:
                 if config != self._launch.acp_reviewer:
                     raise ValueError("acp_reviewer settings changed before launch; retry the review")
                 self._launch._check_binding()
-                vault_config, vault_problem = await vault.load()
+                vault_config, vault_problem = await vault.load_any()
                 if vault_problem:
                     raise ValueError(f"acp_reviewer cannot protect the knowledge vault: {vault_problem}")
                 inherited = self._launch.environment()
@@ -741,6 +791,8 @@ class RunContext:
     lesson_block: lesson_injection.LessonBlock = lesson_injection.EMPTY_BLOCK
     lesson_injection_id: int | None = None
     lesson_delivered: bool = False
+    # The places of the git directory this step has already warned about.
+    git_warnings: tuple[ref_links.Finding, ...] = ()
 
 
 @git_safe.cached_operation
@@ -929,6 +981,7 @@ def _verification_checkout(work_dir: str, backup: Path, runtime_paths: Collectio
         def clone(source: Path, target: Path, saved: Path) -> None:
             # Copy even uncommitted index objects, without hardlinks or inherited alternates.
             git_safe.check_repository(source)  # the clone reads the source: refuse a layout that could run its code
+            target.parent.mkdir(parents=True, exist_ok=True)  # the clone may write only the target itself
             git_safe.run(None, "clone", "--no-hardlinks", "--dissociate", "--no-checkout", "--",
                          str(source), str(target), check=True, capture_output=True, timeout=30)
             git_safe.run(target, "remote", "remove", "origin", check=True, capture_output=True, timeout=5)
@@ -1188,10 +1241,14 @@ class WorkerPool:
             await cancel_tasks([self._listener_task], raise_errors=True)
 
         await cancel_tasks(list(self._input_deliveries))
+        # A task cancelled inside KeptRun.end drops its active entry before this returns, and
+        # that end may not have observed the exit. Retry only those runs. Another handle ends
+        # once, inside the cancelled task; ending it again is a second stop.
+        handles = [wp.handle for wp in self._active.values() if isinstance(wp.handle, KeptRun)]
         await cancel_tasks(list(self._tasks.values()), again_after=RECANCEL_SEC)
         self._tasks.clear()
 
-        await asyncio.gather(*(wp.handle.end() for wp in self._active.values() if wp.handle is not None))
+        await asyncio.gather(*(handle.end() for handle in handles))
         self._active.clear()
 
     def is_healthy(self) -> bool:
@@ -1277,7 +1334,7 @@ class WorkerPool:
     async def _end_candidate(self, candidate: kept_dirs.Candidate, reason: str, *, resume: bool = False) -> None:
         if proc_tree.spawns_fenced():
             raise RuntimeError("the control plane is fenced; candidate left for its next owner")
-        record = kept_dirs.KeeperRecord.read(candidate.run_dir / keeper.STATE)
+        record = await asyncio.to_thread(kept_dirs.KeeperRecord.read, candidate.run_dir / keeper.STATE)
         if record is None:
             raise OSError("cannot identify the candidate keeper")
         if (self._keeper is not None and record.controller_epoch is not None
@@ -1387,7 +1444,7 @@ class WorkerPool:
     async def adopt_dir(self, run_dir: Path, *, expect: RunHold, seat: Seat | None = None) -> AdoptResult:
         """Resume a held run's consumer; callers must establish the step's hold first."""
         run_dir = Path(run_dir)
-        manifest = keeper.read_json(run_dir / keeper.MANIFEST) or {}
+        manifest = await keeper.read_json_off_loop(run_dir / keeper.MANIFEST) or {}
         record_id, handle = manifest.get("record_id"), None
         run_id = run_dir.name
         try:
@@ -1518,8 +1575,10 @@ class WorkerPool:
             if handle is not None:
                 await handle.end()
             if run_dir.exists():
-                record = kept_dirs.KeeperRecord.read(run_dir / keeper.STATE) or kept_dirs._recover(
-                    run_dir, self._runtime_root / proc_tree.RECORDS_DIR)
+                record = await asyncio.to_thread(kept_dirs.KeeperRecord.read, run_dir / keeper.STATE)
+                if record is None:
+                    record = await asyncio.to_thread(
+                        kept_dirs._recover, run_dir, self._runtime_root / proc_tree.RECORDS_DIR)
                 if record is None:
                     raise OSError("cannot identify the unadopted keeper")
                 if (self._keeper is not None and record.controller_epoch is not None
@@ -1530,7 +1589,7 @@ class WorkerPool:
                 await kept_dirs.end_keeper(record, run_dir)
             if proc_tree.spawns_fenced():
                 return False
-            current = kept_dirs.KeeperRecord.read(run_dir / keeper.STATE)
+            current = await asyncio.to_thread(kept_dirs.KeeperRecord.read, run_dir / keeper.STATE)
             if (self._keeper is not None and current is not None and current.controller_epoch is not None
                     and current.controller_epoch > self._keeper.epoch):
                 return False
@@ -1660,8 +1719,14 @@ class WorkerPool:
         task = self._tasks.get(worker_id)
         if task is None or task.done():
             return False
+        active = getattr(self, "_active", None)
+        wp = active.get(worker_id) if isinstance(active, dict) else None
+        handle = getattr(wp, "handle", None) if wp is not None else None
         self._inputs.pop(worker_id, None)
         await cancel_tasks([task], again_after=RECANCEL_SEC)
+        # The task's own end() can be cancelled before the exit is known. Reach it again.
+        if isinstance(handle, KeptRun):
+            await handle.end()
         logger.info("worker %s killed", worker_id)
         return True
 
@@ -1879,7 +1944,7 @@ class WorkerPool:
                                          ("Room messages delivered: " + ", ".join(f"#{i}" for i in delivery.ids))[:300],
                                          metadata={"room_delivery": {"ids": list(delivery.ids),
                                                                       "through": delivery.through,
-                                                                      "chars": len(delivery.text)}})
+                                                                      "chars": len(delivery.text)}}, category=db_activity.ActivityCategory.PROGRESS)
                 # A post may arrive during the read, write or activity await. Read it before releasing the lock.
                 if state.notified != notified:
                     continue
@@ -1891,10 +1956,14 @@ class WorkerPool:
         if state.receipts_closed or through <= state.confirmed or state.confirm is None:
             return
         state.confirmed = through
+        confirm = state.confirm
         try:
-            await state.confirm(through)
+            # Held while the control plane cannot confirm its lock and run again if that began during the write
+            # (output_gate.durable): marking messages read through ``through`` again is harmless.
+            await output_gate.durable(lambda: confirm(through))
         except Exception:
             logger.warning("worker %s failed to confirm room delivery through %d", worker_id, through, exc_info=True)
+            self._mark_dirty(worker_id)
 
     @contextlib.asynccontextmanager
     async def slot_for(self, wp: WorkerProcess) -> AsyncIterator[None]:
@@ -1996,7 +2065,7 @@ class WorkerPool:
                             _task_step_log(task_id, wp.task_id), running, agent.value, limit)
                 if task_id:
                     await self._activity(task_id, worker_id, "phase",
-                                         f"{label} waits for room in this task ({running} running, limit {limit})")
+                                         f"{label} waits for room in this task ({running} running, limit {limit})", category=db_activity.ActivityCategory.PROGRESS)
             try:
                 await waiter
             finally:
@@ -2052,7 +2121,7 @@ class WorkerPool:
                 await db_activity.insert_activity(
                     task_id=parent_task_id,
                     worker=worker_id,
-                    kind="phase",
+                    kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                     summary=f"{label} started execution",
                 )
             except Exception:
@@ -2155,6 +2224,7 @@ class WorkerPool:
     @contextlib.asynccontextmanager
     async def _record_run(self, worker_id: str, recorder: ClaudeRunRecorder) -> AsyncIterator[None]:
         self._recorders[worker_id] = recorder
+        recorder.on_persist_failure = lambda: self._mark_dirty(worker_id)
         try:
             from .. import network_pause
             if recorder.task_id:
@@ -2206,11 +2276,15 @@ class WorkerPool:
                 Path(work_dir).mkdir(parents=True, exist_ok=True)
             except OSError as exc:
                 problem = f"Cannot create work directory {reported_files.prompt_name(work_dir)}: {exc}"
+        git_warnings: list[ref_links.Finding] = []
+        if problem is None:
+            problem = await _git_dir_refusal(work_dir, git_warnings)
         if problem:
             logger.error("worker %s: %s", worker_id, problem)
             result = (_verify_failed(problem) if is_verify else {"status": "failed", "error": problem})
             return await self._control_failure(result, failures.Failure(failures.FailureCause.RUNTIME_MISSING))
 
+        warned = await self._warn_git_dir(parent_task_id, worker_id, git_warnings)
         # Runtime inputs are project-owned configuration, never a model-supplied copy list.
         project = await self._task_project(parent_task_id, worker_id)
         verification = None
@@ -2246,7 +2320,7 @@ class WorkerPool:
                             backup, (*execution.link_paths, *(execution.verification_paths or ())))
                         copied = json.loads((backup / "runtime-paths.json").read_text())
                         await self._activity(parent_task_id, worker_id, "phase",
-                            "Verification runtime inputs copied read-only: " + (", ".join(copied) or "none"))
+                            "Verification runtime inputs copied read-only: " + (", ".join(copied) or "none"), category=db_activity.ActivityCategory.PROGRESS)
                     verification = await asyncio.to_thread(_verification_baseline, work_dir,
                         self._verification_backup(parent_task_id, payload.get("task_id"), work_dir))
             except (OSError, ValueError, subprocess.SubprocessError):
@@ -2296,17 +2370,31 @@ class WorkerPool:
         agent_settings = agent_settings or await load_agent_settings(
             agent, project_id, parent_task_id or None, step_id=payload.get("task_id") or None,
             task_role=(task_role.key, task_role.version) if task_role is not None and parent_task_id else None)
+        room_for_plugins = ProjectExecution.from_row(project).room_on
+
+        async def plugins_checked(settings: AgentSettings) -> AgentSettings:
+            # A profile that loads DSH plugins runs only where they load: checked again here (old data, imports),
+            # and again for every profile a fallback moves to.
+            if settings.profile_error or not settings.profile.engine_options:
+                return settings
+            from ..runtimes import dsh_sdk_launch
+
+            if problem := await dsh_sdk_launch.launch_problem(settings.profile, agent.value, room_on=room_for_plugins):
+                return replace(settings, profile_error=problem)
+            return settings
+
+        agent_settings = await plugins_checked(agent_settings)
         fallbacks = fallbacks if fallbacks is not None else []
         while agent_settings.profile_error and agent_settings.profile.runtime.type != "acp":
             next_settings = await self._fallback_profile(agent_settings, agent, fallbacks, "profile_error",
                                                          parent_task_id, worker_id)
             if next_settings is None:
                 break
-            agent_settings = next_settings
+            agent_settings = await plugins_checked(next_settings)
         if agent_settings.profile_error and agent_settings.profile.runtime.type != "acp":
             logger.error("worker %s: %s", worker_id, agent_settings.profile_error)
             if parent_task_id:
-                await self._activity(parent_task_id, worker_id, "error", agent_settings.profile_error[:500])
+                await self._activity(parent_task_id, worker_id, "error", agent_settings.profile_error[:500], category=db_activity.ActivityCategory.PROGRESS)
             result = (_verify_failed(agent_settings.profile_error) if is_verify
                       else {"status": "failed", "error": agent_settings.profile_error})
             return await self._control_failure(result, failures.Failure(failures.FailureCause.PROFILE),
@@ -2373,7 +2461,7 @@ class WorkerPool:
                 seat, token = None, None
                 await self._activity(parent_task_id, worker_id, "error",
                                      f"Warning: {unavailable} is unavailable ({type(exc).__name__}: {exc}); this "
-                                     "run goes without it"[:500])
+                                     "run goes without it"[:500], category=db_activity.ActivityCategory.PROGRESS)
         launch = Launch(agent_settings, library, knowledge, role=AgentType.REVIEWER if is_verify else AgentType.WORKER)
         if runtime.type == "acp":
             from ..runtimes.acp_policy import report_inspect_roots
@@ -2391,7 +2479,7 @@ class WorkerPool:
                 problem = (f"This task took in outside content (leads or an intent): while the outbound review is "
                            f"on, its {agent.value} runs on a runtime with a tool hook, and {launch.runtime.label} "
                            "has none. Choose a Claude Code profile for it, change the plan, or fail the step.")
-                await self._activity(parent_task_id, worker_id, "error", problem[:500])
+                await self._activity(parent_task_id, worker_id, "error", problem[:500], category=db_activity.ActivityCategory.PROGRESS)
                 await self._end_room_run(worker_id)
                 await outbound_hook.notify_unsupported(parent_task_id, worker_id, launch.runtime.label)
                 return _verify_failed(problem) if is_verify else _work_failed(
@@ -2455,30 +2543,30 @@ class WorkerPool:
             if parent_task_id:
                 await self._activity(parent_task_id, worker_id, "phase",
                                      f"Runs as role {task_role.label} ({task_role.kind.value}; profile "
-                                     f"{agent_settings.profile.name}, from {agent_settings.profile_source.value})")
+                                     f"{agent_settings.profile.name}, from {agent_settings.profile_source.value})", category=db_activity.ActivityCategory.PROGRESS)
         if background.strip() and parent_task_id:
             await self._activity(parent_task_id, worker_id, "phase",
-                                 f"Project background applied ({len(background)} chars)")
+                                 f"Project background applied ({len(background)} chars)", category=db_activity.ActivityCategory.PROGRESS)
         if knowledge.documents and parent_task_id:
             await self._activity(parent_task_id, worker_id, "phase",
-                                 f"Project knowledge applied ({documents_label(knowledge.documents)})")
+                                 f"Project knowledge applied ({documents_label(knowledge.documents)})", category=db_activity.ActivityCategory.PROGRESS)
         if knowledge.error and parent_task_id:
             await self._activity(parent_task_id, worker_id, "error",
-                                 f"Warning: {knowledge.error}; this run goes without it"[:500])
+                                 f"Warning: {knowledge.error}; this run goes without it"[:500], category=db_activity.ActivityCategory.PROGRESS)
         if knowledge.notes is not None and parent_task_id and (note := notes_note(knowledge.notes)):
-            await self._activity(parent_task_id, worker_id, "error" if knowledge.notes.error else "phase", note)
+            await self._activity(parent_task_id, worker_id, "error" if knowledge.notes.error else "phase", note, category=db_activity.ActivityCategory.PROGRESS)
         if (in_project := [item for item in library.items if item.scope == "project"]) and parent_task_id:
             await self._activity(parent_task_id, worker_id, "phase",
-                                 f"Project installs applied ({items_label(in_project)})")
+                                 f"Project installs applied ({items_label(in_project)})", category=db_activity.ActivityCategory.PROGRESS)
         if library.skipped_deprecated and parent_task_id:
             await self._activity(parent_task_id, worker_id, "phase",
-                                 f"Deprecated skills skipped ({', '.join(library.skipped_deprecated)})")
+                                 f"Deprecated skills skipped ({', '.join(library.skipped_deprecated)})", category=db_activity.ActivityCategory.PROGRESS)
         if library.error and parent_task_id:
             await self._activity(parent_task_id, worker_id, "error",
-                                 f"Warning: {library.error}; this run goes without them"[:500])
+                                 f"Warning: {library.error}; this run goes without them"[:500], category=db_activity.ActivityCategory.PROGRESS)
         if agent_settings.error and parent_task_id:
             await self._activity(parent_task_id, worker_id, "error",
-                                 f"Warning: {agent_settings.error}; this run uses the built-in defaults"[:500])
+                                 f"Warning: {agent_settings.error}; this run uses the built-in defaults"[:500], category=db_activity.ActivityCategory.PROGRESS)
         try:
             prompt_file = system_prompt.write_file(self._runtime_root)
         except OSError as exc:
@@ -2546,7 +2634,7 @@ class WorkerPool:
             problem = f"Cannot prepare {runtime.label}: {exc}"
             logger.error("worker %s: %s", worker_id, problem)
             if parent_task_id:
-                await self._activity(parent_task_id, worker_id, "error", problem[:500])
+                await self._activity(parent_task_id, worker_id, "error", problem[:500], category=db_activity.ActivityCategory.PROGRESS)
             next_settings = await self._fallback_profile(agent_settings, agent, fallbacks, "start_error",
                                                          parent_task_id, worker_id)
             if next_settings is not None:
@@ -2563,7 +2651,7 @@ class WorkerPool:
                 await db_activity.insert_activity(
                     task_id=parent_task_id,
                     worker=worker_id,
-                    kind="tool_use",
+                    kind="tool_use", category=db_activity.ActivityCategory.PROGRESS,
                     summary=f"$ {cmd_display}",
                     metadata={"cwd": work_dir},
                 )
@@ -2572,7 +2660,7 @@ class WorkerPool:
 
         return RunContext(worker_id, parent_task_id, payload.get("task_id") or None, work_dir, prompt,
                           is_verify, launch, runtime, seat, run_timeout, started_at, hosted, command,
-                          handle, system_prompt, severity=payload.get("severity") is True, head=payload.get("head"),
+                          handle, system_prompt, severity=payload.get("severity") is True, head=payload.get("head"), git_warnings=warned,
                           verification=verification, verification_source=verification_source,
                           advisor_consult=consult if isinstance(consult := payload.get("advisor_consult"), int)
                           and not isinstance(consult, bool) else None,
@@ -2711,7 +2799,7 @@ class WorkerPool:
 
         async def enter():
             slot = admission.slot(ctx.launch.profile.provider.id, lane, owner=ctx.worker_id,
-                on_wait=lambda text: self._activity(ctx.parent_task_id, ctx.worker_id, "phase", text),
+                on_wait=lambda text: self._activity(ctx.parent_task_id, ctx.worker_id, "phase", text, category=db_activity.ActivityCategory.PROGRESS),
                 draining=lambda: self._drain is not None and self._drain.draining,
                 **({"on_frozen": frozen} if act and schedule else {}))
             await stack.enter_async_context(slot)
@@ -2757,7 +2845,7 @@ class WorkerPool:
             fallbacks.append({"from": settings.profile.id, "to": next_settings.profile.id, "reason": reason})
             if task_id:
                 await self._activity(task_id, worker_id, "phase",
-                                     f"Agent Profile fallback: {settings.profile.name} → {next_settings.profile.name} ({reason})")
+                                     f"Agent Profile fallback: {settings.profile.name} → {next_settings.profile.name} ({reason})", category=db_activity.ActivityCategory.PROGRESS)
         return next_settings
 
     async def _execute_once(self, ctx: RunContext, fallbacks: list[dict[str, str]]) -> dict[str, Any]:
@@ -2822,6 +2910,9 @@ class WorkerPool:
                 await handle.launch()
                 if runtime.type == "acp":
                     await recorder.annotate(handle.launch_record)
+                elif hosted and (manifest := getattr(handle, "launch_record", None)):
+                    # A hosted run that planned its own launch (Agent Profile plugins) records what it ran.
+                    await recorder.annotate(manifest)
                 logger.info("%s %s%s run started (pid=%s)", role, worker_id, task_step, handle.pid)
                 wp = self._active.get(worker_id)
                 if wp is not None:
@@ -2885,7 +2976,28 @@ class WorkerPool:
             return result
         if ctx.verification is not None and "verification" not in result:
             result = await self._verification_result(ctx, result)
+        git_warnings: list[ref_links.Finding] = []
+        refused = await _git_dir_refusal(ctx.work_dir, git_warnings)
+        if refused is None:
+            await self._warn_git_dir(ctx.parent_task_id, ctx.worker_id, git_warnings, said=ctx.git_warnings)
+        else:
+            ctx.fallback_reason = None
+            if ctx.parent_task_id:
+                await self._activity(ctx.parent_task_id, ctx.worker_id, "error", refused[:500], category=db_activity.ActivityCategory.PROGRESS)
+            failed = _verify_failed(refused) if ctx.is_verify else _work_failed(refused)
+            return {**result, **failed}
         return result
+
+    async def _warn_git_dir(self, task_id: str, worker_id: str, warnings: Sequence[ref_links.Finding],
+                            said: Sequence[ref_links.Finding] = ()) -> tuple[ref_links.Finding, ...]:
+        """Say once, in the task's activity, what of ``warnings`` was not already ``said``; every place said so far."""
+        new = tuple(item for item in dict.fromkeys(warnings) if item not in said)
+        if new:
+            text = _git_dir_warning(new)
+            logger.warning("worker %s: %s", worker_id, text)
+            if task_id:
+                await self._activity(task_id, worker_id, "error", text[:500], category=db_activity.ActivityCategory.PROGRESS)
+        return (*said, *new)
 
     async def _consume_once(self, ctx: RunContext, handle: RunHandle, recorder: ClaudeRunRecorder, *,
                             start: ConsumeStart) -> dict[str, Any]:
@@ -2929,7 +3041,7 @@ class WorkerPool:
         async def _waiting_activity(summary: str, metadata: dict[str, Any]) -> None:
             if parent_task_id:
                 try:
-                    await db_activity.insert_activity(task_id=parent_task_id, worker=worker_id, kind="phase",
+                    await db_activity.insert_activity(task_id=parent_task_id, worker=worker_id, kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                                                       summary=summary, metadata=metadata)
                 except Exception:
                     logger.debug("failed to insert waiting activity", exc_info=True)
@@ -3032,21 +3144,21 @@ class WorkerPool:
                                 await self._confirm_room_prefix(worker_id, reminders)
                                 await self._activity(parent_task_id, worker_id, "phase",
                                                      "Room messages " + ", ".join(f"#{i}" for i in entry.delivery.ids)
-                                                     + f" reached the model (after request {runner.get('after_request_id')})")
+                                                     + f" reached the model (after request {runner.get('after_request_id')})", category=db_activity.ActivityCategory.PROGRESS)
                         elif event.get("subtype") == "steer_dropped":
                             # Confirming any later delivery would also mark this dropped prefix read.
                             reminders.receipts_closed = True
                             reminders.steered.clear()
                             await self._activity(parent_task_id, worker_id, "phase",
-                                                 f"Room delivery dropped ({runner.get('reason')}); its messages stay unread")
+                                                 f"Room delivery dropped ({runner.get('reason')}); its messages stay unread", category=db_activity.ActivityCategory.PROGRESS)
                     elif event.get("subtype") == "steer_applied":
                         await self._activity(parent_task_id, worker_id, "phase",
                                              "Planner message reached the model in the run's turn "
-                                             f"(after request {runner.get('after_request_id')})")
+                                             f"(after request {runner.get('after_request_id')})", category=db_activity.ActivityCategory.PROGRESS)
                     elif event.get("subtype") == "steer_dropped":
                         await self._activity(parent_task_id, worker_id, "phase",
                                              f"Planner message dropped ({runner.get('reason')}); "
-                                             "kept for the Planner's decision")
+                                             "kept for the Planner's decision", category=db_activity.ActivityCategory.PROGRESS)
 
                 if event_type == "assistant":
                     msg = event.get("message", {})
@@ -3074,7 +3186,7 @@ class WorkerPool:
                                     await db_activity.insert_activity(
                                         task_id=parent_task_id,
                                         worker=worker_id,
-                                        kind="tool_use",
+                                        kind="tool_use", category=db_activity.ActivityCategory.PROGRESS,
                                         summary=summary,
                                     )
                                 except Exception:
@@ -3087,7 +3199,8 @@ class WorkerPool:
                                         await db_activity.insert_activity(
                                             task_id=parent_task_id,
                                             worker=worker_id,
-                                            kind="text",
+                                            # Worker output is progress: only a message addressed to the operator makes a task unread.
+                                            kind="text", category=db_activity.ActivityCategory.PROGRESS,
                                             summary=text[:300],
                                         )
                                     except Exception:
@@ -3215,7 +3328,7 @@ class WorkerPool:
                     await db_activity.insert_activity(
                         task_id=parent_task_id,
                         worker=worker_id,
-                        kind="phase",
+                        kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                         summary=parts[0],
                         metadata=meta or None,
                     )
@@ -3301,7 +3414,7 @@ class WorkerPool:
                 restarted = restarted or not resume_session_id
                 await recorder.record(event)
                 if parent_task_id:
-                    await self._activity(parent_task_id, worker_id, "phase", event["summary"])
+                    await self._activity(parent_task_id, worker_id, "phase", event["summary"], category=db_activity.ActivityCategory.PROGRESS)
                 if deadline is not None and time.monotonic() >= deadline:
                     raise asyncio.TimeoutError
                 # Reuse the prepared inputs and this run's private directory. Only
@@ -3329,7 +3442,7 @@ class WorkerPool:
                 await recorder.finish(output_text=None, result_event=result_event, error=error,
                                       outcome=RunOutcome.RUN_FAILED.value)
                 if parent_task_id:
-                    await self._activity(parent_task_id, worker_id, "error", error)
+                    await self._activity(parent_task_id, worker_id, "error", error, category=db_activity.ActivityCategory.PROGRESS)
                 failed = _verify_failed(error) if is_verify else _work_failed(error)
                 return {**failed, "error": error,
                         "prompt_blocked": {"reason": exc.reason, "work_dir": exc.work_dir}}
@@ -3453,7 +3566,7 @@ class WorkerPool:
                 places.append(f"{item['path']} {'deleted ' if item['deleted'] else ''}{where}")
             await self._activity(parent_task_id, worker_id, "phase",
                                  ("Reported files found outside the working directory: "
-                                  + "; ".join(places))[:500])
+                                  + "; ".join(places))[:500], category=db_activity.ActivityCategory.PROGRESS)
         # A review that says "not passed" is still a successful run; a runtime
         # failure is a run error for either role.
         error = outcome.get("error") if not is_verify and outcome.get("status") == "failed" else None
@@ -3507,7 +3620,7 @@ class WorkerPool:
             result = {**result, "status": "failed", "failure": "verification_changed_code",
                       "error": error, "summary": error}
             if ctx.parent_task_id:
-                await self._activity(ctx.parent_task_id, ctx.worker_id, "error", error)
+                await self._activity(ctx.parent_task_id, ctx.worker_id, "error", error, category=db_activity.ActivityCategory.PROGRESS)
         if before.get("limitation") == "report_only":
             note = "Verification guard: report only (working directory is not a Git repository)."
             result = {**result, "summary": f"{result.get('summary') or ''}\n{note}".strip()}
@@ -3519,10 +3632,11 @@ class WorkerPool:
             result = {**result, "status": "failed", "failure": failure,
                       "error": error, "summary": error}
             if ctx.parent_task_id:
-                await self._activity(ctx.parent_task_id, ctx.worker_id, "error", error)
+                await self._activity(ctx.parent_task_id, ctx.worker_id, "error", error, category=db_activity.ActivityCategory.PROGRESS)
         return {**result, "verification": details}
 
     def _verification_backup(self, task_id: str, step_id: str | None, work_dir: str) -> Path:
+        git_jail.add_workspace_root(self._runtime_root)
         key = hashlib.sha256(json.dumps([task_id, step_id, str(Path(work_dir).resolve())]).encode()).hexdigest()
         return self._runtime_root / ".local" / "verification" / key
 
@@ -3680,17 +3794,27 @@ class WorkerPool:
         await self._activity(
             task_id, worker_id, "error",
             f"Warning: the project background was unavailable ({problem}); this run goes on without it"[:500],
-        )
+        category=db_activity.ActivityCategory.PROGRESS)
         return None
 
-    @staticmethod
-    async def _activity(task_id: str, worker_id: str, kind: str, summary: str, *,
-                        metadata: dict[str, Any] | None = None) -> None:
+    def _mark_dirty(self, worker_id: str) -> None:
+        """A write for this run was dropped: its handle must not be detached with an offset past what is stored."""
+        wp = self._active.get(worker_id)
+        if wp is not None and isinstance(wp.handle, KeptRun):
+            wp.handle.mark_dirty()
+
+    async def _activity(self, task_id: str, worker_id: str, kind: str, summary: str, *,
+                        metadata: dict[str, Any] | None = None,
+                        category: db_activity.ActivityCategory) -> None:
         try:
-            await db_activity.insert_activity(task_id=task_id, worker=worker_id, kind=kind, summary=summary,
-                                              **({"metadata": metadata} if metadata is not None else {}))
+            # Held and run again like the run's transcript (output_gate.durable). An insert whose connection was
+            # ended after it committed is stored twice: a repeated activity line, never a missing one.
+            await output_gate.durable(lambda: db_activity.insert_activity(
+                task_id=task_id, worker=worker_id, kind=kind, category=category, summary=summary,
+                **({"metadata": metadata} if metadata is not None else {})))
         except Exception:
             logger.debug("failed to insert %s activity", kind, exc_info=True)
+            self._mark_dirty(worker_id)
 
     def active_count(self) -> int:
         return len(self._active)

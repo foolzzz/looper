@@ -49,7 +49,8 @@ from .chat_routing import ChatResolver, RouteAction, RouteDecision, SenderPolicy
 from . import lark_content, lark_quote
 from .lark_cli import MESSAGE_GONE_CODES, RECEIVE_EVENT, LarkCliError, LarkCliOutputError, mention
 from .lark_transport import (
-    _CONSUMER_STOP_GRACE_SEC, CliTransport, LarkTransport, LarkTransportKind, GatedLarkTransport,
+    _CONSUMER_STOP_GRACE_SEC, DEFAULT_MAX_EVENT_BYTES, OVERSIZED_EVENT, CliTransport, LarkTransport,
+    LarkTransportKind, GatedLarkTransport,
 )
 from .lark_inbox import CatchupDropReason, LarkInbox, history_event
 from .lark_quote import QuoteKind, QuoteRead, QuoteRef
@@ -66,6 +67,11 @@ _NAME_LOOKUP_SECONDS = 5.0
 # How long reading what a message quotes may take, names included; then it goes on with what was read. A long
 # merged forward's raw read fails after about 5 s and its rendered read then takes about 6 s.
 _QUOTE_SECONDS = 15.0
+# Fetching a message the event stream could not carry (over the line cap): each attempt, and the attempts made.
+_OVERSIZED_FETCH_SECONDS = 20.0
+_OVERSIZED_FETCH_ATTEMPTS = 2
+_OVERSIZED_KEPT = 1_000  # message ids remembered, so one message is fetched or answered once
+_TOO_LARGE_REPLY = "这条消息太大，没有处理"
 # Group messages in a thread, whose answers go in the thread: the latest ones kept.
 _THREAD_MESSAGES_KEPT = 1_000
 _DOWNLOAD_MESSAGE_SECONDS = 60.0
@@ -210,6 +216,7 @@ class LarkChannelAdapter(ChannelAdapter):
         bot_open_id: str = "",
         bot_app_id: str = "",
         transport: LarkTransport | None = None,
+        max_event_bytes: int = DEFAULT_MAX_EVENT_BYTES,
         channel_type: str = "lark",
         backoff: bool = False,
         channel_id: str | None = None,
@@ -228,7 +235,9 @@ class LarkChannelAdapter(ChannelAdapter):
         self._resolve_chat = resolve_chat
         self._stop_chat = stop_chat
         self._backoff = backoff
-        self._transport = transport if transport is not None else CliTransport(profile)
+        self._max_event_bytes = max_event_bytes
+        self._oversized_seen: dict[str, None] = {}
+        self._transport = transport if transport is not None else CliTransport(profile, max_event_bytes=max_event_bytes)
         from .. import chat_settings
         from .outbound import Gateway, Outbox
         from ...db import channel_outbox
@@ -685,12 +694,24 @@ class LarkChannelAdapter(ChannelAdapter):
     async def _react(self, chat_id: str, message_id: str) -> None:
         await self._transport.react(message_id)
 
+    def _outbound_on(self) -> bool:
+        enabled = getattr(self._transport, "_enabled", None)
+        return bool(enabled and enabled())
+
     async def notify(self, chat: str, text: str, *, idempotency_key: str | None = None) -> DeliveryReceipt:
         with self._transport.message_scope(idempotency_key or str(_uuid.uuid4()), source="notify", chat=chat):
-            return await self._notify(chat, text)
+            return await self._notify(chat, text, idempotency_key=idempotency_key)
 
-    async def _notify(self, chat: str, text: str) -> DeliveryReceipt:
-        """Send ``text`` as the bot to a Lark user (open_id) or native chat (chat_id)."""
+    async def _notify(self, chat: str, text: str, *, idempotency_key: str | None = None) -> DeliveryReceipt:
+        """Send ``text`` as the bot to a Lark user (open_id) or native chat (chat_id).
+
+        A caller that supplies ``idempotency_key`` keeps it for every try. With the outbound gateway off, one
+        part uses that key and a split message uses one derived key per part, so lark-cli receives
+        ``--idempotency-key``. With the gateway on, the key stays in the message scope and the gateway derives
+        its own, as a notify that did not name a key already did. A notify without a key is still one send.
+        """
+        from .outbound import derived_key
+
         text = files.redact(text, self._runtime_root)
         try:
             # Lark prefixes chat IDs with oc_ and user open IDs with ou_.
@@ -700,9 +721,18 @@ class LarkChannelAdapter(ChannelAdapter):
                 destination = {"user_id": chat}
             else:
                 raise LarkCliError("notification target must be a Lark chat ID (oc_) or user open ID (ou_)")
-            send = self._transport.send(
-                **destination, text=text, **({"return_id": True} if chat_settings.metrics_enabled() else {}))
-            message_id = await self._metrics_id(send) if chat_settings.metrics_enabled() else await send
+            parts = split_message(text) if idempotency_key else [text]
+            gated = self._outbound_on()
+            message_id = None
+            for number, part in enumerate(parts):
+                extra: dict[str, Any] = {}
+                if idempotency_key and not gated:
+                    extra["idempotency_key"] = (idempotency_key if len(parts) == 1
+                                                else derived_key(self._channel_id, idempotency_key, number))
+                if chat_settings.metrics_enabled():
+                    extra["return_id"] = True
+                send = self._transport.send(**destination, text=part, **extra)
+                message_id = await self._metrics_id(send) if chat_settings.metrics_enabled() else await send
         except LarkCliError as exc:
             logger.warning("%s notification to %s failed: %s", self.channel_id, chat, exc)
             return DeliveryReceipt(channel=self.channel_type, success=False, error=str(exc),
@@ -1153,12 +1183,95 @@ class LarkChannelAdapter(ChannelAdapter):
                 if not self._running:
                     break
                 try:
-                    await self._handle_lark_event(event)
+                    if event.get("type") == OVERSIZED_EVENT:
+                        await self._handle_oversized(event)
+                    else:
+                        await self._handle_lark_event(event)
                 except Exception:
                     logger.debug("%s: skipping an invalid event", self.channel_id, exc_info=True)
         finally:
             if close := getattr(events, "aclose", None):
                 await close()
+
+    async def _handle_oversized(self, marker: dict[str, Any]) -> None:
+        """An event line over the cap: fetch the message by id and hand it to the normal inbound path, so a pasted long
+        text still reaches the Manager. When that cannot be done, tell an admitted sender once and keep a
+        content-free record for the operator (``_report_too_large``). Never raises into the stream."""
+        message_id, chat_id = marker.get("message_id") or "", marker.get("chat_id") or ""
+        size = marker.get("size") or 0
+        logger.warning("%s: a Lark event is over the %s-byte cap: message_id=%s size=%s bytes", self.channel_id,
+                       marker.get("limit"), message_id or "unknown", size)
+        if message_id:
+            if message_id in self._oversized_seen or (
+                    self._inbox is not None and await self._inbox.processed(message_id)):
+                return
+            self._oversized_seen[message_id] = None
+            while len(self._oversized_seen) > _OVERSIZED_KEPT:
+                del self._oversized_seen[next(iter(self._oversized_seen))]
+        event = await self._fetch_oversized(message_id, chat_id, marker.get("chat_type") or "")
+        if event is not None and len(str(event.get("content") or "").encode()) <= self._max_event_bytes:
+            await self._handle_lark_event(event)
+            return
+        sender = str(event["sender_id"] if event is not None else marker.get("sender_id") or "")
+        group = (event["chat_type"] if event is not None else marker.get("chat_type")) == "group"
+        # A group message is answered only when it is known to @-mention the bot (the fetched one tells).
+        answer = bool(chat_id or (event or {}).get("chat_id")) and sender and (
+            not group or (event is not None and bool(self._bot_mentions(event))))
+        if answer:
+            decision = self._resolve_chat(self.channel_id, chat_id) if self._resolve_chat is not None else None
+            if not group and decision is not None:
+                decision = replace(decision, sender_policy=SenderPolicy.LISTED)
+            answer = self._admits(sender, decision, group=group, log_refusal=False)
+        await self._report_too_large(message_id, chat_id or (event or {}).get("chat_id") or "", size, bool(answer), group)
+
+    async def _fetch_oversized(self, message_id: str, chat_id: str, chat_type: str) -> dict[str, Any] | None:
+        """The message as a normal inbound event, read by id (one retry on a transient failure); None when it
+        cannot be read. The line's own prefix is only trusted for the ids and the chat type."""
+        read = getattr(self._transport, "get_message", None)
+        if not message_id or read is None:
+            return None
+        for attempt in range(_OVERSIZED_FETCH_ATTEMPTS):
+            try:
+                async with asyncio.timeout(_OVERSIZED_FETCH_SECONDS + 2):
+                    items = await read(message_id, timeout=_OVERSIZED_FETCH_SECONDS)
+                    item = next((i for i in items if isinstance(i, dict) and i.get("message_id") == message_id), None)
+                    if item is None or item.get("deleted"):
+                        return None
+                    chat_id = chat_id or str(item.get("chat_id") or "")
+                    if not chat_id:
+                        return None
+                    chat_type = chat_type or await self._transport._history_chat_type(chat_id)  # type: ignore[attr-defined]
+                    return history_event(CliTransport._history_message(item), chat_id, chat_type)
+            except (TimeoutError, LarkCliError) as exc:
+                if _terminal_history_failure(exc) is not None or attempt + 1 == _OVERSIZED_FETCH_ATTEMPTS:
+                    logger.warning("%s: could not fetch the over-cap message %s: %s", self.channel_id, message_id,
+                                   exc or type(exc).__name__)
+                    return None
+            except Exception:
+                logger.warning("%s: could not fetch the over-cap message %s", self.channel_id, message_id,
+                               exc_info=True)
+                return None
+        return None
+
+    async def _report_too_large(self, message_id: str, chat_id: str, size: int, answer: bool, group: bool) -> None:
+        """Keep a record for the operator (chat, time, size, message id; never the content) and, when allowed, tell
+        the sender once."""
+        if self._inbox is not None:
+            now = time()
+            await self._inbox.drop_window(chat_id, now, now, CatchupDropReason.TOO_LARGE,
+                                          f"message_id={message_id or 'unknown'} size={size}")
+            self._catchup_status = await self._inbox.catchup_status()
+        if not answer:
+            return
+        try:
+            with self._transport.message_scope(message_id or str(_uuid.uuid4()), chat=chat_id):
+                if group and message_id:
+                    await self._reply(message_id, text=_TOO_LARGE_REPLY)
+                else:
+                    await self._transport.send(chat_id=chat_id, text=_TOO_LARGE_REPLY)
+        except LarkCliError:
+            logger.warning("%s: could not tell the sender that a message was too large", self.channel_id,
+                           exc_info=True)
 
     async def _remember_thread(self, chat_id: str, thread_id: str) -> None:
         if self._inbox is not None:

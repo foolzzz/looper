@@ -23,6 +23,13 @@ operator's server or database: the port must not be 8767 and the database is new
     uv run --extra test python -m evals.advisor_acceptance \\
         --pg-url postgresql://postgres:<password>@127.0.0.1:54331/postgres \\
         --claude ~/.local/bin/claude --port 8885 --total-cap-usd 10 --shots evals/runs/advisor-shots
+
+``--dsh-agent SPEC.json`` runs the advisor and its judge on a DSH Agent Profile registered from that spec
+(``evals/agents/dsh-deepseek.example.json``; the API key is read from the spec's ``api_key_env``), with every other
+role unchanged. The stand-ins live in the ``claude`` binary, which a DSH advisor does not use, so only the cases
+without one run (``diagnose`` and ``switch_off``). ``--dsh-plumbing`` registers the spec, chooses the profile for
+the advisor and its judge, reads both choices back, shows that the processor refuses it, and stops: no task and
+no model request, so it costs nothing and proves the wiring.
 """
 
 from __future__ import annotations
@@ -103,6 +110,37 @@ CASES = (
     Case("rate_limited", replace(CHECKPOINT, id="accept_rate_limited"), {"advisor": "rate_limited"}),
     Case("switch_off", SWITCH_OFF),
 )
+
+
+# --- A DSH advisor ----------------------------------------------------------------------------------------------
+
+DSH_ROLES = ("advisor", "advice_check")
+
+
+def choose_dsh(api: runner.Api, spec: dict[str, Any]) -> dict[str, Any]:
+    """Register the DSH agent of ``spec`` and make it the profile of the advisor and its judge (the role layers);
+    every other role keeps its own. Returns the profile."""
+    if (spec.get("runtime") or {}).get("type") != "dsh":
+        raise runner.EvalError("--dsh-agent needs a spec whose runtime type is dsh")
+    chosen = runner.register_agent(api, spec)
+    for role in DSH_ROLES:
+        api.post("/api/v1/agent_settings/update_role", {"role": role, "values": {"profile_id": chosen["profile_id"]}})
+    return chosen
+
+
+def read_back_dsh(api: runner.Api, chosen: dict[str, Any]) -> dict[str, Any]:
+    """What a DSH choice does: each of the advisor's two roles now has the profile, and the processor, which DSH
+    does not serve, refuses it (the refusal is the point: this is the check that can fail)."""
+    settings = api.post("/api/v1/agent_settings/get", {})["result"]
+    roles = {role: ((settings["roles"].get(role) or {}).get("values") or {}).get("profile_id") for role in DSH_ROLES}
+    try:
+        api.post("/api/v1/agent_settings/update_role", {"role": "processor", "values": {"profile_id": chosen["profile_id"]}})
+        refused = None
+    except runner.ApiError as exc:
+        refused = str(exc)[:300]
+    return {"profile": chosen["name"], "profile_id": chosen["profile_id"], "roles": roles,
+            "chosen": all(profile == chosen["profile_id"] for profile in roles.values()),
+            "processor_refusal": refused}
 
 
 # --- Reading a task back ---------------------------------------------------------------------------------------
@@ -316,11 +354,12 @@ def install_claude(bin_dir: Path, real: str, modes: Path, cap_usd: float) -> Non
     script.chmod(0o755)
 
 
-def screenshots(base_url: str, out: Path, task_ids: list[str]) -> dict[str, Any]:
+def screenshots(base_url: str, out: Path, task_ids: list[str], runtime_root: Path) -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=True)
     try:
         done = subprocess.run(["node", str(SHOTS), base_url, str(out), *task_ids], capture_output=True, text=True,
-                              timeout=600, check=False)
+                              timeout=600, check=False,
+                              env={**os.environ, "LOOPER_OPERATOR_TOKEN_FILE": str(runtime_root / "operator-token")})
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"error": f"{type(exc).__name__}: {exc}"}
     if done.returncode != 0:
@@ -339,6 +378,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     report: dict[str, Any] = {"schema": SCHEMA, "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                               "git": runner._git(), "model": args.model, "cases": []}
     selected = [case for case in CASES if not args.cases or case.name in args.cases]
+    dsh_spec = json.loads(args.dsh_agent.read_text(encoding="utf-8")) if args.dsh_agent else None
+    if dsh_spec is not None:
+        # A stand-in lives in the `claude` a DSH advisor does not run: only the cases without one apply.
+        report["not_run_on_dsh"] = [case.name for case in selected if case.modes]
+        selected = [case for case in selected if not case.modes]
     log_path = args.out_dir / f"advisor-acceptance-{report['started'].replace(':', '')}.server.log"
     args.out_dir.mkdir(parents=True, exist_ok=True)
     with runner.fresh_database(args.pg_url, keep=args.keep_database) as (database_url, clock_offset), \
@@ -347,6 +391,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         port=args.port,
     ) as api:
         runner.select_agent(api, agent=None, model=args.model)
+        if dsh_spec is not None:
+            report["dsh"] = read_back_dsh(api, choose_dsh(api, dsh_spec))
+            if args.dsh_plumbing:
+                selected = []
         profiles = {p["name"]: p for p in api.post("/api/v1/registry/view", {})["result"]["profiles"]}
         report["profiles"] = {name: name in profiles for name in ("claude-code/fable-5-2", "claude-code/sonnet-5-5")}
         task_ids: dict[str, str] = {}
@@ -388,10 +436,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             report["turned_off"] = turned_off(api, task_ids["rate_limited"])
         if args.shots is not None:
             shown = [task_ids[name] for name in ("diagnose", "blocked", "timeout") if name in task_ids]
-            report["screenshots"] = screenshots(api.base_url + "/", args.shots, shown) if shown else {}
+            report["screenshots"] = screenshots(api.base_url + "/", args.shots, shown, root / "runtime") if shown else {}
         report["total_cost_usd"] = round(asyncio.run(_spent(database_url)), 6)
     report["passed"] = all(case.get("passed") for case in report["cases"] if "skipped" not in case) and \
-        report.get("turned_off", {}).get("passed", True)
+        report.get("turned_off", {}).get("passed", True) and \
+        (report["dsh"]["chosen"] and report["dsh"]["processor_refusal"] is not None if "dsh" in report else True)
     consults = [c for case in report["cases"] for c in case.get("consults", ())]
     report["consult_cost_usd"] = {"consults": len(consults),
                                   "total": round(sum(c["spent_usd"] for c in consults), 6),
@@ -416,9 +465,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cases", nargs="*", choices=[case.name for case in CASES])
     parser.add_argument("--shots", type=Path, help="take headless screenshots into this directory (needs node)")
     parser.add_argument("--out-dir", type=Path, default=runner.DEFAULT_OUT_DIR)
+    parser.add_argument("--dsh-agent", type=Path, metavar="SPEC.json",
+                        help="run the advisor and its judge on the DSH agent of this spec (see the module notes)")
+    parser.add_argument("--dsh-plumbing", action="store_true",
+                        help="with --dsh-agent: choose the profile, read the choice back and stop (no task, no model request)")
     parser.add_argument("--keep-database", action="store_true",
                         help="keep the run's database to look into afterwards (drop it yourself)")
     args = parser.parse_args(argv)
+    if args.dsh_plumbing and not args.dsh_agent:
+        parser.error("--dsh-plumbing needs --dsh-agent")
     report = run(args)
     for case in report["cases"]:
         mark = "skipped" if "skipped" in case else "PASS" if case["passed"] else "FAIL"
@@ -426,6 +481,10 @@ def main(argv: list[str] | None = None) -> int:
         for check in case.get("checks", ()):
             if not check["ok"]:
                 print(f"  failed: {check['check']} {check.get('detail', '')}")
+    if "dsh" in report:
+        dsh = report["dsh"]
+        print(f"dsh: {dsh['profile']} chosen for {', '.join(DSH_ROLES)}: {dsh['chosen']}; "
+              f"the processor refuses it: {dsh['processor_refusal'] is not None}")
     if "turned_off" in report:
         print(f"turned off: {'PASS' if report['turned_off']['passed'] else 'FAIL'}")
     print(f"consults: {report['consult_cost_usd']}; total {report['total_cost_usd']:.4f} USD; {report['path']}")

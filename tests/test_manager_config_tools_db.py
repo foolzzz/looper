@@ -357,14 +357,14 @@ def test_pi_and_dsh_manager_models_profiles_and_config_import_share_pairing_rule
         listed = await _tool(chat, "looper_models", action="list", runtime=runtime)
         ids = {m["model_id"] for m in listed["models"]}
         assert model["model_id"] in ids and wrong_protocol["model_id"] not in ids
-        assert (unsupported["model_id"] in ids) == (runtime == "pi")
+        assert unsupported["model_id"] in ids  # neither runtime keeps a model list of its own
         created = await _tool(chat, "looper_agent_profiles", action="create", name="native", runtime=runtime,
                               model=model["model_id"], effort=effort, custom_prompt="Keep this instruction.")
         assert created["profile"]["runtime"] == runtime and created["profile"]["effort"] == effort
         listed_profiles = await _tool(chat, "looper_agent_profiles", action="list")
         kind = next(t for t in listed_profiles["runtime_types"] if t["type"] == runtime)
         assert effort in kind["effort_levels"] and protocol in kind["protocols"]
-        assert kind["supported_models"] is None if runtime == "pi" else model_name in kind["supported_models"]
+        assert kind["supported_models"] is None
         (refused,) = await chat.say("创建不兼容配方", ("looper_agent_profiles", {
             "action": "create", "name": "bad", "runtime": runtime,
             "model": wrong_protocol["model_id"]}))
@@ -413,7 +413,7 @@ def test_deleting_an_agent_profile_asks_first_and_one_in_use_is_refused(
 def test_a_provider_is_registered_without_a_key_and_the_user_told_where_to_enter_it(monkeypatch, tmp_path):
     async def test(pool):
         chat = _Chat(tmp_path)
-        answer = await _tool(chat, "looper_providers", action="register", name="deepseek", vendor_type="deepseek",
+        answer = await _confirmed(chat, "looper_providers", action="register", name="deepseek", vendor_type="deepseek",
                              env=[{"key": "API_TIMEOUT_MS", "value": "3000000"}])
         provider = answer["provider"]
         assert (provider["auth"], provider["model_count"], provider["api_key"]) == (
@@ -449,7 +449,8 @@ def test_registering_a_vendor_and_its_suggested_models_reads_back_defaults(monke
                                     for e in defaults.endpoints] or
                                    [{"protocol": "openai-chat", "base_url": "https://example.com/v1"}])
         chat = _Chat(tmp_path)
-        provider = (await _tool(chat, "looper_providers", action="register", **fields))["provider"]
+        register = _confirmed if "endpoints" in fields else _tool  # its own endpoints are confirmed first
+        provider = (await register(chat, "looper_providers", action="register", **fields))["provider"]
         assert provider["model_count"] == 0
         for model in defaults.models:
             await _tool(chat, "looper_models", action="create", provider=provider["provider_id"], name=model.name,
@@ -475,7 +476,7 @@ def test_changing_a_providers_endpoints_or_env_asks_first_and_other_changes_do_n
     confirms them, seeing where to and which variables (never their values); a rename or a limit applies at once."""
     async def test(pool):
         chat = _Chat(tmp_path)
-        await _tool(chat, "looper_providers", action="register", name="custom", vendor_type="glm-bigmodel",
+        await _confirmed(chat, "looper_providers", action="register", name="custom", vendor_type="glm-bigmodel",
                     endpoints=[{"protocol": "openai-chat", "base_url": "https://example.com/v1"}])
         renamed = await _tool(chat, "looper_providers", action="update", provider="custom", name="custom-2",
                               max_concurrency=3)
@@ -503,7 +504,7 @@ def test_changing_a_providers_endpoints_or_env_asks_first_and_other_changes_do_n
 def test_provider_explicit_overrides_win(monkeypatch, tmp_path):
     async def test(pool):
         chat = _Chat(tmp_path)
-        provider = (await _tool(chat, "looper_providers", action="register", name="custom", vendor_type="glm-bigmodel",
+        provider = (await _confirmed(chat, "looper_providers", action="register", name="custom", vendor_type="glm-bigmodel",
             endpoints=[{"protocol": "openai-chat", "base_url": "https://example.com/v1"}],
             env=[{"key": "API_TIMEOUT_MS", "value": "1234"}]))["provider"]
         model = (await _tool(chat, "looper_models", action="create", provider="custom", name="custom-model",
@@ -843,7 +844,7 @@ def test_the_shared_defaults_change_only_after_the_user_confirms(
         assert chat.turns[0].blocks[0].splitlines()[1:4] == [
             "要修改共用默认（Settings → Roles → Shared defaults：所有角色都继承，下层设置的除外）吗？",
             "- Agent Profile：未设置（继承上一层） → claude-code/sonnet",
-            "- 环境变量：未设置（继承上一层） → LOG_LEVEL=debug",
+            "- [共用默认（Settings → Roles → Shared defaults：所有角色都继承，下层设置的除外）] 设置 LOG_LEVEL：新值长度 5",
         ]
         assert (await _ok("GET", "/api/agent-settings"))["system"]["values"]["profile_id"] is None
         (done,) = await chat.say("确认", ("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
@@ -1212,7 +1213,7 @@ def test_an_endpoint_change_that_cannot_apply_is_refused_before_asking(monkeypat
     asked."""
     async def test(pool):
         chat = _Chat(tmp_path)
-        provider = (await _tool(chat, "looper_providers", action="register", name="custom", vendor_type="glm-bigmodel",
+        provider = (await _confirmed(chat, "looper_providers", action="register", name="custom", vendor_type="glm-bigmodel",
                                 endpoints=[{"protocol": "openai-chat", "base_url": "https://example.com/v1"}]))
         await _model(name="glm-x", provider=provider["provider"]["provider_id"], protocol="openai-chat")
         (asked,) = await chat.say("去掉 endpoint", ("looper_providers", {

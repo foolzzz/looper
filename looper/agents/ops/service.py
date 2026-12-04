@@ -67,11 +67,13 @@ from ..operator_identity import is_operator, operator_sender_id
 from ..chat_scopes import ScopeAudience
 from .. import session_routing, session_visibility, chat_scopes
 from ..reminders import reminders_on
+from ..session_routing import MAIN_KEY, SessionKey, SessionKind
 from ..tiers.manager_session import MAIN_SESSION, on_session_replaced
 from ..turn_context import SpeakerKind
-from . import API_CHANNEL, Audience, Call, ErrorCode, OpError, RestrictedTool, Risk, Tool, Turn, TurnState, check_arguments
+from . import (API_CHANNEL, Audience, Call, ErrorCode, OpError, QuotingBlock, RestrictedTool, Risk, Tool, Turn, TurnState,
+               check_arguments)
 from .concurrency import TOOLS as CONCURRENCY_TOOLS
-from . import intents_recognize
+from . import attention_ack as attention_ack_tools, intents_recognize, prompt_fields
 from . import ledger as ledger_tools
 from . import reminders as reminder_tools
 from . import skill_proposals as skill_proposal_tools
@@ -100,6 +102,8 @@ TAINTING_TOOLS = frozenset({"looper_task_create", "looper_task_instruct", "loope
                             "looper_task_update"})
 CALLS_KEPT = 4096  # the tool_use ids the hook can place in their turn
 CONFIRMATION_SECONDS = 600
+# The tools that write a text of later runs' system prompts, and so ask first after outside content (``prompt_fields``).
+PROMPT_TEXT_TOOLS = frozenset({"looper_projects", "looper_agent_profiles", "looper_settings"})
 # How long a write call waits for the tool_use of its turn's stream that it matches (the event may trail the call).
 MATCH_WAIT_SEC = 2.0
 # The most chats with a confirmation waiting at once; past it, the oldest one's is dropped.
@@ -172,10 +176,11 @@ READ_ONLY_TASKS = frozenset({"looper_projects"})
 # (``ManagerOps._with_operator_tools``).
 _MANAGER_TOOL_NAMES = {tool.name: tool for tool in (*MANAGER_TOOLS, LEADS_SEARCH, *VAULT_READ_TOOLS, SESSION_SEARCH,
                                                     *reminder_tools.TOOLS, intents_recognize.TOOL,
-                                                    skill_proposal_tools.TOOL, memory_tools.TOOL, task_hold_tools.TOOL)}
+                                                    skill_proposal_tools.TOOL, memory_tools.TOOL, task_hold_tools.TOOL,
+                                                    *attention_ack_tools.TOOLS)}
 # The default Manager's tools that only the user's own turns run, each behind its own switch.
 _OPERATOR_TOOLS = {tool.name: tool for tool in (LEADS_SEARCH, *VAULT_READ_TOOLS, SESSION_SEARCH, *reminder_tools.TOOLS,
-                                              intents_recognize.TOOL, task_hold_tools.TOOL)}
+                                              intents_recognize.TOOL, task_hold_tools.TOOL, *attention_ack_tools.TOOLS)}
 _LEDGER_TOOLS = {tool.name: tool for tool in ledger_tools.TOOLS}
 
 
@@ -234,6 +239,10 @@ def _default_scope() -> OpsScope:
 DEFAULT_SCOPE = _default_scope()
 
 
+# What ``ManagerOps.route_of`` answers for text that is no session key: a direct chat, whose allowlist is the non-main one.
+_UNKNOWN_ROUTE = SessionKey(SessionKind.DM, "unknown", "unknown")
+
+
 class ManagerOps:
     def __init__(self, platform: Platform, *, url: str, token: str | None = None,
                  scope: OpsScope | None = None, tools: Sequence[Tool] | None = None,
@@ -242,6 +251,7 @@ class ManagerOps:
         self._url = url.rstrip("/")
         self._token = token or secrets.token_urlsafe(32)
         self._session_tokens: dict[str, str] = {MAIN_SESSION: self._token}
+        self._routes: dict[str, SessionKey] = {}  # session key text -> its typed key (``bind_route``)
         # One attribute holds everything a call is judged by; ``set_scope`` replaces it whole.
         self._scope = scope if scope is not None else (
             replace(DEFAULT_SCOPE, tools=_tool_map(tools)) if tools is not None else DEFAULT_SCOPE)
@@ -426,7 +436,8 @@ class ManagerOps:
                   *((SESSION_SEARCH,) if await session_search_on() else ()),
                   *(reminder_tools.TOOLS if await reminders_on() else ()),
                   *((intents_recognize.TOOL,) if await intents_recognize.enabled() else ()),
-                  *((task_hold_tools.TOOL,) if act and scope.tool_scope is ManagerTools.ALL else ())]
+                  *((task_hold_tools.TOOL,) if act and scope.tool_scope is ManagerTools.ALL else ()),
+                  *(attention_ack_tools.TOOLS if await attention_ack_tools.enabled() else ())]
         current = [tool for tool in scope.tools.values() if tool.name in _OPERATOR_TOOLS]
         if len(wanted) == len(current) and all(new is old for new, old in zip(wanted, current)):
             return scope
@@ -470,13 +481,15 @@ class ManagerOps:
         turn = (turn or self._turn) if session_key is None else (
             self._session_turns.get(session_key) or Turn(channel=None, chat=None))
         key = session_key if session_key is not None else self._session_of(turn)
-        policy = session_visibility.for_session(key, manager_id=self._scope.manager_id)
+        policy = session_visibility.for_session(self.route_of(key), manager_id=self._scope.manager_id)
         if policy is not None and policy is not session_visibility.CLIENT_ALLOWLIST:
             # Filter before reading any global schemas (templates, workflows, settings).
             from .session_tools import TOOLS as SESSION_TOOLS
 
             return [tool.listing() for tool in SESSION_TOOLS if tool.name in policy.tools]
         tools = list((await self.current_scope()).tools.values())
+        if denied := session_visibility.denied_tools(self.route_of(key), manager_id=self._scope.manager_id):
+            tools = [tool for tool in tools if tool.name not in denied]
         if policy is not None:  # an API client's session: the Manager's tools its allowlist names, nothing else
             tools = [tool for tool in tools if tool.name in policy.tools]
         if any(_audience(tool) is Audience.OPERATOR for tool in tools) and not (
@@ -570,7 +583,7 @@ class ManagerOps:
             return _error(ErrorCode.FORBIDDEN, "this turn belongs to another session; the call did not run")
         key = session_key if session_key is not None else self._binding_sessions.get(
             binding or "", self._session_of(bound or self._turn))
-        policy = session_visibility.for_session(key, manager_id=self._scope.manager_id)
+        policy = session_visibility.for_session(self.route_of(key), manager_id=self._scope.manager_id)
         if policy is session_visibility.CLIENT_ALLOWLIST and name not in policy.tools:
             # An API client's session runs the Manager's own tool path, but only for the tools its allowlist
             # names; any other name, listed in the Manager's scope or not, is refused without running or validating.
@@ -586,6 +599,8 @@ class ManagerOps:
                     return await self._out_of_scope(name, raw, bound or self._session_turns.get(key), key)
             return await self._call_session(name, raw, binding=binding, call_id=call_id, session_key=key,
                                             policy=policy)
+        if name in session_visibility.denied_tools(self.route_of(key), manager_id=self._scope.manager_id):
+            return await self._out_of_scope(name, raw, bound or self._session_turns.get(key), key)
         tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
         if tool is None:
             from .planner import TOOLS as PLANNER_TOOLS
@@ -644,7 +659,10 @@ class ManagerOps:
                                                          "message; tell the user what you would do instead")
             if risk is not Risk.READ and (blocked := await self._outbound_check(tool, arguments, turn, risk)):
                 return blocked
-            call = Call(arguments, turn, self._platform, scope=scope)
+            outside = (await self._outside_content(turn)
+                       if risk is not Risk.READ and (tool.name in PROMPT_TEXT_TOOLS or tool.name == attention_ack_tools.ACK_TOOL)
+                       else ())
+            call = Call(arguments, turn, self._platform, scope=scope, outside=outside, mark_task=self._mark_task)
             impact = await receipts.escalate(tool, call, watch)
             _check_answering(turn)  # stopped while escalate read: nothing runs and the user is asked nothing
             if impact is not None:
@@ -667,6 +685,10 @@ class ManagerOps:
                 # What the outbound review of a later call in this turn sees came from the leads; and the session
                 # that found them marks the tasks it creates or adds to (RFC section 6.3).
                 turn.outside.append(("leads", json.dumps(result["leads"], ensure_ascii=False)))
+                await self._found_leads()
+            elif tool.name in attention_ack_tools.TOOL_NAMES and (titles := attention_ack_tools.outside_titles(result)):
+                # Titles of items other people wrote reach the model: the turn holds outside content from here on.
+                turn.outside.append(("leads", json.dumps(titles, ensure_ascii=False)))
                 await self._found_leads()
             elif tool.name in TAINTING_TOOLS and (tool.name != "looper_task_update" or "requirement" in arguments):
                 await self._mark_task(tool.task_id(arguments) or _created_task(result))
@@ -732,7 +754,7 @@ class ManagerOps:
                 if await self._outbound_check(tool, arguments, turn, risk):
                     raise OpError(ErrorCode.BLOCKED, session_tools.SESSION_ERRORS[ErrorCode.BLOCKED])
             call = Call(arguments, turn, self._platform, scope=self._scope,
-                        confirmation={"session_key": session_key})
+                        confirmation={"session_key": session_key}, mark_task=self._mark_task)
             if tool.escalate is not None and await tool.escalate(call) is not None:
                 risk = Risk.HIGH
                 raise OpError(ErrorCode.FORBIDDEN, session_tools.HIGH_REFUSAL)
@@ -807,8 +829,11 @@ class ManagerOps:
             except OpError:
                 raise OpError(ErrorCode.FORBIDDEN, "the operation was not run: this Manager may no longer do "
                                                    "it") from None
-            result = _plain(await self._run_tool(tool, Call(pending.arguments, turn, self._platform, scope=scope,
-                                                          confirmation=pending.confirmation), watch))
+            answer = await self._run_tool(tool, Call(pending.arguments, turn, self._platform, scope=scope,
+                                                     confirmation=pending.confirmation, mark_task=self._mark_task), watch)
+            result = _plain(answer)
+            audited = isinstance(tool, RestrictedTool) and tool.audit_result is not None
+            audit = tool.audit_result(answer) if audited else None  # type: ignore[union-attr]
         except Exception as exc:
             if isinstance(exc, OpError):
                 error = exc
@@ -824,8 +849,8 @@ class ManagerOps:
             raise _Recorded(error, watch.shown) from None
         if tool.name in TAINTING_TOOLS and (tool.name != "looper_task_update" or "requirement" in pending.arguments):
             await self._mark_task(tool.task_id(pending.arguments) or _created_task(result))
-        await self._record(turn, tool, pending.arguments, Risk.HIGH, "ok", result=result, confirmation_id=pending.id,
-                           watch=watch, initiator=pending.asker)
+        await self._record(turn, tool, pending.arguments, Risk.HIGH, "ok", result=audit if audited else result,
+                           confirmation_id=pending.id, watch=watch, initiator=pending.asker)
         return result
 
     # --- Confirmation cards (``card_actions``) ---
@@ -840,6 +865,8 @@ class ManagerOps:
                 return
             token = card_actions.new_token()
             buttons = bool(turn.sender) and card_actions.has_buttons(turn.channel_id)
+            if pending.confirmation.get(prompt_fields.QUOTES) and not card_actions.holds(pending.block):
+                buttons = False  # a channel would cut the card short: the whole page stays in the reply
             card = card_actions.Card(pending.block, (
                 card_actions.Button("确认", card_actions.value(token, "confirm"), "primary"),
                 card_actions.Button("取消", card_actions.value(token, "cancel"))) if buttons else ())
@@ -971,6 +998,8 @@ class ManagerOps:
             turn.blocks.remove(earlier.block)  # asked in this turn too: only the newest stands
             turn.cards[:] = [card for card in turn.cards if card.get("text") != earlier.block]
         block = f"需要你确认：\n{impact}\n回复「确认」就执行；回复别的就不执行。"
+        if confirmation.get(prompt_fields.QUOTES):
+            block = QuotingBlock(block)
         pending = _Pending(id=f"c-{uuid.uuid4().hex[:12]}", tool=tool, arguments=arguments, block=block,
                            asked_in=turn.message_id, at=self._clock(), confirmation=dict(confirmation),
                            asker=turn, impact=impact, session_key=session_key)
@@ -1227,7 +1256,7 @@ class ManagerOps:
         """``turn`` runs now; the note its message starts with (``_begin_turn``), then, in a user turn, what the
         operator's card buttons did in this chat since its last one (``_note_button``)."""
         note = self._begin_turn(turn, binding, session_key=session_key)
-        if session_visibility.for_session(session_key, manager_id=self._scope.manager_id) is not None:
+        if session_visibility.for_session(self.route_of(session_key), manager_id=self._scope.manager_id) is not None:
             return ""
         return "\n".join(part for part in (note, *self._take_button_notes(turn, session_key)) if part)
 
@@ -1277,9 +1306,27 @@ class ManagerOps:
             return text.replace(token, "\n".join(texts), 1)
         return text.replace(token + "\n", "", 1) if token + "\n" in text else text.replace(token, "", 1)
 
+    def bind_route(self, route: SessionKey) -> None:
+        """Record the typed key of a Manager session when it is made, so a capability decision on its text reads the
+        key, not the text (an operator session's key is never parsed from text)."""
+        self._routes[route.text] = route
+
+    def route_of(self, key: str) -> SessionKey:
+        """The typed key behind session key text ``key``: main, then the bound route, then the text parsed. Text that is
+        not a session key (an unbound ``operator:`` text included) is the non-main allowlist's, which fails closed."""
+        if key == MAIN_SESSION:
+            return MAIN_KEY
+        if (bound := self._routes.get(key)) is not None:
+            return bound
+        try:
+            return session_routing.parse_key_text(key)
+        except ValueError:
+            return _UNKNOWN_ROUTE
+
     def retire_session(self, session_key: str) -> None:
         """Revoke a retired scope's credential before its allowlist is forgotten."""
         self._session_tokens.pop(session_key, None)
+        self._routes.pop(session_key, None)
         self.forget_session(session_key)
 
     def forget_session(self, session_key: str) -> None:
@@ -1322,7 +1369,7 @@ class ManagerOps:
             self._routed_turns[id(turn)] = turn
         if binding:
             self.register(turn, binding, session_key=session_key)
-        if session_visibility.for_session(session_key, manager_id=self._scope.manager_id) is not None:
+        if session_visibility.for_session(self.route_of(session_key), manager_id=self._scope.manager_id) is not None:
             return ""
         pending = self._pending.get(turn.chat_key)
         if turn.autonomous or pending is None:
@@ -1417,17 +1464,39 @@ class ManagerOps:
                                                  "not show them; tell the user, and try again later") from exc
         self._leads_session = session
 
+    async def _session_found_leads(self) -> bool:
+        """Whether the session the Manager's turn runs in found leads (``_found_leads``)."""
+        from ...db import agent_sessions
+
+        if (session := self._session()) is None:
+            return False
+        if self._leads_session is None:
+            self._leads_session = await agent_sessions.leads_session(self._scope.manager_id) or ""
+        return self._leads_session == session
+
+    async def _outside_content(self, turn: Turn) -> tuple[str, ...]:
+        """The outside content ``turn`` holds, by the marks code keeps: the leads its searches found
+        (``Turn.outside``, as the outbound review reads them), a session that found leads (as the tasks it writes are
+        marked), and a message that is another person's. A session mark that cannot be read counts as outside content.
+        Nothing else is marked: what else the model reads (RFC section 6.3) does not show here."""
+        found = [source for source, _ in turn.outside]
+        try:
+            if await self._session_found_leads():
+                found.append(prompt_fields.SESSION_LEADS)
+        except Exception:
+            logger.warning("cannot read whether %s's session found leads", self._scope.manager_id, exc_info=True)
+            found.append(prompt_fields.UNKNOWN)
+        if _not_operator(turn) and not await _operator_turn(turn):
+            found.append(prompt_fields.OTHER_PERSON)
+        return tuple(dict.fromkeys(found))
+
     async def _mark_task(self, task_id: str | None) -> None:
         """Mark ``task_id`` as having taken leads when this session found some. A mark that cannot be written fails
         the call (the change itself was made): the task's runs would go unchecked."""
-        from ...db import agent_sessions
-
-        if task_id is None or (session := self._session()) is None:
+        if task_id is None:
             return
         try:
-            if self._leads_session is None:
-                self._leads_session = await agent_sessions.leads_session(self._scope.manager_id) or ""
-            if self._leads_session == session:
+            if await self._session_found_leads():
                 await db_tasks.mark_untrusted(task_id, "leads")
         except Exception as exc:
             logger.warning("cannot mark task %s as having taken leads", task_id, exc_info=True)

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from looper.agents import git_safe
+from looper.agents import git_jail, git_safe
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -38,6 +38,13 @@ def plain(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedPro
 def safe(repo: Path, *args: str, check: bool = False) -> subprocess.CompletedProcess:
     return git_safe.run(repo, *args, extra_env=_IDENTITY, capture_output=True, text=True, stdin=subprocess.DEVNULL,
                         check=check, timeout=30)
+
+
+@pytest.fixture
+def no_jail(monkeypatch):
+    """For a test whose probe records that it ran by writing outside the repository, which the macOS jail kills:
+    what is tested here is the overrides and the environment on their own (``tests/test_git_jail.py`` has the jail)."""
+    monkeypatch.setattr(git_jail, "ENABLED", False)
 
 
 @pytest.fixture(autouse=True)
@@ -192,6 +199,7 @@ def test_plain_git_runs_the_mechanism(name, repo, probe, marker):
     assert fired(marker), f"{name} did not fire with plain git"
 
 
+@pytest.mark.usefixtures("no_jail")
 @pytest.mark.parametrize("name", MECHANISMS)
 def test_the_helper_does_not_run_the_mechanism(name, repo, probe, marker):
     arm, trigger = MECHANISMS[name]
@@ -226,6 +234,7 @@ def test_the_worktrees_shared_info_attributes_is_refused(repo, probe):
         safe(repo.parent / "wt", "status")
 
 
+@pytest.mark.usefixtures("no_jail")
 def test_the_environment_does_not_carry_the_servers_secrets(repo, tmp_path, monkeypatch):
     """A hook that does run (here the override is undone on purpose, in the test only) sees no credentials."""
     secrets = {"LOOPER_DATABASE_URL": "postgresql://u:pw@db/x", "PGPASSWORD": "pw", "ANTHROPIC_API_KEY": "key",
@@ -407,6 +416,22 @@ def test_a_gitdir_link_to_another_repository_is_refused(repo, tmp_path):
     assert refused.value.reason == "git_dir_mismatch"
 
 
+def test_a_linked_entry_whose_common_directory_is_another_repository_is_refused(repo, tmp_path):
+    """The entry points back at its link, but the common directory it names is not the repository holding it."""
+    other = tmp_path / "other"
+    other.mkdir()
+    plain(other, "init", "-q")
+    task = tmp_path / "wt"
+    plain(repo, "worktree", "add", "-q", "--detach", str(task), "HEAD")
+    entry = next((repo / ".git" / "worktrees").iterdir())
+    assert safe(task, "rev-parse", "--git-dir", check=True).stdout.strip()  # the control: as made, it passes
+    (entry / "commondir").write_text(f"{other / '.git'}\n")
+    git_safe._memo.clear()
+    with pytest.raises(git_safe.RepositoryRefused) as refused:
+        safe(task, "rev-parse", "--git-dir")
+    assert refused.value.reason == "git_dir_mismatch"
+
+
 def test_a_gitdir_link_to_another_worktrees_entry_is_refused(repo, tmp_path):
     plain(repo, "worktree", "add", "-q", "--detach", str(tmp_path / "wt"), "HEAD")
     forged = tmp_path / "forged"
@@ -539,6 +564,7 @@ def _arm_submodule(repo: Path, module: Path, probe: Path) -> None:
     (repo / "a.txt").write_text("changed in the superproject\n")
 
 
+@pytest.mark.usefixtures("no_jail")
 @pytest.mark.parametrize("command", SUBMODULE_COMMANDS)
 def test_a_submodule_runs_nothing_either(command, repo, probe, marker, tmp_path):
     module = _submodule(tmp_path, repo)
@@ -612,6 +638,7 @@ def test_gitattributes_still_apply(repo):
     assert _blob(repo, "c.txt") == "one\ntwo\n"  # normalised to LF in the object: the attribute applied
 
 
+@pytest.mark.usefixtures("no_jail")
 def test_a_user_level_filter_still_runs_and_converts(repo, probe, marker, tmp_path, monkeypatch):
     upper = tmp_path / "upper.sh"
     upper.write_text(f'#!/bin/sh\necho user-filter >> "{marker}"\ntr a-z A-Z\n')
@@ -628,7 +655,7 @@ def test_a_repository_definition_of_a_user_level_filter_gets_the_users_back(repo
     upper = tmp_path / "upper.sh"
     upper.write_text("#!/bin/sh\ntr a-z A-Z\n")
     upper.chmod(0o755)
-    _global_config(tmp_path, monkeypatch, f'[filter "lfsish"]\n\tclean = {upper}\n')
+    _global_config(tmp_path, monkeypatch, f'[filter "lfsish"]\n\tclean = {upper}\n\trequired = true\n')
     plain(repo, "config", "filter.lfsish.clean", str(probe))  # the repository redefines it
     plain(repo, "config", "filter.lfsish.smudge", str(probe))
     plain(repo, "config", "filter.lfsish.required", "true")
@@ -871,7 +898,8 @@ def test_loopers_own_clones_and_worktrees_pass_the_check(repo, tmp_path):
 
     _submodule(tmp_path, repo)
     plain(repo, "commit", "-q", "-m", "module")
-    clone = Path(worker._verification_checkout(str(repo), tmp_path / "backup"))
+    git_jail.add_workspace_root(tmp_path)  # as the server does: checkouts are made under its runtime root
+    clone = Path(worker._verification_checkout(str(repo), tmp_path / ".local" / "verification" / "backup"))
 
     async def worktree() -> Path:
         found = await step_workspaces.inspect(str(repo))
@@ -883,7 +911,7 @@ def test_loopers_own_clones_and_worktrees_pass_the_check(repo, tmp_path):
         return Path(workspace.path)
 
     step = asyncio.run(worktree())
-    consulted = consult._snapshot(repo, tmp_path / "consult")
+    consulted = consult._snapshot(repo, tmp_path / ".local" / "consults" / "consult")
     assert consulted is not None
     for directory in (repo, repo / "module", clone, clone / "module", step, consulted[1]):
         git_safe._memo.clear()
@@ -1008,6 +1036,7 @@ def test_every_git_call_refuses_lazy_fetches(repo, tmp_path, monkeypatch):
 # made from a remote, the operator's knowledge vault whose hooks are meant to run) or where there is no repository.
 DIRECT_GIT_ALLOWED = {
     "looper/agents/git_safe.py": "the helper itself",
+    "looper/agents/git_jail.py": "finds the git binary and runs `git --version` in the jail's self-check",
     "looper/components.py": "Looper's own checkout (component install and upgrade)",
     "looper/agents/service.py": "Looper's own checkout (self-upgrade)",
     "looper/agents/catalog_sources.py": "a shallow clone of a remote into a new temporary directory, already neutralised",
@@ -1015,7 +1044,10 @@ DIRECT_GIT_ALLOWED = {
     "looper/agents/vault.py": "the operator's knowledge vault: its commit hooks run by design",
     "looper/agents/vault_commit.py": "the operator's knowledge vault: its commit hooks run by design",
     "looper/agents/memory_settings.py": "the operator's knowledge vault",
+    "looper/agents/memory_write.py": "the operator's knowledge vault, through ``vault._git``",
+    "looper/agents/vault_commit_attention.py": "the operator's knowledge vault, through ``vault._git``",
 }
+_VAULT_GIT = {"_git", "_run_git", "_git_root", "_git_root_sync"}
 _SPAWNERS = {"run", "Popen", "call", "check_call", "check_output", "create_subprocess_exec", "create_subprocess_shell"}
 
 
@@ -1049,7 +1081,7 @@ def _direct_git_calls(source: str) -> list[int]:
     """Lines that start git directly: an argv (a list or tuple starting with git, its absolute path or a variable
     named like it) passed to a process starter, or one whose next item is an option or a ``*args``;
     ``create_subprocess_exec("git", ...)``; a shell string starting with git given to a starter or ``os.system``;
-    ``shutil.which("git")``."""
+    ``shutil.which("git")``; any use of the vault's git runner (``_VAULT_GIT``)."""
     lines = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, (ast.List, ast.Tuple)) and len(node.elts) > 1 and _is_git_word(node.elts[0]):
@@ -1065,6 +1097,10 @@ def _direct_git_calls(source: str) -> list[int]:
                 lines.append(node.lineno)
             elif name == "which" and first is not None and _is_git_word(first):
                 lines.append(node.lineno)
+        # The vault's own git runner is a direct call too, wherever it is used or handed to a thread.
+        elif isinstance(node, ast.Attribute) and node.attr in _VAULT_GIT \
+                and isinstance(node.value, ast.Name) and node.value.id == "vault":
+            lines.append(node.lineno)
     return lines
 
 
@@ -1079,6 +1115,9 @@ def test_direct_git_calls_are_found_by_the_scan():
     assert _direct_git_calls('os.system("git status")')
     assert _direct_git_calls('subprocess.run([git, "status"])') and _direct_git_calls('x = [git, *args]')
     assert not _direct_git_calls('subprocess.run(["ls"])\ngit_safe.run(d, "status")')
+    for name in ("_git", "_run_git", "_git_root", "_git_root_sync"):
+        assert _direct_git_calls(f'vault.{name}(repo, "status")'), name
+    assert _direct_git_calls('await asyncio.to_thread(vault._git_root_sync, path)')
 
 
 def test_no_direct_git_calls_outside_the_allowlist():
@@ -1092,6 +1131,70 @@ def test_no_direct_git_calls_outside_the_allowlist():
                        f"may not): {found}")
     for relative in DIRECT_GIT_ALLOWED:
         assert (REPO_ROOT / relative).is_file(), f"{relative} is listed but does not exist"
+
+
+# --- Every ``git status`` is asked for in the porcelain format ---
+
+# The long format prints what is in the state files of an operation in progress, which ``ref_links`` does not look at.
+_STATUS_CALLERS = _SPAWNERS | {"spawn", "_checked"}
+# The ``git status`` calls that do not go through ``git_safe``, each on a directory Looper owns the content of.
+STATUS_OUTSIDE_THE_HELPER = {
+    "looper/agents/service.py": "Looper's own checkout (self-upgrade)",
+    "looper/agents/memory_write.py": "the operator's knowledge vault (``vault._git``)",
+    "looper/agents/vault_commit.py": "the operator's knowledge vault (``vault._git``)",
+}
+
+
+def _status_calls(source: str) -> list[tuple[int, bool, bool]]:
+    """Each ``git status`` in ``source``: its line, whether it asks for the porcelain format, and whether it is
+    started outside ``git_safe``. It is a ``"status"`` argument of a call to a git runner (a name holding ``git``, or a
+    process starter), of an argv starting with git, or at the head of an argument list followed by an option."""
+    calls = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call):
+            func, items = node.func, node.args
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            runner = "git" in name.lower() or name in _STATUS_CALLERS
+            outside = isinstance(func, ast.Attribute) and getattr(func.value, "id", "") == "vault"
+        elif isinstance(node, (ast.List, ast.Tuple)) and node.elts:
+            items, outside = node.elts, _starts_with_git(node)
+            first = items[0]
+            runner = outside or (isinstance(first, ast.Constant) and first.value == "status" and any(
+                isinstance(item, ast.Constant) and str(item.value).startswith("-") for item in items[1:]))
+        else:
+            continue
+        words = [item.value if isinstance(item, ast.Constant) else None for item in items]
+        if not runner or "status" not in words:
+            continue
+        options = words[words.index("status") + 1:]
+        options = options[:options.index("--")] if "--" in options else options
+        porcelain = (any(str(word).startswith("--porcelain") for word in options)
+                     and not {"--long", "--no-porcelain"} & set(options))
+        calls.append((node.lineno, porcelain, outside))
+    return calls
+
+
+@pytest.mark.parametrize("source, porcelain", [
+    ('git("status")', False), ('_git(d, "status", "--short")', False),
+    ('git_safe.run(d, "status", "--porcelain", "--long")', False), ('await git_safe.spawn(d, "status")', False),
+    ('step_workspaces._git(d, "--no-optional-locks", "status", "--", "--porcelain")', False),
+    ('subprocess.run(["git", "-C", d, "status"])', False), ('args = ("status", "-sb")', False),
+    ('git("status", "--porcelain")', True), ('_git(d, "status", "--porcelain=v1", "-z")', True),
+])
+def test_the_status_scan_tells_the_formats_apart(source, porcelain):
+    assert [found for _, found, _ in _status_calls(source)] == [porcelain]
+
+
+def test_every_git_status_is_porcelain_and_goes_through_the_helper():
+    calls = {}
+    for path in sorted((REPO_ROOT / "looper").rglob("*.py")):
+        if found := _status_calls(path.read_text()):
+            calls[path.relative_to(REPO_ROOT).as_posix()] = found
+    assert "looper/agents/step_workspaces.py" in calls  # positive control
+    long = {name: [line for line, porcelain, _ in found if not porcelain] for name, found in calls.items()}
+    assert not {name: lines for name, lines in long.items() if lines}, "git status without --porcelain"
+    outside = {name for name, found in calls.items() if any(entry[2] for entry in found)}
+    assert outside == set(STATUS_OUTSIDE_THE_HELPER)
 
 
 # --- The eval-export committable check runs git through git_safe ---

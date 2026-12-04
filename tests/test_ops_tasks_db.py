@@ -18,7 +18,7 @@ import pytest
 
 from looper.agents.bus import MessageBus
 from looper.agents.message import MessageEnvelope, MessageType, channel_address
-from looper.agents.ops import Turn
+from looper.agents.ops import ErrorCode, OpError, Turn
 from looper.agents.turn_context import SpeakerKind
 from looper.agents.ops.service import ManagerOps, Platform
 from looper.agents.ops.tasks import GROUP_START_QUESTION, START_QUESTION
@@ -46,6 +46,9 @@ class _Chat:
         self.ops = ManagerOps(Platform(bus=self.bus, task_router=router), url="http://127.0.0.1:9", token="tok")
         self.turns: list[Turn] = []
         self.notes: list[str] = []
+        self.speaker = SpeakerKind.OPERATOR  # who the next turns are classified as
+        self.client_id: str | None = None
+        self.principal: Any = None  # the chat scope's principal of the next turns (the operator profile's sessions)
 
     async def say(self, text: str, *calls: tuple[str, dict[str, Any]]) -> list[dict[str, Any]]:
         envelope = MessageEnvelope.create(
@@ -55,7 +58,8 @@ class _Chat:
             correlation_id=f"corr-{len(self.turns)}", metadata={"origin_channel_id": self.channel_id},
         )
         turn = Turn(channel="lark", chat="oc_1", message_id=envelope.message_id, envelope=envelope, sender=self.sender,
-                    group=self.group, channel_id=self.channel_id, speaker=SpeakerKind.OPERATOR)
+                    group=self.group, channel_id=self.channel_id, speaker=self.speaker, client_id=self.client_id,
+                    principal=self.principal)
         self.turns.append(turn)
         self.notes.append(self.ops.begin_turn(turn))
         try:
@@ -616,5 +620,294 @@ def test_a_task_is_named_by_its_title(monkeypatch: pytest.MonkeyPatch, tmp_path:
         task_id = answer["result"]["task_id"]
         assert (await tasks.get_task(task_id, pool=pool))["title"] == stored
         assert f"- 任务：{stored}（{task_id}）" in chat.turns[0].blocks[0]
+
+    run_db(test, monkeypatch)
+
+
+# --- looper_task_create with start: one confirmation covers the creation and the start ---
+
+_CREATE = {"requirement": "build a calculator", "title": "计算器", "project": "calc"}
+_NEW_PROJECT = {"requirement": "build tetris", "title": "俄罗斯方块", "project": "Tetris", "work_dir": "/srv/tetris"}
+_STARTED_HEAD = "任务已创建并启动：\n"
+
+
+def _operator(monkeypatch: pytest.MonkeyPatch, sender: str = "ou_1") -> None:
+    """The Lark bot's configured operator is ``sender``: its direct chat is the operator's own."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("looper.agents.ops.service.operator_sender_id", AsyncMock(return_value=sender))
+
+
+def _starts(chat: _Chat) -> list[str]:
+    return [e.payload["task_id"] for e in chat.sent() if e.message_type is MessageType.TASK_START]
+
+
+def test_create_and_start_in_an_existing_project_is_one_call_without_a_start_question(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(pool: Any) -> None:
+        _operator(monkeypatch)
+        await _project(pool)
+        chat = _Chat(tmp_path)
+        (answer,) = await chat.say("创建并启动", ("looper_task_create", {**_CREATE, "start": True}))
+        assert answer["status"] == "ok", answer
+        result = answer["result"]
+        assert (result["status"], result["started"], "not_started" in result) == ("started", True, False)
+        assert _starts(chat) == [result["task_id"]]
+        (block,) = chat.turns[0].blocks
+        assert block.startswith(f"{_STARTED_HEAD}- 任务：计算器（{result['task_id']}）\n")
+        assert START_QUESTION not in block and "还没有开始" not in block
+        assert chat.turns[0].created_task_blocks == {}
+        assert "do not repeat it" in result["shown_to_user"]
+
+    run_db(test, monkeypatch)
+
+
+def test_create_and_start_with_a_new_project_asks_once_and_the_confirmation_covers_both(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from looper.db import projects, tasks
+
+    async def test(pool: Any) -> None:
+        _operator(monkeypatch)
+        await _project(pool)
+        chat = _Chat(tmp_path)
+        (asked,) = await chat.say("在新项目 Tetris 创建并启动", ("looper_task_create", {**_NEW_PROJECT, "start": True}))
+        assert asked["status"] == "needs_confirmation", asked
+        assert await projects.find_project_by_name("Tetris", pool=pool) is None
+        (question,) = chat.turns[0].blocks
+        assert "项目「Tetris」" in question and "/srv/tetris" in question and "「俄罗斯方块」" in question
+        assert "并在创建后立即启动它吗" in question
+        (done,) = await chat.say("确认", ("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
+        assert done["status"] == "ok", done
+        result = done["result"]
+        assert (result["status"], result["started"], result["project_created"]) == ("started", True, True)
+        assert await projects.find_project_by_name("tetris", pool=pool) is not None
+        assert (await tasks.get_task(result["task_id"], pool=pool))["title"] == "俄罗斯方块"
+        assert _starts(chat) == [result["task_id"]]
+        assert chat.turns[1].blocks[0].startswith(_STARTED_HEAD)
+        assert START_QUESTION not in chat.turns[1].blocks[0]
+
+    run_db(test, monkeypatch)
+
+
+def test_a_call_that_differs_from_the_start_confirmation_creates_and_starts_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from looper.agents.ops import Call
+    from looper.agents.ops.tasks import _create, _new_project
+    from looper.db import projects
+
+    async def test(pool: Any) -> None:
+        _operator(monkeypatch)
+        chat = _Chat(tmp_path)
+        (asked,) = await chat.say("创建并启动", ("looper_task_create", {**_NEW_PROJECT, "start": True}))
+        assert asked["status"] == "needs_confirmation"
+        turn, platform = chat.turns[0], chat.ops._platform
+        call = Call({**_NEW_PROJECT, "start": True}, turn, platform)
+        assert await _new_project(call) is not None and call.confirmation["start_with_project"] is True
+        for changed in ({"requirement": "something else"}, {"title": "别的"}, {"work_dir": "/srv/other"},
+                        {"project": "Other"}, {"profiles": {"worker": "claude-code/sonnet"}}):
+            with pytest.raises(OpError) as refused:
+                await _create(Call({**_NEW_PROJECT, "start": True, **changed}, turn, platform,
+                                   confirmation=dict(call.confirmation)))
+            assert refused.value.code is ErrorCode.INVALID
+        assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
+        assert await pool.fetchval("SELECT count(*) FROM projects") == 0
+        assert _starts(chat) == []
+
+    run_db(test, monkeypatch)
+
+
+def test_a_project_made_by_someone_else_before_the_confirmation_is_not_started_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(pool: Any) -> None:
+        _operator(monkeypatch)
+        chat = _Chat(tmp_path)
+        (asked,) = await chat.say("创建并启动", ("looper_task_create", {**_NEW_PROJECT, "start": True}))
+        assert asked["status"] == "needs_confirmation"
+        await _project(pool, "tetris", "/srv/theirs")
+        (done,) = await chat.say("确认", ("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
+        assert done["status"] == "ok", done
+        result = done["result"]
+        assert (result["status"], result["started"], result["project_created"]) == ("ready", False, False)
+        assert "confirmed" in result["not_started"]
+        assert _starts(chat) == []
+        assert chat.turns[1].blocks[0].endswith(START_QUESTION)
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("who", ["lark direct, not the operator", "lark group, the operator's id", "api client"])
+def test_start_is_ignored_for_anyone_but_the_operators_own_turn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, who: str,
+) -> None:
+    from looper.agents.ops import API_CHANNEL, Call
+    from looper.agents.ops.tasks import _create
+
+    async def test(pool: Any) -> None:
+        if who == "lark group, the operator's id":
+            _operator(monkeypatch)
+        await _project(pool)
+        if who == "api client":
+            envelope = MessageEnvelope.create(source=LARK, target=LARK, message_type=MessageType.USER_MESSAGE,
+                                              payload={"text": "x"})
+            chat = _Chat(tmp_path)
+            turn = Turn(channel=API_CHANNEL, chat="c", message_id=envelope.message_id, envelope=envelope,
+                        client_id="client-1", client_name="ci")
+            result = await _create(Call({**_CREATE, "start": True}, turn, chat.ops._platform))
+            blocks = turn.blocks
+        else:
+            chat = _Chat(tmp_path, group=who.startswith("lark group"))
+            (answer,) = await chat.say("创建并启动", ("looper_task_create", {**_CREATE, "start": True}))
+            assert answer["status"] == "ok", answer
+            result, blocks = answer["result"], chat.turns[0].blocks
+        assert (result["status"], result["started"]) == ("ready", False)
+        assert "operator's own" in result["not_started"]
+        assert _starts(chat) == []
+        assert blocks[0].endswith(GROUP_START_QUESTION if who.startswith("lark group") else START_QUESTION)
+
+    run_db(test, monkeypatch)
+
+
+def test_the_operators_own_api_call_starts_and_a_new_project_never_starts_for_anyone_else(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from looper.agents.ops import API_CHANNEL, Call
+    from looper.agents.ops.tasks import _create
+
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        chat = _Chat(tmp_path)
+        envelope = MessageEnvelope.create(source=LARK, target=LARK, message_type=MessageType.USER_MESSAGE,
+                                          payload={"text": "x"})
+        turn = Turn(channel=API_CHANNEL, chat="c", message_id=envelope.message_id, envelope=envelope)
+        result = await _create(Call({**_CREATE, "start": True}, turn, chat.ops._platform))
+        assert (result["status"], result["started"]) == ("started", True)
+        # A member's turn is refused for a new project as today, start or not: nothing is created.
+        envelope = MessageEnvelope.create(source=LARK, target=LARK, message_type=MessageType.USER_MESSAGE,
+                                          payload={"text": "x"})
+        member = Turn(channel="lark", chat="oc_1", message_id=envelope.message_id, envelope=envelope, sender="ou_2",
+                      channel_id="channel-lark", speaker=SpeakerKind.MEMBER)
+        chat.ops.begin_turn(member)
+        answer = await chat.ops.call("looper_task_create", {**_NEW_PROJECT, "start": True})
+        chat.ops.end_turn(member)
+        assert _error(answer) == "forbidden"
+        assert await pool.fetchval("SELECT count(*) FROM projects WHERE name = 'Tetris'") == 0
+        # A direct chat whose sender is not the configured operator: the new project's confirmation does not name the
+        # start (as before), and confirming creates the task ready.
+        (asked,) = await chat.say("创建并启动", ("looper_task_create", {**_NEW_PROJECT, "start": True}))
+        assert asked["status"] == "needs_confirmation" and "立即启动" not in chat.turns[-1].blocks[0]
+        (done,) = await chat.say("确认", ("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
+        assert (done["result"]["status"], done["result"]["started"]) == ("ready", False)
+
+    run_db(test, monkeypatch)
+
+
+def test_the_operators_own_group_session_never_starts_a_task_as_it_is_created(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from looper.agents.chat_scopes import Principal, PrincipalKind, ScopeAudience
+    from looper.db import tasks
+
+    async def test(pool: Any) -> None:
+        await _project(pool)
+        chat = _Chat(tmp_path, group=True)
+        chat.principal = Principal(ScopeAudience.OPERATOR, PrincipalKind.PERSON, "scope-1", 1)
+        (answer,) = await chat.say("创建并启动", ("looper_task_create", {**_CREATE, "start": True}))
+        assert answer["status"] == "ok", answer
+        result = answer["result"]
+        assert (result["status"], result["started"]) == ("ready", False)
+        assert "operator's own direct turn" in result["not_started"]
+        assert _starts(chat) == []
+        assert chat.turns[0].blocks == [GROUP_START_QUESTION]
+        assert (await tasks.get_task(result["task_id"], pool=pool))["status"] == "init"
+
+    run_db(test, monkeypatch)
+
+
+def _leads_session(chat: _Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(chat.ops, "_session_found_leads", AsyncMock(return_value=True))
+
+
+def test_the_leads_mark_is_written_before_the_task_starts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from looper.db import tasks
+
+    async def test(pool: Any) -> None:
+        _operator(monkeypatch)
+        await _project(pool)
+        chat = _Chat(tmp_path)
+        _leads_session(chat, monkeypatch)
+        real, started_when_marked = tasks.mark_untrusted, []
+
+        async def mark(task_id: str, source: str, **kwargs: Any) -> None:
+            started_when_marked.append(chat.bus.get_queue("task-router").qsize())
+            await real(task_id, source, **kwargs)
+
+        monkeypatch.setattr(tasks, "mark_untrusted", mark)
+        (answer,) = await chat.say("创建并启动", ("looper_task_create", {**_CREATE, "start": True}))
+        assert answer["status"] == "ok", answer
+        task_id = answer["result"]["task_id"]
+        assert answer["result"]["started"] is True and _starts(chat) == [task_id]
+        assert started_when_marked[0] == 0  # the first mark came before any start was sent
+        assert await tasks.untrusted_inputs(task_id, pool=pool) == ("leads",)
+
+    run_db(test, monkeypatch)
+
+
+def test_a_leads_mark_that_cannot_be_written_leaves_the_created_task_ready(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from looper.db import tasks
+
+    async def test(pool: Any) -> None:
+        _operator(monkeypatch)
+        await _project(pool)
+        chat = _Chat(tmp_path)
+        _leads_session(chat, monkeypatch)
+
+        async def broken(task_id: str, source: str, **kwargs: Any) -> None:
+            raise RuntimeError("database is down")
+
+        monkeypatch.setattr(tasks, "mark_untrusted", broken)
+        (answer,) = await chat.say("创建并启动", ("looper_task_create", {**_CREATE, "start": True}))
+        assert _error(answer) == "unavailable"  # as on main, where the same mark fails the call
+        assert _starts(chat) == []
+        (row,) = await pool.fetch("SELECT status FROM tasks")
+        assert row["status"] == "init"
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("start", ["absent", "false"])
+def test_without_start_the_create_flow_and_texts_are_as_before(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, start: str,
+) -> None:
+    async def test(pool: Any) -> None:
+        _operator(monkeypatch)
+        await _project(pool)
+        extra = {} if start == "absent" else {"start": False}
+        chat = _Chat(tmp_path)
+        (answer,) = await chat.say("创建", ("looper_task_create", {**_CREATE, **extra}))
+        result = answer["result"]
+        assert set(result) == {"task_id", "name", "status", "project", "project_created", "work_dir",
+                               "workspace_mode", "shown_to_user"}
+        assert result["status"] == "ready" and _starts(chat) == []
+        assert result["shown_to_user"] == ("Looper adds the task's configuration and the question whether to start "
+                                           "it now after your reply; do not repeat them.")
+        (block,) = chat.turns[0].blocks
+        assert block.startswith("任务已创建，还没有开始（Ready — not started）：\n") and block.endswith(START_QUESTION)
+        assert chat.turns[0].created_task_blocks == {result["task_id"]: block}
+        (asked,) = await chat.say("新项目", ("looper_task_create", {**_NEW_PROJECT, **extra}))
+        assert asked["status"] == "needs_confirmation"
+        assert chat.turns[1].blocks == [
+            "需要你确认：\n项目「Tetris」还不存在。要新建这个项目（默认目录 /srv/tetris），并在里面创建任务「俄罗斯方块」吗？\n"
+            "也可以改用已有项目：calc（/w）。\n回复「确认」就执行；回复别的就不执行。"]
+        (done,) = await chat.say("确认", ("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
+        assert done["result"]["status"] == "ready" and "started" not in done["result"] and _starts(chat) == []
+        assert chat.turns[2].blocks[0].endswith(START_QUESTION)
 
     run_db(test, monkeypatch)

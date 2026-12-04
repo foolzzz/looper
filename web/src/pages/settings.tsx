@@ -11,10 +11,12 @@ import { MorningBriefSettingsSection } from "@/components/morning-brief-settings
 import { ChannelsSection } from "@/components/channel-settings";
 import { ConfigTransferCard } from "@/components/config-transfer";
 import { ManagersSection } from "@/components/managers-settings";
+import { ModelUsesSection } from "@/components/model-uses";
 import { ProvidersSection } from "@/components/provider-settings";
 import { RolesSection } from "@/components/role-settings";
 import { RuntimesSection } from "@/components/runtime-cards";
 import { AcpReviewerSettingsSection } from "@/components/acp-reviewer-settings";
+import { DshPluginsSection } from "@/components/dsh-plugins";
 import { SchedulerSection } from "@/components/scheduler-settings";
 import { MemorySettingsSection } from "@/components/memory-settings";
 import { VaultSettingsSection } from "@/components/vault-settings";
@@ -37,6 +39,7 @@ const DESCRIPTIONS: Record<Exclude<SettingsPageId, "roles">, React.ReactNode> = 
     "The agent runtimes this version can run, as found on the server's PATH. A runtime's capabilities decide the " +
     "roles it can run. Runtimes are built in; a different binary comes from the server's PATH.",
   [AGENT_PROFILE.slug]: AGENT_PROFILE.help,
+  models: "一处查看系统中每一处调用模型的位置、当前生效的 Agent Profile、来源层、兼容约束与其他层覆盖（只读）。",
   workflows: "Reusable task roles, review conditions and execution settings, snapshotted when a task is created.",
   managers:
     "Managers you talk to, each with its own duty, session and spend. Task templates set what a Manager's tasks run with.",
@@ -55,8 +58,8 @@ const DESCRIPTIONS: Record<Exclude<SettingsPageId, "roles">, React.ReactNode> = 
   scheduler:
     "System-wide limits of schedules: how close two fires may be, and the run timeout of schedules that follow the default.",
   vault:
-    "A local folder of Markdown notes, such as an Obsidian vault. The agents of projects that turn it on read every " +
-    "note and write only in its writable folders; each write is a git commit in the vault.",
+    "A local folder of Markdown notes, such as an Obsidian vault, or an obs-srv server holding one. The agents of projects that turn it on read every " +
+    "note and write only in its writable folders; each write is a git commit in the vault (obs-srv makes its own).",
   recording: "Capture model requests and responses for analysis. Recording is on by default.",
   gateway: "Let Anthropic clients on this machine use your OpenAI Chat Completions models through local aliases.",
   transfer:
@@ -78,8 +81,9 @@ export function SettingsPage({ sub }: { sub: string }) {
         {page !== "roles" && <p className="mt-1 max-w-3xl text-sm text-muted-foreground">{DESCRIPTIONS[page]}</p>}
       </div>
       {page === "providers" && <><EngineSettingsSection /><ProvidersSection adding={inner === "new"} /></>}
-      {page === "runtimes" && <><AcpReviewerSettingsSection /><RuntimesSection /></>}
+      {page === "runtimes" && <><AcpReviewerSettingsSection /><RuntimesSection /><DshPluginsSection /></>}
       {page === AGENT_PROFILE.slug && <AgentProfilesSection />}
+      {page === "models" && <ModelUsesSection />}
       {page === "roles" && <RolesSection sub={inner} />}
       {page === "workflows" && <WorkflowsSection />}
       {page === "managers" && <ManagersSection />}

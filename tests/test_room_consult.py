@@ -62,11 +62,14 @@ def test_the_consult_contract_replaces_the_runs_and_its_answers_are_read_by_ques
 
 
 def test_a_throwaway_checkout_shows_what_the_consult_changed_and_goes(tmp_path: Path) -> None:
+    from looper.agents import git_jail
     from looper.agents.consult import _changed, _cleanup, _snapshot
 
     repo = tmp_path / "repo"
     _repo(repo)
-    snapshot = _snapshot(repo / "app", tmp_path / "consults" / "consult-1")
+    git_jail.add_workspace_root(tmp_path)  # as the consult service does with its runtime root
+    consults = tmp_path / ".local" / "consults"
+    snapshot = _snapshot(repo / "app", consults / "consult-1")
     assert snapshot is not None
     _, target, inside = snapshot
     assert inside == target / "app" and (inside / "a.py").read_text() == "x = 1\n"
@@ -77,7 +80,7 @@ def test_a_throwaway_checkout_shows_what_the_consult_changed_and_goes(tmp_path: 
     assert not target.exists()
     assert "consult-1" not in subprocess.run(["git", "worktree", "list"], cwd=repo, capture_output=True,
                                              text=True).stdout
-    assert _snapshot(tmp_path / "plain", tmp_path / "consults" / "consult-2") is None
+    assert _snapshot(tmp_path / "plain", consults / "consult-2") is None
 
 
 def test_the_questions_share_one_prompt_allowance(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -469,7 +472,8 @@ def _repo(repo: Path) -> None:
 
 
 def test_dsh_room_sessions_are_managed_and_cleanup_keeps_active_tasks(tmp_path: Path) -> None:
-    from looper.agents.room import remove_run_sessions, run_session_dir, sweep_run_sessions
+    from looper.agents.room import (
+        remove_run_sessions, run_session_dir, stage_expired_run_sessions, sweep_run_sessions)
 
     directories = {}
     for task in ("active", "recent", "expired"):
@@ -480,8 +484,10 @@ def test_dsh_room_sessions_are_managed_and_cleanup_keeps_active_tasks(tmp_path: 
         directories[task] = directory
     owners = tmp_path / ".local/dsh/owners/resident"
     owners.mkdir(parents=True)
-    removed = sweep_run_sessions(tmp_path, keep=["active", "recent"])
-    assert removed == [directories["expired"].parent]
+    stage_expired_run_sessions(tmp_path, ["active", "recent"])
+    removed = sweep_run_sessions(tmp_path)
+    assert [path.name for path in removed] == ["expired"]
+    assert not directories["expired"].exists()
     assert directories["active"].is_dir() and directories["recent"].is_dir() and owners.is_dir()
     remove_run_sessions(tmp_path, "recent")
     assert not directories["recent"].exists()
@@ -489,7 +495,7 @@ def test_dsh_room_sessions_are_managed_and_cleanup_keeps_active_tasks(tmp_path: 
 
 
 def test_dsh_room_cleanup_does_not_follow_a_linked_managed_parent(tmp_path: Path) -> None:
-    from looper.agents.room import remove_run_sessions, sweep_run_sessions
+    from looper.agents.room import remove_run_sessions, stage_expired_run_sessions, sweep_run_sessions
 
     outside = tmp_path / "outside"
     (outside / "expired").mkdir(parents=True)
@@ -497,7 +503,8 @@ def test_dsh_room_cleanup_does_not_follow_a_linked_managed_parent(tmp_path: Path
     parent = tmp_path / ".local/dsh"
     parent.mkdir(parents=True)
     (parent / "run-sessions").symlink_to(outside, target_is_directory=True)
-    assert sweep_run_sessions(tmp_path, keep=[]) == []
+    assert stage_expired_run_sessions(tmp_path, []) == []
+    assert sweep_run_sessions(tmp_path) == []
     remove_run_sessions(tmp_path, "expired")
     assert (outside / "expired/history").read_bytes() == b"untouched"
 

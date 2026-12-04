@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 import pytest
 
+from looper import loopercli
 from looper.agents import task_manager_sandbox as sandbox
 from looper.agents.task_manager_sandbox import BUILTIN_TOOLS, Check
 
@@ -130,6 +132,31 @@ def test_platform_problem(monkeypatch):
     assert "macOS" in sandbox.platform_problem()
 
 
+@pytest.mark.parametrize("source", ["session", "service"])
+@pytest.mark.parametrize("variables, denied", [
+    ({}, ["home/.config/looper"]),
+    ({"XDG_CONFIG_HOME": "xdg"}, ["xdg/looper", "home/.config/looper"]),
+    ({"LOOPER_CLIENT_FILE": "elsewhere/credential.json"}, ["elsewhere/credential.json", "home/.config/looper"]),
+], ids=["home", "xdg", "client-file"])
+def test_the_cli_client_credential_file_is_denied_where_loopercli_looks(tmp_path, monkeypatch, source, variables,
+                                                                       denied):
+    env = {"HOME": str(tmp_path / "home")}
+    named = {name: str(tmp_path / value) for name, value in variables.items()}
+    for name in ("XDG_CONFIG_HOME", "LOOPER_CLIENT_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    # The service's own environment is another home unless it is the source under test.
+    monkeypatch.setenv("HOME", str(tmp_path / ("home" if source == "service" else "service-home")))
+    if source == "service":
+        for name, value in named.items():
+            monkeypatch.setenv(name, value)
+    else:
+        env |= named
+    found = sandbox.read_deny_paths(env, tmp_path / "runtime")
+    assert {os.path.realpath(tmp_path / path) for path in denied} <= set(found)
+    read = loopercli.client_file(environment={"HOME": str(tmp_path / "home"), **named})
+    assert any(Path(os.path.realpath(read)).is_relative_to(path) for path in found)
+
+
 def test_an_ops_file_outside_the_runtime_root_is_denied_too(tmp_path):
     ops = tmp_path / "elsewhere" / "ops.json"
     found = sandbox.read_deny_paths({"HOME": str(tmp_path / "home")}, tmp_path / "runtime", ops)
@@ -221,3 +248,23 @@ def test_credential_warning_names_the_variables_and_never_the_values():
     assert "ANTHROPIC_API_KEY" in warning and "ANTHROPIC_AUTH_TOKEN" in warning and "sandboxed Bash" in warning
     assert secret not in warning and "tok-secret" not in warning
     assert sandbox.credential_warning({"PATH": "/bin", "ANTHROPIC_MODEL": "m", "ANTHROPIC_API_KEY": ""}) is None
+
+
+def test_agy_state_and_its_keychain_are_denied_and_near_misses_are_not(tmp_path):
+    # agy keeps its sessions, MCP configuration (with bearer keys) and hooks in ~/.gemini, a credential marker under
+    # Application Support, and its login in the login keychain item: a Manager's shell must read none of them.
+    home, runtime = tmp_path / "home", tmp_path / "runtime"
+    real = os.path.realpath
+    found = sandbox.read_deny_classes({"HOME": str(home)}, runtime)
+    for denied in (home / ".gemini", home / "Library" / "Application Support" / "antigravity",
+                   home / "Library" / "Keychains"):
+        assert real(denied) in found, denied
+    assert found[real(home / ".gemini")] is sandbox.DenyClass.AGENT_STATE
+    assert found[real(home / "Library" / "Application Support" / "antigravity")] is sandbox.DenyClass.CREDENTIAL
+    # The deny list reaches the CLI's settings as denyRead; a sibling of each entry stays readable.
+    content = sandbox.settings_content(tmp_path, write_deny=(), read_deny=tuple(found))
+    deny_read = content["sandbox"]["filesystem"]["denyRead"]
+    assert real(home / ".gemini") in deny_read
+    for near in (home / ".gemini-notes", home / "Library" / "Application Support" / "antigravity-notes",
+                 home / "Library" / "Application Support", home / ".gemin"):
+        assert real(near) not in deny_read, near
