@@ -85,9 +85,9 @@ def test_interrupted_tasks_resume_after_the_wait_and_each_is_told_what_was_delay
 
     async def run():
         order = []
-        steps = {"t1": [{"key": "build", "index": 0, "status": "dispatched"},
-                        {"key": "doc", "index": 1, "status": "pending"}],
-                 "t2": [{"key": "", "index": 3, "status": "dispatched"}]}
+        steps = {"t1": [{"step_key": "build", "step_index": 0, "status": "dispatched"},
+                        {"step_key": "doc", "step_index": 1, "status": "pending"}],
+                 "t2": [{"step_key": "", "step_index": 3, "status": "dispatched"}]}
         monkeypatch.setattr(plans, "load", AsyncMock(side_effect=lambda task_id: {"steps": steps[task_id]}))
         notes = []
 
