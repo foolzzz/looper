@@ -233,7 +233,7 @@ describe("chat Manager picker", () => {
     await mount();
     await pick("Code review");
     await click(byText(/New session/i));
-    expect(api.fetchManagerSession).toHaveBeenCalledWith("manager-review", expect.anything());
+    expect(api.fetchManagerSession).toHaveBeenCalledWith("manager-review", expect.anything(), undefined);
   });
 
   it("keeps each Manager's unsent draft separate", async () => {
