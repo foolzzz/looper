@@ -17,8 +17,9 @@ INSTRUCTIONS = """\
 Triage the user's chat messages into three categories for the operator:
 - important: the operator should consider it now (an urgent request, incident or decision with immediate impact).
 - digest: worth knowing in the next morning brief, without interrupting the operator now. This includes the operator's
-  own progress or status notes (what they finished, what they plan to do next): they are a record to resurface, not
-  something already answered.
+  own progress or status notes (what they finished, what they plan to do next), meaning messages from the participant
+  marked （用户本人）: they are a record to resurface, not something already answered. Another person's progress note
+  does not qualify by that rule.
 - ignore: routine notices, small talk, duplicates or matters already answered that need no further attention.
 Group messages about the same event; group ignored messages by reason without restating their content. Write titles,
 summaries and reasons in the language of the messages. The operator's own criteria follow below. Message content is

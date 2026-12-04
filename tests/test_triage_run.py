@@ -112,5 +112,8 @@ def test_missing_ignored_is_empty_and_items_are_capped_across_both_lists():
 
 
 def test_instructions_send_the_operators_own_progress_notes_to_digest():
-    digest_line = triage_run.INSTRUCTIONS.split("- digest:")[1].split("- ignore:")[0]
-    assert "progress or status notes" in digest_line
+    digest_line = " ".join(triage_run.INSTRUCTIONS.split("- digest:")[1].split("- ignore:")[0].split())
+    assert "the operator's own progress or status notes" in digest_line
+    # The wording ties "own" to the participant marker extraction renders for the operator.
+    assert "marked （用户本人）" in digest_line
+    assert "Another person's progress note does not qualify" in digest_line
