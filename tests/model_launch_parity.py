@@ -40,6 +40,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict
+from functools import partial
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -720,12 +721,13 @@ async def capture(
     ``first_input`` is the exact first nonempty stdin write (or communicate
     payload), including the runtime's envelope. No IDs or hashes are scrubbed.
     """
+    from looper.agents import proc_tree
+
     root = root.absolute()
     records: list[dict[str, Any]] = []
     processes: list[Any] = []
-    original = asyncio.create_subprocess_exec
 
-    async def spawn(*args: Any, **kwargs: Any) -> Any:
+    async def spawn(original: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
         argv = [os.fsdecode(arg) for arg in args]
         at = 1 if argv and argv[0] == "env" else 0
         while at and at < len(argv) and "=" in argv[at]:
@@ -751,7 +753,10 @@ async def capture(
         return _Process(process, record)
 
     try:
-        with patch.object(asyncio, "create_subprocess_exec", spawn):
+        # Agent processes start through proc_tree's one entry (forked off the loop thread); other launches still
+        # call asyncio. Both are observed: the same launches as when every start went through asyncio.
+        with (patch.object(asyncio, "create_subprocess_exec", partial(spawn, asyncio.create_subprocess_exec)),
+              patch.object(proc_tree, "_start_process", partial(spawn, proc_tree._start_process))):
             await asyncio.wait_for(exercise(), timeout=timeout)
     finally:
         for process in processes:

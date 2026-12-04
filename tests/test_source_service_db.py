@@ -4,6 +4,7 @@ import asyncio
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -104,6 +105,37 @@ def test_a_pass_cancelled_during_the_directory_listing_records_an_interrupted_ru
         task = asyncio.create_task(run_bridge_pass(source, db=pool, now=sup.NOW))
         try:
             assert await asyncio.to_thread(listing.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release.set()
+        assert [r[0] for r in await pool.fetch("SELECT status FROM source_runs")] == ["interrupted"]
+
+    run_db(check, monkeypatch, setup=lambda pool: sources(pool, tmp_path), timeout=30)
+
+
+def test_a_pass_cancelled_during_the_name_file_read_records_an_interrupted_run(monkeypatch, tmp_path):
+    from looper.agents.source_service import run_bridge_pass
+
+    reading, release = threading.Event(), threading.Event()
+    original = Path.read_text
+
+    def slow_read(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self.name == "chats.json":
+            reading.set()
+            release.wait(5)
+        return original(self, *args, **kwargs)
+
+    async def check(pool):
+        monkeypatch.setattr("looper.agents.source_service._name_cache", {})
+        sup.write_names(tmp_path, chats={"oc_a_synthetic": {"name": "A"}})
+        sup.append(tmp_path, "oc_a", sup.message("m1"))
+        source = await store.get_source("bridged", db=pool)
+        monkeypatch.setattr(Path, "read_text", slow_read)
+        task = asyncio.create_task(run_bridge_pass(source, db=pool, now=sup.NOW))
+        try:
+            assert await asyncio.to_thread(reading.wait, 5)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task

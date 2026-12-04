@@ -1460,8 +1460,9 @@ async def project_settings_view(project_id: str) -> dict[str, Any]:
 async def _check_profile(values: Mapping[str, Any], roles: Iterable[AgentType]) -> None:
     """Refuse a layer's profile that is not registered, or that cannot run one of the layer's ``roles``.
 
-    A task Manager profile that is not Claude Code is refused here, before it is stored: launch would refuse it
-    later, and ``check_roles`` only sees capabilities, which a non-Claude runtime can still have.
+    A task Manager profile whose runtime Looper cannot start it on, or that has no shell sandbox while
+    ``task_manager_direct_sandbox`` is required, is refused here, before it is stored: launch would refuse it
+    later, and ``check_roles`` only sees capabilities, which another runtime can still have.
     """
     from .profile_registry import AgentProfile, RegistryError, check_selection
 
@@ -1478,10 +1479,20 @@ async def _check_profile(values: Mapping[str, Any], roles: Iterable[AgentType]) 
                 chosen = AgentProfile.from_row(row)
             except (KeyError, TypeError, ValueError):
                 chosen = None
-            if chosen is not None and chosen.runtime.type != "claude-code":
-                raise SettingsError(
-                    f"Agent Profile {chosen.name!r} cannot run the task Manager: it runs only on Claude Code",
-                    details={"reason": "not_claude_code"})
+            if chosen is not None:
+                from . import task_manager_runtime
+
+                found = task_manager_runtime.problem(chosen.runtime.type)
+                if found is task_manager_runtime.Problem.UNSUPPORTED:
+                    raise SettingsError(
+                        f"Agent Profile {chosen.name!r} cannot run the task Manager: it runs only on Claude Code",
+                        details={"reason": "not_claude_code"})
+                if found is task_manager_runtime.Problem.SANDBOX_REQUIRED:
+                    raise SettingsError(
+                        f"Agent Profile {chosen.name!r} cannot run the task Manager: its runtime has no shell "
+                        f"sandbox and {task_manager_runtime.SETTING} is required",
+                        details={"reason": task_manager_runtime.SANDBOX_REQUIRED_REASON,
+                                 "setting": task_manager_runtime.SETTING})
     try:
         await check_selection(profile_id, [role.value for role in role_list])
     except RegistryError as exc:
@@ -1559,6 +1570,12 @@ async def update_role(role: str, data: Any, *,
 
         if warning := await manager_restricted_session_warning():
             view["warnings"] = [warning]
+    if agent is AgentType.TASK_MANAGER and values.get("profile_id"):
+        # Not a refusal: with the sandbox not required, say what the chosen runtime lacks.
+        from . import task_manager_runtime
+
+        if found := await task_manager_runtime.save_notice(values["profile_id"]):
+            view["warnings"] = [found]
     return {**view, **await _provider_notices(before)}
 
 
