@@ -804,7 +804,9 @@ async def _run_agent_system_watched(
 ) -> None:
     # --- Database (required) ---
     from ..db import init_pool, ensure_schema, close_pool
+    from .runtimes.runner import turn as runner_turn
 
+    runner_turn.reset_service_shutdown()
     from . import chat_settings, links, operator_notes, persona, projects, scheduler_settings, waits
     from . import git_confinement, git_jail, manager_work_dir
     from .runtimes import instructions
@@ -1353,6 +1355,7 @@ async def _run_agent_system_watched(
             nonlocal mode
             mode = shutdown_mode(keeper_on=lease is not None, drain=drain, sig=sig)
             logger.info("shutdown mode=%s", mode)
+            runner_turn.begin_service_shutdown()
             registry.prepare_stop_all()
 
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -1385,6 +1388,8 @@ async def _run_agent_system_watched(
 
         async def shut_down() -> None:
             from .room import stop_run_session_sweep
+            # Before any agent closes its runner turn: those waits add to the downtime of this stop.
+            runner_turn.begin_service_shutdown()
             stop_run_session_sweep()
             await task_managers.shutdown()
             await stop_advisory_checks(advisory_checks)
