@@ -411,12 +411,14 @@ def test_an_intent_from_an_excluded_chat_is_never_researched(monkeypatch, tmp_pa
         e = await env(pool, tmp_path)
         seq = await add(pool, "Text from an excluded chat", sent_at=NOW, chat_id="oc_excluded")
         intent_id = await leads.intent(pool, [seq], project_id=e.project["id"])
-        for column in ("inclusion", "extraction"):
-            await pool.execute("UPDATE source_chats SET inclusion='included', extraction='included'")
-            await pool.execute(f"UPDATE source_chats SET {column}='excluded' WHERE chat_id='oc_excluded'")
+        for exclude in ("inclusion='excluded', exclusion_reason='operator', excluded_at=now()",
+                        "extraction='excluded', extraction_excluded_at=now()"):
+            await pool.execute("UPDATE source_chats SET inclusion='included', exclusion_reason=NULL, excluded_at=NULL, "
+                               "extraction='included', extraction_excluded_at=NULL WHERE chat_id='oc_excluded'")
+            await pool.execute(f"UPDATE source_chats SET {exclude} WHERE chat_id='oc_excluded'")
             for dry_run in (False, True):
                 result = await e.research(intent_id=intent_id, dry_run=dry_run)
-                assert (result["outcome"], result["reason"]) == ("refused", "intent_state"), (column, result)
+                assert (result["outcome"], result["reason"]) == ("refused", "intent_state"), (exclude, result)
                 assert result["requirement"] is None and "excluded chat" not in json.dumps(result)
         assert await e.counts() == (1, 0, 0)
     run_db(check, monkeypatch, timeout=60)
