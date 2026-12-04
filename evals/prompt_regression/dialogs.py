@@ -4635,6 +4635,10 @@ def run_dialog(api: Api, dialog: Dialog, *, database_url: str, project_id: str, 
                     prefix = text + "\n" + "\n".join(
                         f"[file {i}: {name}]" for i, (name, _) in enumerate(say.attachments, 1))
                     data.setdefault("manager_prefix", {})[prefix + "\n\n"] = scripted
+                elif say.attachments:
+                    # A dashboard message with attachments reaches the Manager with the saved-attachment section after
+                    # the text, so the exact-text key does not match: the script is found by the text it contains.
+                    data.setdefault("manager_contains", {})[text] = scripted
                 if dialog.id == "tools_only_no_text":
                     data["manager"][FOLLOWUP_MESSAGE] = [["__reply__", {"text": "已查到项目：eval-calc。"}]]
                 scenarios.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")

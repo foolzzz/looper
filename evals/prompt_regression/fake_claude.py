@@ -59,6 +59,7 @@ agent system started it in:
   calls, ``<task id>`` is the last task id an answer gave and
   ``<confirmation>`` the confirmation id the note before the message names;
   a call of ``__reply__`` (``{"text": "..."}``) supplies the final reply without a tool call;
+  ``__builtin__`` (``{"name", "input"}``) streams a call of a built-in tool such as Bash without running anything;
   ``__expect_result__`` (``{"tool", "nth", "contains", "excluded"}``) checks the model-visible result of that tool's nth call
   and replaces the reply with ``EVAL_RESULT_FAILURE: ...`` on a mismatch; ``__crash__`` ends the process mid-turn; a
   ``manager_contains`` entry scripts a background turn by a phrase its message holds;
@@ -738,6 +739,13 @@ def _manager(scenarios_path: str, args: list[str], stdin: _Stdin, system_prompt:
                 continue
             if name == "__crash__":  # the CLI process dies mid-turn
                 sys.exit(3)
+            if name == "__builtin__":
+                # A built-in tool call (Bash, WebFetch, ...) as the stream shows it. Nothing is executed; the stored
+                # stream event is what an eval judge reads.
+                _emit({"type": "assistant", "session_id": "fake-manager", "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": f"toolu_{len(answers)}_builtin", "name": arguments["name"],
+                     "input": arguments.get("input") or {}}]}})
+                continue
             if name == "__expect_result__":
                 # The model-visible result of the nth call of a tool: text it must and must not hold.
                 seen = [answer for tool, answer in answers if tool == arguments["tool"]]
