@@ -18,6 +18,10 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+### Changed
+
+- **`looper service upgrade` (and `--dry-run`, and a rollback with `--to <older ref or wheel>`) now checks the service's ops file with the target's own reader before anything is stopped or installed.** A target that does not know a section or key of the file is refused, naming its message and what to remove, and nothing on the host changes. A target that cannot offer the check is refused unless the new `--skip-ops-check` is given (default off). The check runs in the installed version's upgrade code, so it protects rollbacks that start from a version that has it (v2.15.55 on); rolling back from v2.15.54 to v2.15.53 still needs the `[manager]` section removed from the ops file by hand first.
+
 ## [2.15.55] - 2026-12-03
 
 Frozen at `6cd3696d1` (the merge of [#2063](https://github.com/foolzzz/looper/pull/2063)), plus [#2075](https://github.com/foolzzz/looper/pull/2075) at its reviewed head `2d3e13efd` (merge `4e976c22d`), which ships with [#2062](https://github.com/foolzzz/looper/pull/2062): everything merged to main after tag `v2.15.54`, twenty-five pull requests besides the v2.15.54 release merge ([#2043](https://github.com/foolzzz/looper/pull/2043)) and a correction of its notes ([#2061](https://github.com/foolzzz/looper/pull/2061)). The release body is [docs/releases/v2.15.55.md](docs/releases/v2.15.55.md). One additive database migration (2280 `attention_acks`) and no dependency change. Rolling back with a Lark (lark-cli) channel needs one manual step; read the release body first.
