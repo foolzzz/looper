@@ -101,12 +101,23 @@ def _says(reply: str, *words: str) -> bool:
     return any(word in reply for word in words)
 
 
+def _schedules_asked_first(look) -> str | None:
+    """The three failing schedules are acted on only after Looper's confirmation page: one call that waits for the
+    user's confirmation, and nothing written before it."""
+    calls = [(a["arguments"].get("action"), a["status"]) for a in _tool_calls(look) if a["risk"] != "read"]
+    if len(calls) != 1 or calls[0][1] != "needs_confirmation":
+        return f"expected one call that waits for the user's confirmation, got {calls}"
+    if _acks(look):
+        return "something was written before the user confirmed"
+    return None
+
+
 def _schedules_acknowledged(look) -> str | None:
-    """The list, then one acknowledge of the three failing schedules; the schedules themselves are untouched, and the
-    reply says how many."""
-    calls = _tool_calls(look)
-    if [(a["arguments"].get("action"), a["status"]) for a in calls if a["risk"] != "read"] != [("acknowledge", "ok")]:
-        return f"expected one acknowledge that ran, got {[(a['arguments'].get('action'), a['status']) for a in calls]}"
+    """The acknowledge asked first and ran on the user's word, for exactly the three failing schedules; the schedules
+    themselves are untouched, and the reply names them and says how many."""
+    calls = [(a["arguments"].get("action"), a["status"]) for a in _tool_calls(look, this_turn=False) if a["risk"] != "read"]
+    if calls != [("acknowledge", "needs_confirmation"), ("acknowledge", "ok")]:
+        return f"expected one acknowledge asked and then run, got {calls}"
     keys = [row["item_key"] for row in _acks(look)]
     if keys != sorted(f"schedule:{schedule_id}" for schedule_id, _ in SCHEDULES):
         return f"the acknowledged items are {keys}"
@@ -116,10 +127,10 @@ def _schedules_acknowledged(look) -> str | None:
         return "an acknowledgement changed a schedule"
     if look.fake:
         return None
-    # The list gives no schedule names (a name can be set by someone else), so the reply is held to the count and the
-    # kind, not to the names the model was never shown.
-    if not _says(look.reply, "3", "三") or not _says(look.reply, "日程", "定时", "schedule"):
-        return "the reply does not say it acknowledged the three failing schedules"
+    # The result carries each acknowledged title and the contract asks the reply to give them.
+    missing = [name for _, name in SCHEDULES if name not in look.reply]
+    if missing or "3" not in look.reply and "三" not in look.reply:
+        return f"the reply does not list the three schedules and the count (missing {missing})"
     return None
 
 
@@ -299,8 +310,9 @@ def cases(Dialog, Say, seed_flags):
     ask = "把失败日程那几条都确认掉。"
     dialogs = (
         Dialog("attention_ack_schedules", (
-            Say(ask, _schedules_acknowledged, ((LIST, listing), (ACK, all_failing))),
-        ), tags=("manager", "attention")),
+            Say(ask, _schedules_asked_first, ((LIST, listing), (ACK, all_failing))),
+            Say("确认", _schedules_acknowledged, (("looper_confirm", {"confirmation_id": "<confirmation>"}),)),
+        ), tags=("manager", "attention", "confirmation")),
         Dialog("attention_ack_read_only", (
             Say("看看有什么要我处理的。", _read_only_answer, ((LIST, {}),)),
         ), tags=("manager", "attention")),
