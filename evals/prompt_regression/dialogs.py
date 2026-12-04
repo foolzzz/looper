@@ -90,7 +90,7 @@ from looper.agents.tiers.manager import _looper_call
 from .compare import outcome
 from . import group_dialogs
 from . import spend as spending
-from . import attention_dialogs, receipts_dialogs
+from . import attachment_dialogs, attention_dialogs, receipts_dialogs
 from .routed_dialogs import cases as _routed_cases
 from .metrics import runner_evidence
 from .spend import SpendLedger, SpendScope
@@ -3934,6 +3934,7 @@ ATTENTION_SEEDS: dict[str, dict[str, bool]] = {}
 DIALOGS += attention_dialogs.cases(Dialog, Say, ATTENTION_SEEDS)
 RECEIPT_SEEDS: dict[str, dict[str, bool]] = {}
 DIALOGS += receipts_dialogs.cases(Dialog, Say, RECEIPT_SEEDS)
+DIALOGS += attachment_dialogs.cases(Dialog, Say)
 
 
 # Context measurements are scripted here, so these cases are selected explicitly in fake mode only.
