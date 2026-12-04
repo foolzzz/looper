@@ -23,14 +23,15 @@ def test_the_keeper_loads_only_allowed_looper_modules() -> None:
             "looper.agents.keeper.process", "looper.agents.keeper.server",
             "looper.agents.keeper.protocol", "looper.agents.keeper.client"} <= modules
     allowed = {"looper", "looper.agents", "looper.agents.keeper",
-               "looper.agents.proc_tree", "looper.child_env"}
+               "looper.agents.proc_tree", "looper.agents.thread_spawn", "looper.child_env"}
     assert {name for name in modules if not name.startswith("looper.agents.keeper.")} <= allowed
 
 
 def test_keeper_modules_import_only_at_module_level() -> None:
     sources = sorted(KEEPER.glob("*.py"))
     assert sources
-    sources += [ROOT / "looper" / "agents" / "proc_tree.py", ROOT / "looper" / "child_env.py"]
+    sources += [ROOT / "looper" / "agents" / "proc_tree.py",
+                ROOT / "looper" / "agents" / "thread_spawn.py", ROOT / "looper" / "child_env.py"]
     for source in sources:
         tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
         for node in ast.walk(tree):

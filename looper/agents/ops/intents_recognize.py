@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from ...db import connection
-from .. import leads_model
+from .. import message_parts
 from ..message import BOT_CHANNEL_TYPES, builtin_channel_id
 from ..subscriptions import strip_mentions
 from . import Audience, Call, ErrorCode, OpError, RestrictedTool, Risk
@@ -24,12 +24,10 @@ message, never pushed one by one. Use status to read a recognition's results. Ne
 
 
 async def enabled() -> bool:
-    """The tool and its contract are absent unless both switches can be read as on."""
-    try:
-        return await leads_model.intents_enabled() and await leads_model.on_request_enabled()
-    except Exception:
-        logger.debug("could not read intent recognition switches; recognition counts as off", exc_info=True)
-        return False
+    """The tool and its contract are present only while the recognition gate is: both switches on and a confirmed
+    intents subscription on a source that ingests (``message_parts.recognition_state``); absent when the state cannot
+    be read."""
+    return (await message_parts.recognition_state()).present
 
 
 def _time(value: str | None) -> datetime | None:

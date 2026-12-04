@@ -82,7 +82,7 @@ def test_without_platform_tools_the_patch_environment_and_tools_are_unchanged(tm
             plain.patch, sort_keys=True).replace(str(tmp_path / "a"), "")
         assert sdk.PLATFORM_TOKEN_FILE_ENV not in other.env
         assert not other.layout.token_file.exists()
-        assert list(_inserts(other.patch)) == ["looper-dsh-guard", "looper-dsh-bash"]
+        assert list(_inserts(other.patch)) == ["looper-dsh-guard", "looper-dsh-bash", "looper-dsh-timeouts"]
 
 
 def test_the_token_waits_in_a_private_file_and_in_no_environment(tmp_path):
@@ -142,14 +142,15 @@ def test_a_read_only_composition_has_no_platform_tools(tmp_path):
     # The platform-specific refusal is the one that answers (it is checked before the generic read-only refusal).
     with pytest.raises(sdk.CompositionRefused, match="platform tools"):
         _compose(tmp_path, read_only=True, platform=_platform())
-    with pytest.raises(sdk.CompositionRefused, match="no read-only composition: its tool set"):
-        _compose(tmp_path / "plain", read_only=True)
+    # Without platform tools a read-only composition exists: the read tools only, no shell plugin.
+    plain = _compose(tmp_path / "plain", read_only=True)
+    assert plain.tools == sdk.READ_ONLY_TOOLS and "looper-dsh-bash" not in _inserts(plain.patch)
 
 
 def test_the_platform_plugin_comes_before_user_plugins_and_each_keeps_its_row(tmp_path):
     user = [{"id": "ro", "name": "file:///x/index.js", "config": {"a": 1}}]
     composition = _compose(tmp_path, platform=_platform(), plugins=user, plugin_tools=["ro_tool"])
-    assert list(_inserts(composition.patch)) == ["looper-dsh-guard", "looper-dsh-bash", "looper-dsh-platform", "ro"]
+    assert list(_inserts(composition.patch)) == ["looper-dsh-guard", "looper-dsh-bash", "looper-dsh-timeouts", "looper-dsh-platform", "ro"]
     assert composition.tools[-3:] == ("ro_tool", "looper_room_inbox", "looper_room_post")
 
 

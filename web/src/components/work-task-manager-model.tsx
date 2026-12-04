@@ -1,5 +1,7 @@
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { SettingWarnings } from "@/components/setting-warnings";
+import type { SettingWarning } from "@/lib/api";
 import {
   setTaskManagerProfile,
   type ProfileSetResult,
@@ -38,6 +40,8 @@ export interface TaskManagerSnapshot {
   effective: TaskManagerEffective | null;
   inherit: boolean;
   selectedProfileId: string | null;
+  /** Notices about the effective runtime (no shell sandbox); the parent reads them from the profile view. */
+  warnings?: SettingWarning[];
 }
 
 type Outcome =
@@ -247,6 +251,7 @@ export function WorkTaskManagerModel(props: Props) {
           <p>来源 <span data-field="source">{sourceLabel(effective.source)}</span></p>
         </div>
       )}
+      <SettingWarnings warnings={snapshot.warnings ?? []} />
       {draftDiffers && (
         <p className="text-sm">当前选择与有效配置不同。当前选择 {requested ?? "跟随角色默认"}。有效配置 {effective?.profile_id}。</p>
       )}

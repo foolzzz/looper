@@ -566,6 +566,12 @@ class RuntimeAdapter(ABC):
     # It runs a hook Looper gives it before each tool call and does not run a call the hook denies
     # (``Launch.tool_hook``, the outbound review). Not a ``Capability``, like the flag above.
     tool_hook: ClassVar[bool] = False
+    # Its shell can run inside an OS-level sandbox that Looper configures and reads back (the task Manager's direct
+    # session). Not a ``Capability``, like the flag above.
+    shell_sandbox: ClassVar[bool] = False
+    # Looper can start a task's own Manager session on it (the launch path, as opposed to a profile that merely
+    # passes the role's capability check). Only Claude Code has that path today.
+    task_manager_launch: ClassVar[bool] = False
     protocols: ClassVar[frozenset[ApiProtocol]]
     # Reachable only through Looper's local translating gateway.
     translated_protocols: ClassVar[frozenset[ApiProtocol]] = frozenset()

@@ -71,11 +71,17 @@ DISABLED = tuple(dict.fromkeys((*RUNNER_DISABLED, *SDK_ONLY_DISABLED, *REVERSE_C
 # Tool names the model sees, by role. Every other tool, built in or from a plugin, is refused by the guard.
 WORKER_TOOLS = ("bash", "edit", "glob", "grep", "read", "write")
 WRITE_TOOLS = frozenset({"bash", "edit", "write"})
+# A read-only session sees these and nothing else: the shell and both file writers are not composed at all (no shell
+# plugin, not in the allowlist, not shown to the model), and the guard, told ``readOnly``, refuses any other name and
+# refuses to start with a list that names one (a read-only role composes the read tools and no
+# plugin, because a guard only stops model-initiated calls).
+READ_ONLY_TOOLS = ("glob", "grep", "read")
 MODEL_VISIBLE_TOOLS: Mapping[str, tuple[str, ...]] = {"worker": WORKER_TOOLS}
-# Plugins Looper ships; each is loaded from the package directory by file URL and fingerprinted.
-LOOPER_PLUGINS = ("guard", "bash", "platform", "gateway")
-LOOPER_PLUGIN_IDS = {"guard": "looper-dsh-guard", "bash": "looper-dsh-bash", "platform": "looper-dsh-platform",
-                     "gateway": "looper-dsh-gateway"}
+# Plugins Looper ships; each is loaded from the package directory by file URL and fingerprinted. ``steer`` is
+# inserted only for a launch that has a steer endpoint, ``bash`` only when the role has a shell.
+LOOPER_PLUGINS = ("guard", "bash", "timeouts", "steer", "platform", "gateway")
+LOOPER_PLUGIN_IDS = {"guard": "looper-dsh-guard", "bash": "looper-dsh-bash", "timeouts": "looper-dsh-timeouts",
+                     "steer": "looper-dsh-steer", "platform": "looper-dsh-platform", "gateway": "looper-dsh-gateway"}
 # The platform tools plugin forwards the role's looper_* tools to the serve's agent API with the run's own token.
 # The token is in neither the patch file (hashed and recorded) nor any environment (the process table shows a process's
 # environment to the model's shell): it waits in a private file whose path travels in this variable, and the plugin
@@ -194,7 +200,7 @@ def plugin_fingerprint(directory: Path = PLUGIN_DIR) -> str:
 
 # The digest of the tree that ships. A change to any plugin file must change this line in the same commit; the
 # launch recomputes the digest and refuses to start on a difference (a tampered or half-upgraded installation).
-LOOPER_PLUGINS_FINGERPRINT = "e2e1a0544663d4e9bf959b14d7232ff5aae387a64ac788b626ca19fb4692e36d"
+LOOPER_PLUGINS_FINGERPRINT = "8500c09e5cb61041249f9bb2a62a7c47f5aca47c0db7aeae4f8acd7c78a5b99c"
 
 
 def require_plugin_integrity(directory: Path = PLUGIN_DIR, expected: str | None = None) -> str:
@@ -225,8 +231,8 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
               tool_timeout_s: int = DEFAULT_TOOL_TIMEOUT_S, read_only: bool = False,
               shell_env: Sequence[str] = (), plugins: Sequence[Mapping[str, Any]] = (),
               plugin_tools: Sequence[str] = (), system_prompt: str | None = None,
-              max_requests: int | None = None, platform: PlatformTools | None = None,
-              gateway: bool = False) -> list[dict[str, Any]]:
+              max_requests: int | None = None, steer: Mapping[str, str] | None = None,
+              platform: PlatformTools | None = None, gateway: bool = False) -> list[dict[str, Any]]:
     """The ``--patch`` rows of one sdk launch for a role.
 
     ``gateway``: the launch's ``base_url`` is Looper's loopback gateway and the adapter's key is the per-launch token
@@ -240,15 +246,17 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
     verified them) and ``plugin_tools`` exactly the tools they registered at registration: the guard's allowlist is
     the role's tool set plus those names and nothing else. A plugin's tools are write-level, so a read-only
     composition has none. ``platform`` adds the role's platform tools (a Looper-shipped plugin forwards them to the
-    serve): their names join the guard's allowlist and nothing else changes; without it the rows are unchanged."""
+    serve): their names join the guard's allowlist and nothing else changes; without it the rows are unchanged.
+
+    ``read_only`` composes ``READ_ONLY_TOOLS`` for the role instead of its own set. ``steer`` is the pull endpoint of
+    the steer plugin (``{url, token}``); without it the plugin is not loaded and the rows are as before."""
     tools = MODEL_VISIBLE_TOOLS.get(role)
     if tools is None:
         raise CompositionRefused(f"the sdk entry has no composition for the {role} role yet")
     if platform is not None and read_only:
         raise CompositionRefused("the sdk entry has no read-only composition with platform tools: they can write")
-    if read_only and WRITE_TOOLS & set(tools):
-        # The runner refuses this combination too; there is no read-only composition of the worker tool set.
-        raise CompositionRefused("the sdk entry has no read-only composition: its tool set can write and run commands")
+    if read_only:
+        tools = READ_ONLY_TOOLS
     if plugins and read_only:
         raise CompositionRefused("the sdk entry has no read-only composition with plugins: their tools can write")
     plugin_ids = [p.get("id") for p in plugins]
@@ -270,6 +278,8 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
         raise CompositionRefused("the request limit must be a positive whole number")
     if not route or not model or not base_url:
         raise CompositionRefused("the sdk entry needs a route, a model and an endpoint")
+    if steer is not None and not _steer_endpoint(steer):
+        raise CompositionRefused("the steer endpoint must be {url, token}: a loopback http address and a token")
     cwd = Path(workspace).absolute()
     roots = [str(cwd), *(str(Path(d).absolute()) for d in add_dirs)]
     config = {
@@ -286,11 +296,16 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
     rows += [{"id": name, "config": value} for name, value in config.items()]
     for plugin, extra in (
         ("guard", {"allow": [*tools, *sorted(plugin_tools), *platform_names], "roots": roots, "cwd": str(cwd),
-                   **({"maxRequests": max_requests} if max_requests is not None else {})}),
+                   **({"maxRequests": max_requests} if max_requests is not None else {}),
+                   **({"readOnly": True} if read_only else {})}),
         ("bash", {"roots": roots, "cwd": str(cwd), "envNames": sorted(shell_env),
                   "defaultTimeoutS": tool_timeout_s, "maxTimeoutS": MAX_TOOL_TIMEOUT_S}),
+        # Every model-visible tool but the shell (which keeps its own deadline) runs under the same deadline.
+        ("timeouts", {"timeoutS": tool_timeout_s,
+                      "tools": sorted({*(t for t in tools if t != "bash"), *plugin_tools, *platform_names})}),
+        ("steer", dict(steer) if steer is not None else {}),
     ):
-        if plugin == "bash" and "bash" not in tools:
+        if (plugin == "bash" and "bash" not in tools) or (plugin == "steer" and steer is None):
             continue
         rows.append({"insert": [{"id": LOOPER_PLUGIN_IDS[plugin],
                                  "name": (plugin_dir / plugin / "index.js").as_uri(), "config": extra}]})
@@ -305,6 +320,14 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
     if system_prompt:
         rows.append({"id": "system-prompt", "config": {"personaSuffix": system_prompt}})
     return rows
+
+
+def _steer_endpoint(steer: Mapping[str, Any]) -> bool:
+    if set(steer) != {"url", "token"} or not all(isinstance(v, str) and v for v in steer.values()):
+        return False
+    parsed = urlsplit(steer["url"])
+    return parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1") and not (
+        parsed.username or parsed.password or parsed.path.strip("/") or parsed.query or parsed.fragment)
 
 
 # --- environment and layout ----------------------------------------------------------------------------------------
@@ -447,8 +470,8 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
             plugin_dir: Path = PLUGIN_DIR, expected_fingerprint: str | None = None,
             plugins: Sequence[Mapping[str, Any]] = (), plugin_tools: Sequence[str] = (),
             system_prompt: str | None = None, identity: Mapping[str, str] = {},
-            max_requests: int | None = None, platform: PlatformTools | None = None,
-            gateway: bool = False) -> SdkComposition:
+            max_requests: int | None = None, steer: Mapping[str, str] | None = None,
+            platform: PlatformTools | None = None, gateway: bool = False) -> SdkComposition:
     """Everything a transport needs to start one sdk process for ``role``, or a refusal before anything is written."""
     if gateway and binding:
         # The provider key is exactly what the gateway keeps out of the process: a launch cannot have both.
@@ -468,7 +491,8 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
                       add_dirs=add_dirs, effort=effort, context_window=context_window,
                       tool_timeout_s=tool_timeout_s, read_only=read_only, plugin_dir=plugin_dir,
                       shell_env=shell_environment_names(env), plugins=plugins, plugin_tools=plugin_tools,
-                      system_prompt=system_prompt, max_requests=max_requests, platform=platform, gateway=gateway)
+                      system_prompt=system_prompt, max_requests=max_requests, steer=steer, platform=platform,
+                      gateway=gateway)
     # Every refusal above comes before anything is created on disk.
     layout = prepare_layout(root, workspace=workspace, add_dirs=add_dirs)
     text = json.dumps(patch, sort_keys=True, ensure_ascii=False)
@@ -480,8 +504,8 @@ def compose(*, root: str | Path, role: str, route: str, model: str, base_url: st
         token_fd = os.open(layout.token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(token_fd, "w", encoding="utf-8") as handle:
             handle.write(platform.token)
-    return SdkComposition(layout, patch, env,
-                          (*MODEL_VISIBLE_TOOLS[role], *sorted(plugin_tools), *(platform.names if platform else ())),
+    visible = READ_ONLY_TOOLS if read_only else MODEL_VISIBLE_TOOLS[role]
+    return SdkComposition(layout, patch, env, (*visible, *sorted(plugin_tools), *(platform.names if platform else ())),
                           fingerprint, hashlib.sha256(text.encode("utf-8")).hexdigest(), gateway)
 
 
