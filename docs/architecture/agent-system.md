@@ -12000,7 +12000,8 @@ implementation supplies it and is retested.
   Catch-up items in Attention read only `registry.catchup_checks()`, without
   additional status checks or their PostgreSQL reads. Dropped windows remain visible for
   `DELIVERY_WINDOW` (72 hours) from `recorded_at`; reads filter expired entries
-  and inbox status refreshes clean them up. There is no acknowledgement control.
+  and inbox status refreshes clean them up. A catch-up gap can be acknowledged like any Needs you item
+  ([Needs you: acknowledging items](#needs-you-acknowledging-items)); it shows again when its detail changes or after 24 hours.
   Thread containers use the same raw history API;
   no message search or search scopes are required. Raw parent/root ids take the
   same gate routing path as live replies.
