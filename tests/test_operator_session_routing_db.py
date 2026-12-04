@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from looper.agents import chat_settings, completion_events, operator_identity, session_routing
+from looper.agents import chat_settings, completion_events, lanes_settings, operator_identity, session_routing
 from looper.agents.completion_service import CompletionService
 from looper.agents.message import MANAGER_ADDRESS, TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType
 from looper.agents.session_routing import SessionKey, SessionKind
@@ -140,6 +140,46 @@ def test_items_queued_before_the_archive_do_not_start_the_process(mode: pytest.M
         assert reply.payload["chat_session_id"] == THREAD_A
         assert a.turns == [] and not a.started
         assert len(rig.main.turns) == 1 and rig.main.turns[0].count(ARCHIVED_ORIGIN_NOTE) == 1
+
+    _run(test, mode, tmp_path)
+
+
+@pytest.mark.parametrize("archived", [False, True], ids=["row_active", "row_archived"])
+def test_a_deadline_expiring_during_the_registry_read_falls_back_once_and_starts_no_turn(
+        mode: pytest.MonkeyPatch, tmp_path: Path, archived: bool) -> None:
+    """The worker awaits the registry row before it starts a completion. If the queue deadline expires the batch
+    during that await, the batch falls back once and neither a turn nor a second redispatch follows."""
+    mode.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+    mode.setattr(lanes_settings, "enabled", lambda: True)
+    original = SessionRouter._archived_while_queued
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        router: SessionRouter = rig.manager._router
+        fallbacks: list[str] = []
+        fall_back = rig.manager._fall_back_completion
+
+        async def count(batch: Any, reason: str, state: Any, **kwargs: Any) -> Any:
+            fallbacks.append(reason)
+            return await fall_back(batch, reason, state, **kwargs)
+
+        async def expire_during_read(self: SessionRouter, item: Any) -> bool:
+            if archived:
+                await pool.execute("UPDATE operator_sessions SET state = 'archived', archived_at = now() "
+                                   "WHERE thread_id = $1", THREAD_A)
+            self._expire_completion(self.session(session_routing.operator_key(THREAD_A)), item)
+            return await original(self, item)
+
+        mode.setattr(rig.manager, "_fall_back_completion", count)
+        mode.setattr(SessionRouter, "_archived_while_queued", expire_during_read)
+        await _register(pool, THREAD_A)
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        await _task(pool, tmp_path, THREAD_A)
+        await _complete(rig, THREAD_A)
+        await until(lambda: len(fallbacks) >= 1, timeout=30)
+        await asyncio.sleep(0.5)  # a second fall-back or a turn would have shown up by now
+        assert fallbacks == ["queue_deadline"]
+        assert a.turns == [] and not a.started and rig.main.turns == []
+        assert router.queued_count(router.session(session_routing.operator_key(THREAD_A))) == 0
 
     _run(test, mode, tmp_path)
 

@@ -795,6 +795,8 @@ class SessionRouter:
         if row is None or row["state"] != "archived":
             return False
         if isinstance(item, _Completion):
+            if item.state is not CompletionState.QUEUED:
+                return True  # the deadline took the batch during the read: it falls back once, there
             item.note = ARCHIVED_ORIGIN_NOTE
             return await self._redispatch(item)
         await agent._send_reply(item, OPERATOR_ARCHIVED_REPLY, error="session_archived")
@@ -819,6 +821,10 @@ class SessionRouter:
                     continue
                 if session.route.kind is SessionKind.OPERATOR and await self._archived_while_queued(item):
                     continue  # archived after it was queued: no process starts for it
+                # The registry read above awaits: the deadline may have expired the batch meanwhile. Check again,
+                # with no await between this check and the transition (see _expire_completion).
+                if isinstance(item, _Completion) and item.state is not CompletionState.QUEUED:
+                    continue
                 if isinstance(item, _Completion):
                     item.state = CompletionState.STARTED
                     self._cancel_deadline(item)
