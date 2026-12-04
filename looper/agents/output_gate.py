@@ -15,6 +15,10 @@ Where the output waits meanwhile, and how much fits:
   (``DEFAULT_STDOUT_LIMIT_BYTES``, 512 MiB); past the cap the keeper hands over live chunks through a 64-entry
   queue and blocks the child's pump when it is full. So memory in the server is bounded per run, and no run's
   output is lost however long the degraded state lasts.
+* the SDK runner channel: its queue grows only by the rest of the model request under way, because the runner turn
+  authorizes no new model request while the gate is closed (``RunnerTurn.authorize``). The Codex app-server channel
+  reads through ``iter_lines``. The DSH SDK path's reader thread keeps reading, so its queue grows with what that
+  process writes during the pause (held in memory, not lost).
 
 Readers that hand events over through an in-memory queue (the SDK runner channel, the Codex app-server channel,
 the DSH SDK path) are not paused where they read; the gate holds their writer instead. Every write of run output
