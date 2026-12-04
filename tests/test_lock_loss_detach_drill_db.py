@@ -3,7 +3,8 @@
 Each drill runs ``looper serve`` subprocesses with real keepers for a few minutes, so none runs unless it is selected
 with ``-k lock_loss_drill`` (the review pool does that). The server code is unchanged; a child-only preamble makes
 the lock connection's health query hang (a starved or partitioned connection), the fresh-connection holder check
-not answer, and shortens the degraded window so a drill takes minutes, not tens of minutes.
+not answer, and shortens the degraded window so a drill takes minutes, not tens of minutes. A holder check without
+an answer keeps the server up; it exits only when a fresh connection reads that the lock is not its own.
 """
 from __future__ import annotations
 
@@ -159,16 +160,23 @@ def test_lock_loss_drill_an_unconfirmed_exit_hands_the_run_to_the_next_start(mon
             record = _records(url, task)[0]["id"]
             _until(lambda: len((directory / keeper.STDOUT).read_bytes().splitlines()) >= 3, "stream events")
             epoch, pid = _epoch(url), _serve_pid(url)
-            for name in ("slow-health", "holder-timeout"):
+            backend = _query(url, "SELECT pid FROM pg_stat_activity WHERE datname=current_database() "
+                                  "AND application_name LIKE 'looper serve %@%'")[0]["pid"]
+            # Neither the lock connection nor a fresh connection answers: ownership is unknown, so the server stays
+            # up, degraded (run output paused).
+            for name in ("partition", "holder-timeout"):
                 _flag(server, name, pid).touch()
-            os.kill(pid, signal.SIGSTOP)  # the overloaded host
-            try:
-                time.sleep(5)
-            finally:
-                os.kill(pid, signal.SIGCONT)
+            _until(lambda: "ownership unknown" in (root / "before.log").read_text(), "an unanswered holder check", 90)
+            time.sleep(5)
+            assert _live(pid) and "lock lost" not in (root / "before.log").read_text()
+            # The database ends the lock session (the partitioned lock connection never hears of it) and a fresh
+            # connection answers again: no backend holds the lock, a positive read that it is not this server's.
+            _flag(server, "holder-timeout", pid).unlink()
+            assert _query(url, "SELECT pg_terminate_backend($1) AS ok", backend)[0]["ok"]
             _until(lambda: not _live(pid), "the unconfirmed exit", 180)
         log = (root / "before.log").read_text()
         assert "kind=unconfirmed" in log and "exiting with 75" in log
+        assert "no backend holds it" in log
         assert "handed 1 kept run(s) to the next server" in log
         detached = keeper.read_json(directory / keeper.DETACH)
         assert detached["epoch"] == epoch
