@@ -348,6 +348,50 @@ def test_a_client_turn_cannot_confirm_a_pending_item_even_in_the_same_chat(
     _run(test, mode, tmp_path)
 
 
+def test_a_client_session_cannot_change_a_tasks_requirement_but_can_still_rename_it(
+        mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from looper.agents.ops import client_stopgap
+    from looper.db import projects, tasks
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        project = await projects.create_project(name="calc", work_dir="/w", pool=pool)
+        await tasks.create_task(task_id="task-q", requirement="build calc", project_id=project["id"], work_dir="/w",
+                                status=tasks.READY, pool=pool)
+        ops = ManagerOps(Platform(bus=None, task_router=None, manager=rig.manager),
+                         url="http://127.0.0.1:9/", token="synthetic-token")
+        ops._working_at = ops._clock()
+        rig.manager.ops = ops
+        await _thread(pool, "thread-a", "client-a")
+        a = _client_resident(rig, "client-a", _Resident("sess-a"))
+        seen: dict[str, Any] = {}
+
+        async def calls(on_event: Any) -> None:
+            binding = rig.manager._running_token.binding
+            seen["refused"] = await ops.call(
+                "looper_task_update", {"task_id": "task-q", "requirement": "something else"},
+                binding=binding, session_key=_key("client-a"))
+            seen["refused_unknown_task"] = await ops.call(
+                "looper_task_update", {"task_id": "no-such-task", "requirement": "x"},
+                binding=binding, session_key=_key("client-a"))
+            seen["pending"] = dict(ops._pending)
+            seen["renamed"] = await ops.call("looper_task_update", {"task_id": "task-q", "title": "Calc"},
+                                             binding=binding, session_key=_key("client-a"))
+
+        a.on_turn = calls
+        await rig.reply(await _sent(rig, pool, _client("change the requirement", "client-a", "thread-a")))
+        for name in ("refused", "refused_unknown_task"):  # the second one: refused before the task is even looked up
+            answer = seen[name]
+            assert answer["status"] == "error" and answer["error"]["code"] == "forbidden", answer
+            assert answer["error"]["message"] == client_stopgap.MESSAGE, answer
+        assert seen["pending"] == {}
+        row = await tasks.get_task("task-q", pool=pool)
+        assert row["requirement"] == "build calc"
+        assert seen["renamed"]["status"] == "ok", seen["renamed"]  # positive control: the rest of the tool works
+        assert (await tasks.get_task("task-q", pool=pool))["requirement"] == "build calc"
+
+    _run(test, mode, tmp_path)
+
+
 def test_the_operators_session_list_does_not_show_client_sessions(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
     async def test(rig: _Rig, pool: Any) -> None:
         await _thread(pool, "thread-a", "client-a")

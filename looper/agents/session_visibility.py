@@ -127,7 +127,7 @@ def scoped_for(manager_id: str, key: str) -> SessionAllowlist | None:
 #   looper_task_create      create a task in an existing project
 #   looper_task_control     start, stop, restart and cancel a task
 #   looper_task_instruct    send a running task a supplement
-#   looper_task_update      edit a task's title, or its requirement while it has not ended
+#   looper_task_update      edit a task's title (its requirement is the operator's change, refused for a client)
 # Not listed: configuration and settings (projects, providers, models, profiles, catalog, schedules, concurrency,
 # config export), spend (costs, overview), the confirmation tool (a pending confirmation is keyed by chat only,
 # so a client turn could confirm another session's item; only the operator confirms), the gate reply (the
@@ -171,7 +171,8 @@ task templates and workflows.
   the project's default is used. Never pick a directory yourself, and you cannot create a project. The task is
   created ready, not started; start it with looper_task_control only when the client says so.
 - A task under way: what the client adds for it goes to looper_task_instruct (its Planner decides whether to change
-  the plan); a different requirement goes to looper_task_update. A task not started changes with looper_task_update.
+  the plan). A task's requirement cannot be changed in this session: say the operator changes it, in the dashboard or
+  the CLI with the operator token. looper_task_update here edits only a task's title.
 - Never ask for, take or repeat an API key, token or password.
 - After starting or changing a task, do not wait or poll inside the turn (no sleep, no repeated status calls): end
   the reply.

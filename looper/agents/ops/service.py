@@ -73,7 +73,7 @@ from ..turn_context import SpeakerKind
 from . import (API_CHANNEL, Audience, Call, ErrorCode, OpError, QuotingBlock, RestrictedTool, Risk, Tool, Turn, TurnState,
                check_arguments)
 from .concurrency import TOOLS as CONCURRENCY_TOOLS
-from . import attention_ack as attention_ack_tools, intents_recognize, prompt_fields
+from . import attention_ack as attention_ack_tools, client_stopgap, intents_recognize, prompt_fields
 from . import ledger as ledger_tools
 from . import reminders as reminder_tools
 from . import skill_proposals as skill_proposal_tools
@@ -588,6 +588,11 @@ class ManagerOps:
             # An API client's session runs the Manager's own tool path, but only for the tools its allowlist
             # names; any other name, listed in the Manager's scope or not, is refused without running or validating.
             return await self._client_refusal(name, raw, self._bindings.get(binding) if binding else None)
+        if policy is session_visibility.CLIENT_ALLOWLIST and (refused := client_stopgap.refusal(name, raw)):
+            # The same decision as ClientOps.call: a client session's call of a change the operator makes is
+            # refused before its arguments are validated, escalated or registered as pending.
+            return await self._client_refusal(name, raw, self._bindings.get(binding) if binding else None,
+                                              message=refused, reason="client_stopgap")
         if policy is not None and policy is not session_visibility.CLIENT_ALLOWLIST:
             # Also deny guessed, unknown and stale tool names, without revealing global
             # schemas, validation errors or return values. Authenticated sessions cannot
@@ -1009,9 +1014,10 @@ class ManagerOps:
         turn.blocks.append(block)
         return pending
 
-    async def _client_refusal(self, name: str, raw: Any, turn: Turn | None) -> dict[str, Any]:
-        """A call of a tool outside an API client session's allowlist: refused before its arguments are read, and
-        recorded by name only."""
+    async def _client_refusal(self, name: str, raw: Any, turn: Turn | None, *, message: str | None = None,
+                              reason: str = "client_session_tool") -> dict[str, Any]:
+        """A call an API client session may not make (a tool outside its allowlist, or a change the operator
+        makes): refused before its arguments are read, and recorded by name only."""
         arguments = raw if isinstance(raw, dict) else {}
         turn = turn or Turn(channel=None, chat=None)
         tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
@@ -1019,12 +1025,12 @@ class ManagerOps:
             await db_actions.record(
                 channel=turn.channel, chat=turn.chat, message_id=turn.message_id, tool=name,
                 arguments={key: None for key in arguments}, risk=tool.risk.value if tool else Risk.READ.value,
-                status="error", error_code=ErrorCode.FORBIDDEN.value, result={"reason": "client_session_tool"},
+                status="error", error_code=ErrorCode.FORBIDDEN.value, result={"reason": reason},
                 manager_id=self._scope.manager_id, client_id=turn.client_id, **_senders(turn, None))
         except Exception:
             logger.warning("could not record an API client session's refused tool call", exc_info=True)
-        return _error(ErrorCode.FORBIDDEN, f"{name} is not available in this API client session; its tools are: "
-                                           f"{', '.join(sorted(session_visibility.CLIENT_TOOLS))}")
+        return _error(ErrorCode.FORBIDDEN, message or f"{name} is not available in this API client session; its "
+                                                      f"tools are: {', '.join(sorted(session_visibility.CLIENT_TOOLS))}")
 
     async def _out_of_scope(self, name: str, raw: Any, turn: Turn | None, key: str) -> dict[str, Any]:
         arguments = raw if isinstance(raw, dict) else {}

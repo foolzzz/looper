@@ -13,6 +13,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from . import ErrorCode, OpError
+
 MESSAGE = "This change needs the operator: use the dashboard, or the CLI with the operator token."
 
 # Operations that are refused whatever they carry (the operation id, or the tool name for a tool operation).
@@ -55,14 +57,26 @@ def refusal(name: str, arguments: Any) -> str | None:
 
 
 def import_refusal(data: Mapping[str, Any]) -> str | None:
-    """The refusal message for a configuration import a client stages; None when it holds none of these changes."""
-    profiles = data.get("profiles")
-    if isinstance(profiles, list) and any(isinstance(p, Mapping) and p.get("custom_prompt") for p in profiles):
-        return MESSAGE
+    """The refusal message for a configuration import a client stages that adds project knowledge; None otherwise.
+    A project's background and a profile's custom prompt are judged on their resulting value (``imported_project``,
+    ``imported_profile``), as the importer reaches them."""
     projects = data.get("projects")
     if isinstance(projects, list):
         for project in projects:
-            if isinstance(project, Mapping) and (
-                    project.get("background") or project.get("knowledge") or project.get("items")):
+            if isinstance(project, Mapping) and (project.get("knowledge") or project.get("items")):
                 return MESSAGE
     return None
+
+
+def imported_project(client: bool, current: Mapping[str, Any] | None, values: Mapping[str, Any]) -> None:
+    """Refuse a client's configuration import whose resulting project background differs from the stored one
+    (clearing it included)."""
+    if client and (values.get("background") or "") != ((current or {}).get("background") or ""):
+        raise OpError(ErrorCode.FORBIDDEN, MESSAGE)
+
+
+def imported_profile(client: bool, current: Mapping[str, Any] | None, values: Mapping[str, Any]) -> None:
+    """Refuse a client's configuration import whose resulting Agent Profile custom prompt differs from the stored
+    one (clearing it included)."""
+    if client and (values.get("custom_prompt") or "") != ((current or {}).get("custom_prompt") or ""):
+        raise OpError(ErrorCode.FORBIDDEN, MESSAGE)

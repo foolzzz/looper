@@ -130,8 +130,6 @@ def test_the_eight_operations_all_refuse_with_the_message():
 
 
 @pytest.mark.parametrize("document", [
-    {"profiles": [{"name": "a", "custom_prompt": "x"}]},
-    {"projects": [{"name": "p", "background": "b"}]},
     {"projects": [{"name": "p", "knowledge": [{"title": "d"}]}]},
     {"projects": [{"name": "p", "items": [{"kind": "skill", "name": "s"}]}]},
 ])
@@ -143,7 +141,46 @@ def test_client_configuration_import_is_refused(document):
     assert asyncio.run(config_imports.authorize(document, "operator")) == document
 
 
-def test_client_configuration_import_without_those_changes_is_unchanged():
-    document = {"profiles": [{"name": "a", "custom_prompt": ""}],
-                "projects": [{"name": "p", "background": "", "knowledge": [], "items": []}]}
-    assert asyncio.run(config_imports.authorize(document, "client")) == document
+def test_the_staging_check_leaves_background_and_custom_prompt_to_the_importer():
+    # Empty and omitted values clear a stored one, so they are judged on the resulting value against the stored one
+    # (tests/test_client_import_stopgap_db.py), not here.
+    document = {"profiles": [{"name": "a", "custom_prompt": "x"}],
+                "projects": [{"name": "p", "background": "b", "knowledge": [], "items": []}]}
+    assert client_stopgap.import_refusal(document) is None
+    for project in ({"name": "p", "knowledge": [{"title": "d"}]}, {"name": "p", "items": [{"kind": "skill"}]}):
+        assert client_stopgap.import_refusal({"projects": [project]}) == MESSAGE
+
+
+@pytest.mark.parametrize(("current", "values", "refused"), [
+    ({"background": "b"}, {"background": "b"}, False),
+    ({"background": "b"}, {"background": ""}, True),
+    ({"background": "b"}, {"background": "c"}, True),
+    (None, {"background": "c"}, True),
+    (None, {"background": ""}, False),
+    ({"background": None}, {"background": ""}, False),
+])
+def test_imported_project_compares_the_resulting_background(current, values, refused):
+    if refused:
+        with pytest.raises(OpError) as raised:
+            client_stopgap.imported_project(True, current, values)
+        assert str(raised.value) == MESSAGE
+    else:
+        client_stopgap.imported_project(True, current, values)
+    client_stopgap.imported_project(False, current, values)  # the operator's import is never refused
+
+
+@pytest.mark.parametrize(("current", "values", "refused"), [
+    ({"custom_prompt": "p"}, {"custom_prompt": "p"}, False),
+    ({"custom_prompt": "p"}, {"custom_prompt": ""}, True),
+    ({"custom_prompt": "p"}, {"custom_prompt": "q"}, True),
+    (None, {"custom_prompt": "q"}, True),
+    (None, {"custom_prompt": ""}, False),
+])
+def test_imported_profile_compares_the_resulting_custom_prompt(current, values, refused):
+    if refused:
+        with pytest.raises(OpError) as raised:
+            client_stopgap.imported_profile(True, current, values)
+        assert str(raised.value) == MESSAGE
+    else:
+        client_stopgap.imported_profile(True, current, values)
+    client_stopgap.imported_profile(False, current, values)
