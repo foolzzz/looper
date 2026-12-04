@@ -412,6 +412,10 @@ _HOLDING_ROWS = f"""SELECT c.relname FROM pg_class c WHERE c.relnamespace = {_IN
                     AND pg_relation_size(c.oid) > 0 ORDER BY 1"""
 
 
+async def _holding(conn: Any) -> list[str]:
+    return [row["relname"] for row in await conn.fetch(_HOLDING_ROWS)]
+
+
 async def structure(conn: Any) -> str:
     """A hash of the structure of the schema on ``conn``'s path."""
     return await conn.fetchval(_STRUCTURE)
@@ -420,7 +424,7 @@ async def structure(conn: Any) -> str:
 async def leftovers(conn: Any, baseline: Baseline) -> list[str]:
     """What a schema on ``conn``'s path holds beyond the template's rows; empty when it is the template's data."""
     found = []
-    held = [row["relname"] for row in await conn.fetch(_HOLDING_ROWS)]
+    held = await _holding(conn)
     found.extend(f"{table}: rows beyond the template's" for table in held if table not in baseline.counts)
     if baseline.counts:
         query = " UNION ALL ".join(f"SELECT '{table}', count(*) FROM {_q(table)}" for table in baseline.counts)
@@ -430,12 +434,15 @@ async def leftovers(conn: Any, baseline: Baseline) -> list[str]:
     return found
 
 
+_reset_targets = _holding  # the tables the reset empties; a test replaces it to show the check catches a skipped one
+
+
 async def reset(conn: Any, baseline: Baseline) -> None:
     """Put the schema on ``conn``'s path back to the template's rows and sequences, then prove it."""
     async with conn.transaction():
         # The template's own script loads rows before it adds foreign keys and triggers; this is the same load.
         await conn.execute("SET LOCAL session_replication_role = replica")
-        holding = [row["relname"] for row in await conn.fetch(_HOLDING_ROWS)]
+        holding = await _reset_targets(conn)
         if holding:
             await conn.execute(f"TRUNCATE {', '.join(_q(table) for table in holding)} RESTART IDENTITY CASCADE")
         for seed in baseline.seeds:

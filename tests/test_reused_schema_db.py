@@ -139,8 +139,10 @@ def test_a_reset_that_skips_a_table_fails_instead_of_handing_out_a_dirty_schema(
         async with fresh_connection() as conn:
             assert await schema_template.populate(conn, DSN)
             await conn.execute("INSERT INTO projects (id, name) VALUES ('p_left', 'Left')")
-            holding = schema_template._HOLDING_ROWS
-            monkeypatch.setattr(schema_template, "_HOLDING_ROWS", holding + " AND c.relname <> 'projects'")
+            async def skipping_projects(conn):
+                return [table for table in await schema_template._holding(conn) if table != "projects"]
+
+            monkeypatch.setattr(schema_template, "_reset_targets", skipping_projects)
             with pytest.raises(schema_template.ResetError, match="projects"):
                 await schema_template.reset(conn, baseline)
 
