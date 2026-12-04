@@ -69,6 +69,34 @@ async def freeze_alert(
                 logger.error("cannot release admission freeze alert claim", exc_info=True)
 
 
+async def pause_alert(
+    provider_id: str,
+    *,
+    paused: bool,
+    window: str | None,
+    utilization: float,
+    resets_at: datetime | None,
+    started: datetime,
+    deferred: int,
+    waiting: int,
+) -> bool:
+    """One alert as an account's background lane pauses and one as it resumes, keyed by the pause's window and
+    reset (its start day when the reset is unknown), so a restart during the pause sends neither again."""
+    account = await profile_registry.get_provider(provider_id)
+    name = account["name"] if account else provider_id
+    label = window or "unknown window"
+    episode = resets_at.isoformat() if resets_at else f"day-{started.astimezone().date().isoformat()}"
+    reset = resets_at.astimezone().strftime("%Y-%m-%d %H:%M %Z") if resets_at else "重置时间未知"
+    if paused:
+        text = (f"账号 {name} 的 {label} 窗口已用 {utilization:.0%}，后台车道暂停：定时任务和后台运行先不启动，"
+                f"{reset} 重置后继续；当前 {deferred} 个定时运行延后，{waiting} 个后台运行等待。")
+    else:
+        text = f"账号 {name} 的后台车道已恢复（{label} 窗口）；暂停期间 {deferred} 个定时运行延后，现在按计划启动。"
+    logger.warning("admission background %s: %s", "pause" if paused else "resume", text)
+    kind = "admission_pause" if paused else "admission_resume"
+    return await operator_notice(f"{kind}:{provider_id}:{label}:{episode}", text)
+
+
 async def operator_notice(key: str, text: str) -> bool:
     """Send ``text`` to the operator's dashboard chat once per ``key`` (the claim row); an unsent claim is released.
     Never raises; False when nothing was sent now (no sender or chat yet, already sent, or a failed send)."""

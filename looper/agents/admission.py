@@ -154,6 +154,24 @@ class Hold:
     resets_at: datetime | None
 
 
+@dataclass(frozen=True)
+class Pause:
+    """Why the background lane is paused: the window at or over the threshold, its utilization and reset."""
+
+    window: str | None
+    utilization: float
+    resets_at: datetime | None
+
+
+@dataclass
+class PauseEpisode:
+    """One pause from its first sight to its end: alerted once as it begins and once as it ends."""
+
+    pause: Pause
+    started: datetime
+    deferred: set[str] = field(default_factory=set)  # schedules whose firing waits for this pause
+
+
 @dataclass
 class Lending:
     parent: Grant
@@ -217,6 +235,12 @@ async def _freeze_alert(provider_id: str, event_id: int, **kwargs) -> None:
     await freeze_alert(provider_id, event_id, **kwargs)
 
 
+async def _pause_alert(provider_id: str, **kwargs) -> None:
+    from .admission_notices import pause_alert
+
+    await pause_alert(provider_id, **kwargs)
+
+
 class Controller:
     def __init__(
         self, *, now: Callable[[], datetime] | None = None, probe: Probe | None = None
@@ -235,6 +259,8 @@ class Controller:
         self.warning_day: date | None = None
         self.overadmissions = 0
         self.notices: list[tuple[str, int, dict]] = []
+        self.pauses: dict[str, PauseEpisode] = {}
+        self.pause_notices: list[tuple[str, bool, PauseEpisode]] = []
         self.background_tasks: set[asyncio.Task] = set()
         self.probes: dict[str, asyncio.Task] = {}
 
@@ -273,12 +299,26 @@ class Controller:
         pending, self.notices = self.notices, []
         for provider_id, event_id, fields in pending:
             self._background(self._send_notice(provider_id, event_id, fields))
+        pauses, self.pause_notices = self.pause_notices, []
+        for provider_id, paused, episode in pauses:
+            self._background(self._send_pause_notice(provider_id, paused, episode))
 
     async def _send_notice(self, provider_id: str, event_id: int, fields: dict) -> None:
         try:
             await asyncio.wait_for(_freeze_alert(provider_id, event_id, **fields), 30)
         except Exception:
             logger.exception("Could not send account freeze alert")
+
+    async def _send_pause_notice(self, provider_id: str, paused: bool, episode: PauseEpisode) -> None:
+        # Counted as it is sent, after the scheduler pass that found the pause has deferred its firings.
+        waiting = sum(w.provider_id == provider_id and w.lane is Lane.BACKGROUND for w in self.waiters)
+        try:
+            await asyncio.wait_for(_pause_alert(
+                provider_id, paused=paused, window=episode.pause.window,
+                utilization=episode.pause.utilization, resets_at=episode.pause.resets_at,
+                started=episode.started, deferred=len(episode.deferred), waiting=waiting), 30)
+        except Exception:
+            logger.exception("Could not send background pause alert")
 
     async def _probe_account(self, provider_id: str) -> None:
         try:
@@ -453,18 +493,76 @@ class Controller:
             self.lock.notify_all()
         await _recheck_recovery()
 
-    async def _background_paused(self, provider_id: str) -> bool:
+    async def _pause(self, provider_id: str) -> Pause | None:
+        """The background lane's pause, or None: a window at the threshold whose reset is ahead, seen after resume."""
         now = self.now()
-        return any(
-            w.get("utilization") is not None
+        found = [
+            w
+            for w in await provider_limits.windows(provider_id)
+            if w.get("utilization") is not None
             and w["utilization"] >= BACKGROUND_PAUSE_UTILIZATION
             and (w.get("resets_at") is None or w["resets_at"] > now)
             and (
                 self._state(provider_id).resumed_at is None
                 or w.get("observed_at", now) > self._state(provider_id).resumed_at
             )
-            for w in await provider_limits.windows(provider_id)
-        )
+        ]
+        if not found:
+            return None
+        top = max(found, key=lambda w: w["utilization"])
+        return Pause(top.get("window_name"), float(top["utilization"]), top.get("resets_at"))
+
+    def _track_pause(self, provider_id: str, pause: Pause | None) -> None:
+        """Open or close the account's pause episode; each change queues its one operator alert."""
+        episode = self.pauses.get(provider_id)
+        if pause is None and episode is not None:
+            del self.pauses[provider_id]
+            self.pause_notices.append((provider_id, False, episode))
+        elif pause is not None and episode is None:
+            episode = self.pauses[provider_id] = PauseEpisode(pause, self.now())
+            self.pause_notices.append((provider_id, True, episode))
+
+    async def _background_paused(self, provider_id: str) -> bool:
+        pause = await self._pause(provider_id)
+        self._track_pause(provider_id, pause)
+        return pause is not None
+
+    async def schedule_hold(self, provider_id: str, schedule_id: str):
+        """What a scheduled firing on ``provider_id`` would wait for in admission, as a usage-window hold, or None.
+
+        A frozen account holds it until its reset (or backoff); a paused background lane until the window resets,
+        counting the schedule in the pause. Not started, the firing holds no Planner and no run timeout."""
+        from .usage_windows import COOLDOWN, Hold as UsageHold, HoldReason
+
+        if not self.active:
+            return None
+        async with self.lock:
+            account = self._state(provider_id)
+            now = self.now()
+            if account.state is AdmissionState.FROZEN and account.until is not None and now < account.until:
+                if account.until_known:
+                    return UsageHold(account.until - timedelta(seconds=60), HoldReason.QUOTA_FAILURE, True, None)
+                return UsageHold(account.until, HoldReason.QUOTA_COOLDOWN, False, None)
+            if account.state is not AdmissionState.OPEN:
+                return None  # a due reset or a probe: the run may be what admission tries next
+            pause = await self._pause(provider_id)
+            self._track_pause(provider_id, pause)
+            if pause is None:
+                return None
+            self.pauses[provider_id].deferred.add(schedule_id)
+        if pause.resets_at is not None:
+            return UsageHold(pause.resets_at, HoldReason.HIGH_UTILIZATION, True, pause.window)
+        return UsageHold(now + COOLDOWN, HoldReason.HIGH_UTILIZATION, False, pause.window)
+
+    async def recheck_pauses(self) -> None:
+        """Close ended pauses without a waiter, and send the queued pause alerts."""
+        if self.active and self.pauses:
+            async with self.lock:
+                for provider_id in tuple(self.pauses):
+                    # A frozen account holds the lane anyway; its pause ends once admission is open again.
+                    if self._state(provider_id).state is AdmissionState.OPEN:
+                        self._track_pause(provider_id, await self._pause(provider_id))
+        await self._send_notices()
 
     def daily_overadmissions(self) -> int:
         return (
@@ -551,6 +649,7 @@ class Controller:
             await self._notify_waiters(provider_id, provider)
             return
         paused = await self._background_paused(provider_id)
+        pause = self.pauses[provider_id].pause if paused and provider_id in self.pauses else None
         eligible.sort(
             key=lambda w: (
                 effective_lane(w.lane, (now - w.arrived).total_seconds()),
@@ -582,9 +681,9 @@ class Controller:
                 if limit is not None and count >= limit:
                     self._overadmitted()
                 self._grant(waiter)
-        await self._notify_waiters(provider_id, provider)
+        await self._notify_waiters(provider_id, provider, pause)
 
-    async def _notify_waiters(self, provider_id: str, provider: dict) -> None:
+    async def _notify_waiters(self, provider_id: str, provider: dict, pause: Pause | None = None) -> None:
         account = self._state(provider_id)
         limit = provider.get("max_concurrency")
         waiting = [w for w in self.waiters if w.provider_id == provider_id]
@@ -614,6 +713,11 @@ class Controller:
                     else "unknown"
                 )
                 message = f"{provider['name']} is out of quota; resets at {reset}, continues then"
+            elif pause is not None and waiter.lane is Lane.BACKGROUND:
+                reset = (pause.resets_at.astimezone().strftime("%Y-%m-%d %H:%M %Z")
+                         if pause.resets_at is not None else "unknown")
+                message = (f"{provider['name']}'s background work is paused: its {pause.window or 'usage'} window "
+                           f"is {pause.utilization:.0%} used; resets at {reset}, continues then")
             else:
                 count = sum(g.provider_id == provider_id for g in self.running.values())
                 message = f"Waits for {provider['name']}'s slot ({count} running, limit {limit if limit is not None else 'unlimited'})"
@@ -997,12 +1101,18 @@ def quota_probe_failed() -> bool:
 
 
 async def signal(
-    provider_id: str, record_id: int | None, windows: list[tuple[str, dict]]
+    provider_id: str, record_id: int | None, windows: list[tuple[str, dict]], *, refused: bool = False
 ) -> None:
+    """Apply observed windows. ``refused``: the provider refused this call for a used-up window, which freezes the
+    account until that window's reset; a rejected window alone does not (overage can still admit calls)."""
     if not enabled():
         return
     try:
-        if (
+        rejected = [w for _, w in windows if w["status"] == "rejected"]
+        if refused and rejected:
+            resets = [w["resets_at"] for w in rejected if w.get("resets_at") is not None]
+            await transition(provider_id, QuotaFailure(max(resets) if resets else None, record_id))
+        elif (
             any(w["status"] == "allowed" for _, w in windows)
             and not any(w["status"] == "rejected" for _, w in windows)
         ):
@@ -1147,9 +1257,31 @@ async def worker_lane(
 
 
 async def observed(
-    provider_id: str, windows: list[tuple[str, dict]], record_id: int | None
+    provider_id: str, windows: list[tuple[str, dict]], record_id: int | None, *, refused: bool = False
 ) -> None:
-    await signal(provider_id, record_id, windows)
+    await signal(provider_id, record_id, windows, refused=refused)
+
+
+async def schedule_hold(provider_id: str, schedule_id: str):
+    """The usage-window hold admission puts on a scheduled firing (``Controller.schedule_hold``); None when off.
+    A controller error admits the firing."""
+    if not enabled():
+        return None
+    try:
+        return await _controller.schedule_hold(provider_id, schedule_id)
+    except Exception:
+        logger.exception("Could not check account admission for a schedule firing; firing it")
+        return None
+
+
+async def recheck_pauses() -> None:
+    """Once per scheduler pass: end finished background pauses and send pause alerts."""
+    if not enabled():
+        return
+    try:
+        await _controller.recheck_pauses()
+    except Exception:
+        logger.exception("Could not recheck background pauses")
 
 
 def waiting(owner: str) -> bool:

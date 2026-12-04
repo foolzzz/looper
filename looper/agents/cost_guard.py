@@ -642,6 +642,17 @@ async def _schedule_launch(schedule):
     return Launch(settings, role=role), role
 
 
+async def schedule_provider(schedule):
+    """The account a schedule firing's first turn (its Planner, or a subscription's processor) runs on, or None."""
+    try:
+        launch, _role = await _schedule_launch(schedule)
+        provider_id = launch.profile.provider.id
+    except Exception:
+        logger.exception('could not resolve the account of schedule %s', schedule.get('id'))
+        return None
+    return provider_id if isinstance(provider_id, str) and provider_id else None
+
+
 async def schedule_enforced_hold(schedule):
     """The enforced hold for a schedule firing, without recording an observation.
 

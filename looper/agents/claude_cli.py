@@ -2300,7 +2300,7 @@ class ClaudeRunRecorder:
         from . import limit_signals
 
         await output_gate.wait_open()
-        if event.get("type") in ("rate_limit_event", limit_signals.CODEX_EVENT):
+        if limit_signals.is_signal(event):
             await limit_signals.observe(event, self._provider().id, self._record_id)
         if event.get("type") == limit_signals.CODEX_EVENT:
             return

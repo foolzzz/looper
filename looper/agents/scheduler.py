@@ -45,7 +45,11 @@ A usage-window hold, when cost guard enforcement is on, leaves this firing due
 (``last_fired_at`` and ``next_fire_at`` unchanged, no skipped fire, a
 subscription cursor unmoved). While it lasts, another pass records and logs the
 hold only when ``until`` changes. When the hold lifts, the latest occurrence
-fires on time (``scheduled``, not catch-up).
+fires on time (``scheduled``, not catch-up). With account admission on, its
+hold does the same: a frozen account, or an account whose background lane is
+paused (a window at its threshold), leaves an agent or subscription firing due
+and noted, so no task waits for a slot and no run timeout counts the wait.
+
 A schedule with a ``gate_command`` records the run ``gating`` and runs the
 gate outside the transaction (``schedule_gate``): a failure or timeout is
 ``gate_failed`` (a failure); nothing printed is ``skipped_gate``, unless the
@@ -668,6 +672,9 @@ class Scheduler:
         for schedule_id in await db_schedules.schedules_with_queued_runs(kinds=kinds):
             await self._start_queued(schedule_id)
         await self._fire_due(now, kinds=kinds)
+        from . import admission
+
+        await admission.recheck_pauses()
         await self._notifier.check_stale(now)
         await self._notifier.check_deadlines(now)
         if self._runtime_root is not None and (self._housekeeping_at is None or now >= self._housekeeping_at):
@@ -744,7 +751,7 @@ class Scheduler:
 
         found = await schedule_enforced_hold(schedule)
         if not found or found[0] is None:
-            return None
+            return await self._admission_block(schedule, now)
         hold, provider_id = found
         noted = usage_windows.schedule_hold(schedule["id"], now=now)
         new_window = noted is None or noted["until"] != hold.until.isoformat()
@@ -765,6 +772,29 @@ class Scheduler:
                     admission.reset_known, admission.window)))
                 logger.info("schedule %s waits for a usage window until %s (%s)", schedule["id"],
                             admission.until.isoformat(), admission.reason)
+        return _UsageWindowHeld(hold.until, hold.reason.value)
+
+    async def _admission_block(self, schedule: Mapping[str, Any], now: datetime) -> _UsageWindowHeld | None:
+        """Account admission's hold on this firing (a frozen account, or a paused background lane), or None.
+
+        Only with account admission on. Like a usage-window hold the row stays due and the schedule is noted
+        (``usage_hold``), so no task or Planner waits for a slot and no run timeout counts the wait; when the hold
+        lifts the latest occurrence fires as scheduled. Admission sends the pause alerts itself."""
+        from . import admission, usage_windows
+        from .cost_guard import schedule_provider
+
+        if not admission.enabled():
+            return None
+        provider_id = await schedule_provider(schedule)
+        hold = await admission.schedule_hold(provider_id, schedule["id"]) if provider_id else None
+        if hold is None:
+            return None
+        noted = usage_windows.schedule_hold(schedule["id"], now=now)
+        if noted is None or noted["until"] != hold.until.isoformat():
+            usage_windows.note_schedule(schedule["id"], until=hold.until, reason=hold.reason.value,
+                                        reset_known=hold.reset_known, window=hold.window)
+            logger.info("schedule %s waits for account %s until %s (%s)", schedule["id"], provider_id,
+                        hold.until.isoformat(), hold.reason.value)
         return _UsageWindowHeld(hold.until, hold.reason.value)
 
     async def _publish_hold_notices(self, notices: list[FiringNotice]) -> None:
