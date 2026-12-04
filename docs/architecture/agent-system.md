@@ -10747,15 +10747,15 @@ another backend (`OTHER`) or no backend (`NONE`) is a positive read that the
 lock is no longer this server's and takes the terminal exit path. A check that
 gets no answer (`UNKNOWN`: no reply within 30 seconds, a connection or query
 error) says nothing about the holder: the server stays degraded and asks again
-after 5 seconds, doubling up to 30 seconds, while the lock connection is still
-rechecked every second. Degraded for 10 minutes (`UNKNOWN_ALERT_SECONDS`) with
-the latest check unanswered, it logs an ERROR, again every 10 minutes, and
-still does not exit. Meanwhile a second server cannot start: the session lock
-stays with this server's backend until the database ends that backend. If the
-database ends it and another server takes the lock, this server is still
-degraded (no writes, no spawns) and exits at its next answered fresh check. A
-positive reply on the lock connection at any time restores spawns and writes.
-Degraded for 10 minutes
+no sooner than 5 seconds later, doubling up to 30 seconds, while the lock
+connection keeps being rechecked in between. Degraded for 10 minutes
+(`UNKNOWN_ALERT_SECONDS`) with the latest check unanswered, it logs an ERROR,
+again every 10 minutes, and still does not exit. Meanwhile a second server
+cannot start: the session lock stays with this server's backend until the
+database ends that backend. If the database ends it and another server takes the
+lock, this server is still degraded (no writes, no spawns) and exits at its next
+answered fresh check. A positive reply on the lock connection at any time
+restores spawns and writes. Degraded for 10 minutes
 (`DEGRADED_RESTART_SECONDS`) while the fresh connection still shows this server
 as the holder, the server restarts the planned way while the lock is still its
 own: it detaches the clean kept runs and explorers, leaves the recording proxy
