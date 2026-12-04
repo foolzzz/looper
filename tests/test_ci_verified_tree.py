@@ -9,6 +9,7 @@ import importlib.util
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("ci_verified_tree", ROOT / "scripts" / "ci_verified_tree.py")
 cvt = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = cvt  # dataclasses resolves annotations through sys.modules
 spec.loader.exec_module(cvt)
 
 PYPROJECT = '[project]\nname = "x"\nversion = "1.0.0"\ndependencies = ["a"]\n\n[tool.other]\nversion = "9.9.9"\n'
@@ -39,7 +41,7 @@ def write(repo: Path, rel: str, text: str) -> None:
 
 def commit(repo: Path, message: str, **files: str) -> str:
     for rel, text in files.items():
-        write(repo, rel.replace("__", "/"), text)
+        write(repo, rel.replace("@@", "/"), text)
     sh(repo, "add", "-A")
     sh(repo, "commit", "-q", "-m", message)
     return sh(repo, "rev-parse", "HEAD")
@@ -50,8 +52,8 @@ def repo(tmp_path: Path, monkeypatch) -> Path:
     root = tmp_path / "repo"
     root.mkdir()
     sh(root, "init", "-q", "-b", "main")
-    commit(root, "base", **{"pyproject.toml": PYPROJECT, "looper__init__.py": INIT, "CHANGELOG.md": "# c\n",
-                            "looper__code.py": "x = 1\n"})
+    commit(root, "base", **{"pyproject.toml": PYPROJECT, "looper@@__init__.py": INIT, "CHANGELOG.md": "# c\n",
+                            "looper@@code.py": "x = 1\n"})
     monkeypatch.chdir(root)
     return root
 
@@ -62,8 +64,8 @@ def set_origin_main(repo: Path, sha: str) -> None:
 
 def release_commit(repo: Path, version: str = "1.0.1", **extra: str) -> str:
     files = {"pyproject.toml": PYPROJECT.replace('version = "1.0.0"', f'version = "{version}"', 1),
-             "looper__init__.py": INIT.replace('"1.0.0"', f'"{version}"'),
-             "CHANGELOG.md": "# c\n\n## v1\n", f"docs__releases__v{version}.md": "notes\n", **extra}
+             "looper@@__init__.py": INIT.replace('"1.0.0"', f'"{version}"'),
+             "CHANGELOG.md": "# c\n\n## v1\n", f"docs@@releases@@v{version}.md": "notes\n", **extra}
     return commit(repo, "release", **files)
 
 
@@ -127,7 +129,7 @@ def test_release_files_only_with_green_cut_run_is_verified(repo):
 
 
 def test_extra_code_file_is_not_verified(repo):
-    cut, head = main_with_release(repo, looper__code2="y = 2\n")
+    cut, head = main_with_release(repo, **{"looper@@code2": "y = 2\n"})
     gh = FakeGitHub()
     gh.add_run(cut)
     verdict = decide(repo, gh, head)
@@ -135,7 +137,7 @@ def test_extra_code_file_is_not_verified(repo):
 
 
 def test_changed_existing_code_file_is_not_verified(repo):
-    cut, head = main_with_release(repo, **{"looper__code.py": "x = 2\n"})
+    cut, head = main_with_release(repo, **{"looper@@code.py": "x = 2\n"})
     gh = FakeGitHub()
     gh.add_run(cut)
     assert not decide(repo, gh, head).verified
@@ -151,7 +153,7 @@ def test_pyproject_change_beyond_the_version_line_is_not_verified(repo, pyprojec
     cut = sh(repo, "rev-parse", "HEAD")
     set_origin_main(repo, cut)
     sh(repo, "checkout", "-q", "-b", "release")
-    head = commit(repo, "release", **{"pyproject.toml": pyproject, "looper__init__.py": INIT.replace('"1.0.0"', '"1.0.1"')})
+    head = commit(repo, "release", **{"pyproject.toml": pyproject, "looper@@__init__.py": INIT.replace('"1.0.0"', '"1.0.1"')})
     gh = FakeGitHub()
     gh.add_run(cut)
     verdict = decide(repo, gh, head)
@@ -162,7 +164,7 @@ def test_init_change_beyond_the_version_line_is_not_verified(repo):
     cut = sh(repo, "rev-parse", "HEAD")
     set_origin_main(repo, cut)
     sh(repo, "checkout", "-q", "-b", "release")
-    head = commit(repo, "release", **{"looper__init__.py": INIT.replace('"1.0.0"', '"1.0.1"') + "import os\n"})
+    head = commit(repo, "release", **{"looper@@__init__.py": INIT.replace('"1.0.0"', '"1.0.1"') + "import os\n"})
     gh = FakeGitHub()
     gh.add_run(cut)
     verdict = decide(repo, gh, head)
@@ -233,7 +235,7 @@ def test_cut_is_the_merge_base_when_main_moved_on(repo):
     sh(repo, "checkout", "-q", "-b", "release")
     head = release_commit(repo)
     sh(repo, "checkout", "-q", "main")
-    newer = commit(repo, "main moved", looper__code__new="z = 1\n")
+    newer = commit(repo, "main moved", **{"looper@@new": "z = 1\n"})
     set_origin_main(repo, newer)
     gh = FakeGitHub()
     gh.add_run(cut)  # green on the fork point, not on main's tip
@@ -246,10 +248,10 @@ def test_cut_is_the_merge_base_when_main_moved_on(repo):
 def merge_pr(repo: Path, *, main_moves_first: bool) -> tuple[str, str]:
     """A PR branch merged with --no-ff; returns (merge commit = cut, PR head)."""
     sh(repo, "checkout", "-q", "-b", "pr")
-    pr_head = commit(repo, "feature", looper__feature="f = 1\n")
+    pr_head = commit(repo, "feature", **{"looper@@feature": "f = 1\n"})
     sh(repo, "checkout", "-q", "main")
     if main_moves_first:
-        commit(repo, "other work", looper__other="o = 1\n")
+        commit(repo, "other work", **{"looper@@other": "o = 1\n"})
     sh(repo, "merge", "-q", "--no-ff", "-m", "Merge pull request #7", "pr")
     return sh(repo, "rev-parse", "HEAD"), pr_head
 
@@ -286,7 +288,7 @@ def test_green_run_on_a_pr_head_outside_the_cuts_history_is_not_verified(repo):
     cut, pr_head = merge_pr(repo, main_moves_first=False)
     head = release_on(repo, cut)
     sh(repo, "checkout", "-q", "-b", "stranger", "main~1")
-    stranger = commit(repo, "same tree, other history", looper__feature="f = 1\n")
+    stranger = commit(repo, "same tree, other history", **{"looper@@feature": "f = 1\n"})
     assert sh(repo, "rev-parse", f"{cut}^{{tree}}") == sh(repo, "rev-parse", f"{stranger}^{{tree}}")
     gh = FakeGitHub()
     gh.add_run(stranger, event="pull_request")  # equal tree, but not a PR merged into the cut
@@ -350,7 +352,7 @@ def test_hostile_path_cannot_inject_an_output_key(repo, tmp_path):
            "HEAD_SHA": head, "GITHUB_OUTPUT": str(out)}
     cvt.detect_main(env, git=cvt.LocalGit(), gh=FakeGitHub())
     assert out.read_text().splitlines()[0] == "verified_tree=false"
-    assert out.read_text().count("verified_tree=") == 1
+    assert [l for l in out.read_text().splitlines() if l.startswith("verified_tree=")] == ["verified_tree=false"]
 
 
 # ---- version consistency --------------------------------------------------------------------
