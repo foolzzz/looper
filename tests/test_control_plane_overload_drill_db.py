@@ -83,7 +83,8 @@ def _query(url: str, sql: str, *args):
 
 def _lock_backend(url: str) -> tuple[int, int]:
     """(operating-system pid of the server, database backend pid of its lock connection)."""
-    rows = _query(url, "SELECT pid, application_name FROM pg_stat_activity WHERE application_name LIKE 'looper serve %@%'")
+    rows = _query(url, "SELECT pid, application_name FROM pg_stat_activity "
+                  "WHERE datname = current_database() AND application_name LIKE 'looper serve %@%'")
     assert len(rows) == 1, rows
     return int(rows[0]["application_name"].split()[2].split("@")[0]), rows[0]["pid"]
 
