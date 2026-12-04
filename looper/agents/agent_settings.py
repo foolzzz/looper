@@ -853,9 +853,36 @@ async def load_agent_settings(
             return replace(settings, profile=builtin_resolved_profile(),
                            profile_error=f"cannot read the built-in model binding ({type(exc).__name__})")
         settings = replace(settings, profile=profile)
+    if profile_id is None and (problem := _inherited_processor_problem(AgentType(role), settings)):
+        return replace(settings, profile_error=problem)
     if static:
         return replace(settings, profile_error=profile_problem(settings.profile, AgentType(role)))
     return await _check_profile_settings(settings, AgentType(role), wait=wait)
+
+
+def _inherited_processor_problem(role: AgentType, settings: AgentSettings) -> str | None:
+    """Why the processor refuses a profile it only inherits (the shared or the project default), None otherwise.
+
+    A runtime that declares the roles it serves took the processor's extraction shape in later: the processor runs on
+    it only when it is chosen for the processor (its role, in a project, or by a schedule). The shared and the project
+    default are not validated for the processor when they are saved, so an installation whose default is such a
+    profile keeps refusing the processor as before, instead of sending chat messages to another provider. The
+    reason is the one the runtime gave before it served the shape."""
+    from .runtimes import ADAPTERS, ROLE_RESULT_SHAPES, ResultShape, serves_role, served_roles
+
+    if role is not AgentType.PROCESSOR or settings.profile_source not in (Layer.SYSTEM, Layer.PROJECT):
+        return None
+    adapter = ADAPTERS.get(settings.profile.runtime.type)
+    if adapter is None or not serves_role(adapter, role.value):
+        return None  # served by every runtime, or refused by the usual check
+    served = served_roles(adapter)
+    if served is None:  # a runtime that declares no shapes runs every role as before
+        return None
+    others = sorted(r for r in served if ROLE_RESULT_SHAPES[r] is not ResultShape.EXTRACTION)
+    if not others:
+        return None
+    return (f"Agent Profile {settings.profile.name!r} cannot run the processor: its runtime "
+            f"{settings.profile.runtime.type!r} runs only the {', '.join(others)}")
 
 
 async def fallback_settings(settings: AgentSettings, role: AgentType) -> AgentSettings | None:
@@ -1538,12 +1565,35 @@ async def update_role(role: str, data: Any, *,
     agent = _role(role)
     values = layer_update(data, Layer.ROLE, agent)
     await _check_profile(values, [agent])
+    # A save that sets or clears the processor's profile says which provider the subscriptions' next runs go to.
+    before = await _provider_snapshot() if agent is AgentType.PROCESSOR and "profile_id" in values else None
     await agent_setting_layers.put_layer(Layer.ROLE.value, agent.value, None, values, expected_env=expected_env)
     view = await settings_view()
+    if agent is AgentType.MANAGER and "profile_id" in values:
+        # The default Manager's Agent Profile save: warn, never refuse, when its runtime cannot run the
+        # restricted (platform-tools-only) sessions that routing or the operator profile can now start.
+        from .model_uses import manager_restricted_session_warning
+
+        if warning := await manager_restricted_session_warning():
+            view["warnings"] = [warning]
     warnings = await _role_save_warnings(agent, values.get("profile_id"))
     if warnings:
         view["save_warnings"] = warnings
-    return view
+    return {**view, **await _provider_notices(before)}
+
+
+async def _provider_snapshot(project_id: str | None = None) -> Any:
+    from .processor_provider_notice import snapshot
+
+    return await snapshot(project_id=project_id)
+
+
+async def _provider_notices(before: Any, project_id: str | None = None) -> dict[str, Any]:
+    if before is None:
+        return {}
+    from .processor_provider_notice import notices
+
+    return await notices(before, project_id=project_id)
 
 
 async def update_project(project_id: str, data: Any, role: str | None = None, *,
@@ -1568,12 +1618,14 @@ async def update_project(project_id: str, data: Any, role: str | None = None, *,
             await check_plugin_room(values["profile_id"], ProjectExecution.from_row(project).room_on)
         except RegistryError as exc:
             raise SettingsError(str(exc)) from None
+    before = (await _provider_snapshot(project_id)
+              if agent is AgentType.PROCESSOR and "profile_id" in values else None)
     try:
         await agent_setting_layers.put_layer(scope.value, agent.value if agent else None, project_id, values,
                                              expected_env=expected_env)
     except asyncpg.ForeignKeyViolationError:  # deleted meanwhile
         raise SettingsNotFound(f"project {project_id!r} not found") from None
-    return await project_settings_view(project_id)
+    return {**await project_settings_view(project_id), **await _provider_notices(before, project_id)}
 
 
 _MOVED_ROLE_FIELDS = ("harness_prompt", "model", "max_concurrency")

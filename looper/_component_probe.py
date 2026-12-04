@@ -30,12 +30,7 @@ class Tool:
         return Risk.READ if arguments.get("action") in self.read_actions else self.risk
 
     def listing(self) -> dict[str, Any]:
-        schema = dict(self.schema)
-        properties = schema.get("properties")
-        if properties:
-            schema["properties"] = {key: value for key, value in properties.items()
-                                    if not (isinstance(value, Mapping) and value.get(OPERATOR_ONLY_KEY))}
-        return {"name": self.name, "description": self.description, "inputSchema": schema}
+        return {"name": self.name, "description": self.description, "inputSchema": dict(self.schema)}
 '''
 TOOLS_FOR = '''
 def tools_for(kind: MemberKind) -> tuple[Tool, ...]:

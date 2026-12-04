@@ -32,7 +32,8 @@ from ..projects import HTTP_400, RequestError, project_name
 from ..llmrec.dialects import ChatDialect
 from ..runtimes import ApiProtocol, AuthKind, VendorType
 from ..tiers.journal import clip
-from . import API_CHANNEL, OPERATOR_ONLY_KEY, Call, ErrorCode, OpError, Risk, Tool, check_arguments, prompt_fields
+from . import API_CHANNEL, OPERATOR_ONLY_KEY, Call, ErrorCode, OperatorFieldsTool, OpError, Risk, Tool, check_arguments
+from . import prompt_fields
 from .tasks import _TASK_ID, _request_error, _task, _task_argument
 
 T = TypeVar("T")
@@ -994,7 +995,7 @@ TOOLS: tuple[Tool, ...] = (
         },
         risk=Risk.WRITE, run=_providers, escalate=_changing_provider_route, read_actions=frozenset({"list"}),
     ),
-    Tool(
+    OperatorFieldsTool(
         name="looper_models",
         description="LLM models: list (optionally compatible with a runtime); create; update settings; delete an "
                     "unused model with confirmation. A model is one provider, exact name and protocol; use its "

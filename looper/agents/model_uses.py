@@ -48,6 +48,9 @@ class Requirement(str, Enum):
     READ_ONLY_ENFORCED = "READ_ONLY_ENFORCED"
     CLAUDE_CODE_SANDBOX = "CLAUDE_CODE_SANDBOX"
     NOT_GATEWAY_TRANSLATED = "NOT_GATEWAY_TRANSLATED"
+    # Conditional, and only for the Manager entry: listed while restricted sessions can occur
+    # (see ``restricted_sessions_possible``); it is never part of a use's static ``requires``.
+    PLATFORM_TOOLS = "PLATFORM_TOOLS"
 
 
 class Follows(str, Enum):
@@ -82,6 +85,7 @@ class Incompatibility(str, Enum):
     PROVIDER_DISABLED = "provider_disabled"
     API_KEY_MISSING = "api_key_missing"
     PRICE_BLOCKS_CAP = "price_blocks_cap"
+    RESTRICTED_SESSIONS_UNSUPPORTED = "restricted_sessions_unsupported"
 
 
 @dataclass(frozen=True)
@@ -393,6 +397,69 @@ def price_cap_warning(profile: AgentProfile, use_ids: Sequence[str]) -> list[dic
     return [{"reason": Incompatibility.PRICE_BLOCKS_CAP.value, "use_ids": sorted(use_ids)}]
 
 
+def restricted_sessions_possible() -> bool:
+    """Whether the default Manager can now run a session outside ``main``.
+
+    Session routing, or the operator profile (on, or still held by main's current session), moves group
+    turns and other senders' chats into sessions restricted to platform tools (``tiers.manager``). Until
+    one of those is on, every turn runs in ``main`` and no platform-tools requirement applies.
+    """
+    from . import session_routing
+    from .managers_api import DEFAULT_MANAGER_ID
+
+    return session_routing.isolation_reason(DEFAULT_MANAGER_ID) is not None
+
+
+def _runtime_supports_platform_tools(profile: AgentProfile) -> bool:
+    """Whether ``profile``'s adapter declares the platform-tools launch mode. The adapter is the only source."""
+    from .chat_scopes import LaunchMode
+    from .runtimes import ADAPTERS
+
+    adapter = ADAPTERS.get(profile.runtime.type)
+    return adapter is not None and LaunchMode.PLATFORM_TOOLS in adapter.launch_modes
+
+
+def restricted_session_reason(use: ModelUse, profile: AgentProfile) -> Incompatibility | None:
+    """The restricted-session incompatibility for the Manager entry, only while such sessions can occur.
+
+    It stays out of ``incompatibilities`` on purpose: saving a Manager profile is warned, never refused, on
+    this check. The launch path keeps the only hard stop and reads the same adapter declaration.
+    """
+    if use.id != "manager" or not restricted_sessions_possible():
+        return None
+    if _runtime_supports_platform_tools(profile):
+        return None
+    return Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED
+
+
+_WARNING_MESSAGE = (
+    "Restricted sessions (routed chats and isolated group turns) can occur now, but this Agent Profile's "
+    "runtime does not declare the platform-tools launch mode, so those sessions refuse to start."
+)
+_WARNING_FIXES = (
+    "Set the bot's operator id in Settings → Channels (My ID): your own group messages then run in a "
+    "full-capability session, while other senders still need the mode below.",
+    "Choose an Agent Profile whose runtime declares the platform-tools launch mode.",
+)
+
+
+def restricted_session_warning(profile: AgentProfile) -> dict[str, Any] | None:
+    """The typed save-time warning for a Manager profile, or None. A warning never refuses or changes the save."""
+    if not restricted_sessions_possible() or _runtime_supports_platform_tools(profile):
+        return None
+    return {"reason": Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value,
+            "message": _WARNING_MESSAGE, "fixes": [*_WARNING_FIXES]}
+
+
+async def manager_restricted_session_warning() -> dict[str, Any] | None:
+    """The warning against the default Manager's profile as it resolves now (read-only, static settings load)."""
+    from .agent_settings import AgentType, load_agent_settings
+
+    settings = await load_agent_settings(
+        AgentType.MANAGER, manager_session=False, manager_id="manager", wait=False, static=True)
+    return restricted_session_warning(settings.profile)
+
+
 _UNREADABLE_ENGINE_OPTIONS = "the stored engine options cannot be read"
 
 
@@ -538,13 +605,25 @@ def assemble_use(
     ``present`` is the set of provider ids that have a stored key. None skips that check.
     """
     profile, layer, problem = _effective(use, settings, present=present)
+    requires = sorted(item.value for item in use.requires)
+    # The Manager entry only needs platform tools while a session outside main can actually be started.
+    restricted_reason: Incompatibility | None = None
+    if use.id == "manager":
+        restricted_reason = restricted_session_reason(use, settings[use.role].profile)
+        if restricted_reason is not None:
+            requires = sorted([*requires, Requirement.PLATFORM_TOOLS.value])
+            code = restricted_reason.value
+            if problem is None:
+                problem = f"the profile is incompatible with this use: {code}"
+            elif code not in problem:
+                problem = f"{problem}, {code}"
     return {
         "id": use.id,
         "role": use.role.value,
         "group": use.group.value,
         "purpose": use.purpose,
         "layers": [item.value for item in use.layers],
-        "requires": sorted(item.value for item in use.requires),
+        "requires": requires,
         "follows": None if use.follows is None else use.follows.value,
         "side_effects": sorted(item.value for item in use.side_effects),
         "no_default": use.no_default,

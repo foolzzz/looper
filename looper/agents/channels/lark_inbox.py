@@ -29,6 +29,7 @@ class CatchupDropReason(str, Enum):
     PAGE_CAP = "page_cap"
     PAGINATION = "pagination"
     PERMISSION = "permission"
+    TOO_LARGE = "too_large"  # one message over the event-size cap that could not be fetched by id
 
 
 class LarkInbox(SQLiteInbox):
@@ -63,6 +64,8 @@ class LarkInbox(SQLiteInbox):
                              "PRIMARY KEY (chat_id, thread_id, start, end, reason))")
             self._db.execute("INSERT INTO catchup_dropped SELECT *, '' FROM catchup_dropped_legacy")
             self._db.execute("DROP TABLE catchup_dropped_legacy")
+        if "note" not in {row[1] for row in self._db.execute("PRAGMA table_info(catchup_dropped)")}:
+            self._db.execute("ALTER TABLE catchup_dropped ADD COLUMN note TEXT NOT NULL DEFAULT ''")
         self._db.execute("CREATE TABLE IF NOT EXISTS catchup_thread_debt (thread_id TEXT PRIMARY KEY, "
                          "chat_id TEXT NOT NULL, start REAL NOT NULL, end REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)")
         self._db.commit()
@@ -142,7 +145,7 @@ class LarkInbox(SQLiteInbox):
                 self._db.execute(f"DELETE FROM {table} WHERE {key} = ?", (value,))
 
     def _drop(self, chat_id: str, start: float, end: float, attempts: int, reason: CatchupDropReason,
-              thread_id: str = "") -> None:
+              thread_id: str = "", note: str = "") -> None:
         # Keep one continuous loss per scope, including prefixes cut off by later retries.
         while True:
             rows = self._db.execute(
@@ -154,13 +157,14 @@ class LarkInbox(SQLiteInbox):
                 start, end = min(start, previous_start), max(end, previous_end)
                 attempts = max(attempts, previous_attempts)
             self._db.executemany("DELETE FROM catchup_dropped WHERE rowid = ?", [(row[0],) for row in rows])
-        self._db.execute("INSERT OR REPLACE INTO catchup_dropped VALUES (?, ?, ?, ?, ?, ?, ?)",
-                         (chat_id, start, end, attempts, reason.value, time(), thread_id))
+        self._db.execute("INSERT OR REPLACE INTO catchup_dropped (chat_id, start, end, attempts, reason, recorded_at, "
+                         "thread_id, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                         (chat_id, start, end, attempts, reason.value, time(), thread_id, note))
 
     @serialized
-    def drop_window(self, chat_id: str, start: float, end: float, reason: CatchupDropReason) -> None:
+    def drop_window(self, chat_id: str, start: float, end: float, reason: CatchupDropReason, note: str = "") -> None:
         with self._db:
-            self._drop(chat_id, start, end, 0, reason)
+            self._drop(chat_id, start, end, 0, reason, note=note)
 
     @serialized
     def thread_debts(self) -> list[tuple[str, str, float, float]]:
@@ -201,9 +205,9 @@ class LarkInbox(SQLiteInbox):
         pending = len(windows)
         windows.extend({"chat_id": chat, "start": start, "end": end, "attempts": attempts,
                         "state": CatchupState.DROPPED.value, "reason": reason, "recorded_at": recorded_at,
-                        **({"thread_id": thread_id} if thread_id else {})}
-                       for chat, start, end, attempts, reason, recorded_at, thread_id in self._db.execute(
-                           "SELECT chat_id, start, end, attempts, reason, recorded_at, thread_id FROM catchup_dropped ORDER BY start, end, chat_id"))
+                        **({"thread_id": thread_id} if thread_id else {}), **({"note": note} if note else {})}
+                       for chat, start, end, attempts, reason, recorded_at, thread_id, note in self._db.execute(
+                           "SELECT chat_id, start, end, attempts, reason, recorded_at, thread_id, note FROM catchup_dropped ORDER BY start, end, chat_id"))
         return {"pending": pending, "dropped": len(windows) - pending, "windows": windows}
 
     @serialized
