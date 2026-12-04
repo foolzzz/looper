@@ -105,7 +105,11 @@ def _scenario(monkeypatch, tmp_path, degraded_seconds: float, *, pause: bool = T
         assert texts == sent_by_child, f"stored {len(texts)} of {len(sent_by_child)} events"
         assert output_gate.paused_seconds() >= degraded_seconds * 0.8
 
-    run_db(check, monkeypatch, timeout=degraded_seconds + 120)
+    try:
+        run_db(check, monkeypatch, timeout=degraded_seconds + 120)
+    finally:
+        output_gate.reset()
+        connection.set_read_only(False)
 
 
 async def _until_held(lease):

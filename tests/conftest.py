@@ -821,6 +821,16 @@ def _root_log_level() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _run_output_gate_open() -> Iterator[None]:
+    """A test that degrades a lease pauses the process-wide run-output gate; no later test in this worker may
+    start with it closed (its run readers would wait for ever)."""
+    yield
+    output_gate = sys.modules.get("looper.agents.output_gate")
+    if output_gate is not None:
+        output_gate.reset()
+
+
+@pytest.fixture(autouse=True)
 def _gate_command_state(monkeypatch: pytest.MonkeyPatch) -> None:
     """Gate lists belong to one server lifetime, not to earlier tests in this worker."""
     # An unimported module has no state to reset; do not load the agent stack for CLI-only tests.
