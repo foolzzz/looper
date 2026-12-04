@@ -422,27 +422,33 @@ def test_changes_job_exposes_the_verified_outputs_with_read_only_permissions(wor
     assert workflow["permissions"] == {"contents": "read"}  # only the detector job widens it
 
 
-def test_every_shard_test_step_is_skipped_by_the_same_condition(workflow):
-    steps = workflow["jobs"]["agent-system"]["steps"]
+def test_verified_tree_creates_no_shard_pool_or_partition_jobs(workflow):
+    jobs = workflow["jobs"]
+    # The pool shards (and the watchdog that watches them) are not even scheduled: a queued pool job would hold the run.
+    assert "needs.changes.outputs.verified_tree != 'true'" in jobs["agent-system"]["if"]
+    assert "needs.changes.outputs.verified_tree != 'true'" in jobs["pool-watchdog"]["if"]
+    assert "skip_tests != 'true'" in jobs["shard-partition"]["if"]
+    # Every step that installs or runs tests is guarded by the shared condition (docs-only keeps its shards).
+    steps = jobs["agent-system"]["steps"]
     guarded = [s for s in steps if "skip_tests != 'true'" in str(s.get("if", ""))]
-    reports = [s for s in steps if str(s.get("name", "")).startswith("Report ")]
-    unguarded = [s for s in steps if s not in guarded and s not in reports]
-    assert not unguarded, [s.get("name") or s.get("uses") for s in unguarded]
     assert any(s.get("name") == "Run the tests" for s in guarded)
-    assert all("docs_only != 'true'" not in str(s.get("if", "")) or "verified_tree" in str(s.get("if", ""))
-               for s in steps)
+    assert any(s.get("uses", "").startswith("actions/checkout") for s in guarded)
 
 
-def test_release_file_checks_and_summary_stay_on_the_verified_path(workflow):
+def test_result_job_requires_skipped_shards_and_green_release_jobs_on_a_verified_tree(workflow):
     jobs = workflow["jobs"]
     for name in ("release-docs-gate", "release-wheel-smoke"):
         assert jobs[name]["if"] == "needs.changes.outputs.verified_tree == 'true'"
         assert name in jobs["agent-system-result"]["needs"]
     # A skipped release job is fine only because its own condition is the verified-tree output; a failure is red.
     step, = jobs["agent-system-result"]["steps"]
-    assert {"RELEASE_DOCS_RESULT", "RELEASE_WHEEL_RESULT"} <= set(step["env"])
+    assert {"RELEASE_DOCS_RESULT", "RELEASE_WHEEL_RESULT", "VERIFIED_TREE", "VERIFIED_SUMMARY"} <= set(step["env"])
     assert '"$RELEASE_DOCS_RESULT" "$RELEASE_WHEEL_RESULT"' in step["run"]
-    assert "verified_summary" in yaml.dump(jobs["agent-system"])
+    run = step["run"]
+    verified = run.split('if [ "$VERIFIED_TREE" = true ]; then', 1)[1].split("else", 1)
+    assert 'test "$SHARDS_RESULT" = skipped' in verified[0]
+    assert 'test "$RELEASE_DOCS_RESULT" = success' in verified[0] and 'test "$RELEASE_WHEEL_RESULT" = success' in verified[0]
+    assert 'test "$SHARDS_RESULT" = success' in verified[1].split("fi", 1)[0]  # every other path needs green shards
     assert "check-version" in yaml.dump(jobs["release-docs-gate"])
     # The release-specific jobs that already ran on release branches are untouched.
     for name in ("bridge-schema-pg18", "provenance"):

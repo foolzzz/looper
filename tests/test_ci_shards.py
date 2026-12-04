@@ -61,7 +61,8 @@ def collection(tmp_path: Path):
     return collect
 
 
-def test_shards_partition_pr_collection(collection) -> None:
+@pytest.mark.parametrize("total", [8, 4])  # hosted runs split by 8, pool runs by 4
+def test_shards_partition_pr_collection(collection, total: int) -> None:
     baseline = collection(None)
     assert len(baseline) == len(set(baseline))
     assert any(node.startswith("tests/test_prompt_eval.py::") for node in baseline)
@@ -75,7 +76,7 @@ def test_shards_partition_pr_collection(collection) -> None:
     for node in baseline:
         nodes.setdefault(node.split("::", 1)[0], []).append(node)
     assigned = conftest._assign_shard_units(
-        dict(file_counts), durations, 8, nodes=nodes, test_durations=test_durations)
+        dict(file_counts), durations, total, nodes=nodes, test_durations=test_durations)
     spans = conftest._file_spans(
         dict(file_counts), durations, nodes=nodes, test_durations=test_durations)
     seen: Counter[str] = Counter()
@@ -95,10 +96,15 @@ def test_shards_partition_pr_collection(collection) -> None:
             assert count == sum(1 for node in baseline if node.startswith(f"{path}::"))
     combined: set[str] = set()
     counts = []
-    for shard in range(1, 9):
-        nodes = collection(f"{shard}/8")
+    # Each real collection costs about 20 s of the shard's critical path. The 8-way split checks every shard against
+    # the real collection; the 4-way (pool) split checks the in-process assignment for all four and the real
+    # collection for the first shard only, which runs the same filter code.
+    real = set(range(1, total + 1)) if total == 8 else {1}
+    for shard in range(1, total + 1):
+        expected = [node for node in baseline if node_shard[node] == shard]
+        nodes = collection(f"{shard}/{total}") if shard in real else expected
         assert nodes, f"shard {shard} is empty"
-        assert nodes == [node for node in baseline if node_shard[node] == shard]
+        assert nodes == expected
         assert combined.isdisjoint(nodes), f"shard {shard} overlaps another shard"
         combined.update(nodes)
         counts.append(len(nodes))
@@ -468,14 +474,17 @@ def test_invalid_shard_fails_at_configuration(shard: str) -> None:
 def test_workflow_runs_eight_shards_behind_stable_required_check() -> None:
     workflow = (ROOT / ".github/workflows/python-tests.yml").read_text(encoding="utf-8")
     shards = workflow.split("  agent-system:\n", 1)[1].split("\n  bridge-schema-pg18:", 1)[0]
-    assert "shard: [1, 2, 3, 4, 5, 6, 7, 8]" in shards
-    assert "name: Agent system tests (shard ${{ matrix.shard }}/8)" in shards
-    assert "LOOPER_TEST_SHARD: ${{ matrix.shard }}/8" in shards
+    # The default matrix (used when the route job gave none) is the eight hosted shards; a pool run is split by
+    # the route job's own total (4), never mixed with hosted shards.
+    default = json.loads(re.search(r"\|\| '(\{.*\})'\) \}\}", shards).group(1))
+    assert default == {"include": [{"shard": n, "total": 8, "runner": "ubuntu-24.04"} for n in range(1, 9)]}
+    assert "name: Agent system tests (shard ${{ matrix.shard }}/${{ matrix.total }})" in shards
+    assert "LOOPER_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.total }}" in shards
     assert "timeout-minutes: 35" in shards
     assert "fail-fast: false" in shards
     result = workflow.split("  agent-system-result:\n", 1)[1].split("\n  dashboard:", 1)[0]
     assert re.search(r"^    name: Agent system tests$", result, re.MULTILINE)
-    assert "needs: [changes, agent-system, bridge-schema-pg18, provenance, dashboard, wheel-smoke, release-docs-gate, release-wheel-smoke]" in result
+    assert "needs: [changes, route, agent-system, shard-partition, bridge-schema-pg18, provenance, dashboard, wheel-smoke, release-docs-gate, release-wheel-smoke]" in result
     assert "if: always()" in result
     assert "SHARDS_RESULT: ${{ needs.agent-system.result }}" in result
     assert 'test "$SHARDS_RESULT" = success' in result
@@ -491,9 +500,22 @@ def test_shards_upload_total_test_durations_even_on_failure() -> None:
     assert "junit_duration_report=total" in run  # setup + call + teardown
     upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
     assert "always()" in upload["if"]
-    assert upload["with"]["name"] == "agent-shard-junit-${{ matrix.shard }}-of-8"
+    assert upload["with"]["name"] == "agent-shard-junit-${{ matrix.shard }}-of-${{ matrix.total }}"
     assert upload["with"]["path"] == "agent-shard-junit.xml"
     assert int(upload["with"]["retention-days"]) <= 7
+
+
+def test_partition_tests_run_in_their_own_hosted_job_and_not_on_a_shard() -> None:
+    # They collect the whole suite several times (about 11 min); on a shard they were the critical path.
+    jobs = _workflow()["jobs"]
+    shard_run = next(step for step in jobs["agent-system"]["steps"] if step.get("name") == "Run the tests")["run"]
+    assert "--ignore=tests/test_ci_shards.py" in shard_run
+    own = jobs["shard-partition"]
+    assert own["runs-on"] == "ubuntu-24.04" and own["needs"] == "changes"  # hosted, parallel to the shards
+    assert own["if"] == "needs.changes.outputs.skip_tests != 'true'"  # also skipped on a verified tree
+    assert any("tests/test_ci_shards.py" in str(step.get("run", "")) for step in own["steps"])
+    assert "shard-partition" in jobs["agent-system-result"]["needs"]  # the required check still covers it
+    assert jobs["agent-system-result"]["steps"][0]["env"]["PARTITION_RESULT"] == "${{ needs.shard-partition.result }}"
 
 
 def test_shard_hang_names_itself_and_is_interrupted_before_the_job_limit() -> None:
@@ -537,9 +559,12 @@ def test_workflow_keeps_docs_only_required_jobs_successful() -> None:
     assert "web: ${{ steps.filter.outputs.web }}" in workflow
     for job in ("agent-system", "bridge-schema-pg18", "provenance", "dashboard"):
         body = re.split(r"\n  (?=\S)", workflow.split(f"  {job}:\n", 1)[1])[0]
-        assert "needs: changes" in body
         if job == "agent-system":
-            assert not re.search(r"^    if:", body, re.MULTILINE)
+            # It also waits for the runner picker, and still runs when the picker failed (all shards hosted).
+            assert "needs: [changes, route]" in body
+            assert "if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.verified_tree != 'true' }}" in body
+        else:
+            assert "needs: changes" in body
         steps = body.split("    steps:\n", 1)[1].split("      - ")[1:]
         assert steps
         assert all("if: needs.changes.outputs.docs_only != 'true'" in step
@@ -581,7 +606,7 @@ def test_workflow_docs_filter_uses_actual_changed_paths(
     tmp_path: Path, event: str, change: str, expected: str,
 ) -> None:
     workflow = (ROOT / ".github/workflows/python-tests.yml").read_text(encoding="utf-8")
-    changes = workflow.split("  changes:\n", 1)[1].split("\n  agent-system:", 1)[0]
+    changes = workflow.split("  changes:\n", 1)[1].split("\n  route:", 1)[0]
     script = textwrap.dedent(changes.split("        run: |\n", 1)[1])
 
     def git(*args: str) -> str:
@@ -626,9 +651,11 @@ def _workflow() -> dict:
 
 
 def test_workflow_runs_on_pull_requests_and_dispatch_only() -> None:
-    assert _workflow()["on"] == {
-        "pull_request": "", "workflow_dispatch": "",
-    }
+    on = _workflow()["on"]
+    assert set(on) == {"pull_request", "workflow_dispatch"}
+    assert on["pull_request"] == ""
+    # The only dispatch input chooses where the agent shards run (see test_phy_routing.py).
+    assert list(on["workflow_dispatch"]["inputs"]) == ["runner"]
 
 
 @pytest.mark.parametrize("event,ref,head,web,docs,canary,dashboard", [
@@ -677,6 +704,9 @@ def test_required_check_uses_actual_needs_results(results) -> None:
     step, = job["steps"]
     env = os.environ.copy()
     for name, expression in step["env"].items():
+        if expression.startswith("${{ needs.changes.outputs."):  # verified-tree outputs: not a verified run here
+            env[name] = "false" if name == "VERIFIED_TREE" else ""
+            continue
         match = re.fullmatch(r"\$\{\{ needs\.([\w-]+)\.result \}\}", expression)
         assert match, expression
         env[name] = all_results[match[1]]
@@ -684,6 +714,30 @@ def test_required_check_uses_actual_needs_results(results) -> None:
                             env=env, capture_output=True, text=True, timeout=10)
     expected = (all(all_results[name] == "success" for name in ("changes", "agent-system"))
                 and all(value in ("success", "skipped") for value in all_results.values()))
+    assert (result.returncode == 0) is expected, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("shards,docs,wheel,expected", [
+    ("skipped", "success", "success", True),
+    ("success", "success", "success", False),  # shards must not exist on a verified tree
+    ("skipped", "skipped", "success", False),  # the release jobs must really have run
+    ("skipped", "success", "skipped", False),
+    ("skipped", "failure", "success", False),
+    ("skipped", "success", "failure", False),
+    ("failure", "success", "success", False),
+])
+def test_required_check_on_a_verified_tree(shards, docs, wheel, expected) -> None:
+    job = _workflow()["jobs"]["agent-system-result"]
+    step, = job["steps"]
+    env = os.environ.copy()
+    results = {"changes": "success", "agent-system": shards, "release-docs-gate": docs, "release-wheel-smoke": wheel}
+    for name, expression in step["env"].items():
+        if expression.startswith("${{ needs.changes.outputs."):
+            env[name] = "true" if name == "VERIFIED_TREE" else "tree summary"
+            continue
+        env[name] = results.get(re.fullmatch(r"\$\{\{ needs\.([\w-]+)\.result \}\}", expression)[1], "skipped")
+    result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+                            env=env, capture_output=True, text=True, timeout=10)
     assert (result.returncode == 0) is expected, result.stdout + result.stderr
 
 
