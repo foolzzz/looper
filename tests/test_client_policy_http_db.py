@@ -1,0 +1,213 @@
+"""``client_policy`` over HTTP: an API client works on its own tasks only, every other write needs the operator, an
+upload is refused before its body is read, and the operator's identical requests are unchanged.
+
+Runs only when LOOPER_TEST_DATABASE_URL points at a disposable database.
+"""
+
+import json
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+
+import pytest
+
+from looper.agents import api_v1
+from looper.agents.bus import MessageBus
+from looper.agents.message import channel_address
+from looper.agents.ops import client_policy
+from looper.agents.ops.clients import ClientOps
+from looper.agents.ops.service import Platform
+from looper.agents.tiers.task import TaskRouter
+from looper.db import api_clients, projects, task_changes, tasks
+from tests.db_support import DSN, run_db
+from tests.test_api_v1_auth import _bearer, _send, _serving
+from tests.test_operator_auth import TOKEN
+
+pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
+MESSAGE = client_policy.MESSAGE
+
+
+@asynccontextmanager
+async def _api(tmp_path, pool):
+    view, token = await api_clients.create("policy", pool=pool)
+    async with _serving(tmp_path) as server:
+        bus = MessageBus(runtime_root=tmp_path)
+        server._supervisor = SimpleNamespace(bus=bus)
+        server._web_adapter = SimpleNamespace(_address=channel_address("web"))
+        server._task_router = TaskRouter(runtime_root=tmp_path)
+        server._client_ops = ClientOps(Platform(bus=bus, task_router=server._task_router, runtime_root=tmp_path))
+
+        paths = {operation.operation_id: operation.path for operation in api_v1.operations()}
+
+        async def call(action, body=None, *, client=False, session="policy"):
+            status, _, answer = await _send(server, f"POST {paths[action]}",
+                {**_bearer(token if client else TOKEN), "X-Looper-Session": session}, json.dumps(body or {}))
+            return status, answer
+        yield call, view["id"]
+
+
+async def _seed(pool, client_id, work_dir):
+    project = await projects.create_project(name="Example", work_dir=str(work_dir), pool=pool)
+    await pool.execute("INSERT INTO schedules (id, project_id, name, cron, timezone, requirement) "
+                       "VALUES ('sched-1', $1, 'nightly', '0 9 * * *', 'UTC', 'Check it')", project["id"])
+    for task_id, owner, schedule_id in (("task-own", client_id, None), ("task-other", "client-other", None),
+                                        ("task-operator", None, None), ("task-scheduled", None, "sched-1")):
+        await tasks.create_task(task_id=task_id, requirement="build calc", project_id=project["id"], work_dir="/w",
+                                status="stopped", client_id=owner, schedule_id=schedule_id, pool=pool)
+    return project
+
+
+async def _state(pool):
+    rows = await pool.fetch("SELECT id, status, requirement, title, work_dir, client_id FROM tasks ORDER BY id")
+    return ([dict(row) for row in rows],
+            {row["id"]: await task_changes.supplements(row["id"], limit=10, pool=pool) for row in rows},
+            await pool.fetchval("SELECT count(*) FROM task_user_gate_messages"),
+            [dict(row) for row in await pool.fetch("SELECT id, name, background, description FROM projects")])
+
+
+def _refused(status, answer):
+    assert (status, answer.get("error", {}).get("code"), answer.get("error", {}).get("message")) == (
+        403, "forbidden", MESSAGE), answer
+    assert "confirmation_id" not in answer
+
+
+# One row per own-task write path: (operation, body for a task id).
+OWN_TASK_PATHS = [
+    ("task_control.stop", lambda task_id: {"task_id": task_id}),
+    ("task_control.restart", lambda task_id: {"task_id": task_id}),
+    ("task_control.cancel", lambda task_id: {"task_id": task_id}),
+    ("task_control.start", lambda task_id: {"task_id": task_id}),
+    ("task_control.start_over", lambda task_id: {"task_id": task_id}),
+    ("task_instruct", lambda task_id: {"task_id": task_id, "text": "also do this"}),
+    ("gates.reply", lambda task_id: {"task_id": task_id, "gate": "g1", "text": "yes"}),
+    ("gates.end", lambda task_id: {"task_id": task_id, "gate": "g1"}),
+]
+
+
+@pytest.mark.parametrize(("operation", "body"), OWN_TASK_PATHS, ids=[row[0] for row in OWN_TASK_PATHS])
+def test_a_client_controls_instructs_and_answers_gates_of_its_own_tasks_only(tmp_path, monkeypatch, operation, body):
+    async def run(pool):
+        async with _api(tmp_path, pool) as (call, client_id):
+            await _seed(pool, client_id, tmp_path)
+            before = await _state(pool)
+            for task_id in ("task-other", "task-operator", "task-scheduled", "no-such-task"):
+                _refused(*await call(operation, body(task_id), client=True))
+            assert await _state(pool) == before  # nothing changed, nothing pending
+            status, answer = await call(operation, body("task-own"), client=True)  # its own: past the policy
+            assert not (status == 403 and answer.get("error", {}).get("message") == MESSAGE), answer
+            status, answer = await call(operation, body("task-operator"))  # the operator: unchanged
+            assert not (status == 403 and answer.get("error", {}).get("message") == MESSAGE), answer
+
+    run_db(run, monkeypatch, timeout=60)
+
+
+def test_a_client_supplement_and_cancel_of_its_own_task_run(tmp_path, monkeypatch):
+    async def run(pool):
+        async with _api(tmp_path, pool) as (call, client_id):
+            await _seed(pool, client_id, tmp_path)
+            await pool.execute("UPDATE tasks SET status = 'running' WHERE id = 'task-own'")
+            status, answer = await call("task_instruct", {"task_id": "task-own", "text": "also do this"}, client=True)
+            assert status == 200 and answer["status"] == "ok", answer
+            assert len(await task_changes.supplements("task-own", limit=10, pool=pool)) == 1
+            status, answer = await call("task_control.cancel", {"task_id": "task-own"}, client=True)
+            assert answer["status"] == "needs_confirmation", answer
+            status, answer = await call("confirm", {"confirmation_id": answer["confirmation_id"]}, client=True)
+            assert answer["status"] == "ok" and answer["result"]["cancelled"] is True, answer  # sent to its router
+
+    run_db(run, monkeypatch, timeout=60)
+
+
+def test_a_client_creates_a_task_only_from_its_own_input_in_an_existing_project(tmp_path, monkeypatch):
+    async def run(pool):
+        async with _api(tmp_path, pool) as (call, client_id):
+            project = await _seed(pool, client_id, tmp_path)
+            before = await _state(pool)
+            for operation, body in (
+                    ("tasks.create", {"requirement": "r", "project": {"name": "Another", "work_dir": "/a",
+                                                                       "background": "b"}}),
+                    ("tasks.create", {"requirement": "r", "project_id": project["id"],
+                                      "profile_overrides": {"worker": "agent-sonnet"}}),
+                    ("tasks.create", {"requirement": "r", "project_id": project["id"], "config": {}}),
+                    ("task_create", {"requirement": "r", "title": "t", "project": "No such project",
+                                     "work_dir": str(tmp_path)}),
+                    ("task_create", {"requirement": "r", "title": "t", "project": "Example",
+                                     "profiles": {"worker": "agent-sonnet"}})):
+                _refused(*await call(operation, body, client=True))
+            assert await _state(pool) == before
+            status, answer = await call("tasks.create", {"requirement": "r", "project_id": project["id"]},
+                                        client=True)
+            assert status == 200, answer
+            status, answer = await call("task_create", {"requirement": "r", "title": "t", "project": "Example"},
+                                        client=True)
+            assert status == 200 and answer["status"] == "ok", answer
+            created = await pool.fetch("SELECT client_id FROM tasks WHERE id NOT IN "
+                                       "('task-own', 'task-other', 'task-operator', 'task-scheduled')")
+            assert [row["client_id"] for row in created] == [client_id, client_id]
+
+    run_db(run, monkeypatch, timeout=60)
+
+
+# A sample of each refused class, with the operator's identical request: (operation, body).
+REFUSED_SAMPLES = [
+    ("project_admin.update", lambda project: {"project_id": project["id"], "fields": {"description": "d"}}),
+    ("task_update", lambda project: {"task_id": "task-own", "title": "renamed"}),
+    ("tasks.configure", lambda project: {"task_id": "task-own", "work_dir": "/elsewhere"}),
+    ("workspaces.discard", lambda project: {"task_id": "task-own"}),
+    ("schedule_admin.reset_cursor", lambda project: {"schedule_id": "sched-1", "after": "2026-01-01T00:00:00Z"}),
+    ("concurrency", lambda project: {"max_workers": 2}),
+    ("providers.register", lambda project: {"name": "synthetic", "base_url": "http://127.0.0.1:9"}),
+    ("config.import_preview", lambda project: {"document": {"format": "looper-config/v4", "projects": []}}),
+]
+
+
+@pytest.mark.parametrize(("operation", "body"), REFUSED_SAMPLES, ids=[row[0] for row in REFUSED_SAMPLES])
+def test_a_clients_other_writes_are_refused_and_the_operators_are_not(tmp_path, monkeypatch, operation, body):
+    async def run(pool):
+        async with _api(tmp_path, pool) as (call, client_id):
+            project = await _seed(pool, client_id, tmp_path)
+            before = await _state(pool)
+            _refused(*await call(operation, body(project), client=True))
+            assert await _state(pool) == before
+            status, answer = await call(operation, body(project))
+            assert not (status == 403 and answer.get("error", {}).get("message") == MESSAGE), answer
+
+    run_db(run, monkeypatch, timeout=60)
+
+
+def test_a_clients_reads_and_allowlisted_writes_are_unchanged(tmp_path, monkeypatch):
+    async def run(pool):
+        async with _api(tmp_path, pool) as (call, client_id):
+            await _seed(pool, client_id, tmp_path)
+            for operation, body in (("project_admin.list", {}), ("tasks.detail", {"task_id": "task-operator"}),
+                                    ("runtimes.probe", {"runtime_id": "no-such-runtime"}),
+                                    ("schedule_admin.reset_planner_session", {"schedule_id": "no-such-schedule"})):
+                status, answer = await call(operation, body, client=True)
+                assert not (status == 403 and answer.get("error", {}).get("message") == MESSAGE), (operation, answer)
+
+    run_db(run, monkeypatch, timeout=60)
+
+
+def test_a_clients_configuration_upload_is_refused_before_its_body_is_read(tmp_path, monkeypatch):
+    from looper.agents.v1_domains import configuration
+
+    received = []
+
+    async def receive(server, reader, length, principal, headers):
+        received.append(principal.kind)
+        return api_v1.OK, {"status": "ok", "result": {}}
+
+    monkeypatch.setattr(configuration, "receive", receive)
+
+    async def run(pool):
+        _, token = await api_clients.create("uploader", pool=pool)
+        async with _serving(tmp_path) as server:
+            document = json.dumps({"format": "looper-config/v4"})
+            headers = {"Content-Type": "application/json", "X-Looper-Session": "policy"}
+            status, _, answer = await _send(server, "POST /api/v1/config/import_upload",
+                                            {**_bearer(token), **headers}, document)
+            _refused(status, answer)
+            assert received == []
+            status, _, answer = await _send(server, "POST /api/v1/config/import_upload",
+                                            {**_bearer(TOKEN), **headers}, document)
+            assert status == 200 and received == ["operator"], answer
+
+    run_db(run, monkeypatch, timeout=60)

@@ -348,45 +348,68 @@ def test_a_client_turn_cannot_confirm_a_pending_item_even_in_the_same_chat(
     _run(test, mode, tmp_path)
 
 
-def test_a_client_session_cannot_change_a_tasks_requirement(
+def test_a_client_session_writes_only_its_own_tasks_and_nothing_off_its_allowlist(
         mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from looper.agents.ops import client_stopgap
-    from looper.db import projects, tasks
+    """``client_policy`` in the client's chat session: a supplement or control for another client's, the operator's
+    or a scheduled task, a project that does not exist, an Agent Profile choice and a confirmation are refused before
+    anything is validated, asked or registered; the client's own task takes its supplement."""
+    from types import SimpleNamespace
+
+    from looper.agents.ops import client_policy
+    from looper.db import projects, task_changes, tasks
 
     async def test(rig: _Rig, pool: Any) -> None:
         project = await projects.create_project(name="calc", work_dir="/w", pool=pool)
-        await tasks.create_task(task_id="task-q", requirement="build calc", project_id=project["id"], work_dir="/w",
-                                status=tasks.READY, pool=pool)
-        ops = ManagerOps(Platform(bus=None, task_router=None, manager=rig.manager),
-                         url="http://127.0.0.1:9/", token="synthetic-token")
+        await pool.execute("INSERT INTO schedules (id, project_id, name, cron, timezone, requirement) "
+                           "VALUES ('sched-1', $1, 'nightly', '0 9 * * *', 'UTC', 'Check it')", project["id"])
+        for task_id, client_id, schedule_id in (("task-own", "client-a", None), ("task-other", "client-b", None),
+                                                ("task-operator", None, None), ("task-scheduled", None, "sched-1")):
+            await tasks.create_task(task_id=task_id, requirement="build calc", project_id=project["id"],
+                                    work_dir="/w", status="running", client_id=client_id, schedule_id=schedule_id,
+                                    pool=pool)
+        ops = ManagerOps(Platform(bus=None, task_router=SimpleNamespace(has_planner=lambda task_id: False),
+                                  manager=rig.manager), url="http://127.0.0.1:9/", token="synthetic-token")
         ops._working_at = ops._clock()
         rig.manager.ops = ops
         await _thread(pool, "thread-a", "client-a")
         a = _client_resident(rig, "client-a", _Resident("sess-a"))
-        seen: dict[str, Any] = {}
+        refused = [*(("looper_task_instruct", {"task_id": task_id, "text": "also do this"})
+                     for task_id in ("task-other", "task-operator", "task-scheduled", "no-such-task")),
+                   *(("looper_task_control", {"task_id": task_id, "action": action})
+                     for task_id in ("task-other", "task-operator", "task-scheduled")
+                     for action in ("stop", "cancel", "restart")),
+                   ("looper_task_create", {"requirement": "r", "title": "t", "project": "no-such-project"}),
+                   ("looper_task_create", {"requirement": "r", "title": "t", "project": "calc",
+                                           "profiles": {"worker": "agent-sonnet"}})]
+        seen: dict[str, Any] = {"refused": []}
 
         async def calls(on_event: Any) -> None:
             binding = rig.manager._running_token.binding
-            seen["refused"] = await ops.call(
-                "looper_task_update", {"task_id": "task-q", "requirement": "something else"},
-                binding=binding, session_key=_key("client-a"))
-            seen["refused_unknown_task"] = await ops.call(
-                "looper_task_update", {"task_id": "no-such-task", "requirement": "x"},
-                binding=binding, session_key=_key("client-a"))
+            for name, arguments in refused:
+                seen["refused"].append((name, arguments, await ops.call(name, arguments, binding=binding,
+                                                                         session_key=_key("client-a"))))
+            seen["update"] = await ops.call("looper_task_update", {"task_id": "task-own", "title": "renamed"},
+                                            binding=binding, session_key=_key("client-a"))
             seen["pending"] = dict(ops._pending)
-            seen["listed"] = await ops.call("looper_tasks", {"action": "list"}, binding=binding,
-                                            session_key=_key("client-a"))
+            seen["own"] = await ops.call("looper_task_instruct", {"task_id": "task-own", "text": "also do this"},
+                                         binding=binding, session_key=_key("client-a"))
 
         a.on_turn = calls
-        await rig.reply(await _sent(rig, pool, _client("change the requirement", "client-a", "thread-a")))
-        for name in ("refused", "refused_unknown_task"):  # the second one: refused before the task is even looked up
-            answer = seen[name]
-            assert answer["status"] == "error" and answer["error"]["code"] == "forbidden", answer
-            assert answer["error"]["message"] == client_stopgap.MESSAGE, answer
+        await rig.reply(await _sent(rig, pool, _client("change these tasks", "client-a", "thread-a")))
+        assert len(seen["refused"]) == len(refused)
+        for name, arguments, answer in seen["refused"]:
+            assert answer["status"] == "error" and answer["error"]["code"] == "forbidden", (name, arguments, answer)
+            assert answer["error"]["message"] == client_policy.MESSAGE, (name, arguments, answer)
+        assert seen["update"]["error"]["code"] == "forbidden", seen["update"]  # no longer on the session's list
         assert seen["pending"] == {}
-        row = await tasks.get_task("task-q", pool=pool)
-        assert row["requirement"] == "build calc"
-        assert seen["listed"]["status"] == "ok", seen["listed"]  # positive control: a listed tool still runs
+        for task_id in ("task-other", "task-operator", "task-scheduled"):
+            row = await tasks.get_task(task_id, pool=pool)
+            assert row["status"] == "running" and row["requirement"] == "build calc", row
+            assert await task_changes.supplements(task_id, limit=10, pool=pool) == []
+        assert await pool.fetchval("SELECT count(*) FROM tasks") == 4
+        assert (await tasks.get_task("task-own", pool=pool)).get("title") != "renamed"
+        assert seen["own"]["status"] == "ok", seen["own"]  # positive control: its own task takes the supplement
+        assert len(await task_changes.supplements("task-own", limit=10, pool=pool)) == 1
 
     _run(test, mode, tmp_path)
 
