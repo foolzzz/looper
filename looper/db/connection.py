@@ -44,7 +44,8 @@ async def _check_connection_fence(conn: asyncpg.Connection) -> None:
         raise RuntimeError(_FENCED_MESSAGE)
     pid = conn.get_server_pid()
     if pid not in _pooled:  # registered before the mode is read, so a degrade that follows ends this connection
-        _pooled[pid] = conn
+        # The pool hands out a proxy that refuses calls once released; the real connection can be ended at any time.
+        _pooled[pid] = conn._con if isinstance(conn, asyncpg.pool.PoolConnectionProxy) else conn
         conn.add_termination_listener(lambda c: (_pooled.pop(pid, None), _conn_read_only.discard(pid)))
     if _read_only:
         # Every checkout, not once per connection: the release-time RESET ALL turns the setting off again.

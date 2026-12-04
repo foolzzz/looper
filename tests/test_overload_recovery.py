@@ -14,9 +14,9 @@ from looper.agents import control_plane, overload_recovery as recovery, serve
 def test_the_exit_record_round_trips_once(tmp_path):
     recovery.write(tmp_path, "unconfirmed", now=lambda: 1000.0, load=lambda: 3.456)
     assert json.loads((tmp_path / recovery.FILE).read_text()) == {
-        "kind": "unconfirmed", "at": 1000.0, "load_per_cpu": 3.46}
+        "kind": "unconfirmed", "at": 1000.0, "load_per_cpu": 3.46, "streams_paused_seconds": 0.0}
     record = recovery.read(tmp_path, now=lambda: 1100.0)
-    assert record == recovery.ExitRecord("unconfirmed", 1000.0, 3.46)
+    assert record == recovery.ExitRecord("unconfirmed", 1000.0, 3.46, 0.0)
     assert not (tmp_path / recovery.FILE).exists()  # consumed
     assert recovery.read(tmp_path) is None
 
