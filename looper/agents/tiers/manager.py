@@ -1025,8 +1025,8 @@ class ManagerAgent:
         self._current: contextvars.ContextVar[ManagerSession | None] = contextvars.ContextVar(
             f"manager_session:{self.agent_id}", default=None)
         self._sessions: dict[str, ManagerSession] = {MAIN_SESSION: ManagerSession(
-            key=MAIN_SESSION, claude=CLAUDE_CODE.resident_session(self.agent_id), claude_runtime=CLAUDE_CODE,
-            last_activity=clock())}
+            key=MAIN_SESSION, route=session_routing.MAIN_KEY, claude=CLAUDE_CODE.resident_session(self.agent_id),
+            claude_runtime=CLAUDE_CODE, last_activity=clock())}
         self._clock = clock
         self._idle_started_at = clock()
         self._mid_turn = MidTurnInputs(self)

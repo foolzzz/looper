@@ -7,6 +7,7 @@ import { Switch } from "@/components/ui/switch";
 import { CollapsibleRow } from "@/components/collapsible-row";
 import { LeadsSettings } from "@/components/leads-settings";
 import { LayerSettingsForm } from "@/components/layer-settings";
+import { ProviderNotices } from "@/components/provider-notices";
 import {
   fetchAgentSettings,
   fetchProcessorSettings,
@@ -21,6 +22,7 @@ import {
   type AgentSettings,
   type EffectiveSettings,
   type ProcessorSettings,
+  type ProviderNotice,
   type RoleConfig,
   type Registry,
   type SettingWarning,
@@ -387,6 +389,8 @@ export function cannotRun(role: string, effective: EffectiveSettings, registry: 
 export function RolesSection({ sub }: { sub: string }) {
   const [configs, setConfigs] = useState<RoleConfig[]>([]);
   const [settings, setSettings] = useState<AgentSettings | null>(null);
+  // What the last save of a role's profile told: where the next runs of its subscriptions go.
+  const [providerNotice, setProviderNotice] = useState<{ role: string; notices?: ProviderNotice[]; omitted?: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -551,6 +555,7 @@ export function RolesSection({ sub }: { sub: string }) {
                         onSave={async (changes) => {
                           const next = await updateRoleSettings(config.role, changes);
                           setSettings(next);
+                          setProviderNotice({ role: config.role, notices: next.notices, omitted: next.notices_omitted });
                           if (config.role === "manager") setManagerWarnings(next.warnings ?? []);
                           return roleLayer(next, config.role)!.values;
                         }}
@@ -560,6 +565,9 @@ export function RolesSection({ sub }: { sub: string }) {
                             : "Working principles, boundaries and tone, placed before the role prompt."
                         }
                       />
+                      {providerNotice?.role === config.role && (
+                        <ProviderNotices notices={providerNotice.notices} omitted={providerNotice.omitted} />
+                      )}
                     </section>
                   )}
 
