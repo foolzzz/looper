@@ -18,6 +18,10 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+### Changed
+
+- API clients can no longer make these changes for now (project background, Agent Profile custom prompts, project skills or knowledge, Manager definitions or templates, task requirements); the operator makes them in the dashboard or the CLI. A request-and-confirm flow for clients follows.
+
 ## [2.15.58] - 2026-12-04
 
 Frozen at `c1f7f9d5d` (the merge of [#2103](https://github.com/foolzzz/looper/pull/2103)): everything merged to main after the v2.15.57 cut `96f53f13c` except the v2.15.57 release merge ([#2109](https://github.com/foolzzz/looper/pull/2109)): [#2103](https://github.com/foolzzz/looper/pull/2103). No migration and no dependency change.
