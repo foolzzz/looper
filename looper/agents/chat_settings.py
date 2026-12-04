@@ -39,6 +39,10 @@ out; off by default (proactive delivery RFC section 2). Operator-only, through `
 (off by default, 09:15 to 12:00 local).
 Operator-only, through ``morning_brief.get`` and ``morning_brief.update``. Not part of the chat settings clients see.
 
+``morning_brief.task_sections``: whether the brief also renders the code-written "anomalies" and "tasks that ended"
+sections (off by default). It shares ``morning_brief.get`` / ``morning_brief.update``; while it is off those sections
+are neither read nor rendered, so the brief is byte-identical.
+
 ``manager.session_routing.enabled`` and ``manager.sessions.max_resident``: whether the default Manager gives each
 group and each other sender's direct chat a session of its own, and how many sessions keep a process resident
 (``session_routing``; off, and 2). Operator-only. Turning routing on names the enabled bots that have no operator
@@ -95,9 +99,11 @@ DEFAULT_DELIVERY_ENABLED = False
 MORNING_BRIEF_ENABLED_KEY = "morning_brief.enabled"
 MORNING_BRIEF_TIME_KEY = "morning_brief.time"
 MORNING_BRIEF_CUTOFF_KEY = "morning_brief.cutoff"
+MORNING_BRIEF_TASK_SECTIONS_KEY = "morning_brief.task_sections"
 DEFAULT_MORNING_BRIEF_ENABLED = False
 DEFAULT_MORNING_BRIEF_TIME = "09:15"
 DEFAULT_MORNING_BRIEF_CUTOFF = "12:00"
+DEFAULT_MORNING_BRIEF_TASK_SECTIONS = False
 _MORNING_BRIEF_TIME = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 FIELDS = ("stop_enabled", "completion_turns", "research_order", "ledger_enabled")
 OPERATOR_FIELDS = ("ledger_enabled",)  # only the operator sets the ledger
@@ -153,6 +159,7 @@ _delivery_enabled = DEFAULT_DELIVERY_ENABLED
 _morning_brief_enabled = DEFAULT_MORNING_BRIEF_ENABLED
 _morning_brief_time = DEFAULT_MORNING_BRIEF_TIME
 _morning_brief_cutoff: str | None = None
+_morning_brief_task_sections = DEFAULT_MORNING_BRIEF_TASK_SECTIONS
 
 
 def stop_enabled() -> bool:
@@ -431,22 +438,36 @@ def set_morning_brief_cutoff(value: str | None) -> None:
     _morning_brief_cutoff = value
 
 
+def morning_brief_task_sections() -> bool:
+    return _morning_brief_task_sections
+
+
+def set_morning_brief_task_sections(value: bool) -> None:
+    """Apply a value in memory only (``load`` and ``update_morning_brief`` store it; tests use this directly)."""
+    global _morning_brief_task_sections
+    _morning_brief_task_sections = value
+
+
 def morning_brief_view() -> dict[str, Any]:
     return {"enabled": _morning_brief_enabled, "time": _morning_brief_time, "cutoff": _morning_brief_cutoff_view(morning_brief_cutoff()),
-            "cutoff_source": "stored" if _morning_brief_cutoff is not None else "derived"}
+            "cutoff_source": "stored" if _morning_brief_cutoff is not None else "derived",
+            "task_sections": _morning_brief_task_sections}
 
 
 def checked_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
     """Validate the complete prospective window before confirmation or any write."""
-    unknown = [key for key in body if key not in ("enabled", "time", "cutoff")]
+    unknown = [key for key in body if key not in ("enabled", "time", "cutoff", "task_sections")]
     if unknown:
-        raise ValueError(f"unknown setting {unknown[0]!r}; the morning brief has enabled, time, cutoff")
+        raise ValueError(f"unknown setting {unknown[0]!r}; the morning brief has enabled, time, cutoff, task_sections")
     if not body:
-        raise ValueError("give at least one of enabled, time, cutoff (null: the default)")
+        raise ValueError("give at least one of enabled, time, cutoff, task_sections (null: the default)")
     enabled = body["enabled"] if "enabled" in body else None
     when = body["time"] if "time" in body else None
     if "enabled" in body and enabled is not None and not isinstance(enabled, bool):
         raise ValueError("enabled must be true, false or null")
+    task_sections = body["task_sections"] if "task_sections" in body else None
+    if "task_sections" in body and task_sections is not None and not isinstance(task_sections, bool):
+        raise ValueError("task_sections must be true, false or null")
     cutoff = body.get("cutoff")
     for name, value in (("time", when), ("cutoff", cutoff)):
         if name in body and value is not None and (not isinstance(value, str) or _MORNING_BRIEF_TIME.fullmatch(value) is None):
@@ -457,7 +478,9 @@ def checked_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("cutoff must be later than time")
     effective_cutoff = time.fromisoformat(chosen_cutoff) if chosen_cutoff is not None else derived_morning_brief_cutoff(effective_time)
     return {"enabled": (DEFAULT_MORNING_BRIEF_ENABLED if enabled is None else enabled) if "enabled" in body else _morning_brief_enabled,
-            "time": effective_time, "cutoff": _morning_brief_cutoff_view(effective_cutoff)}
+            "time": effective_time, "cutoff": _morning_brief_cutoff_view(effective_cutoff),
+            "task_sections": ((DEFAULT_MORNING_BRIEF_TASK_SECTIONS if task_sections is None else task_sections)
+                              if "task_sections" in body else _morning_brief_task_sections)}
 
 
 async def update_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
@@ -471,6 +494,9 @@ async def update_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
         stored[MORNING_BRIEF_TIME_KEY] = body["time"]
     if "cutoff" in body:
         stored[MORNING_BRIEF_CUTOFF_KEY] = body["cutoff"]
+    if "task_sections" in body:
+        sections = body["task_sections"]
+        stored[MORNING_BRIEF_TASK_SECTIONS_KEY] = None if sections is None else ("true" if sections else "false")
     await db_settings.put_settings(stored)
     if "enabled" in body:
         set_morning_brief_enabled(DEFAULT_MORNING_BRIEF_ENABLED if enabled is None else enabled)
@@ -479,6 +505,8 @@ async def update_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
         set_morning_brief_time(DEFAULT_MORNING_BRIEF_TIME if when is None else when)
     if "cutoff" in body:
         set_morning_brief_cutoff(body["cutoff"])
+    if "task_sections" in body:
+        set_morning_brief_task_sections(DEFAULT_MORNING_BRIEF_TASK_SECTIONS if sections is None else sections)
     return morning_brief_view()
 
 
@@ -504,6 +532,7 @@ async def load() -> bool:
             browser_settings.RETENTION_DAYS_KEY,
             *("channels.outbound." + key for key in OUTBOUND_DEFAULTS),
             MORNING_BRIEF_ENABLED_KEY, MORNING_BRIEF_TIME_KEY, MORNING_BRIEF_CUTOFF_KEY,
+            MORNING_BRIEF_TASK_SECTIONS_KEY,
             SHELL_SANDBOX_KEY, SHELL_SANDBOX_DOMAINS_KEY,
         ])
     except Exception as exc:
@@ -536,6 +565,7 @@ async def load() -> bool:
                        raw_cutoff, morning_brief_time())
         raw_cutoff = None
     set_morning_brief_cutoff(raw_cutoff)
+    set_morning_brief_task_sections(stored.get(MORNING_BRIEF_TASK_SECTIONS_KEY) == "true")
     set_outbound_enabled(stored.get(OUTBOUND_ENABLED_KEY) == "true")
     limits = {}
     for key, default in OUTBOUND_DEFAULTS.items():
