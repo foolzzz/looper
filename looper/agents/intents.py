@@ -658,9 +658,13 @@ async def stats(days: int = 30, *, now: datetime | None = None, db: Any = None) 
         denominator = row["tasked"] + row["rejected"] + row["expired"]
         result.append({**dict(row), "adoption_rate": row["tasked"] / denominator if denominator else None,
                        "rejection_rate": row["rejected"] / denominator if denominator else None})
-    since = (now or _now()) - timedelta(days=days)
-    return {"days": days, "types": result, "by_via": await _via_stats(_db(db), since),
-            "research": await _research_stats(_db(db), since)}
+    shown = {"days": days, "types": result}
+    # The research figures appear once research is switched on or has ever made an intent; before, the answer is as it was.
+    from . import intent_research
+    if await intent_research.enabled(_db(db)) or await _db(db).fetchval("SELECT EXISTS (SELECT 1 FROM intents WHERE via='lead')"):
+        since = (now or _now()) - timedelta(days=days)
+        shown.update(by_via=await _via_stats(_db(db), since), research=await _research_stats(_db(db), since))
+    return shown
 
 
 async def _via_stats(db: Any, since: datetime) -> list[dict]:

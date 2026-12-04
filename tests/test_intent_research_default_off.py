@@ -45,6 +45,8 @@ def test_existing_intents_keep_their_kind_and_the_ordinary_stats_shape(monkeypat
         assert await pool.fetchval("SELECT research_task_id FROM intents WHERE id=$1", iid) is None
         stats = await intents.stats(db=pool)
         assert [row["key"] for row in stats["types"]][:1] == ["alert_triage"]
-        assert stats["research"] == {"started": 0, "cost_p50_usd": None, "cost_p95_usd": None, "built": 0,
-                                     "build_rate": None}
+        assert set(stats) == {"days", "types"}  # as before: the research figures come with research
+        await system_settings.put_settings({intent_research.ENABLED_KEY: "true"}, pool=pool)
+        assert (await intents.stats(db=pool))["research"] == {
+            "started": 0, "cost_p50_usd": None, "cost_p95_usd": None, "built": 0, "build_rate": None}
     run_db(check, monkeypatch)

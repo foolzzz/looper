@@ -130,7 +130,7 @@ OPERATIONS = (
         required=["intent_id"], risk="write"),
     _op("intents", "stats", {"days": {"type": "integer", "minimum": 1, "maximum": 365}},
         _object({"days": _INT, "types": _array(_STAT), "by_via": _array(_VIA_STAT), "research": _RESEARCH_STAT},
-                closed=True), required=[]),
+                ["days", "types"], closed=True), required=[]),
     _op("intents", "research", {"lead_id": {"type": "string", "pattern": r"^(?:lead-)?\d{1,18}$"},
         "intent_id": _ID["intent_id"], "query": {"type": "string", "minLength": 1, "maxLength": 200},
         "project": _STR, "dry_run": _BOOL}, _RESEARCH_RESULT, required=[], risk="write",
