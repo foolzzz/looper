@@ -33,7 +33,8 @@ def test_python_tests_job_stages_dashboard_before_pytest() -> None:
     assert node.start() < stage.start() < tests.start(), job
     steps = yaml.safe_load(text)["jobs"]["agent-system"]["steps"]
     build = next(step for step in steps if step.get("run") == "scripts/stage-dashboard.sh")
-    assert build["if"] == "needs.changes.outputs.docs_only != 'true'"
+    # Docs-only and verified-tree pull requests skip the shard's test steps together (skip_tests).
+    assert build["if"] == "needs.changes.outputs.skip_tests != 'true'"
 
 
 @pytest.mark.parametrize("workflow,job_name", [
@@ -43,12 +44,13 @@ def test_python_tests_job_stages_dashboard_before_pytest() -> None:
 def test_parallel_database_jobs_raise_postgres_lock_capacity(workflow: str, job_name: str) -> None:
     text = (ROOT / f".github/workflows/{workflow}.yml").read_text()
     job = re.split(r"\n  (?=\S)", text.split(f"  {job_name}:\n", 1)[1], maxsplit=1)[0]
+    skip = "skip_tests" if job_name == "agent-system" else "docs_only"  # the shards also skip on a verified tree
     configure = re.search(
         r"      - name: Increase PostgreSQL lock capacity\n"
-        r"(?:        if: needs.changes.outputs.docs_only != 'true'\n)?"
+        rf"(?:        if: needs.changes.outputs.{skip} != 'true'\n)?"
         r"        run: \|\n((?:          .*\n)+)", job)
     assert configure, job
-    assert ("if: needs.changes.outputs.docs_only != 'true'" in configure.group(0)) == (workflow == "python-tests")
+    assert (f"if: needs.changes.outputs.{skip} != 'true'" in configure.group(0)) == (workflow == "python-tests")
     script = configure.group(1)
     assert "ALTER SYSTEM SET max_locks_per_transaction = 1024" in script
     assert script.index("ALTER SYSTEM") < script.index("docker restart") < script.index("pg_isready")
