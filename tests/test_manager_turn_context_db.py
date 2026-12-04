@@ -279,7 +279,7 @@ def test_confirmation_hijack_uses_the_next_messages_typed_sender(monkeypatch, tm
             await asyncio.gather(*ops._lapsing)
             assert await restored_count() == 0
             assert await pool.fetchval("SELECT outcome FROM card_actions") == (
-                "ok" if speaker in (OPEN_ID, "client") else "lapsed")
+                "ok" if speaker == OPEN_ID else "lapsed")
         finally:
             await rig.close()
 
