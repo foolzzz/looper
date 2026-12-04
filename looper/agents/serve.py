@@ -1362,6 +1362,8 @@ async def _run_agent_system_watched(
                 startup_steps=startup.steps,
                 loop_watch=loop_watch,
             )
+            from .runtimes.dsh_sdk import steer as sdk_steer
+            sdk_steer.listen_for_bind(host, _local_url(host, port))  # the sdk Worker path's steer plugins pull from here
             from . import intent_rule_engine
             intent_rule_service = intent_rule_engine.IntentRuleService(platform, registry, drain=drain, dashboard_url=dashboard_url)
             intent_rule_engine.install(intent_rule_service)

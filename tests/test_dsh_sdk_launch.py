@@ -92,7 +92,7 @@ class TestThePlan:
         result = plan(tmp_path, runtime_root, profile_with(ref(version)))
         composition = result.composition
         # the patch: Looper's own entries first, then the plugin's {id, name, config}
-        assert [item["id"] for item in inserts(composition.patch)] == ["looper-dsh-guard", "looper-dsh-bash", "ro"]
+        assert [item["id"] for item in inserts(composition.patch)] == ["looper-dsh-guard", "looper-dsh-bash", "looper-dsh-timeouts", "ro"]
         assert inserts(composition.patch)[-1] == {"id": "ro", "name": "@synthetic/ro", "config": {"limit": 3}}
         # the guard allows the role's tools plus exactly the plugin's recorded tool
         guard = inserts(composition.patch)[0]["config"]
@@ -159,7 +159,7 @@ class TestThePlan:
     def test_without_plugins_the_composition_is_unchanged(self, tmp_path):
         base = dict(role="worker", route="r", model="m", base_url="http://127.0.0.1:9", workspace=tmp_path)
         assert sdk.sdk_patch(**base) == sdk.sdk_patch(**base, plugins=(), plugin_tools=())
-        assert [item["id"] for item in inserts(sdk.sdk_patch(**base))] == ["looper-dsh-guard", "looper-dsh-bash"]
+        assert [item["id"] for item in inserts(sdk.sdk_patch(**base))] == ["looper-dsh-guard", "looper-dsh-bash", "looper-dsh-timeouts"]
         assert inserts(sdk.sdk_patch(**base))[0]["config"]["allow"] == list(sdk.WORKER_TOOLS)
 
     # --- verification: any failure refuses the launch, and nothing is created ----------------------------------------
