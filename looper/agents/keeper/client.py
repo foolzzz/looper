@@ -6,7 +6,7 @@ import inspect
 import logging
 import os
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -81,6 +81,9 @@ class KeeperClient:
         self.on_replaced = lambda epoch: None
         self.on_closing = lambda stdout_offset, stderr_offset: None
         self.on_closed = lambda: None
+        # An awaitable that returns once callbacks may run; set by the control plane (the keeper stays isolated
+        # from its modules, tests/test_keeper_imports.py).
+        self.hold: Callable[[], Awaitable[None]] | None = None
         self._writer = self._reader_task = self._dispatcher_task = None
         self._pending, self._offsets = {}, {}
         self._next_id = 0
@@ -208,6 +211,10 @@ class KeeperClient:
                 await available.wait()
                 available.clear()
                 while not notifications.empty() or overflow:
+                    # Hold callbacks while the control plane cannot persist what they carry; frames queue
+                    # (bounded) and spill to the keeper's log (see agents/output_gate.py).
+                    if self.hold is not None:
+                        await self.hold()
                     item = notifications.get_nowait() if not notifications.empty() else overflow.popleft()
                     if isinstance(item, _Unread):
                         try:

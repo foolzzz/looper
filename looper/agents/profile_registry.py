@@ -2104,8 +2104,12 @@ async def profile_views(rows: Mapping[str, Mapping[str, Any]]) -> dict[str, dict
     return {key: profile_view(row, models=models) for key, row in rows.items()}
 
 
-async def update_profile(profile_id: str, data: Any, *, manager_id: str | None = None) -> dict[str, Any]:
-    """Change an Agent Profile; the result is checked like a new one. ``manager_id``: as ``create_profile``'s."""
+async def update_profile(profile_id: str, data: Any, *, manager_id: str | None = None,
+                         operator: bool = False) -> dict[str, Any]:
+    """Change an Agent Profile; the result is checked like a new one. ``manager_id``: as ``create_profile``'s.
+
+    ``operator``: the caller is the operator. Only the operator moves a profile the task Manager uses onto a runtime
+    without a shell sandbox (``task_manager_runtime.check_edit``, an ``OpError``)."""
     import asyncpg
 
     from ..db import profile_registry as db
@@ -2162,7 +2166,12 @@ async def update_profile(profile_id: str, data: Any, *, manager_id: str | None =
             if "engine_options" in fields or "runtime_id" in fields:
                 check_engine_options(checked)
             await _check_fallbacks(conn, checked)
-            check_roles(checked, await _selected_roles(profile_id, conn, role_definitions=bool(checked.engine_options)))
+            roles = await _selected_roles(profile_id, conn, role_definitions=bool(checked.engine_options))
+            check_roles(checked, roles)
+            if "task_manager" in roles and runtime.id != current["runtime_id"]:
+                from . import task_manager_runtime
+
+                task_manager_runtime.check_edit(checked.name, runtime.type, operator=operator)
             await db.update_profile(profile_id, fields, pool=conn)
     except asyncpg.UniqueViolationError:
         raise RegistryConflict(f"an Agent Profile named {fields['name']!r} already exists") from None

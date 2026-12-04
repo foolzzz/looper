@@ -28,6 +28,7 @@ MODEL_REPLY = "The synthetic report is ready."
 def routing(request, monkeypatch):
     monkeypatch.setattr(session_routing, "_routing_enabled", request.param)
     monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+    monkeypatch.setattr(chat_settings, "_completion_turns_explicit", True)
     return request.param
 
 
@@ -147,6 +148,7 @@ def test_routed_dm_completion_falls_back_with_the_code_notice(monkeypatch, tmp_p
     """Another sender's DM session does not run the completion model; its code notice still goes out."""
     monkeypatch.setattr(session_routing, "_routing_enabled", True)
     monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+    monkeypatch.setattr(chat_settings, "_completion_turns_explicit", True)
 
     async def check(pool):
         async with _manager(pool, tmp_path, monkeypatch,

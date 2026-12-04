@@ -27,10 +27,13 @@ class ModelSwitchRejection(str, Enum):
     BUSY = "busy"
     INVALID_PROFILE = "invalid_profile"
     RUNTIME_UNSUPPORTED = "runtime_unsupported"
+    SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED = task_manager_runtime.SANDBOX_REQUIRED_REASON
 
 
-def _rejection_reason(code: ErrorCode) -> ModelSwitchRejection | None:
-    """The closed conversation reason for a profile refusal, or None when the refusal is not one of those three."""
+def _rejection_reason(code: ErrorCode, details: Mapping[str, Any] | None = None) -> ModelSwitchRejection | None:
+    """The closed conversation reason for a profile refusal, or None when the refusal is not one of those."""
+    if (details or {}).get("reason") == task_manager_runtime.SANDBOX_REQUIRED_REASON:
+        return ModelSwitchRejection.SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED
     return {
         ErrorCode.TASK_MANAGER_BUSY: ModelSwitchRejection.BUSY,
         ErrorCode.INVALID: ModelSwitchRejection.INVALID_PROFILE,
@@ -108,11 +111,15 @@ async def task_manager_profile_get(task: Mapping[str, Any]) -> dict[str, Any]:
         choices.append({"profile_id": profile.id, "label": profile.name,
                         "model": row["model"]["name"], "runtime": profile.runtime.type})
     profile = chosen.profile
-    return {"task_id": task["id"], "override_profile_id": overrides.get("task_manager", {}).get("id"),
+    view = {"task_id": task["id"], "override_profile_id": overrides.get("task_manager", {}).get("id"),
             "effective": {"profile_id": profile.id, "model": chosen.model, "runtime": profile.runtime.type,
                           "provider": profile.provider.id, "effort": chosen.effort or None},
             "source": "default" if chosen.profile_source is Layer.BUILTIN else chosen.profile_source.value,
             "choices": choices}
+    # The same typed notice every entry that selects a task Manager profile carries; absent when there is none.
+    if found := task_manager_runtime.notice(profile.runtime.type):
+        view["warnings"] = [found]
+    return view
 
 
 async def set_task_manager_profile(task_id: str, profile_id: str | None, *,
@@ -137,7 +144,7 @@ async def set_task_manager_profile(task_id: str, profile_id: str | None, *,
             await validate_task_manager_profile(profile_id)
         except OpError as exc:
             # unavailable is not a conversation reason. The typed refusal is still the answer.
-            if (reason := _rejection_reason(exc.code)) is not None:
+            if (reason := _rejection_reason(exc.code, exc.details)) is not None:
                 body = {"kind": TaskManagerEvent.MODEL_SWITCH_REJECTED.value,
                         "profile_id": profile_id, "reason": reason.value}
                 try:

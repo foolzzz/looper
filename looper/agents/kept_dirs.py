@@ -1,6 +1,7 @@
 """Retain adoptable kept runs and end other leftovers before steps resume."""
 
 import asyncio
+import errno
 import logging
 import os
 import shutil
@@ -272,6 +273,28 @@ def _candidate_reason(path: Path, record: KeeperRecord, alive: bool, epoch: int,
     return None
 
 
+# A run directory can get a late file while it is removed: a control plane that gave up its lock without proof of
+# loss writes a detach record under a guard (``KeptRun.detach``) and may do so while its successor scans.
+_REMOVE_ATTEMPTS = 3
+
+
+def _remove_run_dir(path: Path) -> None:
+    """Remove a run directory the scan has decided about; one that keeps getting new files is left for the next
+    start's scan (logged), never a failed start."""
+    for attempt in range(1, _REMOVE_ATTEMPTS + 1):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+            if attempt == _REMOVE_ATTEMPTS:
+                logger.warning("kept run directory %s got new files while it was removed; leaving it for the next "
+                               "start's scan", path)
+
+
 async def scan_at_start(runtime_root: Path, *, epoch: int | None = None,
                         resumable: Collection[str] = (), pool=None,
                         reserved_runs: Collection[str] = ()) -> StartScan:
@@ -360,7 +383,7 @@ async def scan_at_start(runtime_root: Path, *, epoch: int | None = None,
         if verdict == Verdict.CANDIDATE:
             continue
         if path not in unpreserved:
-            shutil.rmtree(path)
+            _remove_run_dir(path)
         if verdict == Verdict.END:
             scan.ended[reason] += 1
         else:

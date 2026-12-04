@@ -72,6 +72,7 @@ const DELIVERY_SOURCES: Record<string, string> = {
   subscription: "Subscription push", intent: "Intent message", task_end: "Task end notice",
   catchup: "Lark catch-up dropped",
   message_stream: "消息流采集/对账需处理",
+  message_default_on: "默认开启的消息抽取开始花费",
 };
 
 const count = (value: unknown) => (typeof value === "number" ? value : 0);

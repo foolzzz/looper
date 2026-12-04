@@ -414,6 +414,8 @@ class TaskManagerAgent:
         if found is task_manager_runtime.Problem.SANDBOX_REQUIRED:
             # A process already running without a sandbox must not take another turn.
             await self.resident.stop(kill=True)
+            task_manager_safety.record_refusal(task_manager_safety.Reason.SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED,
+                                               "resume" if self.session_id else "launch")
             raise Refused(RefuseReason.SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED,
                           task_manager_runtime.sandbox_required_text(settings.profile.name))
         if settings.error or settings.profile_error:

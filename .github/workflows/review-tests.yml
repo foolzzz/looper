@@ -36,7 +36,8 @@ jobs:
     timeout-minutes: 45
     services:
       postgres:
-        image: postgres:16
+        # Same image as the pool shards (python-tests.yml): Docker Hub's mirror unless POOL_POSTGRES_IMAGE overrides it.
+        image: ${{ vars.POOL_POSTGRES_IMAGE || 'mirror.gcr.io/library/postgres:16' }}
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -153,6 +154,16 @@ jobs:
           uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" -rs --junitxml=review-junit.xml -o junit_family=xunit1 "${args[@]}" 2>&1 | tee review.log
           rc=${PIPESTATUS[0]}
           echo "REVIEW_RC=${rc}" >> "$GITHUB_ENV"
+
+      - name: Report the job's memory use
+        # Numbers only: what a review pod and its database container used, so the pool's node budget can count them.
+        if: ${{ always() }}
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
+        run: |
+          read_cg() { cat "/sys/fs/cgroup/$1" 2>/dev/null || echo n/a; }
+          echo "job cgroup: memory.max=$(read_cg memory.max) memory.peak=$(read_cg memory.peak)" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker exec "$PG_ID" sh -c 'echo "database container cgroup: memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a) memory.peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a)"' | tee -a "$GITHUB_STEP_SUMMARY" || true
 
       - name: Judge the result
         # expect=pass: pytest must exit 0. expect=fail: pytest must exit non-zero AND the junit file must show at

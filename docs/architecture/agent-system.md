@@ -1120,10 +1120,19 @@ own profile, a draft, clearing a choice back to a role default) and launching on
 With `not_required` such a runtime is allowed, and a save returns a `warnings` notice
 (`task_manager_runtime_without_sandbox`) that the task Manager will face task content with an unrestricted shell in
 the operator's checkout, with the tool policy and MCP boundary still applying; the model-uses row carries the same
-notice. The setting never changes Claude Code's launch: its command line, settings and prompt are identical under
+notice. Moving a profile the task Manager uses (its role default or a task's own choice) onto a runtime without a
+shell sandbox takes the operator (`task_manager_runtime.check_edit`): a `profiles.update` by an API client, the
+Manager's `looper_agent_profiles` update and an API client's configuration import are refused (`forbidden`, reason
+`operator_only`; the import skips the profile); the operator's edit or import is refused with
+`sandbox_required_runtime_unsupported` while the setting is `required`, and otherwise saved, `profiles.update`
+answering the notice in `task_manager_warnings`. A launch refused for the setting counts in
+`task_manager_launch_refusals_total`, and a task's refused profile switch records the same reason in its
+conversation event. The setting never changes Claude Code's launch: its command line, settings and prompt are identical under
 both values, and `model_uses.list` shows the sandbox requirement only while the setting is `required`. A stored value
 the code does not know, or a failed read, counts as `required`. No runtime other than Claude Code declares
-`task_manager_launch` yet, so an install sees no change.
+`task_manager_launch` yet, so an install's task Manager runs as before. The one change an install
+can see: the Manager's tool, an API client or a client's import that moves the task Manager's registered profile onto
+a runtime without a shell sandbox (today any runtime but Claude Code) is refused at save; before, launch refused it.
 
 Direct launches append the fixed task instructions and a bounded, fenced brief.
 They run inside Claude Code's Bash sandbox with the fixed configuration described below, keep the
@@ -2381,7 +2390,9 @@ can adopt detached runs as described below.
 ### Kept runs across a planned restart
 
 A turns-drain SIGTERM writes `detach.json` at the last fully processed stdout
-line and leaves the run's record `running`. On startup, `proc_tree.sweep`
+line and leaves the run's record `running`. An exit on an unconfirmed
+control-plane lock and a restart out of a long degraded state write it too,
+under a guard (see "One control plane per database"). On startup, `proc_tree.sweep`
 runs first, then the server identifies resumable tasks and scans run directories
 before interrupting unfinished records. With keeper mode on, a candidate needs
 valid version-1 manifest, keeper and detach files, an unchanged adoption
@@ -2470,6 +2481,21 @@ Every way Looper ends an agent goes through `looper/agents/proc_tree.py`:
   code 1, and a second SIGINT or SIGTERM during the shutdown exits at once the
   same way. The next start ends what such an exit leaves: the agents'
   processes (`proc_tree.sweep`) and their records (`end_unfinished_records`).
+
+Closing a runner joins the tool calls the runner had already started, but only
+for a bounded time, and it never retries one. A normal stop (a user's stop, a
+finished task, an idle runner being disposed) waits at most `TOOL_JOIN_SECONDS`
+(30 s). A service stop waits at most `SHUTDOWN_TOOL_JOIN_SECONDS` (2 s), because
+that wait adds straight to the downtime. The shorter bound is switched on at the very start of the
+service shutdown (before agents close their own turns) and every wait reads the bound in force when it starts; a keeper cannot take over, since
+keepers hold only Claude Code Worker and Reviewer processes, not runner
+connections. A call still running at the bound is cancelled and abandoned. The
+turn closes as failed (a lost connection stays `lost`), and the tool result
+the model sees and the result event the operator sees both say that the
+tool did not return before the runner closed, that its result is unknown, and
+that it was not retried. A result an abandoned call returns later is
+discarded with one log line (tool, call id, trace id, seconds late) and is
+never written into the closed turn.
 
 A user's stop of a Manager turn (`ManagerAgent.stop_turn`) is the one stop
 that does not end the session. It ends the turn, as Esc does in Claude Code;
@@ -3026,7 +3052,20 @@ Manager tools.
   as the operator and can read the token from its own memory); the token only works against this
   gateway, for that session, during a turn; a same-user process that can attach to the dsh process
   can still read its memory. The step's
-  output, usage and session id are recorded as on the runner path. A Worker whose Agent Profile pins plugins
+  output, usage and session id are recorded as on the runner path. A read-only Worker is composed with `read`,
+  `glob` and `grep` only: no shell plugin, no writer, and the guard (told `readOnly`) refuses any other call with the
+  runner path's read-only denial and refuses to start with an allowlist that names a writer or the shell. Every tool
+  but the shell runs under the deadline of `tool-deadlines.json` (the file the runner path reads; the shell keeps its
+  own). A message sent while the turn runs is queued in a per-session mailbox and delivered by a Looper-shipped steer
+  plugin, loaded only when the API server listens on loopback (a wider bind starts no steering): the plugin's token sits in
+  the session's 0600 patch file, which the model's shell can read as the operator, and it can fetch that session's
+  messages and hand ids back, and nothing else (no route takes text, so a leaked token cannot enqueue; it can delay or
+  swallow this session's own steer messages, and reaches no other session). The plugin
+  calls `agent.steer` only while the agent is running a turn; a message it finds with no turn running is handed back
+  and reported as `steer_dropped` (kept for the Planner's decision) instead of opening a turn. A message counts as
+  delivered (`steer_applied`) only when Looper sees it as a `user/message` event with the `looper-steer` source, and is
+  offered again until then.
+  A Worker whose Agent Profile pins plugins
   takes this path with a launch plan made when the run launches: the operator's switch is read then, every plugin
   is verified against the store (a changed byte, a missing or unselected version refuses the launch before any
   model process starts), the stored trees are referenced read-only from a fresh per-launch DSH home, the guard
@@ -3048,8 +3087,7 @@ Manager tools.
   token arrives over an inherited descriptor as described above. The turn is a launch-time constant, so a role that
   spans several turns must take it from Looper's channel per call before it uses this plugin. A user plugin cannot
   register `looper_*` tools. Answers are bounded to 100 KB as on the runner path. The Worker adapter does not hand
-  the plugin platform tools yet: a run that has a token also keeps a session, which this path refuses. Per-request
-  steering, agent rooms and read-only runs are not on this path yet.
+  the plugin platform tools yet: a run that has a token also keeps a session, which this path refuses. Agent rooms are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
   `cost` is the largest measured RSS of a running session's process tree, or the
@@ -3066,8 +3104,8 @@ Manager tools.
   `shutdown`, closes stdin, then SIGTERM, and SIGKILL after three seconds.
   Startup sweeps processes recorded by pid and start time and does not touch a
   reused pid. A message sent while a turn is running is a follow-up for the
-  next turn, not an in-trace steer. Platform tools, admission, the read-only
-  guard, plugins and cancel have no behaviour on this path yet. Selecting
+  next turn, not an in-trace steer (the experimental Worker path above steers through its plugin).
+  Platform tools, admission, plugins and cancel have no behaviour on this path yet. Selecting
   `"sdk"` does not start the Node runner, and a runner failure still does not
   fall back to the CLI.
 
@@ -7482,8 +7520,8 @@ it to a chat (`origin = schedule`, `dm` for an allowlisted direct chat, `group`
 for a bound chat; only a run that ended its task, and only when `notify` sends
 that run's message). The row keeps the notice it stands for (`fallback`) and a
 `dedupe_key` (the `GOAL_STATUS` message's id, or `schedule_run:<run id>`).
-With the system setting `manager.completion_turns` at `off` (the default)
-every row is `skipped` with reason `off`: the notice is sent exactly as before
+With the system setting `manager.completion_turns` set to `off` (the earlier
+default; `dm_only` is the default now) every row is `skipped` with reason `off`: the notice is sent exactly as before
 and `sent_at` records that it was handed to the channel. A replayed message
 finds its row and sends nothing, unless `sent_at` is empty; a database that
 cannot be written logs the failure and sends the notice anyway. Rows older
@@ -7515,7 +7553,10 @@ recorded code notice is delivered; a schedule run whose message waits in that
 session does the same. This reason is not one of the failing-turn warnings.
 A schedule's run message to an allowlisted direct chat (only a run that
 ended its task, and only when `notify` sends it) is `pending` for the default
-Manager (`skipped` with `withheld_not_operator` when that chat is not the
+Manager only when `dm_only` is stored explicitly
+(`completion_turns_for_schedules()`; `completion_turns_is_default` is false
+then). Under the unset default it is `skipped` with `off`
+(`skipped` with `withheld_not_operator` when that chat is not the
 operator's and session routing is off); to a chat bound to a Manager it is
 `skipped` with `group_chat`. A
 pending event is due 60 seconds after it was recorded (`due_at`): the chat's
@@ -7797,9 +7838,17 @@ vault](#the-knowledge-vault-the-operators-notes-read-and-written-through-looper)
   kept as a hash and never logged); its MCP entry is the Manager's,
   `looper mcp-server` with `LOOPER_AGENT_URL` and that token, on all three
   runtimes the same way. The token stops working when that Planner stops (its
-  task ended, or a new Planner of the task replaced it) and once its task has
-  ended; the endpoint answers 401 then, and the Planner removes the MCP
-  configuration files that carried it. The same `/api/agent/v1/` endpoint
+  task ended, or a new Planner of the task replaced it), and before its task
+  shows as ended on every path: a completed or failed ending revokes it after
+  the closeout and before the phase and the final status; the TaskRouter
+  revokes it first on a stop or a cancel and before it writes any final
+  status. Every request also reads the task's status, so an ended (or
+  deleted) task's token is refused whatever that order: the endpoint answers
+  401 and every tool, the room's, the vault's and the explorers' included,
+  `forbidden`. The Planner removes the MCP configuration files that carried
+  it. Once the token is revoked the task must end: a phase or summary write
+  that fails after it still sends the router the final status, with a short
+  summary that names the error. The same `/api/agent/v1/` endpoint
   serves it: a `planner.` token lists and calls the Planner's tools only. A
   call naming another task, a Manager tool called with a Planner's token, or a
   Planner tool with the Manager's, is `forbidden`.
@@ -8533,7 +8582,7 @@ leaves nothing behind. It prints counts only.
 
 Operator-only POST operations under `/api/v1/leads/` are `search`, `mark`,
 `delete`, `settings_get`, `settings_put`, `chats` and `set_chat`; API clients
-cannot call them. While `leads.enabled` is absent or false, only settings,
+cannot call them. While `leads.enabled` is stored as a value other than `true` (a missing row is on), only settings,
 lead deletion and chat exclusion with deletion are allowed; other operations
 conflict. Marking a promoted lead conflicts. `leads.mark` opts out of operator
 audit so lead content and inaccuracy notes do not remain in `manager_actions`.
@@ -8714,6 +8763,11 @@ here pushes: the intent push service polls `intents`.
   what a day of the last 24 hours' in-scope events would cost, by the unit costs
   measured on the real path (`extraction.COST_PER_RUN_USD`, about $0.005–0.008
   a run, and `COST_PER_EVENT_USD`, about $0.0002 an event, with the date).
+  On-request recognition preview multiplies those 2026-11-20 unit costs by five
+  (`intent_recognition.RECOGNITION_ESTIMATE_FACTOR`), because a measured recognition
+  of about 100 messages cost about five times that estimate. The actual cost of
+  one recognition can still be several times the corrected estimate. Subscription
+  confirmation and backfill keep the unscaled unit costs.
 - **Backfill** (`looper msgflow leads-backfill --days N`): by default it counts
   the in-scope events (imports included) of the last N days up to where the
   leads subscription started, by chat kind and day, its windows and the
@@ -8733,7 +8787,25 @@ here pushes: the intent push service polls `intents`.
 
 ### Intents
 
-Intent handling is off until `intents.enabled` is true. Extraction subscriptions
+Intent handling is on unless `intents.enabled` is stored as a value other than `true` (a missing row is on).
+Each model-visible or paid part also needs its precondition, a typed state read again on every use
+(`agents/message_parts.py`: `Part`, `Reason`, `PartState`): the recognition contract and tool (`RECOGNITION`)
+need a confirmed intents subscription on a message source that ingests, because preview refuses every request
+without one and a tool that can only refuse teaches the model to reach for it where it cannot run; extraction
+(`EXTRACTION`) needs a confirmed subscription, otherwise a run is `skipped_gate`;
+the leads contract and search tool (`LEADS`) need a message source and at least one stored lead, because a search
+that can only answer "nothing" teaches the model to look where nothing is. A part whose precondition is missing is
+absent: the default Manager's turn input has neither its contract nor its tool, byte-identical to switches stored
+off. `leads.settings_get` and `intents.settings_get` return `parts`, one `{part, present, reason}` per part
+(`reason` is `present`, `switch_off`, `no_message_source`, `no_confirmed_subscription`, `no_leads` or `unreadable`),
+so the settings show why a part is absent. A leads or intents run that extracts only because the kind's switch has
+no stored row (an install that confirmed a subscription before the switches defaulted to on) first stores a notice
+for the operator, once per kind (`message_parts.default_on_notice`): it names the subscription's daily budget, the
+on-request recognition cap and the commands that turn each off, and Needs you lists it under deliveries until it is
+acknowledged, whether or not a dashboard chat is set (that chat, when set, also gets it once). The run calls the
+processor only after the notice is stored; if it cannot be stored, the run ends `failed`, keeps its cursor and the
+next run tries again. Once is enough because the notice stays listed; a stored switch value never triggers it.
+Extraction subscriptions
 write typed suggestions; `IntentPushService` checks for deliveries every ten
 seconds and expiries every five minutes. It sends only to the configured bot's
 operator direct chat, only when that target is offered by the channel and the
@@ -8889,7 +8961,21 @@ The operator-only v1 operations (all POST) are:
   anonymous human-message windows and all sourced lead labels to an ignored or
   external file of mode 600, for local review and count-only intent evaluation.
 - `intent_recognitions.preview`, `start`, `list`, `settings_put`, under
-  `/api/v1/intent_recognitions/`, expose separately opt-in one-off recognition.
+  `/api/v1/intent_recognitions/`, expose one-off recognition, on unless
+  `intents.on_request.enabled` is stored as a value other than `true` (a missing
+  row is on). It spends only when the operator names a chat and a time window,
+  and that request carries the cost cap. Together, runs started in any 24 hours
+  may cost at most `intents.on_request.daily_cap_usd` (default $5, 0 to 100, set
+  by `settings_put` `daily_cap_usd`; a cap below $1 refuses every run): admission,
+  under one lock across sources, sums the runs of every source, finished ones at
+  their cost and a running one at its $1 ceiling, and refuses a run that could
+  take the total past the cap with a typed conflict. Deleting a chat or source
+  deletes its recognition records, and their cost leaves the 24-hour total.
+  Background extraction is bounded separately by each subscription's own daily
+  budget (preset: leads $10, intents $3, triage $3). Leads, intents and
+  recognition on by default add at most $10 + $3 + $5 = $18 per day with one
+  leads and one intents subscription; each further subscription adds its own
+  daily budget. Triage keeps its own switch (off when absent).
   A confirmed intents subscription supplies the project and processor Profile.
   Preview reports the collected human-message count and estimated cost; the
   dashboard and Manager ask for confirmation before starting a background run.
@@ -10565,7 +10651,7 @@ files and historical rows stay.
 Deployment settings are the ops file, `<runtime root>/ops/server.toml`
 (`looper/ops_config.py`). `--config` on `looper serve`, `doctor`, `config init-ops` and `service install` names
 another file. The keys are `[database] url`, `[server]` `host`, `port`,
-`public_url` and `log_level` (`debug`, `info`, `warning`, `error`), `[backup]`
+`public_url`, `log_level` (`debug`, `info`, `warning`, `error`), `loop_stack_seconds` (default 1.0: the event-loop watchdog logs the loop thread's stack) and `loop_count_seconds` (default 0.25: blocks from this long are counted and summarised in one `loop blocks` line per minute), `[backup]`
 `pg_dump`, `command` (an argv array; `{dbname}` and `{user}` are filled
 in), `verify_command` (an argv array that lists the dump read on stdin like
 `pg_restore --list`) and `messages` (`"off"` by default, omitted from the file;
@@ -10620,13 +10706,94 @@ Each successful start increments
 the `control_plane_epoch` key in `system_settings` after the schema check. If the connection
 closes or a health check finds the lock lost, the server
 fences its database pool, closes the HTTP listener, ends its own agents and exits
-with code 75, without updating run records or detaching runs. A health query
-that times out after 5 seconds, or overlaps a loop/process stall reported by
-the watchdog, instead makes ownership uncertain: new agent spawns are fenced
-while the HTTP listener stays open. The lease is rechecked immediately with
-a 15-second query timeout for at most 30 seconds. A clean held-lock reply
-removes only the temporary fence; a missing lock, connection failure, or
-exhausted recheck window takes the terminal exit path. Kept runs are
+with code 75, without updating run records. Proof of loss never detaches runs; an
+unconfirmed loss hands the clean kept runs over first (below). A health query
+that answers `held=True` on the open lock connection confirms the lock whatever
+loop lag the watchdog measured: the lock is session-scoped, so it outlives a
+stalled client and ends only when the database ends the backend or the
+connection drops. `held=False`, a closed lock connection or a connection error
+is proof of loss and takes the terminal exit path at once, while the lock is
+confirmed. Once it is unconfirmed (below), only `held=False` is: the client
+closes the lock connection itself when it cannot send the cancel request for a
+query that timed out, so a closed or failing lock connection then leaves the
+decision to the fresh-connection read. A health query that
+only times out (5 seconds) makes ownership uncertain, a typed degraded state:
+new agent spawns are refused, pooled database transactions are read-only on
+every checkout and every live pooled connection is ended when the state begins
+(an open transaction rolls back), the epoch cannot be bumped, and the HTTP
+listener stays open. Run output is held, not lost (`output_gate`): every write
+of run output (`ClaudeRunRecorder.persist`, its heartbeat and usage checkpoint,
+a Worker's activity rows and room-delivery confirmations) waits for the gate,
+so every runtime's consumer stops taking events whatever it reads from, and
+`iter_lines` and the keeper client's dispatcher also stop reading. A write under
+way when the state begins fails on its ended or read-only connection and is
+written again after recovery with the same `(record_id, seq)`; a key conflict on
+that retry means the first attempt had committed. Where output waits meanwhile:
+a directly started child fills the OS pipe (64 KiB) and the reader buffer and
+blocks in `write`; a kept run's keeper keeps appending to its own log (capped at
+512 MiB) while the client holds at most 64 queued frames and re-reads the rest
+from that log; the SDK runner channel's queue grows only by the rest of the model
+request under way, because the runner turn authorizes no new model request while
+the gate is closed; the Codex app-server channel reads through `iter_lines`; the
+DSH SDK path's reader thread keeps reading, so its queue grows with what that
+process writes during the pause. A write that still fails (any other error)
+marks the run's handle not clean, and `detach` on it returns busy. The
+lease is rechecked every second with a 15-second query timeout. The recheck
+deadline is 30 seconds plus the loop/process stall time measured since the
+uncertainty began, capped at 120 seconds. At the deadline a fresh connection
+asks who holds the lock, and the answer is typed (`HolderRead`): this server's
+own backend (`OURS`) means it stays degraded and asks again every 30 seconds;
+another backend (`OTHER`) or no backend (`NONE`) is a positive read that the
+lock is no longer this server's and takes the terminal exit path. A check that
+gets no answer (`UNKNOWN`: no reply within 30 seconds, a connection or query
+error) says nothing about the holder: the server stays degraded and asks again
+no sooner than 5 seconds later, doubling up to 30 seconds, while the lock
+connection keeps being rechecked in between. Degraded for 10 minutes
+(`UNKNOWN_ALERT_SECONDS`) with the latest check unanswered, it logs an ERROR,
+again every 10 minutes, and still does not exit. Meanwhile a second server
+cannot start: the session lock stays with this server's backend until the
+database ends that backend. If the database ends it and another server takes the
+lock, this server is still degraded (no writes, no spawns) and exits at its next
+answered fresh check. What counts as proof is an allow-list: a lock read of false, a lock connection
+that is closed or fails at the transport level while the lock is still confirmed,
+and a fresh connection's positive read of another holder or none. Everything else
+on the lock connection (a timeout, a statement cancelled by the server's statement
+timeout, any other error) is unknown and is decided by a fresh-connection read.
+A health task that ends with an error is a defect, not a reading, and fails
+closed. A positive reply on the lock connection at any time
+restores spawns and writes. Degraded for 10 minutes
+(`DEGRADED_RESTART_SECONDS`) while the fresh connection still shows this server
+as the holder, the server restarts the planned way while the lock is still its
+own: it detaches the clean kept runs and explorers, leaves the recording proxy
+for handover, fences its pool, releases the lock and exits 75, leaving a
+`degraded_restart` exit record that the next start treats like an unconfirmed
+exit (below).
+
+An exit on an unconfirmed lock (a fresh connection read another backend or none;
+never proof of loss) first detaches the clean kept runs with this server's epoch,
+before it fences the rest: output was paused for the whole degraded state, so a
+clean handle's consumed offset is exact (a handle with a dropped write is not
+clean and is not detached; a consumer held at a write that was under way when
+the state began is not idle, so its detach is busy). A kept stream knows where its consumer waits at the
+paused gate and how many bytes it read and has not handed on, so the record
+names exactly what was processed. These detaches are guarded: a record is
+written only while the keeper's state file still names this server's epoch as
+its controller, and never over an existing record (the outcome is otherwise
+`superseded`), so a server that lost its lock and wakes up late cannot make its
+successor believe a stale offset; the successor adopts only from a record it
+read, so it cannot take the keeper over between the check and the write. The
+recording proxy is left for handover when at least one run was handed over.
+Runs that are not clean, busy, finishing or still starting are fenced as
+before and ended by the next start (`no_detach`). The startup scan tolerates a
+late file in a run directory it removes: it retries, then leaves the directory
+for the next start's scan with a warning. An exit that came from an unconfirmable
+lock (not from proof of loss) leaves a typed record in the runtime root; the
+next start reads it once, holds the interrupted tasks back while the host's
+1-minute load average per CPU is at or above 1.0 (at most 10 minutes), then
+resumes them and adds one activity entry per task naming the delayed steps and
+how long run output was paused (`streams_paused_seconds` in the entry's metadata).
+The adoption window of kept-run candidates (300 seconds) starts after that delayed
+resume, not at startup. On proof of loss, kept runs are
 fenced synchronously before any owned agent cleanup: their sockets close
 without sending a request or touching their files. Command schedule runners
 are also left running: they deliberately start outside `proc_tree.spawn`,
@@ -12016,7 +12183,8 @@ implementation supplies it and is retested.
   Catch-up items in Attention read only `registry.catchup_checks()`, without
   additional status checks or their PostgreSQL reads. Dropped windows remain visible for
   `DELIVERY_WINDOW` (72 hours) from `recorded_at`; reads filter expired entries
-  and inbox status refreshes clean them up. There is no acknowledgement control.
+  and inbox status refreshes clean them up. A catch-up gap can be acknowledged like any Needs you item
+  ([Needs you: acknowledging items](#needs-you-acknowledging-items)); it shows again when its detail changes or after 24 hours.
   Thread containers use the same raw history API;
   no message search or search scopes are required. Raw parent/root ids take the
   same gate routing path as live replies.

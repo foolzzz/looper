@@ -92,7 +92,8 @@ async def _catalog(conn: Any, *, lock: bool = False) -> dict:
 def _flags(catalog: dict) -> dict[str, bool]:
     values = {row["key"]: row["value"] for row in catalog["dependencies"]}
     return {"enabled": values.get(leads_model.INTENTS_RULES_ENABLED_KEY) == "true",
-            "intents_enabled": values.get(leads_model.INTENTS_ENABLED_KEY) == "true",
+            "intents_enabled": leads_model.stored_switch_on(
+                values.get(leads_model.INTENTS_ENABLED_KEY), default=True),
             "delivery_enabled": values.get(chat_settings.DELIVERY_ENABLED_KEY) == "true"}
 
 

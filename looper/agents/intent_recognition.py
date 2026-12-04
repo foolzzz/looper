@@ -22,8 +22,13 @@ from .supervisor import cancel_tasks
 
 RECOGNIZE_MAX_EVENTS = 2000
 RECOGNIZE_MAX_USD = 1.0
+RECOGNIZE_DAILY_WINDOW = timedelta(hours=24)
 RECOGNIZE_DEFAULT_DAYS = 7
 RECOGNIZE_MAX_DAYS = 30
+# A measured recognition of about 100 messages cost about five times the 2026-11-20
+# subscription unit costs (``extraction.COST_*``). Those figures stay the subscription
+# confirmation and backfill estimates. One recognition can still cost several times this.
+RECOGNITION_ESTIMATE_FACTOR = 5
 RESULT_LINES = 20
 logger = logging.getLogger(__name__)
 _active: IntentRecognitions | None = None
@@ -33,11 +38,34 @@ _RANGE = """FROM source_events e JOIN source_chats c ON c.source_id=e.source_id 
       AND e.sent_at >= $3 AND e.sent_at < $4 AND c.inclusion='included' AND c.extraction='included'"""
 
 
+def recognition_estimate(events: int, runs: int) -> tuple[float, float]:
+    """Preview cost of one on-request recognition, low and high, from the subscription unit costs."""
+    low, high = extraction.estimate(events, runs)
+    factor = RECOGNITION_ESTIMATE_FACTOR
+    return low * factor, high * factor
+
+
 def _time(value: datetime | str | None, default: datetime) -> datetime:
     result = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value or default
     if result.tzinfo is None or result.utcoffset() is None:
         raise ValueError("recognition times must include a timezone")
     return result
+
+
+async def spent_in_window(db: Any, now: datetime) -> float:
+    """What recognitions started in the 24 hours before ``now`` have cost, a running one counted at its $1 ceiling."""
+    return float(await db.fetchval(
+        "SELECT COALESCE(sum(CASE WHEN state='running' THEN GREATEST(cost_usd,$2) ELSE cost_usd END),0) "
+        "FROM intent_recognitions WHERE created_at > $1", now - RECOGNIZE_DAILY_WINDOW, RECOGNIZE_MAX_USD))
+
+
+async def _within_daily_cap(conn: Any, now: datetime) -> None:
+    """Refuse a run that could take the 24-hour total past the cap. Callers hold the admission lock."""
+    cap, spent = await leads_model.on_request_daily_cap(conn), await spent_in_window(conn, now)
+    if spent + RECOGNIZE_MAX_USD > cap:
+        raise IntentRefused(f"the on-request recognition daily cap is reached (${spent:.2f} of ${cap:.2f} counted in "
+                            "the last 24 hours); raise intent_recognitions settings_put daily_cap_usd or wait",
+                            code="conflict")
 
 
 async def _enabled(db: Any) -> None:
@@ -74,7 +102,8 @@ async def preview(*, source_id: str | None = None, chat_id: str, since: datetime
         effective = await db.fetchval(
             f"SELECT e.sent_at {_RANGE} ORDER BY e.sent_at DESC,e.seq DESC OFFSET $5 LIMIT 1",
             sid, chat_id, start, end, RECOGNIZE_MAX_EVENTS - 1)
-    low, high = extraction.estimate(min(n, RECOGNIZE_MAX_EVENTS), max(1, math.ceil(min(n, RECOGNIZE_MAX_EVENTS) / 500)))
+    counted = min(n, RECOGNIZE_MAX_EVENTS)
+    low, high = recognition_estimate(counted, max(1, math.ceil(counted / 500)))
     return {"chat": {"chat_id": chat_id, "name": chat["name"]}, "range_from": start.isoformat(),
             "range_to": end.isoformat(), "effective_from": effective.isoformat(), "events": n,
             "truncated": "messages" if n > RECOGNIZE_MAX_EVENTS else None,
@@ -119,17 +148,34 @@ async def list_recognitions(*, source_id: str | None = None, limit: int = 20, db
         raise ValueError("limit must be between 1 and 50")
     sid = await intents._source_id(source_id, db)
     rows = await db.fetch("SELECT * FROM intent_recognitions WHERE source_id=$1 ORDER BY id DESC LIMIT $2", sid, limit)
-    return {"enabled": await leads_model.on_request_enabled(db), "recognitions": [await _view(row, db) for row in rows]}
+    return {"enabled": await leads_model.on_request_enabled(db),
+            "daily_cap_usd": await leads_model.on_request_daily_cap(db),
+            "spent_24h_usd": round(await spent_in_window(db, datetime.now(timezone.utc)), 4),
+            "recognitions": [await _view(row, db) for row in rows]}
 
 
-async def settings_put(enabled: bool, *, source_id: str | None = None, db: Any = None) -> dict:
-    if type(enabled) is not bool:
+async def settings_put(enabled: bool | None = None, *, daily_cap_usd: float | None = None,
+                       source_id: str | None = None, db: Any = None) -> dict:
+    """Change the on-request switch and/or the 24-hour spend cap (0 to 100 USD; below $1 refuses every run, since
+    each run reserves its $1 ceiling)."""
+    if enabled is None and daily_cap_usd is None:
+        raise ValueError("give enabled or daily_cap_usd")
+    if enabled is not None and type(enabled) is not bool:
         raise ValueError("enabled must be a boolean")
+    low, high = leads_model.ON_REQUEST_DAILY_CAP_RANGE
+    if daily_cap_usd is not None and (type(daily_cap_usd) not in (int, float) or not low <= daily_cap_usd <= high):
+        raise ValueError(f"daily_cap_usd must be a number from {low:g} to {high:g}")
     db = intents._db(db)
     sid = await intents._source_id(source_id, db)
-    await db.execute("INSERT INTO system_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2",
-                     leads_model.INTENTS_ON_REQUEST_KEY, str(enabled).lower())
-    logger.info("on-request intent recognition enabled=%s", enabled)
+    values = {}
+    if enabled is not None:
+        values[leads_model.INTENTS_ON_REQUEST_KEY] = str(enabled).lower()
+    if daily_cap_usd is not None:
+        values[leads_model.INTENTS_ON_REQUEST_DAILY_CAP_KEY] = repr(float(daily_cap_usd))
+    for key, value in values.items():
+        await db.execute("INSERT INTO system_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2",
+                         key, value)
+    logger.info("on-request intent recognition settings changed: %s", sorted(values))
     return await list_recognitions(source_id=sid, db=db)
 
 
@@ -193,14 +239,20 @@ class IntentRecognitions:
         pool = connection.get_pool()
         sid = await intents._source_id(source_id, pool)
         info = await preview(source_id=sid, chat_id=chat_id, since=since, until=until, db=pool, now=self._clock())
+        now = self._clock()
         try:
-            row = await pool.fetchrow(
-                "INSERT INTO intent_recognitions(source_id,chat_id,schedule_id,range_from,range_to,requested_via,"
-                "reply_channel,reply_chat,events_in_range,truncated,counts) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *",
-                sid, chat_id, info["schedule_id"], datetime.fromisoformat(info["range_from"]),
-                datetime.fromisoformat(info["range_to"]), requested_via, reply[0] if reply else None,
-                reply[1] if reply else None, info["events"], info["truncated"],
-                json.dumps({"effective_from": info["effective_from"]}))
+            # One admission lock across sources: two runs cannot both pass the daily cap check.
+            async with connection.transaction() as conn:
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtext('intent_recognition_admission'))")
+                await _within_daily_cap(conn, now)
+                row = await conn.fetchrow(
+                    "INSERT INTO intent_recognitions(source_id,chat_id,schedule_id,range_from,range_to,requested_via,"
+                    "reply_channel,reply_chat,events_in_range,truncated,counts,created_at) "
+                    "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *",
+                    sid, chat_id, info["schedule_id"], datetime.fromisoformat(info["range_from"]),
+                    datetime.fromisoformat(info["range_to"]), requested_via, reply[0] if reply else None,
+                    reply[1] if reply else None, info["events"], info["truncated"],
+                    json.dumps({"effective_from": info["effective_from"]}), now)
         except asyncpg.UniqueViolationError:
             raise IntentRefused("a recognition is already running for this source", code="conflict") from None
         view = await _view(row, pool)

@@ -20,9 +20,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
-from . import failures, live_runs, proc_tree
+from . import failures, live_runs, output_gate, proc_tree
 from .live_runs import LiveRun
-from .run_usage import CostStatus, Price, Usage, compaction, reported_totals, request_context, request_tokens, run_usage
+from .run_usage import CostStatus, Price, Usage, compaction, reported_totals, request_context, request_tokens, run_usage, turn_tokens
 from .system_prompt_mode import SystemPromptMode
 
 if TYPE_CHECKING:
@@ -37,6 +37,11 @@ if TYPE_CHECKING:
     from .system_prompt import SystemPrompt
 
 logger = logging.getLogger(__name__)
+
+# A resumed session's totals fell and the turn's own output is this small a part of the reported total: see
+# ``ResidentClaude._reset_usage``.
+_RESET_OUTPUT_FACTOR = 4
+_RESET_OUTPUT_MARGIN = 2000
 
 
 # --- What an agent's Claude Code loads ---
@@ -503,11 +508,23 @@ async def iter_lines(stream: asyncio.StreamReader) -> AsyncIterator[bytes]:
     as is.
     """
     pending = bytearray()
-    while chunk := await stream.read(_READ_CHUNK):
+    # While the control plane cannot confirm its lock, nothing is read or handed on (output_gate): the persist
+    # that follows would be refused and dropped. The child blocks on a full pipe instead. A kept run's stream
+    # waits itself (``KeptStream.wait_at_gate``): it learns how much was read and not handed on yet.
+    wait_at_gate = getattr(stream, "wait_at_gate", None)
+
+    async def gate(held: int) -> None:
+        await (output_gate.wait_open() if wait_at_gate is None else wait_at_gate(held))
+
+    while True:
+        await gate(len(pending))
+        if not (chunk := await stream.read(_READ_CHUNK)):
+            break
         search_from = len(pending)  # earlier bytes were already searched
         pending += chunk
         start = 0
         while (end := pending.find(b"\n", search_from)) != -1:
+            await gate(len(pending) - start)
             yield bytes(pending[start:end + 1])
             start = search_from = end + 1
         del pending[:start]
@@ -1642,8 +1659,43 @@ class ResidentClaude:
         """A turn's own cost and tokens: its result's running totals less the previous ones."""
         own = run_usage(result_event, before=self._totals, price=self._price)
         if result_event is not None:
-            self._totals = self._totals.updated(reported_totals(result_event, self._price))
+            reported = reported_totals(result_event, self._price)
+            if (reset := self._reset_usage(result_event, reported)) is not None:
+                own = reset
+            self._totals = self._totals.updated(reported)
         return own
+
+    def _reset_usage(self, result_event: dict[str, Any], reported: Usage) -> Usage | None:
+        """The turn's own usage when a resumed session reported totals below the previous ones, else None.
+
+        ``Usage.since`` reads a lower total as "counted from zero again", which holds for a fresh session but not for
+        a resume that brought back only part of the history: the whole total would be billed to this turn. A reset
+        is: some reported total field below its previous value, and the reported output more than
+        ``_RESET_OUTPUT_FACTOR`` times the turn's own ``result.usage`` output and ``_RESET_OUTPUT_MARGIN`` above it
+        (a fresh session's first turn reports about its own output). Then the turn is its own main-loop tokens priced
+        as the single model of ``modelUsage``; sub-agent and compaction spend inside the turn is therefore
+        under-counted, and ``cost_reset`` on the result keeps the reported numbers. With several models, no price or
+        no own usage, nothing is changed.
+        """
+        before = self._totals
+        models = result_event.get("modelUsage")
+        own = turn_tokens(result_event)
+        if (self._price is None or not isinstance(models, dict) or len(models) != 1 or own.output_tokens is None
+                or reported.output_tokens is None or not before.output_tokens):
+            return None
+        fell = any(now is not None and prev and now < prev for prev, now in (
+            (getattr(before, name), getattr(reported, name)) for name in
+            ("cost_usd", "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")))
+        if not (fell and reported.output_tokens > _RESET_OUTPUT_FACTOR * own.output_tokens
+                and reported.output_tokens - own.output_tokens > _RESET_OUTPUT_MARGIN):
+            return None
+        cost = self._price(str(next(iter(models))), own)
+        if cost is None:
+            return None
+        result_event["cost_reset"] = {"reported_total": reported.cost_usd, "previous_total": before.cost_usd}
+        logger.warning("%s: the session's reported totals fell (cost %s -> %s); recording the turn's own usage",
+                       self.label, before.cost_usd, reported.cost_usd)
+        return replace(own, cost_usd=cost)
 
     def _on_stop(self) -> None:
         """The running turn's cancel was requested: interrupt it (once). The turn is ``run_turn``'s until it returns,
@@ -2030,6 +2082,8 @@ class ClaudeRunRecorder:
         self._compacting = False  # an unresolved attempt may have made a hidden summary request
         self._started = _clock()
         self._last_heartbeat = float("-inf")
+        # Called when a record write failed and was dropped; the owner marks the run's handle not clean.
+        self.on_persist_failure: Callable[[], None] | None = None
         # What the run spent so far at its provider's prices, from its usage events, against its per-run cap;
         # None when its runtime's own figure is its cost.
         self._spend: RunSpend | None = None
@@ -2239,9 +2293,13 @@ class ClaudeRunRecorder:
             self._compactions.append(compacted)
 
     async def persist(self, event: dict[str, Any]) -> None:
-        """Write ``event``, once ``account`` has taken it, to the run's record."""
+        """Write ``event``, once ``account`` has taken it, to the run's record.
+
+        Every runtime's consumer writes run output here, so this is where it waits while the control plane cannot
+        confirm its lock (``output_gate``): the consumer stops taking events, and nothing it read is dropped."""
         from . import limit_signals
 
+        await output_gate.wait_open()
         if event.get("type") in ("rate_limit_event", limit_signals.CODEX_EVENT):
             await limit_signals.observe(event, self._provider().id, self._record_id)
         if event.get("type") == limit_signals.CODEX_EVENT:
@@ -2251,20 +2309,28 @@ class ClaudeRunRecorder:
             return
         if self._keep is not None and (event := self._keep(event)) is None:
             return
+        from asyncpg import UniqueViolationError
+
         from ..db import llm_records
 
         compact = _compact_event(event)
         thinking = _is_thinking_progress(event)
+        record_id, seq = self._record_id, self._seq
         try:
-            if thinking and self._thinking_seq is not None and self._thinking_seq == self._seq:
+            if thinking and self._thinking_seq is not None and self._thinking_seq == seq:
                 # One row per thinking phase: keep its latest token estimate.
-                await llm_records.update_event(self._record_id, self._seq, compact)
+                await output_gate.durable(lambda: llm_records.update_event(record_id, seq, compact))
                 return
-            self._seq += 1
-            self._thinking_seq = self._seq if thinking else None
-            await llm_records.append_events(self._record_id, [(self._seq, compact)])
+            self._seq = seq = seq + 1
+            self._thinking_seq = seq if thinking else None
+            # Retried with the same seq if the degraded state began while it was under way; a key conflict on
+            # the retry means the first attempt committed before its connection was ended.
+            await output_gate.durable(lambda: llm_records.append_events(record_id, [(seq, compact)]),
+                                      stored_if=UniqueViolationError)
         except Exception:
             logger.warning("could not record event for %s", self._agent_id, exc_info=True)
+            if self.on_persist_failure is not None:
+                self.on_persist_failure()
 
     @property
     def cap_stop(self) -> CapStop | None:
@@ -2356,10 +2422,13 @@ class ClaudeRunRecorder:
         self._last_heartbeat = now
         from ..db import llm_records
 
+        record_id = self._record_id
         try:
-            await llm_records.touch_record(self._record_id)
+            await output_gate.durable(lambda: llm_records.touch_record(record_id))
         except Exception:
             logger.warning("could not record heartbeat for %s", self._agent_id, exc_info=True)
+            if self.on_persist_failure is not None:
+                self.on_persist_failure()
 
     @property
     def _usage_so_far(self) -> Usage:
@@ -2389,8 +2458,9 @@ class ClaudeRunRecorder:
         bill = self._interrupted_bill()
         if bill.usage == Usage():
             return
+        record_id = self._record_id
         try:
-            await llm_records.checkpoint_usage(self._record_id, bill.usage, bill.source.value)
+            await output_gate.durable(lambda: llm_records.checkpoint_usage(record_id, bill.usage, bill.source.value))
         except Exception:
             logger.warning("could not checkpoint llm usage for %s", self._agent_id, exc_info=True)
 
@@ -2442,6 +2512,8 @@ class ClaudeRunRecorder:
         if denials := self._runtime().permission_denials(result_event):
             notes["permission_denials"] = denials
         notes.update(self._runtime().result_notes(result_event))
+        if isinstance(reset := result.get("cost_reset"), dict):
+            notes["cost_reset"] = reset  # set by ResidentClaude.turn_usage: the turn's usage is not the reported total
         await self._close(
             status or (RecordStatus.COMPLETED if succeeded else RecordStatus.FAILED),
             output_text=output_text, session_id=result.get("session_id"), usage=usage,

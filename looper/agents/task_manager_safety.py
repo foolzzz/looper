@@ -55,6 +55,7 @@ class Reason(str, Enum):
     PRIVATE_TMPDIR_UNUSABLE = "private_tmpdir_unusable"
     REF_SYMLINK = "ref_symlink"
     RUNNER_SETUP_MISMATCH = "runner_setup_mismatch"
+    SANDBOX_REQUIRED_RUNTIME_UNSUPPORTED = "sandbox_required_runtime_unsupported"
 
 
 class Predicate(str, Enum):
