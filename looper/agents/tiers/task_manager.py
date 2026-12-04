@@ -467,9 +467,10 @@ class TaskManagerAgent:
             await git_confinement.record_direct(reopened.work_dir, project["id"], self.task_id)
         # Query newest summaries directly, so a long-lived task never gets its oldest activity as its brief.
         from ...db.connection import get_pool
-        # Denial records are for the operator: the model's brief is unchanged by them.
-        recent = await get_pool().fetch("SELECT summary FROM activity WHERE task_id=$1 AND kind <> 'sandbox_denial' "
-                                        "ORDER BY seq DESC LIMIT 20", self.task_id)
+        # Denial and container records are for the operator: the model's brief is unchanged by them.
+        recent = await get_pool().fetch("SELECT summary FROM activity WHERE task_id=$1 "
+                                        "AND kind <> ALL($2::text[]) ORDER BY seq DESC LIMIT 20",
+                                        self.task_id, list(activity.BRIEF_EXCLUDED_KINDS))
         # Direct mode reads the project's instruction files every turn; the orchestrated prompt stays as it was.
         loaded, skipped = task_manager_project_instructions.read(reopened.work_dir) if direct else ([], [])
         self.instructions_skipped = tuple(skipped)
