@@ -416,10 +416,15 @@ def test_recognitions_round_trip_and_refusals(monkeypatch, tmp_path):
                 await pool.execute(
                     "INSERT INTO system_settings (key, value) VALUES ('intents.on_request.enabled', 'false')")
                 result = await valid("intent_recognitions.list", {})
-                assert result == {"enabled": False, "recognitions": []}
+                assert result == {"enabled": False, "daily_cap_usd": 5.0, "spent_24h_usd": 0.0, "recognitions": []}
                 status, response = await call("intent_recognitions.preview", {"chat_id": "g"})
                 assert status == 409, response
                 await valid("intent_recognitions.settings_put", {"enabled": True})
+                capped = await valid("intent_recognitions.settings_put", {"daily_cap_usd": 7.5})
+                assert capped["daily_cap_usd"] == 7.5 and capped["enabled"] is True
+                for body in ({}, {"daily_cap_usd": 101}, {"daily_cap_usd": -1}):
+                    status, response = await call("intent_recognitions.settings_put", body)
+                    assert status == 400, (body, response)
                 preview = await valid("intent_recognitions.preview", {"chat_id": "g"})
                 assert preview["events"] == 1
                 scaled = intent_recognition.recognition_estimate(1, 1)

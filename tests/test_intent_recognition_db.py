@@ -398,6 +398,7 @@ def test_the_daily_cap_refuses_a_run_that_could_pass_it_and_admits_one_that_cann
     fake = processor_says(monkeypatch, REPLY)
     async def check(pool):
         await configured(pool)
+        await many(pool, 3)
         await booked(pool, 4.5, at=NOW - timedelta(hours=3))  # default cap 5: 4.5 spent plus the $1 ceiling is over
         service = cap_service(tmp_path)
         await service.start()
@@ -446,7 +447,7 @@ def test_the_daily_cap_setting_is_validated_stored_and_read_back(monkeypatch):
         for stored in ("abc", "-3", "nan", "1000"):  # a stored value that is not a usable cap is the default
             await pool.execute("UPDATE system_settings SET value=$1 WHERE key='intents.on_request.daily_cap_usd'", stored)
             assert (await intent_recognition.list_recognitions(db=pool))["daily_cap_usd"] == 5.0
-        await intent_recognition.settings_put(daily_cap_usd=0, db=pool)  # 0 refuses every run
+        await intent_recognition.settings_put(True, daily_cap_usd=0, db=pool)  # 0 refuses every run
         with pytest.raises(db_intents.IntentRefused, match="daily cap"):
             await intent_recognition.IntentRecognitions(SimpleNamespace(), runtime_root=None).begin(
                 source_id=SOURCE, chat_id="g", requested_via="dashboard", reply=None)
