@@ -55,6 +55,7 @@ import time
 import tempfile
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
@@ -1289,28 +1290,60 @@ def _check_target_ops_file(host: Host, source: str, *, wheel: bool, ops_path: Pa
         raise TargetOpsFileError(f"{cannot}: {detail}")
 
 
-def _normalized_name(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name).lower()
+def _site_packages(environment: Path) -> list[Path]:
+    return sorted([*environment.glob("lib*/python*/site-packages"), *environment.glob("Lib/site-packages")])
 
 
-def _installed_distributions(environment: Path) -> frozenset[tuple[str, str]] | None:
-    """Name and version of every distribution in a virtual environment, from the dist-info directory
-    names alone (one directory listing per site-packages, no file opened); None when unreadable."""
-    found: set[tuple[str, str]] = set()
-    sites = [*environment.glob("lib*/python*/site-packages"), *environment.glob("Lib/site-packages")]
-    if not sites:
-        return None
+def _environment_snapshot(environment: Path) -> frozenset[tuple[str, int, int]] | None:
+    """Every distribution record of a virtual environment as (path, inode, modification time): any install, removal
+    or reinstall changes it. One listing per site-packages and one stat per record, no file opened; None: unreadable."""
+    records: set[tuple[str, int, int]] = set()
     try:
-        for site in sites:
-            for entry in os.scandir(site):
-                if entry.name.endswith(".dist-info") and entry.is_dir():
-                    name, separator, version = entry.name[:-len(".dist-info")].rpartition("-")
-                    if not separator or not name:
-                        return None
-                    found.add((_normalized_name(name), version))
+        for site in _site_packages(environment):
+            with os.scandir(site) as entries:
+                for entry in entries:
+                    if entry.name.endswith(".dist-info"):
+                        status = entry.stat(follow_symlinks=False)
+                        records.add((f"{site}/{entry.name}", status.st_ino, status.st_mtime_ns))
     except OSError:
         return None
-    return frozenset(found)
+    return frozenset(records) or None
+
+
+def _lock_resolution(text: str) -> dict | None:
+    """A uv lock as the exact resolution of every dependency (version, source, hashes, markers, extras), with only
+    looper's own version left out. None when it is unreadable, has no single editable looper root, or holds a
+    dependency from anything but a package index: the lock does not pin a path, directory or editable's content."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return None
+    packages = data.get("package")
+    if not isinstance(packages, list) or not all(isinstance(package, dict) for package in packages):
+        return None
+    roots = [package for package in packages if package.get("source") == {"editable": "."}]
+    if len(roots) != 1 or roots[0].get("name") != "looper":
+        return None
+    if any(not isinstance(package.get("source"), dict) or set(package["source"]) != {"registry"}
+           for package in packages if package is not roots[0]):
+        return None
+    roots[0].pop("version", None)
+    return data
+
+
+def _editable_checkout(environment: Path, checkout: Path) -> bool:
+    """True when the environment's only looper distribution is the editable install of ``checkout`` (its PEP 610
+    direct_url.json), the install the full sync would rebuild in place."""
+    records = [record for site in _site_packages(environment) for record in site.glob("looper-*.dist-info")]
+    if len(records) != 1:
+        return False
+    try:
+        origin = json.loads((records[0] / "direct_url.json").read_text())
+        url = urllib.parse.urlparse(origin["url"])
+        return (url.scheme == "file" and origin["dir_info"].get("editable") is True
+                and Path(urllib.request.url2pathname(url.path)).resolve() == checkout.resolve())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def _pyproject_fingerprint(text: str) -> str | None:
@@ -1341,18 +1374,57 @@ def _editable_inputs_unchanged(host: Host, source: str) -> bool:
 
 @dataclass(frozen=True)
 class _PreparedDependencies:
-    """What the pre-drain sync resolved: the target's packages (without looper itself), and whether the
-    editable install's inputs are unchanged."""
-    packages: frozenset[tuple[str, str]]
-    editable_unchanged: bool
+    """The pre-drain verdict on the sync after the stop. ``snapshot`` is the live environment as it was when nothing
+    but looper's own install would change (None: run the full sync); ``reason`` says why, either way."""
+    reason: str
+    snapshot: frozenset[tuple[str, int, int]] | None = None
 
 
-def _prepare_checkout_dependencies(host: Host, source: str) -> _PreparedDependencies | None:
+def _dependency_verdict(host: Host, source: str, sources: Path, running_lock: bytes | None,
+                        environment: Path) -> _PreparedDependencies:
+    """Decide before the drain whether the sync after the stop would change anything but looper's own editable
+    install. Only an exact match leaves it out: the target's lock equals the running one apart from looper's version,
+    the editable install's inputs are unchanged, looper is the editable install of this checkout, and uv itself
+    reports the environment in sync with the target's lock. Anything else, or any error, keeps the full sync."""
+    def full(reason: str) -> _PreparedDependencies:
+        return _PreparedDependencies(reason)
+
+    try:
+        if running_lock is None:
+            return full("the running checkout has no uv.lock to compare with")
+        running, target = _lock_resolution(running_lock.decode()), _lock_resolution((sources / "uv.lock").read_text())
+        if running is None or target is None:
+            return full("a lock is unreadable or holds a dependency whose content it does not pin")
+        if running != target:
+            return full("the target's lock resolves the dependencies differently (versions, sources, hashes, "
+                        "markers or extras)")
+        if not _editable_inputs_unchanged(host, source):
+            return full("the editable install's inputs (pyproject outside the version, package layout) changed or "
+                        "are unreadable")
+        if not _editable_checkout(environment, host.cwd):
+            return full(f"looper in {environment} is not the editable install of {host.cwd}")
+        snapshot = _environment_snapshot(environment)
+        check = host.run([*_sync_command(host, sources), "--no-install-project", "--frozen", "--check", "--dry-run"],
+                         env={**_tool_environment(host), "UV_PROJECT_ENVIRONMENT": str(environment), "UV_OFFLINE": "1"})
+        if check.returncode:
+            detail = " / ".join(line.strip() for line in (check.stderr or check.stdout).splitlines() if line.strip())
+            return full(f"uv reports the environment out of sync with the target's lock ({detail[:300]})")
+        if snapshot is None or _environment_snapshot(environment) != snapshot:
+            return full("the installed packages could not be read or changed during the check")
+    except (ServiceError, OSError, UnicodeDecodeError) as exc:
+        return full(f"the dependency check failed ({exc})")
+    return _PreparedDependencies("the target's lock equals the running one apart from looper's version and uv reports "
+                                 "the environment in sync with it", snapshot)
+
+
+def _prepare_checkout_dependencies(host: Host, source: str,
+                                  environment: Path | None = None) -> _PreparedDependencies | None:
     """Install the target's dependency set into a throwaway environment before the drain.
 
     The target must install (including building the package itself) while the old version still
     serves, and every wheel it needs must be in the uv cache for the offline sync after the stop.
-    Returns the resolved package set so the stop window can skip a sync that would change nothing."""
+    Returns the verdict on that sync for the live ``environment`` (None without one), so the stop window can
+    leave out a sync that would change nothing."""
     with tempfile.TemporaryDirectory(prefix="looper-deps-upgrade-") as directory:
         scratch = Path(directory)
         archive = scratch / "sources.tar"
@@ -1362,32 +1434,27 @@ def _prepare_checkout_dependencies(host: Host, source: str) -> _PreparedDependen
         sources = scratch / "sources"
         with tarfile.open(archive) as bundle:
             bundle.extractall(sources, filter="data")
-        lock = host.cwd / "uv.lock"
+        lock, running_lock = host.cwd / "uv.lock", None
         if lock.is_file():
             # Resolve from the same starting point as the real sync.
             shutil.copyfile(lock, sources / "uv.lock")
+            running_lock = (sources / "uv.lock").read_bytes()
         _checked(host, _sync_command(host, sources), installing=True,
                  env={**_tool_environment(host), "UV_PROJECT_ENVIRONMENT": str(scratch / "venv")})
-        installed = _installed_distributions(scratch / "venv")
-        packages = frozenset(item for item in installed or () if item[0] != "looper")
-        if not packages:
+        if environment is None:
             return None
-        return _PreparedDependencies(packages, _editable_inputs_unchanged(host, source))
+        return _dependency_verdict(host, source, sources, running_lock, environment)
 
 
 def _sync_skip_reason(prepared: _PreparedDependencies | None, environment: Path) -> tuple[bool, str]:
     """Decide, right after the stop, whether the offline sync can be left out of the outage. Any doubt: run it."""
     if prepared is None:
-        return False, "the target's resolved package set was not read"
-    if not prepared.editable_unchanged:
-        return False, "the editable install's inputs (pyproject outside the version, package layout) changed or are unreadable"
-    installed = _installed_distributions(environment)
-    if installed is None:
-        return False, "the installed package set could not be read"
-    missing = sorted(f"{name}=={version}" for name, version in prepared.packages - installed)
-    if missing:
-        return False, "the environment lacks " + ", ".join(missing[:5]) + (" ..." if len(missing) > 5 else "")
-    return True, f"all {len(prepared.packages)} packages of the target are installed at the target's versions"
+        return False, "the dependency check before the drain did not run"
+    if prepared.snapshot is None:
+        return False, prepared.reason
+    if _environment_snapshot(environment) != prepared.snapshot:
+        return False, "the installed packages changed after the check before the drain"
+    return True, prepared.reason
 
 
 @dataclass
@@ -1395,6 +1462,7 @@ class _DeferredInstall:
     """Facts the installer reports to the plan, and the work it moved out of the outage."""
     report: dict
     refresh: Callable[[], None] | None = None
+    repair_hint: str = ""
 
 
 @dataclass(frozen=True)
@@ -1522,6 +1590,7 @@ def _install_target(host: Host, source: str, *, wheel: bool, build_web: bool,
             # looper/__init__.py and the code from the merged checkout. Rebuilding that metadata needs a fresh
             # build environment (thousands of new files), so it runs once the service listens again.
             deferred.refresh = lambda: _checked(host, command, installing=True, env={**environment, "UV_OFFLINE": "1"})
+            deferred.repair_hint = f"UV_PROJECT_ENVIRONMENT={shlex.quote(str(sync_environment))} {shlex.join(command)}"
         else:
             try:
                 _checked(host, command, installing=True, env={**environment, "UV_OFFLINE": "1"})
@@ -1623,6 +1692,48 @@ def _deployment_signals():
 
 
 @_deployment_signals()
+def _refresh_editable_install(host: Host, mgr: _Manager, deferred: _DeferredInstall, report: dict) -> None:
+    """Run the sync the outage left out, now that the verified target serves. Nothing but looper's own editable
+    install differs, so it never fails the upgrade. What has to hold afterwards is that the service's interpreter
+    still imports looper from the checkout (new hooks and MCP servers, and the next restart, need it): that is
+    checked, and a sync that broke it (stopped between removing the old install and writing the new one) runs once
+    more. A failure is a report field, an alert in the upgrade's output and a warning on stderr."""
+    def imports_checkout() -> bool:
+        try:
+            return _unit_package_root(host, mgr) == host.cwd.resolve()
+        except ServiceError:
+            return False
+
+    print("refreshing the editable install's metadata (the service is already serving)", file=sys.stderr, flush=True)
+    started = host.clock()
+    try:
+        deferred.refresh()
+        outcome = "ok"
+    except (ServiceError, OSError) as exc:
+        outcome = f"failed: {exc}"
+    intact = imports_checkout()
+    if not intact:
+        try:
+            deferred.refresh()
+        except (ServiceError, OSError) as exc:
+            outcome += f"; the second sync failed too: {exc}"
+        intact = imports_checkout()
+        outcome += "; looper stopped importing from the checkout" + ("; a second sync repaired it" if intact else "")
+    report["editable_refresh"] = outcome
+    report["editable_refresh_seconds"] = round(host.clock() - started, 3)
+    if not intact:
+        message = (f"the service's environment no longer imports looper from {host.cwd}: new looper processes (hooks, "
+                   f"MCP servers) and the next restart fail until it is repaired; run `{deferred.repair_hint}` now")
+        report.setdefault("alerts", []).append({"level": "P1", "message": message})
+    elif outcome != "ok":
+        message = ("looper's editable install keeps the previous version's metadata (its refresh after the start "
+                   "failed); the service and its next restart are unaffected, and the next dependency sync refreshes it")
+        report.setdefault("alerts", []).append({"level": "P3", "message": message})
+    else:
+        return
+    print(f"warning: {message} ({outcome})", file=sys.stderr, flush=True)
+
+
 def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path: Path | None,
                   plan, running, target, installer, timeout: float, drain_timeout: float,
                   no_force: bool, turns_timeout: float = 180, preflight_wait: float = 0,
@@ -1792,17 +1903,7 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                 if expected is None and actual.verification.get("web") != target.verification.get("web"):
                     raise ServiceError("the served dashboard does not match the target wheel")
         if deferred is not None and deferred.refresh is not None:
-            # Outside the outage: the service already listens and the target is verified.
-            print("refreshing the editable install's metadata (the service is already serving)", file=sys.stderr, flush=True)
-            refresh_started = host.clock()
-            try:
-                deferred.refresh()
-                report["editable_refresh"] = "ok"
-            except ServiceError as refresh_error:
-                report["editable_refresh"] = f"failed: {refresh_error}"
-                print(f"warning: the editable install's metadata was not refreshed ({refresh_error}); the next "
-                      "offline sync repairs it", file=sys.stderr, flush=True)
-            report["editable_refresh_seconds"] = round(host.clock() - refresh_started, 3)
+            _refresh_editable_install(host, mgr, deferred, report)
         whoami = host.get_whoami(port, token, address=address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS)
         report.update(status="ok", serving=True, running_code_fingerprint=actual.components["control_plane"],
                       running_version=whoami["looper_version"], web_fingerprint=actual.components["web"])
@@ -2072,7 +2173,7 @@ def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dr
             def prepare() -> None:
                 nonlocal prepared_web, prepared_dependencies
                 if dependencies:
-                    prepared_dependencies = _prepare_checkout_dependencies(host, source)
+                    prepared_dependencies = _prepare_checkout_dependencies(host, source, sync_environment)
                 if build_web:
                     prepared_web = preparation.enter_context(_prepare_checkout_dashboard(host, source))
 
