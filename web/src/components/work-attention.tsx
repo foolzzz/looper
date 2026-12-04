@@ -41,6 +41,7 @@ const DELIVERY_SOURCES: Record<string, string> = {
   subscription: "订阅推送", intent: "意图消息", task_end: "任务结束通知",
   catchup: "飞书补拉丢失",
   message_stream: "消息流采集/对账需处理",
+  message_default_on: "默认开启的消息抽取开始花费",
 };
 
 const SECRET_KEY = /token|secret|password|credential|authorization|cookie|api[_-]?key|private[_-]?key/i;
@@ -167,7 +168,7 @@ function SectionView({ section, onRetry }: { section: AttentionSection; onRetry:
 }
 
 /** Read-only needs-you summary for the manager column. One poll while mounted; unmount aborts it. */
-export function WorkAttention() {
+export function WorkAttention({ hidden = false }: { hidden?: boolean }) {
   const [phase, setPhase] = useState<Phase>("loading");
   const [summary, setSummary] = useState<AttentionSummary | null>(null);
   const [error, setError] = useState("");
@@ -217,7 +218,14 @@ export function WorkAttention() {
     && sections.every((section) => section.state === "ok" && section.count === 0);
 
   return (
-    <aside aria-label="需要你处理" className="flex min-h-0 w-full flex-1 flex-col overflow-y-auto border-t border-border xl:w-80 xl:flex-none xl:shrink-0 xl:border-l xl:border-t-0">
+    <aside
+      aria-label="需要你处理"
+      hidden={hidden || undefined}
+      inert={hidden || undefined}
+      className={hidden
+        ? "hidden"
+        : "flex min-h-0 w-full flex-1 flex-col overflow-y-auto border-t border-border xl:w-80 xl:flex-none xl:shrink-0 xl:border-l xl:border-t-0"}
+    >
       <div className="space-y-3 p-4">
         <h2 className="text-sm font-semibold">需要你处理</h2>
         {phase === "loading" && !summary && (

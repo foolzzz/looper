@@ -1570,6 +1570,13 @@ class _Importer:
                 # Plugins on a profile that is already selected for a role other than the Worker are refused here,
                 # as a save refuses them, not left to fail at launch.
                 check_roles(spec, await _selected_roles(row["id"], self.conn, role_definitions=True))
+            if row and row["runtime"] != runtime and "task_manager" in await _selected_roles(row["id"], self.conn):
+                # As a profile edit (``profile_registry.update_profile``): only the operator moves a profile the task
+                # Manager uses onto a runtime without a shell sandbox, and not while one is required.
+                from . import task_manager_runtime
+
+                if found := task_manager_runtime.edit_refusal(name, spec.runtime.type, operator=not self.client):
+                    raise _Skip(f"{found[1]} ({found[0]})")
             values = {"runtime": spec.runtime.name, "provider": key[0], "model": key[1], "protocol": key[2],
                       "effort": spec.effort, "agent_teams": spec.agent_teams, "custom_prompt": spec.custom_prompt,
                       "web_search": spec.web_search, "fallback": fallback,
