@@ -311,8 +311,11 @@ async def _caps(conn: Any, now: datetime) -> dict[str, Any] | None:
     """The refusal when the daily count or the number running is reached. Takes the lock the check and the insert
     share, so two requests cannot both pass a cap of one."""
     await conn.execute("SELECT pg_advisory_xact_lock($1::int, 1)", _LOCK_NAMESPACE)
-    if await conn.fetchval("SELECT count(*) FROM tasks WHERE research->>'created_via'=$1 AND created_at > $2",
-                           CREATED_VIA, now - timedelta(hours=24)) >= DAY_MAX:
+    # A task that failed without ever running a model (a runtime refused it at start) spent nothing: not counted.
+    if await conn.fetchval(
+            "SELECT count(*) FROM tasks t WHERE t.research->>'created_via'=$1 AND t.created_at > $2 AND NOT "
+            "(t.status='failed' AND NOT EXISTS (SELECT 1 FROM llm_records r WHERE r.task_id=t.id))",
+            CREATED_VIA, now - timedelta(hours=24)) >= DAY_MAX:
         return _refused("daily_cap", f"今天已经发起 {DAY_MAX} 次调研，明天再试。")
     if await conn.fetchval("SELECT count(*) FROM tasks WHERE research IS NOT NULL AND status=ANY($1::text[])",
                            [db_tasks.READY, *db_tasks.ACTIVE_STATUSES]) >= CONCURRENT_MAX:
@@ -339,16 +342,29 @@ async def _project(conn: Any, explicit: str | None, stored: str | None, chat_pro
 
 
 async def _from_lead(conn: Any, lead_id: int, *, project: str | None, now: datetime) -> Any:
+    # One lock per lead, taken before any check: two requests for it take turns, and the checks below read the
+    # state the lock protects. The lead is resolved again under the lock (it may have been replaced meanwhile).
     lead, why = await _resolve_lead(conn, lead_id)
+    for _ in range(3):
+        if lead is None:
+            return _result("not_found", message="没有这条线索。")
+        await conn.fetchrow("SELECT id FROM message_leads WHERE id=$1 FOR UPDATE", lead["id"])
+        locked, why = await _resolve_lead(conn, lead_id)
+        settled = locked is not None and locked["id"] == lead["id"]
+        lead = locked
+        if settled:
+            break
     if lead is None:
         return _result("not_found", message="没有这条线索。")
     if why:
         return _refused("lead_state", why, lead=leads_model.format_lead_id(lead["id"]))
     lead_label = leads_model.format_lead_id(lead["id"])
-    # One lock per lead: two requests for it take turns, and the unique index behind it is only the backstop.
-    await conn.fetchrow("SELECT id FROM message_leads WHERE id=$1 FOR UPDATE", lead["id"])
     existing = await conn.fetchrow("SELECT * FROM intents WHERE via='lead' AND lead_id=$1 FOR UPDATE", lead["id"])
     if existing is not None:
+        if existing["state"] not in ("pending", "expired"):
+            label = leads_model.format_intent_id(existing["id"])
+            return _refused("intent_state", f"{label} 已处理（{existing['state']}），不能再调研。", intent=label,
+                            lead=lead_label)
         return await _existing_or_again(conn, dict(existing), lead_label, project=project, now=now)
     seqs = [row["event_seq"] for row in await conn.fetch(
         "SELECT event_seq FROM message_lead_sources WHERE lead_id=$1", lead["id"])]
@@ -392,6 +408,14 @@ async def _existing_or_again(conn: Any, row: dict[str, Any], lead_label: str | N
     label = leads_model.format_intent_id(row["id"])
     if lead_label is None and row["lead_id"] is not None:
         lead_label = leads_model.format_lead_id(row["lead_id"])
+    # The same exclusion as for a lead: the original text of an excluded chat never reaches a research requirement.
+    if await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM source_chats c WHERE c.source_id=$1 AND c.chat_id=$2 "
+            "AND (c.inclusion='excluded' OR c.extraction='excluded')) OR EXISTS (SELECT 1 FROM intent_sources s "
+            "JOIN source_events e ON e.seq=s.event_seq JOIN source_chats c ON c.source_id=e.source_id "
+            "AND c.chat_id=e.chat_id WHERE s.intent_id=$3 AND (c.inclusion='excluded' OR c.extraction='excluded'))",
+            row["source_id"], row["chat_id"], row["id"]):
+        return _refused("intent_state", f"{label} 所在的群已被排除，不能调研。", intent=label, lead=lead_label)
     state = await research_state(conn, row["research_task_id"])
     if state in ("running", "ready"):
         return _result("existing", intent=label, research_task_id=row["research_task_id"], lead=lead_label,

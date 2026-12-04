@@ -404,3 +404,65 @@ def test_the_stats_count_research_by_how_the_intent_was_made(monkeypatch, tmp_pa
         assert (await intents.stats(now=NOW + timedelta(days=1), db=pool))["research"]["build_rate"] == 1.0
         assert started["research_task_id"]
     run_db(check, monkeypatch, timeout=60)
+
+
+def test_an_intent_from_an_excluded_chat_is_never_researched(monkeypatch, tmp_path):
+    async def check(pool):
+        e = await env(pool, tmp_path)
+        seq = await add(pool, "Text from an excluded chat", sent_at=NOW, chat_id="oc_excluded")
+        intent_id = await leads.intent(pool, [seq], project_id=e.project["id"])
+        for column in ("inclusion", "extraction"):
+            await pool.execute("UPDATE source_chats SET inclusion='included', extraction='included'")
+            await pool.execute(f"UPDATE source_chats SET {column}='excluded' WHERE chat_id='oc_excluded'")
+            for dry_run in (False, True):
+                result = await e.research(intent_id=intent_id, dry_run=dry_run)
+                assert (result["outcome"], result["reason"]) == ("refused", "intent_state"), (column, result)
+                assert result["requirement"] is None and "excluded chat" not in json.dumps(result)
+        assert await e.counts() == (1, 0, 0)
+    run_db(check, monkeypatch, timeout=60)
+
+
+def test_a_lead_whose_intent_was_handled_is_refused(monkeypatch, tmp_path):
+    async def check(pool):
+        e = await env(pool, tmp_path)
+        lead_id = await lead(e)
+        assert (await e.research(lead_id=lead_id))["outcome"] == "started"
+        await pool.execute("UPDATE tasks SET status='failed'")
+        await pool.execute("UPDATE intents SET state='rejected', handled_at=now(), handled_via='dashboard'")
+        result = await e.research(lead_id=lead_id)
+        assert (result["outcome"], result["reason"]) == ("refused", "intent_state"), result
+        assert await e.counts() == (1, 1, 1)
+    run_db(check, monkeypatch, timeout=60)
+
+
+def test_a_task_refused_at_start_does_not_use_the_daily_count(monkeypatch, tmp_path):
+    async def check(pool):
+        e = await env(pool, tmp_path)
+        marker = research.marker(source_kind="intent", source_id="I-0001", budget_usd=3,
+                                 created_via=intent_research.CREATED_VIA)
+        for number in range(intent_research.DAY_MAX):
+            await db_tasks.create_task(task_id=f"old-{number}", requirement="r", project_id=e.project["id"],
+                                       research=marker, pool=pool)
+            await db_tasks.update_task_status(f"old-{number}", "failed", pool=pool)
+        lead_id = await lead(e)
+        # Failed without a model ever running: nothing was spent, so nothing counts.
+        assert (await e.research(lead_id=lead_id, dry_run=True))["outcome"] == "preview"
+        # The same tasks, once they ran a model, count.
+        for number in range(intent_research.DAY_MAX):
+            await pool.execute("INSERT INTO llm_records(agent_id,task_id,status,run_kind) VALUES ('planner',$1,'completed','planner')",
+                               f"old-{number}")
+        result = await e.research(lead_id=lead_id, dry_run=True)
+        assert (result["outcome"], result["reason"]) == ("refused", "daily_cap")
+    run_db(check, monkeypatch, timeout=60)
+
+
+def test_a_research_task_cannot_be_turned_into_an_ordinary_one(monkeypatch, tmp_path):
+    async def check(pool):
+        e = await env(pool, tmp_path)
+        task_id = (await e.research(lead_id=await lead(e)))["research_task_id"]
+        for statement in ("UPDATE tasks SET research=NULL WHERE id=$1",
+                          "UPDATE tasks SET research=jsonb_set(research,'{budget_usd}','19') WHERE id=$1"):
+            with pytest.raises(Exception):
+                await pool.execute(statement, task_id)
+        assert await pool.fetchval("SELECT research IS NOT NULL FROM tasks WHERE id=$1", task_id)
+    run_db(check, monkeypatch, timeout=60)

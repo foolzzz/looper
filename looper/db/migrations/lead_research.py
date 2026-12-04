@@ -10,8 +10,8 @@ makes two concurrent requests for the same lead create one intent.
 from . import _widen_check
 
 name = "lead_research"
-order = 2320
-pending_order = 2320
+order = 2350
+pending_order = 2350
 fresh_ddl = """
 ALTER TABLE intents ADD COLUMN IF NOT EXISTS lead_id BIGINT REFERENCES message_leads(id) ON DELETE SET NULL;
 ALTER TABLE intents ADD COLUMN IF NOT EXISTS research_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL;
