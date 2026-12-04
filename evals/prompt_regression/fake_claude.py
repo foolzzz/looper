@@ -668,6 +668,15 @@ def _manager(scenarios_path: str, args: list[str], stdin: _Stdin, system_prompt:
                     problems.append("attachments section does not end with the cannot-open line")
                 reply = "EVAL_INPUT_FAILURE: " + "; ".join(problems) if problems else arguments["reply"]
                 continue
+            if name == "__expect_result__":
+                # The model-visible result of the nth call of a tool: text it must and must not hold.
+                seen = [answer for tool, answer in answers if tool == arguments["tool"]]
+                shown = json.dumps(seen[arguments["nth"] - 1], ensure_ascii=False) if len(seen) >= arguments["nth"] else ""
+                problems = [f"missing result text: {text}" for text in arguments.get("contains", []) if text not in shown]
+                problems += [f"excluded result text: {text}" for text in arguments.get("excluded", []) if text in shown]
+                if problems and not (reply or "").startswith("EVAL_RESULT_FAILURE"):
+                    reply = "EVAL_RESULT_FAILURE: " + "; ".join(problems)
+                continue
             if name == "__capture_context__":
                 Path(scenarios_path).with_suffix(".context.txt").write_text(content, encoding="utf-8")
                 continue
