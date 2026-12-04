@@ -88,6 +88,7 @@ def test_the_keeper_clients_dispatcher_holds_callbacks_while_paused():
 
     async def run():
         client = KeeperClient()
+        client.hold = output_gate.wait_open
         seen = []
         notifications, overflow = asyncio.Queue(maxsize=64), deque()
         available, finished = asyncio.Event(), asyncio.Event()
@@ -344,3 +345,16 @@ def test_the_exit_record_survives_until_the_start_clears_it(tmp_path):
     assert (tmp_path / recovery.FILE).exists()  # a start that fails now leaves it for the next one
     recovery.clear(tmp_path)
     assert recovery.read(tmp_path) is None
+
+
+def test_a_kept_run_holds_its_keeper_clients_callbacks_with_the_gate(tmp_path):
+    from looper.agents.runtimes import CLAUDE_CODE
+    from tests.test_kept_run import builtin_launch
+
+    async def run():
+        handle = KeptRun(CLAUDE_CODE, ["claude"], launch=builtin_launch(), cwd=tmp_path, session_dir=None,
+                         label="gate wiring", run_dir=tmp_path / "run", runtime_root=tmp_path / "runtime", epoch=1,
+                         on_stale=lambda reason: None)
+        assert handle._client.hold is output_gate.wait_open
+        assert handle.clean
+    asyncio.run(run())
