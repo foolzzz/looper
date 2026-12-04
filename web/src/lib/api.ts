@@ -663,8 +663,10 @@ export interface MissingOperatorBot {
 export interface ChatSettings {
   /** Whether a reply can be stopped (Esc, the Stop button, /stop). Experimental; off by default. */
   stop_enabled: boolean;
-  /** Whether the Manager tells direct chats and the dashboard chat of a task's end (off by default). */
+  /** Whether the Manager tells direct chats and the dashboard chat of a task's end (the effective value). */
   completion_turns: CompletionTurns;
+  /** True when no value is stored: the built-in default applies (``dm_only``, scheduled runs excluded). */
+  completion_turns_is_default: boolean;
   /** Whether the ledger records what waits, what was decided and who does what. Off by default. */
   ledger_enabled: boolean;
   /** Present when an update turns the ledger on: bots with no operator id. */

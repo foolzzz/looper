@@ -415,6 +415,15 @@ last has a default in `run`, `dialogs`, `resident-profile` and the operator-logi
   model not in the table. The gate pins `CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000` on every process.
 - **A total must leave room for the processes alive at once**: each holds `cap + allowance` until it settles. A case
   with two sessions needs `2 x (cap + allowance)` free beside what is already spent.
+- **Size the ledger by a case's peak, not by what it spends.** A case's resident sessions (a Manager, a Planner, then
+  the Worker and Reviewer it starts) each hold `cap + allowance` while alive, whatever they really cost. With
+  `--max-budget-usd 2.0` a Manager (Opus, 2.0 + 0.72) and a Planner (Sonnet, 2.0 + 0.36) hold 5.08 USD between them,
+  so a case budget below that starves the Worker: its launch is refused (`spending_cap`) and the task ends `failed`
+  although the case itself spent cents (13 refused launches in one comparison run, each matching a failed task). Pick
+  `--max-budget-usd` just above what one session of the case really costs (0.6 was enough for the short completion
+  conversations), then set the case budget (and the ledger total) to at least the sum of `cap + allowance` over the
+  sessions alive at the same time, plus the later ones. Before a paid run, read the ledger afterwards for
+  `refused` outcomes: a case with a refusal in its ledger lines does not support a pass or fail conclusion.
 - **Only a process's own evidence releases its reservation.** A final `result` with `total_cost_usd`, no input written
   after it and no turn event after it, settles at that cost (plus one allowance when the exit is not 0). The same
   reported cost, with no allowance, settles when the only later events are `command_lifecycle` and the process exits 0.
@@ -1569,6 +1578,9 @@ uv run --extra test python -m evals.lark_group --model sonnet --reps 2 \
   --pg-url postgresql://postgres:postgres@127.0.0.1:5432/postgres
 ```
 
+`--completion-setting` picks the completion conversations' `manager.completion_turns`: `dm_only` (set explicitly,
+the default of this suite), `unset` (the checkout's built-in default, which is `dm_only`) or `off` (set explicitly;
+the earlier behaviour, so `completion-direct` fails its event checks by design).
 `--claude PATH` names the Claude Code binary (default: `claude` on PATH), `--manager-model opus --manager-effort
 xhigh` puts the Manager alone on opus at xhigh, `--conversations group`
 runs one kind, and `--no-text` leaves what was posted out of the JSON. A checkout without this module is measured

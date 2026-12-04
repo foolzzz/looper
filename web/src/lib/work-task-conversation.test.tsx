@@ -134,7 +134,7 @@ describe("task conversation", () => {
     });
     api.sendChat.mockResolvedValue({ correlation_id: "reply-correlation" });
     api.stopChatReply.mockResolvedValue({ state: "stopping", method: "control" });
-    api.fetchChatSettings.mockResolvedValue({ stop_enabled: false, completion_turns: "off", ledger_enabled: false });
+    api.fetchChatSettings.mockResolvedValue({ stop_enabled: false, completion_turns: "off", completion_turns_is_default: false, ledger_enabled: false });
     api.fetchChatTurn.mockResolvedValue(null);
     api.watchChat.mockImplementation(() => () => {});
     container = document.createElement("div");
