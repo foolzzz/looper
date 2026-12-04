@@ -82,7 +82,7 @@ it("refuses a cutoff at or before the send time without a request", async () => 
 });
 
 it.each(["21:30", "23:59"])("reads an end-of-day cutoff for %s and preserves derivation on save", async (time) => {
-  const page = await mount(false, { enabled: true, time, cutoff: { kind: "end_of_day" } });
+  const page = await mount(false, { enabled: true, time, cutoff: { kind: "end_of_day" }, task_sections: false });
   try {
     expect(page.container.querySelector<HTMLInputElement>('[id$="-cutoff"]')!.value).toBe("");
     expect(page.container.querySelector('[id$="-cutoff-help"]')?.textContent).toContain("24:00");
