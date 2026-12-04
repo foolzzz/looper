@@ -214,6 +214,19 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # No uv.lock is committed; pyproject.toml is the manifest uv resolves from.
+      # Only uv's download/build cache is cached, never the .venv itself.
+      - name: Cache uv packages
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py3.11-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py3.11-
 
       - name: Install uv
         if: needs.changes.outputs.docs_only != 'true'
@@ -366,6 +379,15 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         with:
           python-version: "3.11"
+      # No uv.lock is committed; pyproject.toml is the manifest uv resolves from.
+      - name: Cache uv packages
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py3.11-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py3.11-
       - name: Install uv
         if: needs.changes.outputs.docs_only != 'true'
         run: python -m pip install uv
@@ -422,6 +444,15 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         with:
           python-version: "3.11"
+      # No uv.lock is committed; pyproject.toml is the manifest uv resolves from.
+      - name: Cache uv packages
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py3.11-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py3.11-
       - name: Install uv
         if: needs.changes.outputs.docs_only != 'true'
         run: python -m pip install uv
@@ -458,6 +489,16 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      # No uv.lock is committed; pyproject.toml is the manifest uv resolves from.
+      - name: Cache uv packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py3.11-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py3.11-
       - name: Install uv
         run: python -m pip install uv
       - name: Build the dashboard
@@ -539,6 +580,8 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
 
       - name: Run the tests
         if: needs.changes.outputs.docs_only != 'true'
