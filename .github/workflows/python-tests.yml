@@ -132,6 +132,8 @@ jobs:
     env:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       LOOPER_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.total }}
+      # Pool shards share CPUs between workers; the loop-tick timing test may retry once there (tests/test_llmrec_code_hash.py).
+      LOOPER_TEST_LOOP_TICK_ATTEMPTS: ${{ matrix.runner == 'phy-looper' && '2' || '1' }}
       # setup-python's Linux builds find libpython only under /opt/hostedtoolcache, the hosted runners' own tool cache.
       # Under any other path a child process started without LD_LIBRARY_PATH (keepers, the MCP server) exits 127.
       AGENT_TOOLSDIRECTORY: /opt/hostedtoolcache
