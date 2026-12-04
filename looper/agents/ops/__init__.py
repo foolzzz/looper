@@ -252,6 +252,49 @@ class Call:
         return self.scope.scoped
 
 
+class ClientConfirm(str, Enum):
+    """Who confirms an API client's call of an operation: the client itself (``self``, the default: a ``high`` call
+    answers ``needs_confirmation`` and the same client confirms it) or only the operator (``operator``: the call is
+    stored as a request and nothing runs until the operator confirms it)."""
+
+    SELF = "self"
+    OPERATOR = "operator"
+
+
+def _carries(value: Any, field: str) -> bool:
+    if isinstance(value, Mapping):
+        return field in value or any(_carries(item, field) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_carries(item, field) for item in value)
+    return False
+
+
+@dataclass(frozen=True)
+class ClientConfirmRule:
+    """``who`` confirms; ``fields`` empty means every call, else only a call that carries one of the fields at any
+    depth of its arguments."""
+
+    who: ClientConfirm = ClientConfirm.SELF
+    fields: frozenset[str] = frozenset()
+
+    def applies(self, arguments: Any) -> bool:
+        """Whether a client's call with these arguments waits for the operator."""
+        return self.who is ClientConfirm.OPERATOR and (
+            not self.fields or any(_carries(arguments, field) for field in self.fields))
+
+
+SELF = ClientConfirmRule()
+
+
+def OPERATOR(*fields: str) -> ClientConfirmRule:  # noqa: N802 (reads as a declaration: ``client_confirm=OPERATOR("x")``)
+    return ClientConfirmRule(ClientConfirm.OPERATOR, frozenset(fields))
+
+
+# A tool's rule, by tool name. It is not a ``Tool`` field: an upgrade reads ``Tool``'s declaration from its target
+# byte for byte (``looper/_component_probe.py``). A domain operation declares its own (``Operation.client_confirm``).
+TOOL_CLIENT_CONFIRM: dict[str, ClientConfirmRule] = {}
+
+
 @dataclass(frozen=True)
 class Tool:
     """One catalog entry: an MCP tool of the Manager.
