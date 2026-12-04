@@ -176,9 +176,9 @@ def test_preview_then_acknowledge_by_keys_or_by_the_count_then_undo(monkeypatch)
                                                       "expect_count": 3, "keys": ["schedule:s0"]})
         assert both["error"]["code"] == "invalid", both
         assert await pool.fetchval("SELECT count(*) FROM attention_acks") == 0
-        one = await call(ops, operator_turn(), ACK, {"action": "acknowledge", "keys": ["schedule:s0"]})
+        one = await asked_then_confirmed(ops, {"action": "acknowledge", "keys": ["schedule:s0"]})
         assert one["status"] == "ok" and one["result"]["count"] == 1, one
-        rest = await call(ops, operator_turn(), ACK, {"action": "acknowledge", "kinds": ["schedules"], "expect_count": 2})
+        rest = await asked_then_confirmed(ops, {"action": "acknowledge", "kinds": ["schedules"], "expect_count": 2})
         assert rest["result"]["count"] == 2 and "unchanged" in rest["result"]["did"], rest
         assert acked(await active(pool)) == ["schedule:s0", "schedule:s1", "schedule:s2"]
         assert {row["via"] for row in await active(pool)} == {"manager:manager"}
@@ -272,7 +272,7 @@ async def three_intents(pool):
 
 
 async def asked_then_confirmed(ops, arguments):
-    """Intent text was written by other people, so even a turn that never read it asks first; then the user confirms."""
+    """Every acknowledgement and rejection asks first, even in a turn that read nothing; then the user confirms."""
     own = operator_turn()
     asked = await call(ops, own, ACK, arguments)
     assert asked["status"] == "needs_confirmation", asked
@@ -358,7 +358,7 @@ def test_a_preview_that_lists_titles_other_people_wrote_marks_the_turn_as_holdin
         await three_intents(pool)
         await schedule(pool, "s0")
         # A schedule's name can be set by someone other than the operator: a preview that shows it marks the turn, and
-        # the same turn asks first. Without that preview (the list shows no names) an acknowledgement runs at once.
+        # the same turn asks first; a turn that never saw the name asks first too (the page is always shown).
         shown = operator_turn()
         listed = await call(ops, shown, ACK, {"action": "preview", "keys": ["schedule:s0"]})
         assert listed["status"] == "ok" and shown.outside, listed
@@ -366,8 +366,9 @@ def test_a_preview_that_lists_titles_other_people_wrote_marks_the_turn_as_holdin
         assert asked["status"] == "needs_confirmation", asked
         assert await pool.fetchval("SELECT count(*) FROM attention_acks") == 0
         own = operator_turn()
-        ran = await call(ops, own, ACK, {"action": "acknowledge", "kinds": ["schedules"], "expect_count": 1})
-        assert ran["status"] == "ok", ran
+        unmarked = await call(ops, own, ACK, {"action": "acknowledge", "kinds": ["schedules"], "expect_count": 1})
+        assert unmarked["status"] == "needs_confirmation" and not own.outside, unmarked
+        assert await pool.fetchval("SELECT count(*) FROM attention_acks") == 0
         # Intent titles come from other people's messages: after the preview the same turn asks first.
         turn = operator_turn()
         keys = [f"intent:{row['id']}" for row in await pool.fetch("SELECT id FROM intents ORDER BY id")]
@@ -496,9 +497,9 @@ def test_the_list_tool_reads_the_list_without_changing_anything_or_quoting_other
                  await pool.fetch("SELECT id, state FROM intents ORDER BY id"),
                  await pool.fetchval("SELECT count(*) FROM manager_actions WHERE tool=$1 AND risk <> 'read'", LIST))
         assert after == before
-        # An acknowledgement chain works from the list's ids: the acknowledge asks no more than before.
+        # An acknowledgement chain works from the list's ids: the acknowledge asks, and the user's word runs it.
         ids = [i["id"] for i in sections["schedules"]["items"][:2]]
-        done = await call(ops, operator_turn(), ACK, {"action": "acknowledge", "keys": ids})
+        done = await asked_then_confirmed(ops, {"action": "acknowledge", "keys": ids})
         assert done["status"] == "ok" and done["result"]["count"] == 2, done
 
     run_with_channel_configs(check, monkeypatch)
@@ -548,6 +549,26 @@ def test_going_from_the_list_straight_to_an_act_on_other_peoples_text_still_show
         assert shown.outside
         asked = await call(ops, shown, ACK, {"action": "acknowledge", "keys": ["schedule:s0"]})
         assert asked["status"] == "needs_confirmation", asked
+        assert await pool.fetchval("SELECT count(*) FROM attention_acks") == 0
+
+    run_with_channel_configs(check, monkeypatch)
+
+
+def test_every_kind_asks_for_the_confirmation_page_in_an_unmarked_turn_and_writes_nothing(monkeypatch):
+    async def check(pool):
+        ops = await world(pool)
+        for kind in attention_acks.ACKABLE:
+            chosen = [(kind, {"key": f"{kind}:1", "title": f"{kind} title"})]
+
+            async def select(call, how, target, chosen=chosen):
+                return chosen
+
+            monkeypatch.setattr(tool, "_select", select)
+            for arguments in ({"action": "acknowledge", "keys": [f"{kind}:1"]},
+                              {"action": "acknowledge", "kinds": [kind], "expect_count": 1}):
+                turn = operator_turn()
+                asked = await call(ops, turn, ACK, arguments)
+                assert asked["status"] == "needs_confirmation" and not turn.outside, (kind, asked)
         assert await pool.fetchval("SELECT count(*) FROM attention_acks") == 0
 
     run_with_channel_configs(check, monkeypatch)
