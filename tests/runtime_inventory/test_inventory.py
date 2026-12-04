@@ -648,3 +648,53 @@ def test_refresh_keeps_ci_when_it_rewrites_the_recorded_version(
     assert written["pi"]["version"] == "9.9.9"
     assert written["pi"]["exit_code"] == 0
     assert written["pi"]["ci"] == previous["pi"]["ci"]
+
+
+def _cursor_views(root: Path, *, isolates: bool) -> tuple[dict, dict]:
+    """The default-launch view and the record for Cursor Agent on a pinned platform.
+
+    The planted user-level server sits in the throwaway operator HOME, exactly
+    as ``capture`` plants it, but the platform is pinned by the caller instead
+    of by ``capture``.
+    """
+    from unittest import mock
+
+    from looper.agents.runtimes import cursor_login
+    from tests.runtime_inventory import harness
+
+    root = harness._isolated_root(root)
+    stand_in = Path(harness.__file__).parent / "desktop_mcp_standin.py"
+    with harness._operator_home(root) as operator:
+        harness._plant_user_level(operator, stand_in)
+        with mock.patch.object(cursor_login, "isolates_home", return_value=isolates):
+            default = harness._launch_view(root, "cursor-agent", None, operator)
+            configured = harness._launch_view(
+                root / "with-mcp", "cursor-agent", harness._mcp_file(root, stand_in), operator
+            )
+    return default, harness._record("cursor-agent", default, configured)
+
+
+def test_a_user_level_server_in_the_runtime_home_is_recorded_when_the_launch_reads_it(
+    tmp_path: Path,
+) -> None:
+    # Positive control: the launch keeps the HOME that holds the user-level
+    # server, so the inventory must say it is loaded and fail the record.
+    default, record = _cursor_views(tmp_path / "kept-home", isolates=False)
+    assert default["isolated"] is False
+    assert default["loads_operator_config"] is True
+    assert default["user_level_probe"] is True
+    assert record["user_level_standin_loaded"] is True
+    assert record["user_mcp_excluded"] is False
+    assert record["status"] == "FAIL"
+
+
+def test_a_user_level_server_is_not_recorded_when_the_launch_has_a_private_home(
+    tmp_path: Path,
+) -> None:
+    # Negative control, same planted server and files as the positive one.
+    default, record = _cursor_views(tmp_path / "private-home", isolates=True)
+    assert default["isolated"] is True
+    assert default["user_level_probe"] is False
+    assert record["user_level_standin_loaded"] is False
+    assert record["user_mcp_excluded"] is True
+    assert record["status"] == "pass"
