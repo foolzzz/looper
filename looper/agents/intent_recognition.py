@@ -156,7 +156,8 @@ async def list_recognitions(*, source_id: str | None = None, limit: int = 20, db
 
 async def settings_put(enabled: bool | None = None, *, daily_cap_usd: float | None = None,
                        source_id: str | None = None, db: Any = None) -> dict:
-    """Change the on-request switch and/or the 24-hour spend cap (0 to 100 USD; 0 refuses every run)."""
+    """Change the on-request switch and/or the 24-hour spend cap (0 to 100 USD; below $1 refuses every run, since
+    each run reserves its $1 ceiling)."""
     if enabled is None and daily_cap_usd is None:
         raise ValueError("give enabled or daily_cap_usd")
     if enabled is not None and type(enabled) is not bool:

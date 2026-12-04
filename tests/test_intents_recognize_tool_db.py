@@ -11,7 +11,7 @@ from looper.agents.ops import Call, ErrorCode, OpError, Turn
 from looper.agents.turn_context import SpeakerKind
 from looper.agents.ops import intents_recognize as tool
 from looper.agents.ops.service import ManagerOps, Platform
-from tests.db_support import run_with_channel_configs
+from tests.db_support import run_with_channel_configs, recognition_ready
 from tests.subscription_support import SOURCE, chat, source
 
 
@@ -31,9 +31,7 @@ def test_recognize_tool_runs_only_in_the_operators_turns_and_asks_first(monkeypa
         await chat(pool, "oc_synthetic", name="Synthetic product")
         await pool.execute("INSERT INTO system_settings (key,value) VALUES "
                            "('intents.enabled','true'),('intents.on_request.enabled','true')")
-        await pool.execute("INSERT INTO event_sources (id,kind,name,ingest_mode) VALUES "
-                           "('src_gate','lark_user','Gate','collect') ON CONFLICT (id) DO UPDATE "
-                           "SET ingest_mode='collect'")  # the tool needs a source that ingests
+        await recognition_ready(pool)  # the tool needs a confirmed intents subscription on a source that ingests
         await pool.execute("UPDATE channel_configs SET config = "
                            "'{\"operator_sender_id\":\"ou_synthetic\",\"allowed_open_ids\":[\"ou_synthetic\"]}' "
                            "WHERE channel_id='channel-lark'")
@@ -87,9 +85,7 @@ def test_recognize_tool_operator_guards_work_independently(monkeypatch, guard):
     async def test(pool):
         await pool.execute("INSERT INTO system_settings (key,value) VALUES "
                            "('intents.enabled','true'),('intents.on_request.enabled','true')")
-        await pool.execute("INSERT INTO event_sources (id,kind,name,ingest_mode) VALUES "
-                           "('src_gate','lark_user','Gate','collect') ON CONFLICT (id) DO UPDATE "
-                           "SET ingest_mode='collect'")  # the tool needs a source that ingests
+        await recognition_ready(pool)  # the tool needs a confirmed intents subscription on a source that ingests
         await pool.execute("UPDATE channel_configs SET config=$1::jsonb WHERE channel_id='channel-lark'",
                            '{"operator_sender_id":"ou_synthetic"}')
         result = {"recognition": {"id": "R-1"}}
@@ -136,9 +132,7 @@ def test_recognize_tool_refuses_ambiguous_chats_and_invalid_times(monkeypatch):
         await chat(pool, "oc_two", kind="topic", name="Synthetic two")
         await pool.execute("INSERT INTO system_settings (key,value) VALUES "
                            "('intents.enabled','true'),('intents.on_request.enabled','true')")
-        await pool.execute("INSERT INTO event_sources (id,kind,name,ingest_mode) VALUES "
-                           "('src_gate','lark_user','Gate','collect') ON CONFLICT (id) DO UPDATE "
-                           "SET ingest_mode='collect'")  # the tool needs a source that ingests
+        await recognition_ready(pool)  # the tool needs a confirmed intents subscription on a source that ingests
         ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:9/", token="tok")
         ops._working_at = ops._clock()
         for arguments in ({"action": "preview", "chat": "Synthetic"},

@@ -31,10 +31,29 @@ async def explicit_message_switches_off(pool: Any) -> None:
         "('leads.enabled', 'false'), ('intents.enabled', 'false'), "
         "('intents.on_request.enabled', 'false') "
         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
+
+
 async def usable_message_source(pool: Any, source_id: str = "src_gate") -> None:
-    """A message source that ingests: recognition appears in a Manager's turn only with one."""
+    """A message source that ingests, without any subscription: recognition does not appear with it alone."""
     await pool.execute("INSERT INTO event_sources (id, kind, name, ingest_mode) VALUES ($1, 'lark_user', 'Gate', "
                        "'collect') ON CONFLICT (id) DO UPDATE SET ingest_mode = 'collect'", source_id)
+
+
+async def recognition_ready(pool: Any, source_id: str = "src_gate", schedule_id: str = "sched_gate") -> None:
+    """A confirmed intents subscription on a message source that ingests: the recognition contract and tool appear in
+    a Manager's turn only with one (``message_parts.recognition_state``)."""
+    from looper.agents import subscriptions
+    from looper.db import subscriptions as db_subs
+
+    await usable_message_source(pool, source_id)
+    await pool.execute("INSERT INTO projects (id, name) VALUES ('p_gate', 'Gate project') ON CONFLICT (id) DO NOTHING")
+    await pool.execute("INSERT INTO schedules (id, project_id, name, cron, timezone, requirement, kind, run_budget_usd, "
+                       "run_timeout_mode, run_timeout_seconds) VALUES ($1, 'p_gate', 'Gate intents', '*/10 * * * *', "
+                       "'UTC', 'Synthetic', 'subscription', 0.3, 'seconds', 20) ON CONFLICT (id) DO NOTHING", schedule_id)
+    if not await pool.fetchval("SELECT EXISTS(SELECT 1 FROM subscriptions WHERE schedule_id = $1)", schedule_id):
+        await db_subs.create(pool, schedule_id, subscriptions.preset("intents", source_id=source_id,
+                                                                     zone_name="UTC")["subscription"])
+    await pool.execute("UPDATE subscriptions SET target_confirmed_at = now() WHERE schedule_id = $1", schedule_id)
 
 
 async def stored_lead(pool: Any, source_id: str = "src_lead") -> None:

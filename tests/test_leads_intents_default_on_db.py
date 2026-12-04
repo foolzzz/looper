@@ -22,7 +22,7 @@ from looper.agents.ops import leads as ops_leads
 from looper.agents.ops.service import MANAGER_TOOLS, ManagerOps, Platform
 from tests import leads_support as sup
 from tests import subscription_support as stream
-from tests.db_support import DSN, explicit_message_switches_off, run_db
+from tests.db_support import DSN, explicit_message_switches_off, recognition_ready, run_db
 from tests.test_manager_tools_db import _converse
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -118,30 +118,53 @@ def _watch_prepared(monkeypatch: pytest.MonkeyPatch) -> list:
     return prepared
 
 
+async def _assert_byte_identical_to_explicit_off(pool, prepared: list, tmp_path, name: str) -> None:
+    """This install's Manager turn input equals the one with the three switches stored off."""
+    seen, seen_turn = await _turn_input(prepared, tmp_path, name)
+    await explicit_message_switches_off(pool)
+    off, off_turn = await _turn_input(prepared, tmp_path, "off")
+    assert seen.tools == off.tools == [tool.name for tool in MANAGER_TOOLS]
+    assert seen_turn.system_prompt.text == off_turn.system_prompt.text
+    assert seen_turn.system_prompt.layers["contract"]["name"] == "TOOLS_CONTRACT"
+    # The command line (the prompt file's hash, the tool config) names each run's own directory; masked, it is
+    # the same bytes. The signature's other parts are digests of that directory-bound environment.
+    assert len(seen_turn.signature) == len(off_turn.signature)
+    masked = [re.sub(r"mcp/[0-9a-f]{64}\.json", "mcp/<config>.json",
+                     repr(turn.signature[0]).replace(str(tmp_path / label), "<root>"))
+              for turn, label in ((seen_turn, name), (off_turn, "off"))]
+    assert masked[0] == masked[1]
+
+
 def test_a_fresh_install_turn_is_byte_identical_to_the_default_off_turn(
     monkeypatch: pytest.MonkeyPatch, tmp_path,
 ) -> None:
     """No message source: the missing rows (on) add neither contract nor tool, so the input is the explicit-off one."""
     async def check(pool) -> None:
-        prepared = _watch_prepared(monkeypatch)
-        fresh, fresh_turn = await _turn_input(prepared, tmp_path, "fresh")
-        await explicit_message_switches_off(pool)
-        off, off_turn = await _turn_input(prepared, tmp_path, "off")
-        assert fresh.tools == off.tools == [tool.name for tool in MANAGER_TOOLS]
-        assert fresh_turn.system_prompt.text == off_turn.system_prompt.text
-        assert fresh_turn.system_prompt.layers["contract"]["name"] == "TOOLS_CONTRACT"
-        # The command line (the prompt file's hash, the tool config) names each run's own directory; masked, it is
-        # the same bytes. The signature's other parts are digests of that directory-bound environment.
-        assert len(fresh_turn.signature) == len(off_turn.signature)
-        masked = [re.sub(r"mcp/[0-9a-f]{64}\.json", "mcp/<config>.json",
-                         repr(turn.signature[0]).replace(str(tmp_path / name), "<root>"))
-                  for turn, name in ((fresh_turn, "fresh"), (off_turn, "off"))]
-        assert masked[0] == masked[1]
+        await _assert_byte_identical_to_explicit_off(pool, _watch_prepared(monkeypatch), tmp_path, "fresh")
 
     run_db(check, monkeypatch, timeout=60)
 
 
-def test_a_message_source_adds_recognition_on_the_next_turn_and_leads_wait_for_a_lead(
+def test_a_message_source_without_a_subscription_is_byte_identical_to_the_default_off_turn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    """A source that ingests with an intents subscription that is not confirmed: preview would only refuse, so
+    recognition adds neither contract nor tool, and no lead means no leads search."""
+    from tests.test_intent_recognition_db import configured
+
+    async def check(pool) -> None:
+        await configured(pool)  # a confirmed intents subscription on the source, then unconfirmed below
+        await pool.execute("UPDATE subscriptions SET target_confirmed_at = NULL")
+        await pool.execute("UPDATE event_sources SET ingest_mode = 'collect'")
+        await pool.execute("DELETE FROM system_settings WHERE key = ANY($1::text[])", list(_KEYS))
+        assert await pool.fetchval("SELECT count(*) FROM subscriptions WHERE target_confirmed_at IS NULL") == 1
+        assert not await intents_recognize.enabled() and await leads_model.on_request_enabled(pool)
+        await _assert_byte_identical_to_explicit_off(pool, _watch_prepared(monkeypatch), tmp_path, "source")
+
+    run_db(check, monkeypatch, timeout=60)
+
+
+def test_a_confirmed_intents_subscription_adds_recognition_on_the_next_turn_and_leads_wait_for_a_lead(
     monkeypatch: pytest.MonkeyPatch, tmp_path,
 ) -> None:
     async def check(pool) -> None:
@@ -149,10 +172,13 @@ def test_a_message_source_adds_recognition_on_the_next_turn_and_leads_wait_for_a
         base, _ = await _turn_input(prepared, tmp_path, "base")
         await pool.execute("INSERT INTO event_sources (id, kind, name, ingest_mode) "
                            "VALUES ('src', 'lark_user', 'Stream', 'collect')")
-        with_source, turn = await _turn_input(prepared, tmp_path, "source")
-        assert with_source.tools == [*base.tools, intents_recognize.TOOL_NAME]
+        with_source, _ = await _turn_input(prepared, tmp_path, "source")
+        assert with_source.tools == base.tools  # a source alone adds nothing
+        await recognition_ready(pool, "src")
+        confirmed, turn = await _turn_input(prepared, tmp_path, "confirmed")
+        assert confirmed.tools == [*base.tools, intents_recognize.TOOL_NAME]
         assert turn.system_prompt.layers["contract"]["name"] == "TOOLS_CONTRACT+INTENTS_RECOGNIZE_CONTRACT"
-        assert ops_leads.LEADS_TOOL not in with_source.tools
+        assert ops_leads.LEADS_TOOL not in confirmed.tools
         await sup.lead(pool, [await stream.add(pool, "aurora", sent_at=datetime.now(timezone.utc), source_id="src")],
                        source_id="src")
         with_lead, turn = await _turn_input(prepared, tmp_path, "lead")
@@ -197,6 +223,8 @@ def test_each_part_reports_its_typed_reason_and_the_settings_show_it(monkeypatch
         got = await reasons(pool)
         assert got[Part.RECOGNITION] is Reason.NO_MESSAGE_SOURCE and got[Part.LEADS] is Reason.NO_LEADS
         await pool.execute("UPDATE event_sources SET ingest_mode = 'collect'")
+        assert (await reasons(pool))[Part.RECOGNITION] is Reason.NO_CONFIRMED_SUBSCRIPTION
+        await recognition_ready(pool, "src")
         assert (await reasons(pool))[Part.RECOGNITION] is Reason.PRESENT
         await explicit_message_switches_off(pool)
         assert set((await reasons(pool)).values()) == {Reason.SWITCH_OFF}
@@ -229,8 +257,7 @@ def test_explicit_off_hides_on_request_recognition(monkeypatch: pytest.MonkeyPat
         listing = await ops.current_listing(Turn(channel="web", chat="c", message_id="m"))
         assert [tool["name"] for tool in listing] == [tool.name for tool in MANAGER_TOOLS]
         assert not await intents_recognize.enabled()
-        await pool.execute("INSERT INTO event_sources (id, kind, name, ingest_mode) "
-                           "VALUES ('src', 'lark_user', 'Stream', 'collect')")
+        await recognition_ready(pool, "src")
         await pool.execute("DELETE FROM system_settings WHERE key = $1", leads_model.INTENTS_ON_REQUEST_KEY)
         await pool.execute("UPDATE system_settings SET value = 'true' WHERE key = $1", leads_model.INTENTS_ENABLED_KEY)
         assert await intents_recognize.enabled() is True

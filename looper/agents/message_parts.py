@@ -4,8 +4,10 @@ Leads and intents are on by default, but each part appears only when its precond
 reads no messages sees nothing of them: the Manager's input has neither contract nor tool, and nothing is extracted.
 Each state is read again on every use (the next Manager turn, the next settings read), so a change shows at once.
 
-- ``RECOGNITION``: the recognition contract and tool. Needs a usable message source. It must not need a confirmed
-  subscription: the first subscription is proposed through recognition in the chat.
+- ``RECOGNITION``: the recognition contract and tool. Needs a confirmed intents subscription on a source that ingests:
+  preview refuses every request without a confirmed intents subscription (it supplies the project and processor
+  Profile), and a tool that can only answer "confirm a subscription first" teaches the model to reach for it where it
+  cannot run.
 - ``EXTRACTION``: the background, paid run. Needs a confirmed subscription (a run enforces this itself, as
   ``skipped_gate``); this state is what the settings show.
 - ``LEADS``: the leads contract and search tool. Needs a message source and some lead to search (a stored lead stays
@@ -55,8 +57,11 @@ class PartState:
         return {"part": self.part.value, "present": self.present, "reason": self.reason.value}
 
 
-# Recognition reads messages now, so it needs a source that ingests (a bridge or a collector); ``off`` yields none.
 _USABLE_SOURCE = "SELECT EXISTS(SELECT 1 FROM event_sources WHERE ingest_mode <> 'off')"
+# Recognition reads messages now through a confirmed intents subscription, as preview does, so it needs one on a
+# source that ingests (a bridge or a collector; ``off`` yields none).
+_RECOGNIZABLE = ("SELECT EXISTS(SELECT 1 FROM subscriptions b JOIN event_sources e ON e.id = b.source_id "
+                 "WHERE b.output_kind = 'intents' AND b.target_confirmed_at IS NOT NULL AND e.ingest_mode <> 'off')")
 # A stored lead outlives its source's ingestion: searching it needs only that the source was set up.
 _ANY_SOURCE = "SELECT EXISTS(SELECT 1 FROM event_sources)"
 _CONFIRMED = ("SELECT EXISTS(SELECT 1 FROM subscriptions b JOIN schedules s ON s.id = b.schedule_id "
@@ -74,8 +79,11 @@ async def recognition_state(db: Any = None) -> PartState:
     try:
         if not (await leads_model.intents_enabled(db) and await leads_model.on_request_enabled(db)):
             return PartState(Part.RECOGNITION, Reason.SWITCH_OFF)
-        if not await _pool(db).fetchval(_USABLE_SOURCE):
+        pool = _pool(db)
+        if not await pool.fetchval(_USABLE_SOURCE):
             return PartState(Part.RECOGNITION, Reason.NO_MESSAGE_SOURCE)
+        if not await pool.fetchval(_RECOGNIZABLE):
+            return PartState(Part.RECOGNITION, Reason.NO_CONFIRMED_SUBSCRIPTION)
     except Exception:
         logger.debug("could not read the recognition gate; recognition counts as absent", exc_info=True)
         return PartState(Part.RECOGNITION, Reason.UNREADABLE)

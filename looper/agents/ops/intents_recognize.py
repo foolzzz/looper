@@ -24,8 +24,9 @@ message, never pushed one by one. Use status to read a recognition's results. Ne
 
 
 async def enabled() -> bool:
-    """The tool and its contract are present only while the recognition gate is: both switches on and a usable message
-    source (``message_parts.recognition_state``); absent when the state cannot be read."""
+    """The tool and its contract are present only while the recognition gate is: both switches on and a confirmed
+    intents subscription on a source that ingests (``message_parts.recognition_state``); absent when the state cannot
+    be read."""
     return (await message_parts.recognition_state()).present
 
 

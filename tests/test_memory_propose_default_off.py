@@ -20,7 +20,7 @@ from looper.agents.run_usage import Usage
 from looper.agents.serve import seed_channel_configs
 from looper.agents.tiers.manager import DEFAULT_SYSTEM_PROMPT, ManagerAgent, ManagerConfig
 from looper.db import managers
-from tests.db_support import DSN, run_db, usable_message_source
+from tests.db_support import DSN, recognition_ready, run_db
 from tests.manager_surface_support import BASELINE, assert_main_surfaces, normalized, sections
 from tests.memory_propose_support import setup
 
@@ -197,7 +197,7 @@ def test_recognition_and_memory_keep_independent_tools_contracts_and_restart_sig
         await pool.execute("INSERT INTO system_settings (key,value) VALUES "
                            "('intents.enabled','true'),('intents.on_request.enabled',$1)",
                            "true" if recognition else "false")
-        await usable_message_source(pool)  # recognition needs a source that ingests
+        await recognition_ready(pool)  # recognition needs a confirmed intents subscription
         view = await _observe(tmp_path, monkeypatch)
         assert_main_surfaces(view["tools"], view["system"], tmp_path)
         expected = [*([intents_recognize.TOOL_NAME] if recognition else []),
