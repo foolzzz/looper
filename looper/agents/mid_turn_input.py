@@ -230,17 +230,18 @@ class MidTurnInputs:
     def parent(self, message_id: str) -> str:
         return self._parents.get(message_id, message_id)
 
-    async def stop(self, token: TurnToken) -> None:
-        """Withdraw every addition too: a restart must not resurrect a stopped request."""
-        withdrawn = []
-        for message_id, parent in tuple(self._parents.items()):
-            if parent == token.message_id:
-                if (addition := self.agent._turns.find(message_id)) is not None:
-                    addition.request_stop(token.stop.via if token.stop else "chat")
-                withdrawn.append(message_id)
-        # Marks last and in one write: a cancellation during it cannot skip a stop request above.
-        if withdrawn and self.agent._bus is not None:
-            await self.agent._bus.settle_many(withdrawn)
+    def additions(self, token: TurnToken) -> list[str]:
+        """The ids of the messages merged into ``token``'s turn."""
+        return [message_id for message_id, parent in self._parents.items() if parent == token.message_id]
+
+    def stop(self, token: TurnToken) -> list[str]:
+        """Withdraw every addition too: a restart must not resurrect a stopped request. Never awaits (a stop takes
+        effect before anything else runs); the caller settles the returned ids."""
+        withdrawn = self.additions(token)
+        for message_id in withdrawn:
+            if (addition := self.agent._turns.find(message_id)) is not None:
+                addition.request_stop(token.stop.via if token.stop else "chat")
+        return withdrawn
 
     async def _operator(self, envelope: MessageEnvelope) -> bool:
         from .tiers.manager import _message_client, _message_origin

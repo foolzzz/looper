@@ -46,13 +46,11 @@ async def _cancel_midway(coro: Any) -> None:
     await asyncio.gather(task, return_exceptions=True)
 
 
-def test_stop_requests_every_addition_to_stop_even_if_cancelled_while_marking() -> None:
-    async def run() -> None:
-        inputs, calls = _inputs("a", "b", "c")
-        await _cancel_midway(inputs.stop(SimpleNamespace(message_id="parent", stop=None)))
-        assert calls["stopped"] == ["a", "b", "c"]
-
-    asyncio.run(run())
+def test_stop_withdraws_every_addition_without_awaiting() -> None:
+    """A stop takes effect before anything else runs: it is a plain call that returns the ids to settle."""
+    inputs, calls = _inputs("a", "b", "c")
+    assert inputs.stop(SimpleNamespace(message_id="parent", stop=None)) == ["a", "b", "c"]
+    assert calls["stopped"] == ["a", "b", "c"]
 
 
 def test_finish_settles_every_input_even_if_cancelled_while_marking() -> None:
