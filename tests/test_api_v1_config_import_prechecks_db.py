@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from looper.agents import config_imports, config_transfer, scheduler_settings
-from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
+from looper.agents.ops.client_policy import Never, never_message
 from looper.agents.ops.clients import ClientOps
 from tests.db_support import DSN, run_db
 from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clients  # noqa: F401
@@ -24,8 +24,8 @@ def isolated_scheduler(monkeypatch):
         monkeypatch.setattr(scheduler_settings, name, getattr(scheduler_settings, name))
 
 
-def _refused(status, answer):
-    assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+def _refused(status, answer, never=Never.CONFIGURATION_IMPORT):
+    assert status == 403 and answer["error"] == {"code": "forbidden", "message": never_message(never)}, answer
     assert "confirmation_id" not in answer
 
 
@@ -149,7 +149,10 @@ def test_default_manager_export_preview_apply_round_trip(tmp_path, monkeypatch, 
         async with _serving(tmp_path, listen=True) as server:
             server._client_ops = ClientOps(SimpleNamespace())
             status, exported = await request(server, token, "config/export", {})
-            assert status == 200, exported  # a client may still read an export
+            if token == CLIENT_TOKEN:  # never an API client's: it exports with the operator's token only
+                _refused(status, exported, Never.CONFIGURATION_EXPORT)
+                status, exported = await request(server, TOKEN, "config/export", {})
+            assert status == 200, exported
             document = exported["result"]["document"]
             if include_default:
                 # Also accept files from exporters that carry the default even when it is alone.

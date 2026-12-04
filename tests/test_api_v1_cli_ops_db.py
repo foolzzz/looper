@@ -1,4 +1,4 @@
-"""Portable config uses the dashboard's export/import implementation; a client may export, only the operator imports."""
+"""Portable config uses the dashboard's export/import implementation; only the operator exports and imports."""
 
 import json
 
@@ -6,7 +6,7 @@ import pytest
 
 from looper.agents.bus import MessageBus
 from looper.agents import operator_auth
-from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
+from looper.agents.ops.client_policy import Never, never_message
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from tests.db_support import DSN, run_db
@@ -44,7 +44,8 @@ def test_config_round_trip_matches_dashboard_and_refuses_client_imports(
             for path, body in (("import_upload", document), ("import_preview", {"document": document}),
                                ("import_apply", {"import_id": uploaded["import_id"]})):
                 status, _, refused = await request(f"/api/v1/config/{path}", body, client=True)
-                assert status == 403 and refused["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, refused
+                assert status == 403 and refused["error"] == {
+                    "code": "forbidden", "message": never_message(Never.CONFIGURATION_IMPORT)}, refused
                 assert "confirmation_id" not in refused
             assert await pool.fetchval("SELECT count(*) FROM projects WHERE name='Portable'") == 0
             status, _, preview = await request("/api/v1/config/import_preview", {"document": document})
@@ -61,12 +62,11 @@ def test_config_round_trip_matches_dashboard_and_refuses_client_imports(
                                                        {"include_projects": True})
             assert status == 200
             dashboard_export = dashboard_export["result"]["document"]
-            status, _, exported = await request("/api/v1/config/export", {"include_projects": True}, client=True)
-            assert status == 200
-            new_export = exported["result"]["document"]
-            for value in (dashboard_export, new_export):
-                value.pop("exported_at")
-            assert new_export == dashboard_export
+            status, _, refused = await request("/api/v1/config/export", {"include_projects": True}, client=True)
+            assert status == 403 and refused["error"] == {  # never an API client's
+                "code": "forbidden", "message": never_message(Never.CONFIGURATION_EXPORT)}, refused
+            new_export = dashboard_export
+            new_export.pop("exported_at")
             assert not new_export.get("managers")
             status, _, again = await request("/api/v1/config/import_preview", {"document": new_export})
             assert status == 200 and again["result"]["plan"]["changes"] == []

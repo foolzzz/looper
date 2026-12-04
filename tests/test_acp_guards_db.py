@@ -364,8 +364,11 @@ def test_acp_prices_never_borrow_builtin_prices_for_a_matching_model_name():
 @pytest.mark.parametrize("entry", ["profile_create", "profile_update", "profile_retarget", "global_role",
                                    "global_system", "project_role", "project_defaults"])
 def test_dashboard_domains_refuse_client_selection_of_acp(monkeypatch, tmp_path, entry):
-    from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
+    from looper.agents.ops.client_policy import MESSAGE, Never, never_message
     from tests.db_support import v1_api
+
+    # Choosing a model or a profile for a role is model routing, never an API client's; a prompt waits for the operator.
+    CLIENT_REFUSAL = MESSAGE if entry == "profile_update" else never_message(Never.MODEL_ROUTING)
 
     async def check(pool):
         await _seed(pool)

@@ -9,7 +9,7 @@ import pytest
 
 from looper.agents import agent_settings, api_v1
 from looper.agents.bus import MessageBus
-from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL, Never, never_message
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.db import llm_records, role_configs
@@ -138,7 +138,8 @@ def test_high_client_changes_are_refused_and_operator_executes_directly(tmp_path
             data = {"values": values, **({"role": "worker"} if path == "update_role" else {})}
             status, body = await _post(server, f"agent_settings/{path}", data)
             assert status == 403 and body["error"]["code"] == "forbidden", body
-            assert body["error"]["message"] == CLIENT_REFUSAL and "confirmation_id" not in body
+            assert body["error"]["message"] == (never_message(Never.CONCURRENCY) if "max_concurrency" in values
+                                                else CLIENT_REFUSAL) and "confirmation_id" not in body
             assert await agent_settings.settings_view() == before
             server._worker_pool.recheck.assert_not_awaited()
             status, body = await _post(server, f"agent_settings/{path}", data, operator=True)

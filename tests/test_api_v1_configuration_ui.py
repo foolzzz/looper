@@ -9,11 +9,13 @@ import pytest
 
 from looper import loopercli
 from looper.agents import api_v1, config_imports, config_transfer
-from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
+from looper.agents.ops.client_policy import Never, never_message
 from looper.agents.ops.clients import ClientOps
 from looper.db import connection
 from tests.test_api_v1_auth import CLIENT_TOKEN, _Writer, _bearer, _send, _send_raw, _serving, clients  # noqa: F401
 from tests.test_operator_auth import TOKEN
+
+CLIENT_REFUSAL = never_message(Never.CONFIGURATION_IMPORT)  # never an API client's change
 
 
 @pytest.mark.parametrize("failure", [None, "before", "after"])

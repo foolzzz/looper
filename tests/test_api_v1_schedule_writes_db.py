@@ -9,7 +9,7 @@ import pytest
 
 from looper.agents import api_v1, schedules
 from looper.agents.agent_settings import BUDGET_MAX_USD, CONCURRENCY_MAX
-from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL, Never, never_message
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.agents.scheduler import Scheduler
@@ -76,9 +76,12 @@ async def _api(tmp_path, pool, *, scheduler=True):
 
 
 def _refused(status, answer):
-    """The client policy's refusal: nothing was validated, asked or applied."""
+    """The client policy's refusal: nothing was validated, asked or applied. A command, a gate command or an
+    environment is never a client's (tests/test_client_policy.py pins which refusal names which)."""
     assert status == 403, answer
-    assert answer == {"status": "error", "error": {"code": "forbidden", "message": CLIENT_REFUSAL}}
+    assert answer["status"] == "error" and answer["error"]["code"] == "forbidden", answer
+    assert answer["error"]["message"] in {CLIENT_REFUSAL, never_message(Never.COMMAND),
+                                          never_message(Never.ENVIRONMENT), never_message(Never.SCHEDULE_CURSOR)}
 
 
 async def _seed(pool, **fields):
