@@ -13,6 +13,7 @@ import pytest
 from looper.agents.llmrec import ROUTE_FORMAT
 from looper.agents.llmrec import control
 from looper.db import system_settings
+from tests.time_scale_support import time_scale
 
 
 @pytest.fixture
@@ -59,12 +60,15 @@ def test_startup_and_repeated_health_checks_read_code_once_per_process(tmp_path,
 
 
 def test_slow_code_reads_leave_loop_ticking_during_startup_and_health(tmp_path, monkeypatch, healthy_proxy):
+    # A blocked loop shows a gap as long as one read (.5 s); .25 s is that bound at half. Scaling the read and the
+    # allowed gap together keeps the ratio, so a slower runner's scheduling jitter is not mistaken for a stall.
+    scale = time_scale()
     read_bytes = Path.read_bytes
     read_threads = set()
 
     def slow_read(path):
         read_threads.add(threading.get_ident())
-        time.sleep(.5)
+        time.sleep(.5 * scale)
         return read_bytes(path)
 
     monkeypatch.setattr(Path, 'read_bytes', slow_read)
@@ -90,10 +94,10 @@ def test_slow_code_reads_leave_loop_ticking_during_startup_and_health(tmp_path, 
             done.set()
             await task
         assert len(ticks) >= 5
-        assert max(b - a for a, b in zip(ticks, ticks[1:])) < .25
+        assert max(b - a for a, b in zip(ticks, ticks[1:])) < .25 * scale
         assert read_threads and threading.get_ident() not in read_threads
 
-    asyncio.run(asyncio.wait_for(run(), 30))
+    asyncio.run(asyncio.wait_for(run(), 30 * scale))
 
 
 def test_different_proxy_hash_is_outdated_and_replaced(tmp_path, monkeypatch, healthy_proxy):
