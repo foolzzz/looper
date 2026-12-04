@@ -394,7 +394,8 @@ function ChannelCard({ channel, onSaved, freshlySaved = false }: { channel: Chan
             <p className="mt-1 text-[10px] text-muted-foreground">
               Which allowlisted sender is you. In a direct chat with this bot only your messages count as your own
               decisions in the ledger; anyone else&apos;s, and everything said in a group, is recorded as relayed.
-              Not set: every direct message counts as relayed.
+              Not set: every direct message counts as relayed. With the operator profile on, it also decides whether
+              your own group messages keep a full-capability session or run in the restricted platform-tools session.
             </p>
           </div>
         )}
