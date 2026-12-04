@@ -21,7 +21,7 @@ from tests.db_support import DSN, run_with_channel_configs, v1_api
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
 NOW = datetime.now(timezone.utc)
-ACK, UNDO = tool.ACK_TOOL, tool.UNDO_TOOL
+ACK, UNDO, LIST = tool.ACK_TOOL, tool.UNDO_TOOL, tool.LIST_TOOL
 _counter = [0]
 
 
@@ -106,15 +106,17 @@ def test_the_tools_are_absent_while_the_switch_or_the_summary_is_off(monkeypatch
             ops = fresh_ops()
             turn = operator_turn()
             listing = await ops.current_listing(turn)
-            assert not {ACK, UNDO} & {item["name"] for item in listing}, (manager_switch, attention_switch)
+            assert not {ACK, UNDO, LIST} & {item["name"] for item in listing}, (manager_switch, attention_switch)
             assert tool.contract_for(listing) is None
-            answer = await call(ops, turn, ACK, {"action": "preview", "kinds": ["schedules"]})
-            assert answer["status"] == "error", answer
+            for name, arguments in ((ACK, {"action": "preview", "keys": ["schedule:x"]}), (LIST, {})):
+                answer = await call(ops, turn, name, arguments)
+                assert answer["status"] == "error", answer
         await pool.execute("DELETE FROM system_settings WHERE key IN ($1,$2)", tool.SETTING_KEY, attention.ENABLED_KEY)
         await pool.execute("INSERT INTO system_settings (key,value) VALUES ($1,'true'),($2,'true')",
                            tool.SETTING_KEY, attention.ENABLED_KEY)
         listing = await fresh_ops().current_listing(operator_turn())
-        assert {ACK, UNDO} <= {item["name"] for item in listing} and tool.contract_for(listing) == tool.CONTRACT
+        assert {ACK, UNDO, LIST} <= {item["name"] for item in listing}
+        assert tool.contract_for(listing) == tool.CONTRACT
 
     run_with_channel_configs(check, monkeypatch)
 
@@ -125,8 +127,8 @@ def test_only_the_operators_own_turn_has_the_tools_and_the_handler_refuses_on_it
         await schedule(pool, "nightly")
         arguments = {"action": "acknowledge", "keys": ["schedule:nightly"]}
         for turn in foreign_turns():
-            assert not {ACK, UNDO} & await names(ops, turn)
-            for name, args in ((ACK, arguments), (UNDO, {})):
+            assert not {ACK, UNDO, LIST} & await names(ops, turn)
+            for name, args in ((ACK, arguments), (UNDO, {}), (LIST, {})):
                 answer = await call(ops, turn, name, args)
                 assert answer["error"]["code"] == "forbidden", answer
         # The handler and the confirmation check are a second guard: called directly in a turn that is not the
@@ -134,16 +136,17 @@ def test_only_the_operators_own_turn_has_the_tools_and_the_handler_refuses_on_it
         autonomous = Turn(channel="lark", channel_id="channel-lark", chat="oc_dm", sender="ou_synthetic",
                           message_id=_id(), origin=TurnOrigin.OWN)
         for turn in (*foreign_turns(), autonomous):
-            for fn in (tool.run, tool._confirm, tool._undo):
+            for fn in (tool.run, tool._confirm, tool._undo, tool._list):
                 with pytest.raises(OpError) as refused:
                     await fn(Call({"action": "acknowledge", "keys": ["schedule:nightly"], "kinds": ["schedules"],
                                    "expect_count": 1}, turn, None))
                 assert refused.value.code is ErrorCode.FORBIDDEN, (fn.__name__, turn)
         assert await pool.fetchval("SELECT count(*) FROM attention_acks") == 0
         # Never a tool of an API client, never in the operator's group session, never in the plain Manager list.
-        assert not {ACK, UNDO} & {t.name for t in MANAGER_TOOLS}
-        assert not {ACK, UNDO} & {t.name for t in clients.CLIENT_TOOLS}
-        assert {ACK, UNDO} <= session_visibility.OPERATOR_GROUP_DENIED_TOOLS
+        assert not {ACK, UNDO, LIST} & {t.name for t in MANAGER_TOOLS}
+        assert not {ACK, UNDO, LIST} & {t.name for t in clients.CLIENT_TOOLS}
+        assert {ACK, UNDO, LIST} <= session_visibility.OPERATOR_GROUP_DENIED_TOOLS
+        assert {ACK, UNDO, LIST} <= await names(ops, operator_turn())
 
     run_with_channel_configs(check, monkeypatch)
 
@@ -154,10 +157,15 @@ def test_preview_then_acknowledge_by_keys_or_by_the_count_then_undo(monkeypatch)
         for number in range(3):
             await schedule(pool, f"s{number}")
         own = operator_turn()
-        preview = await call(ops, own, ACK, {"action": "preview", "kinds": ["schedules"]})
+        listed = await call(ops, own, LIST, {})
+        section = next(s for s in listed["result"]["sections"] if s["kind"] == "schedules")
+        assert listed["status"] == "ok" and section["count"] == 3, listed
+        keys = [item["id"] for item in section["items"]]
+        assert sorted(keys) == ["schedule:s0", "schedule:s1", "schedule:s2"]
+        preview = await call(ops, own, ACK, {"action": "preview", "keys": keys})
         assert preview["status"] == "ok", preview
         seen = preview["result"]
-        assert seen["count"] == 3 and seen["by_kind"] == {"schedules": 3} and len(seen["items"]) == 3
+        assert seen["count"] == 3 and len(seen["items"]) == 3
         assert await pool.fetchval("SELECT count(*) FROM attention_acks") == 0  # a preview writes nothing
         wrong = await call(ops, operator_turn(), ACK, {"action": "acknowledge", "kinds": ["schedules"], "expect_count": 2})
         assert wrong["error"]["code"] == "conflict", wrong
@@ -194,7 +202,7 @@ def test_kinds_that_wait_for_a_decision_are_refused_with_the_operation_to_use(mo
         gate = next(item["key"] for s in summary["sections"] if s["kind"] == "gates" for item in s["items"])
         for arguments in ({"action": "acknowledge", "keys": [gate]},
                           {"action": "acknowledge", "kinds": ["gates"], "expect_count": 1},
-                          {"action": "preview", "kinds": ["gates"]},
+                          {"action": "preview", "keys": [gate]},
                           {"action": "acknowledge", "keys": [gate, "confirmation:c-1"]}):
             answer = await call(ops, operator_turn(), ACK, arguments)
             assert answer["error"]["code"] == "invalid", answer
@@ -266,7 +274,7 @@ def test_acknowledging_an_intent_leaves_it_pending_and_rejecting_closes_it(monke
     async def check(pool):
         ops = await world(pool)
         ids = await three_intents(pool)
-        listed = await call(ops, operator_turn(), ACK, {"action": "preview", "kinds": ["intents"]})
+        listed = await call(ops, operator_turn(), ACK, {"action": "preview", "keys": [f"intent:{i}" for i in ids]})
         assert listed["result"]["count"] == 3
         answer = await call(ops, operator_turn(), ACK, {"action": "acknowledge", "kinds": ["intents"], "expect_count": 3})
         assert answer["result"]["count"] == 3 and "unchanged" in answer["result"]["did"], answer
@@ -340,13 +348,14 @@ def test_a_preview_that_lists_titles_other_people_wrote_marks_the_turn_as_holdin
         await schedule(pool, "s0")
         # The operator's own items only: the turn is not marked and an acknowledgement runs without asking.
         own = operator_turn()
-        listed = await call(ops, own, ACK, {"action": "preview", "kinds": ["schedules"]})
+        listed = await call(ops, own, ACK, {"action": "preview", "keys": ["schedule:s0"]})
         assert listed["status"] == "ok" and own.outside == []
         ran = await call(ops, own, ACK, {"action": "acknowledge", "kinds": ["schedules"], "expect_count": 1})
         assert ran["status"] == "ok", ran
         # Intent titles come from other people's messages: after the preview the same turn asks first.
         turn = operator_turn()
-        listed = await call(ops, turn, ACK, {"action": "preview", "kinds": ["intents"]})
+        keys = [f"intent:{row['id']}" for row in await pool.fetch("SELECT id FROM intents ORDER BY id")]
+        listed = await call(ops, turn, ACK, {"action": "preview", "keys": keys})
         assert listed["status"] == "ok" and turn.outside, listed
         asked = await call(ops, turn, ACK, {"action": "acknowledge", "kinds": ["intents"], "expect_count": 3})
         assert asked["status"] == "needs_confirmation", asked
@@ -414,3 +423,80 @@ def test_a_filter_with_the_todo_channel_needs_its_count():
     import asyncio
 
     asyncio.run(check())
+
+
+def test_a_preview_without_ids_is_refused_and_names_the_list_tool_and_writes_nothing(monkeypatch):
+    async def check(pool):
+        ops = await world(pool)
+        await three_intents(pool)
+        await schedule(pool, "s0")
+        before = (await pool.fetchval("SELECT count(*) FROM attention_acks"),
+                  await pool.fetch("SELECT id, state FROM intents ORDER BY id"))
+        for arguments in ({"action": "preview"}, {"action": "preview", "keys": []},
+                          {"action": "preview", "kinds": ["schedules"]},
+                          {"action": "preview", "kinds": ["intents"], "older_than_days": 1}):
+            turn = operator_turn()
+            answer = await call(ops, turn, ACK, arguments)
+            assert answer["error"]["code"] == "invalid" and LIST in answer["error"]["message"], (arguments, answer)
+            assert turn.outside == []  # nothing was read, so nothing other people wrote reached the turn
+        after = (await pool.fetchval("SELECT count(*) FROM attention_acks"),
+                 await pool.fetch("SELECT id, state FROM intents ORDER BY id"))
+        assert after == before == (0, before[1])
+        # With ids it still works; confirm and reject are unchanged.
+        ok = await call(ops, operator_turn(), ACK, {"action": "preview", "keys": ["schedule:s0"]})
+        assert ok["status"] == "ok" and ok["result"]["count"] == 1, ok
+        assert await pool.fetchval("SELECT count(*) FROM attention_acks") == 0
+
+    run_with_channel_configs(check, monkeypatch)
+
+
+def test_the_list_tool_reads_the_list_without_changing_anything_or_quoting_other_people(monkeypatch):
+    async def check(pool):
+        ops = await world(pool)
+        await three_intents(pool)
+        for number in range(22):
+            await schedule(pool, f"s{number:02}")
+        before = (await pool.fetchval("SELECT count(*) FROM attention_acks"),
+                  await pool.fetch("SELECT id, state FROM intents ORDER BY id"),
+                  await pool.fetchval("SELECT count(*) FROM manager_actions WHERE tool=$1 AND risk <> 'read'", LIST))
+        turn = operator_turn()
+        answer = await call(ops, turn, LIST, {})
+        assert answer["status"] == "ok", answer
+        sections = {s["kind"]: s for s in answer["result"]["sections"]}
+        assert sections["schedules"]["count"] == 22 and len(sections["schedules"]["items"]) == tool.LISTED
+        assert sections["schedules"]["not_listed"] == 2
+        assert sections["intents"]["count"] == 3 and sections["gates"]["acknowledgeable"] is False
+        item = sections["intents"]["items"][0]
+        assert set(item) == {"id", "summary", "since"} and item["id"].startswith("intent:")
+        # The operator's own titles are shown; the text other people wrote is not in the answer at all.
+        assert "s00" in json.dumps(sections["schedules"]["items"])
+        assert "Request" not in json.dumps(answer["result"]) and "Synthetic" not in json.dumps(answer["result"])
+        assert turn.outside == []
+        only = await call(ops, operator_turn(), LIST, {"kinds": ["intents"]})
+        assert [s["kind"] for s in only["result"]["sections"]] == ["intents"]
+        after = (await pool.fetchval("SELECT count(*) FROM attention_acks"),
+                 await pool.fetch("SELECT id, state FROM intents ORDER BY id"),
+                 await pool.fetchval("SELECT count(*) FROM manager_actions WHERE tool=$1 AND risk <> 'read'", LIST))
+        assert after == before
+        # An acknowledgement chain works from the list's ids: the acknowledge asks no more than before.
+        ids = [i["id"] for i in sections["schedules"]["items"][:2]]
+        done = await call(ops, operator_turn(), ACK, {"action": "acknowledge", "keys": ids})
+        assert done["status"] == "ok" and done["result"]["count"] == 2, done
+
+    run_with_channel_configs(check, monkeypatch)
+
+
+def test_with_the_switch_off_the_listing_is_what_it_was_without_the_attention_tools(monkeypatch):
+    async def check(pool):
+        await sup.seed(pool)
+        await pool.execute("UPDATE channel_configs SET config=$1::jsonb WHERE channel_id='channel-lark'",
+                           '{"operator_sender_id":"ou_synthetic","allowed_open_ids":["ou_synthetic"]}')
+        off = await fresh_ops().current_listing(operator_turn())
+        await pool.execute("INSERT INTO system_settings (key,value) VALUES ($1,'true'),($2,'true')",
+                           tool.SETTING_KEY, attention.ENABLED_KEY)
+        on = await fresh_ops().current_listing(operator_turn())
+        extra = [item for item in on if item not in off]
+        assert [item["name"] for item in extra] == [LIST, ACK, UNDO], [item["name"] for item in extra]
+        assert [item for item in on if item not in extra] == off  # nothing else moved or changed
+
+    run_with_channel_configs(check, monkeypatch)
