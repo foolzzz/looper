@@ -2445,7 +2445,10 @@ def test_the_check_command_is_uvs_offline_in_sync_verdict_and_changes_nothing(tm
     from looper.agents import service as module
 
     environment, project = tmp_path / "venv", tmp_path / "project"
-    venv.create(environment, with_pip=False)
+    env = {**{name: value for name, value in shell_environment().items() if name != "VIRTUAL_ENV"}, "UV_OFFLINE": "1"}
+    # Like the service's environment, created by uv (uv would replace an environment it does not recognize).
+    subprocess.run(["uv", "venv", "-q", "--no-project", "--python", sys.executable, str(environment)], env=env,
+                   check=True, timeout=60)
     project.mkdir()
     (project / "pyproject.toml").write_text('[project]\nname = "looper"\nversion = "1.0.1"\nrequires-python = ">=3.11"\n'
         'dependencies = ["contract-probe==1.0"]\n[project.optional-dependencies]\ntest = []\n')
@@ -2455,9 +2458,9 @@ def test_the_check_command_is_uvs_offline_in_sync_verdict_and_changes_nothing(tm
         f'hash = "sha256:{"a" * 64}", size = 1 }}]\n\n[[package]]\nname = "looper"\nversion = "1.0.1"\n'
         'source = { editable = "." }\ndependencies = [{ name = "contract-probe" }]\n\n[package.metadata]\n'
         'requires-dist = [{ name = "contract-probe", specifier = "==1.0" }]\nprovides-extras = ["test"]\n')
-    python = next(environment.glob("bin/python*"), None) or environment / "Scripts/python.exe"
-    host = SimpleNamespace(executable=str(python))
-    env = {**shell_environment(), "UV_PROJECT_ENVIRONMENT": str(environment), "UV_OFFLINE": "1"}
+    python = environment / "bin/python"
+    host = SimpleNamespace(executable=str(python if python.exists() else environment / "Scripts/python.exe"))
+    env["UV_PROJECT_ENVIRONMENT"] = str(environment)
     site = next(environment.glob("lib/python*/site-packages"))
     before = sorted(path.name for path in site.iterdir())
 
@@ -2466,7 +2469,8 @@ def test_the_check_command_is_uvs_offline_in_sync_verdict_and_changes_nothing(tm
                               timeout=60)
 
     missing = check()
-    assert missing.returncode == 1, missing.stderr
+    assert missing.returncode == 1 and "+ contract-probe==1.0" in missing.stderr, missing.stderr
+    assert "replace" not in missing.stderr, missing.stderr  # out of sync because of the package, not the interpreter
     assert sorted(path.name for path in site.iterdir()) == before
     record = site / "contract_probe-1.0.dist-info"
     record.mkdir()
