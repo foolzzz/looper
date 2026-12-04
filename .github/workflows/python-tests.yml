@@ -19,9 +19,19 @@ concurrency:
 jobs:
   changes:
     runs-on: ubuntu-latest
+    # actions: read / pull-requests: read let the verified-tree step look up the cut's test runs.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
       web: ${{ steps.filter.outputs.web }}
+      verified_tree: ${{ steps.verified.outputs.verified_tree }}
+      verified_run: ${{ steps.verified.outputs.verified_run }}
+      verified_summary: ${{ steps.verified.outputs.verified_summary }}
+      # Docs-only or verified-tree: the shard jobs skip their test steps.
+      skip_tests: ${{ steps.verified.outputs.skip_tests }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -55,6 +65,20 @@ jobs:
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
           echo "web=$web" >> "$GITHUB_OUTPUT"
 
+      - name: Detect a verified tree (release PR whose code equals a fully tested cut)
+        id: verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DOCS_ONLY: ${{ steps.filter.outputs.docs_only }}
+        run: |
+          python3 scripts/ci_verified_tree.py detect | tee "$RUNNER_TEMP/verified.out"
+          verified="$(sed -n 's/^verified_tree=//p' "$RUNNER_TEMP/verified.out")"
+          skip=false
+          if [[ "$DOCS_ONLY" == true || "$verified" == true ]]; then skip=true; fi
+          echo "skip_tests=$skip" >> "$GITHUB_OUTPUT"
+
   agent-system:
     name: Agent system tests (shard ${{ matrix.shard }}/8)
     needs: changes
@@ -85,7 +109,7 @@ jobs:
       LOOPER_TEST_SHARD: ${{ matrix.shard }}/8
     steps:
       - name: Record the job deadline
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.skip_tests != 'true'
         # Setup time counts against the job limit, so the test step is interrupted relative to the job start.
         env:
           JOB_LIMIT_MINUTES: 35
@@ -93,7 +117,7 @@ jobs:
         run: echo "TEST_INTERRUPT_AT=$(( $(date +%s) + (JOB_LIMIT_MINUTES - INTERRUPT_MARGIN_MINUTES) * 60 ))" >> "$GITHUB_ENV"
 
       - name: Increase PostgreSQL lock capacity
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.skip_tests != 'true'
         run: |
           # Concurrent schema creation/drop locks every table and index until commit.
           docker exec "${{ job.services.postgres.id }}" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_locks_per_transaction = 1024"
@@ -106,35 +130,35 @@ jobs:
           done
           test "$(docker exec "${{ job.services.postgres.id }}" psql -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
 
-      - if: needs.changes.outputs.docs_only != 'true'
+      - if: needs.changes.outputs.skip_tests != 'true'
         uses: actions/checkout@v7
         with:
           # Bridge tests execute the pinned release from source history.
           fetch-depth: 0
 
       - name: Fetch the required database bridge source
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.skip_tests != 'true'
         run: |
           git fetch --no-tags origin refs/tags/v2.13.165:refs/tags/v2.13.165
           test "$(git rev-parse v2.13.165^{commit})" = f2935092d44c4707d92d4b60c32a334a934d4db9
           git cat-file -e f2935092d44c4707d92d4b60c32a334a934d4db9:looper/db/schema.sql
 
       - uses: actions/setup-python@v6
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.skip_tests != 'true'
         with:
           python-version: "3.11"
 
       - uses: actions/setup-node@v7
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.skip_tests != 'true'
         with:
           node-version: "24"
 
       - name: Install uv
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.skip_tests != 'true'
         run: python -m pip install uv
 
       - name: Install PostgreSQL clients matching the service
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.skip_tests != 'true'
         # Newer pg_restore can emit settings unsupported by the PostgreSQL 16 server.
         run: |
           sudo apt-get update
@@ -145,21 +169,21 @@ jobs:
 
       # Browser and serve tests require real staged assets, even on backend-only PRs.
       - name: Build the dashboard
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.skip_tests != 'true'
         run: scripts/stage-dashboard.sh
 
       - name: Verify the staged dashboard exists
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.skip_tests != 'true'
         run: test -f looper/web/dashboard/index.html
 
       - name: Allow unprivileged user namespaces
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.skip_tests != 'true'
         run: |
           # Ubuntu 24.04's AppArmor sysctl hides these namespaces. Other images have no such key.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || test ! -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns
 
       - name: Run the tests
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.skip_tests != 'true'
         # Let idle workers take queued slow cases instead of leaving one worker with a long tail.
         # A test running longer than 240 s dumps every thread's stack (no kill). Near the job limit pytest gets SIGINT
         # so it prints the tests in flight, the durations table and the JUnit file; the step still fails (exit 124 or 130).
@@ -169,7 +193,7 @@ jobs:
           timeout --signal=INT --kill-after=60s "${remaining}s" uv run --extra test python -m pytest -q -n auto --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -o faulthandler_timeout=240 -m "not installed and not provenance"
 
       - name: Upload shard durations
-        if: always() && needs.changes.outputs.docs_only != 'true'
+        if: always() && needs.changes.outputs.skip_tests != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: agent-shard-junit-${{ matrix.shard }}-of-8
@@ -179,6 +203,12 @@ jobs:
       - name: Report docs-only success
         if: needs.changes.outputs.docs_only == 'true'
         run: echo "Docs-only pull request; test steps skipped."
+
+      - name: Report verified-tree success
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.verified_tree == 'true'
+        env:
+          VERIFIED_SUMMARY: ${{ needs.changes.outputs.verified_summary }}
+        run: echo "Verified tree; shard test steps skipped. $VERIFIED_SUMMARY"
 
   bridge-schema-pg18:
     name: PostgreSQL 18 bridge upgrades and restarts
@@ -326,9 +356,75 @@ jobs:
           LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
         run: uv run python examples/release/agent-serve-wheel-smoke.py
 
+  release-docs-gate:
+    # Runs only on the verified-tree path, where the shards skip: the checks that still guard a release's own files.
+    name: Release files gate (verified tree)
+    needs: changes
+    if: needs.changes.outputs.verified_tree == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        run: python -m pip install uv
+      - name: Check version consistency
+        # pyproject version == looper.__version__ == docs/releases/vX.Y.Z.md == the branch name's version.
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: python3 scripts/ci_verified_tree.py check-version
+      - name: Check the release body
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          tag="v$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          surfaces=()
+          while IFS= read -r arg; do surfaces+=("$arg"); done < <(scripts/release-surface-args.sh "docs/releases/$tag.surfaces")
+          uv run --extra test python examples/release/release-readiness-doc-smoke.py --release-notes "docs/releases/$tag.md" "${surfaces[@]}"
+
+  release-wheel-smoke:
+    # The wheel build smoke the release workflow runs after tagging, here on the verified-tree path (the shards, which
+    # also cover the staged dashboard, are skipped).
+    name: Release wheel smoke (verified tree)
+    needs: changes
+    if: needs.changes.outputs.verified_tree == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Install uv
+        run: python -m pip install uv
+      - name: Build the dashboard
+        run: scripts/stage-dashboard.sh
+      - name: Check that the installed wheel runs looper serve
+        env:
+          LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: uv run python examples/release/agent-serve-wheel-smoke.py
+
   agent-system-result:
     name: Agent system tests
-    needs: [changes, agent-system, bridge-schema-pg18, provenance, dashboard, wheel-smoke]
+    needs: [changes, agent-system, bridge-schema-pg18, provenance, dashboard, wheel-smoke, release-docs-gate, release-wheel-smoke]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -340,12 +436,27 @@ jobs:
           PROVENANCE_RESULT: ${{ needs.provenance.result }}
           DASHBOARD_RESULT: ${{ needs.dashboard.result }}
           WHEEL_RESULT: ${{ needs.wheel-smoke.result }}
+          RELEASE_DOCS_RESULT: ${{ needs.release-docs-gate.result }}
+          RELEASE_WHEEL_RESULT: ${{ needs.release-wheel-smoke.result }}
+          VERIFIED_TREE: ${{ needs.changes.outputs.verified_tree }}
+          VERIFIED_SUMMARY: ${{ needs.changes.outputs.verified_summary }}
         run: |
           echo "Agent system shards: $SHARDS_RESULT"
+          if [[ "$VERIFIED_TREE" == true ]]; then
+            {
+              echo "### Verified tree"
+              echo "The shard test steps were skipped: this release PR's code equals a tree that already passed the full run."
+              echo
+              echo "$VERIFIED_SUMMARY"
+            } >> "$GITHUB_STEP_SUMMARY"
+            # The skip is only legitimate when the release-file checks ran and passed.
+            test "$RELEASE_DOCS_RESULT" = success
+            test "$RELEASE_WHEEL_RESULT" = success
+          fi
           test "$CHANGES_RESULT" = success
           test "$SHARDS_RESULT" = success
           # Optional jobs may be skipped by their job conditions, but never fail silently.
-          for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" "$WHEEL_RESULT"; do
+          for result in "$PG18_RESULT" "$PROVENANCE_RESULT" "$DASHBOARD_RESULT" "$WHEEL_RESULT" "$RELEASE_DOCS_RESULT" "$RELEASE_WHEEL_RESULT"; do
             case "$result" in
               success|skipped) ;;
               *) echo "Enabled check did not succeed: $result"; exit 1 ;;

@@ -1,0 +1,465 @@
+"""The "verified tree" rule for release pull requests (scripts/ci_verified_tree.py, python-tests.yml).
+
+The git side runs against real throwaway repositories; only the GitHub API is a stand-in.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("ci_verified_tree", ROOT / "scripts" / "ci_verified_tree.py")
+cvt = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cvt)
+
+PYPROJECT = '[project]\nname = "x"\nversion = "1.0.0"\ndependencies = ["a"]\n\n[tool.other]\nversion = "9.9.9"\n'
+INIT = '"""doc"""\n\n__all__ = ["__version__"]\n\n__version__ = "1.0.0"\n'
+
+
+def sh(repo: Path, *args: str) -> str:
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@users.noreply.github.com",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@users.noreply.github.com"}
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
+                          env=env).stdout.strip()
+
+
+def write(repo: Path, rel: str, text: str) -> None:
+    path = repo / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def commit(repo: Path, message: str, **files: str) -> str:
+    for rel, text in files.items():
+        write(repo, rel.replace("__", "/"), text)
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", message)
+    return sh(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch) -> Path:
+    root = tmp_path / "repo"
+    root.mkdir()
+    sh(root, "init", "-q", "-b", "main")
+    commit(root, "base", **{"pyproject.toml": PYPROJECT, "looper__init__.py": INIT, "CHANGELOG.md": "# c\n",
+                            "looper__code.py": "x = 1\n"})
+    monkeypatch.chdir(root)
+    return root
+
+
+def set_origin_main(repo: Path, sha: str) -> None:
+    sh(repo, "update-ref", "refs/remotes/origin/main", sha)
+
+
+def release_commit(repo: Path, version: str = "1.0.1", **extra: str) -> str:
+    files = {"pyproject.toml": PYPROJECT.replace('version = "1.0.0"', f'version = "{version}"', 1),
+             "looper__init__.py": INIT.replace('"1.0.0"', f'"{version}"'),
+             "CHANGELOG.md": "# c\n\n## v1\n", f"docs__releases__v{version}.md": "notes\n", **extra}
+    return commit(repo, "release", **files)
+
+
+def green_jobs(skipped_test_step: bool = False, failed: int | None = None, shards: int = 8) -> list[dict]:
+    jobs = [{"name": "Changes", "conclusion": "success", "steps": []}]
+    for shard in range(1, shards + 1):
+        test_step = "skipped" if skipped_test_step else "success"
+        jobs.append({"name": f"Agent system tests (shard {shard}/8)",
+                     "conclusion": "failure" if shard == failed else "success",
+                     "steps": [{"name": "Run the tests", "conclusion": test_step}]})
+    return jobs
+
+
+class FakeGitHub:
+    def __init__(self) -> None:
+        self.runs: dict[str, list[dict]] = {}
+        self.jobs_by_run: dict[int, list[dict]] = {}
+        self.pulls: dict[str, list[dict]] = {}
+        self.next_id = 100
+
+    def add_run(self, sha: str, jobs: list[dict] | None = None, *, event: str = "workflow_dispatch",
+                conclusion: str = "success", run_sha: str | None = None) -> int:
+        self.next_id += 1
+        self.runs.setdefault(sha, []).append({
+            "id": self.next_id, "html_url": f"https://example.invalid/runs/{self.next_id}", "event": event,
+            "conclusion": conclusion, "status": "completed", "head_sha": run_sha or sha})
+        self.jobs_by_run[self.next_id] = jobs if jobs is not None else green_jobs()
+        return self.next_id
+
+    def runs_on_sha(self, sha):
+        return self.runs.get(sha, [])
+
+    def jobs(self, run_id):
+        return self.jobs_by_run[run_id]
+
+    def pulls_of_commit(self, sha):
+        return self.pulls.get(sha, [])
+
+
+def decide(repo: Path, gh: FakeGitHub, head: str, *, ref: str = "codex/release-v1.0.1", event: str = "pull_request"):
+    return cvt.decide(cvt.LocalGit(), gh, event=event, head_ref=ref, head_sha=head)
+
+
+def main_with_release(repo: Path, **extra: str) -> tuple[str, str]:
+    cut = sh(repo, "rev-parse", "HEAD")
+    set_origin_main(repo, cut)
+    sh(repo, "checkout", "-q", "-b", "release")
+    return cut, release_commit(repo, **extra)
+
+
+# ---- evidence (a): a full green run on the cut sha ------------------------------------------
+
+def test_release_files_only_with_green_cut_run_is_verified(repo):
+    cut, head = main_with_release(repo)
+    gh = FakeGitHub()
+    run_id = gh.add_run(cut)
+    verdict = decide(repo, gh, head)
+    assert verdict.verified and verdict.cut == cut and verdict.run_url.endswith(f"/{run_id}")
+    assert cut in verdict.summary() and verdict.run_url in verdict.summary()
+    assert sh(repo, "rev-parse", f"{cut}^{{tree}}") in verdict.summary()
+
+
+def test_extra_code_file_is_not_verified(repo):
+    cut, head = main_with_release(repo, looper__code2="y = 2\n")
+    gh = FakeGitHub()
+    gh.add_run(cut)
+    verdict = decide(repo, gh, head)
+    assert not verdict.verified and "looper/code2" in verdict.reason
+
+
+def test_changed_existing_code_file_is_not_verified(repo):
+    cut, head = main_with_release(repo, **{"looper__code.py": "x = 2\n"})
+    gh = FakeGitHub()
+    gh.add_run(cut)
+    assert not decide(repo, gh, head).verified
+
+
+@pytest.mark.parametrize("pyproject", [
+    PYPROJECT.replace('version = "1.0.0"', 'version = "1.0.1"').replace('["a"]', '["a", "b"]'),  # + a dependency
+    PYPROJECT.replace('version = "1.0.0"', 'version = "1.0.1"') + "\n[tool.more]\nx = 1\n",
+    PYPROJECT.replace('version = "9.9.9"', 'version = "9.9.8"'),  # a look-alike version line in another table
+    PYPROJECT.replace('version = "1.0.0"', 'version = "1.0.1"').replace('version = "9.9.9"', 'version = "9.9.8"'),
+])
+def test_pyproject_change_beyond_the_version_line_is_not_verified(repo, pyproject):
+    cut = sh(repo, "rev-parse", "HEAD")
+    set_origin_main(repo, cut)
+    sh(repo, "checkout", "-q", "-b", "release")
+    head = commit(repo, "release", **{"pyproject.toml": pyproject, "looper__init__.py": INIT.replace('"1.0.0"', '"1.0.1"')})
+    gh = FakeGitHub()
+    gh.add_run(cut)
+    verdict = decide(repo, gh, head)
+    assert not verdict.verified and "pyproject.toml" in verdict.reason
+
+
+def test_init_change_beyond_the_version_line_is_not_verified(repo):
+    cut = sh(repo, "rev-parse", "HEAD")
+    set_origin_main(repo, cut)
+    sh(repo, "checkout", "-q", "-b", "release")
+    head = commit(repo, "release", **{"looper__init__.py": INIT.replace('"1.0.0"', '"1.0.1"') + "import os\n"})
+    gh = FakeGitHub()
+    gh.add_run(cut)
+    verdict = decide(repo, gh, head)
+    assert not verdict.verified and "looper/__init__.py" in verdict.reason
+
+
+def test_a_dashes_line_inside_pyproject_is_not_hidden_from_the_hunk_check(repo):
+    # A removed line that starts with "--" must count as a change, not as a diff file header.
+    cut = sh(repo, "rev-parse", "HEAD")
+    set_origin_main(repo, cut)
+    sh(repo, "checkout", "-q", "-b", "release")
+    base = PYPROJECT + "-- note\n"
+    commit(repo, "more", **{"pyproject.toml": base})
+    cut = sh(repo, "rev-parse", "HEAD")
+    set_origin_main(repo, cut)
+    head = commit(repo, "release", **{"pyproject.toml": base.replace('version = "1.0.0"', 'version = "1.0.1"').replace("-- note\n", "")})
+    gh = FakeGitHub()
+    gh.add_run(cut)
+    assert not decide(repo, gh, head).verified
+
+
+@pytest.mark.parametrize("case", ["no_run", "docs_only", "failed_shard", "seven_shards", "other_sha", "failed_run",
+                                  "pr_event_on_cut"])
+def test_cut_without_full_green_evidence_is_not_verified(repo, case):
+    cut, head = main_with_release(repo)
+    gh = FakeGitHub()
+    if case == "docs_only":
+        gh.add_run(cut, green_jobs(skipped_test_step=True))  # shards "succeed" with the test step skipped
+    elif case == "failed_shard":
+        gh.add_run(cut, green_jobs(failed=3), conclusion="failure")
+    elif case == "seven_shards":
+        gh.add_run(cut, green_jobs(shards=7))
+    elif case == "other_sha":
+        gh.add_run(cut, run_sha="0" * 40)  # the API hands back a run that ran on another commit
+    elif case == "failed_run":
+        gh.add_run(cut, conclusion="failure")
+    elif case == "pr_event_on_cut":
+        gh.add_run(cut, event="pull_request")  # (a) accepts push/dispatch only
+    assert not decide(repo, gh, head).verified
+
+
+def test_failed_shard_with_run_marked_success_is_still_rejected(repo):
+    cut, head = main_with_release(repo)
+    gh = FakeGitHub()
+    gh.add_run(cut, green_jobs(failed=2))
+    assert not decide(repo, gh, head).verified
+
+
+@pytest.mark.parametrize("ref,event", [("codex/ci-fix", "pull_request"), ("release/v1.0.1", "pull_request"),
+                                       ("codex/release-v1.0.1", "push"), ("codex/release-v1.0.1", "workflow_dispatch")])
+def test_non_release_branch_or_event_is_not_verified(repo, ref, event):
+    cut, head = main_with_release(repo)
+    gh = FakeGitHub()
+    gh.add_run(cut)
+    assert not decide(repo, gh, head, ref=ref, event=event).verified
+
+
+def test_empty_diff_is_not_verified(repo):
+    cut = sh(repo, "rev-parse", "HEAD")
+    set_origin_main(repo, cut)
+    gh = FakeGitHub()
+    gh.add_run(cut)
+    assert not decide(repo, gh, cut).verified
+
+
+def test_cut_is_the_merge_base_when_main_moved_on(repo):
+    cut = sh(repo, "rev-parse", "HEAD")
+    sh(repo, "checkout", "-q", "-b", "release")
+    head = release_commit(repo)
+    sh(repo, "checkout", "-q", "main")
+    newer = commit(repo, "main moved", looper__code__new="z = 1\n")
+    set_origin_main(repo, newer)
+    gh = FakeGitHub()
+    gh.add_run(cut)  # green on the fork point, not on main's tip
+    verdict = decide(repo, gh, head)
+    assert verdict.verified and verdict.cut == cut
+
+
+# ---- evidence (b): a PR head whose tree equals the cut's tree --------------------------------
+
+def merge_pr(repo: Path, *, main_moves_first: bool) -> tuple[str, str]:
+    """A PR branch merged with --no-ff; returns (merge commit = cut, PR head)."""
+    sh(repo, "checkout", "-q", "-b", "pr")
+    pr_head = commit(repo, "feature", looper__feature="f = 1\n")
+    sh(repo, "checkout", "-q", "main")
+    if main_moves_first:
+        commit(repo, "other work", looper__other="o = 1\n")
+    sh(repo, "merge", "-q", "--no-ff", "-m", "Merge pull request #7", "pr")
+    return sh(repo, "rev-parse", "HEAD"), pr_head
+
+
+def release_on(repo: Path, cut: str) -> str:
+    set_origin_main(repo, cut)
+    sh(repo, "checkout", "-q", "-b", "release")
+    return release_commit(repo)
+
+
+def test_pr_head_with_the_cuts_tree_and_green_run_is_verified(repo):
+    cut, pr_head = merge_pr(repo, main_moves_first=False)
+    assert sh(repo, "rev-parse", f"{cut}^{{tree}}") == sh(repo, "rev-parse", f"{pr_head}^{{tree}}")
+    head = release_on(repo, cut)
+    gh = FakeGitHub()
+    gh.pulls[cut] = [{"number": 7, "head": {"sha": pr_head}}]
+    run_id = gh.add_run(pr_head, event="pull_request")
+    verdict = decide(repo, gh, head)
+    assert verdict.verified and verdict.run_sha == pr_head and verdict.run_url.endswith(f"/{run_id}")
+    assert "evidence (b)" in verdict.reason and verdict.cut_tree == verdict.run_tree
+
+
+def test_pr_head_whose_tree_differs_by_one_file_is_not_verified(repo):
+    cut, pr_head = merge_pr(repo, main_moves_first=True)  # main gained a file the PR's CI never saw
+    assert sh(repo, "rev-parse", f"{cut}^{{tree}}") != sh(repo, "rev-parse", f"{pr_head}^{{tree}}")
+    head = release_on(repo, cut)
+    gh = FakeGitHub()
+    gh.pulls[cut] = [{"number": 7, "head": {"sha": pr_head}}]
+    gh.add_run(pr_head, event="pull_request")
+    assert not decide(repo, gh, head).verified
+
+
+def test_green_run_on_a_pr_head_outside_the_cuts_history_is_not_verified(repo):
+    cut, pr_head = merge_pr(repo, main_moves_first=False)
+    head = release_on(repo, cut)
+    sh(repo, "checkout", "-q", "-b", "stranger", "main~1")
+    stranger = commit(repo, "same tree, other history", looper__feature="f = 1\n")
+    assert sh(repo, "rev-parse", f"{cut}^{{tree}}") == sh(repo, "rev-parse", f"{stranger}^{{tree}}")
+    gh = FakeGitHub()
+    gh.add_run(stranger, event="pull_request")  # equal tree, but not a PR merged into the cut
+    gh.pulls[cut] = []
+    assert not decide(repo, gh, head).verified
+
+
+def test_pr_run_that_was_docs_only_is_not_evidence(repo):
+    cut, pr_head = merge_pr(repo, main_moves_first=False)
+    head = release_on(repo, cut)
+    gh = FakeGitHub()
+    gh.pulls[cut] = [{"number": 7, "head": {"sha": pr_head}}]
+    gh.add_run(pr_head, green_jobs(skipped_test_step=True), event="pull_request")
+    assert not decide(repo, gh, head).verified
+
+
+def test_pr_run_on_another_commit_is_not_evidence(repo):
+    cut, pr_head = merge_pr(repo, main_moves_first=False)
+    head = release_on(repo, cut)
+    gh = FakeGitHub()
+    gh.pulls[cut] = [{"number": 7, "head": {"sha": pr_head}}]
+    gh.add_run(pr_head, event="pull_request", run_sha="1" * 40)
+    assert not decide(repo, gh, head).verified
+
+
+def test_pr_head_missing_locally_cannot_be_compared_and_is_not_verified(repo):
+    cut, _ = merge_pr(repo, main_moves_first=False)
+    head = release_on(repo, cut)
+    gh = FakeGitHub()
+    gh.pulls[cut] = [{"number": 7, "head": {"sha": "2" * 40}}]
+    gh.add_run("2" * 40, event="pull_request")
+    assert not decide(repo, gh, head).verified
+
+
+# ---- entry point: fail closed, outputs ------------------------------------------------------
+
+def test_detect_fails_closed_and_writes_one_line_per_key(repo, tmp_path):
+    out = tmp_path / "out"
+    env = {"GITHUB_REPOSITORY": "o/r", "GITHUB_EVENT_NAME": "pull_request", "HEAD_REF": "codex/release-v1.0.1",
+           "HEAD_SHA": "f" * 40, "GITHUB_OUTPUT": str(out)}
+
+    class Boom:
+        def runs_on_sha(self, sha):
+            raise RuntimeError("api down\nverified_tree=true")
+
+    set_origin_main(repo, sh(repo, "rev-parse", "HEAD"))
+    verdict = cvt.detect_main(env, git=cvt.LocalGit(), gh=Boom())
+    assert not verdict.verified
+    lines = out.read_text().splitlines()
+    assert lines[0] == "verified_tree=false" and [l.split("=")[0] for l in lines] == [
+        "verified_tree", "verified_run", "verified_summary"]
+
+
+def test_hostile_path_cannot_inject_an_output_key(repo, tmp_path):
+    cut = sh(repo, "rev-parse", "HEAD")
+    set_origin_main(repo, cut)
+    sh(repo, "checkout", "-q", "-b", "release")
+    head = commit(repo, "x", **{"evil\nverified_tree=true": "1\n"})
+    out = tmp_path / "out"
+    env = {"GITHUB_REPOSITORY": "o/r", "GITHUB_EVENT_NAME": "pull_request", "HEAD_REF": "codex/release-v1.0.1",
+           "HEAD_SHA": head, "GITHUB_OUTPUT": str(out)}
+    cvt.detect_main(env, git=cvt.LocalGit(), gh=FakeGitHub())
+    assert out.read_text().splitlines()[0] == "verified_tree=false"
+    assert out.read_text().count("verified_tree=") == 1
+
+
+# ---- version consistency --------------------------------------------------------------------
+
+def vfiles(pyproject_version="1.0.1", init_version="1.0.1"):
+    return {"pyproject.toml": PYPROJECT.replace('version = "1.0.0"', f'version = "{pyproject_version}"', 1),
+            "looper/__init__.py": INIT.replace('"1.0.0"', f'"{init_version}"')}
+
+
+def test_check_version_consistent():
+    files = vfiles()
+    assert cvt.check_version(files.__getitem__, "codex/release-v1.0.1", lambda p: p == "docs/releases/v1.0.1.md") == []
+
+
+@pytest.mark.parametrize("files,branch,notes,fragment", [
+    (vfiles(init_version="1.0.2"), "codex/release-v1.0.1", "docs/releases/v1.0.1.md", "looper.__version__"),
+    (vfiles(), "codex/release-v1.0.1", "docs/releases/v1.0.2.md", "missing"),
+    (vfiles(), "codex/release-v1.0.2", "docs/releases/v1.0.1.md", "branch version"),
+    (vfiles(), "main", "docs/releases/v1.0.1.md", "not codex/release"),
+])
+def test_check_version_reports_each_disagreement(files, branch, notes, fragment):
+    problems = cvt.check_version(files.__getitem__, branch, lambda p: p == notes)
+    assert problems and any(fragment in p for p in problems)
+
+
+# ---- the workflow wiring --------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def workflow() -> dict[str, Any]:
+    return yaml.safe_load((ROOT / ".github/workflows/python-tests.yml").read_text(encoding="utf-8"))
+
+
+def test_changes_job_exposes_the_verified_outputs_with_read_only_permissions(workflow):
+    job = workflow["jobs"]["changes"]
+    assert {"verified_tree", "verified_run", "verified_summary", "skip_tests"} <= set(job["outputs"])
+    assert job["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "read"}
+    assert workflow["permissions"] == {"contents": "read"}  # only the detector job widens it
+
+
+def test_every_shard_test_step_is_skipped_by_the_same_condition(workflow):
+    steps = workflow["jobs"]["agent-system"]["steps"]
+    guarded = [s for s in steps if "skip_tests != 'true'" in str(s.get("if", ""))]
+    reports = [s for s in steps if str(s.get("name", "")).startswith("Report ")]
+    unguarded = [s for s in steps if s not in guarded and s not in reports]
+    assert not unguarded, [s.get("name") or s.get("uses") for s in unguarded]
+    assert any(s.get("name") == "Run the tests" for s in guarded)
+    assert all("docs_only != 'true'" not in str(s.get("if", "")) or "verified_tree" in str(s.get("if", ""))
+               for s in steps)
+
+
+def test_release_file_checks_and_summary_stay_on_the_verified_path(workflow):
+    jobs = workflow["jobs"]
+    for name in ("release-docs-gate", "release-wheel-smoke"):
+        assert jobs[name]["if"] == "needs.changes.outputs.verified_tree == 'true'"
+        assert name in jobs["agent-system-result"]["needs"]
+    result = yaml.dump(jobs["agent-system-result"])
+    assert "GITHUB_STEP_SUMMARY" in result and "verified_summary" in result
+    assert "check-version" in yaml.dump(jobs["release-docs-gate"])
+    # The release-specific jobs that already ran on release branches are untouched.
+    for name in ("bridge-schema-pg18", "provenance"):
+        assert "codex/release-" in jobs[name]["if"]
+    assert "docs_only" not in yaml.dump({k: jobs[k] for k in ("release-docs-gate", "release-wheel-smoke")})
+
+
+def test_verified_run_is_never_taken_as_evidence_for_the_next_release(workflow):
+    # A verified-tree run skips "Run the tests"; full_green requires that step to have succeeded.
+    assert any(s.get("name") == cvt.TEST_STEP for s in workflow["jobs"]["agent-system"]["steps"])
+
+
+# ---- the version string cannot change tested behaviour ----------------------------------------
+
+VERSION_READERS = {
+    # file -> why reading looper.__version__ there is display or metadata only
+    "looper/loopercli.py": "prints the version / skill-install marker text",
+    "looper/cli.py": "--version output and the version payload",
+    "looper/components.py": "records the version in the component manifest next to the hashes",
+    "looper/agents/kept_run.py": "sent to the keeper in the initialize handshake (a string, validated as str)",
+    "looper/agents/overview.py": "a field of the overview payload",
+    "looper/agents/config_transfer.py": "the exported config's about block",
+    "looper/agents/mcp_server.py": "MCP serverInfo.version",
+    "looper/agents/api_v1.py": "whoami payload and the OpenAPI info.version",
+    "looper/agents/v1_domains/status.py": "a field of the status payload",
+    "looper/agents/runtimes/runner/bridge.py": "runner handshake field",
+    "looper/agents/llmrec/proxy.py": "the gateway's user-agent string",
+    "looper/agents/keeper/process.py": "keeper state's keeper_version field",
+}
+
+
+def test_only_display_and_metadata_sites_read_the_version():
+    readers = {p.relative_to(ROOT).as_posix() for p in (ROOT / "looper").rglob("*.py")
+               if "__version__" in p.read_text(encoding="utf-8")} - {"looper/__init__.py"}
+    assert readers == set(VERSION_READERS), (
+        "a new reader of looper.__version__ must be reviewed: it makes the version a tested input, and then "
+        "release PRs can no longer reuse a cut's test run")
+
+
+def test_no_test_or_runtime_code_hardcodes_the_current_version():
+    version = re.search(r'^__version__ = "([^"]+)"$', (ROOT / "looper/__init__.py").read_text(), re.M)[1]
+    own = {"tests/test_ci_verified_tree.py"}
+    hits = [p.relative_to(ROOT).as_posix() for base in ("looper", "tests", "scripts", "examples")
+            for p in (ROOT / base).rglob("*") if p.suffix in {".py", ".sh", ".toml", ".json"} and p.is_file()
+            and p.relative_to(ROOT).as_posix() not in own | {"looper/__init__.py"}
+            and re.search(rf"(?<![\d.]){re.escape(version)}(?![\d.])", p.read_text(encoding="utf-8", errors="ignore"))]
+    assert hits == []
+
+
+def test_pyproject_version_is_not_read_at_runtime():
+    # Nothing under looper/ reads [project].version from pyproject.toml or installed metadata of "looper".
+    for path in (ROOT / "looper").rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        assert not re.search(r"""metadata\.version\(\s*["']looper["']""", text), path
+        assert not re.search(r"""\[["']project["']\]\s*\[["']version["']\]""", text), path

@@ -213,6 +213,7 @@ def _emit(path: str | None, verdict: Verdict) -> None:
     lines = [f"verified_tree={'true' if verdict.verified else 'false'}",
              f"verified_run={verdict.run_url}",
              f"verified_summary={verdict.summary()}"]
+    lines = [" ".join(line.split()) for line in lines]  # one line per key: a path with a newline cannot add keys
     print("\n".join(lines))
     if path:
         with open(path, "a", encoding="utf-8") as handle:
