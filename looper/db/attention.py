@@ -26,7 +26,7 @@ async def _limited(db: Db | None, sql: str, order: str, limit: int, *args: Any) 
 _PENDING_INTENTS = """
         SELECT i.id, i.title, i.confidence, i.created_at, i.expires_at, v.name AS type_name, v.priority
         FROM intents i JOIN intent_type_versions v ON v.type_key = i.type_key AND v.version = i.type_version
-        WHERE i.state = 'pending'
+        WHERE i.state = 'pending' AND i.via <> 'lead'
         """
 
 
