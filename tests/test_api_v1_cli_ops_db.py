@@ -130,11 +130,17 @@ def test_cli_commands_against_disposable_serve(tmp_path, monkeypatch, capsys):
             client = tmp_path / "client.json"
             loopercli.write_client(client, api.url, created["token"])
             base = ["--client-file", str(client), "--json"]
-            assert loopercli.main([*base, "doctor"]) == 1  # missing Claude CLI is reported as a failure
-            checks = json.loads(capsys.readouterr().out)["result"]["checks"]
-            assert any(check["id"] == "pg_dump" for check in checks)
+            # The system check and the configuration export are the operator's alone.
+            assert loopercli.main([*base, "doctor"]) == 1
+            refused = json.loads(capsys.readouterr().out)
+            assert refused["error"] == {"code": "forbidden", "message": never_message(Never.SYSTEM_CHECK)}, refused
             exported = tmp_path / "exported.json"
-            assert loopercli.main([*base, "config", "export", str(exported)]) == 0
+            assert loopercli.main([*base, "config", "export", str(exported)]) == 1
+            refused = json.loads(capsys.readouterr().out)
+            assert refused["error"] == {"code": "forbidden", "message": never_message(Never.CONFIGURATION_EXPORT)}
+            assert not exported.exists()
+            credentials = ["--url", api.url, "--operator-token-file", str(root / operator_auth.TOKEN_FILE)]
+            assert loopercli.main([*base, "config", "export", str(exported), *credentials]) == 0
             capsys.readouterr()
             document = json.loads(exported.read_text())
             assert document["format"] == "looper-config/v4" and not document.get("managers")
@@ -143,7 +149,6 @@ def test_cli_commands_against_disposable_serve(tmp_path, monkeypatch, capsys):
             assert loopercli.main([*base, "config", "import", str(exported)]) == 1
             refused = json.loads(capsys.readouterr().out)
             assert refused["error"]["code"] == "forbidden" and "confirmation_id" not in refused
-            credentials = ["--url", api.url, "--operator-token-file", str(root / operator_auth.TOKEN_FILE)]
             assert loopercli.main([*base, "config", "import", str(exported), *credentials]) == 0
             roundtrip = json.loads(capsys.readouterr().out)["result"]
             assert roundtrip["plan"]["changes"] == []

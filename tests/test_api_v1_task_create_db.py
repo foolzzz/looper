@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from looper.agents import api_v1
-from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL, never_field, never_message
 from looper.agents.ops.clients import ClientOps
 from looper.db import agent_setting_layers, api_clients, manager_actions, projects, tasks
 from tests.db_support import DSN, run_db
@@ -19,9 +19,12 @@ pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not
 PATH = "/api/v1/tasks/create"
 
 
-def refused(code, answer):
-    """The client policy's refusal: nothing to confirm, nothing applied."""
-    assert code == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+def refused(code, answer, body=None):
+    """The client policy's refusal: nothing to confirm, nothing applied. A project's wait commands are never a
+    client's: that refusal names them."""
+    what = never_field("tasks.create", body or {})
+    message = never_message(what) if what is not None else CLIENT_REFUSAL
+    assert code == 403 and answer["error"] == {"code": "forbidden", "message": message}, answer
     assert "confirmation_id" not in answer and "confirmation_id" not in answer["error"]
 
 
@@ -169,7 +172,7 @@ def test_invalid_requests_leave_no_project_or_task_rows(monkeypatch, tmp_path, i
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
             if "project" in body:  # a client's project creation is refused before the body is validated
-                refused(*await post(server, body, token=token))
+                refused(*await post(server, body, token=token), body)
             code, answer = await post(server, body)
             assert code == 400 and answer["error"]["code"] == "invalid", answer
             assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
@@ -238,7 +241,7 @@ def test_new_project_directory_validation_still_refuses_invalid_requests(monkeyp
             body["work_dir"] = work_dir
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            refused(*await post(server, body, token=token))
+            refused(*await post(server, body, token=token), body)
             assert not root.exists()
             code, answer = await post(server, body)
             assert code == 400 and answer["error"]["code"] == "invalid", answer
@@ -291,7 +294,7 @@ def test_client_project_creation_is_refused_and_operator_preserves_settings(monk
         body = {"requirement": "Build", "project": project, "config": {"enabled": False, "limit": 0}}
         async with _serving(tmp_path, listen=True) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            refused(*await post(server, body, token=token))
+            refused(*await post(server, body, token=token), body)
             assert await pool.fetchval("SELECT count(*) FROM projects") == 0
             assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
             code, done = await post(server, body)
@@ -316,9 +319,9 @@ def test_refused_client_project_create_leaves_no_rows_or_pending(monkeypatch, tm
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
             body = {"requirement": "Build", "project": {"name": "Cancelled", "work_dir": str(tmp_path)}}
-            refused(*await post(server, body, token=token))
+            refused(*await post(server, body, token=token), body)
             body["project"]["name"] = "Replacement"
-            refused(*await post(server, body, token=token))
+            refused(*await post(server, body, token=token), body)
             assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
             assert await pool.fetchval("SELECT count(*) FROM projects") == 0
     run_db(test, monkeypatch, timeout=30)
