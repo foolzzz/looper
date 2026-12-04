@@ -60,7 +60,7 @@ from ..agent_settings import AgentSettings, AgentType, Launch, fallback_settings
 from ..bus import MessageBus
 from ..claude_cli import ClaudeRunRecorder, RecordNotResumable, TurnBlocked, budget_error, ended_by, prompt_block
 from .. import admission, attempts, cost_guard, cost_dispatch, failures, outbound_hook, proc_tree, reported_files, vault
-from .. import file_io, git_jail, git_safe, ref_links
+from .. import file_io, git_jail, git_safe, hosted_start, ref_links
 from ...db import tasks as db_tasks
 from ...db import memory_lesson_injection as db_lesson_injection
 from .. import memory_lesson_injection as lesson_injection
@@ -2586,12 +2586,11 @@ class WorkerPool:
         try:
             if hosted:
                 # Reads the prompt file and writes the runner's copy: file IO, off the loop.
-                handle = await file_io.run(functools.partial(
-                    runtime.hosted_run,
-                    launch.executable(self._config.claude_bin), cwd=work_dir, prompt_file=prompt_file,
+                handle = await hosted_start.start(
+                    runtime, launch.executable(self._config.claude_bin), cwd=work_dir, prompt_file=prompt_file,
                     launch=launch, max_turns=max_turns, timeout_s=run_timeout, session_dir=session_dir,
                     tools=RoomTurnTools(self.room_ops, token) if token else None,
-                    limits=self._run_limits(launch, project, parent_task_id)))
+                    limits=self._run_limits(launch, project, parent_task_id))
             else:
                 command = await asyncio.to_thread(run_command, launch.executable(self._config.claude_bin), cwd=work_dir,
                                       prompt_file=prompt_file, launch=launch, max_turns=max_turns,

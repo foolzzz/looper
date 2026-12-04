@@ -507,11 +507,13 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
     run_id = uuid.uuid4().hex[:12]
     agent_id = f"{role.value}:{owner}"
     directory = runtime_root.absolute() / ".local" / "processor" / run_id
-    await file_io.run(functools.partial(directory.mkdir, mode=0o700, parents=True))
     from . import admission
 
     async with AsyncExitStack() as stack:
         try:
+            # Inside the try: a cancel during the mkdir thread still reaches the removal below, which queues behind
+            # the mkdir on this directory's path lock.
+            await file_io.run_ordered(directory, functools.partial(directory.mkdir, mode=0o700, parents=True))
             if _prepared is None:
                 await stack.enter_async_context(admission.slot(launch.profile.provider.id, admission.Lane.BACKGROUND,
                                                                owner=run_id))
@@ -598,7 +600,8 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
                                     engine_failure=recorder.failure_signal() if _prepared else None)
         finally:
             # Shielded: a cancelled run still removes its directory.
-            await asyncio.shield(file_io.run(functools.partial(shutil.rmtree, directory, ignore_errors=True)))
+            await asyncio.shield(file_io.run_ordered(
+                directory, functools.partial(shutil.rmtree, directory, ignore_errors=True)))
     result, record_id = finished.result, recorder.record_id
     recorded: float | None = None
     try:

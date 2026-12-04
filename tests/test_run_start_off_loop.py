@@ -136,3 +136,35 @@ def test_unrestored_verification_markers_are_handled_off_the_loop(tmp_path: Path
     assert seen["status"]["status"] == "failed" and seen["status"]["failure"] == "verification_changed_code"
     assert {"Path.glob", "Path.open"} <= io.seen
     assert io.on_loop == []
+
+
+def test_a_worker_cancelled_while_its_hosted_run_is_prepared_ends_the_handle(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_db: Any) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    runtime = tmp_path / "runtime"
+    run = ScriptedRun(_events())
+    entered, proceed = threading.Event(), threading.Event()
+
+    async def scenario() -> None:
+        async with _pool(runtime, monkeypatch, run) as (pool, calls, results):
+            real = ADAPTERS["claude-code"].hosted_run
+
+            def hosted_run(executable: str, **kwargs: Any) -> Any:
+                entered.set()
+                assert proceed.wait(10)
+                return real(executable, **kwargs)
+
+            monkeypatch.setattr(ADAPTERS["claude-code"], "hosted_run", hosted_run)
+            await pool._dispatch(_item(work))
+            task = pool._tasks["w1"]
+            assert await asyncio.to_thread(entered.wait, 10)
+            task.cancel()
+            await asyncio.sleep(0.1)
+            assert not task.done()  # held until the pool thread ends
+            proceed.set()
+            await asyncio.wait({task}, timeout=10)
+            assert task.done()
+
+    asyncio.run(asyncio.wait_for(scenario(), 30))
+    assert run.end_calls >= 1 and run.launch_calls == 0

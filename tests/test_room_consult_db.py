@@ -321,6 +321,46 @@ def test_a_hosted_consult_prepares_its_run_off_the_loop(monkeypatch: pytest.Monk
     run_db(test, monkeypatch)
 
 
+def test_a_hosted_consult_cancelled_while_its_run_is_prepared_leaves_no_fork_and_ends_its_handle(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import threading
+
+    from looper.agents.runtimes import ADAPTERS
+
+    async def test(pool: Any) -> None:
+        await _room_task(pool)
+        await _ran(pool, tmp_path / "work")
+        question = await _question(pool, "qty?")
+        handle = ScriptedRun([{"type": "system", "subtype": "init", "session_id": "consult-fork"}])
+        _host_consults(monkeypatch, handle)
+        hosted = ADAPTERS["claude-code"].hosted_run
+        entered, proceed = threading.Event(), threading.Event()
+        forks: list[Path] = []
+
+        def blocked(executable: str, **kwargs: Any) -> Any:
+            forks.append(kwargs["fork"].fork_dir)
+            entered.set()
+            assert proceed.wait(10)
+            return hosted(executable, **kwargs)  # creates the fork directory, after the caller was cancelled
+
+        monkeypatch.setattr(ADAPTERS["claude-code"], "hosted_run", blocked)
+        room = RoomService(batch_seconds=0)
+        service = _service(tmp_path, room, _Pool({"worker-2": "running"}))
+        session_dir = tmp_path / "source-session"
+        session_dir.mkdir()
+        (session_dir / "session").write_text("original")
+        monkeypatch.setattr(service, "_session_dir", lambda *args: session_dir)
+        member = (await room._context("task-r")).member("backend_rd@s1")
+        assert await service.ask("task-r", member, question) is None
+        assert await asyncio.to_thread(entered.wait, 10)
+        asyncio.get_running_loop().call_later(0.3, proceed.set)
+        await service.stop()  # cancels the consult while the pool thread runs
+        assert handle.end_calls == 1
+        assert forks and not forks[0].exists()  # the consult's cleanup ran after the thread made the directory
+
+    run_db(test, monkeypatch)
+
+
 @pytest.mark.parametrize("refusal", [ErrorCode.SESSION_NOT_FOUND, ErrorCode.SESSION_OWNED, None])
 def test_hosted_consult_distinguishes_unopened_fork_from_invalid_answer(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, refusal: ErrorCode | None,

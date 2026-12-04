@@ -6,6 +6,7 @@ Runs only when LOOPER_TEST_DATABASE_URL points at a disposable database.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from pathlib import Path
@@ -237,6 +238,36 @@ def test_a_processor_run_does_its_directory_and_prompt_file_io_off_the_loop(
     run_db(test, monkeypatch, setup=seed_role_configs)
     assert {"Path.mkdir", "Path.open", "os.replace", "shutil.rmtree"} <= io.seen
     assert io.on_loop == []
+
+
+def test_a_processor_run_cancelled_during_its_directory_mkdir_leaves_no_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import threading
+
+    from looper.agents.serve import seed_role_configs
+
+    processor_dir = tmp_path / "runtime" / ".local" / "processor"
+    entered, proceed = threading.Event(), threading.Event()
+    real = Path.mkdir
+
+    def mkdir(self: Path, *args: Any, **kwargs: Any) -> None:
+        if self.parent == processor_dir:
+            entered.set()
+            assert proceed.wait(10)
+        return real(self, *args, **kwargs)
+
+    async def test(pool: Any) -> None:
+        monkeypatch.setattr(Path, "mkdir", mkdir)
+        task = asyncio.create_task(_run(tmp_path))
+        assert await asyncio.to_thread(entered.wait, 10)
+        task.cancel()
+        asyncio.get_running_loop().call_later(0.2, proceed.set)  # the directory appears after the cancel
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert not processor_dir.exists() or not any(processor_dir.iterdir())
+
+    run_db(test, monkeypatch, setup=seed_role_configs)
 
 
 def test_a_processor_run_replaces_the_runtimes_prompt_with_its_role_instructions_and_reply(

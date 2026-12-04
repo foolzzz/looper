@@ -46,7 +46,6 @@ to the Planner with the reason (``room.FallbackReason``), as in R1a.
 from __future__ import annotations
 
 import asyncio
-import functools
 import logging
 import shutil
 import subprocess
@@ -58,7 +57,7 @@ from typing import TYPE_CHECKING, Any
 
 from .run_usage import CostStatus, cost_status
 from .supervisor import RECANCEL_SEC, cancel_tasks
-from . import file_io, git_jail, git_safe
+from . import git_jail, git_safe, hosted_start
 from .llmrec import control as llmrec
 from ..db import llm_records as db_llm_records, projects as db_projects, room as db_room, steps as db_steps
 from ..db import tasks as db_tasks
@@ -395,12 +394,11 @@ class ConsultService:
                         return {"run_cap": budget, "task_cap": None, "task_spent": 0}
 
                     # Reads the prompt file and prepares the fork's directory: file IO, off the loop.
-                    handle = await file_io.run(functools.partial(
-                        runtime.hosted_run,
-                        launch.executable(self.claude_bin), cwd=cwd, prompt_file=prompt_file, launch=launch,
+                    handle = await hosted_start.start(
+                        runtime, launch.executable(self.claude_bin), cwd=cwd, prompt_file=prompt_file, launch=launch,
                         max_turns=CONSULT_MAX_TURNS, timeout_s=limits.consult_timeout_seconds,
                         session_dir=None, tools=None, limits=run_limits,
-                        fork=Fork(str(record["session_id"]), session_dir, fork_dir)))
+                        fork=Fork(str(record["session_id"]), session_dir, fork_dir))
                 else:
                     command = runtime.consult_command(
                         launch.executable(self.claude_bin), cwd=cwd, prompt_file=prompt_file,
