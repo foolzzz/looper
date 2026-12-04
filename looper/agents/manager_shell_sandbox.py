@@ -26,7 +26,7 @@ from . import chat_settings, server_address, vault, task_manager_project_instruc
 from .agent_settings import Launch
 from .claude_cli import ResidentClaude, TurnGuard, mcp_rule
 from .runtimes import CLAUDE_CODE, library_mcp_servers
-from .session_routing import SessionKey, own_session
+from .session_routing import SessionKey, full_capability
 from .system_prompt import SystemPrompt, sha256_text
 
 logger = logging.getLogger(__name__)
@@ -67,12 +67,12 @@ class SandboxRefused(RuntimeError):
 
 
 def applies(manager_id: str, *, key: SessionKey) -> bool:
-    """Whether the switch covers a turn: the default Manager's own sessions only (``session_routing.own_session``:
+    """Whether the switch covers a turn: the default Manager's own sessions only (``session_routing.full_capability``:
     main and the operator's named conversations). Its other chats' sessions have no shell, and other Managers are
     unchanged."""
     from .managers_api import DEFAULT_MANAGER_ID
 
-    return chat_settings.manager_shell_sandbox_enabled() and manager_id == DEFAULT_MANAGER_ID and own_session(key)
+    return chat_settings.manager_shell_sandbox_enabled() and manager_id == DEFAULT_MANAGER_ID and full_capability(key)
 
 
 class Condition(StrEnum):

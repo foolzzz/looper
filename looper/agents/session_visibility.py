@@ -11,7 +11,7 @@ from enum import Enum
 from types import MappingProxyType
 
 from . import session_tools_settings
-from .session_routing import SessionKey, SessionKind, full_capability, operator_group, parse_key_text
+from .session_routing import SessionKey, SessionKind, full_capability, operator_group
 from .ops.session_tools import (ChatTaskSummary, ChatTaskDetail, ChatWriteOutcome, ChatControlOutcome,
                                 ChatInstructOutcome)
 
@@ -222,7 +222,7 @@ PUBLIC_PROMPT_TOOLS = (
 
 def for_session(key: SessionKey, *, manager_id: str) -> SessionAllowlist | None:
     """Scoped grants take precedence; otherwise preserve the default Manager's routed boundary. None: full
-    capability (``session_routing.full_capability``)."""
+    capability (``session_routing.full_capability``; an operator group session through ``operator_group``)."""
     from .managers_api import DEFAULT_MANAGER_ID
 
     if (scoped := scoped_for(manager_id, key.text)) is not None:
@@ -234,20 +234,6 @@ def for_session(key: SessionKey, *, manager_id: str) -> SessionAllowlist | None:
     return NON_MAIN_WITH_TOOLS if session_tools_settings.enabled() else NON_MAIN_ALLOWLIST
 
 
-def for_session_text(key: str, *, manager_id: str) -> SessionAllowlist | None:
-    """``for_session`` for code that holds only the text of a session's key. Text that is not a session key gets the
-    most restricted allowlist, never full capability."""
-    from .managers_api import DEFAULT_MANAGER_ID
-
-    try:
-        route = parse_key_text(key)
-    except ValueError:
-        if manager_id != DEFAULT_MANAGER_ID:  # a scenario Manager's boundary is its scoped grant, as before
-            return scoped_for(manager_id, key)
-        return scoped_for(manager_id, key) or NON_MAIN_ALLOWLIST
-    return for_session(route, manager_id=manager_id)
-
-
 def denied_tools(key: SessionKey, *, manager_id: str) -> frozenset[str]:
     """Tools never listed or run in session ``key``: for the default Manager's operator group session (a group key
     carrying a scope fingerprint), ``OPERATOR_GROUP_DENIED_TOOLS``; none for any other session."""
@@ -256,12 +242,3 @@ def denied_tools(key: SessionKey, *, manager_id: str) -> frozenset[str]:
     if manager_id == DEFAULT_MANAGER_ID and operator_group(key):
         return OPERATOR_GROUP_DENIED_TOOLS
     return frozenset()
-
-
-def denied_tools_text(key: str, *, manager_id: str) -> frozenset[str]:
-    """``denied_tools`` for code that holds only the text of a session's key (see ``for_session_text``)."""
-    try:
-        route = parse_key_text(key)
-    except ValueError:
-        return frozenset()
-    return denied_tools(route, manager_id=manager_id)

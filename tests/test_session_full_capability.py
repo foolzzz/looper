@@ -8,7 +8,6 @@ it must be exactly as capable and as confined as ``main``; a text that merely lo
 from __future__ import annotations
 
 import asyncio
-import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -16,42 +15,47 @@ import pytest
 from looper.agents import chat_settings, manager_persona_context, manager_shell_sandbox, persona, session_routing
 from looper.agents import session_visibility
 from looper.agents.managers_api import DEFAULT_MANAGER_ID
+from looper.agents.ops.service import ManagerOps, Platform
 from looper.agents.session_routing import (
     CLIENT_CHANNEL,
     MAIN_KEY,
     OPERATOR_CHANNEL,
+    OPERATOR_THREAD,
     SessionKey,
     SessionKind,
     client_key,
     full_capability,
-    own_session,
+    new_operator_thread_id,
+    operator_group,
+    operator_key,
     parse_key_text,
 )
 
-THREAD = str(uuid.UUID("0b0c2f0e-5d0a-4c4e-9a53-1c9b0c1d2e3f"))
+THREAD = "op-0b0c2f0e5d0a4c4e9a531c9b0c1d2e3f"
 FINGERPRINT = "a" * 16
-OPERATOR_KEY = SessionKey(SessionKind.OPERATOR, OPERATOR_CHANNEL, THREAD)
+OPERATOR_KEY = operator_key(THREAD)
 OPERATOR_GROUP_KEY = SessionKey(SessionKind.GROUP, "channel-lark", "oc_synthetic", scope_fingerprint=FINGERPRINT)
 GROUP_KEY = SessionKey(SessionKind.GROUP, "channel-lark", "oc_synthetic")
 DM_KEY = SessionKey(SessionKind.DM, "channel-lark", "oc_synthetic_dm")
 CLIENT_KEY = client_key("synthetic-client")
 
-# kind -> (key, full_capability, own_session, for_session is None, denied tools are the operator group's, sandbox applies)
+# kind -> (key, full_capability, operator_group, for_session is None, denied tools are the operator group's,
+#          sandbox applies, persona scope is FULL when a persona is set)
 ROWS = {
-    "main": (MAIN_KEY, True, True, True, False, True),
-    "operator": (OPERATOR_KEY, True, True, True, False, True),
-    "operator_group": (OPERATOR_GROUP_KEY, True, False, True, True, False),
-    "group": (GROUP_KEY, False, False, False, False, False),
-    "dm": (DM_KEY, False, False, False, False, False),
-    "client": (CLIENT_KEY, False, False, False, False, False),
+    "main": (MAIN_KEY, True, False, True, False, True, True),
+    "operator": (OPERATOR_KEY, True, False, True, False, True, True),
+    "operator_group": (OPERATOR_GROUP_KEY, False, True, True, True, False, False),
+    "group": (GROUP_KEY, False, False, False, False, False, False),
+    "dm": (DM_KEY, False, False, False, False, False, False),
+    "client": (CLIENT_KEY, False, False, False, False, False, False),
 }
 
 
 @pytest.mark.parametrize("name", ROWS)
 def test_each_kind_has_its_capability(name: str) -> None:
-    key, full, own, unrestricted, denies, _ = ROWS[name]
+    key, full, group, unrestricted, denies, *_ = ROWS[name]
     assert full_capability(key) is full
-    assert own_session(key) is own
+    assert operator_group(key) is group
     policy = session_visibility.for_session(key, manager_id=DEFAULT_MANAGER_ID)
     assert (policy is None) is unrestricted
     assert (session_visibility.denied_tools(key, manager_id=DEFAULT_MANAGER_ID)
@@ -60,15 +64,18 @@ def test_each_kind_has_its_capability(name: str) -> None:
         assert policy is session_visibility.CLIENT_ALLOWLIST
     elif not unrestricted:
         assert policy is session_visibility.NON_MAIN_ALLOWLIST
-    # The text entry point (the tool server's) agrees with the typed one.
-    assert session_visibility.for_session_text(key.text, manager_id=DEFAULT_MANAGER_ID) is policy
+    # The tool server's text entry point agrees with the typed one (an operator key is bound, never parsed).
+    ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:1")
+    ops.bind_route(key)
+    assert ops.route_of(key.text) == key
     # A scenario Manager's boundary is unchanged: its own sessions are never narrowed by the default Manager's rule.
     assert session_visibility.for_session(key, manager_id="scenario") is None
 
 
 @pytest.mark.parametrize("name", ROWS)
 def test_the_shell_sandbox_covers_exactly_the_operators_own_sessions(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
-    key, *_rest, sandboxed = ROWS[name]
+    key, *_rest = ROWS[name]
+    sandboxed = _rest[-2]
     monkeypatch.setattr(chat_settings, "manager_shell_sandbox_enabled", lambda: True)
     assert manager_shell_sandbox.applies(DEFAULT_MANAGER_ID, key=key) is sandboxed
     assert not manager_shell_sandbox.applies("scenario", key=key)
@@ -90,43 +97,55 @@ def test_an_operator_session_is_inside_the_sandbox_exactly_like_main(monkeypatch
 
 @pytest.mark.parametrize("name", ROWS)
 def test_the_persona_scope_follows_the_session(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
-    key, _full, own, *_ = ROWS[name]
+    key, *_rest, full_persona = ROWS[name]
     monkeypatch.setattr(persona, "_current", persona.Persona(name="Synthetic", tone="tone", notes="notes"))
     scope = asyncio.run(manager_persona_context.scope(DEFAULT_MANAGER_ID, key, None))
-    assert scope is (manager_persona_context.Scope.FULL if own else manager_persona_context.Scope.NAME)
+    assert scope is (manager_persona_context.Scope.FULL if full_persona else manager_persona_context.Scope.NAME)
 
 
-def test_the_restriction_reason_is_none_only_for_the_operators_own_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_restriction_reason_is_none_only_for_full_capability_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(session_routing, "_routing_enabled", True)
-    for name, (key, _full, own, *_rest) in ROWS.items():
+    for name, (key, full, *_rest) in ROWS.items():
         reason = session_routing.restricted_session_reason(DEFAULT_MANAGER_ID, key)
-        assert (reason is None) is own, name
+        assert (reason is None) is full or name == "operator_group", name
 
 
-@pytest.mark.parametrize("name", ROWS)
+@pytest.mark.parametrize("name", [n for n in ROWS if n != "operator"])
 def test_a_key_round_trips_through_its_text(name: str) -> None:
     key = ROWS[name][0]
     assert parse_key_text(key.text) == key
 
 
 @pytest.mark.parametrize("text", [
-    "", "Main", "main ", "main:x", "operator", "operator:web", f"operator:api:{THREAD}", "operator:web:not-a-uuid",
-    f"operator:web:{THREAD.upper()}", f"operator:web:{THREAD}~{FINGERPRINT}", "client:web:x", "group:channel-lark",
-    f"dm:channel-lark:oc~{FINGERPRINT}", "other:channel-lark:oc",
+    "", "Main", "main ", "main:x", "operator", "operator:web", f"operator:web:{THREAD}", f"operator:api:{THREAD}",
+    "client:web:x", "group:channel-lark", f"dm:channel-lark:oc~{FINGERPRINT}", "other:channel-lark:oc",
 ])
 def test_text_that_is_not_exactly_a_key_is_refused_and_never_unrestricted(text: str) -> None:
     with pytest.raises(ValueError):
         parse_key_text(text)
-    policy = session_visibility.for_session_text(text, manager_id=DEFAULT_MANAGER_ID)
-    assert policy is session_visibility.NON_MAIN_ALLOWLIST  # fails closed, never full capability
+    # The tool server's lookup of unbound text fails closed: the non-main allowlist, never full capability.
+    ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:1")
+    policy = session_visibility.for_session(ops.route_of(text), manager_id=DEFAULT_MANAGER_ID)
+    assert policy is session_visibility.NON_MAIN_ALLOWLIST
+
+
+def test_an_unbound_operator_text_is_never_full_capability_and_a_bound_one_is() -> None:
+    ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:1")
+    assert not full_capability(ops.route_of(OPERATOR_KEY.text))
+    ops.bind_route(OPERATOR_KEY)
+    assert full_capability(ops.route_of(OPERATOR_KEY.text))
+    ops.retire_session(OPERATOR_KEY.text)
+    assert not full_capability(ops.route_of(OPERATOR_KEY.text))
 
 
 @pytest.mark.parametrize("args", [
     (SessionKind.OPERATOR, "api", THREAD), (SessionKind.OPERATOR, OPERATOR_CHANNEL, "synthetic-thread"),
-    (SessionKind.OPERATOR, OPERATOR_CHANNEL, THREAD.upper()), (SessionKind.OPERATOR, None, None),
-    (SessionKind.OPERATOR, OPERATOR_CHANNEL, None), (SessionKind.OPERATOR, None, THREAD),
+    (SessionKind.OPERATOR, OPERATOR_CHANNEL, "session-0b0c2f0e5d0a4c4e9a531c9b0c1d2e3f"),
+    (SessionKind.OPERATOR, OPERATOR_CHANNEL, "cli-0b0c2f0e5d0a4c4e9a531c9b0c1d2e3f"),
+    (SessionKind.OPERATOR, OPERATOR_CHANNEL, THREAD.upper()), (SessionKind.OPERATOR, OPERATOR_CHANNEL, THREAD + "0"),
+    (SessionKind.OPERATOR, None, None), (SessionKind.OPERATOR, OPERATOR_CHANNEL, None), (SessionKind.OPERATOR, None, THREAD),
 ])
-def test_an_operator_key_needs_the_web_channel_and_a_canonical_uuid(args: tuple) -> None:
+def test_an_operator_key_needs_the_web_channel_and_an_op_thread(args: tuple) -> None:
     with pytest.raises(ValueError):
         SessionKey(*args)
 
@@ -136,9 +155,42 @@ def test_an_operator_key_carries_no_scope_fingerprint() -> None:
         SessionKey(SessionKind.OPERATOR, OPERATOR_CHANNEL, THREAD, scope_fingerprint=FINGERPRINT)
 
 
+def test_a_new_thread_id_makes_a_valid_operator_key() -> None:
+    thread = new_operator_thread_id()
+    assert OPERATOR_THREAD.fullmatch(thread) and thread != new_operator_thread_id()
+    assert operator_key(thread).text == f"operator:web:{thread}"
+
+
 def test_an_operator_key_is_never_a_client_or_routed_session() -> None:
     assert not session_routing.always_routed(OPERATOR_KEY)
     assert CLIENT_CHANNEL != OPERATOR_CHANNEL
     # Nothing in the routing of a message produces one yet.
     origin = {"channel": "web", "channel_id": None, "chat": THREAD}
     assert session_routing.session_key_for(origin, client_id=None, operator_id=None) == MAIN_KEY
+
+
+def _before_the_typed_key(key: str, manager_id: str) -> object:
+    """The decision of ``session_visibility.for_session`` / ``denied_tools`` before the typed key, rebuilt from the
+    text rules it used then (main by text, operator group by regex, client by prefix)."""
+    import re
+
+    group = key.startswith("group:") and re.search(r"~[0-9a-f]{16}$", key) is not None
+    if manager_id != DEFAULT_MANAGER_ID or key == "main" or group:
+        policy = None
+    elif key.startswith("client:"):
+        policy = session_visibility.CLIENT_ALLOWLIST
+    else:
+        policy = session_visibility.NON_MAIN_ALLOWLIST
+    denied = session_visibility.OPERATOR_GROUP_DENIED_TOOLS if manager_id == DEFAULT_MANAGER_ID and group else frozenset()
+    return policy, denied
+
+
+@pytest.mark.parametrize("manager_id", [DEFAULT_MANAGER_ID, "scenario"])
+@pytest.mark.parametrize("name", [n for n in ROWS if n != "operator"])
+def test_the_decision_for_every_existing_kind_is_what_it_was_before_the_typed_key(name: str, manager_id: str) -> None:
+    key = ROWS[name][0]
+    ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:1")
+    ops.bind_route(key)
+    for route in (key, ops.route_of(key.text)):
+        assert (session_visibility.for_session(route, manager_id=manager_id),
+                session_visibility.denied_tools(route, manager_id=manager_id)) == _before_the_typed_key(key.text, manager_id)

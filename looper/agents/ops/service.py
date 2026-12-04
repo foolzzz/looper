@@ -67,6 +67,7 @@ from ..operator_identity import is_operator, operator_sender_id
 from ..chat_scopes import ScopeAudience
 from .. import session_routing, session_visibility, chat_scopes
 from ..reminders import reminders_on
+from ..session_routing import MAIN_KEY, SessionKey, SessionKind
 from ..tiers.manager_session import MAIN_SESSION, on_session_replaced
 from ..turn_context import SpeakerKind
 from . import (API_CHANNEL, Audience, Call, ErrorCode, OpError, QuotingBlock, RestrictedTool, Risk, Tool, Turn, TurnState,
@@ -238,6 +239,10 @@ def _default_scope() -> OpsScope:
 DEFAULT_SCOPE = _default_scope()
 
 
+# What ``ManagerOps.route_of`` answers for text that is no session key: a direct chat, whose allowlist is the non-main one.
+_UNKNOWN_ROUTE = SessionKey(SessionKind.DM, "unknown", "unknown")
+
+
 class ManagerOps:
     def __init__(self, platform: Platform, *, url: str, token: str | None = None,
                  scope: OpsScope | None = None, tools: Sequence[Tool] | None = None,
@@ -246,6 +251,7 @@ class ManagerOps:
         self._url = url.rstrip("/")
         self._token = token or secrets.token_urlsafe(32)
         self._session_tokens: dict[str, str] = {MAIN_SESSION: self._token}
+        self._routes: dict[str, SessionKey] = {}  # session key text -> its typed key (``bind_route``)
         # One attribute holds everything a call is judged by; ``set_scope`` replaces it whole.
         self._scope = scope if scope is not None else (
             replace(DEFAULT_SCOPE, tools=_tool_map(tools)) if tools is not None else DEFAULT_SCOPE)
@@ -475,14 +481,14 @@ class ManagerOps:
         turn = (turn or self._turn) if session_key is None else (
             self._session_turns.get(session_key) or Turn(channel=None, chat=None))
         key = session_key if session_key is not None else self._session_of(turn)
-        policy = session_visibility.for_session_text(key, manager_id=self._scope.manager_id)
+        policy = session_visibility.for_session(self.route_of(key), manager_id=self._scope.manager_id)
         if policy is not None and policy is not session_visibility.CLIENT_ALLOWLIST:
             # Filter before reading any global schemas (templates, workflows, settings).
             from .session_tools import TOOLS as SESSION_TOOLS
 
             return [tool.listing() for tool in SESSION_TOOLS if tool.name in policy.tools]
         tools = list((await self.current_scope()).tools.values())
-        if denied := session_visibility.denied_tools_text(key, manager_id=self._scope.manager_id):
+        if denied := session_visibility.denied_tools(self.route_of(key), manager_id=self._scope.manager_id):
             tools = [tool for tool in tools if tool.name not in denied]
         if policy is not None:  # an API client's session: the Manager's tools its allowlist names, nothing else
             tools = [tool for tool in tools if tool.name in policy.tools]
@@ -577,7 +583,7 @@ class ManagerOps:
             return _error(ErrorCode.FORBIDDEN, "this turn belongs to another session; the call did not run")
         key = session_key if session_key is not None else self._binding_sessions.get(
             binding or "", self._session_of(bound or self._turn))
-        policy = session_visibility.for_session_text(key, manager_id=self._scope.manager_id)
+        policy = session_visibility.for_session(self.route_of(key), manager_id=self._scope.manager_id)
         if policy is session_visibility.CLIENT_ALLOWLIST and name not in policy.tools:
             # An API client's session runs the Manager's own tool path, but only for the tools its allowlist
             # names; any other name, listed in the Manager's scope or not, is refused without running or validating.
@@ -593,7 +599,7 @@ class ManagerOps:
                     return await self._out_of_scope(name, raw, bound or self._session_turns.get(key), key)
             return await self._call_session(name, raw, binding=binding, call_id=call_id, session_key=key,
                                             policy=policy)
-        if name in session_visibility.denied_tools_text(key, manager_id=self._scope.manager_id):
+        if name in session_visibility.denied_tools(self.route_of(key), manager_id=self._scope.manager_id):
             return await self._out_of_scope(name, raw, bound or self._session_turns.get(key), key)
         tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
         if tool is None:
@@ -1250,7 +1256,7 @@ class ManagerOps:
         """``turn`` runs now; the note its message starts with (``_begin_turn``), then, in a user turn, what the
         operator's card buttons did in this chat since its last one (``_note_button``)."""
         note = self._begin_turn(turn, binding, session_key=session_key)
-        if session_visibility.for_session_text(session_key, manager_id=self._scope.manager_id) is not None:
+        if session_visibility.for_session(self.route_of(session_key), manager_id=self._scope.manager_id) is not None:
             return ""
         return "\n".join(part for part in (note, *self._take_button_notes(turn, session_key)) if part)
 
@@ -1300,9 +1306,27 @@ class ManagerOps:
             return text.replace(token, "\n".join(texts), 1)
         return text.replace(token + "\n", "", 1) if token + "\n" in text else text.replace(token, "", 1)
 
+    def bind_route(self, route: SessionKey) -> None:
+        """Record the typed key of a Manager session when it is made, so a capability decision on its text reads the
+        key, not the text (an operator session's key is never parsed from text)."""
+        self._routes[route.text] = route
+
+    def route_of(self, key: str) -> SessionKey:
+        """The typed key behind session key text ``key``: main, then the bound route, then the text parsed. Text that is
+        not a session key (an unbound ``operator:`` text included) is the non-main allowlist's, which fails closed."""
+        if key == MAIN_SESSION:
+            return MAIN_KEY
+        if (bound := self._routes.get(key)) is not None:
+            return bound
+        try:
+            return session_routing.parse_key_text(key)
+        except ValueError:
+            return _UNKNOWN_ROUTE
+
     def retire_session(self, session_key: str) -> None:
         """Revoke a retired scope's credential before its allowlist is forgotten."""
         self._session_tokens.pop(session_key, None)
+        self._routes.pop(session_key, None)
         self.forget_session(session_key)
 
     def forget_session(self, session_key: str) -> None:
@@ -1345,7 +1369,7 @@ class ManagerOps:
             self._routed_turns[id(turn)] = turn
         if binding:
             self.register(turn, binding, session_key=session_key)
-        if session_visibility.for_session_text(session_key, manager_id=self._scope.manager_id) is not None:
+        if session_visibility.for_session(self.route_of(session_key), manager_id=self._scope.manager_id) is not None:
             return ""
         pending = self._pending.get(turn.chat_key)
         if turn.autonomous or pending is None:

@@ -1101,7 +1101,7 @@ class ManagerAgent:
 
     def _session_work_dir(self) -> Path:
         session = self._session_now()
-        if session_routing.own_session(session.route) or (
+        if session_routing.full_capability(session.route) or (
                 session.scope is not None and session.scope.mode is LaunchMode.FULL):
             return self._main_work_dir()
         path = self._session_root() / "work"
@@ -1111,7 +1111,7 @@ class ManagerAgent:
     def _session_environment(self, launch: Launch) -> dict[str, str]:
         env = launch.environment()
         session = self._session_now()
-        if session_routing.own_session(session.route) or (
+        if session_routing.full_capability(session.route) or (
                 session.scope is not None and session.scope.mode is LaunchMode.FULL):
             return env
         root = self._session_root()
@@ -2140,7 +2140,7 @@ class ManagerAgent:
             raise ProfileUnavailable(agent_settings.profile_error, agent_settings.profile_source)
         scope = self._session_now().scope
         restricted = (scope.mode is LaunchMode.PLATFORM_TOOLS if scope is not None
-                      else self.agent_id == DEFAULT_MANAGER_ID and not session_routing.own_session(self._session_now().route))
+                      else self.agent_id == DEFAULT_MANAGER_ID and not session_routing.full_capability(self._session_now().route))
         if not restricted:
             await token.step("templates", self._read_templates())
         library = EMPTY_LIBRARY if restricted else await token.step("library", load_installed(
@@ -3003,7 +3003,7 @@ class ManagerAgent:
             contract_name += "+TURN_CONTEXT_CONTRACT"
             contract += "\n" + TURN_CONTEXT_CONTRACT
         if self._config.source_dir is not None and (
-                session_routing.own_session(self._session_now().route)
+                session_routing.full_capability(self._session_now().route)
                 or (scope is not None and scope.mode is LaunchMode.FULL)):
             contract_name += "+SOURCE_LOCATION"
             contract += "\n" + manager_work_dir.source_note(self._config.source_dir)
@@ -3821,7 +3821,7 @@ class ManagerAgent:
         switch, handoff = self._pending_switch, self._pending_handoff
         # A group's or another sender's chat: only its own (``group_session``). An API client's session keeps main's
         # brief, over the client's own chats only (``_recent_conversations``).
-        if not session_routing.own_session(session.route) and session.route.kind is not session_routing.SessionKind.CLIENT:
+        if session.key != MAIN_SESSION and session.route.kind is not session_routing.SessionKind.CLIENT:
             policy = session_visibility.for_session(session.route, manager_id=self.agent_id)
             if session.scope is not None and session.scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
                 policy = session_visibility.inputs_for(session.scope)
@@ -3942,7 +3942,7 @@ class ManagerAgent:
                         self._session_totals = self._claude.totals  # it spent too: a restart resumes from here
                         await self._save_session_state()
                     if text:
-                        await self._send_own_reply(last, text, main=session_routing.own_session(session.route),
+                        await self._send_own_reply(last, text, main=session.key == MAIN_SESSION,
                                                    record_id=recorder.record_id)
                 finally:
                     self._last_activity = self._clock()
@@ -4019,7 +4019,7 @@ class ManagerAgent:
         """The resident process's command (``RuntimeAdapter.resident_command``), resuming the saved session."""
         session = self._session_now()
         runtime = launch.runtime
-        if session_routing.own_session(session.route):
+        if session_routing.full_capability(session.route):
             command = runtime.resident_command(launch.executable(self._config.claude_bin), cwd=self._main_work_dir(),
                                                prompt_file=prompt_file, launch=launch)
         else:
