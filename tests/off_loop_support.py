@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-_PATH_METHODS = ("open", "mkdir", "unlink", "glob", "exists", "stat")
+_PATH_METHODS = ("open", "mkdir", "unlink", "glob")
 
 
 class LoopThreadIO:

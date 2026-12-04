@@ -40,12 +40,12 @@ def test_system_prompt_file_is_written_off_the_loop(tmp_path: Path, monkeypatch:
     async def scenario() -> None:
         io.bind_loop()
         path = await prompt.write_file_off_loop(root)
-        assert path.read_bytes() == prompt.text.encode("utf-8")  # complete when the call returns
+        assert await asyncio.to_thread(path.read_bytes) == prompt.text.encode("utf-8")  # complete when the call returns
         again = await prompt.write_file_off_loop(root)  # reuses the file: a read, no write
         assert again == path
-        path.write_bytes(b"damaged by hand")
+        await asyncio.to_thread(path.write_bytes, b"damaged by hand")
         assert await prompt.write_file_off_loop(root) == path  # replaced
-        assert path.read_bytes() == prompt.text.encode("utf-8")
+        assert await asyncio.to_thread(path.read_bytes) == prompt.text.encode("utf-8")
 
     asyncio.run(scenario())
     assert {"os.replace", "Path.mkdir", "Path.open"} <= io.seen
@@ -93,6 +93,7 @@ def test_a_worker_run_starts_off_the_loop(tmp_path: Path, monkeypatch: pytest.Mo
             await pool._tasks["w1"]
             assert results[0].payload["status"] == "completed"
             seen["prompt_file"] = Path(calls[0]["prompt_file"])
+            io.loop_thread = None  # the checks below read the files themselves
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
     io = seen["io"]
