@@ -87,7 +87,8 @@ class Rule:
     fields: frozenset[str] | None = None  # ALLOW/ALLOW_OWN: the top-level arguments it may carry; None: any
     target: Target | None = None  # ALLOW_OWN: what it acts on
     what: Never | None = None  # NEVER: what it changes
-    never: Mapping[str, Never] = field(default_factory=dict)  # argument path ("a" or "a.b") -> what it changes
+    # argument path ("a" or "a.b") -> what it changes: a call that carries one is refused whole
+    never: Mapping[str, Never] = field(default_factory=lambda: MappingProxyType({}))
 
 
 def _rule(kind: Class, reason: str, **kwargs: Any) -> Rule:
@@ -96,8 +97,9 @@ def _rule(kind: Class, reason: str, **kwargs: Any) -> Rule:
     return Rule(kind, reason, **kwargs)
 
 
-def _own(reason: str, fields: set[str], target: Target = Target.OWN_TASK) -> Rule:
-    return _rule(Class.ALLOW_OWN, reason, fields=frozenset(fields), target=target)
+def _own(reason: str, fields: set[str], target: Target = Target.OWN_TASK,
+         never: Mapping[str, Never] | None = None) -> Rule:
+    return _rule(Class.ALLOW_OWN, reason, fields=frozenset(fields), target=target, never=never or {})
 
 
 def _allow(reason: str, fields: set[str] | None) -> Rule:
@@ -169,7 +171,8 @@ POLICY: Mapping[str, Rule] = MappingProxyType({
     # ALLOW_OWN: a task of its own, created with a requirement and a title in an existing project; no project fields,
     # Agent Profile, directory or task configuration (those wait for the operator)
     "task_create": _own("create its own task", {"requirement", "title", "project"}, Target.NEW_TASK),
-    "tasks.create": _own("create its own task", {"requirement", "project_id"}, Target.NEW_TASK),
+    "tasks.create": _own("create its own task", {"requirement", "project_id"}, Target.NEW_TASK,
+                         _paths("project.", _PROJECT)),
     "task_instruct": _own("its own task's supplement", {"task_id", "text"}),
     **{f"task_control.{action}": _own("control its own task", _TASK)
        for action in ("start", "stop", "restart", "start_over", "cancel")},
@@ -220,11 +223,6 @@ POLICY: Mapping[str, Rule] = MappingProxyType({
     **{name: _later(reason) for name, reason in _LATER_PLAIN.items()},
 })
 
-# What a task creation may not carry for a client, by top-level argument (the rest of the call is ALLOW_OWN's).
-CREATE_NEVER: Mapping[str, Mapping[str, Never]] = MappingProxyType({
-    "tasks.create": MappingProxyType(_paths("project.", _PROJECT)),
-})
-
 # Operations whose declared risk does not say whether they write.
 UNDECLARED_READS = frozenset({"openapi", "whoami", "chat.messages", "chat.conversations", "system.check",
                               "config.export"})
@@ -272,7 +270,7 @@ def _carries(arguments: Mapping[str, Any], path: str) -> bool:
 def never_field(operation_id: str, arguments: Mapping[str, Any]) -> Never | None:
     """What the first ``NEVER`` field a call of ``operation_id`` carries changes; None when it carries none."""
     rule = POLICY.get(operation_id)
-    paths = {**(rule.never if rule is not None else {}), **CREATE_NEVER.get(operation_id, {})}
+    paths = rule.never if rule is not None else {}
     return next((what for path, what in paths.items() if _carries(arguments, path)), None)
 
 

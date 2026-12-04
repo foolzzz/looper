@@ -7505,8 +7505,8 @@ its confirmation (`/api/v1/confirm`, which runs only a call the policy let throu
 today, which the request-and-confirm flow for clients derives from this table (`client_policy.requestable`);
 `NEVER` — the operator's alone, never requestable: configuration export and import, the system check, provider
 endpoints and environment, gateway aliases, model ids and routing, concurrency, discarding a workspace, and the
-Manager's chat-only gate reply and confirmation. An `AWAIT_REQUEST` entry lists the `NEVER` fields a call of it may
-carry (a profile's model, runtime or fallback, an agent-settings layer's profile, environment or concurrency, a
+Manager's chat-only gate reply and confirmation. An entry lists the `NEVER` fields a call of it may carry (a new
+project's wait commands in a task creation, a profile's model, runtime or fallback, an agent-settings layer's profile, environment or concurrency, a
 schedule's command, gate command, environment or environment file, a project's wait commands, a role's extra
 arguments, a schedule cursor's `after`); a call carrying any of them is refused whole, whatever its other fields
 are. A `NEVER` refusal names the class of what caused it ("Not available to API clients (model routing): …"), so the

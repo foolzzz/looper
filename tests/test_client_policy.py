@@ -72,7 +72,7 @@ def test_the_table_is_typed_and_its_file_asks_for_review():
         assert (rule.what is not None) is (rule.kind is Class.NEVER), name
         assert (rule.target is not None) is (rule.kind is Class.ALLOW_OWN), name
         assert rule.fields is None or rule.kind in (Class.ALLOW_OWN, Class.ALLOW), name
-        assert not rule.never or rule.kind is Class.AWAIT_REQUEST, name
+        assert not rule.never or rule.kind in (Class.AWAIT_REQUEST, Class.ALLOW_OWN), name
     assert _of(Class.ALLOW_OWN) == {"task_create", "tasks.create", "task_instruct", "gates.reply", "gates.end",
                                     *(f"task_control.{a}" for a in ("start", "stop", "restart", "start_over",
                                                                     "cancel"))}
