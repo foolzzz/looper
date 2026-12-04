@@ -4348,7 +4348,7 @@ while the host looks fine, and the default signals cannot see it. An optional,
 default-off source covers that blind spot: set the environment variable
 `LOOPER_HOST_ADMISSION_VM_CONTAINER` to the name of a running container on the
 same VM and the gate reads `MemAvailable` and `SwapFree` from inside it
-(`docker exec <name> cat /proc/meminfo`, 5 s timeout, cached for 30 s). Low
+(`docker exec <name> cat /proc/meminfo`, 5 s timeout) in a background refresher: one read in flight, refreshed every 30 s, and the start path only looks at the cached value (missing or older than 60 s counts as unknown, so the first starts after boot see no reading). Low
 available memory (hold below 10%, resume above 15%; background 15%/20%) or
 nearly exhausted swap (hold below 5%, resume above 10%; background 10%/15%)
 holds with reason `vm_memory`. A failed or timed-out read is "unknown" and

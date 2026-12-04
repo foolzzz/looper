@@ -217,7 +217,7 @@ def test_vm_signal_verdict_and_hysteresis():
     assert verdict(vm(None, None), Lane.BACKGROUND, 0, ncpu=NCPU) is ADMIT
 
 
-def test_vm_source_caches_and_failure_is_unknown():
+def test_vm_source_refreshes_in_background_and_failure_is_unknown():
     calls: list[str] = []
     now = [0.0]
     texts = iter([_VM_MEMINFO.format(avail=100, swap_total=100, swap_free=100), OSError("boom")])
@@ -232,13 +232,46 @@ def test_vm_source_caches_and_failure_is_unknown():
     source = ha.VmMemorySource("db-container", reader=reader, clock=lambda: now[0])
 
     async def run():
+        assert await source.read() == (None, None)  # nothing cached yet: unknown, refresh started
+        await source.wait_refresh()
         assert await source.read() == (0.1, 1.0)
         now[0] = 29.0
-        assert await source.read() == (0.1, 1.0)  # cached
+        assert await source.read() == (0.1, 1.0)  # fresh: no new read
         assert calls == ["db-container"]
         now[0] = 31.0
-        assert await source.read() == (None, None)  # failure -> unknown, no raise
+        assert await source.read() == (0.1, 1.0)  # due: old value served, refresh in the background
+        await source.wait_refresh()
         assert len(calls) == 2
+        assert await source.read() == (None, None)  # the failed refresh left an unknown reading
+
+    asyncio.run(run())
+
+
+def test_vm_source_stale_reading_is_unknown_and_one_refresh_in_flight():
+    now = [0.0]
+    release = asyncio.Event
+    calls = []
+
+    async def run():
+        gate = release()
+
+        async def reader(_c: str) -> str:
+            calls.append(1)
+            await gate.wait()
+            return _VM_MEMINFO.format(avail=100, swap_total=100, swap_free=100)
+
+        source = ha.VmMemorySource("c", reader=reader, clock=lambda: now[0])
+        await source.read()
+        await source.read()
+        await source.read()
+        await asyncio.sleep(0)
+        assert len(calls) == 1  # one in flight however many starts ask
+        gate.set()
+        await source.wait_refresh()
+        assert await source.read() == (0.1, 1.0)
+        now[0] = 61.0  # older than twice the cache window and the refresh is not done: unknown
+        gate.clear()
+        assert await source.read() == (None, None)
 
     asyncio.run(run())
 
@@ -264,7 +297,10 @@ def test_observe_counts_a_vm_hold_with_a_fake_reader_and_never_delays(monkeypatc
     monkeypatch.setattr(ha, "read_available_memory_ratio", host_memory)
 
     async def run():
-        gate = HostGate(mode=Mode.OBSERVE, ncpu=NCPU, vm_source=ha.VmMemorySource("c", reader=reader))
+        source = ha.VmMemorySource("c", reader=reader)
+        gate = HostGate(mode=Mode.OBSERVE, ncpu=NCPU, vm_source=source)
+        await source.read()
+        await source.wait_refresh()
         async with gate.slot("o1", Lane.USER_TASK):
             pass
         assert gate.snapshot()["would_hold"] == {"vm_memory": 1}
@@ -273,5 +309,36 @@ def test_observe_counts_a_vm_hold_with_a_fake_reader_and_never_delays(monkeypatc
         async with plain.slot("o2", Lane.USER_TASK):
             pass
         assert plain.snapshot()["would_hold"] == {}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", [Mode.OBSERVE, Mode.ENFORCE])
+def test_a_slow_vm_reader_never_delays_a_start(monkeypatch, mode):
+    async def host_memory():
+        return 0.9
+
+    monkeypatch.setattr(ha, "load_per_cpu", lambda: 0.0)
+    monkeypatch.setattr(ha, "spawns_fenced", lambda: False)
+    monkeypatch.setattr(ha, "read_available_memory_ratio", host_memory)
+
+    async def run():
+        started = asyncio.Event()
+
+        async def slow_reader(_c: str) -> str:
+            started.set()
+            await asyncio.sleep(30)
+            return _VM_MEMINFO.format(avail=100, swap_total=100, swap_free=100)
+
+        source = ha.VmMemorySource("c", reader=slow_reader)
+        gate = HostGate(mode=mode, ncpu=NCPU, vm_source=source, check_interval=0.05)
+        await asyncio.wait_for(_enter(gate), timeout=2)  # cold cache, reader blocked: the start still goes
+        await asyncio.wait_for(started.wait(), timeout=2)  # the reader runs in the background
+        await asyncio.wait_for(_enter(gate), timeout=2)  # still blocked, still no wait
+        source._refresh_task.cancel()
+
+    async def _enter(gate):
+        async with gate.slot("o", Lane.USER_TASK):
+            pass
 
     asyncio.run(run())

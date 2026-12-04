@@ -210,8 +210,11 @@ async def _docker_meminfo(container: str) -> str:
 
 
 class VmMemorySource:
-    """Optional, default-off container-VM memory reader. A failure is "unknown" (both None), never an error, and
-    the last reading is reused for ``cache_seconds`` so a burst of starts costs one ``docker exec``."""
+    """Optional, default-off container-VM memory reader.
+
+    The reading is refreshed by a bounded background task (one in flight, started lazily, re-run once the cached
+    value is ``cache_seconds`` old); ``read`` only looks at the cache and never waits for the reader. A missing,
+    failed or stale (older than twice ``cache_seconds``) reading is "unknown" (both None), never an error."""
 
     def __init__(self, container: str, *, reader: Callable[[str], Awaitable[str]] = _docker_meminfo,
                  clock: Callable[[], float] = time.monotonic, cache_seconds: float = VM_CACHE_SECONDS) -> None:
@@ -220,18 +223,34 @@ class VmMemorySource:
         self._clock = clock
         self._cache_seconds = cache_seconds
         self._cached: tuple[float, tuple[float | None, float | None]] | None = None
+        self._refresh_task: asyncio.Task[None] | None = None
+
+    def cached(self) -> tuple[float | None, float | None]:
+        """The cached reading, or (None, None) when there is none or it is stale; never waits."""
+        if self._cached is None or self._clock() - self._cached[0] >= 2 * self._cache_seconds:
+            return (None, None)
+        return self._cached[1]
 
     async def read(self) -> tuple[float | None, float | None]:
-        now = self._clock()
-        if self._cached is not None and now - self._cached[0] < self._cache_seconds:
-            return self._cached[1]
+        """Return the cache at once; start a background refresh when the cache is missing or due."""
+        if (self._cached is None or self._clock() - self._cached[0] >= self._cache_seconds) and (
+                self._refresh_task is None or self._refresh_task.done()):
+            self._refresh_task = asyncio.ensure_future(self._refresh())
+        return self.cached()
+
+    async def wait_refresh(self) -> None:
+        """Wait for the refresh in flight, if any (tests and shutdown only; the start path never calls this)."""
+        task = self._refresh_task
+        if task is not None:
+            await asyncio.shield(task)
+
+    async def _refresh(self) -> None:
         try:
             ratios = vm_ratios_from_meminfo(await self._reader(self.container))
-        except Exception:  # unknown, including a timeout; never fails or delays a start by itself
+        except Exception:  # unknown, including a timeout
             logger.warning("could not read the container VM memory signal", exc_info=True)
             ratios = (None, None)
-        self._cached = (now, ratios)
-        return ratios
+        self._cached = (self._clock(), ratios)
 
 
 def vm_source_from_env() -> VmMemorySource | None:
