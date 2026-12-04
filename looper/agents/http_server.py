@@ -921,18 +921,13 @@ class AgentHTTPServer:
             "manager_chat_bindings.put", "chat_scope_overrides.put", "chat_scope_overrides.delete",
             "managers.update", "memory.settings_put", "memory_lessons.settings_put",
             "tasks.hold_release", "engine_settings.update", "dsh_plugins.register", "dsh_plugins.unregister",
-            "dsh_plugins.switch_update")
+            "dsh_plugins.switch_update", "client_requests.confirm")
         return await self._client_ops.call(principal, session, name, data,
                                           require_confirmation=requires_consent, **kwargs)
 
-    async def _v1_domain(self, operation: api_v1.Operation, headers: Mapping[str, str], body: bytes,
-                         principal: api_v1.Principal, *, writer: asyncio.StreamWriter | None = None
-                         ) -> tuple[str, dict[str, Any]] | None:
-        domain = api_v1.domain_for(operation)
-        if operation.operator_only and principal.kind != "operator":
-            log_refusal(logger, operation, principal, "forbidden")
-            return api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
-
+    def _domain_invoke(self, operation: api_v1.Operation, headers: Mapping[str, str],
+                       principal: api_v1.Principal) -> Callable[..., Awaitable[Any]]:
+        """Calls a domain callback as ``principal`` and maps what it raises to the operation's errors."""
         async def invoke(callback: Any, arguments: dict[str, Any], *extra: Any) -> Any:
             try:
                 return await callback(self, operation, arguments, principal, headers, *extra)
@@ -952,6 +947,52 @@ class AgentHTTPServer:
             except Exception:
                 logger.warning("domain operation %s failed", operation.operation_id)
                 raise OpError(ErrorCode.UNAVAILABLE, "the operation failed; try again later") from None
+        return invoke
+
+    def _domain_tool(self, operation: api_v1.Operation, headers: Mapping[str, str],
+                     principal: api_v1.Principal) -> Tool:
+        """The domain operation as a ``Tool``: what a client's call runs, and what a stored client request is
+        rebuilt into when the operator confirms it."""
+        domain = api_v1.domain_for(operation)
+        invoke = self._domain_invoke(operation, headers, principal)
+        # The operations whose confirmed run is bound to what their impact read (``call.confirmation``).
+        bound = operation.operation_id in ("manager_chat_bindings.put", "managers.update", "installs.create",
+                                           "installs.update", "dsh_plugins.register")
+
+        async def run(call: Call) -> dict[str, Any]:
+            if bound:
+                return await invoke(domain.run, call.arguments, call.confirmation)
+            return await invoke(domain.run, call.arguments)
+
+        async def impact(call: Call) -> str | None:
+            result = (await invoke(domain.impact, call.arguments, call.confirmation) if bound else
+                      await invoke(domain.impact, call.arguments))
+            if (operation.risk == "high" and not isinstance(result, str)
+                    and not (principal.kind == "operator" and operation.operation_id == "managers.update")):
+                raise OpError(ErrorCode.UNAVAILABLE, "the operation has no confirmation impact")
+            return result
+
+        return Tool(name=operation.operation_id, description=operation.description, schema=operation.request or {},
+                    risk=Risk(operation.risk), run=run,
+                    escalate=impact if callable(getattr(domain, "impact", None)) else None)
+
+    async def _resolve_request_tool(self, operation_id: str, principal: api_v1.Principal) -> Tool | None:
+        """The tool a stored client request names, rebuilt to run as its client (``ClientOps.apply_request``)."""
+        if self._client_ops is not None and (tool := self._client_ops.tools.get(operation_id)) is not None:
+            return tool
+        operation = next((op for op in api_v1.operations() if op.operation_id == operation_id
+                          and api_v1.domain_for(op) is not None), None)
+        return None if operation is None else self._domain_tool(operation, {}, principal)
+
+    async def _v1_domain(self, operation: api_v1.Operation, headers: Mapping[str, str], body: bytes,
+                         principal: api_v1.Principal, *, writer: asyncio.StreamWriter | None = None
+                         ) -> tuple[str, dict[str, Any]] | None:
+        domain = api_v1.domain_for(operation)
+        if operation.operator_only and principal.kind != "operator":
+            log_refusal(logger, operation, principal, "forbidden")
+            return api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
+
+        invoke = self._domain_invoke(operation, headers, principal)
 
         try:
             data = self._v1_body(body)
@@ -968,32 +1009,14 @@ class AgentHTTPServer:
             if self._client_ops is None:
                 raise OpError(ErrorCode.UNAVAILABLE, "the API is not ready")
 
-            # The operations whose confirmed run is bound to what their impact read (``call.confirmation``).
-            bound = operation.operation_id in ("manager_chat_bindings.put", "managers.update", "installs.create",
-                                               "installs.update", "dsh_plugins.register")
-
-            async def run(call: Call) -> dict[str, Any]:
-                if bound:
-                    return await invoke(domain.run, call.arguments, call.confirmation)
-                return await invoke(domain.run, call.arguments)
-
-            async def impact(call: Call) -> str | None:
-                result = (await invoke(domain.impact, call.arguments, call.confirmation) if bound else
-                          await invoke(domain.impact, call.arguments))
-                if (operation.risk == "high" and not isinstance(result, str)
-                        and not (principal.kind == "operator" and operation.operation_id == "managers.update")):
-                    raise OpError(ErrorCode.UNAVAILABLE, "the operation has no confirmation impact")
-                return result
-
-            tool = Tool(name=operation.operation_id, description=operation.description, schema=operation.request or {},
-                        risk=Risk(operation.risk), run=run,
-                        escalate=impact if callable(getattr(domain, "impact", None)) else None)
+            tool = self._domain_tool(operation, headers, principal)
             async def level(arguments: Mapping[str, Any]) -> Any:
                 # where the operation's call reaches, for the outbound review (``Operation.level``)
                 return await operation.level_of(arguments) if operation.level_of is not None else operation.level
 
             answer = await self._call_v1(principal, headers.get("x-looper-session") or DEFAULT_SESSION,
                                          tool.name, data, tool=tool, level_of=level,
+                                         client_confirm=operation.client_confirm,
                                          validator=getattr(domain, "validate_arguments", api_v1.validate_arguments))
             if answer.get("status") == "error":
                 log_refusal(logger, operation, principal, answer["error"]["code"])
