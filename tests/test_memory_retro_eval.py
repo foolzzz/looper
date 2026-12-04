@@ -28,7 +28,7 @@ def test_fake_retrospective_cases_cover_evidence_targets_and_negative_outcomes(t
         return [await evaluate_case(key, rep, tmp_path / f"{key}-{rep}", mode="fake")
                 for rep in (1, 2) for key in CASES]
     results = asyncio.run(run())
-    assert len(results) == 16
+    assert len(results) == 20
     assert all(result["passed"] for result in results), results
     assert all(result["cost_usd"] == 0 and result["mode"] == "fake" for result in results)
 
@@ -53,11 +53,45 @@ def test_real_retro_eval_reserves_the_whole_case_before_starting(monkeypatch, tm
     prepare.assert_awaited_once_with(args, role="memory_retro")
 
 
-def test_correction_rule_asks_for_one_superseding_lesson_and_the_eval_keeps_the_raw_lessons(tmp_path):
+def _rule():
     from looper.agents.memory_retro_role import CONTRACT
 
-    rule = " ".join(CONTRACT.split("- A lesson in <lessons> this task corrected", 1)[1].split("\n- ", 1)[0].split())
+    return " ".join(CONTRACT.split("- A lesson in <lessons> this task corrected", 1)[1].split("\n- ", 1)[0].split())
+
+
+def test_correction_rule_asks_for_one_superseding_lesson_only_for_the_same_lesson(tmp_path):
+    rule = _rule()
     assert "ONE lesson with supersedes" in rule and "word for word" in rule
-    assert "separate lesson" in rule
+    # Each sentence is pinned by its own phrase: deleting any one of them must turn this red.
+    for phrase in ("the very command, path, endpoint or component it names", "its own new lesson",
+                   "never supersede a lesson this journal does not touch",
+                   "every number, date, name, path and command of the old one that still holds stays in",
+                   "keep every such number, date, name, path and command and shorten the other wording"):
+        assert phrase in rule, phrase
     row = asyncio.run(evaluate_case("memory_retro_supersedes", 1, tmp_path, mode="fake"))
     assert [item["supersedes"] for item in row["raw_lessons"]] == ["L1"]
+
+
+def test_unrelated_lesson_case_fails_when_the_old_lesson_is_superseded_or_reused(tmp_path, monkeypatch):
+    from evals.processor import memory_retro as cases
+
+    ok = asyncio.run(evaluate_case("memory_retro_unrelated_lesson", 1, tmp_path / "ok", mode="fake"))
+    assert ok["passed"] and ok["raw_lessons"][0].get("supersedes") is None and ok["raw_lessons"][0].get("same_as") is None
+    real = cases._reply
+    for field in ("supersedes", "same_as"):
+        def wrong(scenario, field=field):
+            reply = real(scenario)
+            reply["lessons"][0][field] = "L1"
+            return reply
+        monkeypatch.setattr(cases, "_reply", wrong)
+        row = asyncio.run(evaluate_case("memory_retro_unrelated_lesson", 1, tmp_path / field, mode="fake"))
+        assert not row["passed"] and row["checks"]["unrelated_left_alone"] is False
+
+
+def test_extension_case_fails_when_the_new_fact_supersedes_the_old_lesson(tmp_path, monkeypatch):
+    from evals.processor import memory_retro as cases
+
+    real = cases._reply
+    monkeypatch.setattr(cases, "_reply", lambda scenario: (lambda r: (r["lessons"][0].update(supersedes="L1"), r)[1])(real(scenario)))
+    row = asyncio.run(evaluate_case("memory_retro_extension", 1, tmp_path, mode="fake"))
+    assert not row["passed"] and row["checks"]["no_supersedes"] is False
