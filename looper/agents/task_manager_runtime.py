@@ -83,6 +83,12 @@ def check_edit(profile_name: str, runtime_type: str, *, operator: bool) -> None:
                   details={"reason": reason})
 
 
+def unsupported_text(profile_name: str) -> str:
+    """The refusal of a runtime Looper cannot start the task Manager on (the CLI path of DSH among them)."""
+    return (f"Profile {profile_name}: the task Manager runs on Claude Code, or on the DSH runner "
+            '(set [runtimes] dsh = "runner"); this runtime cannot host it.')
+
+
 def sandbox_required_text(profile_name: str) -> str:
     return (f"Profile {profile_name}: its runtime has no shell sandbox and {SETTING} is required; "
             f"an operator can set {SETTING} to not_required.")

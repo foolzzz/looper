@@ -347,9 +347,12 @@ class TaskManagerAgent:
     def _process_environment(self, launch: Launch, work_dir: str) -> dict[str, str]:
         direct = self.mode == "direct"
         if self.hosted:
-            # No CLI sandbox inputs (dropped variables, ``looper-edit``, private temporary directory): the runner
-            # applies this environment to its tools, and carries the provider key apart from it.
-            return task_manager_safety.environment(launch, self.task_id)
+            # No CLI sandbox inputs (``looper-edit``, private temporary directory): the runner applies this
+            # environment to its tools, and carries the provider key apart from it. A direct session's unrestricted
+            # shell gets the same dropped variables as a CLI one (the SSH agent socket, credentials, and the
+            # variables the Agent Profile adds that the runtime does not need).
+            return task_manager_safety.environment(
+                launch, self.task_id, drop=task_manager_sandbox.dropped_env(launch) if direct else ())
         env = task_manager_safety.environment(
             launch, self.task_id, drop=task_manager_sandbox.dropped_env(launch) if direct else (),
             edit_dir=self._edit_dir(launch, work_dir) if direct else None)
@@ -410,7 +413,7 @@ class TaskManagerAgent:
         found = task_manager_runtime.problem(settings.profile.runtime.type)
         if found is task_manager_runtime.Problem.UNSUPPORTED:
             raise Refused(RefuseReason.RUNTIME_UNSUPPORTED,
-                          f"Profile {settings.profile.name}: the task Manager runs only on Claude Code for now.")
+                          task_manager_runtime.unsupported_text(settings.profile.name))
         if found is task_manager_runtime.Problem.SANDBOX_REQUIRED:
             # A process already running without a sandbox must not take another turn.
             await self.resident.stop(kill=True)

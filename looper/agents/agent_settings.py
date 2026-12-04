@@ -1485,7 +1485,8 @@ async def _check_profile(values: Mapping[str, Any], roles: Iterable[AgentType]) 
                 found = task_manager_runtime.problem(chosen.runtime.type)
                 if found is task_manager_runtime.Problem.UNSUPPORTED:
                     raise SettingsError(
-                        f"Agent Profile {chosen.name!r} cannot run the task Manager: it runs only on Claude Code",
+                        f"Agent Profile {chosen.name!r} cannot run the task Manager: its runtime cannot host it "
+                        '(Claude Code, or the DSH runner with [runtimes] dsh = "runner")',
                         details={"reason": "not_claude_code"})
                 if found is task_manager_runtime.Problem.SANDBOX_REQUIRED:
                     raise SettingsError(

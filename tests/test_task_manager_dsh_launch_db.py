@@ -154,6 +154,25 @@ def test_a_direct_session_gets_the_run_tools_the_task_roots_and_its_own_token_to
     run_db(check, monkeypatch, timeout=30)
 
 
+def test_a_direct_session_drops_the_variables_a_cli_direct_session_drops(monkeypatch, tmp_path, dshtm):
+    # The runner's unrestricted shell must not inherit the SSH agent socket or a proxy Looper does not control.
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.sock")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:1")
+
+    async def check(db):
+        task_id, _, _ = await dshtm.create(db)
+        pool = _pool(dshtm, tmp_path)
+        try:
+            await submit_and_wait(pool, task_id)
+            (resident,) = FakeBase.instances
+            env = resident.params["env"]
+            assert env and "SSH_AUTH_SOCK" not in env and "HTTPS_PROXY" not in env, sorted(env)
+            assert env.get("LOOPER_TASK_MANAGER") == task_id
+        finally:
+            await pool.shutdown()
+    run_db(check, monkeypatch, timeout=30)
+
+
 def test_a_background_session_is_read_only_with_the_status_tool_only(monkeypatch, tmp_path, dshtm):
     async def check(db):
         task_id, _, _ = await dshtm.create(db, status="running")
@@ -264,6 +283,9 @@ def test_the_cli_path_refuses_the_task_manager_with_a_typed_reason(monkeypatch, 
             result = await pool.submit(task_id, "reply", message_id="m1", sink=sink)
             assert result.state == "refused" and result.reason.value == "runtime_unsupported"
             assert FakeBase.instances == []
+            with pytest.raises(tm.Refused) as refused:
+                await pool.agent(task_id).prepare()
+            assert '[runtimes] dsh = "runner"' in str(refused.value) and "only on Claude Code" not in str(refused.value)
         finally:
             await pool.shutdown()
     run_db(check, monkeypatch, timeout=30)

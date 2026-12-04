@@ -68,7 +68,7 @@ def _check_runtime(profile: Any) -> None:
     found = task_manager_runtime.problem(profile.runtime.type)
     if found is task_manager_runtime.Problem.UNSUPPORTED:
         raise OpError(ErrorCode.TASK_MANAGER_RUNTIME_UNSUPPORTED,
-                      f"Profile {profile.name}: the task Manager runs only on Claude Code for now.",
+                      task_manager_runtime.unsupported_text(profile.name),
                       details={"requested_runtime": profile.runtime.type, "supported": "claude_code"})
     if found is task_manager_runtime.Problem.SANDBOX_REQUIRED:
         raise OpError(ErrorCode.TASK_MANAGER_RUNTIME_UNSUPPORTED,

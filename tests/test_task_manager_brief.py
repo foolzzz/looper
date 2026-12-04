@@ -118,9 +118,9 @@ def test_dsh_direct_instructions_exact():
         DSH_HEAD
         + "You work directly in the task's directory: it is the user's real checkout, so your changes land in their files.\n"
         "Your built-in tools are read, glob, grep, write, edit and bash, besides Looper's task tools.\n"
-        "The file tools (read, glob, grep, write, edit) reach only the task directory and the directories linked to the project; a path outside them is refused. "
+        "The file tools (read, glob, grep, write, edit) reach only the task directory; a path outside it is refused. "
         "Your shell is not sandboxed: bash runs as the user, with their files, network and local ports, so the file tools' boundary is yours to keep there. "
-        "Use bash for what the task needs, such as running tests and builds or inspecting git state, and do not read or change anything outside the task directory and its linked directories with it.\n"
+        "Use bash for what the task needs, such as running tests and builds or inspecting git state, and do not read or change anything outside the task directory with it.\n"
         "Read and change the task through your task tools, and leave pushing and opening pull requests to the user.\n"
         "When a tool refuses a path, do not retry it or look for a way around it, bash included; say what you could not do.\n"
         "Looper reports changes to branches and tags to the user, and switching the checked-out branch stops your next turn until the user sorts it out, so do not switch branches unless the user asks.\n"
