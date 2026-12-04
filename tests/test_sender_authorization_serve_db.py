@@ -16,6 +16,7 @@ from evals.prompt_regression import runner
 from fake_claude import fake_claude
 from looper.agents.serve import seed_channel_configs
 from manager_mcp_stand_in import _BODY
+from tests.conftest import time_scale
 from tests.db_support import DSN, fresh_database_without_recording
 from tests.lark_cli_stand_in import BOT_MENTION, OPEN_ID, OTHER
 
@@ -91,13 +92,31 @@ sys.exit(main(['serve', '--host', '127.0.0.1', '--port', sys.argv[1], '--runtime
         with runner.running_server(database_url=url, runtime_root=runtime, bin_dir=bin_dir, home=home, port=port,
                                    log_path=tmp_path / "serve.log", notes_root=home / "notes") as api:
             assert urlsplit(api.base_url).port == port != 8767
-            deadline = time.monotonic() + 90
-            while True:
-                rows = sql("SELECT tool, status, error_code, result FROM manager_actions "
+            def delivered():
+                return sum(len(log.read_text().splitlines())
+                           for log in (runtime / ".local" / "manager-sessions").glob("*/work/turns.jsonl"))
+
+            def actions():
+                return sql("SELECT tool, status, error_code, result FROM manager_actions "
                            "WHERE tool IN ('looper_projects', 'looper_confirm') ORDER BY id")
-                if len(rows) >= len(SCRIPT) or (routed and time.monotonic() > deadline - 70) or time.monotonic() > deadline:
+
+            # Wait for the condition itself, not for a fixed time: the main session ends when every scripted call
+            # has an audit row; the routed session ends when every message reached the scripted model and the audit
+            # rows stopped changing (no tool is listed there, so none is expected).
+            deadline = time.monotonic() + 90 * time_scale()
+            rows = actions()
+            while time.monotonic() < deadline:
+                if routed:
+                    if delivered() >= len(SCRIPT):
+                        time.sleep(1)
+                        rows = actions()
+                        time.sleep(1)
+                        if len(actions()) == len(rows):
+                            break
+                elif len(rows) >= len(SCRIPT):
                     break
                 time.sleep(.2)
+                rows = actions()
             kept = bool(sql("SELECT 1 FROM projects WHERE name='sample'"))
             summary = [(row["tool"], row["status"], row["error_code"]) for row in rows]
             print("RESULT", "routed" if routed else "main", summary, "project_kept", kept)
