@@ -46,7 +46,7 @@ SUMMARY_JOB = "Agent system tests"  # the required check; it runs on the pool wh
 # A pool shard that hit its timeout means the pool is over-committed or stuck. GitHub reports a job that exceeded
 # `timeout-minutes` as "cancelled", so a cancelled job counts only when it ran for nearly the whole timeout; a shard
 # cancelled early by a newer push is not a signal.
-SHARD_TIMEOUT_MIN = 30  # timeout-minutes of the agent-system job
+SHARD_TIMEOUT_MIN = 35  # timeout-minutes of the agent-system job
 POOL_FALLBACK_WORKERS = 4  # the worker count on the pool when the cgroup limit cannot be read (hosted runners: 4)
 # The watchdog (a hosted job of a pool run) fails the run when a pool job does not make progress: queued longer than
 # WATCH_QUEUE_MIN, or created more than SHARD_TIMEOUT_MIN + WATCH_MARGIN_MIN ago and still not finished.

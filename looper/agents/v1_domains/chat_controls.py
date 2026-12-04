@@ -3,11 +3,19 @@
 from .. import api_v1, chat_settings, mid_turn_input, profile_registry, task_conversations_settings
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
+from ..model_uses import Incompatibility
 from ..ops import ErrorCode, OpError
 
 
 def _nullable(schema):
     return {**schema, "type": ["object", "null"]}
+
+
+_SETTING_WARNING = _object({
+    "reason": {"type": "string", "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value]},
+    "message": _STR, "fixes": _array(_STR),
+}, closed=True)
+_SETTING_WARNINGS = _array(_SETTING_WARNING)
 
 
 EFFECT = {"type": "string", "enum": ["current", "resumes", "new_session", "starts"]}
@@ -38,7 +46,8 @@ CHAT_SETTINGS = _object({"stop_enabled": _BOOL, "completion_turns": COMPLETION_T
                          "ledger_enabled": _BOOL})
 SESSION_ROUTING = _object({"session_routing_enabled": _BOOL, "max_resident": _MAX_RESIDENT,
                           "group_turns_isolated": _BOOL, "group_isolation_reason": _NULL_STR})
-SESSION_ROUTING_UPDATED = _object({**SESSION_ROUTING["properties"], "missing_operator_ids": _array(_MISSING_BOT)},
+SESSION_ROUTING_UPDATED = _object({**SESSION_ROUTING["properties"], "missing_operator_ids": _array(_MISSING_BOT),
+                                   "warnings": _SETTING_WARNINGS},
                                   required=SESSION_ROUTING["required"])
 CHAT_SETTINGS_UPDATED = _object({**CHAT_SETTINGS["properties"], "missing_operator_ids": _array(_MISSING_BOT)},
                                 required=CHAT_SETTINGS["required"])

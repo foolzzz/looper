@@ -62,7 +62,7 @@ not an access boundary (see "Who can run code on the pool").
   others). The shards now run with `--ignore=tests/test_ci_shards.py` and a hosted job, `Shard partition tests`, runs
   that file in parallel with them; it is part of the required check "Agent system tests".
 - The pool counts as unhealthy, and the whole run goes hosted, when a `phy-looper` job created in the last 30 minutes
-  waited more than 5 minutes to start or hit its 30-minute timeout, or when the count query fails. GitHub reports a
+  waited more than 5 minutes to start or hit its 35-minute timeout, or when the count query fails. GitHub reports a
   timed-out job as `cancelled`, so a cancelled pool job counts only when it ran for nearly the whole timeout; a shard
   cancelled early by a newer push is not a signal.
 
@@ -81,7 +81,7 @@ and variables, Actions, Variables). They take effect for the next run's route jo
 
 ### Queued pool jobs, a lost pool and re-runs
 
-`timeout-minutes: 30` on the shard job covers a running job only; it does not count the time a job waits for a
+`timeout-minutes: 35` on the shard job covers a running job only; it does not count the time a job waits for a
 runner, and GitHub's own limit for a queued job is far longer. The route job's health check (5 minutes, `T`) keeps
 new runs away from a pool whose jobs are waiting, but a job that is already queued on the pool stays there.
 
@@ -93,7 +93,7 @@ is done, because the shard jobs are created then. It looks at the pool shard job
 check and the message "re-run with runner=hosted" when a shard has waited more than 15 minutes for a runner, or has
 run for more than 35 minutes (the shard timeout plus a 5 minute margin). It ends successfully as soon as every pool
 shard has finished, so slow hosted jobs neither hold it nor turn a healthy run red; it also ends if no pool shard job
-appears within 5 minutes. Its own limit is 50 minutes (15 + 30 + 5). Because the summary job leaves the pool after a
+appears within 5 minutes. Its own limit is 60 minutes (15 + 35 + 5). Because the summary job leaves the pool after a
 failure, a lost pool no longer leaves the required check pending behind the pool's queue; the run is then re-run as
 described below. One window remains: if the shards succeed and the pool is lost in the seconds before the summary
 job is assigned a pod, the summary waits in the pool's queue, and an ordinary cancel does not stop it; end that run
@@ -205,7 +205,7 @@ not stop a fork pull request that brings its own workflow. Approvers should look
   and the tests that wait for those processes time out. The workflow therefore sets
   `AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache` for the shard job (the value hosted images already use), creates and
   chowns that directory on the pool, and runs `env -u LD_LIBRARY_PATH python -c ...` right after setup-python so a
-  regression fails in seconds instead of as a 30-minute timeout.
+  regression fails in seconds instead of as a shard timeout.
 - **pytest worker count.** Pods report the whole node's CPU count; the real limit is the cgroup `cpu.max`.
   `phy_route.py workers` derives `-n` from it. Hosted runners keep `-n auto`.
 - **PostgreSQL storage and durability.** Each test builds its own schema, and with the data on the shared disk the

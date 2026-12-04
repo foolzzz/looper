@@ -88,3 +88,53 @@ def test_a_client_cannot_set_the_session_routing_settings(body: dict[str, Any], 
                                         "chat.stop_enabled"]) == 0
 
     run_db(test, monkeypatch, timeout=30)
+
+
+async def _codex_manager_profile(pool) -> str:
+    """A registered codex Agent Profile (FULL-only runtime) selected for the default Manager's role layer."""
+    from looper.agents import agent_settings
+    from looper.agents.runtimes import adapter
+
+    capabilities = [item.value for item in adapter("codex").capabilities]
+    await pool.execute(
+        "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) VALUES "
+        "('rt-synthetic-codex', 'synthetic codex', 'codex', 'native', $1)", capabilities)
+    await pool.execute(
+        "INSERT INTO llm_models (id, provider_id, name, protocol) VALUES "
+        "('model-synthetic-codex', 'prov-codex-login', 'synthetic-model', 'openai-responses')")
+    await pool.execute(
+        "INSERT INTO agent_profiles (id, name, runtime_id, model_id) VALUES "
+        "('profile-synthetic-codex', 'synthetic codex profile', 'rt-synthetic-codex', 'model-synthetic-codex')")
+    # Routing is still off here, so the setup save itself must not warn.
+    view = await agent_settings.update_role("manager", {"profile_id": "profile-synthetic-codex"})
+    assert "warnings" not in view
+    return "profile-synthetic-codex"
+
+
+def test_turning_routing_on_warns_when_the_manager_runtime_lacks_platform_tools(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        await _codex_manager_profile(pool)
+        result = await _call("session_routing.update", {"session_routing_enabled": True})
+        assert result["session_routing_enabled"] is True  # the explicit value was stored, not refused
+        assert result["warnings"] == [{
+            "reason": "restricted_sessions_unsupported",
+            "message": result["warnings"][0]["message"], "fixes": result["warnings"][0]["fixes"]}]
+        assert result["warnings"][0]["fixes"] and all(result["warnings"][0]["fixes"])
+        assert await pool.fetchval("SELECT value FROM system_settings WHERE key = $1",
+                                   session_routing.ROUTING_KEY) == "true"
+        # Turning it off succeeds without a warning even while a held flag could keep groups isolated.
+        off = await _call("session_routing.update", {"session_routing_enabled": False})
+        assert "warnings" not in off and off["session_routing_enabled"] is False
+
+    run_db(test, monkeypatch, timeout=30)
+
+
+def test_turning_routing_on_warns_not_when_the_runtime_declares_the_mode(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        # A fresh installation's Manager runs the built-in claude-code profile, whose adapter declares the mode.
+        result = await _call("session_routing.update", {"session_routing_enabled": True})
+        assert result["session_routing_enabled"] is True and "warnings" not in result
+
+    run_db(test, monkeypatch, timeout=30)

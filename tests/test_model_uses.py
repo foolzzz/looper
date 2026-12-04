@@ -440,6 +440,17 @@ def test_the_cli_prints_the_uses(capsys: pytest.CaptureFixture[str]) -> None:
     assert "runnable" not in out
 
 
+def test_the_cli_prints_a_restricted_session_warning_table(capsys: pytest.CaptureFixture[str]) -> None:
+    from looper.agents import model_uses
+
+    warning = {
+        "reason": Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value,
+        "message": model_uses._WARNING_MESSAGE, "fixes": [*model_uses._WARNING_FIXES]}
+    render({"status": "ok", "result": {"session_routing_enabled": True, "warnings": [warning]}})
+    out = capsys.readouterr().out
+    assert "warnings" in out and Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value in out
+
+
 def test_price_and_key_checks_call_the_launch_functions(monkeypatch: pytest.MonkeyPatch) -> None:
     """Copying a check and changing one condition leaves the patched function's answer unused."""
     from looper.agents import agent_settings
@@ -570,3 +581,95 @@ def test_profile_view_includes_dsh_engine_options_and_off_effort_only_when_prese
     assert "secret-value" not in str(bad_view)
     assert api_v1.validate_arguments(operation.result, {"uses": [bad_view]}) == {"uses": [bad_view]}
 
+
+def test_platform_tools_is_a_typed_requirement_and_reason_but_never_a_static_requirement() -> None:
+    # The enum values exist and are typed; the conditional requirement is never part of a use's static requires.
+    assert Requirement.PLATFORM_TOOLS.value == "PLATFORM_TOOLS"
+    assert Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value == "restricted_sessions_unsupported"
+    assert all(Requirement.PLATFORM_TOOLS not in use.requires for use in REGISTRY)
+
+
+def test_the_manager_use_marks_restricted_sessions_only_while_they_can_occur(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents import session_routing
+
+    monkeypatch.setattr(session_routing, "_routing_enabled", False)
+    monkeypatch.setattr(session_routing, "_profile_isolation", False)
+    monkeypatch.setattr(session_routing, "_main_holds_profile", False)
+    codex = _legacy("codex")  # FULL only: no platform-tools launch mode
+    settings = _installed(codex, AgentType.MANAGER)
+
+    # Default off: the row stays byte-identical to today even though the runtime lacks the mode.
+    off = assemble_use(_BY_ID["manager"], settings, (), ())
+    assert Requirement.PLATFORM_TOOLS.value not in off["requires"]
+    assert off["problem"] is None
+
+    for flag in ("_routing_enabled", "_profile_isolation", "_main_holds_profile"):
+        monkeypatch.setattr(session_routing, "_routing_enabled", False)
+        monkeypatch.setattr(session_routing, "_profile_isolation", False)
+        monkeypatch.setattr(session_routing, "_main_holds_profile", False)
+        monkeypatch.setattr(session_routing, flag, True)
+        view = assemble_use(_BY_ID["manager"], settings, (), ())
+        assert Requirement.PLATFORM_TOOLS.value in view["requires"]
+        assert Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value in view["problem"]
+        # The typed mark stays out of the refusal path and the catalog: saving is warned, not refused.
+        assert incompatibilities(_BY_ID["manager"], codex) == ()
+        assert all(Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED not in row["reasons"]
+                   for row in view["compatible_profiles"])
+
+    # A runtime that declares the mode needs no mark while the same sessions can occur.
+    monkeypatch.setattr(session_routing, "_routing_enabled", True)
+    supported = assemble_use(_BY_ID["manager"], _installed(_legacy("claude-code"), AgentType.MANAGER), (), ())
+    assert Requirement.PLATFORM_TOOLS.value not in supported["requires"]
+    assert supported["problem"] is None
+    # Only the Manager entry is conditional: a Worker row with the same codex profile never carries the mark.
+    worker = assemble_use(_BY_ID["worker"], _installed(codex, AgentType.WORKER), (), ())
+    assert Requirement.PLATFORM_TOOLS.value not in worker["requires"] and worker["problem"] is None
+
+
+def test_the_marked_manager_row_validates_against_the_operation_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents import session_routing
+
+    monkeypatch.setattr(session_routing, "_routing_enabled", True)
+    operation = model_uses_api.OPERATIONS[0]
+    view = assemble_use(_BY_ID["manager"], _installed(_legacy("codex"), AgentType.MANAGER), (), ())
+    assert api_v1.validate_arguments(operation.result, {"uses": [view]}) == {"uses": [view]}
+
+
+def test_the_restricted_session_warning_is_typed_and_never_on_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents import model_uses, session_routing
+
+    monkeypatch.setattr(session_routing, "_routing_enabled", False)
+    monkeypatch.setattr(session_routing, "_profile_isolation", False)
+    monkeypatch.setattr(session_routing, "_main_holds_profile", False)
+    codex = _legacy("codex")
+    assert model_uses.restricted_session_warning(codex) is None  # nothing restricted can occur
+
+    monkeypatch.setattr(session_routing, "_routing_enabled", True)
+    assert model_uses.restricted_session_warning(_legacy("claude-code")) is None  # mode declared: no warning
+    warning = model_uses.restricted_session_warning(codex)
+    assert warning == {
+        "reason": Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value,
+        "message": model_uses._WARNING_MESSAGE,
+        "fixes": [*model_uses._WARNING_FIXES],
+    }
+    assert warning["fixes"] and all(warning["fixes"])  # every fix names an actionable remedy
+
+
+def test_manager_restricted_session_warning_loads_the_default_managers_profile(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from looper.agents import agent_settings, model_uses, session_routing
+
+    monkeypatch.setattr(session_routing, "_routing_enabled", True)
+    codex_settings = _installed(_legacy("codex"), AgentType.MANAGER)[AgentType.MANAGER]
+    monkeypatch.setattr(agent_settings, "load_agent_settings", AsyncMock(return_value=codex_settings))
+
+    async def check():
+        warning = await model_uses.manager_restricted_session_warning()
+        assert warning is not None
+        assert warning["reason"] == Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value
+
+    asyncio.run(check())

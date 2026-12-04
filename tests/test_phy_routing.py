@@ -349,7 +349,7 @@ def test_route_decisions_are_serialized_and_the_limits_come_from_repository_vari
     assert "${{" not in script and "vars." not in script  # values reach the script only through env
     shard = _workflow()["jobs"]["agent-system"]
     assert shard["name"].startswith(route.SHARD_JOB_PREFIX)
-    assert shard["timeout-minutes"] == 30  # bounds a running pool shard; queue time is not covered
+    assert shard["timeout-minutes"] == route.SHARD_TIMEOUT_MIN  # bounds a running pool shard; queue time is not covered
 
 
 def test_workflow_never_uses_pull_request_target_and_defaults_to_read_only() -> None:

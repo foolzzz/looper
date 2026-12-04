@@ -168,6 +168,80 @@ async def witness(conn):
     return result
 
 
+def _groups(text):
+    """``text`` as nested lists: a parenthesis opens a list, quoted literals and identifiers stay whole."""
+    stack, chunk, i = [[]], "", 0
+    while i < len(text):
+        char = text[i]
+        if char in "'\"":
+            end = i + 1
+            while end < len(text) and (text[end] != char or text[end + 1:end + 2] == char):
+                end += 2 if text[end] == char else 1
+            chunk += text[i:end + 1]
+            i = end + 1
+            continue
+        if char in "()":
+            if chunk:
+                stack[-1].append(chunk)
+                chunk = ""
+            if char == "(":
+                stack.append([])
+            else:
+                inner = stack.pop()
+                stack[-1].append(inner)
+        else:
+            chunk += char
+        i += 1
+    if chunk:
+        stack[-1].append(chunk)
+    return stack[0]
+
+
+def _operands(group):
+    """(operator, operands) of a group that is one AND or OR chain, else None."""
+    operands, operators, current = [], set(), []
+    for item in group:
+        if isinstance(item, str) and item.strip() in ("AND", "OR"):
+            operands.append(current)
+            operators.add(item.strip())
+            current = []
+        else:
+            current.append(item)
+    operands.append(current)
+    if len(operators) != 1 or not all(operands):
+        return None
+    return operators.pop(), operands
+
+
+def _flat(group):
+    """The group with nested chains of one operator merged and wrapper parentheses dropped, bottom-up."""
+    group = [_flat(item) if isinstance(item, list) else item for item in group]
+    if len(group) == 1 and isinstance(group[0], list):
+        return group[0]
+    chain = _operands(group)
+    if chain is None:
+        return group
+    operator, operands = chain
+    merged = []
+    for operand in operands:
+        inner = _operands(operand[0]) if len(operand) == 1 and isinstance(operand[0], list) else None
+        merged.extend(inner[1] if inner and inner[0] == operator else [operand])
+    return [item for index, operand in enumerate(merged) for item in ([f" {operator} "] if index else []) + operand]
+
+
+def _text(group):
+    return "".join("(" + _text(item) + ")" if isinstance(item, list) else item for item in group)
+
+
+def flat_boolean(definition):
+    """A constraint definition in a form that does not depend on how its AND/OR chains were nested.
+
+    PostgreSQL keeps the nesting a BETWEEN or a migration produced; the same definition parsed again has it merged,
+    so two equal constraints can print differently. Structure comparisons use this form on both sides.
+    """
+    return _text(_flat(_groups(definition)))
+
+
 async def structure(conn):
     """Test-only DDL witness for rollback and fresh/upgrade parity; never admission."""
     schema = await conn.fetchval("SELECT current_schema()")
@@ -226,5 +300,5 @@ async def structure(conn):
         if match:
             values = ", ".join(sorted(re.findall(literal, match[2])))
             definition = f"CHECK (({match[1]} = ANY (ARRAY[{values}])))"
-            result["constraints"][index] = (table, name, kind, definition, validated)
+        result["constraints"][index] = (table, name, kind, flat_boolean(definition), validated)
     return result

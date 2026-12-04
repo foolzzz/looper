@@ -657,10 +657,13 @@ async def update_session_routing(body: Mapping[str, Any]) -> dict[str, Any]:
     view = session_routing_view()
     if values.get("session_routing_enabled") is True:
         from .channels.operator_ids import missing
+        from .model_uses import manager_restricted_session_warning
 
         view["missing_operator_ids"] = [
             {"channel_id": bot.channel_id, "channel_type": bot.channel_type, "name": bot.name}
             for bot in await missing()]
+        if warning := await manager_restricted_session_warning():
+            view["warnings"] = [warning]
     return view
 
 

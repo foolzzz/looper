@@ -108,8 +108,9 @@ jobs:
     # Keep the runner's PostgreSQL 16 client package available alongside the service.
     runs-on: ${{ matrix.runner }}
     # Include service setup and dashboard staging, plus headroom for runner variance and
-    # count-based shard imbalance (one shard can run about twice as long as the others).
-    timeout-minutes: 30
+    # count-based shard imbalance (one shard can run about twice as long as the others). 35, not 30: the test step is
+    # interrupted 4 minutes before this limit (to print the tests in flight), and a green shard has taken 26.4 minutes.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.route.outputs.matrix || '{"include":[{"shard":1,"total":8,"runner":"ubuntu-24.04"},{"shard":2,"total":8,"runner":"ubuntu-24.04"},{"shard":3,"total":8,"runner":"ubuntu-24.04"},{"shard":4,"total":8,"runner":"ubuntu-24.04"},{"shard":5,"total":8,"runner":"ubuntu-24.04"},{"shard":6,"total":8,"runner":"ubuntu-24.04"},{"shard":7,"total":8,"runner":"ubuntu-24.04"},{"shard":8,"total":8,"runner":"ubuntu-24.04"}]}') }}
@@ -140,6 +141,14 @@ jobs:
           sudo chown "$(id -u):$(id -g)" /opt/hostedtoolcache
           # The pool image sets no locale; hosted runners do. Tests that compare the child environment need one.
           echo "LANG=C.UTF-8" >> "$GITHUB_ENV"
+
+      - name: Record the job deadline
+        if: needs.changes.outputs.docs_only != 'true'
+        # Setup time counts against the job limit, so the test step is interrupted relative to the job start.
+        env:
+          JOB_LIMIT_MINUTES: 35
+          INTERRUPT_MARGIN_MINUTES: 4
+        run: echo "TEST_INTERRUPT_AT=$(( $(date +%s) + (JOB_LIMIT_MINUTES - INTERRUPT_MARGIN_MINUTES) * 60 ))" >> "$GITHUB_ENV"
 
       - name: Increase PostgreSQL lock capacity
         if: needs.changes.outputs.docs_only != 'true'
@@ -254,7 +263,12 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         # Let idle workers take queued slow cases instead of leaving one worker with a long tail. The partition tests
         # (tests/test_ci_shards.py, about 11 min of real collections) run in their own job, not on a shard's critical path.
-        run: uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total --ignore=tests/test_ci_shards.py -m "not installed and not provenance"
+        # A test running longer than 240 s dumps every thread's stack (no kill). Near the job limit pytest gets SIGINT
+        # so it prints the tests in flight, the durations table and the JUnit file; the step still fails (exit 124 or 130).
+        run: |
+          remaining=$(( TEST_INTERRUPT_AT - $(date +%s) ))
+          if (( remaining < 60 )); then remaining=60; fi
+          timeout --signal=INT --kill-after=60s "${remaining}s" uv run --extra test python -m pytest -q -n "$PYTEST_WORKERS" --dist worksteal -rs --durations=25 --junitxml=agent-shard-junit.xml -o junit_family=xunit1 -o junit_duration_report=total -o faulthandler_timeout=240 --ignore=tests/test_ci_shards.py -m "not installed and not provenance"
 
       - name: Report the pool shard's memory use
         # Numbers only. The database's tmpfs is charged to the database container's memory cgroup, not to the job's.
@@ -291,7 +305,7 @@ jobs:
     needs: [route, changes]
     if: ${{ !cancelled() && needs.route.outputs.pool == 'true' && needs.changes.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read

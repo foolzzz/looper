@@ -480,7 +480,7 @@ def test_workflow_runs_eight_shards_behind_stable_required_check() -> None:
     assert default == {"include": [{"shard": n, "total": 8, "runner": "ubuntu-24.04"} for n in range(1, 9)]}
     assert "name: Agent system tests (shard ${{ matrix.shard }}/${{ matrix.total }})" in shards
     assert "LOOPER_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.total }}" in shards
-    assert "timeout-minutes: 30" in shards
+    assert "timeout-minutes: 35" in shards
     assert "fail-fast: false" in shards
     result = workflow.split("  agent-system-result:\n", 1)[1].split("\n  dashboard:", 1)[0]
     assert re.search(r"^    name: Agent system tests$", result, re.MULTILINE)
@@ -516,6 +516,27 @@ def test_partition_tests_run_in_their_own_hosted_job_and_not_on_a_shard() -> Non
     assert any("tests/test_ci_shards.py" in str(step.get("run", "")) for step in own["steps"])
     assert "shard-partition" in jobs["agent-system-result"]["needs"]  # the required check still covers it
     assert jobs["agent-system-result"]["steps"][0]["env"]["PARTITION_RESULT"] == "${{ needs.shard-partition.result }}"
+
+
+def test_shard_hang_names_itself_and_is_interrupted_before_the_job_limit() -> None:
+    job = _workflow()["jobs"]["agent-system"]
+    steps = job["steps"]
+    run = next(step for step in steps if step.get("name") == "Run the tests")["run"]
+    # Stack dump of a test stuck for minutes, and SIGINT so pytest prints the tests in flight.
+    assert "-o faulthandler_timeout=240" in run
+    assert "timeout --signal=INT --kill-after=60s" in run
+    assert "TEST_INTERRUPT_AT" in run
+    # The interrupt deadline is derived from the job limit, not a second hard-coded number.
+    record = next(step for step in steps if step.get("name") == "Record the job deadline")
+    assert steps.index(record) < steps.index(next(s for s in steps if s.get("name") == "Run the tests"))
+    limit = int(record["env"]["JOB_LIMIT_MINUTES"])
+    margin = int(record["env"]["INTERRUPT_MARGIN_MINUTES"])
+    assert limit == int(job["timeout-minutes"])
+    assert 0 < margin < limit
+    assert "TEST_INTERRUPT_AT" in record["run"]
+    # A hang must stay red: nothing swallows the exit status.
+    assert "|| true" not in run and "continue-on-error" not in next(
+        step for step in steps if step.get("name") == "Run the tests")
 
 
 def test_workflows_verify_staged_dashboard_before_pytest() -> None:

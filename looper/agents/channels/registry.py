@@ -82,9 +82,12 @@ class ChannelRegistry:
                     "id": f"lark_catchup:{channel['channel_id']}:{chat}:{window.get('thread_id', '')}:{start}:{state}:{window['reason']}",
                     "label": f"Lark catch-up {'dropped' if state == 'dropped' else 'pending retry'}",
                     "status": "fail" if state == "dropped" else "warn",
-                    "detail": f"{chat or 'Chat discovery'}{'/' + window['thread_id'] if window.get('thread_id') else ''}: {times[0]} – {times[1]}; {state}; "
-                              f"attempts={window['attempts']}; {window['reason'] or ''}",
-                    "fix": "Check the chat and forward any missed messages to Looper." if state == "dropped"
+                    "detail": f"{chat or ('Unknown chat' if window['reason'] == 'too_large' else 'Chat discovery')}{'/' + window['thread_id'] if window.get('thread_id') else ''}: {times[0]} – {times[1]}; {state}; "
+                              f"attempts={window['attempts']}; {window['reason'] or ''}"
+                              + (f"; {window['note']}" if window.get("note") else ""),
+                    "fix": "Ask the sender to send the message in smaller parts."
+                           if window["reason"] == "too_large"
+                           else "Check the chat and forward any missed messages to Looper." if state == "dropped"
                            else "Looper will retry this window automatically.",
                 })
         return checks
