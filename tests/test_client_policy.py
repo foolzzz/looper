@@ -1,8 +1,9 @@
-"""``client_policy``: an API client's writes are refused unless its typed allowlist names them; reads are not judged.
+"""``client_policy``: one typed table of four classes decides an API client's writes; reads are not judged, except
+the ``NEVER`` ones.
 
 The structural tests enumerate every registry a client reaches (the ``/api/v1`` operations, the Manager's tools, the
-client chat session's tools, the configuration import's sections): a write added later fails them until it is
-classified in ``ALLOWED`` or ``REFUSED``.
+client chat session's tools, the configuration import's sections): a write added later fails them until it is in
+``POLICY``.
 """
 
 import asyncio
@@ -12,7 +13,7 @@ import pytest
 
 from looper.agents import api_v1, session_visibility
 from looper.agents.ops import Risk, client_policy
-from looper.agents.ops.client_policy import ALLOWED, MESSAGE, REFUSED, Reason, Refusal
+from looper.agents.ops.client_policy import MESSAGE, POLICY, Class, Never, Target, never_message
 from looper.agents.ops.service import MANAGER_TOOLS
 from looper.agents.v1_domains.configuration import CONFIG_IMPORT_DOCUMENT
 
@@ -36,45 +37,71 @@ def _client_writes():
     return operations | _tool_writes(MANAGER_TOOLS)
 
 
-def test_every_client_reachable_write_is_classified_once():
+NEVER_READS = {"config.export", "config_export", "system.check"}  # reads a client may not make either
+
+
+def _of(kind):
+    return {name for name, rule in POLICY.items() if rule.kind is kind}
+
+
+def test_the_table_is_total_over_every_client_reachable_write():
     writes = _client_writes()
-    assert writes - set(ALLOWED) - set(REFUSED) == set(), "classify the new write in ops/client_policy.py"
-    assert set(ALLOWED) & set(REFUSED) == set()
-    assert (set(ALLOWED) | set(REFUSED)) - writes == set(), "a stale entry: the write is gone"
+    assert writes - set(POLICY) == set(), "classify the new write in ops/client_policy.py"
+    assert set(POLICY) - writes == NEVER_READS, "a stale entry: the write is gone"
+    reads = {op.operation_id for op in api_v1.operations() if not op.operator_only} | {
+        tool.name.removeprefix("looper_") for tool in MANAGER_TOOLS}
+    assert NEVER_READS <= reads and NEVER_READS <= _of(Class.NEVER)
 
 
-def test_the_client_chat_sessions_write_tools_are_allowlisted():
+def test_the_client_chat_sessions_write_tools_are_allowed():
     tools = [tool for tool in MANAGER_TOOLS if tool.name in session_visibility.CLIENT_TOOLS]
     assert {tool.name for tool in tools} == set(session_visibility.CLIENT_TOOLS)
     writes = _tool_writes(tools)
-    assert writes and writes <= set(ALLOWED), writes - set(ALLOWED)
+    assert writes and writes <= _of(Class.ALLOW_OWN) | _of(Class.ALLOW), writes
 
 
-def test_the_allowlist_is_typed_and_its_file_asks_for_review():
-    assert all(isinstance(grant.reason, Reason) for grant in ALLOWED.values())
-    assert all(isinstance(refusal, Refusal) for refusal in REFUSED.values())
+def test_the_table_is_typed_and_its_file_asks_for_review():
+    assert {type(rule.kind) for rule in POLICY.values()} == {Class}
     with pytest.raises(TypeError):
-        ALLOWED["anything"] = ALLOWED["task_instruct"]  # type: ignore[index]
+        POLICY["anything"] = POLICY["task_instruct"]  # type: ignore[index]
+    with pytest.raises(TypeError):
+        POLICY["profiles.update"].never["fields.custom_prompt"] = Never.COMMAND  # type: ignore[index]
     header = Path(client_policy.__file__).read_text().split('"""')[1]
     assert "CHANGES TO THIS FILE NEED REVIEW" in header
-    own_task = {name for name, grant in ALLOWED.items() if grant.own_task}
-    assert own_task == {"task_instruct", "gates.reply", "gates.end",
-                        *(f"task_control.{a}" for a in ("start", "stop", "restart", "start_over", "cancel"))}
+    for name, rule in POLICY.items():
+        assert (rule.what is not None) is (rule.kind is Class.NEVER), name
+        assert (rule.target is not None) is (rule.kind is Class.ALLOW_OWN), name
+        assert rule.fields is None or rule.kind in (Class.ALLOW_OWN, Class.ALLOW), name
+        assert not rule.never or rule.kind is Class.AWAIT_REQUEST, name
+    assert _of(Class.ALLOW_OWN) == {"task_create", "tasks.create", "task_instruct", "gates.reply", "gates.end",
+                                    *(f"task_control.{a}" for a in ("start", "stop", "restart", "start_over",
+                                                                    "cancel"))}
+    assert _of(Class.ALLOW) == {"chat.send", "confirm", "runtimes.probe", "schedule_admin.reset_planner_session"}
+    assert client_policy.requestable("tasks.requirement_update") and client_policy.requestable("profiles.update")
+    assert not any(client_policy.requestable(name) for name in _of(Class.NEVER) | _of(Class.ALLOW))
 
 
-def test_provider_gateway_model_routing_and_schedule_commands_are_never_for_clients():
-    never = {name for name, refusal in REFUSED.items() if refusal is Refusal.NEVER}
-    assert {"providers.register", "providers.update", "settings.gateway", "models.create", "models.update",
-            "model_uses.set", "schedules.create", "schedules.update", "schedule_admin.create",
-            "schedule_admin.update"} <= never
-    assert {"concurrency", "workspaces.discard", "schedule_admin.reset_cursor"} <= set(REFUSED)
+def test_what_is_never_for_clients():
+    never = {name: POLICY[name].what for name in _of(Class.NEVER)}
+    assert never == {
+        "config.export": Never.CONFIGURATION_EXPORT, "config_export": Never.CONFIGURATION_EXPORT,
+        "config.import_preview": Never.CONFIGURATION_IMPORT, "config.import_upload": Never.CONFIGURATION_IMPORT,
+        "config.import_apply": Never.CONFIGURATION_IMPORT, "config.import_cancel": Never.CONFIGURATION_IMPORT,
+        "system.check": Never.SYSTEM_CHECK, "providers.register": Never.PROVIDER, "providers.update": Never.PROVIDER,
+        "models.create": Never.MODEL_ROUTING, "models.update": Never.MODEL_ROUTING,
+        "models.delete": Never.MODEL_ROUTING, "model_uses.set": Never.MODEL_ROUTING,
+        "model_uses.clear": Never.MODEL_ROUTING, "allowed_profiles.replace": Never.MODEL_ROUTING,
+        "settings.allowed_profiles": Never.MODEL_ROUTING, "settings.gateway": Never.GATEWAY,
+        "concurrency": Never.CONCURRENCY, "workspaces.discard": Never.WORKSPACE_DISCARD,
+        "looper_task_gate_reply": Never.OPERATOR_CONVERSATION, "looper_confirm": Never.OPERATOR_CONVERSATION}
 
 
-def test_every_import_section_is_classified_and_refused_for_a_client():
+def test_every_import_section_is_known_and_a_clients_import_is_never():
     sections = set(CONFIG_IMPORT_DOCUMENT["properties"])
-    assert sections == set(client_policy.IMPORT_SECTIONS) | client_policy.IMPORT_METADATA
+    assert sections == client_policy.IMPORT_SECTIONS | client_policy.IMPORT_METADATA
     for section in client_policy.IMPORT_SECTIONS:
-        assert client_policy.import_refusal({"format": "looper-config/v4", section: []}) == MESSAGE, section
+        assert client_policy.import_refusal({"format": "looper-config/v4", section: []}) == never_message(
+            Never.CONFIGURATION_IMPORT), section
     assert client_policy.import_refusal({"format": "looper-config/v4", "exported_at": "x"}) is None
 
 
@@ -92,10 +119,68 @@ def _refusal(operation_id, arguments, *, write=True, client_id="client-a"):
     return asyncio.run(client_policy.refusal(operation_id, arguments, client_id=client_id, write=write))
 
 
-@pytest.mark.parametrize("operation_id", sorted(REFUSED))
-def test_every_refused_write_is_refused_whatever_it_carries(operation_id):
+@pytest.mark.parametrize("operation_id", sorted(_of(Class.AWAIT_REQUEST)))
+def test_every_await_request_write_is_refused_for_the_operator(operation_id):
     assert _refusal(operation_id, {}) == MESSAGE
     assert _refusal(operation_id, {"task_id": "task-own"}) == MESSAGE
+
+
+@pytest.mark.parametrize("operation_id", sorted(_of(Class.NEVER)))
+def test_every_never_operation_is_refused_naming_what_it_changes_read_or_write(operation_id):
+    message = never_message(POLICY[operation_id].what)
+    assert message != MESSAGE and POLICY[operation_id].what.value in message
+    for write in (True, False):
+        assert _refusal(operation_id, {}, write=write) == message
+        assert _refusal(operation_id, {"task_id": "task-own"}, write=write) == message
+
+
+NEVER_FIELD_ROWS = [
+    # (operation, a call carrying requestable fields and one NEVER field, what the refusal names)
+    ("profiles.update", {"profile_id": "p", "fields": {"custom_prompt": "c", "model_id": "m"}}, Never.MODEL_ROUTING),
+    ("profiles.update", {"profile_id": "p", "fields": {"name": "n", "runtime_id": None}}, Never.MODEL_ROUTING),
+    ("profiles.create", {"name": "n", "custom_prompt": "c", "fallback_profile_id": "f"}, Never.MODEL_ROUTING),
+    ("agent_profiles.update", {"profile": "p", "custom_prompt": "c", "model": "m"}, Never.MODEL_ROUTING),
+    ("agent_settings.update_role", {"role": "worker", "values": {"harness_prompt": "h", "env": {}}},
+     Never.ENVIRONMENT),
+    ("agent_settings.update_system", {"values": {"harness_prompt": "h", "profile_id": "p"}}, Never.MODEL_ROUTING),
+    ("project_agent_settings.update", {"project_id": "p", "values": {"max_concurrency": 2}}, Never.CONCURRENCY),
+    ("settings.set", {"role": "worker", "values": {"harness_prompt": "h", "env": {"A": "b"}}}, Never.ENVIRONMENT),
+    ("settings.waits", {"waits": {}, "gateway": {"enabled": True}}, Never.GATEWAY),
+    ("schedule_admin.update", {"schedule_id": "s", "fields": {"requirement": "r", "command": "c"}}, Never.COMMAND),
+    ("schedule_admin.create", {"project_id": "p", "fields": {"requirement": "r", "env_file": "f"}},
+     Never.ENVIRONMENT),
+    ("schedules.create", {"schedule": "s", "fields": {"requirement": "r", "gate_command": "g"}}, Never.COMMAND),
+    ("schedules.update", {"schedule": "s", "fields": {"env": {}}}, Never.ENVIRONMENT),
+    ("schedule_admin.reset_cursor", {"schedule_id": "s", "after": "2026-01-01T00:00:00Z"}, Never.SCHEDULE_CURSOR),
+    ("managers.create", {"name": "n", "system_prompt": "s", "profile_id": "p"}, Never.MODEL_ROUTING),
+    ("managers.update", {"manager_id": "m", "fields": {"system_prompt": "s", "profile_id": "p"}},
+     Never.MODEL_ROUTING),
+    ("project_admin.update", {"project_id": "p", "fields": {"background": "b", "wait_commands": []}}, Never.COMMAND),
+    ("project_admin.create", {"name": "n", "background": "b", "wait_commands": []}, Never.COMMAND),
+    ("projects.update", {"project": "p", "background": "b", "wait_commands": []}, Never.COMMAND),
+    ("roles.update", {"role": "worker", "fields": {"system_prompt": "s", "extra_args": []}}, Never.COMMAND),
+    ("tasks.agents", {"task_id": "task-own", "profiles": {}, "concurrency": {"worker": 9}}, Never.CONCURRENCY),
+    ("tasks.create", {"requirement": "r", "project": {"name": "n", "wait_commands": []}}, Never.COMMAND),
+]
+
+
+@pytest.mark.parametrize(("operation_id", "arguments", "what"), NEVER_FIELD_ROWS,
+                         ids=[f"{row[0]}-{row[2].name}" for row in NEVER_FIELD_ROWS])
+def test_a_call_carrying_a_never_field_is_refused_whole_naming_its_class(stored, operation_id, arguments, what):
+    assert _refusal(operation_id, arguments) == never_message(what)
+    assert what.value in never_message(what) and "operator" in never_message(what)
+
+
+@pytest.mark.parametrize(("operation_id", "arguments"), [
+    ("profiles.update", {"profile_id": "p", "fields": {"custom_prompt": "c", "name": "n"}}),
+    ("agent_settings.update_role", {"role": "worker", "values": {"harness_prompt": "h"}}),
+    ("schedule_admin.update", {"schedule_id": "s", "fields": {"requirement": "r"}}),
+    ("schedule_admin.reset_cursor", {"schedule_id": "s"}),
+    ("project_admin.update", {"project_id": "p", "fields": {"background": "b"}}),
+    ("tasks.create", {"requirement": "r", "project": {"name": "n", "background": "b"}}),
+])
+def test_without_a_never_field_the_same_operation_awaits_the_operator(stored, operation_id, arguments):
+    assert _refusal(operation_id, arguments) == MESSAGE
 
 
 def test_an_unclassified_write_is_refused_and_a_read_is_not_judged():
@@ -117,8 +202,12 @@ def stored(monkeypatch):
     async def find_project_by_name(name, **_):
         return {"id": "p1", "name": name} if name == "Example" else None
 
+    async def get_project(project_id, **_):
+        return {"id": project_id, "name": "Example"} if project_id == "p1" else None
+
     monkeypatch.setattr(db_tasks, "get_task", get_task)
     monkeypatch.setattr(db_projects, "find_project_by_name", find_project_by_name)
+    monkeypatch.setattr(db_projects, "get_project", get_project)
 
 
 OWN_TASK_ROWS = [("task_instruct", {"text": "t"}), ("gates.reply", {"gate": "g1", "text": "yes"}),
@@ -136,14 +225,24 @@ def test_an_own_task_write_runs_only_on_a_task_this_client_created(stored, opera
 
 
 @pytest.mark.parametrize(("operation_id", "arguments", "refused"), [
-    ("task_create", {"requirement": "r", "title": "t", "project": "Example", "work_dir": "/w", "start": True}, False),
-    ("task_create", {"requirement": "r", "title": "t", "template": "k", "inputs": {"a": "b"}}, False),
-    ("task_create", {"requirement": "r", "title": "t", "project": "Another"}, True),
+    # a task creation: a requirement, a title and an existing project only
+    ("task_create", {"requirement": "r", "title": "t", "project": "Example"}, False),
+    ("task_create", {"requirement": "r", "project": "Example"}, False),
+    ("task_create", {"requirement": "r", "title": "t"}, True),  # no project: not judged its own
+    ("task_create", {"requirement": "r", "title": "t", "project": "Another"}, True),  # creates a project
+    ("task_create", {"requirement": "r", "title": "t", "project": "Example", "work_dir": "/w"}, True),
     ("task_create", {"requirement": "r", "title": "t", "project": "Example", "profiles": {"worker": "x"}}, True),
-    ("tasks.create", {"requirement": "r", "project_id": "p1", "workflow": "w", "base": "main"}, False),
+    *(("task_create", {"requirement": "r", "project": "Example", name: value}, True)
+      for name, value in (("start", True), ("workflow", "w"), ("base", "main"), ("workspace_mode", "worktree"),
+                          ("goal_id", "g"))),
+    ("tasks.create", {"requirement": "r", "project_id": "p1"}, False),
+    ("tasks.create", {"requirement": "r", "project_id": "p2"}, True),
+    ("tasks.create", {"requirement": "r"}, True),
+    ("tasks.create", {"requirement": "r", "project": {"name": "n"}}, True),
     ("tasks.create", {"requirement": "r", "project": {"name": "n", "background": "b"}}, True),
-    ("tasks.create", {"requirement": "r", "project_id": "p1", "profile_overrides": {}}, True),
-    ("tasks.create", {"requirement": "r", "project_id": "p1", "config": {}}, True),
+    *(("tasks.create", {"requirement": "r", "project_id": "p1", name: value}, True)
+      for name, value in (("profile_overrides", {}), ("config", {}), ("work_dir", "/w"), ("workflow", "w"),
+                          ("base", "main"), ("workspace_mode", "worktree"), ("goal_id", "g"))),
     ("runtimes.probe", {"runtime_id": "rt"}, False),
     ("schedule_admin.reset_planner_session", {"schedule_id": "s"}, False),
     ("schedule_admin.reset_planner_session", {"schedule_id": "s", "requirement": "r"}, True),

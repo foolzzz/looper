@@ -1,25 +1,35 @@
-"""What an API client may change: default deny, with a typed allowlist.
+"""What an API client may change: one typed table, four classes, default deny.
 
-CHANGES TO THIS FILE NEED REVIEW: every entry of ``ALLOWED`` lets an API client (a token, not the operator) write
-something without the operator. Add one only with its reason, the arguments it may carry and whether it acts on the
-client's own task; tests/test_client_policy.py enumerates every registry and fails until a new write is classified.
+CHANGES TO THIS FILE NEED REVIEW: every ``ALLOW_OWN`` or ``ALLOW`` entry lets an API client (a token, not the
+operator) write something without the operator, and every ``NEVER`` entry or field is a change a client may not even
+request. Add or move one only with its reason and the arguments it may carry; tests/test_client_policy.py enumerates
+every registry a client reaches and fails until a new write is in ``POLICY``.
 
-An API client reads what it could read before. Its writes are refused unless ``ALLOWED`` lists them: input for a
-task of its own (creating it in an existing project, its supplement, its gate answers), control of a task it created,
-and a few writes that carry no text and change no configuration. Everything else waits for the operator, in the
-dashboard or the CLI with the operator token; a request-and-confirm flow for clients is to follow for the changes in
-``REFUSED`` marked ``LATER``. Operators are not affected.
+``POLICY`` is the one declaration of what a client may do; the request-and-confirm flow for clients derives which
+calls it may route to the operator from it (``AWAIT_REQUEST``), and nothing else declares that. Its classes:
+
+- ``ALLOW_OWN``: input for, and control of, a task of the client's own — a task whose creating client is exactly this
+  client (a task with no creating client, an older or the operator's one, is not) — and creating one in an existing
+  project with a requirement and a title only.
+- ``ALLOW``: a few writes that carry no text that reaches a model and change no configuration, the client's own
+  conversation, and its confirmation of a call this table let through.
+- ``AWAIT_REQUEST``: the operator's change, refused today; the request-and-confirm flow will route it to the operator.
+- ``NEVER``: the operator's alone, now and later: never requestable. A call that carries any ``NEVER`` field (one of
+  ``Rule.never``) is refused whole, whatever its other fields are, with a message that names what the field is.
+
+A client's reads are not judged, except the ``NEVER`` entries among them (configuration export and the system check).
+Operators are not affected.
 
 ``refusal`` is the one decision. Every place a client principal reaches asks it, before arguments are validated, a
 body is read, an impact is asked or a pending confirmation is registered: the ``/api/v1`` dispatch (domain, tool,
-online and hand operations and the upload, ``http_server._respond_v1``), the client's chat session
-(``ManagerOps.call``) and a configuration import (``config_imports.authorize``, by section).
+online and hand operations and the upload, ``http_server._respond_v1``), the tool calls of a turn that carries a
+client (``ManagerOps.call``) and a configuration import (``config_imports.authorize``).
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -31,107 +41,205 @@ if TYPE_CHECKING:
 MESSAGE = "This change needs the operator: use the dashboard, or the CLI with the operator token."
 
 
-class Reason(str, Enum):
-    """Why a client may make a write without the operator."""
+class Class(str, Enum):
+    """What an API client may do with an operation."""
 
-    OWN_TASK_INPUT = "own_task_input"  # a task of its own: created in an existing project, its supplement
-    OWN_TASK_CONTROL = "own_task_control"  # start, stop, restart, start over or cancel a task it created
-    OWN_TASK_GATE = "own_task_gate"  # answer or end a user gate of a task it created
-    OWN_CONVERSATION = "own_conversation"  # its own conversation, always in its own allowlist session
-    OWN_CONFIRMATION = "own_confirmation"  # runs only a call this gate let through, for the same client and session
-    NO_TEXT = "no_text"  # carries no text that reaches a model and changes no configuration
+    ALLOW_OWN = "allow_own"  # only on a task of its own (``tasks.client_id`` is this client), or creating one
+    ALLOW = "allow"  # without the operator
+    AWAIT_REQUEST = "await_request"  # refused today; the request-and-confirm flow will route it to the operator
+    NEVER = "never"  # the operator's alone; never requestable
+
+
+class Never(str, Enum):
+    """What a ``NEVER`` operation or field changes; the refusal names it, so a caller does not retry blindly."""
+
+    CONFIGURATION_EXPORT = "configuration export"
+    CONFIGURATION_IMPORT = "configuration import"
+    SYSTEM_CHECK = "system check"
+    PROVIDER = "provider endpoints and environment"
+    GATEWAY = "gateway aliases"
+    MODEL_ROUTING = "model routing"
+    COMMAND = "executable command"
+    ENVIRONMENT = "environment variables"
+    CONCURRENCY = "concurrency"
+    WORKSPACE_DISCARD = "workspace discard"
+    SCHEDULE_CURSOR = "schedule cursor"
+    OPERATOR_CONVERSATION = "the operator's conversation"
+
+
+def never_message(what: Never) -> str:
+    """The refusal of a call that carries ``what``."""
+    return (f"Not available to API clients ({what.value}): only the operator makes this change, in the dashboard or "
+            "the CLI with the operator token.")
+
+
+class Target(str, Enum):
+    """What an ``ALLOW_OWN`` call acts on."""
+
+    OWN_TASK = "own_task"  # ``task_id`` names a task this client created
+    NEW_TASK = "new_task"  # it creates a task, the client's own, in an existing project (``project``/``project_id``)
 
 
 @dataclass(frozen=True)
-class Grant:
-    reason: Reason
-    fields: frozenset[str] | None  # the top-level arguments the call may carry; None: what the schema allows
-    own_task: bool = False  # ``task_id`` names a task this client created
-    existing_project: bool = False  # a ``project`` it names exists (a client creates no project)
+class Rule:
+    kind: Class
+    reason: str  # why, in a few words; reviewed with the entry
+    fields: frozenset[str] | None = None  # ALLOW/ALLOW_OWN: the top-level arguments it may carry; None: any
+    target: Target | None = None  # ALLOW_OWN: what it acts on
+    what: Never | None = None  # NEVER: what it changes
+    never: Mapping[str, Never] = field(default_factory=dict)  # argument path ("a" or "a.b") -> what it changes
 
 
-_TASK = frozenset({"task_id"})
-_CREATE = frozenset({"requirement", "title", "project", "work_dir", "workspace_mode", "base", "goal_id", "workflow",
-                     "start", "template", "inputs"})  # a template and its inputs are the operator's own definition
-
-ALLOWED: Mapping[str, Grant] = MappingProxyType({
-    # own task input: no project fields, no Agent Profile choice, no task configuration
-    "task_create": Grant(Reason.OWN_TASK_INPUT, _CREATE, existing_project=True),
-    "tasks.create": Grant(Reason.OWN_TASK_INPUT, frozenset({
-        "requirement", "project_id", "work_dir", "workspace_mode", "base", "goal_id", "workflow"})),
-    "task_instruct": Grant(Reason.OWN_TASK_INPUT, frozenset({"task_id", "text"}), own_task=True),
-    # own task control
-    **{f"task_control.{action}": Grant(Reason.OWN_TASK_CONTROL, _TASK, own_task=True)
-       for action in ("start", "stop", "restart", "start_over", "cancel")},
-    # own task's gates
-    **{f"gates.{action}": Grant(Reason.OWN_TASK_GATE, frozenset({"task_id", "gate", "text", "agenda_item", "option"}),
-                                own_task=True) for action in ("reply", "end")},
-    "chat.send": Grant(Reason.OWN_CONVERSATION, None),
-    "confirm": Grant(Reason.OWN_CONFIRMATION, None),
-    # no text, no configuration
-    "runtimes.probe": Grant(Reason.NO_TEXT, frozenset({"runtime_id"})),
-    "schedule_admin.reset_planner_session": Grant(Reason.NO_TEXT, frozenset({"schedule_id"})),
-})
+def _rule(kind: Class, reason: str, **kwargs: Any) -> Rule:
+    if "never" in kwargs:
+        kwargs["never"] = MappingProxyType(dict(kwargs["never"]))
+    return Rule(kind, reason, **kwargs)
 
 
-class Refusal(str, Enum):
-    """Why a client's write is refused (all of them are, whatever the class)."""
-
-    LATER = "later"  # the operator's change; the request-and-confirm flow for clients may cover it
-    NEVER = "never"  # operator only, also later: provider endpoints and env, gateway aliases, model routing, commands
+def _own(reason: str, fields: set[str], target: Target = Target.OWN_TASK) -> Rule:
+    return _rule(Class.ALLOW_OWN, reason, fields=frozenset(fields), target=target)
 
 
-_NEVER = frozenset({
-    "providers.register", "providers.update", "models.create", "models.update", "models.delete",
-    "model_uses.set", "model_uses.clear", "settings.gateway",
-    # a schedule's command, gate command and environment are executed
-    "schedules.create", "schedules.update", "schedule_admin.create", "schedule_admin.update",
-})
-_LATER = frozenset({
-    # Agent Profiles, global and project role and harness prompts, settings
-    "agent_profiles.create", "agent_profiles.update", "agent_profiles.delete", "profiles.create", "profiles.update",
-    "profiles.delete", "allowed_profiles.replace", "settings.allowed_profiles", "manager_session.select_profile",
-    "roles.update", "roles.reset_prompt", "agent_settings.update_system", "agent_settings.update_role",
-    "project_agent_settings.update", "project_agent_settings.update_role", "role_templates.put",
-    "role_templates.delete", "settings.set", "settings.knowledge_vault", "settings.llmrec", "settings.scheduler",
-    "settings.waits", "chat_settings.update", "gate_settings.update", "processor_settings.update",
-    "scheduler_settings.update", "wait_settings.update", "concurrency", "channel_configs.delete",
+def _allow(reason: str, fields: set[str] | None) -> Rule:
+    return _rule(Class.ALLOW, reason, fields=frozenset(fields) if fields is not None else None)
+
+
+def _never(what: Never, reason: str) -> Rule:
+    return _rule(Class.NEVER, reason, what=what)
+
+
+def _later(reason: str, never: Mapping[str, Never] | None = None) -> Rule:
+    return _rule(Class.AWAIT_REQUEST, reason, never=never or {})
+
+
+def _paths(prefix: str, names: Mapping[str, Never]) -> dict[str, Never]:
+    return {f"{prefix}{name}": what for name, what in names.items()}
+
+
+# Fields that are NEVER wherever an operation carries them (under the prefix its schema puts them).
+_AGENT_SETTINGS = {"profile_id": Never.MODEL_ROUTING, "env": Never.ENVIRONMENT, "max_concurrency": Never.CONCURRENCY}
+_SCHEDULE = {"command": Never.COMMAND, "gate_command": Never.COMMAND, "env": Never.ENVIRONMENT,
+             "env_file": Never.ENVIRONMENT}
+_PROFILE = {"model_id": Never.MODEL_ROUTING, "runtime_id": Never.MODEL_ROUTING, "fallback_profile_id": Never.MODEL_ROUTING}
+_PROJECT = {"wait_commands": Never.COMMAND}
+_SETTINGS = {"gateway": Never.GATEWAY, **_paths("values.", {"profile": Never.MODEL_ROUTING, "env": Never.ENVIRONMENT,
+                                                           "max_concurrency": Never.CONCURRENCY})}
+
+_TASK = {"task_id"}
+_LATER_PLAIN = {
+    # Agent Profiles' prompts and settings, and the profiles a task or session uses
+    "manager_session.select_profile": "the profile a Manager session uses",
+    # global and project role prompts and templates
+    "roles.reset_prompt": "a global role prompt", "role_templates.put": "a role template",
+    "role_templates.delete": "a role template",
+    # the operator's settings
+    "chat_settings.update": "chat settings",
+    "gate_settings.update": "gate settings", "processor_settings.update": "processor settings",
+    "scheduler_settings.update": "scheduler settings", "wait_settings.update": "wait settings",
+    "channel_configs.delete": "a channel", "agent_profiles.delete": "an Agent Profile",
+    "profiles.delete": "an Agent Profile",
     # skills, catalog and installs
-    "project_skills.add", "project_skills.update", "project_skills.delete", "catalog.install", "catalog.update",
-    "catalog.uninstall", "catalog_items.delete", "catalog_sources.create_skill", "catalog_sources.upload",
-    "catalog_sources.git_import", "installs.create", "installs.update", "installs.delete",
+    "project_skills.add": "a project skill", "project_skills.update": "a project skill",
+    "project_skills.delete": "a project skill", "catalog.install": "an install", "catalog.update": "an install",
+    "catalog.uninstall": "an install", "catalog_items.delete": "a catalog item",
+    "catalog_sources.create_skill": "a catalog skill", "catalog_sources.upload": "a catalog upload",
+    "catalog_sources.git_import": "a catalog import", "installs.create": "an install",
+    "installs.update": "an install", "installs.delete": "an install",
     # Managers and their templates
-    "managers.create", "managers.update", "managers.delete", "manager_templates.put", "manager_templates.delete",
+    "managers.delete": "a Manager", "manager_templates.put": "a Manager template",
+    "manager_templates.delete": "a Manager template",
     # projects and their knowledge
-    "projects.create", "projects.update", "projects.delete", "projects.move", "project_admin.create",
-    "project_admin.update", "project_admin.delete", "project_admin.move_dir", "project_knowledge.add",
-    "project_knowledge.update", "project_knowledge.confirm_draft", "project_knowledge.delete",
-    "project_knowledge.discard_draft",
-    # a task's requirement, configuration, agents, roles, workspace and the rest beyond own-task input and control
-    "task_update", "tasks.requirement_update", "tasks.configure", "tasks.agents", "tasks.role_update", "tasks.move",
-    "tasks.continue", "tasks.delete", "waits.resume", "waits.cancel", "workspaces.discard",
+    "projects.delete": "a project", "projects.move": "a project's directory", "project_admin.delete": "a project",
+    "project_admin.move_dir": "a project's directory", "project_knowledge.add": "project knowledge",
+    "project_knowledge.update": "project knowledge", "project_knowledge.confirm_draft": "project knowledge",
+    "project_knowledge.delete": "project knowledge", "project_knowledge.discard_draft": "project knowledge",
+    # a task's requirement, configuration, roles and the rest beyond own-task input and control
+    "task_update": "a task's requirement, title, directory or profiles",
+    "tasks.requirement_update": "a task's requirement", "tasks.configure": "a task's configuration",
+    "tasks.role_update": "a task's role", "tasks.move": "a task's project", "tasks.continue": "a task's continuation",
+    "tasks.delete": "a task", "waits.resume": "a task's wait", "waits.cancel": "a task's wait",
     # schedules other than the Planner session reset
-    "schedules.delete", "schedules.enable", "schedules.disable", "schedules.run", "schedules.reset_planner_session",
-    "schedule_admin.delete", "schedule_admin.run", "schedule_admin.confirm_target", "schedule_admin.reset_cursor",
-    # configuration import
-    "config.import_preview", "config.import_upload", "config.import_apply", "config.import_cancel",
+    "schedules.delete": "a schedule", "schedules.enable": "a schedule", "schedules.disable": "a schedule",
+    "schedules.run": "a schedule run", "schedules.reset_planner_session": "a schedule's Planner session",
+    "schedule_admin.delete": "a schedule", "schedule_admin.run": "a schedule run",
+    "schedule_admin.confirm_target": "a schedule's push target",
+}
+
+POLICY: Mapping[str, Rule] = MappingProxyType({
+    # ALLOW_OWN: a task of its own, created with a requirement and a title in an existing project; no project fields,
+    # Agent Profile, directory or task configuration (those wait for the operator)
+    "task_create": _own("create its own task", {"requirement", "title", "project"}, Target.NEW_TASK),
+    "tasks.create": _own("create its own task", {"requirement", "project_id"}, Target.NEW_TASK),
+    "task_instruct": _own("its own task's supplement", {"task_id", "text"}),
+    **{f"task_control.{action}": _own("control its own task", _TASK)
+       for action in ("start", "stop", "restart", "start_over", "cancel")},
+    **{f"gates.{action}": _own("answer its own task's gate", {"task_id", "gate", "text", "agenda_item", "option"})
+       for action in ("reply", "end")},
+    # ALLOW
+    "chat.send": _allow("its own conversation", None),
+    "confirm": _allow("runs only a call this table let through, for the same client and session", None),
+    "runtimes.probe": _allow("no text, no configuration", {"runtime_id"}),
+    "schedule_admin.reset_planner_session": _allow("no text, no configuration", {"schedule_id"}),
+    # NEVER, whole operations
+    "config.export": _never(Never.CONFIGURATION_EXPORT, "the operator's configuration, secrets included"),
+    "config_export": _never(Never.CONFIGURATION_EXPORT, "writes an export of the operator's configuration"),
+    **{f"config.{action}": _never(Never.CONFIGURATION_IMPORT, "replaces the operator's configuration")
+       for action in ("import_preview", "import_upload", "import_apply", "import_cancel")},
+    "system.check": _never(Never.SYSTEM_CHECK, "the operator's installation"),
+    **{name: _never(Never.PROVIDER, "a provider's endpoints and environment")
+       for name in ("providers.register", "providers.update")},
+    **{name: _never(Never.MODEL_ROUTING, "model ids and routing")
+       for name in ("models.create", "models.update", "models.delete", "model_uses.set", "model_uses.clear",
+                    "allowed_profiles.replace", "settings.allowed_profiles")},
+    "settings.gateway": _never(Never.GATEWAY, "gateway aliases"),
+    "concurrency": _never(Never.CONCURRENCY, "how many runs start on this machine"),
+    "workspaces.discard": _never(Never.WORKSPACE_DISCARD, "discards a task's work"),
     # the Manager's chat-only tools: a gate reply relays the operator's message; a confirmation is the operator's
-    "looper_task_gate_reply", "looper_confirm",
+    "looper_task_gate_reply": _never(Never.OPERATOR_CONVERSATION, "relays the operator's answer"),
+    "looper_confirm": _never(Never.OPERATOR_CONVERSATION, "the operator's confirmation"),
+    # AWAIT_REQUEST, with the NEVER fields a call of it may carry
+    "profiles.create": _later("an Agent Profile", _PROFILE),
+    "profiles.update": _later("an Agent Profile", _paths("fields.", _PROFILE)),
+    **{name: _later("an Agent Profile", {"model": Never.MODEL_ROUTING, "runtime": Never.MODEL_ROUTING,
+                                         "fallback_profile_id": Never.MODEL_ROUTING})
+       for name in ("agent_profiles.create", "agent_profiles.update")},
+    "roles.update": _later("a global role", {"fields.extra_args": Never.COMMAND}),
+    **{name: _later("agent settings", _paths("values.", _AGENT_SETTINGS))
+       for name in ("agent_settings.update_system", "agent_settings.update_role", "project_agent_settings.update",
+                    "project_agent_settings.update_role")},
+    **{f"settings.{action}": _later("the operator's settings", _SETTINGS)
+       for action in ("set", "knowledge_vault", "llmrec", "scheduler", "waits")},
+    **{name: _later("a schedule", _paths("fields.", _SCHEDULE))
+       for name in ("schedules.create", "schedules.update", "schedule_admin.create", "schedule_admin.update")},
+    "schedule_admin.reset_cursor": _later("a schedule's cursor", {"after": Never.SCHEDULE_CURSOR}),
+    "managers.create": _later("a Manager", {"profile_id": Never.MODEL_ROUTING}),
+    "managers.update": _later("a Manager", {"fields.profile_id": Never.MODEL_ROUTING}),
+    **{name: _later("a project", _PROJECT) for name in ("projects.create", "projects.update", "project_admin.create")},
+    "project_admin.update": _later("a project", _paths("fields.", _PROJECT)),
+    "tasks.agents": _later("a task's profiles and prompt modes", {"concurrency": Never.CONCURRENCY}),
+    **{name: _later(reason) for name, reason in _LATER_PLAIN.items()},
 })
-REFUSED: Mapping[str, Refusal] = MappingProxyType({
-    **dict.fromkeys(sorted(_LATER), Refusal.LATER), **dict.fromkeys(sorted(_NEVER), Refusal.NEVER)})
+
+# What a task creation may not carry for a client, by top-level argument (the rest of the call is ALLOW_OWN's).
+CREATE_NEVER: Mapping[str, Mapping[str, Never]] = MappingProxyType({
+    "tasks.create": MappingProxyType(_paths("project.", _PROJECT)),
+})
 
 # Operations whose declared risk does not say whether they write.
 UNDECLARED_READS = frozenset({"openapi", "whoami", "chat.messages", "chat.conversations", "system.check",
                               "config.export"})
 DECLARED_READ_WRITES = frozenset({"config.import_upload"})  # stages an uploaded file
 
-# A configuration import's sections; every one is the operator's (``import_refusal``). The rest is metadata.
-IMPORT_SECTIONS: Mapping[str, Refusal] = MappingProxyType({
-    **dict.fromkeys(("catalog", "channels", "installs", "managers", "profiles", "projects", "runtimes", "settings",
-                     "workflows"), Refusal.LATER),
-    **dict.fromkeys(("gateway", "models", "providers", "secrets"), Refusal.NEVER)})
+# A configuration import's sections: a client's import is NEVER whatever it carries (``import_refusal``).
+IMPORT_SECTIONS = frozenset({"catalog", "channels", "installs", "managers", "profiles", "projects", "runtimes",
+                             "settings", "workflows", "gateway", "models", "providers", "secrets"})
 IMPORT_METADATA = frozenset({"format", "exported_at", "looper_version"})
+
+
+def requestable(operation_id: str) -> bool:
+    """Whether the request-and-confirm flow may route a client's call of ``operation_id`` to the operator."""
+    rule = POLICY.get(operation_id)
+    return rule is not None and rule.kind is Class.AWAIT_REQUEST
 
 
 def writes(operation: Operation) -> bool:
@@ -154,25 +262,45 @@ def tool_operation(tool: Tool, arguments: Mapping[str, Any]) -> str:
     return f"{base}.{arguments.get('action')}" if "action" in (tool.schema.get("required") or ()) else base
 
 
+def _carries(arguments: Mapping[str, Any], path: str) -> bool:
+    head, _, rest = path.partition(".")
+    if head not in arguments:
+        return False
+    return not rest or (isinstance(arguments[head], Mapping) and _carries(arguments[head], rest))
+
+
+def never_field(operation_id: str, arguments: Mapping[str, Any]) -> Never | None:
+    """What the first ``NEVER`` field a call of ``operation_id`` carries changes; None when it carries none."""
+    rule = POLICY.get(operation_id)
+    paths = {**(rule.never if rule is not None else {}), **CREATE_NEVER.get(operation_id, {})}
+    return next((what for path, what in paths.items() if _carries(arguments, path)), None)
+
+
 async def refusal(operation_id: str, arguments: Any, *, client_id: str | None, write: bool) -> str | None:
     """The refusal message for an API client's call of ``operation_id``; None when it may make it. ``write`` is the
-    call's class from its typed declaration (``writes``, or a tool's ``risk_of``). Reads pass."""
+    call's class from its typed declaration (``writes``, or a tool's ``risk_of``). Reads pass, except ``NEVER``
+    ones."""
+    rule = POLICY.get(operation_id)
+    if rule is not None and rule.what is not None:  # a NEVER operation, read or write
+        return never_message(rule.what)
     if not write:
         return None
-    grant = ALLOWED.get(operation_id)
-    if grant is None:
-        return MESSAGE
     arguments = arguments if isinstance(arguments, Mapping) else {}
-    if grant.fields is not None and not set(arguments) <= grant.fields:
+    if (what := never_field(operation_id, arguments)) is not None:  # refused whole, whatever else it carries
+        return never_message(what)
+    if rule is None or rule.kind is Class.AWAIT_REQUEST:
         return MESSAGE
-    if grant.own_task and not await _own_task(arguments.get("task_id"), client_id):
+    if rule.fields is not None and not set(arguments) <= rule.fields:
         return MESSAGE
-    if grant.existing_project and "project" in arguments and not await _existing_project(arguments["project"]):
+    if rule.target is Target.OWN_TASK and not await _own_task(arguments.get("task_id"), client_id):
+        return MESSAGE
+    if rule.target is Target.NEW_TASK and not await _existing_project(arguments):
         return MESSAGE
     return None
 
 
 async def _own_task(task_id: Any, client_id: str | None) -> bool:
+    """Whether the task's creating client is exactly ``client_id`` (a task without one is nobody's own)."""
     from ...db import tasks as db_tasks
 
     if not client_id or not isinstance(task_id, str) or not task_id:
@@ -181,10 +309,16 @@ async def _own_task(task_id: Any, client_id: str | None) -> bool:
     return task is not None and task.get("client_id") == client_id
 
 
-async def _existing_project(name: Any) -> bool:
+async def _existing_project(arguments: Mapping[str, Any]) -> bool:
+    """Whether a task creation names a project that exists (by name for the tool, by id for the domain operation);
+    a client creates no project, and a creation that names none is not judged its own."""
     from ...db import projects as db_projects
     from .. import projects
 
+    if "project_id" in arguments:
+        project_id = arguments["project_id"]
+        return isinstance(project_id, str) and bool(project_id) and await db_projects.get_project(project_id) is not None
+    name = arguments.get("project")
     if not isinstance(name, str) or not name.strip():
         return False
     return await db_projects.find_project_by_name(projects.project_name(name)) is not None
@@ -192,5 +326,7 @@ async def _existing_project(name: Any) -> bool:
 
 def import_refusal(data: Mapping[str, Any]) -> str | None:
     """The refusal message for a configuration import an API client stages or applies: any section is the
-    operator's; None for a document of metadata only."""
-    return MESSAGE if any(key not in IMPORT_METADATA for key in data) else None
+    operator's alone; None for a document of metadata only."""
+    if any(key not in IMPORT_METADATA for key in data):
+        return never_message(Never.CONFIGURATION_IMPORT)
+    return None
