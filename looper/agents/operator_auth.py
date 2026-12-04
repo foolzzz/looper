@@ -25,7 +25,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .held_file import HeldFile, Unusable
@@ -38,6 +38,10 @@ TOKEN_FILE = "operator-token"
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 TOKEN_COOKIE_PREFIX = "looper_operator_"  # Not accepted; the server removes it from browsers that still hold one.
 PASSWORD_FILE = "operator-password"
+# The generated password in the clear, until the operator changes it: it sits beside the operator token, which
+# already opens everything this password does.
+CREDENTIALS_FILE = "sign-in-credentials"
+NOTICE_FILE = "auth-notice-v1"
 USER_PATTERN = r"[A-Za-z0-9._-]{1,64}"
 PASSWORD_MIN_CHARS = 8
 SESSION_TTL_SECONDS = 7 * 24 * 3600
@@ -119,7 +123,8 @@ def _read_credential(runtime_root: Path, name: str, held: HeldFile | None, limit
 
 def _read_private(dir_fd: int, name: str, path: Path, limit: int = 4096) -> bytes | None:
     remedy = _remedy(path)
-    kind = {TOKEN_FILE: "token", SESSIONS_FILE: "session store"}.get(name, "password record")
+    kind = {TOKEN_FILE: "token", SESSIONS_FILE: "session store",
+            CREDENTIALS_FILE: "sign-in record"}.get(name, "password record")
     fd = None
     try:
         try:
@@ -240,33 +245,124 @@ def _hash(password: str, *, salt: bytes, n: int, r: int, p: int) -> bytes:
     return hashlib.scrypt(password.encode(), salt=salt, n=n, r=r, p=p, maxmem=64 * 1024 * 1024, dklen=32)
 
 
-def set_password(runtime_root: Path, user: str, password: str) -> None:
+def _check_input(user: str, password: str) -> None:
     if not re.fullmatch(USER_PATTERN, user):
         raise ValueError("user name must contain 1 to 64 letters, digits, dots, underscores or hyphens")
     if len(password) < PASSWORD_MIN_CHARS:
         raise ValueError(f"password must contain at least {PASSWORD_MIN_CHARS} characters")
+
+
+def _write_password(fd: int, runtime_root: Path, user: str, password: str) -> None:
+    """Replace the password record and end every session. The caller holds the lock."""
+    _check_input(user, password)
     salt = secrets.token_bytes(16)
     record = {"user": user, "scheme": "scrypt", "n": 32768, "r": 8, "p": 1,
               "salt": base64.urlsafe_b64encode(salt).decode(),
               "hash": base64.urlsafe_b64encode(_hash(password, salt=salt, n=32768, r=8, p=1)).decode()}
+    # First, so no session outlives the change.
+    _drop_sessions(fd, runtime_root)
+    try:
+        _write_private(fd, PASSWORD_FILE, (json.dumps(record) + "\n").encode())
+    except OSError as exc:
+        path = runtime_root / PASSWORD_FILE
+        raise OperatorTokenError(f"cannot write operator credential {path}: {exc}; {_remedy(path)}") from None
+
+
+def _drop_credentials(dir_fd: int, runtime_root: Path) -> None:
+    """Remove the stored clear-text sign-in: a changed password is the operator's own. The caller holds the lock."""
+    try:
+        os.unlink(CREDENTIALS_FILE, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise OperatorTokenError(f"cannot remove {runtime_root / CREDENTIALS_FILE}: {exc}") from None
+
+
+def set_password(runtime_root: Path, user: str, password: str) -> None:
+    _check_input(user, password)  # Before anything is removed.
     with _locked_root(runtime_root) as fd:
-        # First, so no session outlives the change.
-        _drop_sessions(fd, runtime_root)
-        try:
-            _write_private(fd, PASSWORD_FILE, (json.dumps(record) + "\n").encode())
-        except OSError as exc:
-            path = runtime_root / PASSWORD_FILE
-            raise OperatorTokenError(f"cannot write operator credential {path}: {exc}; {_remedy(path)}") from None
+        _drop_credentials(fd, runtime_root)
+        _write_password(fd, runtime_root, user, password)
 
 
 def clear_password(runtime_root: Path) -> bool:
     """Remove the password and end every browser session; False when no password was set."""
     with _locked_root(runtime_root) as fd:
         _drop_sessions(fd, runtime_root)
+        _drop_credentials(fd, runtime_root)
         try:
             os.unlink(PASSWORD_FILE, dir_fd=fd)
         except FileNotFoundError:
             return False
+        return True
+
+
+@dataclass(frozen=True)
+class Credentials:
+    user: str
+    password: str = field(repr=False)
+
+
+def _generate(fd: int, runtime_root: Path, user: str | None) -> Credentials:
+    credentials = Credentials(user or f"looper-{secrets.token_hex(4)}", secrets.token_urlsafe(18))
+    _write_password(fd, runtime_root, credentials.user, credentials.password)
+    try:
+        _write_private(fd, CREDENTIALS_FILE, (json.dumps({"user": credentials.user,
+                                                          "password": credentials.password}) + "\n").encode())
+    except OSError as exc:
+        raise OperatorTokenError(f"cannot write {runtime_root / CREDENTIALS_FILE}: {exc}") from None
+    return credentials
+
+
+def generate_password(runtime_root: Path, user: str | None = None) -> Credentials:
+    """Replace the password with a random one (and a random user name unless given), kept in the clear in
+    ``CREDENTIALS_FILE`` until the operator changes it."""
+    if user is not None:
+        _check_input(user, "x" * PASSWORD_MIN_CHARS)
+    with _locked_root(runtime_root) as fd:
+        _drop_credentials(fd, runtime_root)
+        return _generate(fd, runtime_root, user)
+
+
+def read_credentials(runtime_root: Path) -> Credentials | None:
+    """The generated sign-in still on disk, or None once the password was changed by hand."""
+    path = runtime_root / CREDENTIALS_FILE
+    data = _read_credential(runtime_root, CREDENTIALS_FILE, None, 4096)
+    if data is None:
+        return None
+    try:
+        value = json.loads(data)
+        user, password = value["user"], value["password"]
+        if not isinstance(user, str) or not isinstance(password, str) or set(value) != {"user", "password"}:
+            raise ValueError
+    except (ValueError, TypeError, KeyError, UnicodeError):
+        raise OperatorTokenError(f"operator credential {path} is not a sign-in record; delete it and run "
+                                 "looper auth set-password --generate") from None
+    return Credentials(user, password)
+
+
+def bootstrap(runtime_root: Path) -> bool:
+    """The first start of a runtime root: make its token and, unless a password is already there, a generated
+    sign-in. True only for the process that did it; concurrent starts wait on the root lock and see False. A root
+    that has a token is never touched, so an existing installation keeps what it has."""
+    with _locked_root(runtime_root) as fd:
+        if os.path.lexists(runtime_root / TOKEN_FILE):
+            return False
+        generated = not os.path.lexists(runtime_root / PASSWORD_FILE)
+        if generated:
+            _generate(fd, runtime_root, None)  # Before the token: a crash leaves a root that is still "new".
+        ensure_token(runtime_root)
+        return generated
+
+
+def take_notice(runtime_root: Path) -> bool:
+    """True once per runtime root: the first caller creates the marker of the one-time notice."""
+    with _locked_root(runtime_root) as fd:
+        try:
+            marker = os.open(NOTICE_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        except FileExistsError:
+            return False
+        os.close(marker)
         return True
 
 

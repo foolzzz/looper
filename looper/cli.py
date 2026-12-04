@@ -45,6 +45,7 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("serve", None): CommandScope.REFUSE,
     ("doctor", None): CommandScope.REFUSE,
     ("auth", "set-password"): CommandScope.REFUSE,
+    ("auth", "show-password"): CommandScope.REFUSE,
     ("auth", "clear-password"): CommandScope.REFUSE,
     ("auth", "sign-out-everywhere"): CommandScope.REFUSE,
     ("dashboard", None): CommandScope.REFUSE,
@@ -152,12 +153,17 @@ def build_parser() -> argparse.ArgumentParser:
     auth_commands = auth.add_subparsers(dest="auth_command", required=True)
     set_password = auth_commands.add_parser("set-password", allow_abbrev=False,
                                            help="Set the browser sign-in password (prompted without echo).")
-    set_password.add_argument("--user", default="admin", help="User name (default admin).")
+    set_password.add_argument("--user", default=None, help="User name (default admin; with --generate, random).")
+    set_password.add_argument("--generate", action="store_true",
+                              help="Make a random password (and user name) and show it once, instead of prompting.")
+    show_password = auth_commands.add_parser(
+        "show-password", allow_abbrev=False,
+        help="Show the generated sign-in again, until the password is changed.")
     clear_password = auth_commands.add_parser("clear-password", allow_abbrev=False,
                                              help="Remove the browser sign-in password.")
     sign_out = auth_commands.add_parser("sign-out-everywhere", allow_abbrev=False,
                                         help="Sign every browser out.")
-    for command in (set_password, clear_password, sign_out):
+    for command in (set_password, show_password, clear_password, sign_out):
         command.add_argument("--runtime-root", help="Override the default ~/.looper state directory.")
     dashboard = commands.add_parser(
         "dashboard", allow_abbrev=False, help="Open the dashboard in this machine's browser, signed in.",
@@ -559,7 +565,11 @@ def main(argv: list[str] | None = None) -> int:
         if warning:
             print(f"warning: {warning}", file=sys.stderr)
         if args.auth_command == "set-password":
-            return auth_commands.set_password(root, args.user)
+            if args.generate:
+                return auth_commands.generate_password(root, args.user)
+            return auth_commands.set_password(root, args.user or "admin")
+        if args.auth_command == "show-password":
+            return auth_commands.show_password(root)
         return (auth_commands.clear_password(root) if args.auth_command == "clear-password"
                 else auth_commands.sign_out_everywhere(root))
     if args.command == "dashboard":
