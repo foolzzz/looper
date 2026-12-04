@@ -387,10 +387,10 @@ def _indented(text: str) -> str:
 
 
 def completion_message(rows: Sequence[Mapping[str, Any]], *, channel_line: str,
-                       more: Mapping[str, Mapping[str, Any]]) -> str:
+                       more: Mapping[str, Mapping[str, Any]], note: str | None = None) -> str:
     """The ``[COMPLETION]`` message: the ended tasks' facts (``more`` from ``task_facts``), then the contract."""
     lines = ["[COMPLETION] Looper reports tasks that ended. This is not a message from the user, and nobody asked "
-             "you anything.", channel_line, f"Ended tasks ({len(rows)}):"]
+             "you anything.", channel_line, *([note] if note else []), f"Ended tasks ({len(rows)}):"]
     for number, row in enumerate(rows, 1):
         payload = _json(row["payload"])
         task_id, extra = row["task_id"], more.get(row["task_id"]) or {}
