@@ -110,7 +110,7 @@ from . import background_turn, idle_check_turn, manager_budget, triage_backgroun
 from .background_turn import completion_context as _completion_context  # noqa: F401 (router compatibility)
 from .. import lanes, lanes_settings
 from .. import manager_shell_sandbox, manager_work_dir
-from .manager_routing import RouteOutcome, SessionRouter
+from .manager_routing import OperatorRegistryUnavailable, RouteOutcome, SessionRouter
 from . import group_session
 from .. import session_routing, cost_guard, cost_hold_routing, cost_manager
 from ..mid_turn_input import MidTurnInputs
@@ -1025,8 +1025,8 @@ class ManagerAgent:
         self._current: contextvars.ContextVar[ManagerSession | None] = contextvars.ContextVar(
             f"manager_session:{self.agent_id}", default=None)
         self._sessions: dict[str, ManagerSession] = {MAIN_SESSION: ManagerSession(
-            key=MAIN_SESSION, claude=CLAUDE_CODE.resident_session(self.agent_id), claude_runtime=CLAUDE_CODE,
-            last_activity=clock())}
+            key=MAIN_SESSION, route=session_routing.MAIN_KEY, claude=CLAUDE_CODE.resident_session(self.agent_id),
+            claude_runtime=CLAUDE_CODE, last_activity=clock())}
         self._clock = clock
         self._idle_started_at = clock()
         self._mid_turn = MidTurnInputs(self)
@@ -1101,7 +1101,8 @@ class ManagerAgent:
 
     def _session_work_dir(self) -> Path:
         session = self._session_now()
-        if session.key == MAIN_SESSION or (session.scope is not None and session.scope.mode is LaunchMode.FULL):
+        if session_routing.full_capability(session.route) or (
+                session.scope is not None and session.scope.mode is LaunchMode.FULL):
             return self._main_work_dir()
         path = self._session_root() / "work"
         path.mkdir(mode=0o700, exist_ok=True)
@@ -1110,7 +1111,8 @@ class ManagerAgent:
     def _session_environment(self, launch: Launch) -> dict[str, str]:
         env = launch.environment()
         session = self._session_now()
-        if session.key == MAIN_SESSION or (session.scope is not None and session.scope.mode is LaunchMode.FULL):
+        if session_routing.full_capability(session.route) or (
+                session.scope is not None and session.scope.mode is LaunchMode.FULL):
             return env
         root = self._session_root()
         original_home = Path(env.get("HOME", str(Path.home())))
@@ -1192,7 +1194,7 @@ class ManagerAgent:
 
             chat_scope_metrics.session_opened(self.agent_id, "first")
         if saved:
-            if (policy := session_visibility.for_session(session.key, manager_id=self.agent_id)) is not None and (
+            if (policy := session_visibility.for_session(session.route, manager_id=self.agent_id)) is not None and (
                     saved.get("context_policy_version", 0) != policy.version):
                 session.session_id = None
                 session.pending_handoff = session.pending_switch = None
@@ -1216,7 +1218,7 @@ class ManagerAgent:
         if session.key != MAIN_SESSION:
             route = session.route
             scope = session.scope
-            policy = session_visibility.for_session(session.key, manager_id=self.agent_id)
+            policy = session_visibility.for_session(session.route, manager_id=self.agent_id)
             if scope is not None and scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
                 policy = session_visibility.inputs_for(scope)  # the operator group session's input allowlist
             await db_manager_sessions.save({
@@ -1971,7 +1973,7 @@ class ManagerAgent:
         comes back as an ``action``), stored, the tools probed, then the Manager's role, session, agent settings,
         library, prompt and the message Claude is sent. With ``ask`` (the resume retry, or a caller without a chat
         message) only the second half runs."""
-        restricted = session_visibility.for_session(self._session_now().key, manager_id=self.agent_id) is not None
+        restricted = session_visibility.for_session(self._session_now().route, manager_id=self.agent_id) is not None
         activity = list(ask.activity) if ask is not None else []
         activity_cursor = None
         if restricted and ask is not None and ask.turn is not None and (
@@ -1988,7 +1990,7 @@ class ManagerAgent:
                 self._acting(token)
                 return Prepared(action=lambda: self._send_reply(envelope, chat_commands.help_text()))
             gate = NOT_A_REPLY
-            if session_visibility.for_session(self._session_now().key, manager_id=self.agent_id) is not None:
+            if session_visibility.for_session(self._session_now().route, manager_id=self.agent_id) is not None:
                 if (command := parse_profile_command(text)) is not None:
                     await token.keep("persist_user_message", self._persist_user(envelope, text), 10)
                     self._acting(token)
@@ -1997,7 +1999,7 @@ class ManagerAgent:
                     self._acting(token)
                     return Prepared(action=lambda: self._send_reply(
                         envelope, "此会话无法读取任务或待办，请操作员在自己的会话中查看。"))
-            if session_visibility.for_session(self._session_now().key, manager_id=self.agent_id) is None:
+            if session_visibility.for_session(self._session_now().route, manager_id=self.agent_id) is None:
                 # /todo while the "needs you" summary is on: answered by code, never by the model (off: a message).
                 if attention.is_command(text) and await token.step("attention_enabled", attention.enabled()):
                     await token.keep("persist_user_message", self._persist_user(envelope, text), 10)
@@ -2138,7 +2140,7 @@ class ManagerAgent:
             raise ProfileUnavailable(agent_settings.profile_error, agent_settings.profile_source)
         scope = self._session_now().scope
         restricted = (scope.mode is LaunchMode.PLATFORM_TOOLS if scope is not None
-                      else self.agent_id == DEFAULT_MANAGER_ID and self._session_now().key != MAIN_SESSION)
+                      else self.agent_id == DEFAULT_MANAGER_ID and not session_routing.full_capability(self._session_now().route))
         if not restricted:
             await token.step("templates", self._read_templates())
         library = EMPTY_LIBRARY if restricted else await token.step("library", load_installed(
@@ -2171,7 +2173,7 @@ class ManagerAgent:
                                                                    launch.library, session_key=self._session_now().key))
         launch = await token.step("llmrec_attach", llmrec.attach(
             launch, agent_id=self.agent_id, task_id=None, reuse=True, cwd=self._session_work_dir()))
-        if manager_shell_sandbox.applies(self.agent_id, main_session=self._session_now().key == MAIN_SESSION):
+        if manager_shell_sandbox.applies(self.agent_id, key=self._session_now().route):
             if problem := manager_shell_sandbox.unsupported(launch):
                 refusal = manager_shell_sandbox.SandboxRefused(
                     manager_shell_sandbox.RefusalReason.RUNTIME_UNSUPPORTED, problem)
@@ -2829,10 +2831,36 @@ class ManagerAgent:
             await self._bus.publish(completion_events.wake(self.agent_address, target))
             return
         if rows:
-            if routed or lanes_settings.enabled() or admission.enabled():
+            try:
+                named = await self._router.operator_completion(rows[0], batch)  # None unless an operator thread's task
+            except OperatorRegistryUnavailable as exc:
+                await self._registry_give_up(rows, batch, exc)
+                return
+            if named is not None:
+                self._router.dispatch_completion(envelope, rows, batch, operator, key=named.key,
+                                                 fallback=named.fallback)
+            elif routed or lanes_settings.enabled() or admission.enabled():
                 self._router.dispatch_completion(envelope, rows, batch, operator, key=key)
             else:
                 await self._tell_completion(rows, batch)
+
+    async def _registry_give_up(self, rows: list[dict[str, Any]], batch: uuid.UUID, exc: Exception) -> None:
+        """The registry stayed unreadable for claimed completion events: they are not told in main (the thread may be
+        an operator session); their recorded notices go out as for any failed turn, and the log and the task's
+        activity say why."""
+        logger.error("%s: operator_session_registry_unavailable: completion batch %s falls back to its notices: %s",
+                     self._log, batch, exc)
+        try:
+            if rows[0].get("task_id"):
+                await db_activity.insert_activity(
+                    task_id=rows[0]["task_id"], worker=self.agent_id, kind="error",
+                    category=db_activity.ActivityCategory.PROGRESS,
+                    summary="The session registry could not be read, so the completion report was not told "
+                            "in a session; the recorded notice was sent instead.",
+                    metadata={"reason": "operator_session_registry_unavailable"})
+        except Exception:
+            logger.debug("failed to record the registry give-up", exc_info=True)
+        await self._fall_back_completion(batch, "turn_failed", {"rows": rows})
 
     async def scope_config_changed(self, channel_id: str, chat: str, *, stop_now: bool) -> None:
         """Reconcile committed scope changes; failed reads leave current sessions untouched."""
@@ -2848,8 +2876,8 @@ class ManagerAgent:
             logger.exception("%s: cannot reconcile scope configuration; the next message will retry", self._log)
 
     @manager_budget.after_reply
-    async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID) -> None:
-        await background_turn._tell_completion(self, rows, batch)
+    async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID, *, note: str | None = None) -> None:
+        await background_turn._tell_completion(self, rows, batch, note=note)
 
     async def _end_late_completion(self, run: asyncio.Task[str], batch: uuid.UUID, state: dict[str, Any]) -> None:
         await background_turn.end_late(self, run, batch, state, origin=TurnOrigin.COMPLETION,
@@ -2907,17 +2935,24 @@ class ManagerAgent:
         elif event == "recovered":
             logger.info("agent %s is stable again after crash-looping", agent_id)
 
-    async def _load_agent_settings(self, *, fallback: bool = True, wait: bool = True) -> AgentSettings:
+    async def _load_agent_settings(self, *, fallback: bool = True, wait: bool = True,
+                                   operator_thread: str | None = None) -> AgentSettings:
         """The Manager's agent settings (system and role layers), read now; the last ones read when they
         cannot be read (the built-in defaults before any). Without ``fallback`` the read error stays, so a turn
         never runs on a profile the user did not choose."""
         # Scenario sessions share their Manager's profile choice; default routed sessions follow Settings.
-        own = ({"manager_session": False} if self.agent_id == DEFAULT_MANAGER_ID
-               and self._session_now().key != MAIN_SESSION else {})
+        session = self._session_now()
+        own = ({"manager_session": False} if self.agent_id == DEFAULT_MANAGER_ID and session.key != MAIN_SESSION else {})
+        own_thread = operator_thread is None
+        if operator_thread is None and session.route.kind is session_routing.SessionKind.OPERATOR:
+            operator_thread = session.route.chat  # an operator session's profile is the one in its registry row
+        if operator_thread is not None and self.agent_id == DEFAULT_MANAGER_ID:
+            own = {"manager_session": False, "operator_thread": operator_thread}
         agent_settings = await load_agent_settings(AgentType.MANAGER, manager_id=self.agent_id, wait=wait, **own)
         if agent_settings.error is not None:
             return (self._agent_settings or agent_settings) if fallback else agent_settings
-        self._agent_settings = agent_settings
+        if own_thread:  # a view of another session must not replace the cache of the session that runs
+            self._agent_settings = agent_settings
         return agent_settings
 
     async def _runner_limits(self) -> TurnLimits:
@@ -2935,7 +2970,7 @@ class ManagerAgent:
 
     def _composed_prompt(self, agent_settings: AgentSettings) -> SystemPrompt:
         """The Manager's harness, its role prompt, then how to use Looper's tools (no project, no task)."""
-        policy = session_visibility.for_session(self._session_now().key, manager_id=self.agent_id)
+        policy = session_visibility.for_session(self._session_now().route, manager_id=self.agent_id)
         if policy is session_visibility.CLIENT_ALLOWLIST:
             # An API client's session: its own contract and nothing of the operator's layers (harness, profile
             # prompt, role prompt) or of the optional contracts (leads, vault, memory, recognition, research order,
@@ -3001,7 +3036,7 @@ class ManagerAgent:
             contract_name += "+TURN_CONTEXT_CONTRACT"
             contract += "\n" + TURN_CONTEXT_CONTRACT
         if self._config.source_dir is not None and (
-                self._session_now().key == MAIN_SESSION
+                session_routing.full_capability(self._session_now().route)
                 or (scope is not None and scope.mode is LaunchMode.FULL)):
             contract_name += "+SOURCE_LOCATION"
             contract += "\n" + manager_work_dir.source_note(self._config.source_dir)
@@ -3519,6 +3554,20 @@ class ManagerAgent:
         finally:
             self._current.reset(token)
 
+    async def archive_operator_session(self, key: session_routing.SessionKey) -> None:
+        """Stop the process of an archived operator session once its turn lock is free. The session id and the
+        history are kept. A session that was never loaded has nothing to stop."""
+        session = self._sessions.get(key.text)
+        if session is None:
+            return
+        token = self._current.set(session)
+        try:
+            async with self._turn_lock, self._lifecycle_gate:
+                await self._claude.stop()
+            await self._router.changed()
+        finally:
+            self._current.reset(token)
+
     async def _record_new_session(self, envelope: MessageEnvelope, origin: dict[str, Any],
                                   previous: str | None, chosen: str | None = None) -> None:
         """The reset as one of the Manager's runs, under the session it ended (``metadata.session_reset``: who
@@ -3578,13 +3627,24 @@ class ManagerAgent:
             return
         await self._send_reply(envelope, result.text)
 
-    async def session_view(self) -> dict[str, Any]:
-        """The Manager's session and its Agent Profile for the API; the session id is never in it."""
-        main = self._sessions[MAIN_SESSION]  # main's: the session profile is main's
-        if not main.session_loaded:
-            await self._load_session_state(main)
-        saved = await db_agent_sessions.get_session(self.agent_id) or {}
-        effective = await self._load_agent_settings(wait=False)
+    async def _operator_saved(self, row: dict[str, Any]) -> dict[str, Any]:
+        """What ``agent_sessions`` holds for main, for an operator session: its runtime row (when it has run) and
+        the profile chosen in the registry."""
+        stored = await db_manager_sessions.get(self.agent_id, session_routing.operator_key(row["thread_id"]).text) or {}
+        return {**stored, "selected_profile_id": row["selected_profile_id"]}
+
+    async def session_view(self, operator_row: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The Manager's session and its Agent Profile for the API; the session id is never in it. With
+        ``operator_row`` (a registry row), that operator session's."""
+        if operator_row is None:
+            main = self._sessions[MAIN_SESSION]  # main's: the session profile is main's
+            if not main.session_loaded:
+                await self._load_session_state(main)
+            saved = await db_agent_sessions.get_session(self.agent_id) or {}
+        else:
+            saved = await self._operator_saved(operator_row)
+        effective = await self._load_agent_settings(
+            wait=False, operator_thread=None if operator_row is None else operator_row["thread_id"])
         listed = await profile_choices(saved or None, effective)
         selected_id = saved.get("selected_profile_id")
         selected = None
@@ -3642,6 +3702,32 @@ class ManagerAgent:
         await self._record_profile_choice(previous, profile_id, change, origin, via, text, input_text)
         logger.info("%s: Agent Profile of its session %s -> %s (%s) via %s from %s", self._log,
                     previous or "settings", profile_id or "settings", change.value, via, origin.get("channel"))
+        return SessionProfileResult(change, profile_id, name, previous, text)
+
+    async def select_operator_profile(self, row: dict[str, Any], profile_id: str | None) -> SessionProfileResult:
+        """Choose the Agent Profile of one operator session (None: follow the settings), stored in its registry
+        row. Same checks and effect text as ``select_session_profile``; an archived session is refused by the
+        registry (``WrongState``) before anything is written."""
+        from ...db import operator_sessions as db_operator_sessions
+
+        saved = await self._operator_saved(row)
+        previous = saved.get("selected_profile_id")
+        if profile_id is None:
+            settings = await load_agent_settings(AgentType.MANAGER, manager_session=False,
+                                                 manager_id=self.agent_id, wait=False)
+            if settings.profile_error or settings.error:
+                raise RegistryError(settings.profile_error or settings.error or "cannot read the settings")
+            candidate = settings.profile
+        else:
+            candidate = await self._selectable_profile(profile_id)
+        name = display_name({"name": candidate.name, "effort": candidate.effort})
+        if profile_id == previous:
+            return SessionProfileResult(Effect.CURRENT, profile_id, name, previous,
+                                        PROFILE_CURRENT_REPLY.format(name=name))
+        await db_operator_sessions.select_profile(self.agent_id, row["thread_id"], profile_id)
+        change = profile_effect(saved or None, "", candidate)
+        text = PROFILE_EFFECT_REPLIES[change].format(name=name)
+        text = (f"已切换到「{name}」。" if profile_id else f"已改为跟随设置，现在是「{name}」。") + text
         return SessionProfileResult(change, profile_id, name, previous, text)
 
     async def _selectable_profile(self, profile_id: str) -> Any:
@@ -3819,8 +3905,9 @@ class ManagerAgent:
         switch, handoff = self._pending_switch, self._pending_handoff
         # A group's or another sender's chat: only its own (``group_session``). An API client's session keeps main's
         # brief, over the client's own chats only (``_recent_conversations``).
-        if session.key != MAIN_SESSION and session.route.kind is not session_routing.SessionKind.CLIENT:
-            policy = session_visibility.for_session(session.key, manager_id=self.agent_id)
+        if session.key != MAIN_SESSION and session.route.kind not in (session_routing.SessionKind.CLIENT,
+                                                                      session_routing.SessionKind.OPERATOR):
+            policy = session_visibility.for_session(session.route, manager_id=self.agent_id)
             if session.scope is not None and session.scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
                 policy = session_visibility.inputs_for(session.scope)
             if policy is not None and SessionInput.CHAT_OPENING not in policy.inputs:
@@ -3853,6 +3940,9 @@ class ManagerAgent:
         active chats first, each its last messages oldest first, without the message this turn answers; at most
         ``CONVERSATION_MAX_CHARS``. Nothing when none is stored or they cannot be read."""
         # An API client's session reads its own client's chats and no other; main's brief leaves the clients' chats out.
+        # An operator's named session starts empty: it never reads the other dashboard threads.
+        if self._session_now().route.kind is session_routing.SessionKind.OPERATOR:
+            return []
         client = {"client_id": _message_client(envelope)[0]} \
             if self._session_now().route.kind is session_routing.SessionKind.CLIENT else {}
         try:
@@ -4017,7 +4107,7 @@ class ManagerAgent:
         """The resident process's command (``RuntimeAdapter.resident_command``), resuming the saved session."""
         session = self._session_now()
         runtime = launch.runtime
-        if session.key == MAIN_SESSION:
+        if session_routing.full_capability(session.route):
             command = runtime.resident_command(launch.executable(self._config.claude_bin), cwd=self._main_work_dir(),
                                                prompt_file=prompt_file, launch=launch)
         else:
@@ -4040,7 +4130,7 @@ class ManagerAgent:
                                   persona_scope: manager_persona_context.Scope | None = None,
                                   activity: Sequence[str] = ()) -> str:
         scope = self._session_now().scope
-        policy = session_visibility.for_session(self._session_now().key, manager_id=self.agent_id)
+        policy = session_visibility.for_session(self._session_now().route, manager_id=self.agent_id)
         if scope is not None and scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
             policy = session_visibility.inputs_for(scope)
         def allowed(item: SessionInput) -> bool:
@@ -4092,7 +4182,7 @@ class ManagerAgent:
                         persona_scope: manager_persona_context.Scope | None = None) -> list[str]:
         """What every user turn starts with: persona, operator profile, projects, task templates, workflows, ready tasks, open gates
         and active goals, each section ending with a blank line."""
-        if (policy := session_visibility.for_session(self._session_now().key, manager_id=self.agent_id)) is not None:
+        if (policy := session_visibility.for_session(self._session_now().route, manager_id=self.agent_id)) is not None:
             parts = (manager_persona_context.section(self.agent_id, manager_persona_context.Scope.NAME)
                      if SessionInput.PERSONA_NAME in policy.inputs else [])
             if policy is session_visibility.CLIENT_ALLOWLIST:

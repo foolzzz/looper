@@ -61,7 +61,7 @@ SHOWN = 20
 READ_MAX = attention_acks.READ_MAX  # items read before the acknowledged ones are split off
 DELIVERY_WINDOW = timedelta(hours=72)
 # The checks the dashboard's banner shows as a login that fails (web/src/components/claude-check-banner.tsx).
-LOGIN_CHECKS = ("codex_login", "coco_login", "grok_login", "cursor_login", "ttadk")
+LOGIN_CHECKS = ("codex_login", "coco_login", "grok_login", "cursor_login", "agy_login", "ttadk")
 
 StatusChecks = Callable[[], Awaitable[Sequence[Mapping[str, Any]]]]
 CatchupChecks = Callable[[], Sequence[Mapping[str, Any]]]

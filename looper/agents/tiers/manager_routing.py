@@ -56,6 +56,21 @@ BUSY_REPLY = "现在同时运行的会话已满，这条消息没有处理，请
 SCOPE_UNAVAILABLE_REPLY = "这个群的能力范围设置现在用不了，没有执行任何操作；请操作者检查这个群的范围。"
 
 
+OPERATOR_ARCHIVED_REPLY = "这个会话已归档，消息没有处理。恢复它后再发。"
+ARCHIVED_ORIGIN_NOTE = ("[Looper] This task was started in a dashboard session that has since been archived; it is "
+                        "answered in the main session.")
+
+
+class CompletionFallback(StrEnum):
+    SESSION_ARCHIVED = "session_archived"  # the task's dashboard session was archived: its completion goes to main
+
+
+@dataclass(frozen=True)
+class CompletionRoute:
+    key: SessionKey
+    fallback: CompletionFallback | None
+
+
 class RouteOutcome(StrEnum):
     ANSWERED = "answered"
     HELD = "held"
@@ -63,6 +78,13 @@ class RouteOutcome(StrEnum):
 
 class IdentityUnavailable(Exception):
     """The identity store failed: retain the message instead of choosing main."""
+
+
+REGISTRY_READ_ATTEMPTS = 3  # reads of the operator session registry for a claimed completion, RETRY_SECONDS apart
+
+
+class OperatorRegistryUnavailable(Exception):
+    """The operator session registry could not be read after the allowed attempts."""
 
 
 class CompletionState(StrEnum):
@@ -76,6 +98,7 @@ class _Completion:
     envelope: MessageEnvelope
     rows: list[dict[str, Any]]
     batch: uuid.UUID
+    note: str | None = None
     state: CompletionState = CompletionState.QUEUED
     deadline: asyncio.TimerHandle | None = None
 
@@ -207,6 +230,8 @@ class SessionRouter:
             return None
         if kind is MessageType.USER_MESSAGE and (client := self._client_session(envelope)) is not None:
             return client  # an API client has a session of its own, with routing on or off
+        if kind is MessageType.USER_MESSAGE and (named := await self._operator_session(envelope)) is not None:
+            return named  # a registered dashboard thread has its operator session (or its archived-thread reply)
         if kind is MessageType.COMPLETION_DUE and (lanes_settings.enabled() or admission.enabled()):
             return None  # claim in the loop; only the claimed batch joins the background lane
         if not self._fronts():
@@ -251,6 +276,70 @@ class SessionRouter:
         client_id, _name = _message_client(envelope)
         return None if client_id is None else self.session(session_routing.client_key(client_id))
 
+    async def _operator_row(self, origin: dict[str, Any], *, attempts: int | None = None) -> dict[str, Any] | None:
+        """The registry row of the operator session a web chat is bound to; None when the chat is not one (another
+        Manager, another channel, or not an ``op-`` thread: no registry read) or has no row. A read error is retried
+        until it succeeds: a message is never sent to main because the registry could not be read. With ``attempts``
+        (the completion path, which holds claimed events) it gives up after that many reads with
+        ``OperatorRegistryUnavailable``; the caller falls back to the recorded notice, never to main."""
+        from ...db import operator_sessions
+        from ..managers_api import DEFAULT_MANAGER_ID
+        from .. import completion_events
+
+        chat = origin["chat"]
+        if self._agent.agent_id != DEFAULT_MANAGER_ID or origin["channel"] != session_routing.OPERATOR_CHANNEL \
+                or not isinstance(chat, str) or session_routing.OPERATOR_THREAD.fullmatch(chat) is None:
+            return None
+        tried = 0
+        while True:
+            try:
+                return await operator_sessions.get(self._agent.agent_id, chat)
+            except Exception as exc:
+                tried += 1
+                if attempts is not None and tried >= attempts:
+                    raise OperatorRegistryUnavailable(str(exc)) from exc
+                logger.warning("%s: cannot read the operator session registry; trying again", self._agent._log,
+                               exc_info=True)
+                await asyncio.sleep(completion_events.RETRY_SECONDS)
+
+    async def _operator_session(self, envelope: MessageEnvelope) -> ManagerSession | RouteOutcome | None:
+        """The operator session a dashboard message belongs to: the default Manager's, for a web message that carries
+        no API client and whose thread is registered. Active: that session. Archived: the message gets a reply and
+        no session takes it. Not registered: None (main, as before)."""
+        from .manager import _message_client, _message_origin
+
+        origin = _message_origin(envelope)
+        if _message_client(envelope)[0] is not None:
+            return None
+        row = await self._operator_row(origin)
+        if row is None:
+            return None
+        if row["state"] == "archived":
+            await self._agent._send_reply(envelope, OPERATOR_ARCHIVED_REPLY, error="session_archived")
+            return RouteOutcome.ANSWERED
+        return self.session(session_routing.operator_key(row["thread_id"]))
+
+    async def completion_route(self, origin: dict[str, Any], *, attempts: int | None = None) -> CompletionRoute:
+        """Where the completion of a task started in ``origin`` is told: the operator session its dashboard thread is
+        bound to; main with ``SESSION_ARCHIVED`` when that session was archived; else ``completion_key``'s answer.
+        The registry is read again every time."""
+        row = await self._operator_row(origin, attempts=attempts)
+        if row is not None:
+            if row["state"] == "archived":
+                return CompletionRoute(session_routing.MAIN_KEY, CompletionFallback.SESSION_ARCHIVED)
+            return CompletionRoute(session_routing.operator_key(row["thread_id"]), None)
+        return CompletionRoute(await self._plain_completion_key(origin), None)
+
+    async def operator_completion(self, row: dict[str, Any], batch: uuid.UUID) -> CompletionRoute | None:
+        """The route of a claimed completion whose thread is a registered operator session; None for every other
+        completion (no registry read unless the chat is an ``op-`` thread of the default Manager's web channel)."""
+        from .manager import _completion_origin
+
+        origin = _completion_origin(row, self._agent.agent_address, batch)
+        if await self._operator_row(origin, attempts=REGISTRY_READ_ATTEMPTS) is None:
+            return None
+        return await self.completion_route(origin, attempts=REGISTRY_READ_ATTEMPTS)
+
     def dispatch(self, session: ManagerSession, envelope: MessageEnvelope) -> None:
         """Queue ``envelope`` for ``session``'s worker, started on first use."""
         self._enqueue(session, envelope)
@@ -287,6 +376,8 @@ class SessionRouter:
             label = session_routing.resident_label(self._agent.agent_id, key)
             sessions[key.text] = ManagerSession(key=key.text, route=key, claude=CLAUDE_CODE.resident_session(label),
                                                 claude_runtime=CLAUDE_CODE, last_activity=self._agent._clock(), scope=scope)
+            if (ops := self._agent.ops) is not None:
+                ops.bind_route(key)
             if scope is not None and scope.mode is chat_scopes.LaunchMode.PLATFORM_TOOLS:
                 session_visibility.register_scoped(self._agent.agent_id, key.text,
                                                    session_visibility.inputs_for(scope))
@@ -536,6 +627,9 @@ class SessionRouter:
         return True
 
     async def completion_key(self, origin: dict[str, Any]) -> SessionKey:
+        return (await self.completion_route(origin)).key
+
+    async def _plain_completion_key(self, origin: dict[str, Any]) -> SessionKey:
         if session_routing.scoped(self._agent.agent_id) and origin["group"]:
             kind = chat_scopes.PrincipalKind.PERSON if origin["sender"] else chat_scopes.PrincipalKind.BOT
             key, scope = await self._resolve_scope(origin, kind)
@@ -590,7 +684,8 @@ class SessionRouter:
         return await self._operator_id(channel_id)
 
     def dispatch_completion(self, envelope: MessageEnvelope, rows: list[dict[str, Any]], batch: uuid.UUID,
-                            operator: str | None, *, key: SessionKey | None = None) -> None:
+                            operator: str | None, *, key: SessionKey | None = None,
+                            fallback: CompletionFallback | None = None) -> None:
         """Queue a claimed batch on the session of the event actually taken, never an earlier peek."""
         from .manager import _completion_origin
 
@@ -608,9 +703,11 @@ class SessionRouter:
             if self._agent.agent_id != DEFAULT_MANAGER_ID and not origin["group"]:
                 key = session_routing.MAIN_KEY
         key = self._collapse(key)
-        session = (self.session(key, self._completion_scopes.get(key.text)) if self._fronts()
-                   else self._agent._sessions[MAIN_SESSION])
-        item = _Completion(envelope, rows, batch)
+        session = (self.session(key, self._completion_scopes.get(key.text))
+                   if self._fronts() or session_routing.always_routed(key) else self._agent._sessions[MAIN_SESSION])
+        if fallback is not None:
+            logger.info("%s: completion batch %s goes to main: %s", self._agent._log, batch, fallback.value)
+        item = _Completion(envelope, rows, batch, note=ARCHIVED_ORIGIN_NOTE if fallback is not None else None)
         self._completion_ids.add(envelope.message_id)
         self._enqueue(session, item)
         if lanes_settings.enabled():
@@ -679,6 +776,33 @@ class SessionRouter:
 
     # --- The workers ---
 
+    async def _archived_while_queued(self, item: MessageEnvelope | _Completion) -> bool:
+        """Whether an item queued for an operator session was overtaken by its archiving, and so was dealt with here:
+        a user message gets the archived reply, a completion goes to main with the archived-origin note. The
+        registry row is read again for every item; a completion whose read keeps failing is left to its own
+        bounded path (``operator_completion``), which never routes to main either."""
+        from .manager import _completion_origin, _message_origin
+
+        agent = self._agent
+        try:
+            if isinstance(item, _Completion):
+                origin = _completion_origin(item.rows[0], agent.agent_address, item.batch)
+                row = await self._operator_row(origin, attempts=REGISTRY_READ_ATTEMPTS)
+            else:
+                row = await self._operator_row(_message_origin(item))
+        except OperatorRegistryUnavailable:
+            return False
+        if row is None or row["state"] != "archived":
+            return False
+        if isinstance(item, _Completion):
+            item.note = ARCHIVED_ORIGIN_NOTE
+            return await self._redispatch(item)
+        await agent._send_reply(item, OPERATOR_ARCHIVED_REPLY, error="session_archived")
+        if agent._bus is not None:
+            agent._bus.settle_handled(item)
+        self._principals.pop(item.message_id, None)
+        return True
+
     async def _work(self, session: ManagerSession) -> None:
         agent = self._agent
         agent._current.set(session)  # this task's turn code reads and writes this session
@@ -691,9 +815,11 @@ class SessionRouter:
                 if session.retired is not None:
                     await self._end_retired(session, first=item)
                     break
+                if isinstance(item, _Completion) and item.state is not CompletionState.QUEUED:
+                    continue
+                if session.route.kind is SessionKind.OPERATOR and await self._archived_while_queued(item):
+                    continue  # archived after it was queued: no process starts for it
                 if isinstance(item, _Completion):
-                    if item.state is not CompletionState.QUEUED:
-                        continue
                     item.state = CompletionState.STARTED
                     self._cancel_deadline(item)
                 envelope = item.envelope if isinstance(item, _Completion) else item
@@ -745,7 +871,7 @@ class SessionRouter:
                 self._handling[session.key] = envelope
                 try:
                     if isinstance(item, _Completion):
-                        await agent._tell_completion(item.rows, item.batch)
+                        await agent._tell_completion(item.rows, item.batch, **({"note": item.note} if item.note else {}))
                     else:
                         await agent._handle(envelope)
                 except Exception:
