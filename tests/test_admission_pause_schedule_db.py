@@ -81,7 +81,6 @@ def test_a_paused_lane_defers_the_firing_alerts_once_and_fires_it_after_the_paus
                 "started": None, "deferred": 1, "waiting": 0}
 
             env.clock.now = resets + timedelta(seconds=1)
-            usage_windows.clear_cache()
             await env.scheduler.tick()
             await _settle()
             [run] = await env.runs(sid)

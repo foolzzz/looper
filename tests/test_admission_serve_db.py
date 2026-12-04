@@ -63,7 +63,7 @@ if step:
                 api_error_params=dict(rate_limit_info=dict(status="rejected",resetsAt=reset,rateLimitType="seven_day",
                     overageStatus="rejected",isUsingOverage=False),plan_limit_line=line),
                 message=dict(model="<synthetic>",role="assistant",type="message",stop_reason="stop_sequence",
-                    content=[dict(type="text",text=line)],usage=dict(input_tokens=0,output_tokens=0))),flush=True)
+                    content=[dict(type="text",text=line)],usage=dict(input_tokens=0,output_tokens=0)))),flush=True)
         print(json.dumps(dict(type="result",subtype="error_during_execution",is_error=True,
             api_error="usage_limit_reached",api_error_status=429,api_error_type="rate_limit_error",
             num_turns=1,result="synthetic quota exhausted")),flush=True)
