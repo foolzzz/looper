@@ -195,3 +195,60 @@ def test_an_unusable_session_key_means_no_session(tmp_path: Path, caplog: pytest
     with pytest.raises(operator_auth.OperatorTokenError):
         fresh.create(operator_auth.LINK_SESSION)
     assert session_id not in caplog.text
+
+
+# --- on real sockets ---------------------------------------------------------------------------------------------
+
+
+def _own_address() -> str | None:
+    """This machine's address on its default route (no packet is sent), or None when it has none besides loopback."""
+    import ipaddress
+    import socket
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 9))
+            address = probe.getsockname()[0]
+    except OSError:
+        return None
+    return None if ipaddress.ip_address(address).is_loopback else address
+
+
+@pytest.mark.parametrize("bind", ["127.0.0.1", "own"])
+def test_tokens_work_from_the_machine_itself_on_a_real_socket(tmp_path: Path, bind: str) -> None:
+    from types import SimpleNamespace
+
+    from looper.agents.http_server import AgentHTTPServer
+    from tests.test_operator_auth import ManagerOps
+
+    host = _own_address() if bind == "own" else bind
+    if host is None:
+        pytest.skip("this machine has no address besides loopback")
+
+    async def run() -> None:
+        (tmp_path / "index.html").write_text("<html>dashboard</html>")
+        server = AgentHTTPServer(host=host, port=0, operator_token=TOKEN, static_dir=tmp_path, runtime_root=tmp_path,
+                                 web_adapter=SimpleNamespace(), task_router=SimpleNamespace(),
+                                 supervisor=SimpleNamespace(), manager_ops=ManagerOps())
+        await server.start()
+        try:
+            port = server._server.sockets[0].getsockname()[1]
+
+            async def get(path: str, token: str) -> int:
+                # What Looper's own callers send: the address the server was told to use, as Host.
+                reader, writer = await asyncio.open_connection(host, port)
+                authority = f"{host}:{port}"
+                writer.write(f"GET {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                             .encode())
+                await writer.drain()
+                raw = await asyncio.wait_for(reader.read(), timeout=5)
+                writer.close()
+                return int(raw.split()[1])
+
+            assert await get("/api/agent/v1/tools", AGENT) == 200
+            assert await get("/api/nothing-here", TOKEN) == 404  # the operator token is taken: the path is unknown
+            assert await get("/api/agent/v1/tools", "wrong") == 401
+        finally:
+            await server.stop()
+
+    asyncio.run(run())
