@@ -36,6 +36,8 @@ class SetRefusal(str, Enum):
 
 
 # Every ``Incompatibility`` code a profile refusal may put in ``details.reasons``.
+# ``restricted_sessions_unsupported`` is a save-time warning on the Manager entry rather than a
+# ``model_uses.set`` refusal, so no expectation row lists it; it still belongs to the source enum.
 INCOMPATIBILITY_REASONS = (
     "runtime_lacks_no_tools",
     "runtime_lacks_resident_session",
@@ -49,6 +51,7 @@ INCOMPATIBILITY_REASONS = (
     "provider_disabled",
     "api_key_missing",
     "price_blocks_cap",
+    "restricted_sessions_unsupported",
 )
 
 _NO_TOOLS = (
