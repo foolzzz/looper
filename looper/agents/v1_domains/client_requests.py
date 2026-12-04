@@ -23,15 +23,15 @@ RESULTS = {}
 OPERATIONS = (
     Operation("client_requests.list", "POST", "/api/v1/client_requests/list",
               "List the requests API clients made for the operator.",
-              "List the requests API clients made for the operator, newest first, as the operator reads them. "
-              "Operator only.",
+              "List the requests API clients made for the operator. Newest first, as the operator reads them; "
+              "operator only.",
               _object({"state": {"type": "string", "enum": list(db_requests.STATES)}, "request_id": _REQUEST_ID,
                        "limit": {"type": "integer", "minimum": 1, "maximum": 200}}, [], closed=True),
               _object({"requests": _array(_VIEW)}, closed=True), risk="read", operator_only=True),
     Operation("client_requests.confirm", "POST", "/api/v1/client_requests/confirm",
               "Confirm a client's request and apply it as that client.",
-              "Confirm a client's request and apply it, once, as that client. Operator only. It shows what the client "
-              "asked for before it applies anything.",
+              "Confirm a client's request and apply it as that client. It applies once, operator only, and shows "
+              "what the client asked for before it applies anything.",
               _object({"request_id": _REQUEST_ID}, closed=True),
               _object({"request_id": _STR, "state": _STR, "result": {}}, closed=True),
               risk="high", confirms=True, operator_only=True),
@@ -43,8 +43,8 @@ OPERATIONS = (
               _object({"request_id": _STR, "state": _STR}, closed=True), risk="write", operator_only=True),
     Operation("client_requests.status", "POST", "/api/v1/client_requests/status",
               "Read the outcome of a request this client made.",
-              "Read the outcome of a request this client made: its state, why it ended and, once applied, the "
-              "result. A client reads only its own requests; any other id is not_found.",
+              "Read the outcome of a request this client made. It gives its state, why it ended and, once applied, "
+              "the result; a client reads only its own requests, any other id is not_found.",
               _object({"request_id": _REQUEST_ID}, closed=True), _STATUS, risk="read"),
 )
 
