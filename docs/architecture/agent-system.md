@@ -2457,6 +2457,21 @@ Every way Looper ends an agent goes through `looper/agents/proc_tree.py`:
   same way. The next start ends what such an exit leaves: the agents'
   processes (`proc_tree.sweep`) and their records (`end_unfinished_records`).
 
+Closing a runner joins the tool calls the runner had already started, but only
+for a bounded time, and it never retries one. A normal stop (a user's stop, a
+finished task, an idle runner being disposed) waits at most `TOOL_JOIN_SECONDS`
+(30 s). A service stop waits at most `SHUTDOWN_TOOL_JOIN_SECONDS` (2 s), because
+that wait adds straight to the downtime. The shorter bound is switched on at the very start of the
+service shutdown (before agents close their own turns) and every wait reads the bound in force when it starts; a keeper cannot take over, since
+keepers hold only Claude Code Worker and Reviewer processes, not runner
+connections. A call still running at the bound is cancelled and abandoned. The
+turn closes as failed (a lost connection stays `lost`), and the tool result
+the model sees and the result event the operator sees both say that the
+tool did not return before the runner closed, that its result is unknown, and
+that it was not retried. A result an abandoned call returns later is
+discarded with one log line (tool, call id, trace id, seconds late) and is
+never written into the closed turn.
+
 A user's stop of a Manager turn (`ManagerAgent.stop_turn`) is the one stop
 that does not end the session. It ends the turn, as Esc does in Claude Code;
 it does not hunt down the processes the turn started:
@@ -7468,8 +7483,8 @@ it to a chat (`origin = schedule`, `dm` for an allowlisted direct chat, `group`
 for a bound chat; only a run that ended its task, and only when `notify` sends
 that run's message). The row keeps the notice it stands for (`fallback`) and a
 `dedupe_key` (the `GOAL_STATUS` message's id, or `schedule_run:<run id>`).
-With the system setting `manager.completion_turns` at `off` (the default)
-every row is `skipped` with reason `off`: the notice is sent exactly as before
+With the system setting `manager.completion_turns` set to `off` (the earlier
+default; `dm_only` is the default now) every row is `skipped` with reason `off`: the notice is sent exactly as before
 and `sent_at` records that it was handed to the channel. A replayed message
 finds its row and sends nothing, unless `sent_at` is empty; a database that
 cannot be written logs the failure and sends the notice anyway. Rows older
@@ -7501,7 +7516,10 @@ recorded code notice is delivered; a schedule run whose message waits in that
 session does the same. This reason is not one of the failing-turn warnings.
 A schedule's run message to an allowlisted direct chat (only a run that
 ended its task, and only when `notify` sends it) is `pending` for the default
-Manager (`skipped` with `withheld_not_operator` when that chat is not the
+Manager only when `dm_only` is stored explicitly
+(`completion_turns_for_schedules()`; `completion_turns_is_default` is false
+then). Under the unset default it is `skipped` with `off`
+(`skipped` with `withheld_not_operator` when that chat is not the
 operator's and session routing is off); to a chat bound to a Manager it is
 `skipped` with `group_chat`. A
 pending event is due 60 seconds after it was recorded (`due_at`): the chat's
@@ -10551,7 +10569,7 @@ files and historical rows stay.
 Deployment settings are the ops file, `<runtime root>/ops/server.toml`
 (`looper/ops_config.py`). `--config` on `looper serve`, `doctor`, `config init-ops` and `service install` names
 another file. The keys are `[database] url`, `[server]` `host`, `port`,
-`public_url` and `log_level` (`debug`, `info`, `warning`, `error`), `[backup]`
+`public_url`, `log_level` (`debug`, `info`, `warning`, `error`), `loop_stack_seconds` (default 1.0: the event-loop watchdog logs the loop thread's stack) and `loop_count_seconds` (default 0.25: blocks from this long are counted and summarised in one `loop blocks` line per minute), `[backup]`
 `pg_dump`, `command` (an argv array; `{dbname}` and `{user}` are filled
 in), `verify_command` (an argv array that lists the dump read on stdin like
 `pg_restore --list`) and `messages` (`"off"` by default, omitted from the file;
@@ -12062,7 +12080,8 @@ implementation supplies it and is retested.
   Catch-up items in Attention read only `registry.catchup_checks()`, without
   additional status checks or their PostgreSQL reads. Dropped windows remain visible for
   `DELIVERY_WINDOW` (72 hours) from `recorded_at`; reads filter expired entries
-  and inbox status refreshes clean them up. There is no acknowledgement control.
+  and inbox status refreshes clean them up. A catch-up gap can be acknowledged like any Needs you item
+  ([Needs you: acknowledging items](#needs-you-acknowledging-items)); it shows again when its detail changes or after 24 hours.
   Thread containers use the same raw history API;
   no message search or search scopes are required. Raw parent/root ids take the
   same gate routing path as live replies.
