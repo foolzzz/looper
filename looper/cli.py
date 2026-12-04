@@ -566,9 +566,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"warning: {warning}", file=sys.stderr)
         if args.auth_command == "set-password":
             if args.generate:
+                if os.environ.get(child_env.AGENT_RUN_ENV):
+                    print("error: looper auth set-password --generate is the operator's own; run it in your own "
+                          "terminal", file=sys.stderr)
+                    return 4
                 return auth_commands.generate_password(root, args.user)
             return auth_commands.set_password(root, args.user or "admin")
         if args.auth_command == "show-password":
+            if os.environ.get(child_env.AGENT_RUN_ENV):
+                print("error: looper auth show-password is the operator's own; run it in your own terminal",
+                      file=sys.stderr)
+                return 4
             return auth_commands.show_password(root)
         return (auth_commands.clear_password(root) if args.auth_command == "clear-password"
                 else auth_commands.sign_out_everywhere(root))
