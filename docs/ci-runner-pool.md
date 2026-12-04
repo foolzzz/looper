@@ -110,6 +110,19 @@ shards go back to the pool.
 Only the long test shards, and the summary after successful pool shards, can move. `changes`, `route`, the
 watchdog, the dashboard, provenance and bridge jobs stay hosted.
 
+### Rerunning failed tests once (pool shards only)
+
+When a pool shard's pytest run ends with failed tests, the job reruns only those tests once (`pytest --last-failed`,
+same selection, workers and environment) and passes only if every one of them passes the second time. A test that
+failed again, a rerun that did not cover a failed test, more than 25 failures, less than 3 minutes left before the
+test deadline, and a first run that ended without a failed test (interrupted, crashed) all fail the shard as before.
+Hosted shards and the dashboard job (vitest, hosted only) are unchanged.
+
+Tests that failed first and passed on the rerun are listed in the job summary and written to a `flaky-<run id>-<shard>`
+artifact (test id, first error line, run URL; kept 14 days). `scripts/ci/flaky_report.py` reads the last 7 days of these
+artifacts with the `gh` CLI (read-only) and prints the tests that were rerun-passed at least `--min` times (default 3);
+it creates no issue or comment.
+
 ### Memory of a pool shard
 
 Each pool shard's database is a Docker service container with two explicit limits: its data directory is a tmpfs
