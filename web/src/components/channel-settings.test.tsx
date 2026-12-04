@@ -43,7 +43,10 @@ describe("Lark bot-token settings", () => {
   it("shows the bot app without a profile, masked secret, sender names and incomplete search warning", async () => {
     await act(async () => root.render(<ChannelsSection />));
     expect(container.textContent).toContain("Example bot (cli_example)");
-    expect(container.textContent).not.toContain("profile");
+    // A lark_bot channel has no lark-cli profile field and the empty bot profile is not rendered.
+    expect(container.textContent).not.toContain("lark-cli's active profile");
+    expect(container.textContent).not.toContain(", profile");
+    expect([...container.querySelectorAll("label")].map((node) => node.textContent)).not.toContain("Profile");
     expect(container.textContent).toContain("Allowed person");
     expect(container.textContent).toContain("Refused person");
     const label = [...container.querySelectorAll("label")].find((node) => node.textContent === "App secret")!;
@@ -62,6 +65,14 @@ describe("Lark bot-token settings", () => {
     });
     expect(container.textContent).toContain("Nobody found");
     expect(container.textContent).toContain("Only part of the directory was searched: use the person's email.");
+  });
+
+  it("explains that My ID decides the operator's group session when the profile is on", async () => {
+    await act(async () => root.render(<ChannelsSection />));
+    const label = [...container.querySelectorAll("label")].find((node) => node.textContent === "My ID")!;
+    const help = label.parentElement!.querySelector("p")!;
+    expect(help.textContent).toContain("full-capability session");
+    expect(help.textContent).toContain("restricted platform-tools session");
   });
 
   it("picks My ID among the allowlisted senders and saves it with the config", async () => {

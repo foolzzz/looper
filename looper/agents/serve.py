@@ -185,7 +185,10 @@ def _lark_adapter_from_config(config: dict[str, Any], runtime_root: Path, *,
     async def rejected(sender_id: str, chat_id: str | None) -> None:
         await record_rejected(channel_id, sender_id, chat_id=chat_id)
 
+    from .channels.lark_transport import event_line_cap
+
     return LarkChannelAdapter(profile=config.get("profile") or "", runtime_root=runtime_root, allowlist=allowlist,
+                              max_event_bytes=event_line_cap(config.get("max_event_bytes")),
                               on_rejected=rejected, bot_open_id=bot_open_id, bot_app_id=bot_app_id, channel_id=channel_id,
                               manager_id=manager_id, manager_running=manager_running,
                               resolve_chat=resolve_chat, stop_chat=stop_chat)
@@ -1482,6 +1485,9 @@ def _pending_advisory_checks() -> list[list[self_check.Check]]:
         (("lark_cli", "Lark channel"),), (("git", "git"),), (("projects_root", "Projects root"),),
         (("provider_limits", "Provider quotas"),),
     )
+    from .runtimes import agy as agy_runtime
+    if agy_runtime.enabled():
+        groups += ((("agy_login", "Agy login"),),)
     if admission.enabled():
         groups += ((("admission", "Account admission"),),)
     from . import failure_handling, failures
@@ -1523,6 +1529,9 @@ async def _advisory_startup_checks(snapshot: list[dict[str, str]], database: sel
             self_check.provider_limit_checks(),
         )
         # Keep the disabled path's checks unchanged; every enabled probe needs its own slots.
+        from .runtimes import agy as agy_runtime
+        if agy_runtime.enabled():
+            probes += (self_check.agy_login_check(),)
         if admission.enabled():
             probes += (self_check.admission_checks(),)
         from . import failure_handling, failures
