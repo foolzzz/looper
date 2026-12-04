@@ -3025,7 +3025,20 @@ Manager tools.
   as the operator and can read the token from its own memory); the token only works against this
   gateway, for that session, during a turn; a same-user process that can attach to the dsh process
   can still read its memory. The step's
-  output, usage and session id are recorded as on the runner path. A Worker whose Agent Profile pins plugins
+  output, usage and session id are recorded as on the runner path. A read-only Worker is composed with `read`,
+  `glob` and `grep` only: no shell plugin, no writer, and the guard (told `readOnly`) refuses any other call with the
+  runner path's read-only denial and refuses to start with an allowlist that names a writer or the shell. Every tool
+  but the shell runs under the deadline of `tool-deadlines.json` (the file the runner path reads; the shell keeps its
+  own). A message sent while the turn runs is queued in a per-session mailbox and delivered by a Looper-shipped steer
+  plugin, loaded only when the API server listens on loopback (a wider bind starts no steering): the plugin's token sits in
+  the session's 0600 patch file, which the model's shell can read as the operator, and it can fetch that session's
+  messages and hand ids back, and nothing else (no route takes text, so a leaked token cannot enqueue; it can delay or
+  swallow this session's own steer messages, and reaches no other session). The plugin
+  calls `agent.steer` only while the agent is running a turn; a message it finds with no turn running is handed back
+  and reported as `steer_dropped` (kept for the Planner's decision) instead of opening a turn. A message counts as
+  delivered (`steer_applied`) only when Looper sees it as a `user/message` event with the `looper-steer` source, and is
+  offered again until then.
+  A Worker whose Agent Profile pins plugins
   takes this path with a launch plan made when the run launches: the operator's switch is read then, every plugin
   is verified against the store (a changed byte, a missing or unselected version refuses the launch before any
   model process starts), the stored trees are referenced read-only from a fresh per-launch DSH home, the guard
@@ -3047,8 +3060,7 @@ Manager tools.
   token arrives over an inherited descriptor as described above. The turn is a launch-time constant, so a role that
   spans several turns must take it from Looper's channel per call before it uses this plugin. A user plugin cannot
   register `looper_*` tools. Answers are bounded to 100 KB as on the runner path. The Worker adapter does not hand
-  the plugin platform tools yet: a run that has a token also keeps a session, which this path refuses. Per-request
-  steering, agent rooms and read-only runs are not on this path yet.
+  the plugin platform tools yet: a run that has a token also keeps a session, which this path refuses. Agent rooms are not on this path yet.
   Resident sessions and worker sessions each have a ceiling of
   `min(8, available memory / cost)` (8 when available memory cannot be read).
   `cost` is the largest measured RSS of a running session's process tree, or the
@@ -3065,8 +3077,8 @@ Manager tools.
   `shutdown`, closes stdin, then SIGTERM, and SIGKILL after three seconds.
   Startup sweeps processes recorded by pid and start time and does not touch a
   reused pid. A message sent while a turn is running is a follow-up for the
-  next turn, not an in-trace steer. Platform tools, admission, the read-only
-  guard, plugins and cancel have no behaviour on this path yet. Selecting
+  next turn, not an in-trace steer (the experimental Worker path above steers through its plugin).
+  Platform tools, admission, plugins and cancel have no behaviour on this path yet. Selecting
   `"sdk"` does not start the Node runner, and a runner failure still does not
   fall back to the CLI.
 
