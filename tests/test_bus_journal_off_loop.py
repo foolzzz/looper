@@ -408,3 +408,50 @@ def test_a_mark_taken_without_waiting_is_written_before_shutdown_returns(tmp_pat
         assert [e.message_id for e in bus.journal.undelivered()] == [second.message_id]
 
     _run(run())
+
+
+def test_draining_an_empty_queue_does_not_yield_the_event_loop(tmp_path: Path) -> None:
+    """Nothing to mark means no hop to the file-IO pool: a caller that drains an empty queue (a task assignment)
+    keeps the loop, as it did when the drain was synchronous."""
+    async def run() -> None:
+        bus = MessageBus(tmp_path)
+        ran: list[str] = []
+        asyncio.get_running_loop().call_soon(ran.append, "other")
+        assert await bus.drain_queue("nobody") == []
+        assert ran == []  # the other callback has not had a turn
+        await asyncio.sleep(0)
+        assert ran == ["other"]
+
+    _run(run())
+
+
+def test_a_queued_mark_lands_on_disk_before_shutdown_returns(tmp_path: Path) -> None:
+    """Read back with a fresh journal (a restart without compaction): the mark is on disk, and shutdown waited for a
+    write that was held on the pool."""
+    async def run() -> None:
+        bus = MessageBus(tmp_path)
+        first, second = _user(), _user()
+        bus.journal.append(first)
+        bus.journal.append(second)
+        release = threading.Event()
+        real = MessageJournal.mark_delivered_many
+
+        def held(self: MessageJournal, ids: Any) -> None:
+            release.wait(5)
+            real(self, ids)
+
+        monkey = pytest.MonkeyPatch()
+        monkey.setattr(MessageJournal, "mark_delivered_many", held)
+        try:
+            bus.settle_soon([first.message_id])
+            shutdown = asyncio.ensure_future(bus.shutdown())
+            await asyncio.sleep(0.2)
+            assert not shutdown.done()  # waiting for the held write
+            release.set()
+            await shutdown
+        finally:
+            monkey.undo()
+        restarted = MessageJournal(tmp_path / ".local" / "agent-bus")
+        assert [e.message_id for e in restarted.undelivered()] == [second.message_id]
+
+    _run(run())

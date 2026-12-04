@@ -128,6 +128,8 @@ class MessageJournal:
         self._delivered.update(message_ids)
 
     async def mark_delivered_many_async(self, message_ids: Sequence[str]) -> None:
+        if not message_ids:
+            return  # nothing to write: no hop to the pool, so the caller does not yield the event loop
         await self.run_exclusive(self.mark_delivered_many, tuple(message_ids))
 
     async def run_exclusive(self, operation: Callable[..., _T], *args: Any) -> _T:
@@ -295,8 +297,8 @@ class MessageBus:
     def settle_soon(self, message_ids: Sequence[str]) -> None:
         """``settle_many`` without waiting, for a caller that must not yield (the stop path: the turn has to be told
         to stop and the replies queued before anything else runs). The ids count as delivered at once; the mark is
-        written in call order with every other journal mutation, and ``shutdown`` waits for it; a failed write is
-        logged and the message replays after a restart."""
+        written in call order among ``settle_soon`` calls, and ``shutdown`` waits for it. A failed or not yet landed
+        write replays only after a crash; a graceful shutdown's compaction drops the entry by the in-memory set."""
         async def mark() -> None:
             try:
                 await self._journal.mark_delivered_many_async(ids)
@@ -305,8 +307,8 @@ class MessageBus:
                                exc_info=True)
 
         ids = tuple(message_ids)
-        # Counts as delivered in this process at once (the user stopped it: nothing here may hand it out again); the
-        # queued write is what a restart sees, and it re-adds the ids if a compaction cleared them meanwhile.
+        # Counts as delivered in this process at once, so a shutdown compaction does not depend on the write having
+        # finished; the queued write is what a restart after a crash sees.
         self._journal.note_delivered(ids)
         task = asyncio.get_running_loop().create_task(mark())
         self._settling.add(task)
