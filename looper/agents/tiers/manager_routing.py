@@ -819,6 +819,10 @@ class SessionRouter:
                     continue
                 if session.route.kind is SessionKind.OPERATOR and await self._archived_while_queued(item):
                     continue  # archived after it was queued: no process starts for it
+                # The registry read above awaits: the deadline may have expired the batch meanwhile. Check again,
+                # with no await between this check and the transition (see _expire_completion).
+                if isinstance(item, _Completion) and item.state is not CompletionState.QUEUED:
+                    continue
                 if isinstance(item, _Completion):
                     item.state = CompletionState.STARTED
                     self._cancel_deadline(item)
