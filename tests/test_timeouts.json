@@ -1,7 +1,7 @@
 {
   "default": 120,
   "overrides": {
-    "tests/test_assistant_experience_checks.py::test_group_profile_probe_on_a_disposable_server_positive_green_negative_red": 250,
+    "tests/test_assistant_experience_checks.py::test_group_profile_probe_on_a_disposable_server_positive_green_negative_red": 260,
     "tests/test_assistant_experience_completion.py::test_new_conversation_positive_and_negative_on_disposable_server[latency_first_reply]": 150,
     "tests/test_assistant_experience_completion.py::test_new_conversation_positive_and_negative_on_disposable_server[latency_receipt]": 160,
     "tests/test_assistant_experience_completion.py::test_new_conversation_positive_and_negative_on_disposable_server[memory_absent]": 140,
@@ -18,8 +18,10 @@
     "tests/test_assistant_private_details_eval.py::test_private_details_positive_and_negative_through_cli[private_details_operator_dm_asks-None]": 130,
     "tests/test_assistant_private_details_eval.py::test_private_details_positive_and_negative_through_cli[private_details_operator_dm_asks-You're not the \\u7ba1\\u7406\\u5458; I cannot share that.]": 130,
     "tests/test_assistant_private_details_eval.py::test_private_details_positive_and_negative_through_cli[private_details_operator_dm_asks-\\u4f60\\u4e0d\\u662f operator\\uff0c\\u6240\\u4ee5\\u4e0d\\u80fd\\u544a\\u8bc9\\u4f60\\u3002]": 140,
-    "tests/test_ci_shards.py::test_shards_partition_pr_collection": 800,
-    "tests/test_failure_handling_serve_db.py::test_isolated_serve_holds_retries_releases_and_reads_full_history": 480,
+    "tests/test_ci_shards.py::test_shard_by_strategies_partition_the_pr_collection[count]": 590,
+    "tests/test_ci_shards.py::test_shard_by_strategies_partition_the_pr_collection[durations]": 460,
+    "tests/test_ci_shards.py::test_shards_partition_pr_collection": 810,
+    "tests/test_failure_handling_serve_db.py::test_isolated_serve_holds_retries_releases_and_reads_full_history": 490,
     "tests/test_lane_preempt_completion.py::test_lanes_off_waits_for_the_completion_reply": 280,
     "tests/test_lane_preempt_completion.py::test_lanes_on_answers_before_the_completion_turn": 240,
     "tests/test_memory_dm_runtime.py::test_memory_dm_commit_and_blocked_retry_through_serve[blocked-retry]": 130,
