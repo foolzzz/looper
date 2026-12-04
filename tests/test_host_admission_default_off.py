@@ -100,3 +100,22 @@ def test_the_switch_persists_only_its_own_setting_and_round_trips(monkeypatch):
         assert all(list(row) == [host_admission.SETTING_KEY] for row in writes)
 
     asyncio.run(run())
+
+
+def test_worker_start_enters_both_slots_with_the_gate_off(monkeypatch, tmp_path):
+    """The run loop enters `_host_slot` and then `_account_slot`; both must be async context managers. Nothing on
+    this path is replaced: the real `_account_slot` runs against the real account admission (inactive by default)."""
+    async def run():
+        host_admission.reset_for_tests(Mode.OFF)
+        pool = worker.WorkerPool(config=worker.WorkerConfig(), runtime_root=tmp_path)
+        monkeypatch.setattr(pool, "_activity", AsyncMock())
+        ctx = SimpleNamespace(
+            worker_id="w-start", parent_task_id="",
+            launch=SimpleNamespace(profile=SimpleNamespace(provider=SimpleNamespace(id="provider-a"))))
+        entered = False
+        async with pool._host_slot(ctx, Lane.USER_TASK):
+            async with pool._account_slot(ctx, Lane.USER_TASK):
+                entered = True
+        assert entered
+
+    asyncio.run(run())

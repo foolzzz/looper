@@ -2832,6 +2832,7 @@ class WorkerPool:
         finally:
             self._admission_waiting.discard(ctx.worker_id)
 
+    @contextlib.asynccontextmanager
     async def _account_slot(self, ctx: RunContext, lane):
         from .. import failure_handling
         from ..turn_admission import scheduled_quota_deadline
