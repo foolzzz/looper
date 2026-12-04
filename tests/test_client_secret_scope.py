@@ -99,7 +99,8 @@ def test_the_guard_sees_a_credential_field() -> None:
     assert _credential_fields({"properties": {"secrets_left_out": {}, "input_tokens": {}}}) == []
 
 
-@pytest.mark.parametrize("operation_id", ["system.check", "config.import_preview", "config.import_apply"])
+@pytest.mark.parametrize("operation_id", ["config.export", "system.check", "config.import_preview",
+                                          "config.import_apply"])
 def test_an_operator_only_operation_that_is_not_a_credential_one_signs_nobody_out(
         tmp_path: Path, clients: Any, operation_id: str) -> None:
     from looper.agents import operator_auth

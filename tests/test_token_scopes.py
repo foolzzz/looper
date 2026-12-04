@@ -56,6 +56,8 @@ def _bearer(token: str) -> dict[str, str]:
     ("127.0.0.1", "127.0.0.1", {"x-forwarded-for": "10.0.0.8"}, "127.0.0.1", "127.0.0.1", False),
     ("127.0.0.1", "127.0.0.1", {"forwarded": "for=10.0.0.8"}, "127.0.0.1", "127.0.0.1", False),
     (OWN, f"{OWN}", {"x-forwarded-for": "10.0.0.8"}, OWN, OWN, False),
+    *[("127.0.0.1", "127.0.0.1", {name: "x"}, "127.0.0.1", "127.0.0.1", False)  # any other sign of a proxy
+      for name in ("x-real-ip", "x-forwarded-host", "x-forwarded-proto", "via")],
     (None, "127.0.0.1", {}, "127.0.0.1", "127.0.0.1", False),
     ("127.0.0.1", "", {}, "127.0.0.1", "127.0.0.1", False),                       # no Host is not a local client
 ])
@@ -80,6 +82,8 @@ def test_a_wildcard_listener_has_no_address_of_its_own() -> None:
     ("127.0.0.1", f"{OWN}:1", {}, 401),                            # a wildcard bind reached through a LAN name
     ("127.0.0.1", None, {"X-Forwarded-For": "10.0.0.8"}, 401),     # a same-machine reverse proxy
     ("127.0.0.1", None, {"Forwarded": "for=10.0.0.8"}, 401),
+    ("127.0.0.1", None, {"X-Real-IP": "10.0.0.8"}, 401),
+    ("127.0.0.1", None, {"X-Forwarded-Proto": "https"}, 401),
 ])
 def test_the_operator_token_is_taken_from_this_machine_only(tmp_path: Path, peer: str, host: str | None,
                                                             extra: dict[str, str], status: int) -> None:

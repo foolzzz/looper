@@ -248,10 +248,10 @@ agent 和服务以同一个系统用户运行，本 PR 不改这一点。这里�
 ### 7.2 凭证作用域与暴露面（D7）
 
 - **会话密钥**：浏览器 session 的摘要用 runtime root 里单独的 `session-key`（32 字节随机，0600，生成方式同 token）做 HMAC 密钥，不再用 operator token。换 token 不登出浏览器，Bearer 泄露也伪造不出 session 摘要；删掉 `session-key` 重启，所有浏览器重新登录一次。
-- **`direct_local`**：operator Bearer、agent token（`/api/agent/v1`）、`lmr_` 和 `lpc_` 只在“来自本机自己的直连请求”时被接受：对端是回环，或等于它连上的监听地址（绑定到具体 IP 时 `_local_url` 就是这个地址）；Host 是回环名、该地址或绑定的主机名；没有 `Forwarded` / `X-Forwarded-For`。经同机反向代理的请求带转发头，算远程。浏览器 session 不受此限。没有“允许远程 operator Bearer”的开关。
-- **`lpc_` 收窄**：`config.export`、`config.import_preview`、`config.import_upload`、`config.import_apply`、`config.import_cancel`、`system.check` 按类型设为 `operator_only`（流式上传在读第一个字节之前就拒绝）；`tests/test_client_secret_scope.py` 另有目录守卫：client 能调的操作，结果 schema 里不能出现 `api_key`、`secret`、`token`、`password` 等字段名，已知的脱敏例外写在测试里。`loopercli config ...`、`loopercli doctor` 改为需要 `--operator-token-file`。
+- **`direct_local`**：operator Bearer、agent token（`/api/agent/v1`）、`lmr_` 和 `lpc_` 只在“来自本机自己的直连请求”时被接受：对端是回环，或等于它连上的监听地址（绑定到具体 IP 时 `_local_url` 就是这个地址）；Host 是回环名、该地址或绑定的主机名；没有 `Forwarded`、`X-Forwarded-For`、`X-Forwarded-Host`、`X-Forwarded-Proto`、`X-Real-IP`、`Via` 中的任何一个。经同机反向代理的请求带转发头，算远程。浏览器 session 不受此限。没有“允许远程 operator Bearer”的开关。
+- **`lpc_` 收窄**：`config.export`、`config.import_preview`、`config.import_upload`、`config.import_apply`、`config.import_cancel`、`system.check`，以及 Manager 工具生成的 `config_export`（让服务器写一份不含秘密的导出文件）按类型设为 `operator_only`（流式上传在读第一个字节之前就拒绝）；`tests/test_client_secret_scope.py` 另有目录守卫：client 能调的操作，结果 schema 里不能出现 `api_key`、`secret`、`token`、`password` 等字段名，已知的脱敏例外写在测试里。`loopercli config ...`、`loopercli doctor` 改为需要 `--operator-token-file`。
 - **Host 白名单**（`request_guard.refusal`）：绑定到非回环地址时，接受任何 IP 字面量、`localhost`、`public_url` 的主机、绑定的主机名，以及只能写在 ops 文件里的 `[server] allowed_hosts`；其余 403，提示加入 `allowed_hosts`。回环绑定额外接受 `public_url` 主机和 `allowed_hosts`。
-- **持久化的分来源登录限速**：`<root>/login-limits`（0600，同一把 root 锁，最多 1024 个来源，闲置 24 小时丢弃）。来源是直连对端 IP（IPv6 按 /64 合并）；回环对端带转发头（同机反代）时取最右一项，其他对端带的转发头不信。单个来源：失败 5 次锁 60 秒，之后翻倍，最多 900 秒。没有全局锁：10 分钟内总失败超过 30 次只记一条 WARNING，并在自检里出现 `sign-in attempts`；回环来源有自己的计数，别的来源失败不会把本机的 owner 锁在外面。重启不清零。
+- **持久化的分来源登录限速**：`<root>/login-limits`（0600，同一把 root 锁，最多 1024 个来源，闲置 24 小时丢弃）。来源键不由客户端选择：直连对端 IP（IPv6 按 /64 合并）；转发头只对回环对端有意义，其他对端带的转发头不信。回环对端带转发头（同机反代）时，默认所有这类请求共用 `fwd:unknown` 一个计数；只有 ops 文件里 `[server] trusted_proxy = true`（反代自己追加 `X-Forwarded-For`）时，才按最右一项分别计数，键带 `fwd:` 前缀。转发得到的来源永远不落进直连回环的计数，所以远程客户端写 `X-Forwarded-For: 127.0.0.1` 也锁不住本机 owner 的直连登录。单个来源：失败 5 次锁 60 秒，之后翻倍，最多 900 秒。超过 1024 个来源时先丢未锁定、失败次数少、更久没动的，被锁的来源不会因别的来源轮换而被清零。没有全局锁：10 分钟内总失败超过 30 次只记一条 WARNING，并在自检里出现 `sign-in attempts`。重启不清零。owner 被锁住时：在本机用 `looper dashboard` 的链接登录（不受限速），或删除 `login-limits` 文件后重启。
 
 ## 8. 待办
 

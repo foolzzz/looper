@@ -348,6 +348,5 @@ def _document(section=None):
 
 
 def test_every_guarded_api_operation_has_a_refusal_case_here():
-    covered = {*LAYERS, "settings.set", "providers.update", "providers.register", "config.import_apply",
-               "config.import_preview", "config.import_upload"}
+    covered = {*LAYERS, "settings.set", "providers.update", "providers.register"}
     assert covered == API_CASES

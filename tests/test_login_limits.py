@@ -133,13 +133,6 @@ def test_without_a_runtime_root_the_counts_are_in_memory() -> None:
     ("203.0.113.7", {"forwarded": "for=198.51.100.1"}, "203.0.113.7"),
     ("127.0.0.1", {}, "127.0.0.1"),                                                  # the owner at this machine
     ("::1", {}, "::/64"),
-    ("127.0.0.1", {"x-forwarded-for": "198.51.100.1"}, "198.51.100.1"),              # a proxy on this machine
-    ("127.0.0.1", {"x-forwarded-for": "198.51.100.1, 192.0.2.8"}, "192.0.2.8"),      # the proxy's own entry: rightmost
-    ("127.0.0.1", {"x-forwarded-for": "6.6.6.6, 198.51.100.1"}, "198.51.100.1"),     # a forged left entry is ignored
-    ("127.0.0.1", {"forwarded": 'for=6.6.6.6, for="198.51.100.1:4711";proto=https'}, "198.51.100.1"),
-    ("127.0.0.1", {"x-forwarded-for": "[2001:db8:1:2:3:4:5:6]"}, "2001:db8:1:2::/64"),
-    ("127.0.0.1", {"x-forwarded-for": "unknown"}, "127.0.0.1"),                      # not an address: the peer
-    ("127.0.0.1", {"x-forwarded-for": ""}, "127.0.0.1"),
     ("2001:db8:1:2:aaaa:bbbb:cccc:dddd", {}, "2001:db8:1:2::/64"),                   # IPv6: one /64 is one source
     ("2001:db8:1:2:1:1:1:1", {}, "2001:db8:1:2::/64"),
     ("2001:db8:1:3::1", {}, "2001:db8:1:3::/64"),
@@ -147,9 +140,40 @@ def test_without_a_runtime_root_the_counts_are_in_memory() -> None:
     ("fe80::1%en0", {}, "fe80::/64"),
     (None, {}, "unknown"),
     ("not-an-address", {}, "unknown"),
+    # Without a trusted proxy a forwarding header chooses nothing: every forwarded request shares one count that is
+    # never the owner's direct loopback count.
+    ("127.0.0.1", {"x-forwarded-for": "198.51.100.1"}, "fwd:unknown"),
+    ("127.0.0.1", {"x-forwarded-for": "127.0.0.1"}, "fwd:unknown"),
+    ("127.0.0.1", {"forwarded": "for=198.51.100.1"}, "fwd:unknown"),
 ])
 def test_source_key(peer, headers, expected) -> None:
     assert operator_auth.source_key(peer, headers) == expected
+
+
+@pytest.mark.parametrize(("peer", "headers", "expected"), [
+    ("203.0.113.7", {"x-forwarded-for": "198.51.100.1"}, "203.0.113.7"),            # still no header from a remote peer
+    ("127.0.0.1", {"x-forwarded-for": "198.51.100.1"}, "fwd:198.51.100.1"),         # a trusted proxy on this machine
+    ("127.0.0.1", {"x-forwarded-for": "198.51.100.1, 192.0.2.8"}, "fwd:192.0.2.8"),  # the proxy's own entry: rightmost
+    ("127.0.0.1", {"x-forwarded-for": "6.6.6.6, 198.51.100.1"}, "fwd:198.51.100.1"),  # a forged left entry is ignored
+    ("127.0.0.1", {"forwarded": 'for=6.6.6.6, for="198.51.100.1:4711";proto=https'}, "fwd:198.51.100.1"),
+    ("127.0.0.1", {"x-forwarded-for": "[2001:db8:1:2:3:4:5:6]"}, "fwd:2001:db8:1:2::/64"),
+    ("127.0.0.1", {"x-forwarded-for": "127.0.0.1"}, "fwd:127.0.0.1"),               # never the direct loopback count
+    ("127.0.0.1", {"x-forwarded-for": "unknown"}, "fwd:unknown"),                   # not an address
+    ("127.0.0.1", {"x-forwarded-for": ""}, "fwd:unknown"),
+    ("127.0.0.1", {}, "127.0.0.1"),
+])
+def test_source_key_with_a_trusted_proxy(peer, headers, expected) -> None:
+    assert operator_auth.source_key(peer, headers, trusted_proxy=True) == expected
+
+
+def test_a_locked_source_can_not_reset_its_count_by_cycling_through_sources(tmp_path: Path) -> None:
+    now = [1000.0]
+    limiter = _limiter(tmp_path, now)
+    _fail(limiter, "locked", 5)
+    for i in range(operator_auth.LIMITS_ENTRIES + 50):
+        now[0] += 0.01
+        limiter.failure(f"cycle{i}")
+    assert limiter.retry_after("locked") > 0
 
 
 def test_an_ipv6_network_shares_one_count(tmp_path: Path) -> None:
@@ -195,23 +219,43 @@ def test_the_server_counts_per_source_and_a_restart_keeps_the_lock(tmp_path: Pat
     asyncio.run(run())
 
 
-def test_a_forwarded_client_counts_by_its_own_address_only_through_a_local_proxy(tmp_path: Path) -> None:
+def test_forwarded_failures_never_lock_the_owner_at_this_machine(tmp_path: Path) -> None:
     operator_auth.set_password(tmp_path, "owner", "correct horse battery")
 
     async def run() -> None:
         async with _login_server(tmp_path, "memory") as server:
             server._host = "0.0.0.0"
-            for _ in range(5):  # through a proxy on this machine: the client the proxy names
-                assert await _login(server, "127.0.0.1", **{"X-Forwarded-For": "198.51.100.1"}) == 401
+            # No trusted proxy: a forwarding header chooses nothing, however it is written.
+            for value in ("127.0.0.1", "198.51.100.1", "198.51.100.2", "::1", "unknown"):
+                assert await _login(server, "127.0.0.1", **{"X-Forwarded-For": value}) == 401
             assert await _login(server, "127.0.0.1", "correct horse battery",
-                                **{"X-Forwarded-For": "198.51.100.1"}) == 429
-            # The owner's own loopback source is untouched.
-            assert await _login(server, "127.0.0.1", "correct horse battery") == 303
+                                **{"X-Forwarded-For": "198.51.100.9"}) == 429  # they share one count
+            assert await _login(server, "127.0.0.1", "correct horse battery") == 303  # the owner's own is untouched
             # A header from a peer that is not this machine names nobody: that peer's own count.
             for _ in range(5):
                 assert await _login(server, "203.0.113.7", **{"X-Forwarded-For": "198.51.100.2"}) == 401
             assert await _login(server, "203.0.113.7", "correct horse battery",
                                 **{"X-Forwarded-For": "198.51.100.3"}) == 429
+
+    asyncio.run(run())
+
+
+def test_a_trusted_proxy_counts_each_forwarded_client_apart_from_the_owner(tmp_path: Path) -> None:
+    operator_auth.set_password(tmp_path, "owner", "correct horse battery")
+
+    async def run() -> None:
+        async with _login_server(tmp_path, "memory") as server:
+            server._host = "0.0.0.0"
+            server._trusted_proxy = True
+            for _ in range(5):
+                assert await _login(server, "127.0.0.1", **{"X-Forwarded-For": "198.51.100.1"}) == 401
+            assert await _login(server, "127.0.0.1", "correct horse battery",
+                                **{"X-Forwarded-For": "198.51.100.1"}) == 429
+            assert await _login(server, "127.0.0.1", "correct horse battery",
+                                **{"X-Forwarded-For": "198.51.100.2"}) == 303  # another client
+            for _ in range(5):  # a forwarded "127.0.0.1" is its own count, not the owner's direct one
+                assert await _login(server, "127.0.0.1", **{"X-Forwarded-For": "127.0.0.1"}) == 401
+            assert await _login(server, "127.0.0.1", "correct horse battery") == 303
 
     asyncio.run(run())
 

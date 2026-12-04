@@ -92,6 +92,11 @@ def _snapshot_awaiting(task: asyncio.Task, timing: ApiTiming) -> None:
     timing.awaiting = " -> ".join([*locations[-6:], type(awaiting).__name__])
 
 
+# The operations that change the password or end sessions; any other name (an ``auth.`` read added later too) is
+# not one of them and must never sign anyone out.
+CREDENTIAL_OPERATIONS = frozenset({"auth.set_password", "auth.clear_password", "auth.sign_out_everywhere"})
+
+
 class _FirstByteWriter:
     """Observe the first write without buffering or changing stream backpressure."""
 
@@ -324,6 +329,7 @@ class AgentHTTPServer:
         self._public_host = (urllib.parse.urlsplit(dashboard_url).hostname
                              if dashboard_url and links.is_public(dashboard_url) else None)
         self._allowed_hosts = ops_config.allowed_hosts if ops_config is not None else ()
+        self._trusted_proxy = ops_config.trusted_proxy if ops_config is not None else False
         self._sign_in_lock = asyncio.Lock()
         self._password_cache = None if runtime_root is None else operator_auth.PasswordCache(runtime_root)
         self._password_reported: str | None = None
@@ -1030,7 +1036,7 @@ class AgentHTTPServer:
                          ) -> tuple[str, dict[str, Any]]:
         name = operation.operation_id
         # The password and session operations; other operator-only ones (configuration, system check) are not them.
-        credential = name.startswith("auth.")
+        credential = name in CREDENTIAL_OPERATIONS
         # Refuse before validating arguments: credential requests never enter the ops argument audit trail.
         if operation.operator_only and principal.kind != "operator":
             return api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
@@ -2196,7 +2202,7 @@ class AgentHTTPServer:
             await self._sign_in_response(writer, HTTP_303, headers={"Location": "/login"}, cookies=cookies)
             return
         # One attempt at a time, so parallel guesses can't all pass the limiter before a failure counts.
-        source = operator_auth.source_key(peer_host, headers)
+        source = operator_auth.source_key(peer_host, headers, trusted_proxy=self._trusted_proxy)
         async with self._sign_in_lock:
             retry_after = await asyncio.to_thread(self._login_limiter.retry_after, source)
             if retry_after:

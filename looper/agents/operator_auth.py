@@ -698,20 +698,25 @@ def _proxied_address(headers: Mapping[str, str]) -> str | None:
     return None
 
 
-def source_key(peer_host: str | None, headers: Mapping[str, str]) -> str:
-    """Who a sign-in attempt counts against: the directly connected peer (an IPv6 one as its /64), or, for a
-    loopback peer that forwards (a reverse proxy on this machine), the client that proxy reports. A header from
-    any other peer is not trusted: anyone can write one."""
+def source_key(peer_host: str | None, headers: Mapping[str, str], *, trusted_proxy: bool = False) -> str:
+    """Who a sign-in attempt counts against. A direct peer is its own address (an IPv6 one as its /64); a header
+    from any peer is never trusted for that, because anyone can write one. A request that arrives through a proxy on
+    this machine (a loopback peer with forwarding headers) never shares the owner's direct loopback count: with
+    ``trusted_proxy`` it counts against ``fwd:`` plus the client the proxy reports, otherwise (or when the proxy
+    reports nothing usable) all of them share ``fwd:unknown``. So a remote client can neither pick its own count nor
+    lock the owner's sign-in at this machine."""
     address = ip_address(peer_host)
     if address is None:
         return "unknown"
-    if address.is_loopback:
-        reported = ip_address(_proxied_address(headers))
-        if reported is not None:
-            address = reported
+    prefix = ""
+    if address.is_loopback and ("forwarded" in headers or "x-forwarded-for" in headers):
+        reported = ip_address(_proxied_address(headers)) if trusted_proxy else None
+        if reported is None:
+            return "fwd:unknown"
+        address, prefix = reported, "fwd:"
     if address.version == 6:
-        return str(ipaddress.ip_network(f"{address}/64", strict=False))
-    return str(address)
+        return prefix + str(ipaddress.ip_network(f"{address}/64", strict=False))
+    return prefix + str(address)
 
 
 def _parse_limits(data: bytes) -> dict[str, tuple[int, float, float]]:
@@ -743,6 +748,7 @@ class LoginLimiter:
         self._clock = clock
         self._memory: dict[str, tuple[int, float, float]] = {}
         self._failures: deque[float] = deque()
+        self._failures_lock = threading.Lock()  # failure() runs on a worker thread, recent_failures() on the loop
         self._reported: str | None = None
         self._alerted_at = -math.inf
 
@@ -776,8 +782,11 @@ class LoginLimiter:
         return {key: item for key, item in sources.items() if item[2] > now - LIMITS_IDLE_SECONDS}
 
     def _write(self, fd: int | None, sources: dict[str, tuple[int, float, float]]) -> None:
-        if len(sources) > LIMITS_ENTRIES:  # the longest idle go first
-            sources = dict(sorted(sources.items(), key=lambda kv: kv[1][2])[-LIMITS_ENTRIES:])
+        if len(sources) > LIMITS_ENTRIES:
+            # Sources that are locked now, then those with more failures, then the more recent, are kept: a client
+            # that cycles through many sources only evicts counts below the lock, never its own locked count.
+            now = self._clock()
+            sources = dict(sorted(sources.items(), key=lambda kv: (kv[1][1] > now, kv[1][0], kv[1][2]))[-LIMITS_ENTRIES:])
         if fd is None:
             self._memory = sources
             return
@@ -803,11 +812,13 @@ class LoginLimiter:
             delay = min(900, 60 * 2 ** min(failures - 5, 4)) if failures >= 5 else 0
             sources[key] = (failures, now + delay, now)
             self._write(fd, sources)
-        self._failures.append(now)
-        if self.recent_failures() > ATTEMPT_ALERT_FAILURES and now - self._alerted_at >= ATTEMPT_ALERT_WINDOW_SECONDS:
+        with self._failures_lock:
+            self._failures.append(now)
+        recent = self.recent_failures()
+        if recent > ATTEMPT_ALERT_FAILURES and now - self._alerted_at >= ATTEMPT_ALERT_WINDOW_SECONDS:
             self._alerted_at = now
             logger.warning("%d failed sign-ins in %d minutes (nobody is locked for the total; each source "
-                           "has its own limit)", len(self._failures), ATTEMPT_ALERT_WINDOW_SECONDS // 60)
+                           "has its own limit)", recent, ATTEMPT_ALERT_WINDOW_SECONDS // 60)
 
     def success(self, client: str | None) -> None:
         key = client or "unknown"
@@ -819,9 +830,10 @@ class LoginLimiter:
     def recent_failures(self) -> int:
         """Failed sign-ins of every source in the last ``ATTEMPT_ALERT_WINDOW_SECONDS``, since this server started."""
         horizon = self._clock() - ATTEMPT_ALERT_WINDOW_SECONDS
-        while self._failures and self._failures[0] <= horizon:
-            self._failures.popleft()
-        return len(self._failures)
+        with self._failures_lock:
+            while self._failures and self._failures[0] <= horizon:
+                self._failures.popleft()
+            return len(self._failures)
 
 
 def load_token(runtime_root: Path) -> str:
@@ -943,13 +955,21 @@ def _same_address(a: str | None, b: str | None) -> bool:
     return left is not None and left == right
 
 
+# Headers a reverse proxy adds; any of them means the request did not come straight from a local caller.
+PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "via")
+
+
+def _proxied(headers: Mapping[str, str]) -> bool:
+    return any(name in headers for name in PROXY_HEADERS)
+
+
 def direct_local(headers: Mapping[str, str], *, peer_host: str | None, listen_host: str | None = None,
                  bind_host: str | None = None) -> bool:
     """A request from this machine itself, with no sign of a proxy in between: the peer is loopback or the very
     address it connected to (``listen_host``, the listener's own address; an exposed server's own agents, whose
     ``_local_url`` is that address, come from it), and the Host names loopback, that address or the name the server
     was told to bind."""
-    if peer_host is None or "forwarded" in headers or "x-forwarded-for" in headers:
+    if peer_host is None or _proxied(headers):
         return False
     host = hostname(headers.get("host", ""))
     own = listen_host if ip_address(listen_host) is not None and not ip_address(listen_host).is_unspecified else None
@@ -962,7 +982,7 @@ def direct_loopback(headers: Mapping[str, str], *, peer_host: str | None) -> boo
     """A loopback peer and Host, with no sign of a proxy in between."""
     return bool(peer_host is not None and is_loopback(peer_host)
                 and is_loopback(hostname(headers.get("host", "")))
-                and "forwarded" not in headers and "x-forwarded-for" not in headers)
+                and not _proxied(headers))
 
 
 def expired_cookie(name: str) -> str:
