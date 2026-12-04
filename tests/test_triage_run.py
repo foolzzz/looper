@@ -109,3 +109,8 @@ def test_missing_ignored_is_empty_and_items_are_capped_across_both_lists():
                                    [{"sources": ["m1"], "reason": "Routine"}] * 3), {"m1": 11})
     assert len(parsed.items) == ITEMS_MAX
     assert parsed.dropped == {"over_limit": 2}
+
+
+def test_instructions_send_the_operators_own_progress_notes_to_digest():
+    digest_line = triage_run.INSTRUCTIONS.split("- digest:")[1].split("- ignore:")[0]
+    assert "progress or status notes" in digest_line
