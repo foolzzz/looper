@@ -164,6 +164,9 @@ def _parse_events(events):
     return calls, tools, unparsed
 
 
+_KNOWN_OPERATORS = {";", "&&", "||", "|", ">", ">>", "<", ">&", "2>"}
+
+
 def _earlier_parts(call):
     """Parts of an errored compound shell command that ran before its last part exited non-zero.
 
@@ -182,6 +185,14 @@ def _earlier_parts(call):
         lexer.whitespace_split = True
         tokens = list(lexer)
     except ValueError:
+        return []
+    # Fail closed: any grouping, subshell, background or other operator the splitter cannot follow, or any
+    # exit/return/errexit, means we cannot prove the earlier parts ran.
+    if any(set(token) <= set("();<>|&") and token not in _KNOWN_OPERATORS for token in tokens):
+        return []
+    if any(token in ("exit", "return", "errexit") or (token == "set" and i + 1 < len(tokens) and
+                                                      tokens[i + 1].startswith(("-e", "-o", "-x", "-E")))
+           for i, token in enumerate(tokens)):
         return []
     parts = [[]]
     for token in tokens:
