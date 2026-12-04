@@ -6841,6 +6841,25 @@ pause duration in seconds (bounded by each pause deadline); those counters
 are independent of the task metric window and project filters. With the
 switch off, ordinary failure and retry behavior is unchanged.
 
+### Pausing a stopped task's containers
+
+`task_container_guard.get/update` is an independent operator-only switch
+(`enabled`, default false; null restores it). A Worker's container runs in
+Docker's own machine, outside the agent process tree, so ending the agent does
+not stop it. When the switch is on, `TaskRouter._handle_stop` pauses the
+containers the task strongly owns and `_handle_restart` unpauses exactly those.
+
+Ownership is read only from what Docker records: a one-off compose container
+whose working directory is the task's worktree or inside it is strong (compared
+by whole path components, symlinks resolved) and is paused, never stopped or
+removed. Any other container in the task's worktree or work directory is weak:
+it is listed in the task's activity and never touched. When Docker cannot be
+read nothing is done. The paused ids are kept per task in `system_settings`.
+Both steps run through `_stop_step`, so a failure never blocks a stop or a
+restart. With the switch off a stop makes no Docker call. `end()` is
+unchanged: it still sends SIGTERM and, after the grace period, SIGKILL to the
+client only.
+
 ### Translated models (local gateway)
 
 Claude Code can run an `openai-chat` model through Looper's local gateway.
