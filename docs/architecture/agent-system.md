@@ -4303,6 +4303,21 @@ excluded from a service drain, and a stop while waiting cancels it immediately
 without leaving state behind. The gate holds no durable state, so a server
 restart starts with an empty queue.
 
+The host signals describe the machine that runs the service. When heavy work
+shares a container VM with the service's database, the VM can run out of memory
+while the host looks fine, and the default signals cannot see it. An optional,
+default-off source covers that blind spot: set the environment variable
+`LOOPER_HOST_ADMISSION_VM_CONTAINER` to the name of a running container on the
+same VM and the gate reads `MemAvailable` and `SwapFree` from inside it
+(`docker exec <name> cat /proc/meminfo`, 5 s timeout, cached for 30 s). Low
+available memory (hold below 10%, resume above 15%; background 15%/20%) or
+nearly exhausted swap (hold below 5%, resume above 10%; background 10%/15%)
+holds with reason `vm_memory`. A failed or timed-out read is "unknown" and
+never holds, delays or fails a start by itself; in `observe` mode the
+reading is only counted and logged. Without the variable nothing is read.
+Observe mode does not register running owners, so the concurrency-limit
+reason is not counted there; calibrate that limit in `enforce` only.
+
 ### Project lessons: bounded hints with frozen task snapshots
 
 Project lessons are a separate, default-off source of bounded hints. When the

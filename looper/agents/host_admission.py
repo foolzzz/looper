@@ -60,6 +60,7 @@ class Mode(StrEnum):
 class HoldReason(StrEnum):
     LOAD = "load"
     MEMORY = "memory"
+    VM_MEMORY = "vm_memory"
     FENCED = "fenced"
     CONCURRENCY = "concurrency"
 
@@ -72,6 +73,9 @@ class Signals:
     load_per_cpu: float
     available_memory_ratio: float | None
     fenced: bool
+    # Optional container-VM readings (None = source not configured or unknown); they never hold on their own.
+    vm_available_ratio: float | None = None
+    vm_swap_free_ratio: float | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +102,19 @@ _MEMORY_THRESHOLDS: dict[Lane, tuple[float, float]] = {
     Lane.RECOVERY: (0.10, 0.15),
     Lane.BACKGROUND: (0.15, 0.20),
 }
+# Same shape for the optional container-VM source: hold below the first value, resume above the second.
+_VM_MEMORY_THRESHOLDS: dict[Lane, tuple[float, float]] = {
+    Lane.INTERACTIVE: (0.10, 0.15),
+    Lane.USER_TASK: (0.10, 0.15),
+    Lane.RECOVERY: (0.10, 0.15),
+    Lane.BACKGROUND: (0.15, 0.20),
+}
+_VM_SWAP_THRESHOLDS: dict[Lane, tuple[float, float]] = {
+    Lane.INTERACTIVE: (0.05, 0.10),
+    Lane.USER_TASK: (0.05, 0.10),
+    Lane.RECOVERY: (0.05, 0.10),
+    Lane.BACKGROUND: (0.10, 0.15),
+}
 
 
 def concurrency_limit(lane: Lane, ncpu: int) -> int:
@@ -123,6 +140,12 @@ def verdict(signals: Signals, lane: Lane, active_heavy: int, *, already_held: bo
         hold_mem, resume_mem = _MEMORY_THRESHOLDS[lane]
         if signals.available_memory_ratio < (resume_mem if already_held else hold_mem):
             return Hold(HoldReason.MEMORY)
+    for value, table in ((signals.vm_available_ratio, _VM_MEMORY_THRESHOLDS),
+                         (signals.vm_swap_free_ratio, _VM_SWAP_THRESHOLDS)):
+        if value is not None:
+            hold_vm, resume_vm = table[lane]
+            if value < (resume_vm if already_held else hold_vm):
+                return Hold(HoldReason.VM_MEMORY)
     if active_heavy >= concurrency_limit(lane, ncpu):
         return Hold(HoldReason.CONCURRENCY)
     return ADMIT
@@ -148,6 +171,72 @@ def memory_ratio_from_sysctl_level(level: int) -> float | None:
     if not 0 <= level <= 100:
         return None
     return level / 100.0
+
+
+def vm_ratios_from_meminfo(text: str) -> tuple[float | None, float | None]:
+    """(MemAvailable/MemTotal, SwapFree/SwapTotal) from a ``/proc/meminfo`` text; a missing field or no swap is None."""
+    values: dict[str, int] = {}
+    for line in text.splitlines():
+        name, _, rest = line.partition(":")
+        rest = rest.strip().split()
+        if rest and rest[0].isdigit():
+            values[name] = int(rest[0])
+    memory = memory_ratio_from_meminfo(text)
+    swap_total, swap_free = values.get("SwapTotal"), values.get("SwapFree")
+    swap = None if not swap_total or swap_free is None else max(0.0, min(1.0, swap_free / swap_total))
+    return memory, swap
+
+
+VM_CONTAINER_ENV = "LOOPER_HOST_ADMISSION_VM_CONTAINER"
+VM_CACHE_SECONDS = 30.0
+VM_READ_TIMEOUT_SECONDS = 5.0
+
+
+async def _docker_meminfo(container: str) -> str:
+    """``/proc/meminfo`` as seen from inside a running container, which is the container VM's own view."""
+    process = await asyncio.create_subprocess_exec(
+        "docker", "exec", container, "cat", "/proc/meminfo",
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), VM_READ_TIMEOUT_SECONDS)
+    except BaseException:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        raise
+    if process.returncode != 0:
+        raise OSError(f"docker exec exited {process.returncode}")
+    return stdout.decode()
+
+
+class VmMemorySource:
+    """Optional, default-off container-VM memory reader. A failure is "unknown" (both None), never an error, and
+    the last reading is reused for ``cache_seconds`` so a burst of starts costs one ``docker exec``."""
+
+    def __init__(self, container: str, *, reader: Callable[[str], Awaitable[str]] = _docker_meminfo,
+                 clock: Callable[[], float] = time.monotonic, cache_seconds: float = VM_CACHE_SECONDS) -> None:
+        self.container = container
+        self._reader = reader
+        self._clock = clock
+        self._cache_seconds = cache_seconds
+        self._cached: tuple[float, tuple[float | None, float | None]] | None = None
+
+    async def read(self) -> tuple[float | None, float | None]:
+        now = self._clock()
+        if self._cached is not None and now - self._cached[0] < self._cache_seconds:
+            return self._cached[1]
+        try:
+            ratios = vm_ratios_from_meminfo(await self._reader(self.container))
+        except Exception:  # unknown, including a timeout; never fails or delays a start by itself
+            logger.warning("could not read the container VM memory signal", exc_info=True)
+            ratios = (None, None)
+        self._cached = (now, ratios)
+        return ratios
+
+
+def vm_source_from_env() -> VmMemorySource | None:
+    name = os.environ.get(VM_CONTAINER_ENV, "").strip()
+    return VmMemorySource(name) if name else None
 
 
 async def read_available_memory_ratio(*, runner: Callable[[], Awaitable[str]] | None = None) -> float | None:
@@ -214,6 +303,7 @@ class HostGate:
     def __init__(self, *, mode: Mode = Mode.OFF, ncpu: int | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  signal_reader: Callable[[], Awaitable[Signals]] | None = None,
+                 vm_source: VmMemorySource | None = None,
                  check_interval: float = CHECK_INTERVAL_SECONDS,
                  aging_seconds: float = AGING_SECONDS,
                  background_max_wait: float = BACKGROUND_MAX_WAIT_SECONDS,
@@ -222,6 +312,7 @@ class HostGate:
         self._ncpu = ncpu or (os.cpu_count() or 1)
         self._clock = clock
         self._signal_reader = signal_reader
+        self._vm_source = vm_source
         self._check_interval = check_interval
         self._aging_seconds = aging_seconds
         self._background_max_wait = background_max_wait
@@ -254,6 +345,9 @@ class HostGate:
             self._mode = mode
             self._cond.notify_all()
 
+    def configure_vm_source(self, source: VmMemorySource | None) -> None:
+        self._vm_source = source
+
     def configure_signals(self, reader: Callable[[], Awaitable[Signals]] | None) -> None:
         self._signal_reader = reader
 
@@ -261,7 +355,11 @@ class HostGate:
         if self._signal_reader is not None:
             return await self._signal_reader()
         memory = await read_available_memory_ratio()
-        return Signals(load_per_cpu=load_per_cpu(), available_memory_ratio=memory, fenced=spawns_fenced())
+        vm_available = vm_swap = None
+        if self._vm_source is not None:
+            vm_available, vm_swap = await self._vm_source.read()
+        return Signals(load_per_cpu=load_per_cpu(), available_memory_ratio=memory, fenced=spawns_fenced(),
+                       vm_available_ratio=vm_available, vm_swap_free_ratio=vm_swap)
 
     # --- observation ----------------------------------------------------------------------------------------
     def _count_would_hold(self, reason: HoldReason, lane: Lane) -> None:
@@ -276,9 +374,12 @@ class HostGate:
             if isinstance(result, Hold):
                 self._count_would_hold(result.reason, lane)
                 logger.info(
-                    "host admission observe: would hold %s lane=%s reason=%s load_per_cpu=%.2f mem=%s fenced=%s",
+                    "host admission observe: would hold %s lane=%s reason=%s load_per_cpu=%.2f mem=%s vm_mem=%s "
+                    "vm_swap=%s fenced=%s",
                     owner, lane.name.lower(), result.reason.value, signals.load_per_cpu,
                     "n/a" if signals.available_memory_ratio is None else f"{signals.available_memory_ratio:.2f}",
+                    "n/a" if signals.vm_available_ratio is None else f"{signals.vm_available_ratio:.2f}",
+                    "n/a" if signals.vm_swap_free_ratio is None else f"{signals.vm_swap_free_ratio:.2f}",
                     signals.fenced)
         except Exception:
             # Observation must never change the run's path; a failed reading is logged only.
@@ -470,6 +571,8 @@ def mode() -> Mode:
 async def initialize() -> None:
     from ..db import system_settings
 
+    _gate.configure_vm_source(vm_source_from_env())
+
     try:
         raw = (await system_settings.get_settings([SETTING_KEY])).get(SETTING_KEY)
     except Exception:
@@ -494,6 +597,7 @@ def configure_signals(reader: Callable[[], Awaitable[Signals]] | None) -> None:
 def reset_for_tests(mode: Mode = Mode.OFF, *, ncpu: int | None = None,
                     clock: Callable[[], float] = time.monotonic,
                     signal_reader: Callable[[], Awaitable[Signals]] | None = None,
+                    vm_source: VmMemorySource | None = None,
                     check_interval: float = CHECK_INTERVAL_SECONDS,
                     aging_seconds: float = AGING_SECONDS,
                     background_max_wait: float = BACKGROUND_MAX_WAIT_SECONDS,
@@ -501,7 +605,7 @@ def reset_for_tests(mode: Mode = Mode.OFF, *, ncpu: int | None = None,
     """Replace the process gate with a fresh one; module-level wrappers always reach the current instance."""
     global _gate
     _gate = HostGate(mode=mode, ncpu=ncpu, clock=clock, signal_reader=signal_reader,
-                     check_interval=check_interval, aging_seconds=aging_seconds,
+                     vm_source=vm_source, check_interval=check_interval, aging_seconds=aging_seconds,
                      background_max_wait=background_max_wait,
                      user_attention_after=user_attention_after)
 

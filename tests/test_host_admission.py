@@ -189,3 +189,89 @@ async def _until(check, what, timeout=2.0):
     while not check():
         assert loop.time() < deadline, f"timed out waiting for {what}"
         await asyncio.sleep(0.01)
+
+
+_VM_MEMINFO = "MemTotal: 1000 kB\nMemAvailable: {avail} kB\nSwapTotal: {swap_total} kB\nSwapFree: {swap_free} kB\n"
+
+
+def test_vm_signal_is_parsed_and_unknown_when_fields_are_missing():
+    text = _VM_MEMINFO.format(avail=80, swap_total=200, swap_free=50)
+    assert ha.vm_ratios_from_meminfo(text) == (0.08, 0.25)
+    assert ha.vm_ratios_from_meminfo(_VM_MEMINFO.format(avail=80, swap_total=0, swap_free=0)) == (0.08, None)
+    assert ha.vm_ratios_from_meminfo("garbage") == (None, None)
+
+
+def test_vm_signal_verdict_and_hysteresis():
+    def vm(avail, swap=None):
+        return Signals(load_per_cpu=0.0, available_memory_ratio=0.9, fenced=False,
+                       vm_available_ratio=avail, vm_swap_free_ratio=swap)
+
+    assert verdict(vm(0.09), Lane.USER_TASK, 0, ncpu=NCPU) == Hold(HoldReason.VM_MEMORY)
+    assert verdict(vm(0.12), Lane.USER_TASK, 0, ncpu=NCPU) is ADMIT
+    assert verdict(vm(0.12), Lane.BACKGROUND, 0, ncpu=NCPU) == Hold(HoldReason.VM_MEMORY)
+    # Hysteresis: once held, 12% is still a hold, 16% resumes.
+    assert verdict(vm(0.12), Lane.USER_TASK, 0, already_held=True, ncpu=NCPU) == Hold(HoldReason.VM_MEMORY)
+    assert verdict(vm(0.16), Lane.USER_TASK, 0, already_held=True, ncpu=NCPU) is ADMIT
+    # Exhausted swap holds even while memory looks fine; unknown (None) never holds.
+    assert verdict(vm(0.5, 0.02), Lane.USER_TASK, 0, ncpu=NCPU) == Hold(HoldReason.VM_MEMORY)
+    assert verdict(vm(None, None), Lane.BACKGROUND, 0, ncpu=NCPU) is ADMIT
+
+
+def test_vm_source_caches_and_failure_is_unknown():
+    calls: list[str] = []
+    now = [0.0]
+    texts = iter([_VM_MEMINFO.format(avail=100, swap_total=100, swap_free=100), OSError("boom")])
+
+    async def reader(container: str) -> str:
+        calls.append(container)
+        item = next(texts)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    source = ha.VmMemorySource("db-container", reader=reader, clock=lambda: now[0])
+
+    async def run():
+        assert await source.read() == (0.1, 1.0)
+        now[0] = 29.0
+        assert await source.read() == (0.1, 1.0)  # cached
+        assert calls == ["db-container"]
+        now[0] = 31.0
+        assert await source.read() == (None, None)  # failure -> unknown, no raise
+        assert len(calls) == 2
+
+    asyncio.run(run())
+
+
+def test_vm_source_is_off_unless_configured(monkeypatch):
+    monkeypatch.delenv(ha.VM_CONTAINER_ENV, raising=False)
+    assert ha.vm_source_from_env() is None
+    monkeypatch.setenv(ha.VM_CONTAINER_ENV, "  ")
+    assert ha.vm_source_from_env() is None
+    monkeypatch.setenv(ha.VM_CONTAINER_ENV, "some-db")
+    assert ha.vm_source_from_env().container == "some-db"
+
+
+def test_observe_counts_a_vm_hold_with_a_fake_reader_and_never_delays(monkeypatch):
+    async def reader(_container: str) -> str:
+        return _VM_MEMINFO.format(avail=20, swap_total=100, swap_free=100)
+
+    async def host_memory():
+        return 0.9
+
+    monkeypatch.setattr(ha, "load_per_cpu", lambda: 0.0)
+    monkeypatch.setattr(ha, "spawns_fenced", lambda: False)
+    monkeypatch.setattr(ha, "read_available_memory_ratio", host_memory)
+
+    async def run():
+        gate = HostGate(mode=Mode.OBSERVE, ncpu=NCPU, vm_source=ha.VmMemorySource("c", reader=reader))
+        async with gate.slot("o1", Lane.USER_TASK):
+            pass
+        assert gate.snapshot()["would_hold"] == {"vm_memory": 1}
+        # Without the source configured the same host never holds.
+        plain = HostGate(mode=Mode.OBSERVE, ncpu=NCPU)
+        async with plain.slot("o2", Lane.USER_TASK):
+            pass
+        assert plain.snapshot()["would_hold"] == {}
+
+    asyncio.run(run())
