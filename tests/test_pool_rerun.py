@@ -105,6 +105,17 @@ def test_rerun_step_reads_the_first_runs_exit_code_and_gets_every_value_through_
     assert '--exit-code "$FIRST_EXIT_CODE"' in step["run"]
 
 
+def test_only_the_pools_first_run_writes_the_session_report_that_the_plan_reads() -> None:
+    import real_runtime_root_guard_plugin as plugin
+
+    name = plugin.SESSION_REPORT_ENV
+    assert _step("Run the tests")["env"] == {
+        name: "${{ matrix.runner == 'phy-looper' && 'agent-shard-session.json' || '' }}"}  # empty: off on hosted
+    assert "--session-report agent-shard-session.json " in _step("Rerun the failed tests once")["run"]
+    # Nothing else sets it, so the rerun's own session cannot replace the first run's report.
+    assert name not in json.dumps(_job().get("env", {})) + json.dumps(_step("Rerun the failed tests once")["env"])
+
+
 def test_a_failed_rerun_or_a_missing_rerun_still_fails_the_job() -> None:
     script = _step("Rerun the failed tests once")["run"]
     lines = script.strip().splitlines()
@@ -196,10 +207,16 @@ def _junit(path: Path, results: dict[str, str | None] | list[tuple[str, str | No
     return path
 
 
+def _session_report(path: Path, failures: list | None = None) -> Path:
+    path.write_text(json.dumps({"session_failures": failures or []}))
+    return path
+
+
 def _first_run(work: Path, failing: str = "tests.test_b::test_flaky", total: int = 40) -> None:
     results: dict[str, str | None] = {f"tests.test_a::test_{i}": None for i in range(total - 1)}
     results[failing] = "AssertionError: once"
     _junit(work / "agent-shard-junit.xml", results)
+    _session_report(work / "agent-shard-session.json")  # the guard saw nothing
 
 
 def _rerun_env(tmp_path: Path, first_rc: str, rerun: dict | None, rerun_rc: int = 0) -> dict[str, str]:
@@ -252,6 +269,124 @@ def test_rerun_step_fails_unless_the_failed_test_passed_on_rerun(
     assert result.returncode == 1
     assert len((tmp_path / "uv.log").read_text().splitlines()) == 1
     assert not (tmp_path / "work" / "flaky").exists()
+
+
+# --- a real session with the real test guard: only failures its JUnit file accounts for are rerun ---------------
+
+GUARD_DIR = ROOT / "tests" / "runtime_root_guard"
+_NESTED_FLAKY = '''
+import os
+
+def test_ok():
+    assert {env!r} not in os.environ  # nested sessions and children cannot overwrite the report
+
+def test_flaky():
+    assert False, "fails once"
+'''
+_NESTED_UNCHARGED = '''
+try:  # at collection, under no test: the guard can only report it for the whole session
+    os.listdir({root!r})
+except PermissionError:
+    pass
+'''
+_NESTED_CHARGED = '''
+def test_touches_the_root():
+    try:
+        os.listdir({root!r})
+    except PermissionError:
+        pass
+'''
+_NESTED_CRASH = '''
+def test_crashes_its_worker():
+    os._exit(1)
+'''
+
+
+def _guarded_session(tmp_path: Path, extra: str, workers: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run a pytest session with the real guard plugin, writing the first run's files into tmp_path/work.
+
+    The protected roots are the parent's plus a stand-in, so the session never touches a real root."""
+    import real_runtime_root_guard as guard
+    import real_runtime_root_guard_plugin as plugin
+
+    stand_in = tmp_path / "stand-in-root"
+    stand_in.mkdir()
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    body = _NESTED_FLAKY.format(env=plugin.SESSION_REPORT_ENV) + extra.format(root=str(stand_in))
+    (session_dir / "test_nested.py").write_text(body)
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("PYTEST_") and key not in ("LOOPER_TEST_SHARD", "LOOPER_TEST_SHARD_BY")}
+    env[guard.PROTECTED_ROOTS_ENV] = os.pathsep.join([*guard.protected_roots(), str(stand_in)])
+    env["PYTHONPATH"] = plugin.python_path(GUARD_DIR, ROOT, existing=os.environ.get("PYTHONPATH"))
+    env[plugin.SESSION_REPORT_ENV] = str(work / "agent-shard-session.json")
+    # A stale "clean" report from an earlier run must not survive a session that never writes its own.
+    _session_report(work / "agent-shard-session.json")
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "real_runtime_root_guard_plugin", "-p", "no:cacheprovider",
+         *workers, f"--junitxml={work / 'agent-shard-junit.xml'}", "-o", "junit_family=xunit1", "test_nested.py"],
+        cwd=session_dir, env=env, capture_output=True, text=True, timeout=120)
+
+
+def _rerun_after(tmp_path: Path, first: subprocess.CompletedProcess[str]) -> subprocess.CompletedProcess[str]:
+    """The rerun step after `first`, with a rerun in which every failed test of the first run passes."""
+    failed = rerun.failed_ids(tmp_path / "work" / "agent-shard-junit.xml")
+    return _run_step(tmp_path, "Rerun the failed tests once",
+                     _rerun_env(tmp_path, str(first.returncode), dict.fromkeys(failed)))
+
+
+def _report_kinds(tmp_path: Path) -> list[str]:
+    report_data = json.loads((tmp_path / "work" / "agent-shard-session.json").read_text())
+    return sorted(item["kind"] for item in report_data["session_failures"])
+
+
+@pytest.mark.parametrize("workers", [["-p", "no:xdist"], ["-n", "2"]], ids=["one-process", "xdist"])
+def test_a_plain_flaky_failure_in_a_guarded_session_is_rerun_and_recovers(tmp_path: Path, workers: list[str]) -> None:
+    first = _guarded_session(tmp_path, "", workers)
+    assert first.returncode == 1, first.stdout + first.stderr
+    assert _report_kinds(tmp_path) == []
+    step = _rerun_after(tmp_path, first)
+    assert step.returncode == 0, step.stdout + step.stderr
+    assert len((tmp_path / "uv.log").read_text().splitlines()) == 1
+    assert "Failed first, passed on rerun: `test_nested::test_flaky`" in (tmp_path / "summary.md").read_text()
+
+
+@pytest.mark.parametrize("workers", [["-p", "no:xdist"], ["-n", "2"]], ids=["one-process", "xdist"])
+def test_a_guard_failure_outside_the_junit_file_keeps_a_flaky_shard_red(tmp_path: Path, workers: list[str]) -> None:
+    first = _guarded_session(tmp_path, _NESTED_UNCHARGED, workers)
+    # Exit 1 and one failed test in the JUnit file: from these two alone it looks like a plain flaky failure.
+    assert first.returncode == 1, first.stdout + first.stderr
+    assert "real Looper roots" in first.stdout
+    assert set(rerun.failed_ids(tmp_path / "work" / "agent-shard-junit.xml")) == {"test_nested::test_flaky"}
+    assert set(_report_kinds(tmp_path)) == {"refusal_not_charged_to_its_test"}
+    step = _rerun_after(tmp_path, first)
+    assert step.returncode == 1
+    assert not (tmp_path / "uv.log").exists()  # pytest was not started again
+    assert not (tmp_path / "work" / "flaky").exists()
+    summary = (tmp_path / "summary.md").read_text()
+    assert "test-guard failure(s)" in summary and "refusal_not_charged_to_its_test" in summary
+    assert "passed on rerun" not in summary
+
+
+@pytest.mark.parametrize("extra,kind", [(_NESTED_CHARGED, "test_used_a_real_root"),
+                                        (_NESTED_CRASH, "worker_lost")], ids=["charged-refusal", "worker-crash"])
+def test_a_guard_failed_test_or_a_lost_worker_is_not_rerun(tmp_path: Path, extra: str, kind: str) -> None:
+    first = _guarded_session(tmp_path, extra, ["-n", "2"])
+    assert first.returncode == 1, first.stdout + first.stderr
+    assert len(rerun.failed_ids(tmp_path / "work" / "agent-shard-junit.xml")) == 2  # test_flaky and the other one
+    assert _report_kinds(tmp_path) == [kind]
+    step = _rerun_after(tmp_path, first)
+    assert step.returncode == 1
+    assert not (tmp_path / "uv.log").exists()
+    assert kind in (tmp_path / "summary.md").read_text()
+
+
+def test_a_session_that_ends_before_writing_its_report_leaves_none(tmp_path: Path) -> None:
+    first = _guarded_session(tmp_path, _NESTED_CRASH, ["-p", "no:xdist"])  # the only process exits mid-session
+    assert first.returncode == 1
+    assert not (tmp_path / "work" / "agent-shard-session.json").exists()
 
 
 # --- the rerun's collection keeps the failed tests of every shard ----------------------------------------------
@@ -354,10 +489,31 @@ def test_plan_reruns_only_when_a_test_failed(tmp_path: Path) -> None:
     bad = _junit(tmp_path / "bad.xml", {"tests.a::test_x": "boom", "tests.a::test_y": None})
     broken = tmp_path / "broken.xml"
     broken.write_text("<testsuites><testsuite")
-    assert rerun.plan(bad, "1", None) is None
-    assert "no failed test" in rerun.plan(ok, "1", None)
-    assert "no readable JUnit" in rerun.plan(tmp_path / "missing.xml", "1", None)
-    assert "no readable JUnit" in rerun.plan(broken, "1", None)
+    clean = _session_report(tmp_path / "session.json")
+    assert rerun.plan(bad, clean, "1", None) is None
+    assert "no failed test" in rerun.plan(ok, clean, "1", None)
+    assert "no readable JUnit" in rerun.plan(tmp_path / "missing.xml", clean, "1", None)
+    assert "no readable JUnit" in rerun.plan(broken, clean, "1", None)
+
+
+@pytest.mark.parametrize("content", [None, "", "{", "[]", '{"session_failures": "none"}', '{"other": []}',
+                                     '{"session_failures": [1]}', '{"session_failures": null}'])
+def test_plan_refuses_without_a_readable_session_report(tmp_path: Path, content: str | None) -> None:
+    # No report means the session may have failed outside its JUnit file: not provable, so no rerun.
+    bad = _junit(tmp_path / "bad.xml", {"tests.a::test_x": "boom"})
+    report_path = tmp_path / "session.json"
+    if content is not None:
+        report_path.write_text(content)
+    assert "no readable session report" in rerun.plan(bad, report_path, "1", None)
+
+
+def test_plan_refuses_when_the_session_report_lists_a_guard_failure(tmp_path: Path) -> None:
+    bad = _junit(tmp_path / "bad.xml", {"tests.a::test_x": "boom"})
+    failures = [{"kind": "refusal_not_charged_to_its_test", "detail": "open /home/u/.looper/x (recorded under no test)"},
+                {"kind": "worker_lost", "detail": "gw3: its refusals were not reported"}]
+    reason = rerun.plan(bad, _session_report(tmp_path / "session.json", failures), "1", None)
+    assert reason is not None and "2 test-guard failure(s)" in reason
+    assert "refusal_not_charged_to_its_test: open /home/u/.looper/x" in reason and "worker_lost: gw3" in reason
 
 
 @pytest.mark.parametrize("exit_code", ["", " ", "0", "2", "3", "4", "5", "124", "130", "137", "-11", "01", "1 2"])
@@ -365,17 +521,19 @@ def test_plan_refuses_a_first_run_that_did_not_exit_with_1(tmp_path: Path, exit_
     # An interrupted run (2) or an INTERNALERROR (3) still writes the JUnit file of the part that ran.
     interrupted = _junit(tmp_path / "part.xml", {**{f"tests.a::test_{i}": None for i in range(39)},
                                                  "tests.a::test_failed": "boom"})
-    reason = rerun.plan(interrupted, exit_code, None)
+    clean = _session_report(tmp_path / "session.json")
+    reason = rerun.plan(interrupted, clean, exit_code, None)
     assert reason is not None and "the first run exited with" in reason
-    assert rerun.plan(interrupted, "1", None) is None
+    assert rerun.plan(interrupted, clean, "1", None) is None
 
 
 def test_plan_refuses_a_mass_failure_and_a_late_start(tmp_path: Path) -> None:
+    clean = _session_report(tmp_path / "session.json")
     many = _junit(tmp_path / "many.xml", {f"tests.a::test_{i}": "boom" for i in range(rerun.MAX_RERUN + 1)})
-    assert "not treated as flaky" in rerun.plan(many, "1", None)
+    assert "not treated as flaky" in rerun.plan(many, clean, "1", None)
     few = _junit(tmp_path / "few.xml", {"tests.a::test_x": "boom"})
-    assert rerun.plan(few, "1", 10_000, now=10_000 - rerun.MIN_SECONDS_LEFT + 1) == "only 179s left before the test deadline"
-    assert rerun.plan(few, "1", 10_000, now=10_000 - rerun.MIN_SECONDS_LEFT - 1) is None
+    assert rerun.plan(few, clean, "1", 10_000, now=10_000 - rerun.MIN_SECONDS_LEFT + 1) == "only 179s left before the test deadline"
+    assert rerun.plan(few, clean, "1", 10_000, now=10_000 - rerun.MIN_SECONDS_LEFT - 1) is None
 
 
 def _record(tmp_path: Path, first, second, rc: str, monkeypatch: pytest.MonkeyPatch) -> tuple[int, str]:
@@ -439,9 +597,12 @@ def test_exit_code_zero_with_a_green_rerun_still_requires_every_failed_test_to_b
 def test_cli_plan_exit_codes(tmp_path: Path) -> None:
     bad = _junit(tmp_path / "bad.xml", {"tests.a::test_x": "boom"})
     ok = _junit(tmp_path / "ok.xml", {"tests.a::test_x": None})
-    assert rerun.main(["plan", "--junit", str(bad), "--exit-code", "1"]) == 0
-    assert rerun.main(["plan", "--junit", str(bad), "--exit-code", "2"]) == rerun.EXIT_NO_RERUN
-    assert rerun.main(["plan", "--junit", str(ok), "--exit-code", "1"]) == rerun.EXIT_NO_RERUN
+    clean = str(_session_report(tmp_path / "session.json"))
+    assert rerun.main(["plan", "--junit", str(bad), "--session-report", clean, "--exit-code", "1"]) == 0
+    assert rerun.main(["plan", "--junit", str(bad), "--session-report", clean, "--exit-code", "2"]) == rerun.EXIT_NO_RERUN
+    assert rerun.main(["plan", "--junit", str(ok), "--session-report", clean, "--exit-code", "1"]) == rerun.EXIT_NO_RERUN
+    assert rerun.main(["plan", "--junit", str(bad), "--session-report", str(tmp_path / "none.json"),
+                       "--exit-code", "1"]) == rerun.EXIT_NO_RERUN
 
 
 # --- flaky_report.py (fixtures, no network) -------------------------------------------------------------------

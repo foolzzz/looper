@@ -3,8 +3,8 @@
 
 Used by the agent-system job on the self-hosted pool only (hosted shards keep their single run):
 
-  plan    read the first run's exit code and JUnit file; exit 0 when a rerun is worth starting, 3 (with the
-          reason) when not.
+  plan    read the first run's exit code, JUnit file and session report; exit 0 when a rerun is worth starting,
+          3 (with the reason) when not.
   record  compare the first run with the rerun; write the job summary and, when some test failed first and passed
           on the rerun, the `flaky-<run id>-<shard>.json` artifact. Exit 0 only when every first-run failure
           passed on the rerun; anything else (rerun failed, did not run, selected nothing, skipped) exits 1, as today.
@@ -12,6 +12,11 @@ Used by the agent-system job on the self-hosted pool only (hosted shards keep th
 Only a first run that exited with 1 (pytest finished the session and some tests failed) is rerun. Any other exit
 code (interrupted, internal error, usage or collection error, nothing collected, timeout, crash) keeps the shard red
 even when its JUnit file lists a few failed tests: most of that shard's tests may never have run.
+
+A rerun can only clear failures that the JUnit file accounts for. The test suite's runtime-root guard reports its own
+failures in the session report (PYTEST_LOOPER_SESSION_REPORT, tests/runtime_root_guard): refusals charged to no test or
+to another test (exit code 1 without a JUnit entry), tests it failed, workers that went down without their report. Any
+entry there, or a missing or unreadable report, keeps the shard red without a rerun.
 """
 
 from __future__ import annotations
@@ -77,11 +82,33 @@ def _summary(text: str) -> None:
             handle.write(text.rstrip("\n") + "\n")
 
 
-def plan(junit: Path, exit_code: str, deadline: int | None, now: float | None = None) -> str | None:
+def _session_failures(report: Path) -> list[dict] | None:
+    """The session report's failures, or None when it is missing, unreadable or not in the expected shape."""
+    try:
+        data = json.loads(report.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    failures = data.get("session_failures") if isinstance(data, dict) else None
+    if not isinstance(failures, list) or not all(isinstance(item, dict) for item in failures):
+        return None
+    return failures
+
+
+def plan(junit: Path, session_report: Path, exit_code: str, deadline: int | None,
+         now: float | None = None) -> str | None:
     """None when the failed tests should be rerun, else the reason they are not."""
     if exit_code.strip() != TESTS_FAILED:
         return (f"the first run exited with {exit_code.strip() or 'no recorded exit code'}, not {TESTS_FAILED}: "
                 "it was interrupted, crashed or did not finish, so its failures are not rerun")
+    session = _session_failures(session_report)
+    if session is None:
+        return ("the first run left no readable session report, so failures outside its JUnit file cannot be ruled "
+                "out")
+    if session:
+        listed = "\n".join(f"- {item.get('kind')}: {str(item.get('detail'))[:200]}" for item in session[:20])
+        more = f"\n- ... {len(session) - 20} more" if len(session) > 20 else ""
+        return (f"the first run reported {len(session)} test-guard failure(s) that a rerun cannot clear:\n"
+                f"{listed}{more}")
     cases = _read(junit)
     if cases is None:
         return "the first run wrote no readable JUnit file"
@@ -125,6 +152,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_plan = sub.add_parser("plan")
     p_plan.add_argument("--junit", type=Path, required=True)
+    p_plan.add_argument("--session-report", type=Path, required=True,
+                        help="the first run's session report (PYTEST_LOOPER_SESSION_REPORT)")
     p_plan.add_argument("--exit-code", required=True, help="the first run's exit code (empty when not recorded)")
     p_plan.add_argument("--deadline", type=int, default=None, help="epoch second the test step is interrupted at")
     p_rec = sub.add_parser("record")
@@ -137,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--run-url", default="")
     args = parser.parse_args(argv)
     if args.cmd == "plan":
-        reason = plan(args.junit, args.exit_code, args.deadline)
+        reason = plan(args.junit, args.session_report, args.exit_code, args.deadline)
         if reason:
             print(f"not rerunning: {reason}", file=sys.stderr)
             _summary(f"### Failed tests not rerun\n{reason}")
