@@ -330,6 +330,7 @@ def test_without_a_fresh_connection_the_holder_is_unknown(monkeypatch):
 
 def test_unanswered_holder_checks_back_off_up_to_the_recheck_interval():
     assert [control.holder_retry_seconds(n) for n in (1, 2, 3, 4, 5, 20)] == [5.0, 10.0, 20.0, 30.0, 30.0, 30.0]
+    assert control.holder_retry_seconds(5000) == 30.0  # days without an answer still retry every 30 s
 
 
 @pytest.mark.parametrize("holder", [9999, None])

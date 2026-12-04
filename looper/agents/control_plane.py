@@ -90,7 +90,7 @@ class HolderRead(StrEnum):
 
 def holder_retry_seconds(unanswered: int) -> float:
     """The wait before the next fresh-connection check after ``unanswered`` checks in a row got no answer."""
-    return min(HOLDER_RETRY_SECONDS * 2 ** (unanswered - 1), HOLDER_RECHECK_SECONDS)
+    return min(HOLDER_RETRY_SECONDS * 2 ** min(unanswered - 1, 16), HOLDER_RECHECK_SECONDS)  # no float overflow
 
 
 @dataclass(frozen=True)
