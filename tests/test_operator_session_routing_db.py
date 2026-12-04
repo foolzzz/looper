@@ -389,3 +389,18 @@ def test_an_unreadable_registry_never_sends_the_message_to_main(mode: pytest.Mon
         assert rig.main.turns == [] and a.turns == []
 
     _run(test, mode, tmp_path)
+
+
+def test_a_triage_handoff_never_picks_an_operator_session_thread(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Main's triage reply goes to the newest dashboard chat that is not an operator session's thread."""
+    from looper.agents import triage_handoff
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _register(pool, THREAD_A)
+        await _seed_web(pool, "session-web-1", "older ordinary chat")
+        await _seed_web(pool, THREAD_A, "newer operator session chat")
+        await pool.execute("UPDATE chat_messages SET created_at = created_at + interval '1 day' "
+                           "WHERE session_id = $1", THREAD_A)
+        assert await triage_handoff._web_session(pool) == "session-web-1"
+
+    _run(test, mode, tmp_path)
