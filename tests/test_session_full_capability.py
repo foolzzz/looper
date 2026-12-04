@@ -161,10 +161,10 @@ def test_a_new_thread_id_makes_a_valid_operator_key() -> None:
     assert operator_key(thread).text == f"operator:web:{thread}"
 
 
-def test_an_operator_key_is_never_a_client_or_routed_session() -> None:
-    assert not session_routing.always_routed(OPERATOR_KEY)
+def test_an_operator_key_runs_apart_from_main_but_is_never_made_from_a_message() -> None:
+    assert session_routing.always_routed(OPERATOR_KEY)
     assert CLIENT_CHANNEL != OPERATOR_CHANNEL
-    # Nothing in the routing of a message produces one yet.
+    # ``session_key_for`` never produces one: the router reads the registry for it.
     origin = {"channel": "web", "channel_id": None, "chat": THREAD}
     assert session_routing.session_key_for(origin, client_id=None, operator_id=None) == MAIN_KEY
 
