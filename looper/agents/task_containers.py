@@ -428,7 +428,7 @@ class Steward:
 
     def start(self) -> None:
         if self._worker is None or self._worker.done():
-            self._worker = asyncio.get_running_loop().create_task(self._run(), name="task-container-steward")
+            self._worker = asyncio.get_running_loop().create_task(self._loop(), name="task-container-steward")
 
     async def stop(self) -> None:
         worker, self._worker = self._worker, None
@@ -440,7 +440,7 @@ class Steward:
         """Wait until every queued event was handled (tests, and an orderly stop)."""
         await self._idle.wait()
 
-    async def _run(self) -> None:
+    async def _loop(self) -> None:
         while True:
             try:
                 item = await asyncio.wait_for(self._queue.get(), self._poll_seconds)
