@@ -6,13 +6,14 @@ import logging
 import os
 import socket
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
 import asyncpg
 
+from ..db import connection
 from . import proc_tree
 from .loop_watch import LoopWatch
 from .supervisor import cancel_tasks
@@ -25,6 +26,14 @@ HEALTH_INTERVAL_SECONDS = 5.0
 HEALTH_TIMEOUT_SECONDS = 5.0
 RECHECK_TIMEOUT_SECONDS = 15.0
 RECHECK_WINDOW_SECONDS = 30.0
+# The window is extended by the stall time measured while uncertain, never past this cap. The lock is
+# session-scoped: a second server can take it only after the database ended our backend, and then our connection
+# is closed or errors, which is proof and exits at once. The cap bounds only how long "cannot confirm" (timeouts)
+# goes without an independent answer from a fresh connection.
+MAX_UNCERTAIN_SECONDS = 120.0
+RECHECK_INTERVAL_SECONDS = 1.0
+HOLDER_CHECK_TIMEOUT_SECONDS = 30.0
+HOLDER_RECHECK_SECONDS = 30.0
 EXIT_LOCK_LOST = 75
 EPOCH_KEY = "control_plane_epoch"
 
@@ -40,6 +49,14 @@ SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'
   AND pid = pg_backend_pid() AND classid = $1::oid AND objid = $2::oid
   AND objsubid = 2 AND granted)
 """
+
+
+class LossKind(StrEnum):
+    """Why the lease ended: ``PROVEN`` (the database said the lock is gone or the connection died) or
+    ``UNCONFIRMED`` (only timeouts, and a fresh connection did not show this server as the holder)."""
+
+    PROVEN = "proven"
+    UNCONFIRMED = "unconfirmed"
 
 
 class LeaseState(StrEnum):
@@ -67,10 +84,27 @@ class LockHeld(RuntimeError):
         super().__init__(holder.describe())
 
 
+async def _fresh_holder_pid(dsn: str) -> int | None:
+    """The backend pid holding the lock, asked over a new connection (None: nobody holds it)."""
+    conn = await asyncpg.connect(dsn, timeout=HOLDER_CHECK_TIMEOUT_SECONDS,
+                                 server_settings={"application_name": "looper serve lock check"})
+    try:
+        row = await conn.fetchrow(_HOLDER, *LOCK_KEY)
+        return row["pid"] if row else None
+    finally:
+        conn.terminate()
+
+
 class ControlPlaneLease:
     def __init__(self, conn: asyncpg.Connection, on_lost: Callable[[str], None],
-                 *, loop_watch: LoopWatch | None = None):
+                 *, loop_watch: LoopWatch | None = None,
+                 holder_check: Callable[[], Awaitable[int | None]] | None = None):
         self._loop_watch = loop_watch
+        self._holder_check = holder_check
+        self._server_pid: int | None = conn.get_server_pid()
+        self.loss_kind: LossKind | None = None
+        self.uncertain_windows = 0
+        self.uncertain_seconds = 0.0
         self._conn = conn
         self._on_lost = on_lost
         self.state = LeaseState.HELD
@@ -87,7 +121,7 @@ class ControlPlaneLease:
             if not await conn.fetchval("SELECT pg_try_advisory_lock($1, $2)", *LOCK_KEY):
                 row = await conn.fetchrow(_HOLDER, *LOCK_KEY)
                 raise LockHeld(LockHolder(**dict(row)) if row else LockHolder(None, None, None, None))
-            lease = cls(conn, on_lost, loop_watch=loop_watch)
+            lease = cls(conn, on_lost, loop_watch=loop_watch, holder_check=lambda: _fresh_holder_pid(dsn))
             conn.add_termination_listener(lambda c: lease.lose("lock connection closed"))
             lease._health_task = asyncio.create_task(lease._health())
             return lease
@@ -95,32 +129,71 @@ class ControlPlaneLease:
             await conn.close()
             raise
 
+    async def _query_health(self, timeout: float, *, bound_lock_wait: bool) -> bool:
+        """One health query on the lock connection. A degraded lease also bounds the wait for the query lock
+        (it must not wait behind epoch setup); while held, lock contention is not database time."""
+        async with asyncio.timeout(2 * timeout if bound_lock_wait else None):
+            async with self._query_lock:
+                if self.state not in (LeaseState.HELD, LeaseState.UNCERTAIN):
+                    return True
+                async with asyncio.timeout(timeout):
+                    return await self._conn.fetchval(_HEALTH, *LOCK_KEY)
+
+    def _enter_degraded(self) -> None:
+        self.state = LeaseState.UNCERTAIN
+        self.uncertain_windows += 1
+        proc_tree.set_lease_uncertain(True)
+        connection.set_read_only(True)
+
+    def _leave_degraded(self, entered: float) -> None:
+        self.state = LeaseState.HELD
+        proc_tree.set_lease_uncertain(False)
+        connection.set_read_only(False)
+        self.uncertain_seconds += time.monotonic() - entered
+
+    def _extended_deadline(self, entered: float, now: float) -> float:
+        """The base window plus the stall time measured since the uncertainty began, never past the cap."""
+        stall = self._loop_watch.stall_seconds_between(entered, now) if self._loop_watch is not None else 0.0
+        return entered + min(RECHECK_WINDOW_SECONDS + stall, MAX_UNCERTAIN_SECONDS)
+
+    async def _holder_is_us(self) -> bool:
+        """Ask over a fresh connection who holds the lock: only our own backend counts as an answer for us;
+        another holder, nobody or no answer is not."""
+        if self._holder_check is None:
+            return False
+        try:
+            holder = await asyncio.wait_for(self._holder_check(), HOLDER_CHECK_TIMEOUT_SECONDS)
+        except Exception as exc:
+            logger.error("lease holder check on a fresh connection failed: %s", type(exc).__name__)
+            return False
+        if holder is not None and holder == self._server_pid:
+            return True
+        logger.error("lease holder check found backend_pid=%s, ours is %s", holder, self._server_pid)
+        return False
+
     async def _health(self) -> None:
-        deadline: float | None = None
+        # While HELD a positive answer confirms the lock whatever the loop lag was: the lock is session-scoped,
+        # so a reply of held=True on an open connection is proof, and a stall can only delay its arrival.
+        # While UNCERTAIN (timeouts only, no proof of loss) spawns and database writes are refused; the lease is
+        # given up only on proof of loss, or when the extended window ends and a fresh connection does not
+        # show our own backend as the holder.
+        entered: float | None = None
+        verify_at, verified = 0.0, False  # verified: a fresh-connection check already ran in this window
         while self.state in (LeaseState.HELD, LeaseState.UNCERTAIN):
-            if self.state is LeaseState.HELD:
-                await asyncio.sleep(HEALTH_INTERVAL_SECONDS)
-            remaining = deadline - time.monotonic() if deadline is not None else HEALTH_TIMEOUT_SECONDS
-            if remaining <= 0:
-                self.lose("lock health check remained uncertain for the recheck window")
+            await asyncio.sleep(HEALTH_INTERVAL_SECONDS if entered is None
+                                else min(HEALTH_INTERVAL_SECONDS, RECHECK_INTERVAL_SECONDS))
+            if self.state not in (LeaseState.HELD, LeaseState.UNCERTAIN):
                 return
-            timeout = min(RECHECK_TIMEOUT_SECONDS, remaining) if deadline is not None else remaining
-            # Contention with epoch setup is not database query time. Bound the
-            # recovery window separately so waiting cannot extend uncertainty.
-            started, lag = time.monotonic(), 0.0
+            timeout = HEALTH_TIMEOUT_SECONDS if entered is None else RECHECK_TIMEOUT_SECONDS
+            started = ended = time.monotonic()
+            lag = 0.0
             try:
-                async with asyncio.timeout(remaining if deadline is not None else None):
-                    async with self._query_lock:
-                        if self.state not in (LeaseState.HELD, LeaseState.UNCERTAIN):
-                            return
-                        started = time.monotonic()
-                        try:
-                            async with asyncio.timeout(timeout):
-                                held = await self._conn.fetchval(_HEALTH, *LOCK_KEY)
-                        finally:
-                            ended = time.monotonic()
-                            lag = (self._loop_watch.stall_seconds_between(started, ended)
-                                   if self._loop_watch is not None else 0.0)
+                try:
+                    held = await self._query_health(timeout, bound_lock_wait=entered is not None)
+                finally:
+                    ended = time.monotonic()
+                    lag = (self._loop_watch.stall_seconds_between(started, ended)
+                           if self._loop_watch is not None else 0.0)
                 if self.state not in (LeaseState.HELD, LeaseState.UNCERTAIN):
                     return
                 if held is False:
@@ -129,13 +202,11 @@ class ControlPlaneLease:
                 if self._conn.is_closed():
                     self.lose("lock connection closed")
                     return
-                if lag or ended - started > timeout or (deadline is not None and ended >= deadline):
-                    raise TimeoutError
-                if self.state is LeaseState.UNCERTAIN:
-                    self.state = LeaseState.HELD
-                    proc_tree.set_lease_uncertain(False)
-                    deadline = None
-                    logger.info("control plane lock confirmed held; resumed agent spawns")
+                if entered is not None:
+                    self._leave_degraded(entered)
+                    entered = None
+                    logger.info("control plane lock confirmed held; resumed agent spawns and writes")
+                continue
             except Exception as exc:
                 if self.state not in (LeaseState.HELD, LeaseState.UNCERTAIN):
                     return
@@ -146,12 +217,28 @@ class ControlPlaneLease:
                 if not isinstance(exc, TimeoutError) and not lag:
                     self.lose(f"lock health check failed: {type(exc).__name__}")
                     return
-                if self.state is LeaseState.HELD:
-                    self.state = LeaseState.UNCERTAIN
-                    proc_tree.set_lease_uncertain(True)
-                    deadline = time.monotonic() + RECHECK_WINDOW_SECONDS
+                now = time.monotonic()
+                if entered is None:
+                    entered = now
+                    verified = False
+                    self._enter_degraded()
+                    logger.error("control plane lock cannot be confirmed: agent spawns and database writes are "
+                                 "refused until it is (windows=%d)", self.uncertain_windows)
                 logger.warning("lease health check timed out after %.1f s (loop lag %.1f s); rechecking",
-                               time.monotonic() - started, lag)
+                               now - started, lag)
+            if entered is not None and self.state is LeaseState.UNCERTAIN:
+                now = time.monotonic()
+                if not verified:
+                    verify_at = self._extended_deadline(entered, now)
+                if now >= verify_at:
+                    if not await self._holder_is_us():
+                        self.lose("lock could not be confirmed and a fresh connection does not show this "
+                                  "server as the holder", LossKind.UNCONFIRMED)
+                        return
+                    verified, verify_at = True, time.monotonic() + HOLDER_RECHECK_SECONDS
+                    logger.error("control plane lock is unconfirmed on the lock connection but a fresh connection "
+                                 "shows this server as the holder; staying degraded (%.0f s uncertain)",
+                                 time.monotonic() - entered)
 
     async def bump_epoch(self) -> int:
         async with self._query_lock:
@@ -165,10 +252,11 @@ class ControlPlaneLease:
             """, EPOCH_KEY)
             return self.epoch
 
-    def lose(self, reason: str) -> None:
+    def lose(self, reason: str, kind: LossKind = LossKind.PROVEN) -> None:
         if self.state not in (LeaseState.HELD, LeaseState.UNCERTAIN):
             return
         self.state = LeaseState.LOST
+        self.loss_kind = kind
         logger.error("control plane lock lost reason=%s; exiting without touching runs", reason)
         self._on_lost(reason)
 

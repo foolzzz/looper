@@ -23,6 +23,9 @@ logger = logging.getLogger(__name__)
 
 _pool: asyncpg.Pool | None = None
 _fenced = False
+# Degraded control plane (lock unconfirmed): every transaction a pooled connection starts is read-only.
+_read_only = False
+_conn_read_only: dict[int, bool] = {}  # server pid -> the mode its session was last set to
 _FENCED_MESSAGE = "the database pool is fenced: this control plane lost its lock"
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
@@ -34,6 +37,12 @@ async def _check_connection_fence(conn: asyncpg.Connection) -> None:
     # before every checkout; raising here also makes asyncpg close the connection.
     if _fenced:
         raise RuntimeError(_FENCED_MESSAGE)
+    pid = conn.get_server_pid()
+    if _conn_read_only.get(pid, False) != _read_only:
+        await conn.execute(f"SET default_transaction_read_only = {'on' if _read_only else 'off'}")
+        if pid not in _conn_read_only:
+            conn.add_termination_listener(lambda c: _conn_read_only.pop(pid, None))
+        _conn_read_only[pid] = _read_only
 
 
 async def _init_connection(conn: asyncpg.Connection) -> None:
@@ -62,6 +71,13 @@ async def close_pool() -> None:
         await _pool.close()
         _pool = None
         logger.info("database pool closed")
+
+
+def set_read_only(read_only: bool) -> None:
+    """Refuse writes on pooled connections from their next checkout (a connection already checked out keeps its
+    mode until it is released), while the control plane cannot confirm it still holds the lock."""
+    global _read_only
+    _read_only = read_only
 
 
 def fence() -> None:
