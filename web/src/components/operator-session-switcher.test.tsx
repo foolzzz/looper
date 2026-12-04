@@ -249,7 +249,7 @@ describe("Operator session switcher", () => {
   it.each([
     ["name rule", new V1Error(400, "invalid", "the session name is not allowed (name_empty)", { reason: "name_empty" }, "name")],
     ["409 conflict", new V1Error(409, "conflict", "an active session already has this name", { reason: "name_taken" }, "name")],
-    ["403 forbidden", new V1Error(403, "forbidden", "this API answers the operator only: sign a browser in")],
+    ["403 forbidden", new V1Error(403, "forbidden", "this API answers the operator only: on the server's machine run looper dashboard to sign a browser in")],
   ])("shows the server's typed %s message", async (_label, error) => {
     vi.mocked(callV1).mockImplementation((path: string) => {
       if (path === "/api/v1/manager_sessions/list") return Promise.resolve(LIST_WITH_SESSIONS);
