@@ -6668,7 +6668,10 @@ used-up window). `record` leaves the task's existing control flow unchanged; `ac
   - Codex: the app-server's `codexErrorInfo`, which its `codex_error` events and failed result now carry as
     `codex_error_info` (with `will_retry`; a retried error is not the run's failure), only when Codex sends one. Codex
     exec reports messages only, matched against codex-cli 0.169.0's texts for a used-up limit, a rate limit, a model
-    at capacity and a broken stream (`signal: text`).
+    at capacity and a broken stream (`signal: text`). Its own transport-layer messages (`stream disconnected before
+    completion`, `workspace routing discovery timed out`, `error sending request`) are the exception: they appear only
+    in Codex's error envelope (the failed result's `errors[]` or a `codex_error` system event, never tool output or
+    model prose), so they classify as a typed `connection_failed`.
   - The API runtime: its loop's error kind, which a failed result now carries (`error_kind`, `error_status`).
   - Other runtimes give no signal yet: their failures are `unknown`.
 - **Settings.** `engine_settings.get` and `engine_settings.update` (`{"failure_typing": "off" | "record" | "act" | null}`,
@@ -6739,9 +6742,14 @@ when structured runtime evidence identifies a model API connection failure.
 The existing typed connection classifier is reused, alongside exact API error
 codes `ENOTFOUND`, `ECONNRESET`, `EAI_AGAIN` and `ECONNREFUSED`. Tool output,
 free text, authentication failures, quota errors and HTTP server errors do not
-qualify. This policy works with failure typing off and takes precedence over
-its transient retries when both policies are enabled. The runtime's own
-internal retries still finish before Looper receives the final failure.
+qualify. The one text-based exception is Codex's own transport-layer messages
+(`stream disconnected before completion`, `workspace routing discovery timed
+out`, `error sending request`): they pause the task only when Codex reports
+them in its error envelope, the failed result's `errors[]` or a `codex_error`
+system event; the same words inside tool output or the model's reply never do.
+This policy works with failure typing off and takes precedence over its
+transient retries when both policies are enabled. The runtime's own internal
+retries still finish before Looper receives the final failure.
 
 The task projects `waiting`, retains its plan, workspace and Planner session,
 and starts no new model executions while paused. Already running parallel
