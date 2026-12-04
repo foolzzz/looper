@@ -109,3 +109,25 @@ async def test_client_profile_import_is_judged_on_the_resulting_custom_prompt(
             entry["custom_prompt"] = ""
             await transfer.run_import(conn, data, apply=True)
             assert await conn.fetchval("SELECT custom_prompt FROM agent_profiles WHERE name = 'Prompted'") == ""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("settings", "refused"), [
+    ({"roles": [{"role": "planner", "prompt": "Changed role prompt"}]}, True),
+    ({"layers": [{"scope": "role", "role": "planner", "harness_prompt": "Changed harness prompt"}]}, True),
+    ({"roles": [{"role": "planner", "timeout_seconds": 600}]}, False),  # prompt left as stored
+], ids=["role-prompt", "harness-prompt", "other-field"])
+async def test_client_import_may_not_change_a_global_role_prompt(monkeypatch, settings, refused):
+    async with _installation() as (pool, _url):
+        from looper.db import connection as conn_module
+
+        monkeypatch.setattr(conn_module, "_pool", pool)
+        data = {"format": "looper-config/v4", "settings": settings}
+        async with pool.acquire() as conn:
+            before = await conn.fetchval("SELECT system_prompt FROM role_configs WHERE role = 'planner'")
+            if refused:
+                await _refused(conn, data)
+                assert await conn.fetchval("SELECT system_prompt FROM role_configs WHERE role = 'planner'") == before
+            else:
+                await transfer.run_import(conn, data, apply=True, client=True)
+            await transfer.run_import(conn, data, apply=True)  # the operator's import is not refused

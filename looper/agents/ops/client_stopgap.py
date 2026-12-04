@@ -84,3 +84,17 @@ def imported_profile(client: bool, current: Mapping[str, Any] | None, values: Ma
     one (clearing it included)."""
     if client and (values.get("custom_prompt") or "") != ((current or {}).get("custom_prompt") or ""):
         raise OpError(ErrorCode.FORBIDDEN, MESSAGE)
+
+
+def imported_role(client: bool, current: Mapping[str, Any] | None, values: Mapping[str, Any]) -> None:
+    """Refuse a client's configuration import whose resulting global role prompt differs from the stored one
+    (a prompt that follows the recommended default counts as unset)."""
+    if client and (values.get("prompt") or "") != ((current or {}).get("prompt") or ""):
+        raise OpError(ErrorCode.FORBIDDEN, MESSAGE)
+
+
+def imported_layer(client: bool, current: Mapping[str, Any] | None, values: Mapping[str, Any]) -> None:
+    """Refuse a client's configuration import whose resulting harness prompt of a layer differs from the stored one
+    (clearing it included)."""
+    if client and (values.get("harness_prompt") or "") != ((current or {}).get("harness_prompt") or ""):
+        raise OpError(ErrorCode.FORBIDDEN, MESSAGE)

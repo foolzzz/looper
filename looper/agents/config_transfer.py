@@ -1736,6 +1736,10 @@ class _Importer:
 
         action = self.outcome(section, label, current, _differs(values, current, _LAYER_FIELDS))
         env_guard.imported_layer(self.client, current, values)
+        from .ops import client_stopgap
+
+        if key[0] == "role":  # a global role's layer
+            client_stopgap.imported_layer(self.client, current, values)
         if self.apply and action in (Action.ADDED, Action.CHANGED):
             from ..db import config_transfer as db
 
@@ -1766,6 +1770,9 @@ class _Importer:
             values["prompt"] = None  # this installation's recommended prompt, which it then follows
         current = role_entry(row) if row is not None else None
         action = self.outcome("settings.roles", role, current, _differs(values, current, _ROLE_FIELDS))
+        from .ops import client_stopgap
+
+        client_stopgap.imported_role(self.client, current, values)
         if self.apply and action in (Action.ADDED, Action.CHANGED):
             await db.write_role(self.conn, role, values, exists=row is not None)
 

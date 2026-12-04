@@ -191,3 +191,38 @@ def test_imported_profile_compares_the_resulting_custom_prompt(current, values, 
     else:
         client_stopgap.imported_profile(True, current, values)
     client_stopgap.imported_profile(False, current, values)
+
+
+@pytest.mark.parametrize(("current", "values", "refused"), [
+    ({"prompt": "p"}, {"prompt": "p"}, False),
+    ({"prompt": "p"}, {"prompt": "q"}, True),
+    ({"prompt": "p"}, {"prompt": None}, True),  # back to the recommended default
+    ({"prompt": None}, {"prompt": "q"}, True),
+    ({"prompt": None}, {"prompt": None}, False),
+    (None, {"prompt": "q"}, True),
+])
+def test_imported_role_compares_the_resulting_prompt(current, values, refused):
+    if refused:
+        with pytest.raises(OpError) as raised:
+            client_stopgap.imported_role(True, current, values)
+        assert str(raised.value) == MESSAGE
+    else:
+        client_stopgap.imported_role(True, current, values)
+    client_stopgap.imported_role(False, current, values)
+
+
+@pytest.mark.parametrize(("current", "values", "refused"), [
+    ({"harness_prompt": "h"}, {"harness_prompt": "h"}, False),
+    ({"harness_prompt": "h"}, {"harness_prompt": "i"}, True),
+    ({"harness_prompt": "h"}, {"harness_prompt": None}, True),
+    ({"harness_prompt": None}, {"harness_prompt": ""}, False),
+    (None, {"harness_prompt": "i"}, True),
+])
+def test_imported_layer_compares_the_resulting_harness_prompt(current, values, refused):
+    if refused:
+        with pytest.raises(OpError) as raised:
+            client_stopgap.imported_layer(True, current, values)
+        assert str(raised.value) == MESSAGE
+    else:
+        client_stopgap.imported_layer(True, current, values)
+    client_stopgap.imported_layer(False, current, values)
