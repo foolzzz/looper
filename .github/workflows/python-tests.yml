@@ -294,6 +294,10 @@ jobs:
           path: agent-shard-junit.xml
           retention-days: 7
 
+      - name: Name timed-out tests
+        if: always() && needs.changes.outputs.docs_only != 'true'
+        run: python scripts/list_timed_out_tests.py agent-shard-junit.xml
+
       - name: Report docs-only success
         if: needs.changes.outputs.docs_only == 'true'
         run: echo "Docs-only pull request; test steps skipped."

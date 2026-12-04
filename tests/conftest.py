@@ -43,6 +43,8 @@ import worker_database  # noqa: E402
 _TEST_SHARD = pytest.StashKey[tuple[int, int]]()
 _SHARD_DURATIONS = pytest.StashKey[dict[str, float]]()
 _SHARD_TEST_DURATIONS = pytest.StashKey[dict[str, dict[str, float]]]()
+_TEST_TIMEOUTS = pytest.StashKey[dict[str, Any]]()
+_TEST_TIMEOUTS_FILE = REPO_ROOT / "tests" / "test_timeouts.json"
 # Opt-in whole-file sharding strategy selected by LOOPER_TEST_SHARD_BY. An empty
 # string keeps the default weighted assignment that may split heavy files.
 _SHARD_BY = pytest.StashKey[str]()
@@ -190,6 +192,7 @@ def pytest_configure(config: pytest.Config) -> None:
             config.stash[_SHARD_DURATIONS] = _load_shard_durations(REPO_ROOT / "tests/shard_durations.json")
             config.stash[_SHARD_TEST_DURATIONS] = _load_shard_test_durations(
                 REPO_ROOT / "tests/shard_test_durations.json")
+    config.stash[_TEST_TIMEOUTS] = _load_test_timeouts(_TEST_TIMEOUTS_FILE)
     # Before any test module is imported (several read the URL at import): an xdist worker gets a database of its own.
     worker_database.start(getattr(config, "workerinput", {}).get("workerid"))
 
@@ -232,6 +235,35 @@ def _load_shard_test_durations(path: Path) -> dict[str, dict[str, float]]:
         return parsed
     except (OSError, ValueError) as exc:
         raise pytest.UsageError(f"Cannot load per-test shard durations from {path}: {exc}") from exc
+
+
+def _load_test_timeouts(path: Path) -> dict[str, Any]:
+    """Per-test wall-clock limits derived from historical JUnit durations.
+
+    ``default`` applies to every test without an entry in ``overrides``; each
+    override maps a collected node id to its own limit. Limits are seconds,
+    finite and positive, so a slow-but-normal run never trips them.
+    """
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or set(payload) - {"default", "overrides"}:
+            raise ValueError("only 'default' and 'overrides' keys are allowed")
+        default = payload.get("default")
+        if isinstance(default, bool) or not isinstance(default, (int, float)) or not math.isfinite(default) \
+                or default <= 0:
+            raise ValueError("'default' must be a finite positive number of seconds")
+        overrides = payload.get("overrides", {})
+        if not isinstance(overrides, dict):
+            raise ValueError("'overrides' must be a mapping of node ids to seconds")
+        for nodeid, seconds in overrides.items():
+            if not isinstance(nodeid, str) or not nodeid.startswith("tests/") or "::" not in nodeid:
+                raise ValueError(f"override key must be a collected node id, got {nodeid!r}")
+            if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) \
+                    or not math.isfinite(seconds) or seconds <= 0:
+                raise ValueError(f"override for {nodeid} must be a finite positive number of seconds")
+        return {"default": float(default), "overrides": dict(overrides)}
+    except (OSError, ValueError) as exc:
+        raise pytest.UsageError(f"Cannot load test timeouts from {path}: {exc}") from exc
 
 
 # A file heavier than this is split into consecutive chunks so one file cannot
@@ -405,6 +437,28 @@ def _assign_test_shards(counts: dict[str, int], durations: dict[str, float], tot
     return {path: shard for (path, _index), shard in assigned.items()}
 
 
+# The eight CI shards exclude these marks, so the JUnit history behind the timeout
+# table has no durations for them; leave their real-CLI/browser runs without a limit.
+_TIMEOUT_EXEMPT_MARKS = ("installed", "provenance")
+
+
+def _attach_test_timeouts(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Give every test a wall-clock limit so a hung test fails and is named instead of burning the shard budget.
+
+    The thread method (a watchdog thread, not SIGALRM) behaves the same on macOS and Linux and under xdist.
+    An explicit ``pytest.mark.timeout`` on the test (the timeout probe) always wins over the table.
+    """
+    timeouts = config.stash[_TEST_TIMEOUTS]
+    overrides = timeouts["overrides"]
+    default = timeouts["default"]
+    for item in items:
+        if item.get_closest_marker("timeout") is not None:
+            continue
+        if any(item.get_closest_marker(mark) is not None for mark in _TIMEOUT_EXEMPT_MARKS):
+            continue
+        item.add_marker(pytest.mark.timeout(overrides.get(item.nodeid, default), method="thread"))
+
+
 def _assign_test_shards_by_count(counts: dict[str, int], total: int) -> dict[str, int]:
     """Whole-file assignment that balances collected-test counts without a timing table.
 
@@ -423,6 +477,7 @@ def _assign_test_shards_by_count(counts: dict[str, int], total: int) -> dict[str
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    _attach_test_timeouts(config, items)
     if _TEST_SHARD not in config.stash:
         return
     shard, total = config.stash[_TEST_SHARD]
