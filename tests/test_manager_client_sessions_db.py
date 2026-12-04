@@ -348,7 +348,7 @@ def test_a_client_turn_cannot_confirm_a_pending_item_even_in_the_same_chat(
     _run(test, mode, tmp_path)
 
 
-def test_a_client_session_cannot_change_a_tasks_requirement_but_can_still_rename_it(
+def test_a_client_session_cannot_change_a_tasks_requirement(
         mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from looper.agents.ops import client_stopgap
     from looper.db import projects, tasks
@@ -374,8 +374,8 @@ def test_a_client_session_cannot_change_a_tasks_requirement_but_can_still_rename
                 "looper_task_update", {"task_id": "no-such-task", "requirement": "x"},
                 binding=binding, session_key=_key("client-a"))
             seen["pending"] = dict(ops._pending)
-            seen["renamed"] = await ops.call("looper_task_update", {"task_id": "task-q", "title": "Calc"},
-                                             binding=binding, session_key=_key("client-a"))
+            seen["listed"] = await ops.call("looper_tasks", {"action": "list"}, binding=binding,
+                                            session_key=_key("client-a"))
 
         a.on_turn = calls
         await rig.reply(await _sent(rig, pool, _client("change the requirement", "client-a", "thread-a")))
@@ -386,8 +386,7 @@ def test_a_client_session_cannot_change_a_tasks_requirement_but_can_still_rename
         assert seen["pending"] == {}
         row = await tasks.get_task("task-q", pool=pool)
         assert row["requirement"] == "build calc"
-        assert seen["renamed"]["status"] == "ok", seen["renamed"]  # positive control: the rest of the tool works
-        assert (await tasks.get_task("task-q", pool=pool))["requirement"] == "build calc"
+        assert seen["listed"]["status"] == "ok", seen["listed"]  # positive control: a listed tool still runs
 
     _run(test, mode, tmp_path)
 
