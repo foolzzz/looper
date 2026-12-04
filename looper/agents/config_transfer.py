@@ -636,7 +636,13 @@ async def export_chunks(
                 "default_workflow": project["default_workflow"],
                 "execution": omit_unset_subagents({column: project[column] for column in EXECUTION_COLUMNS}) | (
                     {"acceptance_checks": project["acceptance_checks"]} if project.get("acceptance_checks") else {}) | (
-                    {"memory_closeout": "on"} if project.get("memory_closeout") == "on" else {}),
+                    {"memory_closeout": "on"} if project.get("memory_closeout") == "on" else {}) | (
+                    {"ladder": "on"}
+                    | ({"ladder_strong_profile": project["ladder_strong_profile"]}
+                       if project.get("ladder_strong_profile") else {})
+                    | ({"ladder_repeat": project["ladder_repeat"]}
+                       if project.get("ladder_repeat") is not None else {})
+                    if project.get("ladder") == "on" else {}),
                 **({"skill_proposals": project["skill_proposals"]} if project.get("skill_proposals") else {}),
                 "layers": [layer_entry(r) for r in layers if r["project_id"] == project["id"]],
                 "knowledge": [document_entry(r) for r in documents[project["id"]]],
@@ -2154,12 +2160,14 @@ class _Importer:
     async def project(self, entry: Mapping[str, Any]) -> str | None:
         """Add or update a project's own fields; its id (``new:...`` in a preview), or None when skipped."""
         from ..db.projects import EXECUTION_COLUMNS
-        from .project_execution import execution_fields, acceptance_checks_mode, AcceptanceChecksMode
+        from .project_execution import (execution_fields, acceptance_checks_mode, AcceptanceChecksMode,
+                                        ladder_mode, ladder_repeat, ladder_strong_profile)
         from .projects import RequestError, _create_project_row, project_background, project_name, project_work_dir
 
         raw_name = entry.get("name") if isinstance(entry, Mapping) else None
         closeout_set = False
         closeout: str | None = None
+        ladder_settings: dict[str, Any] = {}
         try:
             entry = _mapping(entry, "a project")
             try:
@@ -2178,6 +2186,14 @@ class _Importer:
                     else:
                         raise ValueError("memory_closeout must be off or on")
                     closeout_set = True
+                # Operator-only ladder settings: an omitted section preserves the target, like the switches above.
+                if "ladder" in execution_raw:
+                    ladder_settings["ladder"] = None if ladder_mode(execution_raw["ladder"]).value == "off" else "on"
+                if "ladder_strong_profile" in execution_raw:
+                    ladder_settings["ladder_strong_profile"] = ladder_strong_profile(
+                        execution_raw["ladder_strong_profile"])
+                if "ladder_repeat" in execution_raw:
+                    ladder_settings["ladder_repeat"] = ladder_repeat(execution_raw["ladder_repeat"])
             except ValueError as exc:
                 raise _Skip(str(exc)) from None
             if name.lower() in self.seen_projects:
@@ -2198,6 +2214,8 @@ class _Importer:
             values["acceptance_checks"] = acceptance
         if closeout_set:
             values["memory_closeout"] = closeout
+        # Join before the outcome check so an import whose only change is a ladder setting is not seen as a no-op.
+        values.update(ladder_settings)
         if row is None:
             try:
                 values["work_dir"] = project_work_dir(entry.get("work_dir", ""))
@@ -2227,6 +2245,11 @@ class _Importer:
         if self.apply and action in (Action.ADDED, Action.CHANGED) and "memory_closeout" in values:
             await self.conn.execute(
                 "UPDATE projects SET memory_closeout = $2 WHERE id = $1", project_id, values["memory_closeout"])
+        if self.apply and action in (Action.ADDED, Action.CHANGED) and ladder_settings:
+            assignments = ", ".join(f"{column} = ${index}"
+                                    for index, column in enumerate(ladder_settings, start=2))
+            await self.conn.execute(
+                f"UPDATE projects SET {assignments} WHERE id = $1", project_id, *ladder_settings.values())
         self.project_ids[name.lower()] = project_id
         self.project_values[project_id] = {**(row or {}), "id": project_id, "name": name, **values}
         from .project_execution import ProjectExecution
