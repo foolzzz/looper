@@ -38,6 +38,7 @@ to it; ``chosen_profile`` says beforehand which Agent Profile the run would use,
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import random
@@ -55,7 +56,7 @@ from typing import Any
 from .run_usage import CostStatus, cost_status
 from .agent_settings import Access, AgentSettings, AgentType, Launch, load_agent_settings, sha256_text
 from .runtimes import CostSource
-from . import failures
+from . import failures, file_io
 
 logger = logging.getLogger(__name__)
 
@@ -506,7 +507,7 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
     run_id = uuid.uuid4().hex[:12]
     agent_id = f"{role.value}:{owner}"
     directory = runtime_root.absolute() / ".local" / "processor" / run_id
-    directory.mkdir(mode=0o700, parents=True)
+    await file_io.run(functools.partial(directory.mkdir, mode=0o700, parents=True))
     from . import admission
 
     async with AsyncExitStack() as stack:
@@ -558,7 +559,7 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
                                         engine_failure=failures.Failure(failures.FailureCause.USAGE_LIMIT) if frozen else
                                         failures.TIMED_OUT)
                 deadline = min(deadline, max(0, _prepared.deadline - time.monotonic()))
-            prompt_file = system_prompt.write_file(runtime_root)
+            prompt_file = await system_prompt.write_file_off_loop(runtime_root)
             try:
                 command = launch.runtime.run_command(launch.executable(claude_bin), cwd=directory, prompt_file=prompt_file,
                                                      launch=launch, max_turns=config.max_turns)
@@ -596,7 +597,8 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
                                     detail=f"its runtime does not start: {exc}",
                                     engine_failure=recorder.failure_signal() if _prepared else None)
         finally:
-            shutil.rmtree(directory, ignore_errors=True)
+            # Shielded: a cancelled run still removes its directory.
+            await asyncio.shield(file_io.run(functools.partial(shutil.rmtree, directory, ignore_errors=True)))
     result, record_id = finished.result, recorder.record_id
     recorded: float | None = None
     try:

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -59,7 +60,7 @@ from ..agent_settings import AgentSettings, AgentType, Launch, fallback_settings
 from ..bus import MessageBus
 from ..claude_cli import ClaudeRunRecorder, RecordNotResumable, TurnBlocked, budget_error, ended_by, prompt_block
 from .. import admission, attempts, cost_guard, cost_dispatch, failures, outbound_hook, proc_tree, reported_files, vault
-from .. import git_jail, git_safe, ref_links
+from .. import file_io, git_jail, git_safe, ref_links
 from ...db import tasks as db_tasks
 from ...db import memory_lesson_injection as db_lesson_injection
 from .. import memory_lesson_injection as lesson_injection
@@ -2563,7 +2564,7 @@ class WorkerPool:
             await self._activity(parent_task_id, worker_id, "error",
                                  f"Warning: {agent_settings.error}; this run uses the built-in defaults"[:500], category=db_activity.ActivityCategory.PROGRESS)
         try:
-            prompt_file = system_prompt.write_file(self._runtime_root)
+            prompt_file = await system_prompt.write_file_off_loop(self._runtime_root)
         except OSError as exc:
             if lesson_delivery:
                 await db_lesson_injection.abandon_injection(lesson_delivery["id"])
@@ -2578,11 +2579,13 @@ class WorkerPool:
         run_command = runtime.steer_command if launch.steers else runtime.run_command
         try:
             if hosted:
-                handle = runtime.hosted_run(
+                # Reads the prompt file and writes the runner's copy: file IO, off the loop.
+                handle = await file_io.run(functools.partial(
+                    runtime.hosted_run,
                     launch.executable(self._config.claude_bin), cwd=work_dir, prompt_file=prompt_file,
                     launch=launch, max_turns=max_turns, timeout_s=run_timeout, session_dir=session_dir,
                     tools=RoomTurnTools(self.room_ops, token) if token else None,
-                    limits=self._run_limits(launch, project, parent_task_id))
+                    limits=self._run_limits(launch, project, parent_task_id)))
             else:
                 command = await asyncio.to_thread(run_command, launch.executable(self._config.claude_bin), cwd=work_dir,
                                       prompt_file=prompt_file, launch=launch, max_turns=max_turns,
