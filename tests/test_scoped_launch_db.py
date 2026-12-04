@@ -297,7 +297,7 @@ def test_chat_only_completion_is_a_code_notice(monkeypatch, tmp_path):
     async def body(pool):
         rig, residents = await _setup(pool, tmp_path, monkeypatch)
         session = await rig.manager._router.target(_message(rig, "completion target"))
-        assert session_visibility.for_session(session.key, manager_id=MANAGER) is not None
+        assert session_visibility.for_session(session.route, manager_id=MANAGER) is not None
         await rig.bus.start()
         rig.manager._bus = rig.bus
         rig.manager._current.set(session)
