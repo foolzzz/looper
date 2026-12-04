@@ -25,7 +25,7 @@ PACKAGE = ROOT / "looper"
 ALLOWLIST = ROOT / "tests" / "fixtures" / "async_file_io_allowlist.txt"
 # The allowlist only shrinks: lower this number in the change that deletes rows. Raising it is
 # the same reviewed decision as adding a row.
-MAX_ALLOWLIST_ROWS = 258
+MAX_ALLOWLIST_ROWS = 249
 
 
 def _scan_source(tmp_path: Path, source: str) -> list[IoSite]:
@@ -220,6 +220,18 @@ def test_a_nested_async_def_owns_its_calls(tmp_path: Path) -> None:
         ("outer.inner", ".read_text"),
         ("outer.sync.deep", ".read_bytes"),
     ]
+
+
+def test_an_awaited_call_is_not_a_site_but_its_arguments_are(tmp_path: Path) -> None:
+    sites = _scan_source(
+        tmp_path,
+        "async def read(io, path):\n"
+        "    await io.read_bytes(path)\n"
+        "    await io.write(path, path.read_text())\n"
+        "    path.read_bytes()\n",
+    )
+    # An awaited coroutine does not block the loop; a sync call in its arguments, or bare, does.
+    assert [(site.function, site.call) for site in sites] == [("read", ".read_text"), ("read", ".read_bytes")]
 
 
 @pytest.mark.parametrize(

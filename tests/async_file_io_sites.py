@@ -250,6 +250,11 @@ class _Collector:
             for stmt in node.body:
                 self._visit(stmt, in_async=in_async)
             self._functions.pop()
+        elif isinstance(node, ast.Await) and isinstance(node.value, ast.Call):
+            # An awaited call returns a coroutine (FileIO.read_bytes, a thread hop), so it does not block
+            # the loop itself; its callee expression and arguments still run on the loop and are checked.
+            for child in ast.iter_child_nodes(node.value):
+                self._visit(child, in_async=in_async)
         else:
             if isinstance(node, ast.Call) and in_async:
                 name = self._io_call(node)
