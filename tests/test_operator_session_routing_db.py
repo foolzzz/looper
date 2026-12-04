@@ -323,3 +323,69 @@ def test_with_no_registry_rows_routing_and_completions_are_what_they_were(mode: 
         return None
 
     _run(test, mode, tmp_path)
+
+
+# --- Isolation and failure ---
+
+MAIN_SECRET, OTHER_THREAD_SECRET = "MARKER_MAIN_CHAT_77aa", "MARKER_OTHER_THREAD_91bc"
+
+
+async def _seed_web(pool: Any, session: str, text: str) -> None:
+    for number, (role, content) in enumerate((("user", text), ("assistant", "noted"))):
+        await pool.execute(
+            "INSERT INTO chat_messages (session_id, message_id, role, content, channel, created_at) "
+            "VALUES ($1, $2, $3, $4, 'web', timestamptz '2026-11-01 10:00:00+00' + make_interval(mins => $5))",
+            session, f"seed-{session}-{number}", role, content, number)
+
+
+def test_a_new_operator_session_s_first_turn_carries_none_of_the_other_chats(mode: pytest.MonkeyPatch,
+                                                                            tmp_path: Path) -> None:
+    """Main's and another thread's conversation never enter a new operator session's brief; main's own new session,
+    the control, still starts with them."""
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _register(pool, THREAD_A)
+        await _seed_web(pool, "session-web-1", f"the codename is {MAIN_SECRET}")
+        await _seed_web(pool, THREAD_B, f"the other codename is {OTHER_THREAD_SECRET}")
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        # Control: main's first turn carries the recent chats, so the isolation below is not an empty read.
+        await rig.reply(await _sent(rig, pool, _web("hello main")))
+        assert MAIN_SECRET in rig.main.turns[0] and OTHER_THREAD_SECRET in rig.main.turns[0]
+        await rig.reply(await _sent(rig, pool, _on(f"hello {OPERATOR_MARKER}", THREAD_A)))
+        assert len(a.turns) == 1 and OPERATOR_MARKER in a.turns[0]
+        assert MAIN_SECRET not in a.turns[0] and OTHER_THREAD_SECRET not in a.turns[0]
+        assert "Recent conversations" not in a.turns[0]
+
+    _run(test, mode, tmp_path)
+
+
+def test_an_unreadable_registry_never_sends_the_message_to_main(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """While the registry cannot be read the router keeps retrying: it neither answers from main nor drops the
+    message; once it can be read the thread's own session takes it."""
+    from looper.agents import completion_events
+
+    mode.setattr(completion_events, "RETRY_SECONDS", 0.01)
+    failing = {"on": True, "reads": 0}
+    read = operator_sessions.get
+
+    async def flaky(manager_id: str, thread_id: str, **kwargs: Any) -> Any:
+        failing["reads"] += 1
+        if failing["on"]:
+            raise ConnectionError("registry unavailable")
+        return await read(manager_id, thread_id, **kwargs)
+
+    mode.setattr(operator_sessions, "get", flaky)
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _register(pool, THREAD_A)
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        router: SessionRouter = rig.manager._router
+        resolving = asyncio.ensure_future(router.target(_on("while down", THREAD_A)))
+        await until(lambda: failing["reads"] >= 3, timeout=30)
+        assert not resolving.done()  # never resolved to main (or anything) while the read fails
+        assert rig.main.turns == []
+        failing["on"] = False
+        target = await asyncio.wait_for(resolving, timeout=30)
+        assert getattr(target, "key", None) == session_routing.operator_key(THREAD_A)
+        assert rig.main.turns == [] and a.turns == []
+
+    _run(test, mode, tmp_path)
