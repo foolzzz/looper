@@ -195,7 +195,7 @@ def test_other_senders_group_turn_runs_in_the_routed_group_session(monkeypatch: 
         assert PROFILE_MARKER not in text and session_visibility.OPERATOR_GROUP_CONTRACT not in text
         assert turn["prepared"].launch.access is Access.PLATFORM_TOOLS  # no shell
         assert turn["tools"] == []  # no tools while manager.session_tools.enabled is off
-        assert session_visibility.for_session(turn["key"], manager_id="manager") is session_visibility.NON_MAIN_ALLOWLIST
+        assert session_visibility.for_session_text(turn["key"], manager_id="manager") is session_visibility.NON_MAIN_ALLOWLIST
 
     _run(test, monkeypatch, tmp_path)
 

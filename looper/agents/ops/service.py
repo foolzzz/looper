@@ -475,14 +475,14 @@ class ManagerOps:
         turn = (turn or self._turn) if session_key is None else (
             self._session_turns.get(session_key) or Turn(channel=None, chat=None))
         key = session_key if session_key is not None else self._session_of(turn)
-        policy = session_visibility.for_session(key, manager_id=self._scope.manager_id)
+        policy = session_visibility.for_session_text(key, manager_id=self._scope.manager_id)
         if policy is not None and policy is not session_visibility.CLIENT_ALLOWLIST:
             # Filter before reading any global schemas (templates, workflows, settings).
             from .session_tools import TOOLS as SESSION_TOOLS
 
             return [tool.listing() for tool in SESSION_TOOLS if tool.name in policy.tools]
         tools = list((await self.current_scope()).tools.values())
-        if denied := session_visibility.denied_tools(key, manager_id=self._scope.manager_id):
+        if denied := session_visibility.denied_tools_text(key, manager_id=self._scope.manager_id):
             tools = [tool for tool in tools if tool.name not in denied]
         if policy is not None:  # an API client's session: the Manager's tools its allowlist names, nothing else
             tools = [tool for tool in tools if tool.name in policy.tools]
@@ -577,7 +577,7 @@ class ManagerOps:
             return _error(ErrorCode.FORBIDDEN, "this turn belongs to another session; the call did not run")
         key = session_key if session_key is not None else self._binding_sessions.get(
             binding or "", self._session_of(bound or self._turn))
-        policy = session_visibility.for_session(key, manager_id=self._scope.manager_id)
+        policy = session_visibility.for_session_text(key, manager_id=self._scope.manager_id)
         if policy is session_visibility.CLIENT_ALLOWLIST and name not in policy.tools:
             # An API client's session runs the Manager's own tool path, but only for the tools its allowlist
             # names; any other name, listed in the Manager's scope or not, is refused without running or validating.
@@ -593,7 +593,7 @@ class ManagerOps:
                     return await self._out_of_scope(name, raw, bound or self._session_turns.get(key), key)
             return await self._call_session(name, raw, binding=binding, call_id=call_id, session_key=key,
                                             policy=policy)
-        if name in session_visibility.denied_tools(key, manager_id=self._scope.manager_id):
+        if name in session_visibility.denied_tools_text(key, manager_id=self._scope.manager_id):
             return await self._out_of_scope(name, raw, bound or self._session_turns.get(key), key)
         tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
         if tool is None:
@@ -1250,7 +1250,7 @@ class ManagerOps:
         """``turn`` runs now; the note its message starts with (``_begin_turn``), then, in a user turn, what the
         operator's card buttons did in this chat since its last one (``_note_button``)."""
         note = self._begin_turn(turn, binding, session_key=session_key)
-        if session_visibility.for_session(session_key, manager_id=self._scope.manager_id) is not None:
+        if session_visibility.for_session_text(session_key, manager_id=self._scope.manager_id) is not None:
             return ""
         return "\n".join(part for part in (note, *self._take_button_notes(turn, session_key)) if part)
 
@@ -1345,7 +1345,7 @@ class ManagerOps:
             self._routed_turns[id(turn)] = turn
         if binding:
             self.register(turn, binding, session_key=session_key)
-        if session_visibility.for_session(session_key, manager_id=self._scope.manager_id) is not None:
+        if session_visibility.for_session_text(session_key, manager_id=self._scope.manager_id) is not None:
             return ""
         pending = self._pending.get(turn.chat_key)
         if turn.autonomous or pending is None:

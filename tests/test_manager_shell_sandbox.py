@@ -22,6 +22,7 @@ from looper.agents.bus import MessageBus
 from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType
 from looper.agents.profile_registry import builtin_resolved_profile
 from looper.agents.runtimes import CLAUDE_CODE
+from looper.agents.session_routing import MAIN_KEY, SessionKey, SessionKind
 from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
 from tests.manager_shell_sandbox_support import bodies
 from tests.test_manager_reply import WEB, _ask, _result, _tool_use
@@ -54,7 +55,7 @@ def _launch(**fields) -> Launch:
 
 def test_the_switch_is_off_by_default():
     assert chat_settings.manager_shell_sandbox_view() == {"enabled": False, "allowed_domains": ["*"]}
-    assert not manager_shell_sandbox.applies("manager", main_session=True)
+    assert not manager_shell_sandbox.applies("manager", key=MAIN_KEY)
 
 
 def test_default_manager_command_matches_main(monkeypatch, agent_db):
@@ -458,9 +459,9 @@ def test_only_the_operator_reaches_the_switch_and_chat_settings_do_not_carry_it(
 
 def test_it_covers_only_the_default_managers_own_session():
     chat_settings.set_manager_shell_sandbox(True)
-    assert manager_shell_sandbox.applies("manager", main_session=True)
-    assert not manager_shell_sandbox.applies("manager", main_session=False)
-    assert not manager_shell_sandbox.applies("another-manager", main_session=True)
+    assert manager_shell_sandbox.applies("manager", key=MAIN_KEY)
+    assert not manager_shell_sandbox.applies("manager", key=SessionKey(SessionKind.GROUP, "channel-lark", "synthetic-group"))
+    assert not manager_shell_sandbox.applies("another-manager", key=MAIN_KEY)
 
 
 def test_another_runtime_is_refused_not_run_unsandboxed():

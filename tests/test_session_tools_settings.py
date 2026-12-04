@@ -19,7 +19,7 @@ def test_tools_switch_only_changes_the_default_managers_non_main_sessions(monkey
     from looper.agents import session_visibility
 
     monkeypatch.setattr(session_tools_settings, "_enabled", enabled)
-    policy = session_visibility.for_session(key, manager_id=manager_id)
+    policy = session_visibility.for_session_text(key, manager_id=manager_id)
     if manager_id != "manager" or key == "main":
         assert policy is None
     else:

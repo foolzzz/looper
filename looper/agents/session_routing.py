@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -37,6 +38,7 @@ from .operator_identity import is_operator
 ROUTING_KEY = "manager.session_routing.enabled"
 DEFAULT_ROUTING_ENABLED = False
 CLIENT_CHANNEL = "api"  # the channel part of a client session's key: client:api:<client id>
+OPERATOR_CHANNEL = "web"  # the channel part of an operator session's key: operator:web:<thread uuid>
 MAX_RESIDENT_KEY = "manager.sessions.max_resident"
 DEFAULT_MAX_RESIDENT = 2  # RFC 4.2: a resident session costs about 240-310 MB; resuming on demand is 1-2 s slower
 MAX_RESIDENT_RANGE = (1, 16)
@@ -72,6 +74,7 @@ class SessionKind(str, Enum):
     CLIENT = "client"  # one API client's chats with the default Manager (``client_key``)
     GROUP = "group"  # one Lark or Telegram group chat (its topics included)
     DM = "dm"  # the direct chat of another allowed sender
+    OPERATOR = "operator"  # one named console conversation of the operator with the default Manager (not created yet)
 
 
 @dataclass(frozen=True)
@@ -90,6 +93,8 @@ class SessionKey:
                              " channel and chat")
         if self.kind is SessionKind.CLIENT and self.channel_id != CLIENT_CHANNEL:
             raise ValueError(f"a client session key names the {CLIENT_CHANNEL!r} channel")
+        if self.kind is SessionKind.OPERATOR and (self.channel_id != OPERATOR_CHANNEL or not _is_uuid(self.chat)):
+            raise ValueError(f"an operator session key names the {OPERATOR_CHANNEL!r} channel and a thread uuid")
         if self.scope_fingerprint is not None and (self.kind is not SessionKind.GROUP
                 or not isinstance(self.scope_fingerprint, str)
                 or re.fullmatch(r"[0-9a-f]{16}", self.scope_fingerprint) is None):
@@ -101,12 +106,62 @@ class SessionKey:
         return text if self.scope_fingerprint is None else f"{text}~{self.scope_fingerprint}"
 
 
+def _is_uuid(value: Any) -> bool:
+    """A canonical lowercase uuid (what the server generates), nothing the sender chose."""
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
 MAIN_KEY = SessionKey(SessionKind.MAIN)
+
+_FINGERPRINT = re.compile(r"~[0-9a-f]{16}$")
+
+
+def parse_key_text(text: str) -> SessionKey:
+    """The ``SessionKey`` whose ``text`` is ``text`` (the inverse of ``SessionKey.text``), for code that holds only the
+    text of a session's key (its stored row, the tool server's per-session tables). Any text that is not exactly one
+    key's text raises ValueError, so a capability decision never rests on a string that is not a key."""
+    if not isinstance(text, str):
+        raise ValueError("a session key is text")
+    if text == SessionKind.MAIN.value:
+        return MAIN_KEY
+    base, fingerprint = text, None
+    if (found := _FINGERPRINT.search(text)) is not None:
+        base, fingerprint = text[:found.start()], found.group()[1:]
+    kind_text, _, rest = base.partition(":")
+    channel, separator, chat = rest.partition(":")
+    try:
+        key = SessionKey(SessionKind(kind_text), channel or None, chat if separator else None, fingerprint)
+    except ValueError as exc:
+        raise ValueError(f"not a session key: {exc}") from None
+    if key.text != text:
+        raise ValueError("not a session key")
+    return key
 
 
 def client_key(client_id: str) -> SessionKey:
     """The default Manager's session of the API client ``client_id``."""
     return SessionKey(SessionKind.CLIENT, CLIENT_CHANNEL, client_id)
+
+
+def own_session(key: SessionKey) -> bool:
+    """Whether ``key`` is the operator's own conversation with the default Manager: ``main``, or a named console
+    conversation (``SessionKind.OPERATOR``). Its own saved session, profile, persona and shell sandbox apply."""
+    return key.kind in (SessionKind.MAIN, SessionKind.OPERATOR)
+
+
+def operator_group(key: SessionKey) -> bool:
+    """Whether ``key`` is the operator's own turns in one group chat (a group key with a scope fingerprint)."""
+    return key.kind is SessionKind.GROUP and key.scope_fingerprint is not None
+
+
+def full_capability(key: SessionKey) -> bool:
+    """The one test of whether a session runs with the Manager's full tool set (``session_visibility.for_session``
+    returns no allowlist): the operator's own sessions, and an operator group session. Decided by the key's kind, never
+    by its text."""
+    return own_session(key) or operator_group(key)
 
 
 def always_routed(key: SessionKey) -> bool:
@@ -271,7 +326,7 @@ def restricted_session_reason(manager_id: str, key: SessionKey) -> RestrictionRe
     key's kind and the current isolation reason only, so it never names routing while routing is off."""
     if key.kind is SessionKind.CLIENT:
         return RestrictionReason.API_CLIENT
-    if key.kind is SessionKind.MAIN:
+    if own_session(key):
         return None
     reason = isolation_reason(manager_id)
     if reason is IsolationReason.ROUTING:
