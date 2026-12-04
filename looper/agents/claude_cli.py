@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
-from . import failures, live_runs, proc_tree
+from . import failures, live_runs, output_gate, proc_tree
 from .live_runs import LiveRun
 from .run_usage import CostStatus, Price, Usage, compaction, reported_totals, request_context, request_tokens, run_usage
 from .system_prompt_mode import SystemPromptMode
@@ -503,11 +503,17 @@ async def iter_lines(stream: asyncio.StreamReader) -> AsyncIterator[bytes]:
     as is.
     """
     pending = bytearray()
-    while chunk := await stream.read(_READ_CHUNK):
+    # While the control plane cannot confirm its lock, nothing is read or handed on (output_gate): the persist
+    # that follows would be refused and dropped. The child blocks on a full pipe instead.
+    while True:
+        await output_gate.wait_open()
+        if not (chunk := await stream.read(_READ_CHUNK)):
+            break
         search_from = len(pending)  # earlier bytes were already searched
         pending += chunk
         start = 0
         while (end := pending.find(b"\n", search_from)) != -1:
+            await output_gate.wait_open()
             yield bytes(pending[start:end + 1])
             start = search_from = end + 1
         del pending[:start]
@@ -2030,6 +2036,8 @@ class ClaudeRunRecorder:
         self._compacting = False  # an unresolved attempt may have made a hidden summary request
         self._started = _clock()
         self._last_heartbeat = float("-inf")
+        # Called when a record write failed and was dropped; the owner marks the run's handle not clean.
+        self.on_persist_failure: Callable[[], None] | None = None
         # What the run spent so far at its provider's prices, from its usage events, against its per-run cap;
         # None when its runtime's own figure is its cost.
         self._spend: RunSpend | None = None
@@ -2239,9 +2247,13 @@ class ClaudeRunRecorder:
             self._compactions.append(compacted)
 
     async def persist(self, event: dict[str, Any]) -> None:
-        """Write ``event``, once ``account`` has taken it, to the run's record."""
+        """Write ``event``, once ``account`` has taken it, to the run's record.
+
+        Every runtime's consumer writes run output here, so this is where it waits while the control plane cannot
+        confirm its lock (``output_gate``): the consumer stops taking events, and nothing it read is dropped."""
         from . import limit_signals
 
+        await output_gate.wait_open()
         if event.get("type") in ("rate_limit_event", limit_signals.CODEX_EVENT):
             await limit_signals.observe(event, self._provider().id, self._record_id)
         if event.get("type") == limit_signals.CODEX_EVENT:
@@ -2251,20 +2263,28 @@ class ClaudeRunRecorder:
             return
         if self._keep is not None and (event := self._keep(event)) is None:
             return
+        from asyncpg import UniqueViolationError
+
         from ..db import llm_records
 
         compact = _compact_event(event)
         thinking = _is_thinking_progress(event)
+        record_id, seq = self._record_id, self._seq
         try:
-            if thinking and self._thinking_seq is not None and self._thinking_seq == self._seq:
+            if thinking and self._thinking_seq is not None and self._thinking_seq == seq:
                 # One row per thinking phase: keep its latest token estimate.
-                await llm_records.update_event(self._record_id, self._seq, compact)
+                await output_gate.durable(lambda: llm_records.update_event(record_id, seq, compact))
                 return
-            self._seq += 1
-            self._thinking_seq = self._seq if thinking else None
-            await llm_records.append_events(self._record_id, [(self._seq, compact)])
+            self._seq = seq = seq + 1
+            self._thinking_seq = seq if thinking else None
+            # Retried with the same seq if the degraded state began while it was under way; a key conflict on
+            # the retry means the first attempt committed before its connection was ended.
+            await output_gate.durable(lambda: llm_records.append_events(record_id, [(seq, compact)]),
+                                      stored_if=UniqueViolationError)
         except Exception:
             logger.warning("could not record event for %s", self._agent_id, exc_info=True)
+            if self.on_persist_failure is not None:
+                self.on_persist_failure()
 
     @property
     def cap_stop(self) -> CapStop | None:
@@ -2356,10 +2376,13 @@ class ClaudeRunRecorder:
         self._last_heartbeat = now
         from ..db import llm_records
 
+        record_id = self._record_id
         try:
-            await llm_records.touch_record(self._record_id)
+            await output_gate.durable(lambda: llm_records.touch_record(record_id))
         except Exception:
             logger.warning("could not record heartbeat for %s", self._agent_id, exc_info=True)
+            if self.on_persist_failure is not None:
+                self.on_persist_failure()
 
     @property
     def _usage_so_far(self) -> Usage:
@@ -2389,8 +2412,9 @@ class ClaudeRunRecorder:
         bill = self._interrupted_bill()
         if bill.usage == Usage():
             return
+        record_id = self._record_id
         try:
-            await llm_records.checkpoint_usage(self._record_id, bill.usage, bill.source.value)
+            await output_gate.durable(lambda: llm_records.checkpoint_usage(record_id, bill.usage, bill.source.value))
         except Exception:
             logger.warning("could not checkpoint llm usage for %s", self._agent_id, exc_info=True)
 
