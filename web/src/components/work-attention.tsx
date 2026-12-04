@@ -167,7 +167,7 @@ function SectionView({ section, onRetry }: { section: AttentionSection; onRetry:
 }
 
 /** Read-only needs-you summary for the manager column. One poll while mounted; unmount aborts it. */
-export function WorkAttention() {
+export function WorkAttention({ hidden = false }: { hidden?: boolean }) {
   const [phase, setPhase] = useState<Phase>("loading");
   const [summary, setSummary] = useState<AttentionSummary | null>(null);
   const [error, setError] = useState("");
@@ -217,7 +217,14 @@ export function WorkAttention() {
     && sections.every((section) => section.state === "ok" && section.count === 0);
 
   return (
-    <aside aria-label="需要你处理" className="flex min-h-0 w-full flex-1 flex-col overflow-y-auto border-t border-border xl:w-80 xl:flex-none xl:shrink-0 xl:border-l xl:border-t-0">
+    <aside
+      aria-label="需要你处理"
+      hidden={hidden || undefined}
+      inert={hidden || undefined}
+      className={hidden
+        ? "hidden"
+        : "flex min-h-0 w-full flex-1 flex-col overflow-y-auto border-t border-border xl:w-80 xl:flex-none xl:shrink-0 xl:border-l xl:border-t-0"}
+    >
       <div className="space-y-3 p-4">
         <h2 className="text-sm font-semibold">需要你处理</h2>
         {phase === "loading" && !summary && (
