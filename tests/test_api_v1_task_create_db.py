@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from looper.agents import api_v1
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.db import agent_setting_layers, api_clients, manager_actions, projects, tasks
 from tests.db_support import DSN, run_db
@@ -16,6 +17,12 @@ from tests.test_ops_tasks_db import _Chat
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 PATH = "/api/v1/tasks/create"
+
+
+def refused(code, answer):
+    """The client policy's refusal: nothing to confirm, nothing applied."""
+    assert code == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+    assert "confirmation_id" not in answer and "confirmation_id" not in answer["error"]
 
 
 async def post(server, body, *, token=TOKEN, session="create", path=PATH):
@@ -55,10 +62,14 @@ def test_only_manager_and_client_creates_enter_the_action_trail(monkeypatch, tmp
             else:
                 code, answer = await post(server, {"requirement": "Build", **choice},
                                           token=token if as_client else TOKEN)
-                if as_client and new_project:
-                    assert code == 202, answer
-                    code, answer = await post(server, {"confirmation_id": answer["confirmation_id"]},
-                                              token=token, path="/api/v1/confirm")
+                if as_client and new_project:  # a client creates no project: refused, one error row, nothing made
+                    refused(code, answer)
+                    assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
+                    assert await pool.fetchval("SELECT count(*) FROM projects") == 0
+                    actions = await pool.fetch("SELECT tool, status, error_code, client_id FROM manager_actions")
+                    assert [dict(a) for a in actions] == [{"tool": "tasks.create", "status": "error",
+                                                           "error_code": "forbidden", "client_id": client["id"]}]
+                    return
                 assert code == 200, answer
             task_id = answer["result"]["task_id"]
             row = await tasks.get_task(task_id)
@@ -71,7 +82,7 @@ def test_only_manager_and_client_creates_enter_the_action_trail(monkeypatch, tmp
                 [(tool, "ok", client_id)] if origin != "dashboard" else [])
             actions = await pool.fetch("SELECT tool, status, manager_id, client_id, channel "
                                        "FROM manager_actions ORDER BY id")
-            statuses = ["needs_confirmation", "ok"] if new_project else ["ok"]
+            statuses = ["needs_confirmation", "ok"] if new_project and origin == "manager" else ["ok"]
             assert [(a["tool"], a["status"], a["manager_id"], a["client_id"], a["channel"]) for a in actions] == (
                 [(tool, status, "manager", client_id, "api" if as_client else "lark") for status in statuses]
                 if origin != "dashboard" else [])
@@ -157,40 +168,36 @@ def test_invalid_requests_leave_no_project_or_task_rows(monkeypatch, tmp_path, i
             body.pop("project")
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            code, answer = await post(server, body, token=token)
+            if "project" in body:  # a client's project creation is refused before the body is validated
+                refused(*await post(server, body, token=token))
+            code, answer = await post(server, body)
             assert code == 400 and answer["error"]["code"] == "invalid", answer
             assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
             assert await pool.fetchval("SELECT count(*) FROM projects") == 0
     run_db(test, monkeypatch, timeout=30)
 
 
-def test_new_project_waits_for_matching_client_and_session_and_creates_once(monkeypatch, tmp_path):
+def test_client_new_project_is_refused_and_operator_creates_it_once(monkeypatch, tmp_path):
     async def test(pool):
-        client, token = await api_clients.create("Client", pool=pool)
-        _, other = await api_clients.create("Other", pool=pool)
+        _, token = await api_clients.create("Client", pool=pool)
         body = {"requirement": "Build", "project": {"name": "Example", "work_dir": str(tmp_path)}}
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            code, asked = await post(server, body, token=token)
-            assert code == 202 and asked["impact"]
-            confirm = {"confirmation_id": asked["confirmation_id"]}
-            for identity, session in ((token, "other-session"), (other, "create")):
-                code, answer = await post(server, confirm, token=identity, session=session, path="/api/v1/confirm")
-                assert code == 404 and answer["error"]["code"] == "not_found"
+            for session in ("create", "other-session"):
+                refused(*await post(server, body, token=token, session=session))
             assert await pool.fetchval("SELECT count(*) FROM projects") == 0
             assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
-            code, done = await post(server, confirm, token=token, path="/api/v1/confirm")
+            code, done = await post(server, body)
             assert code == 200, done
             row = await tasks.get_task(done["result"]["task_id"])
-            assert row["client_id"] == client["id"] and row["manager_id"] == "manager"
-            assert (await post(server, confirm, token=token, path="/api/v1/confirm"))[0] == 404
+            assert row["client_id"] is None and row["manager_id"] == "manager"
             assert await pool.fetchval("SELECT count(*) FROM tasks") == 1
             assert await pool.fetchval("SELECT count(*) FROM projects") == 1
     run_db(test, monkeypatch, timeout=30)
 
 
 @pytest.mark.parametrize("as_client", [False, True], ids=["operator", "client"])
-def test_new_project_task_uses_the_configured_root_after_confirmation(monkeypatch, tmp_path, as_client):
+def test_new_project_task_uses_the_configured_root_for_the_operator_only(monkeypatch, tmp_path, as_client):
     from looper.agents import projects as project_ops
 
     root = tmp_path / "projects"
@@ -203,13 +210,11 @@ def test_new_project_task_uses_the_configured_root_after_confirmation(monkeypatc
             code, answer = await post(server, {"requirement": "Build", "project": {"name": "Example"}},
                                       token=token if as_client else TOKEN)
             if as_client:
-                assert code == 202, answer
-                assert str(root) in answer["impact"] and "自动分配" in answer["impact"]
+                refused(code, answer)
                 assert await pool.fetchval("SELECT count(*) FROM projects") == 0
                 assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
                 assert not root.exists()
-                code, answer = await post(server, {"confirmation_id": answer["confirmation_id"]}, token=token,
-                                          path="/api/v1/confirm")
+                return
             assert code == 200, answer
             row = await tasks.get_task(answer["result"]["task_id"], pool=pool)
             project = await projects.get_project(answer["result"]["project_id"], pool=pool)
@@ -233,13 +238,14 @@ def test_new_project_directory_validation_still_refuses_invalid_requests(monkeyp
             body["work_dir"] = work_dir
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            code, answer = await post(server, body, token=token)
+            refused(*await post(server, body, token=token))
+            assert not root.exists()
+            code, answer = await post(server, body)
             assert code == 400 and answer["error"]["code"] == "invalid", answer
             expected = "absolute" if root_set else "work directory is required"
             assert expected in answer["error"]["message"]
             assert await pool.fetchval("SELECT count(*) FROM projects") == 0
             assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
-            assert not root.exists()
 
     run_db(test, monkeypatch, timeout=30)
 
@@ -278,70 +284,41 @@ def test_new_project_directory_validation_still_refuses_invalid_requests(monkeyp
     ({"memory_lessons": "off"}, ["memory_lessons（项目任务经验设置）：off"]),
     ({"memory_lessons": None}, ["memory_lessons（项目任务经验设置）：off（默认）"]),
 ], ids=["enabled", "off-and-zero", "inherit", "omitted", "lessons-on", "lessons-off", "lessons-inherit"])
-def test_client_project_impact_discloses_execution_and_preserves_settings(monkeypatch, tmp_path, settings, disclosures):
+def test_client_project_creation_is_refused_and_operator_preserves_settings(monkeypatch, tmp_path, settings, disclosures):
     async def test(pool):
         client, token = await api_clients.create("Client", pool=pool)
         project = {"name": "Execution", "work_dir": str(tmp_path), **settings}
         body = {"requirement": "Build", "project": project, "config": {"enabled": False, "limit": 0}}
         async with _serving(tmp_path, listen=True) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            code, asked = await post(server, body, token=token)
-            assert code == 202, asked
-            lines = asked["impact"].splitlines()
-            assert "新建项目「Execution」" in lines[0] and str(tmp_path) in lines[0] and "创建任务" in lines[0]
-            assert all(f"- {text}" in lines for text in disclosures), asked["impact"]
-            # Existing controls always disclose; opt-in controls disclose only when submitted.
-            from looper.agents.project_execution import FIELDS, SUBAGENT_FIELDS
-            assert [line.split("（")[0].removeprefix("- ") for line in lines[1:]] == [
-                field for field in FIELDS if field not in (*SUBAGENT_FIELDS, "memory_lessons") or field in settings]
-            for field, raw in settings.items():
-                if raw is not None and raw != "" and field != "distill_lessons":
-                    line = next(line for line in lines if line.startswith(f"- {field}（"))
-                    value = ", ".join(raw) or "无" if isinstance(raw, list) else str(raw)
-                    assert line.split("：", 1)[1].split("（", 1)[0] == value
-            if not settings or settings.get("task_budget_usd") == "":
-                for text in ["task_budget_usd（每任务花费上限，USD）：无上限（默认）",
-                             "task_budget_action（到达上限后的动作）：fail（立即失败）（默认）",
-                             "review_policy（步骤评审）：planner（由 Planner 决定）（默认）",
-                             "dependency_conditions（Planner 组合步骤就绪条件）：off（默认）",
-                             "wait_commands（等待步骤以服务端用户身份执行 shell 命令）：off（默认）",
-                             "vault（知识库工具访问）：off（默认）",
-                             "agent_room（agent 互发消息与咨询）：on（默认）",
-                             "room_consults_per_task（每任务咨询次数，0 为转交 Planner）：10（默认）",
-                             "supervise_interval_seconds（监督间隔秒，0 为关闭）：继承 Planner 配置"]:
-                    assert f"- {text}" in lines
-            confirm = {"confirmation_id": asked["confirmation_id"]}
-            assert (await post(server, confirm, token=token, session="other", path="/api/v1/confirm"))[0] == 404
+            refused(*await post(server, body, token=token))
             assert await pool.fetchval("SELECT count(*) FROM projects") == 0
             assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
-            code, done = await post(server, confirm, token=token, path="/api/v1/confirm")
-            assert code == 200, done
+            code, done = await post(server, body)
+            assert code == 200 and "impact" not in done, done
             saved = await projects.get_project(done["result"]["project_id"])
             for field, raw in settings.items():
                 expected = None if raw is None or raw == "" or raw == [] else raw
                 assert saved[field] == expected, field
             row = await tasks.get_task(done["result"]["task_id"])
-            assert row["client_id"] == client["id"] and row["config"] == body["config"]
+            assert row["client_id"] is None and row["config"] == body["config"]
             assert row["workspace_mode"] == (settings.get("task_workspaces") or (
                 "in_place" if "task_workspaces" in settings else "worktree"))
             code, existing = await post(server, {"requirement": "Second", "project_id": saved["id"]}, token=token)
             assert code == 200 and "impact" not in existing, existing
+            assert (await tasks.get_task(existing["result"]["task_id"]))["client_id"] == client["id"]
     run_db(test, monkeypatch, timeout=30)
 
 
-def test_abandoned_confirmation_has_no_phantom_rows_and_is_replaced(monkeypatch, tmp_path):
+def test_refused_client_project_create_leaves_no_rows_or_pending(monkeypatch, tmp_path):
     async def test(pool):
         _, token = await api_clients.create("Client", pool=pool)
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
             body = {"requirement": "Build", "project": {"name": "Cancelled", "work_dir": str(tmp_path)}}
-            code, abandoned = await post(server, body, token=token)
-            assert code == 202
+            refused(*await post(server, body, token=token))
             body["project"]["name"] = "Replacement"
-            code, pending = await post(server, body, token=token)
-            assert code == 202 and pending["confirmation_id"] != abandoned["confirmation_id"]
-            assert (await post(server, {"confirmation_id": abandoned["confirmation_id"]},
-                               token=token, path="/api/v1/confirm"))[0] == 404
+            refused(*await post(server, body, token=token))
             assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
             assert await pool.fetchval("SELECT count(*) FROM projects") == 0
     run_db(test, monkeypatch, timeout=30)

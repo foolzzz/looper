@@ -1,4 +1,4 @@
-"""Portable config uses the dashboard's export/import implementation and client confirmations."""
+"""Portable config uses the dashboard's export/import implementation; a client may export, only the operator imports."""
 
 import json
 
@@ -6,6 +6,7 @@ import pytest
 
 from looper.agents.bus import MessageBus
 from looper.agents import operator_auth
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from tests.db_support import DSN, run_db
@@ -21,7 +22,7 @@ pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not
     ("Coordinator", ""),
     ("Manager", "Default coordinator"),
 ])
-def test_config_round_trip_matches_dashboard_and_requires_confirmation(
+def test_config_round_trip_matches_dashboard_and_refuses_client_imports(
     tmp_path, monkeypatch, clients, manager_name, manager_description,
 ):
     async def run(pool):
@@ -31,39 +32,36 @@ def test_config_round_trip_matches_dashboard_and_requires_confirmation(
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(Platform(bus=MessageBus(runtime_root=tmp_path),
                                                    task_router=server._task_router, runtime_root=tmp_path))
-            async def request(path, data=None, *, client=True, session="one", method="POST"):
+            async def request(path, data=None, *, client=False, session="one", method="POST"):
                 return await _send(server, f"{method} {path}",
                                    {**_bearer(CLIENT_TOKEN if client else TOKEN), "X-Looper-Session": session},
                                    "" if data is None else json.dumps(data))
 
-            status, _, uploaded = await request("/api/v1/config/import_upload", document, client=False)
+            status, _, uploaded = await request("/api/v1/config/import_upload", document)
             assert status == 200
             uploaded = uploaded["result"]
-            status, _, refused_background = await request("/api/v1/config/import_preview", {"document": {
-                **document, "projects": [{"name": "Portable", "background": "context"}]}})
-            assert status == 403 and refused_background["error"]["code"] == "forbidden"
+            # A client's staging and applying are refused before the document is looked at.
+            for path, body in (("import_upload", document), ("import_preview", {"document": document}),
+                               ("import_apply", {"import_id": uploaded["import_id"]})):
+                status, _, refused = await request(f"/api/v1/config/{path}", body, client=True)
+                assert status == 403 and refused["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, refused
+                assert "confirmation_id" not in refused
+            assert await pool.fetchval("SELECT count(*) FROM projects WHERE name='Portable'") == 0
             status, _, preview = await request("/api/v1/config/import_preview", {"document": document})
             assert status == 200 and preview["result"]["plan"] == uploaded["plan"]
             assert await pool.fetchval("SELECT count(*) FROM projects WHERE name='Portable'") == 0
             import_id = preview["result"]["import_id"]
-            status, _, refused = await request("/api/v1/config/import_apply", {"import_id": uploaded["import_id"]})
-            assert status == 404  # a client's import ids cannot name an operator's staged file
-            status, _, asked = await request("/api/v1/config/import_apply", {"import_id": import_id})
-            assert status == 202
-            assert await pool.fetchval("SELECT count(*) FROM projects WHERE name='Portable'") == 0
-            status, _, _ = await request("/api/v1/confirm", {"confirmation_id": asked["confirmation_id"]}, session="two")
-            assert status == 404
-            status, _, applied = await request("/api/v1/confirm", {"confirmation_id": asked["confirmation_id"]})
+            status, _, applied = await request("/api/v1/config/import_apply", {"import_id": import_id})
             assert status == 200 and applied["result"]["plan"]["applied"]
             assert await pool.fetchval("SELECT description FROM projects WHERE name='Portable'") == "context"
             status, _, operator_applied = await request("/api/v1/config/import_apply",
-                                                       {"import_id": uploaded["import_id"]}, client=False)
+                                                       {"import_id": uploaded["import_id"]})
             assert status == 200 and operator_applied["result"]["plan"]["applied"]
             status, _, dashboard_export = await request("/api/v1/config/export",
-                                                       {"include_projects": True}, client=False)
+                                                       {"include_projects": True})
             assert status == 200
             dashboard_export = dashboard_export["result"]["document"]
-            status, _, exported = await request("/api/v1/config/export", {"include_projects": True})
+            status, _, exported = await request("/api/v1/config/export", {"include_projects": True}, client=True)
             assert status == 200
             new_export = exported["result"]["document"]
             for value in (dashboard_export, new_export):
@@ -72,9 +70,7 @@ def test_config_round_trip_matches_dashboard_and_requires_confirmation(
             assert not new_export.get("managers")
             status, _, again = await request("/api/v1/config/import_preview", {"document": new_export})
             assert status == 200 and again["result"]["plan"]["changes"] == []
-            status, _, asked = await request("/api/v1/config/import_apply", {"import_id": again["result"]["import_id"]})
-            assert status == 202
-            status, _, applied = await request("/api/v1/confirm", {"confirmation_id": asked["confirmation_id"]})
+            status, _, applied = await request("/api/v1/config/import_apply", {"import_id": again["result"]["import_id"]})
             assert status == 200 and applied["result"]["plan"]["applied"]
             assert applied["result"]["plan"]["changes"] == []
             assert await pool.fetchval("SELECT description FROM projects WHERE name='Portable'") == "context"
@@ -157,21 +153,14 @@ def test_cli_commands_against_disposable_serve(tmp_path, monkeypatch, capsys):
             assert api.call("POST", "/api/v1/config/import_preview", {"document": document})[0] == 200
             portable = tmp_path / "client-import.json"
             portable.write_text(json.dumps({"format": "looper-config/v4", "projects": [{"name": "Smoke portable"}]}))
-            assert loopercli.main([*base, "config", "import", str(portable)]) == 0
-            staged = json.loads(capsys.readouterr().out)["result"]["import_id"]
-            for _ in range(3):
-                assert loopercli.main([*base, "config", "import", str(portable)]) == 0
-                unused = json.loads(capsys.readouterr().out)["result"]["import_id"]
-            assert loopercli.main([*base, "config", "import", str(portable)]) == 1
-            assert json.loads(capsys.readouterr().out)["error"]["code"] == "conflict"
-            assert loopercli.main([*base, "config", "import", "--cancel", unused]) == 0
-            assert json.loads(capsys.readouterr().out)["result"] == {"deleted": unused}
-            assert loopercli.main([*base, "config", "import", str(portable)]) == 0
-            capsys.readouterr()
-            assert loopercli.main([*base, "config", "import", "--apply", staged]) == 3
-            confirmation = json.loads(capsys.readouterr().out)["confirmation_id"]
-            assert loopercli.main([*base, "confirm", confirmation]) == 0
-            capsys.readouterr()
+            # A client cannot stage an import at all: every attempt is refused and nothing waits for a confirmation.
+            for _ in range(2):
+                assert loopercli.main([*base, "config", "import", str(portable)]) == 1
+                refused = json.loads(capsys.readouterr().out)
+                assert refused["error"]["code"] == "forbidden" and "confirmation_id" not in refused
+            assert loopercli.main([*base, "config", "import", "--cancel", roundtrip["import_id"]]) == 1
+            refused = json.loads(capsys.readouterr().out)
+            assert refused["error"]["code"] == "forbidden" and "confirmation_id" not in refused
             monkeypatch.setattr(sys, "stdin", io.StringIO(token + "\n"))
             monkeypatch.setattr(loopercli.getpass, "getpass", lambda prompt: "smoke-password")
             assert loopercli.main(["auth", "set-password", "--url", api.url]) == 0

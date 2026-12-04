@@ -9,6 +9,7 @@ import pytest
 
 from looper import loopercli
 from looper.agents import api_v1, config_imports, config_transfer
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.db import connection
 from tests.test_api_v1_auth import CLIENT_TOKEN, _Writer, _bearer, _send, _send_raw, _serving, clients  # noqa: F401
@@ -109,23 +110,35 @@ def test_cli_cancels_its_uploaded_import_over_http(tmp_path, monkeypatch, capsys
     async def run():
         async with _serving(tmp_path, listen=True) as server:
             server._client_ops = ClientOps(SimpleNamespace())
+            url = f"http://127.0.0.1:{server._port}"
             client = tmp_path / "client.json"
-            loopercli.write_client(client, f"http://127.0.0.1:{server._port}", CLIENT_TOKEN)
-            argv = ["--client-file", str(client), "--json", "config"]
+            loopercli.write_client(client, url, CLIENT_TOKEN)
+            token_file = tmp_path / "operator-token"
+            token_file.write_text(TOKEN)
+            token_file.chmod(0o600)
+            as_client = ["--client-file", str(client), "--json", "config"]
+            op = ["--url", url, "--operator-token-file", str(token_file)]
+            argv = ["--client-file", str(tmp_path / "absent-client.json"), "--json", "config"]
             try:
-                assert await asyncio.to_thread(loopercli.main, [*argv, "import-upload", "--format",
+                # The client token is refused at the upload and stores nothing.
+                assert await asyncio.to_thread(loopercli.main, [*as_client, "import-upload", "--format",
+                                                                "looper-config/v4"]) == 1
+                refused = json.loads(capsys.readouterr().out)
+                assert refused["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}
+                assert not list((tmp_path / config_imports.DIRNAME).glob("*.json"))
+                assert await asyncio.to_thread(loopercli.main, [*argv, "import-upload", *op, "--format",
                                                                 "looper-config/v4"]) == 0
                 import_id = json.loads(capsys.readouterr().out)["result"]["import_id"]
                 staged = tmp_path / config_imports.DIRNAME / f"{import_id}.json"
                 assert json.loads(staged.read_text()) == {"format": "looper-config/v4"}
-                cancel = [*argv, "import-cancel", "--import-id", import_id]
+                cancel = [*argv, "import-cancel", *op, "--import-id", import_id]
                 assert await asyncio.to_thread(loopercli.main, cancel) == 0
                 assert json.loads(capsys.readouterr().out)["result"] == {"deleted": import_id}
                 assert not staged.exists()
                 assert await asyncio.to_thread(loopercli.main, cancel) == 1
                 captured = capsys.readouterr()
                 assert json.loads(captured.out)["error"]["code"] == "not_found"
-                assert CLIENT_TOKEN not in captured.out + captured.err
+                assert TOKEN not in captured.out + captured.err
             finally:
                 server._config_imports.clear()
     asyncio.run(run())

@@ -12,6 +12,7 @@ import pytest
 
 from looper.agents import api_v1, config_imports, config_transfer
 from looper.agents.ops import OpError
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.agents.v1_domains.configuration import CONFIG_DOCUMENT
 from tests.db_support import DSN, run_db
@@ -81,38 +82,38 @@ def test_clients_cannot_stage_added_bots_even_for_default_manager(tmp_path, monk
     asyncio.run(asyncio.wait_for(run(), 10))
 
 
-@pytest.mark.parametrize("execution", ["apply", "confirm"])
 @pytest.mark.usefixtures("clients")
-def test_clients_cannot_bypass_bot_guard_by_replacing_staged_file(tmp_path, monkeypatch, execution):
+def test_clients_cannot_apply_an_operators_staged_file_replaced_with_bots(tmp_path, monkeypatch):
     runner = AsyncMock(return_value=config_transfer.Plan())
     monkeypatch.setattr(config_imports, "_run", runner)
 
     async def run():
         async with _serving(tmp_path) as server:
             server._client_ops = ClientOps(SimpleNamespace())
-            async def request(route, data):
+            async def request(route, data, token):
                 return await _send(server, f"POST /api/v1/{route}",
-                    {**_bearer(CLIENT_TOKEN), "X-Looper-Session": "bot-transfer"}, json.dumps(data))
-            status, _, staged = await request("config/import_preview", {"document": {"format": "looper-config/v4"}})
+                    {**_bearer(token), "X-Looper-Session": "bot-transfer"}, json.dumps(data))
+            status, _, answer = await request("config/import_preview", {"document": {"format": "looper-config/v4"}},
+                                              CLIENT_TOKEN)
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+            assert not server._config_imports._pending
+            status, _, staged = await request("config/import_preview", {"document": {"format": "looper-config/v4"}},
+                                              TOKEN)
             assert status == 200, staged
             import_id = staged["result"]["import_id"]
             pending = server._config_imports._pending[import_id]
-            data = {"import_id": import_id}
-            if execution == "confirm":
-                status, _, answer = await request("config/import_apply", data)
-                assert status == 202 and answer["status"] == "needs_confirmation"
-                data = {"confirmation_id": answer["confirmation_id"]}
             pending.path.write_text(json.dumps(GRAPH))
-            status, _, answer = await request("confirm" if execution == "confirm" else "config/import_apply", data)
-            assert status == 403 and answer["error"]["code"] == "forbidden"
+            status, _, answer = await request("config/import_apply", {"import_id": import_id}, CLIENT_TOKEN)
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+            assert "confirmation_id" not in answer
             assert runner.await_count == 1
-            assert not pending.applying
+            assert not pending.applying and import_id in server._config_imports._pending
             server._config_imports.clear()
     asyncio.run(asyncio.wait_for(run(), 10))
 
 
 @pytest.mark.usefixtures("clients")
-def test_current_builtin_client_import_keeps_confirmation_flow(tmp_path, monkeypatch):
+def test_current_builtin_client_import_is_refused_at_staging_and_apply(tmp_path, monkeypatch):
     runner = AsyncMock(return_value=config_transfer.Plan())
     monkeypatch.setattr(config_imports, "_run", runner)
     document = {"format": "looper-config/v4", "channels": [{"channel_id": "channel-telegram", "channel_type": "telegram", "config": {}}]}
@@ -123,14 +124,13 @@ def test_current_builtin_client_import_keeps_confirmation_flow(tmp_path, monkeyp
             async def request(route, data):
                 return await _send(server, f"POST /api/v1/{route}",
                     {**_bearer(CLIENT_TOKEN), "X-Looper-Session": "bot-transfer"}, json.dumps(data))
-            status, _, staged = await request("config/import_preview", {"document": document})
-            assert status == 200, staged
-            status, _, pending = await request("config/import_apply", {"import_id": staged["result"]["import_id"]})
-            assert status == 202 and pending["status"] == "needs_confirmation"
-            status, _, applied = await request("confirm", {"confirmation_id": pending["confirmation_id"]})
-            assert status == 200 and applied["status"] == "ok", applied
-            assert runner.await_count == 2
-            assert runner.await_args.kwargs["apply"] is True
+            for route, data in (("config/import_preview", {"document": document}),
+                                ("config/import_apply", {"import_id": "cfgimp-example"})):
+                status, _, answer = await request(route, data)
+                assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+                assert "confirmation_id" not in answer
+            assert not server._config_imports._pending
+            runner.assert_not_awaited()
     asyncio.run(asyncio.wait_for(run(), 10))
 
 

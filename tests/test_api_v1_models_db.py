@@ -7,6 +7,7 @@ import pytest
 
 from looper.agents import api_v1, profile_registry
 from looper.agents.bus import MessageBus
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.db import api_clients, profile_registry as db
@@ -64,7 +65,7 @@ def test_full_model_create_get_update_and_database_readback(tmp_path, monkeypatc
             assert status == 200 and read["result"] == {"model": created, "warnings": created["warnings"]}
             changes = {"context_window": 200000, "efforts": None, "background_model": None,
                        "input_usd_per_mtok": None, "output_usd_per_mtok": 3.5}
-            status, updated = await call("models.update", {"model": mid, **changes}, client=True)
+            status, updated = await call("models.update", {"model": mid, **changes})
             assert status == 200 and updated["result"]["warnings"] == updated["result"]["model"]["warnings"]
             assert all(updated["result"]["model"][key] == value for key, value in changes.items())
             assert (await call("models.get", {"model": mid}))[1]["result"] == updated["result"]
@@ -117,25 +118,24 @@ def test_builtin_and_referenced_model_deletion_is_rejected(tmp_path, monkeypatch
             else:
                 mid = (await _create(call))["model_id"]
                 await profile_registry.create_profile({"name": "Reference", "runtime_id": "rt-claude-code", "model_id": mid})
-            status, answer = await call("models.delete", {"model": mid}, client=True)
+            status, answer = await call("models.delete", {"model": mid})
             assert status == (409 if kind == "in-use" else 400) and answer["error"]["code"] == code, answer
+            assert "confirmation_id" not in answer and await db.get_model(mid) is not None
+            # A client is refused by the policy before the model is even looked at.
+            status, answer = await call("models.delete", {"model": mid}, client=True)
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
             assert "confirmation_id" not in answer and await db.get_model(mid) is not None
     run_with_models(run, monkeypatch)
 
 
-def test_client_delete_waits_for_same_session_confirmation(tmp_path, monkeypatch):
+def test_client_delete_is_refused_without_a_confirmation(tmp_path, monkeypatch):
     async def run(pool):
         async with _api(tmp_path, pool) as call:
             mid = (await _create(call))["model_id"]
             status, pending = await call("models.delete", {"model": mid}, client=True)
-            assert status == 202 and pending["status"] == "needs_confirmation" and mid in pending["impact"]
-            confirm = {"confirmation_id": pending["confirmation_id"]}
+            assert status == 403 and pending["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, pending
+            assert "confirmation_id" not in pending and "impact" not in pending
             assert await db.get_model(mid) is not None
-            assert (await call("confirm", confirm, client=True, session="other"))[0] == 404
-            assert await db.get_model(mid) is not None
-            status, answer = await call("confirm", confirm, client=True)
-            assert status == 200 and answer["result"] == {"deleted": mid}, answer
-            assert await db.get_model(mid) is None
     run_with_models(run, monkeypatch)
 
 

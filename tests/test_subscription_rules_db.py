@@ -289,7 +289,11 @@ def test_the_api_refuses_a_rule_or_header_it_cannot_use(monkeypatch, tmp_path, c
     scenario(check, monkeypatch, tmp_path)
 
 
-def test_a_client_is_shown_the_private_note_when_it_enables_a_digest_like_subscription(monkeypatch, tmp_path):
+def test_a_client_may_not_enable_or_retarget_a_digest_like_subscription_and_the_operator_cannot_reach_a_group(
+        monkeypatch, tmp_path):
+    from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
+    refusal = {"status": "error", "error": {"code": "forbidden", "message": CLIENT_REFUSAL}}
+
     async def run(pool):
         await lark_targets(pool)
         await source(pool)
@@ -300,12 +304,22 @@ def test_a_client_is_shown_the_private_note_when_it_enables_a_digest_like_subscr
             fields = {"name": "digest", "cron": "5 * * * *", "timezone": "UTC", "kind": "subscription",
                       "requirement": INSTRUCTIONS, "run_budget_usd": 0.5, "notify_target": {"channel": "lark", "chat": DM},
                       "subscription": DIGEST}
-            _, created = await call("schedule_admin.create", {"project_id": project["id"], "fields": fields}, client=True)
+            status, created = await call("schedule_admin.create", {"project_id": project["id"], "fields": fields},
+                                         client=True)
+            assert (status, created) == (403, refusal)
+            assert await pool.fetchval("SELECT count(*) FROM schedules") == 0
+            _, created = await call("schedule_admin.create", {"project_id": project["id"], "fields": fields})
             sid = created["result"]["schedule"]["schedule_id"]
-            status, pending = await call("schedule_admin.update", {"schedule_id": sid, "fields": {"enabled": True}}, client=True)
-            assert status == 202 and "私密内容" in pending["impact"]
+            before = await pool.fetchrow("SELECT enabled, notify_chat FROM schedules WHERE id = $1", sid)
+            status, refused = await call("schedule_admin.update", {"schedule_id": sid, "fields": {"enabled": True}},
+                                         client=True)
+            assert (status, refused) == (403, refusal)
             status, refused = await call("schedule_admin.update", {"schedule_id": sid, "fields": {
                 "notify_target": {"channel": "lark", "chat": GROUP}}}, client=True)
+            assert (status, refused) == (403, refusal)
+            assert await pool.fetchrow("SELECT enabled, notify_chat FROM schedules WHERE id = $1", sid) == before
+            status, refused = await call("schedule_admin.update", {"schedule_id": sid, "fields": {
+                "notify_target": {"channel": "lark", "chat": GROUP}}})
             assert status == 400 and "only to your own direct chat" in refused["error"]["message"]
 
     run_db(run, monkeypatch, timeout=60, max_size=4)

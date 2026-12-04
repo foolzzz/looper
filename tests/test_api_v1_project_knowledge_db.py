@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 import pytest
 
 from looper.agents import api_v1, knowledge
+from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from looper.agents.v1_domains.project_knowledge import DOCUMENT, DRAFT, DRAFTS_VIEW, KNOWLEDGE_VIEW
@@ -205,7 +206,7 @@ def test_document_and_draft_ids_cannot_cross_projects(tmp_path, monkeypatch, act
         body = {"project_id": other["id"], **({"draft_id": draft["draft_id"]} if is_draft else {
             "document_id": added["document"]["document_id"]}), **({"fields": {"title": "Changed"}} if action == "update" else {})}
         async with _api(tmp_path, pool) as call:
-            status, answer = await call(action, body, client=action not in ("update", "confirm_draft"))
+            status, answer = await call(action, body, client=action == "get")
             assert status == 404 and answer["error"]["code"] == "not_found", answer
             assert (await knowledge.knowledge_view(owner["id"], tmp_path))["documents"] == added["documents"]
             assert (await knowledge.drafts_view(owner["id"]))["drafts"] == [draft]
@@ -253,8 +254,8 @@ def test_confirm_draft_atomically_inserts_edited_document_and_preserves_other_dr
 
 
 @pytest.mark.parametrize("action", ["delete", "discard_draft"])
-@pytest.mark.parametrize("client", [True, False], ids=["client-confirmation", "operator-single-call"])
-def test_destructive_operations_remove_only_target_after_required_confirmation(tmp_path, monkeypatch, action, client):
+@pytest.mark.parametrize("client", [True, False], ids=["client-refused", "operator-single-call"])
+def test_destructive_operations_remove_only_target_and_are_refused_for_clients(tmp_path, monkeypatch, action, client):
     async def run(pool):
         project = await projects.create_project(name="Example")
         documents = [await knowledge.add_document(project["id"], {**TEXT, "title": title}, tmp_path) for title in ("Guide", "Other")]
@@ -266,11 +267,12 @@ def test_destructive_operations_remove_only_target_after_required_confirmation(t
         async with _api(tmp_path, pool) as call:
             status, answer = await call(action, {"project_id": project["id"], key: target}, client=client)
             if client:
-                assert status == 202 and answer["status"] == "needs_confirmation" and target in answer["impact"]
+                assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+                assert "confirmation_id" not in answer and "impact" not in answer
                 assert len(await project_documents.list_documents(project["id"])) == 2
                 assert len(await project_documents.list_drafts(project["id"])) == 2
-                status, answer = await call("confirm", {"confirmation_id": answer["confirmation_id"]}, client=True)
-                _validate(api_v1.find("POST", "/api/v1/project_knowledge/" + action).result, answer["result"])
+                return
+            _validate(api_v1.find("POST", "/api/v1/project_knowledge/" + action).result, answer["result"])
             assert status == 200 and answer["result"]["discarded" if is_draft else "deleted"] == target, answer
             assert answer["result"]["count"] == 1
             remaining_documents = await project_documents.list_documents(project["id"])

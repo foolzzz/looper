@@ -85,7 +85,8 @@ def test_outbound_role_writes_require_operator_on_every_api_path(tmp_path, monke
                                "WHERE id='rt-claude-code'")
             status, body = await post(server, WRITES[2][0], WRITES[2][1], TOKEN)
             assert status == 400, body
-            status, body = await post(server, "roles.update", {"role": "worker", "fields": {"timeout_seconds": 42}})
+            status, body = await post(server, "roles.update", {"role": "worker", "fields": {"timeout_seconds": 42}},
+                                      TOKEN)
             assert status == 200 and body["result"]["timeout_seconds"] == 42
     run_db(run, monkeypatch, timeout=40)
 
@@ -103,7 +104,10 @@ def test_outbound_role_import_rechecks_staged_document(tmp_path, monkeypatch, cl
                     status, body = await post(server, operation, data)
                     assert status == 403, body
                     assert await snapshot(pool) == before
+                # A client stages nothing, not even a document of metadata only.
                 status, body = await post(server, "config.import_upload", DOCUMENT)
+                assert status == 403 and "confirmation_id" not in body, body
+                status, body = await post(server, "config.import_upload", DOCUMENT, TOKEN)
                 assert status == 200, body
                 import_id = body["result"]["import_id"]
                 staged = tmp_path / config_imports.DIRNAME / f"{import_id}.json"
@@ -111,18 +115,16 @@ def test_outbound_role_import_rechecks_staged_document(tmp_path, monkeypatch, cl
                 status, body = await post(server, "config.import_apply", {"import_id": import_id})
                 assert status == 403 and "confirmation_id" not in body
                 assert await snapshot(pool) == before
-                # A previously valid confirmation must re-read the file before any section is written.
+                # Even a staged document that is valid again gets a client no confirmation to apply it.
                 staged.write_text(json.dumps(DOCUMENT))
                 status, body = await post(server, "config.import_apply", {"import_id": import_id})
-                assert status == 202, body
-                confirmation = body["confirmation_id"]
-                staged.write_text(json.dumps({**blocked, "settings": {**blocked["settings"], "roles": [
-                    {"role": "worker", "prompt": "Must not apply", "timeout_seconds": 5, "enabled": True},
-                    *([role] if section == "roles" else [])]}}))
-                status, body = await post(server, "confirm", {"confirmation_id": confirmation})
-                assert status == 403, body
+                assert status == 403 and "confirmation_id" not in body, body
+                assert not server._client_ops._pending
+                assert staged.exists()
                 assert await snapshot(pool) == before
-                assert (await post(server, "config.import_cancel", {"import_id": import_id}))[0] == 200
+                assert (await post(server, "config.import_cancel", {"import_id": import_id}))[0] == 403
+                assert staged.exists()
+                assert (await post(server, "config.import_cancel", {"import_id": import_id}, TOKEN))[0] == 200
             legitimate = {**DOCUMENT, "settings": {"roles": [role], "layers": [layer]}}
             status, body = await post(server, "config.import_upload", legitimate, TOKEN)
             assert status == 200, body

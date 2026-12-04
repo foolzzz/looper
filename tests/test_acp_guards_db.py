@@ -364,6 +364,7 @@ def test_acp_prices_never_borrow_builtin_prices_for_a_matching_model_name():
 @pytest.mark.parametrize("entry", ["profile_create", "profile_update", "profile_retarget", "global_role",
                                    "global_system", "project_role", "project_defaults"])
 def test_dashboard_domains_refuse_client_selection_of_acp(monkeypatch, tmp_path, entry):
+    from looper.agents.ops.client_policy import MESSAGE as CLIENT_REFUSAL
     from tests.db_support import v1_api
 
     async def check(pool):
@@ -386,12 +387,13 @@ def test_dashboard_domains_refuse_client_selection_of_acp(monkeypatch, tmp_path,
         async with v1_api(tmp_path, pool) as call:
             status, answer = await call(operation, body, client=True)
             assert status == 403 and answer["error"]["code"] == "forbidden", answer
-            assert "ACP" in answer["error"]["message"]
-            # A normal Profile still uses this same dashboard operation for a client.
+            assert answer["error"]["message"] == CLIENT_REFUSAL
+            # The policy refuses a client's Profile change whatever it selects, so a regular one is refused too.
             if entry == "profile_create":
                 normal = {"name": "Client regular", "runtime_id": "rt-claude-code", "model_id": builtin_model}
                 status, answer = await call("profiles.create", normal, client=True)
-                assert status == 200, answer
+                assert status == 403 and answer["error"]["message"] == CLIENT_REFUSAL, answer
+                assert await pool.fetchval("SELECT count(*) FROM agent_profiles WHERE name='Client regular'") == 0
             # An operator can still configure the Reviewer through its dashboard domain.
             if entry == "global_role":
                 status, answer = await call(operation, body)
