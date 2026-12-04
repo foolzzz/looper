@@ -58,7 +58,7 @@ def test_health_state_read_runs_off_the_loop(tmp_path: Path, monkeypatch: pytest
         readers.append(threading.get_ident())
         return None
 
-    monkeypatch.setattr(control, "read_json", recording_read)
+    monkeypatch.setattr(control.HeldFile, "read", lambda self, _read=recording_read: _read(self))
 
     async def run() -> int:
         assert await owner._health() is None
@@ -78,7 +78,7 @@ def test_cached_health_does_not_read_state(tmp_path: Path, monkeypatch: pytest.M
     def recording_read(path: Path) -> None:
         raise AssertionError("cached health read the state file")
 
-    monkeypatch.setattr(control, "read_json", recording_read)
+    monkeypatch.setattr(control.HeldFile, "read", lambda self, _read=recording_read: _read(self))
 
     async def run() -> dict | None:
         return await owner._health(cached=True)
@@ -96,7 +96,7 @@ def test_status_state_read_runs_off_the_loop(tmp_path: Path, monkeypatch: pytest
         readers.append(threading.get_ident())
         return None
 
-    monkeypatch.setattr(control, "read_json", recording_read)
+    monkeypatch.setattr(control.HeldFile, "read", lambda self, _read=recording_read: _read(self))
 
     async def run() -> int:
         report = await owner.status(cached=True)
@@ -120,7 +120,7 @@ def test_health_state_read_error_keeps_cache(tmp_path: Path, monkeypatch: pytest
     def broken(path: Path) -> None:
         raise RuntimeError("state unreadable")
 
-    monkeypatch.setattr(control, "read_json", broken)
+    monkeypatch.setattr(control.HeldFile, "read", lambda self, _read=broken: _read(self))
 
     async def run() -> None:
         with pytest.raises(RuntimeError, match="state unreadable"):
@@ -148,7 +148,7 @@ def test_cancel_during_health_state_read_keeps_cache(tmp_path: Path, monkeypatch
         release.wait(10)
         return None
 
-    monkeypatch.setattr(control, "read_json", blocking_read)
+    monkeypatch.setattr(control.HeldFile, "read", lambda self, _read=blocking_read: _read(self))
 
     async def run() -> None:
         task = asyncio.create_task(owner._health())
