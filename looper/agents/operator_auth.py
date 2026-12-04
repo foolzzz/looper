@@ -17,6 +17,7 @@ import logging
 import math
 import errno
 import hmac
+import ipaddress
 import os
 import re
 import secrets
@@ -77,6 +78,8 @@ def _remedy(path: Path) -> str:
         return f"delete it, or run looper auth sign-out-everywhere: {path}"
     if path.name == TOKEN_FILE:
         return f"delete it and start looper serve again to make a new one: {path}"
+    if path.name == LOGIN_LIMITS_FILE:
+        return f"delete it: {path}"
     if path.name == SESSION_KEY_FILE:
         return f"delete it and restart looper serve to make a new one (every browser signs in again): {path}"
     return f"delete it and run looper auth set-password to make a new one: {path}"
@@ -131,6 +134,7 @@ def _read_credential(runtime_root: Path, name: str, held: HeldFile | None, limit
 def _read_private(dir_fd: int, name: str, path: Path, limit: int = 4096) -> bytes | None:
     remedy = _remedy(path)
     kind = {TOKEN_FILE: "token", SESSIONS_FILE: "session store", SESSION_KEY_FILE: "session key",
+            LOGIN_LIMITS_FILE: "sign-in limit store",
             CREDENTIALS_FILE: "sign-in record"}.get(name, "password record")
     fd = None
     try:
@@ -661,30 +665,163 @@ class SignInCodes:
         return expires is not None and expires > self._clock()
 
 
+LOGIN_LIMITS_FILE = "login-limits"
+_LIMITS_MAX_BYTES = 256 * 1024
+LIMITS_ENTRIES = 1024
+LIMITS_IDLE_SECONDS = 24 * 3600
+# Failures from all sources within this window that make the server say so (nobody is locked for it).
+ATTEMPT_ALERT_FAILURES = 30
+ATTEMPT_ALERT_WINDOW_SECONDS = 600
+
+
+def _first_address(value: str) -> str | None:
+    """An address from one ``for=`` / ``X-Forwarded-For`` item: quotes, brackets and a port removed."""
+    value = value.strip().strip('"')
+    if value.startswith("["):
+        value = value[1:].partition("]")[0]
+    elif value.count(":") == 1:
+        value = value.partition(":")[0]
+    return value if ip_address(value) is not None else None
+
+
+def _proxied_address(headers: Mapping[str, str]) -> str | None:
+    """The client a same-machine proxy reports: the rightmost ``X-Forwarded-For`` entry (the one the proxy itself
+    appended), else the rightmost ``for=`` of ``Forwarded``. None when there is none or it is not an address."""
+    if "x-forwarded-for" in headers:
+        return _first_address(headers["x-forwarded-for"].rsplit(",", 1)[-1])
+    if "forwarded" in headers:
+        for item in reversed(headers["forwarded"].split(",")):
+            for part in item.split(";"):
+                name, _, value = part.strip().partition("=")
+                if name.lower() == "for":
+                    return _first_address(value)
+    return None
+
+
+def source_key(peer_host: str | None, headers: Mapping[str, str]) -> str:
+    """Who a sign-in attempt counts against: the directly connected peer (an IPv6 one as its /64), or, for a
+    loopback peer that forwards (a reverse proxy on this machine), the client that proxy reports. A header from
+    any other peer is not trusted: anyone can write one."""
+    address = ip_address(peer_host)
+    if address is None:
+        return "unknown"
+    if address.is_loopback:
+        reported = ip_address(_proxied_address(headers))
+        if reported is not None:
+            address = reported
+    if address.version == 6:
+        return str(ipaddress.ip_network(f"{address}/64", strict=False))
+    return str(address)
+
+
+def _parse_limits(data: bytes) -> dict[str, tuple[int, float, float]]:
+    value = json.loads(data)
+    if set(value) != {"version", "sources"} or value["version"] != 1 or not isinstance(value["sources"], dict):
+        raise ValueError
+    sources = {}
+    for key, item in value["sources"].items():
+        failures, until, last = item["failures"], item["until"], item["last"]
+        if (not isinstance(key, str) or set(item) != {"failures", "until", "last"} or type(failures) is not int
+                or failures < 1 or any(isinstance(n, bool) or not isinstance(n, (int, float)) for n in (until, last))):
+            raise ValueError
+        sources[key] = (failures, float(until), float(last))
+    if len(sources) > LIMITS_ENTRIES:
+        raise ValueError
+    return sources
+
+
 class LoginLimiter:
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+    """Failed password sign-ins per source: five failures lock that source for 60 seconds, then twice as long up to
+    900. With a runtime root the counts are a 0600 file (under the root's lock, like the sessions), so a restart
+    does not clear them; without one they are kept in memory. A source is ``source_key``; the loopback sources
+    (the owner at this machine) have their own counts, which nobody else's failures change. No source's failures
+    lock another, and there is no global lock: many failures in ``ATTEMPT_ALERT_WINDOW_SECONDS`` only log and show
+    in ``recent_failures``."""
+
+    def __init__(self, runtime_root: Path | None = None, clock: Callable[[], float] = time.time) -> None:
+        self._root = runtime_root
         self._clock = clock
-        self._clients: dict[str | None, tuple[int, float]] = {}
+        self._memory: dict[str, tuple[int, float, float]] = {}
         self._failures: deque[float] = deque()
+        self._reported: str | None = None
+        self._alerted_at = -math.inf
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[int | None]:
+        if self._root is None:
+            yield None
+        else:
+            with _locked_root(self._root) as fd:
+                yield fd
+
+    def _read(self, fd: int | None) -> dict[str, tuple[int, float, float]]:
+        """The stored counts, pruned of idle sources. A store that can't be trusted counts as empty (and is
+        replaced by the next failure): the file is the server's own, so a bad one is a fault, not an attacker."""
+        if fd is None:
+            sources = dict(self._memory)
+        else:
+            path = self._root / LOGIN_LIMITS_FILE
+            try:
+                data = _read_private(fd, LOGIN_LIMITS_FILE, path, _LIMITS_MAX_BYTES)
+                sources = {} if data is None else _parse_limits(data)
+            except (OperatorTokenError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+                reason = str(exc) if isinstance(exc, OperatorTokenError) else f"{path} is not a sign-in limit store"
+                if reason != self._reported:
+                    logger.error("sign-in limits start again from nothing: %s", reason)
+                    self._reported = reason
+                sources = {}
+            else:
+                self._reported = None
+        now = self._clock()
+        return {key: item for key, item in sources.items() if item[2] > now - LIMITS_IDLE_SECONDS}
+
+    def _write(self, fd: int | None, sources: dict[str, tuple[int, float, float]]) -> None:
+        if len(sources) > LIMITS_ENTRIES:  # the longest idle go first
+            sources = dict(sorted(sources.items(), key=lambda kv: kv[1][2])[-LIMITS_ENTRIES:])
+        if fd is None:
+            self._memory = sources
+            return
+        value = {"version": 1, "sources": {key: {"failures": f, "until": u, "last": last}
+                                           for key, (f, u, last) in sources.items()}}
+        try:
+            _write_private(fd, LOGIN_LIMITS_FILE, (json.dumps(value) + "\n").encode())
+        except OSError as exc:
+            # The count is lost, not the sign-in: it is a limit, and the failure itself is already refused.
+            logger.error("cannot write %s: %s", self._root / LOGIN_LIMITS_FILE, exc)
 
     def retry_after(self, client: str | None) -> int:
-        now = self._clock()
-        while self._failures and self._failures[0] <= now - 600:
-            self._failures.popleft()
-        until = self._clients.get(client, (0, 0.0))[1]
-        if len(self._failures) > 30:
-            until = max(until, self._failures[len(self._failures) - 31] + 600)
-        return max(0, math.ceil(until - now))
+        with self._locked() as fd:
+            until = self._read(fd).get(client or "unknown", (0, 0.0, 0.0))[1]
+        return max(0, math.ceil(until - self._clock()))
 
     def failure(self, client: str | None) -> None:
         now = self._clock()
-        failures = self._clients.get(client, (0, 0.0))[0] + 1
-        delay = min(900, 60 * 2 ** min(failures - 5, 4)) if failures >= 5 else 0
-        self._clients[client] = (failures, now + delay)
+        key = client or "unknown"
+        with self._locked() as fd:
+            sources = self._read(fd)
+            failures = sources.get(key, (0, 0.0, 0.0))[0] + 1
+            delay = min(900, 60 * 2 ** min(failures - 5, 4)) if failures >= 5 else 0
+            sources[key] = (failures, now + delay, now)
+            self._write(fd, sources)
         self._failures.append(now)
+        if self.recent_failures() > ATTEMPT_ALERT_FAILURES and now - self._alerted_at >= ATTEMPT_ALERT_WINDOW_SECONDS:
+            self._alerted_at = now
+            logger.warning("%d failed sign-ins in %d minutes (nobody is locked for the total; each source "
+                           "has its own limit)", len(self._failures), ATTEMPT_ALERT_WINDOW_SECONDS // 60)
 
     def success(self, client: str | None) -> None:
-        self._clients.pop(client, None)
+        key = client or "unknown"
+        with self._locked() as fd:
+            sources = self._read(fd)
+            if sources.pop(key, None) is not None:
+                self._write(fd, sources)
+
+    def recent_failures(self) -> int:
+        """Failed sign-ins of every source in the last ``ATTEMPT_ALERT_WINDOW_SECONDS``, since this server started."""
+        horizon = self._clock() - ATTEMPT_ALERT_WINDOW_SECONDS
+        while self._failures and self._failures[0] <= horizon:
+            self._failures.popleft()
+        return len(self._failures)
 
 
 def load_token(runtime_root: Path) -> str:

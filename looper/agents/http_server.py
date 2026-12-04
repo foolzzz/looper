@@ -319,7 +319,7 @@ class AgentHTTPServer:
         self._dashboard_url = dashboard_url
         self._sessions = operator_auth.Sessions(runtime_root, token=operator_token)
         self._sign_in_codes = operator_auth.SignInCodes()
-        self._login_limiter = operator_auth.LoginLimiter()
+        self._login_limiter = operator_auth.LoginLimiter(runtime_root)
         # Only the ops file's public_url names a host of the server; the address it listens on is not "public".
         self._public_host = (urllib.parse.urlsplit(dashboard_url).hostname
                              if dashboard_url and links.is_public(dashboard_url) else None)
@@ -1602,6 +1602,13 @@ class AgentHTTPServer:
                   else check for check in self._self_checks]
         if (registry := getattr(self, "_channels", None)) is not None:
             checks.extend(registry.start_checks())
+        if (failed_sign_ins := self._login_limiter.recent_failures()) > operator_auth.ATTEMPT_ALERT_FAILURES:
+            checks.append({"id": "sign_in_attempts", "status": "warn", "label": "P2: sign-in attempts",
+                           "detail": f"{failed_sign_ins} failed sign-ins in the last "
+                                     f"{operator_auth.ATTEMPT_ALERT_WINDOW_SECONDS // 60} minutes, from all sources "
+                                     "together; each source is limited by itself and nobody is locked for the total",
+                           "fix": "look for the sources in the server log; a password that was guessed is changed "
+                                  "with looper auth set-password"})
         pool = self._worker_pool
         if pool is None or not (status := pool.keeper_status()):
             return checks
@@ -2177,8 +2184,9 @@ class AgentHTTPServer:
             await self._sign_in_response(writer, HTTP_303, headers={"Location": "/login"}, cookies=cookies)
             return
         # One attempt at a time, so parallel guesses can't all pass the limiter before a failure counts.
+        source = operator_auth.source_key(peer_host, headers)
         async with self._sign_in_lock:
-            retry_after = self._login_limiter.retry_after(peer_host)
+            retry_after = await asyncio.to_thread(self._login_limiter.retry_after, source)
             if retry_after:
                 logger.warning("sign-in from %s locked", peer_host)
                 await self._login_page(writer, HTTP_429, "Please wait before signing in again.",
@@ -2205,11 +2213,11 @@ class AgentHTTPServer:
                                        "the server's password file is unusable; see the server log")
                 return
             if not matched:
-                self._login_limiter.failure(peer_host)
+                await asyncio.to_thread(self._login_limiter.failure, source)
                 logger.warning("sign-in from %s failed", peer_host)
                 await self._login_page(writer, HTTP_401, "wrong user name or password")
                 return
-            self._login_limiter.success(peer_host)
+            await asyncio.to_thread(self._login_limiter.success, source)
             try:
                 session_id = await asyncio.to_thread(self._sessions.create, record.hash)
             except operator_auth.OperatorTokenError as exc:
