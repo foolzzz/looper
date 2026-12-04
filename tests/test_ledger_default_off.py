@@ -71,7 +71,9 @@ def test_dashboard_operations_are_not_agent_or_cli_tools():
                 "planner_roles": planner.ROLE_TOOLS, "room": room.TOOLS}
     for name, catalog in catalogs.items():
         frozen_tools = baseline["tools"][name]
-        current = {tool.name: _sha({"name": tool.name, "description": tool.description, "schema": tool.schema})
+        # The model-visible schema: an operator-only property is not part of what a model is shown.
+        current = {tool.name: _sha({"name": tool.name, "description": tool.description,
+                                    "schema": tool.listing()["inputSchema"]})
                    for tool in catalog}
         assert [tool.name for tool in catalog if tool.name in frozen_tools["each"]] == frozen_tools["order"], name
         assert {key: current.get(key) for key in frozen_tools["each"]} == frozen_tools["each"], name

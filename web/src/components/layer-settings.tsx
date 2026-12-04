@@ -10,6 +10,7 @@ import type {
   EffectiveSettings,
   LayerUpdate,
   LayerValues,
+  SaveWarning,
   SettingLayer,
   SettingLimits,
   SettingSource,
@@ -20,7 +21,11 @@ import type {
 import { formatUsd } from "@/lib/usage";
 import { profileLabel, profileName, useRegistry } from "@/lib/use-registry";
 import { AGENT_PROFILE } from "@/lib/settings-pages";
+import { SaveWarningBanner } from "@/components/save-warnings";
 import { cn } from "@/lib/utils";
+
+/** A layer save's values, with the typed warning the server attaches when a capped launch would refuse them. */
+type LayerSaveResult = LayerValues & { save_warnings?: SaveWarning[] | null };
 
 /** Where a value came from, in words. */
 const LAYER_LABELS: Record<SettingSource, string> = {
@@ -181,8 +186,8 @@ export function LayerSettingsForm({
   /** What applies to the agent this layer is for; omitted where it differs by role (a project's layer). */
   effective?: EffectiveSettings;
   limits: SettingLimits;
-  /** Store the changes; resolves to this layer's values as saved. */
-  onSave: (changes: LayerUpdate) => Promise<LayerValues>;
+  /** Store the changes; resolves to this layer's values as saved, with any typed save warning. */
+  onSave: (changes: LayerUpdate) => Promise<LayerSaveResult>;
   harnessHint?: React.ReactNode;
   /** The roles this layer selects an Agent Profile for; one that cannot run them all is disabled. */
   roles: readonly string[];
@@ -195,6 +200,7 @@ export function LayerSettingsForm({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
+  const [saveWarnings, setSaveWarnings] = useState<SaveWarning[]>([]);
   const { registry } = useRegistry();
   const isSystem = layer === "system";
   const [only] = roles;
@@ -207,6 +213,7 @@ export function LayerSettingsForm({
   const set = (fields: Partial<Draft>) => {
     setDraft((d) => ({ ...d, ...fields }));
     setSaved(false);
+    setSaveWarnings([]);
   };
   const setEntry = (index: number, entry: Partial<EnvRow>) =>
     set({ env: draft.env.map((current, i) => (i === index ? { ...current, ...entry } : current)) });
@@ -226,7 +233,9 @@ export function LayerSettingsForm({
     setBusy(true);
     setError("");
     try {
-      setDraft(draftOf(await onSave(changes)));
+      const result = await onSave(changes);
+      setDraft(draftOf(result));
+      setSaveWarnings(result.save_warnings ?? []);
       setSaved(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -496,6 +505,7 @@ export function LayerSettingsForm({
         </p>
       </div>
 
+      {saveWarnings.length > 0 && <SaveWarningBanner warnings={saveWarnings} />}
       {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
       <div className="flex flex-wrap items-center justify-end gap-2">
         {saved && !dirty && (

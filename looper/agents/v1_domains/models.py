@@ -33,6 +33,7 @@ OPERATIONS = (
 
 async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "models.add_many":
-        return await answered(profile_registry.add_models(arguments["provider_id"], arguments["models"]))
+        return await answered(profile_registry.add_models(
+            arguments["provider_id"], arguments["models"], operator=principal.kind == "operator"))
     result = await answered(profile_registry.get_model(arguments["model"]))
     return {**result, "warnings": result.get("warnings", [])}

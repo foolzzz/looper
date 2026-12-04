@@ -1730,6 +1730,13 @@ async def operator_call(turn: Turn) -> bool:
     return await _operator_turn(turn)
 
 
+def operator_console_call(turn: Turn) -> bool:
+    """Whether a call arrives on the operator's own console transport: the v1 API channel with the operator token
+    and no API client. A model-driven Manager tool call uses another channel, and an API client sets ``client_id``,
+    so neither matches. Used for changes only the operator at the console may make, even in their own chat turn."""
+    return turn.channel == API_CHANNEL and turn.client_id is None
+
+
 async def _operator_turn(turn: Turn) -> bool:
     """Whether ``turn`` is the user's own (``operator_identity.is_operator``); a turn Claude runs on its own (a
     completion turn too) never is."""

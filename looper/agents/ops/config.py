@@ -32,7 +32,8 @@ from ..projects import HTTP_400, RequestError, project_name
 from ..llmrec.dialects import ChatDialect
 from ..runtimes import ApiProtocol, AuthKind, VendorType
 from ..tiers.journal import clip
-from . import API_CHANNEL, Call, ErrorCode, OpError, Risk, Tool, check_arguments, prompt_fields
+from . import API_CHANNEL, OPERATOR_ONLY_KEY, Call, ErrorCode, OperatorFieldsTool, OpError, Risk, Tool, check_arguments
+from . import prompt_fields
 from .tasks import _TASK_ID, _request_error, _task, _task_argument
 
 T = TypeVar("T")
@@ -55,7 +56,8 @@ async def answered(request: Awaitable[T]) -> T:
     except (profile_registry.RegistryConflict, catalog.CatalogConflict) as exc:
         raise OpError(ErrorCode.CONFLICT, str(exc)) from None
     except profile_registry.RegistryError as exc:
-        raise OpError(ErrorCode.INVALID, str(exc), field=exc.field) from None
+        details = {"reason": exc.code} if exc.code else None
+        raise OpError(ErrorCode.INVALID, str(exc), field=exc.field, details=details) from None
     except (catalog.CatalogError, SettingsError) as exc:
         raise OpError(ErrorCode.INVALID, str(exc), details=getattr(exc, "details", None)) from None
 
@@ -660,17 +662,22 @@ async def _models(call: Call) -> dict[str, Any]:
                                                    what="runtime", keys=("name", "type"))["runtime_id"]
         return await answered(profile_registry.list_models(**filters))
     fields = {key: arguments[key] for key in _MODEL_SETTINGS if key in arguments}
+    from .service import operator_console_call
+
+    # The free declaration is allowed only on the operator's console transport, never from a model-driven call or
+    # an API client; create_model/update_model refuse it again when this flag is false.
+    is_operator = operator_console_call(call.turn)
     if action == "create":
         _required(arguments, action, "provider", "name", "protocol")
         fields.update(provider_id=await _model_provider(arguments["provider"]), name=arguments["name"],
                       protocol=arguments["protocol"])
-        return await answered(profile_registry.create_model(fields))
+        return await answered(profile_registry.create_model(fields, operator=is_operator))
     _required(arguments, action, "model")
     model = await _model_reference(arguments["model"])
     if action == "update":
         if any(key in arguments for key in ("provider", "name", "protocol", "runtime")):
             raise OpError(ErrorCode.INVALID, "update only changes model settings; identity is immutable")
-        return await answered(profile_registry.update_model(model["model_id"], fields))
+        return await answered(profile_registry.update_model(model["model_id"], fields, operator=is_operator))
     return await answered(profile_registry.delete_model(model["model_id"]))
 
 
@@ -902,6 +909,10 @@ _MODEL_SETTINGS = {
                      "enum": [None, *[dialect.value for dialect in ChatDialect]],
                      "description": "OpenAI Chat Completions dialect; null uses the provider vendor default. "
                                     "Applies only to openai-chat models."},
+    # Operator-only: declaring a model free lifts its spend cap. A non-operator call that names it is refused.
+    "declared_free": {"type": "boolean", OPERATOR_ONLY_KEY: True,
+                      "description": "Declare the model self-hosted and free (cost 0). Operator only: this lifts "
+                                     "the model's spend cap; the Manager tool and API clients cannot set it."},
 }
 
 
@@ -984,7 +995,7 @@ TOOLS: tuple[Tool, ...] = (
         },
         risk=Risk.WRITE, run=_providers, escalate=_changing_provider_route, read_actions=frozenset({"list"}),
     ),
-    Tool(
+    OperatorFieldsTool(
         name="looper_models",
         description="LLM models: list (optionally compatible with a runtime); create; update settings; delete an "
                     "unused model with confirmation. A model is one provider, exact name and protocol; use its "

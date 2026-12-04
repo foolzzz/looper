@@ -32,6 +32,7 @@ const model = (id: string, protocol: Model["protocol"], providerId = "provider")
   model_id: id, name: "model", protocol, provider_id: providerId, provider_name: providerId === "provider" ? "Provider" : providerId, provider_enabled: true,
   chat_dialect: null, effective_chat_dialect: null, context_window: null, input_usd_per_mtok: null, output_usd_per_mtok: null, cache_read_usd_per_mtok: null,
   cache_write_usd_per_mtok: null, efforts: null, background_model: null, catalog_order: 0, builtin: false,
+  declared_free: false,
   profile_count: 0, endpoint: { protocol, base_url: "https://example.com", use_runtime_default: false },
   prices: {} as Model["prices"], warnings: [], created_at: "", updated_at: "",
 });
@@ -889,6 +890,23 @@ describe("Agent Profiles", () => {
     await act(async () => root.render(<AgentProfileForm profile={PROFILE} registry={REGISTRY} onDone={done} />));
     await submit();
     expect(container.querySelector('[role="status"]')!.textContent).toContain("No price for model");
+    expect(done).not.toHaveBeenCalled();
+    await act(async () => [...container.querySelectorAll("button")].find((item) => item.textContent === "OK")!.click());
+    expect(done).toHaveBeenCalledWith(PROFILE);
+  });
+
+  it("shows the typed price-cap save warning with its use ids until acknowledged", async () => {
+    const done = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => Response.json(init?.body
+      ? { status: "ok", result: { profile: PROFILE, warnings: [],
+        save_warnings: [{ reason: "price_blocks_cap", use_ids: ["processor.run", "consult"] }] } }
+      : { checks: [] })));
+    await act(async () => root.render(<AgentProfileForm profile={PROFILE} registry={REGISTRY} onDone={done} />));
+    await submit();
+    const banner = container.querySelector('[role="status"]')!;
+    expect(banner.textContent).toContain("模型缺少完整价格");
+    expect(banner.textContent).toContain("processor.run");
+    expect(banner.textContent).toContain("consult");
     expect(done).not.toHaveBeenCalled();
     await act(async () => [...container.querySelectorAll("button")].find((item) => item.textContent === "OK")!.click());
     expect(done).toHaveBeenCalledWith(PROFILE);

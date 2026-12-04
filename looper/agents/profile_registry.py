@@ -124,6 +124,8 @@ class CatalogModel:
     efforts: tuple[str, ...] | None = None
     background_model: str | None = None
     chat_dialect: str | None = None
+    # Mirrors ``ModelSpec.declared_free`` so a launch's price resolution treats an explicitly free model as priced.
+    declared_free: bool = False
 
     @classmethod
     def from_entry(cls, entry: Mapping[str, Any]) -> CatalogModel:
@@ -341,6 +343,9 @@ class ModelSpec:
     chat_dialect: str | None = None
     catalog_order: int = 0
     builtin: bool = False
+    # An explicit operator declaration that the model is self-hosted and free. Distinct from having no price
+    # (the price fields stay null) and from prices entered as 0; only an operator may set it.
+    declared_free: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "protocol", _typed_enum(ApiProtocol, self.protocol, "protocol"))
@@ -354,13 +359,15 @@ class ModelSpec:
             object.__setattr__(self, name, tuple(value) if name == "efforts" and value is not None else value)
         if isinstance(self.catalog_order, bool) or not isinstance(self.catalog_order, int) or self.catalog_order < 0:
             raise RegistryError("catalog_order must be a non-negative integer")
+        if not isinstance(self.declared_free, bool):
+            raise RegistryError("declared_free must be a boolean")
 
     @classmethod
     def from_entry(cls, entry: Mapping[str, Any]) -> ModelSpec:
         return cls(**_entry_values(cls, entry))
 
     def updated(self, **changes: Any) -> ModelSpec:
-        _fields(changes, (*MODEL_FIELDS[1:], "catalog_order"))
+        _fields(changes, (*MODEL_FIELDS[1:], "catalog_order", "declared_free"))
         return replace(self, **changes)
 
 
@@ -400,7 +407,8 @@ class ResolvedModel:
 
     def binding_provider(self) -> LegacyProviderSpec:
         """The adapter input: exactly this endpoint and model, never an account catalog."""
-        model = CatalogModel(**{name: getattr(self.model, name) for name in MODEL_FIELDS})
+        model = CatalogModel(**{name: getattr(self.model, name) for name in MODEL_FIELDS},
+                             declared_free=self.model.declared_free)
         return LegacyProviderSpec(
             self.provider.id, self.provider.name, self.provider.auth, frozenset({self.model.protocol}),
             self.provider.oauth_runtime_type, self.endpoint.base_url, (model,), self.provider.env,
@@ -1066,7 +1074,7 @@ def provider_view(row: Mapping[str, Any], logins: Mapping[str, Mapping[str, str]
 
 def model_view(row: Mapping[str, Any]) -> dict[str, Any]:
     """A callable model's identity, settings and usage, without account secrets."""
-    from .runtimes.pricing import model_price
+    from .runtimes.pricing import FREE_PRICE, model_price
     from .llmrec.dialects import ChatDialect, default_dialect
 
     account = row["provider"]
@@ -1074,13 +1082,19 @@ def model_view(row: Mapping[str, Any]) -> dict[str, Any]:
         account["id"], account["name"], AuthKind(account["auth"]),
         frozenset({ApiProtocol(row["protocol"])}), account.get("oauth_runtime_type"),
         row["endpoint"]["base_url"], (CatalogModel.from_entry(row),))
-    effective = model_price(provider, row["name"])
+    declared_free = bool(row.get("declared_free"))
+    if declared_free:
+        # The explicit free declaration wins: every token kind is a known zero regardless of the price fields.
+        effective = FREE_PRICE
+    else:
+        effective = model_price(provider, row["name"])
     prices = {name: {"override": row[name], "effective": getattr(effective, name),
-                     "source": "override" if row[name] is not None else
-                     "builtin" if getattr(effective, name) is not None else "unknown"}
+                     "source": ("declared_free" if declared_free else
+                                "override" if row[name] is not None else
+                                "builtin" if getattr(effective, name) is not None else "unknown")}
               for name in PRICE_FIELDS}
     warnings = []
-    if not effective.complete:
+    if not declared_free and not effective.complete:
         warnings.append("This model has no full price: runs record tokens only; configured per-run caps stop on unpriced usage, and cumulative caps report the gap.")
     if row["protocol"] != ApiProtocol.ANTHROPIC_MESSAGES.value:
         warnings += _context_suffix_warnings(name for name in (row["name"], row["background_model"]) if name)
@@ -1092,6 +1106,7 @@ def model_view(row: Mapping[str, Any]) -> dict[str, Any]:
                                    default_dialect(VendorType(account["vendor_type"]))).value
         if row["protocol"] == ApiProtocol.OPENAI_CHAT.value else None,
         "catalog_order": row["catalog_order"], "builtin": row["builtin"],
+        "declared_free": row["declared_free"],
         "profile_count": row["profile_count"], "endpoint": dict(row["endpoint"]),
         "prices": prices, "warnings": warnings,
         "created_at": row["created_at"], "updated_at": row["updated_at"],
@@ -1781,7 +1796,7 @@ async def delete_provider(provider_id: str) -> dict[str, Any]:
 
 # --- Models ---
 
-_MODEL_SETTINGS = MODEL_FIELDS[1:]
+_MODEL_SETTINGS = (*MODEL_FIELDS[1:], "declared_free")
 _MODEL_FIELDS = ("provider_id", "name", "protocol", *_MODEL_SETTINGS)
 
 
@@ -1797,6 +1812,19 @@ async def _existing_model(model_id: str, conn: Any = None) -> dict[str, Any]:
     if row is None:
         raise RegistryNotFound(f"no model {model_id!r}")
     return row
+
+
+def _require_operator_for_free(data: Mapping[str, Any], operator: bool) -> None:
+    """An explicit free declaration lifts the spend cap for that model, so only the operator may write the flag.
+
+    A request that does not name ``declared_free`` is untouched (default-off). Refused with a typed reason so an
+    API client, the Manager tool or a model-driven call gets the same answer regardless of confirmation.
+    """
+    if "declared_free" in data and not operator:
+        raise RegistryError(
+            "declaring a model self-hosted and free lifts its spend cap: only the operator can set declared_free, "
+            "from the console or with the operator token",
+            field="declared_free", code="operator_only")
 
 
 async def list_models(*, provider_id: str | None = None, runtime_id: str | None = None) -> dict[str, Any]:
@@ -1832,7 +1860,7 @@ async def get_model(model_id: str) -> dict[str, Any]:
     return {"model": model, "warnings": model["warnings"]}
 
 
-async def create_model(data: Any) -> dict[str, Any]:
+async def create_model(data: Any, *, operator: bool = False) -> dict[str, Any]:
     """Register one exact account/name/protocol triple with explicit endpoint validation."""
     import asyncpg
 
@@ -1840,6 +1868,7 @@ async def create_model(data: Any) -> dict[str, Any]:
     from ..db.connection import transaction
 
     data = _fields(data, _MODEL_FIELDS)
+    _require_operator_for_free(data, operator)
     provider_id = data.get("provider_id")
     if not isinstance(provider_id, str) or not provider_id:
         raise RegistryError("a model needs a provider_id")
@@ -1865,7 +1894,7 @@ async def create_model(data: Any) -> dict[str, Any]:
 ADD_MODELS_MAX = 200
 
 
-async def add_models(provider_id: str, entries: Any) -> dict[str, Any]:
+async def add_models(provider_id: str, entries: Any, *, operator: bool = False) -> dict[str, Any]:
     """Add a confirmed checklist atomically, skipping existing exact name/protocol pairs.
 
     Only this bulk action defaults omitted price fields: built-in-priced fields stay null so that table applies,
@@ -1886,6 +1915,7 @@ async def add_models(provider_id: str, entries: Any) -> dict[str, Any]:
         existing = {(row["name"], row["protocol"]) for row in await db.list_models(provider_id=provider_id, pool=conn)}
         for entry in entries:
             entry = _fields(entry, ("name", "protocol", *_MODEL_SETTINGS))
+            _require_operator_for_free(entry, operator)
             try:
                 name = model_name(entry.get("name"))
             except SettingsError as exc:
@@ -1911,7 +1941,7 @@ async def add_models(provider_id: str, entries: Any) -> dict[str, Any]:
             "warnings": sorted({warning for model in added for warning in model["warnings"]})}
 
 
-async def update_model(model_id: str, data: Any) -> dict[str, Any]:
+async def update_model(model_id: str, data: Any, *, operator: bool = False) -> dict[str, Any]:
     """Change settings under the account lock and revalidate every referring profile before committing."""
     from ..db import profile_registry as db
     from ..db.connection import transaction
@@ -1919,6 +1949,7 @@ async def update_model(model_id: str, data: Any) -> dict[str, Any]:
     data = _fields(data, _MODEL_SETTINGS)
     if not data:
         raise RegistryError(f"give at least one of {', '.join(_MODEL_SETTINGS)}")
+    _require_operator_for_free(data, operator)
     async with transaction() as conn:
         row = await db.lock_model(conn, model_id)
         if row is None:
@@ -2088,12 +2119,16 @@ async def _profile_answer(profile_id: str, *, manager_id: str | None = None) -> 
     """The profile, and what registering it as it is should warn about (``profile_warnings``); with
     ``manager_id``, its usage only of that Manager's own (``registry_view``)."""
     from ..db import profile_registry as db
+    from .model_uses import PRICE_CHECKED_USE_IDS, price_cap_warning
 
     row = await _existing_profile(profile_id)
     uses = await db.profile_usage(profile_id, manager_id=manager_id)
     models = await db.list_models(provider_id=row["provider"]["id"])
+    cost_profile = _cost_profile(row, models)
     return {"profile": profile_view(row, uses.get(profile_id, NOT_USED), models),
-            "warnings": profile_warnings(_cost_profile(row, models))}
+            "warnings": profile_warnings(cost_profile),
+            # Typed, machine-readable: which price-checked uses a cap would block if they select this binding.
+            "save_warnings": price_cap_warning(cost_profile, PRICE_CHECKED_USE_IDS)}
 
 
 async def profile_views(rows: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:

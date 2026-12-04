@@ -10039,7 +10039,9 @@ in its original session. The enabled Managers without a hook are shown with repa
 compatibility on the server. Settings → Roles → Outbound check selects its own Profile, prompt, timeout and run
 cap. It inherits only its own or built-in settings, not Shared defaults or a project's. Its actual timeout is at
 most 30 seconds, including a stored zero. Direct role writes and configuration imports of this role require the
-operator; generic Profile/provider and Shared defaults permissions keep their existing scope.
+operator; generic Profile/provider and Shared defaults permissions keep their existing scope. An API client or a
+Manager tool call is refused even with a confirmation, with a typed `operator_only` reason and a message telling
+the caller to make the change in the console or with the operator token.
 
 The operator can read stored reviews at `#settings/security/audit` through `outbound_review.list`, including while
 the switch is off. Optional verdict and task filters use a bounded keyset cursor over `(created_at, id)`, newest

@@ -110,6 +110,11 @@ class ModelPrice:
         return view
 
 
+# Declared free: every price field of ``ModelPrice`` is a known zero, taken from the dataclass so a price field
+# added later is covered too.
+FREE_PRICE = ModelPrice(**{field.name: 0.0 for field in fields(ModelPrice)})
+
+
 PRICES_AS_OF = "2026-10-14"
 PRICE_SOURCES = (
     "https://platform.claude.com/docs/en/about-claude/pricing",
@@ -232,10 +237,15 @@ def pricer(provider: LegacyProviderSpec | ProviderSpec | ResolvedModel, *,
     for entry in entries:
         base = base_model(entry.name)
         fallback = builtin.get(aliases.get(base, base), ModelPrice())
-        # A model's one-hour write price is the built-in one: a catalog entry sets only the four.
-        price = ModelPrice(**{name: getattr(entry, name) if getattr(entry, name) is not None
-                             else getattr(fallback, name) for name in PRICE_FIELDS},
-                           cache_write_1h_usd_per_mtok=fallback.cache_write_1h_usd_per_mtok)
+        if getattr(entry, "declared_free", False):
+            # An explicit operator declaration that the model is self-hosted and free: every token kind is
+            # priced at a known zero, so its runs bill cost 0 and a spend cap always holds.
+            price = FREE_PRICE
+        else:
+            # A model's one-hour write price is the built-in one: a catalog entry sets only the four.
+            price = ModelPrice(**{name: getattr(entry, name) if getattr(entry, name) is not None
+                                 else getattr(fallback, name) for name in PRICE_FIELDS},
+                               cache_write_1h_usd_per_mtok=fallback.cache_write_1h_usd_per_mtok)
         exact.setdefault(entry.name, price)
         normalized.setdefault(base, price)
     return PriceSnapshot(*(MappingProxyType(values) for values in (exact, normalized, builtin, aliases)))

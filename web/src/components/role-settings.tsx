@@ -482,7 +482,7 @@ export function RolesSection({ sub }: { sub: string }) {
                 onSave={async (changes) => {
                   const next = await updateSystemSettings(changes);
                   setSettings(next);
-                  return next.system.values;
+                  return { ...next.system.values, save_warnings: next.save_warnings };
                 }}
                 harnessHint={
                   <>
@@ -557,7 +557,7 @@ export function RolesSection({ sub }: { sub: string }) {
                           setSettings(next);
                           setProviderNotice({ role: config.role, notices: next.notices, omitted: next.notices_omitted });
                           if (config.role === "manager") setManagerWarnings(next.warnings ?? []);
-                          return roleLayer(next, config.role)!.values;
+                          return { ...roleLayer(next, config.role)!.values, save_warnings: next.save_warnings };
                         }}
                         harnessHint={
                           config.role === "reviewer"

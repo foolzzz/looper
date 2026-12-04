@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 from typing import Any
 
 import shutil
@@ -23,7 +23,7 @@ from looper.agents.profile_registry import (
 )
 from looper.agents.run_usage import Usage, reported_totals, run_usage
 from looper.agents.runtimes import ApiProtocol, AuthKind, CostSource, VendorType, cap_exceeded, price_cost
-from looper.agents.runtimes.pricing import RunSpend, model_price, pricer, usage_event
+from looper.agents.runtimes.pricing import ModelPrice, RunSpend, model_price, pricer, usage_event
 
 
 def _provider(*catalog: CatalogModel) -> LegacyProviderSpec:
@@ -298,6 +298,30 @@ def test_a_model_without_the_prices_it_needs_records_tokens_only(usage: Usage) -
     model = "mystery-1" if usage.output_tokens else "half-priced"
     cost = price_cost(usage, provider, model)
     assert cost.usage.cost_usd is None and cost.usage.input_tokens == 10
+
+
+def test_a_declared_free_model_is_priced_at_a_known_zero() -> None:
+    """An explicit self-hosted/free declaration makes every token kind a known zero: the run bills cost 0 and a
+    spend cap always holds, even though the model has no provider price entries."""
+    free = CatalogModel("self-hosted", declared_free=True)
+    plain = CatalogModel("self-hosted")
+    price = model_price(_provider(free), "self-hosted")
+    assert price == ModelPrice(**{field.name: 0.0 for field in fields(ModelPrice)}) and price.complete
+    # Without the declaration the same unnamed model stays unpriced: the default is "no price", not zero.
+    assert model_price(_provider(plain), "self-hosted").complete is False
+    usage = Usage(input_tokens=1_000, output_tokens=2_000, cache_read_tokens=3_000, cache_creation_tokens=400)
+    cost = price_cost(usage, _provider(free), "self-hosted")
+    assert cost.usage.cost_usd == 0.0 and cap_exceeded(0.0, 0.001) is False
+    # A one-hour cache write is a known zero too, whether the split is reported or not: a capped run continues.
+    one_hour = Usage(input_tokens=10, output_tokens=20, cache_read_tokens=30, cache_creation_tokens=400,
+                     cache_creation_1h_tokens=150)
+    assert price_cost(one_hour, _provider(free), "self-hosted").usage.cost_usd == 0.0
+    unsplit = replace(one_hour, cache_creation_1h_tokens=None)
+    assert price_cost(unsplit, _provider(free), "self-hosted").usage.cost_usd == 0.0
+    assert all(getattr(price, field.name) == 0.0 for field in fields(ModelPrice))
+    # The snapshot exposes the zero under both the exact and the normalized name.
+    snapshot = pricer(_provider(free))
+    assert snapshot.exact["self-hosted"] == price and snapshot.normalized["self-hosted"] == price
 
 
 def test_a_result_is_priced_model_by_model_and_a_resumed_turn_counts_only_its_own_share() -> None:

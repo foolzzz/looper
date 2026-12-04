@@ -74,6 +74,11 @@ AGENT_SETTINGS = _object({
     "system": _object({**LAYER_STATE["properties"], "boundaries": _object({
         "value": _STR, "source": {"enum": ["builtin", "system"]}}, closed=True)}, closed=True),
     "roles": _object({role: LAYER_STATE for role in GLOBAL_ROLE["enum"]}, closed=True),
+    # Present only on an update_role answer whose saved profile runs an unpriced model; the save still succeeds.
+    "save_warnings": {**_array(_object({
+        "reason": {"type": "string", "enum": ["price_blocks_cap"]},
+        "use_ids": _array(_STR),
+    }, closed=True)), "type": ["array", "null"]},
     **PROVIDER_NOTICES,
     "warnings": _array(_SETTING_WARNING),
 }, ["limits", "system", "roles"], closed=True)
@@ -162,7 +167,12 @@ def _require_outbound_operator(operation, arguments, principal):
     if (operation.operation_id in ("roles.update", "roles.reset_prompt", "agent_settings.update_role")
             and arguments.get("role") == agent_settings.AgentType.OUTBOUND_CHECK.value
             and principal.kind != "operator"):
-        raise OpError(ErrorCode.FORBIDDEN, "Outbound check settings require operator identity")
+        raise OpError(
+            ErrorCode.FORBIDDEN,
+            "Outbound check settings govern what Looper sends out, so only the operator can change them: make the "
+            "change in the console or with the operator token. API clients and the Manager cannot change them, even "
+            "with a confirmation.",
+            details={"reason": "operator_only"})
 
 
 async def impact(server, operation, arguments, principal, headers):

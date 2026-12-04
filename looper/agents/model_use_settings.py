@@ -20,6 +20,7 @@ from . import agent_settings, processor_provider_notice
 from .agent_settings import EMPTY_LAYER, AgentType, Layer, index_layers, resolve
 from .model_uses import (
     REGISTRY, Incompatibility, ModelUse, SideEffect, _parse_profile, incompatibilities, list_uses,
+    price_cap_warning, role_price_checked_uses,
 )
 from .ops import ErrorCode, OpError
 
@@ -80,7 +81,10 @@ async def _check_compatible(use: ModelUse, profile_id: str) -> Any:
     reasons: dict[Incompatibility, None] = {}
     for item in _role_uses(use):
         for reason in incompatibilities(item, profile, present=present):
-            reasons[reason] = None
+            # An unpriced model does not block the save: it comes back as a typed save warning, and only a
+            # capped launch refuses it (the same launch-only treatment the shared-default check gives it).
+            if reason is not Incompatibility.PRICE_BLOCKS_CAP:
+                reasons[reason] = None
     if reasons:
         codes = [reason.value for reason in reasons]
         raise OpError(
@@ -126,9 +130,13 @@ async def affected_subscriptions(role: AgentType, new: Any | None) -> int:
 
 
 async def _result(use: ModelUse, status: str, count: int, notices: Mapping[str, Any] | None = None,
-                  ) -> dict[str, Any]:
+                  save_warnings: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     row = next(item for item in (await list_uses())["uses"] if item["id"] == use.id)
-    return {"use_id": use.id, "status": status, "affected_subscriptions": count, "use": row, **(notices or {})}
+    result = {"use_id": use.id, "status": status, "affected_subscriptions": count, "use": row, **(notices or {})}
+    # Only an applied save carries the warning; a needs_acknowledgement answer has written nothing.
+    if save_warnings:
+        result["save_warnings"] = save_warnings
+    return result
 
 
 async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal: str) -> dict[str, Any]:
@@ -144,7 +152,9 @@ async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal
         raise OpError(ErrorCode.INVALID, str(exc), details={"reason": "incompatible_profile"}) from None
     logger.info("model use %s: role profile %s -> %s, %d subscription confirmations invalidated, by %s",
                 use.id, before, new.id if new is not None else None, count, principal)
-    result = await _result(use, APPLIED, count, processor_provider_notice.carried(saved))
+    warnings = (price_cap_warning(new, role_price_checked_uses(use.role))
+                if new is not None else [])
+    result = await _result(use, APPLIED, count, processor_provider_notice.carried(saved), warnings)
     if use.role is AgentType.MANAGER:
         # Same write path as agent_settings.update_role: the manager use row warns about the restricted
         # sessions the chosen runtime cannot start. The write is never refused on this advisory check.
