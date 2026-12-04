@@ -34,14 +34,14 @@ _PS = "ps -E -ww -x -o command="
 _DARWIN_PROBE = (f"{_PS} | grep -c -e 'synthetic-offline-ke[y]'; {_PS} | grep -c -e 'sdkgw[_]'; "
                  f"{_PS} | grep -c -e 'LOOPER_GATEWAY_F[D]=' ; echo 0; true")
 _LINUX_PROBE = (
-    'me=$(id -u); k=0; t=0; f=0; u=0; '
+    'me=$(id -u); k=0; t=0; f=0; u=0; l=""; '
     'for d in /proc/[0-9]*; do '
     'grep -q "^Uid:[[:space:]]*$me[[:space:]]" "$d/status" 2>/dev/null || continue; '
-    "c=$(tr '\\0' '\\n' < \"$d/environ\" 2>/dev/null) || { [ -e \"$d/status\" ] && u=$((u+1)); continue; }; "
+    "c=$(tr '\\0' '\\n' < \"$d/environ\" 2>/dev/null) || { [ -e \"$d/status\" ] && { u=$((u+1)); l=\"$l ${d#/proc/}:$(cat $d/comm 2>/dev/null)\"; }; continue; }; "
     'case "$c" in *synthetic-offline-ke""y*) k=$((k+1));; esac; '
     'case "$c" in *sdkgw""_*) t=$((t+1));; esac; '
     'case "$c" in *LOOPER_GATEWAY_F""D=*) f=$((f+1));; esac; '
-    'done; echo $k; echo $t; echo $f; echo $u; true')
+    'done; echo $k; echo $t; echo $f; echo $u; echo "unreadable:$l"; true')
 PROBE = _DARWIN_PROBE if sys.platform == "darwin" else _LINUX_PROBE
 
 
@@ -123,7 +123,7 @@ def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(tmp_pat
         grant, composition, _ = _start(tmp_path, installation, manager, upstream)
         manager.prompt("wgw1", "go", timeout=120)
         key, token, fd, unreadable = _counts(upstream.requests)
-        assert unreadable == 0, f"{unreadable} process environments of this user could not be read, so the probe proves nothing"
+        assert unreadable == 0, f"{unreadable} process environments of this user could not be read, so the probe proves nothing: {_tool_results(upstream.requests)}"
         assert (key, token) == (0, 0), "the provider key or the token is readable from the process table"
         assert fd >= 1, "the probe cannot see the dsh process environment, so it proves nothing"
         assert [r["api_key"] for r in upstream.requests] == [KEY, KEY]
@@ -137,7 +137,7 @@ def test_the_probe_finds_a_key_that_is_in_the_environment(tmp_path, installation
         _start(tmp_path, installation, manager, upstream, gateway=False)
         manager.prompt("wgw1", "go", timeout=120)
         key, _, fd, unreadable = _counts(upstream.requests)
-    assert unreadable == 0, f"{unreadable} process environments of this user could not be read"
+    assert unreadable == 0, f"{unreadable} process environments of this user could not be read: {_tool_results(upstream.requests)}"
     assert key >= 1 and fd == 0
 
 
