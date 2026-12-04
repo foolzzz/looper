@@ -406,6 +406,7 @@ def test_uncertain_lease_keeps_http_open_and_recovers_spawns(monkeypatch, tmp_pa
 
     async def test():
         armed, rechecking, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        timeline: list[tuple[int, str]] = []
         real_acquire = control_plane.ControlPlaneLease.acquire
         leases = []
 
@@ -419,6 +420,7 @@ def test_uncertain_lease_keeps_http_open_and_recovers_spawns(monkeypatch, tmp_pa
             async def fetchval(self, sql, *args):
                 if sql == control_plane._HEALTH and armed.is_set():
                     self.checks += 1
+                    timeline.append((self.checks, str(leases[0].state)))
                     if self.checks == 1:
                         await asyncio.sleep(6)
                     if self.checks == 2:
@@ -442,7 +444,7 @@ def test_uncertain_lease_keeps_http_open_and_recovers_spawns(monkeypatch, tmp_pa
                 try:
                     armed.set()
                     await asyncio.wait_for(rechecking.wait(), 10)
-                    assert leases[0].state is control_plane.LeaseState.UNCERTAIN
+                    assert leases[0].state is control_plane.LeaseState.UNCERTAIN, timeline
                     assert system.server._server.is_serving()
                     assert system.exits == []
                     with pytest.raises(RuntimeError, match="uncertain"):
