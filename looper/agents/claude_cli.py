@@ -504,16 +504,22 @@ async def iter_lines(stream: asyncio.StreamReader) -> AsyncIterator[bytes]:
     """
     pending = bytearray()
     # While the control plane cannot confirm its lock, nothing is read or handed on (output_gate): the persist
-    # that follows would be refused and dropped. The child blocks on a full pipe instead.
+    # that follows would be refused and dropped. The child blocks on a full pipe instead. A kept run's stream
+    # waits itself (``KeptStream.wait_at_gate``): it learns how much was read and not handed on yet.
+    wait_at_gate = getattr(stream, "wait_at_gate", None)
+
+    async def gate(held: int) -> None:
+        await (output_gate.wait_open() if wait_at_gate is None else wait_at_gate(held))
+
     while True:
-        await output_gate.wait_open()
+        await gate(len(pending))
         if not (chunk := await stream.read(_READ_CHUNK)):
             break
         search_from = len(pending)  # earlier bytes were already searched
         pending += chunk
         start = 0
         while (end := pending.find(b"\n", search_from)) != -1:
-            await output_gate.wait_open()
+            await gate(len(pending) - start)
             yield bytes(pending[start:end + 1])
             start = search_from = end + 1
         del pending[:start]
