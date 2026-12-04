@@ -16,7 +16,7 @@ from evals.prompt_regression import runner
 from fake_claude import fake_claude
 from looper.agents.serve import seed_channel_configs
 from manager_mcp_stand_in import _BODY
-from tests.conftest import time_scale
+from tests.time_scale_support import time_scale
 from tests.db_support import DSN, fresh_database_without_recording
 from tests.lark_cli_stand_in import BOT_MENTION, OPEN_ID, OTHER
 

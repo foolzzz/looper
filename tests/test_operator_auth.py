@@ -24,7 +24,7 @@ import pytest
 from looper import cli
 from looper.agents import auth_commands, operator_auth
 from looper.agents.http_server import AgentHTTPServer
-from tests.conftest import time_scale
+from tests.time_scale_support import time_scale
 
 TOKEN = "operator_" + "a" * 32
 AGENT = "agent_" + "b" * 32

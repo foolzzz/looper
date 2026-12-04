@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from tests.conftest import time_scale
+from tests.time_scale_support import time_scale
 
 DSN = os.environ.get("LOOPER_TEST_DATABASE_URL")
 # Schema DDL and DROP SCHEMA get this budget of their own. The caller's ``timeout`` stays on the test body, so a

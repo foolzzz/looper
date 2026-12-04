@@ -38,6 +38,7 @@ from real_runtime_root_guard_plugin import (  # noqa: E402,F401
 from fake_claude import fake_claude  # noqa: E402
 from lark_cli_stand_in import lark_cli_stand_in  # noqa: E402,F401 (a fixture for every test)
 import worker_database  # noqa: E402
+from tests.time_scale_support import time_scale  # noqa: E402,F401 (kept importable from conftest)
 
 
 _TEST_SHARD = pytest.StashKey[tuple[int, int]]()
@@ -50,20 +51,6 @@ SHARD_BY_COUNT = "count"
 SHARD_BY_DURATIONS = "durations"
 _SHARD_BY_CHOICES = (SHARD_BY_COUNT, SHARD_BY_DURATIONS)
 _STAGED_DASHBOARD_DIR = REPO_ROOT / "looper" / "web" / "dashboard"
-
-
-def time_scale() -> float:
-    """Factor for test thresholds and timeouts that measure the environment's speed.
-
-    ``LOOPER_TEST_TIME_SCALE`` (a float, default 1.0, never below 1.0) stretches only bounds that a slower runner can
-    exceed without the code under test being wrong: client read timeouts, whole-test deadlines, and the sleep and gap
-    of a loop-starvation check together. A threshold that is the behaviour under test must not use it.
-    """
-    try:
-        value = float(os.environ.get("LOOPER_TEST_TIME_SCALE", "1"))
-    except ValueError:
-        return 1.0
-    return max(value, 1.0) if math.isfinite(value) else 1.0
 
 
 @pytest.fixture

@@ -13,7 +13,7 @@ import pytest
 from looper.agents.llmrec import ROUTE_FORMAT
 from looper.agents.llmrec import control
 from looper.db import system_settings
-from tests.conftest import time_scale
+from tests.time_scale_support import time_scale
 
 
 @pytest.fixture

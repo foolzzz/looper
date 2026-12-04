@@ -59,7 +59,7 @@ start:
   The PostgreSQL tests run only when `LOOPER_TEST_DATABASE_URL` points at a
   disposable database.
 - `LOOPER_TEST_TIME_SCALE` (float, default 1, never below 1; helper
-  `time_scale()` in `tests/conftest.py`, also read by the web test that needs
+  `time_scale()` in `tests/time_scale_support.py`, also read by the web test that needs
   it) stretches only test bounds that measure the machine's speed (client read
   timeouts, whole-test deadlines). A bound that is the behavior under test
   never uses it. Slow runners set 1.5 to 2.
