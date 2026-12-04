@@ -5,7 +5,7 @@ import json
 import pytest
 
 from looper.agents.bus import MessageBus
-from looper.agents import operator_auth
+from looper.agents import config_imports, operator_auth
 from looper.agents.ops.clients import ClientOps
 from looper.agents.ops.service import Platform
 from tests.db_support import DSN, run_db
@@ -144,7 +144,7 @@ def test_cli_commands_against_disposable_serve(tmp_path, monkeypatch, capsys):
             portable.write_text(json.dumps({"format": "looper-config/v4", "projects": [{"name": "Smoke portable"}]}))
             assert loopercli.main([*base, "config", "import", str(portable), *credentials]) == 0
             staged = json.loads(capsys.readouterr().out)["result"]["import_id"]
-            for _ in range(3):
+            for _ in range(config_imports.PENDING_MAX - 2):  # the preview above is still staged, and `staged`
                 assert loopercli.main([*base, "config", "import", str(portable), *credentials]) == 0
                 unused = json.loads(capsys.readouterr().out)["result"]["import_id"]
             assert loopercli.main([*base, "config", "import", str(portable), *credentials]) == 1
