@@ -9,6 +9,7 @@ import pytest
 
 from looper.agents import config_imports, config_transfer, scheduler_settings
 from looper.agents.ops.clients import ClientOps
+from tests.conftest import time_scale
 from tests.db_support import DSN, run_db
 from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clients  # noqa: F401
 from tests.test_operator_auth import TOKEN
@@ -162,7 +163,7 @@ def test_default_manager_export_preview_apply_round_trip(tmp_path, monkeypatch, 
                 assert status == 200 and applied["result"]["plan"]["applied"], applied
                 assert await pool.fetch("SELECT * FROM managers ORDER BY id") == before
             server._config_imports.clear()
-    run_db(run, monkeypatch, timeout=40)
+    run_db(run, monkeypatch, timeout=40 * time_scale())
 
 
 @pytest.mark.parametrize("change", ["name", "description", "second_manager"])
