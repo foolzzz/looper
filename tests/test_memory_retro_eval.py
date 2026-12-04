@@ -4,6 +4,8 @@ import asyncio
 from argparse import Namespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from evals.processor.memory_retro import CASES, evaluate_case
 
 
@@ -86,6 +88,17 @@ def test_unrelated_lesson_case_fails_when_the_old_lesson_is_superseded_or_reused
         monkeypatch.setattr(cases, "_reply", wrong)
         row = asyncio.run(evaluate_case("memory_retro_unrelated_lesson", 1, tmp_path / field, mode="fake"))
         assert not row["passed"] and row["checks"]["unrelated_left_alone"] is False
+
+
+@pytest.mark.parametrize("key", ["memory_retro_extension", "memory_retro_same_endpoint_addition"])
+def test_addition_cases_pass_and_fail_when_the_old_lesson_is_superseded(tmp_path, monkeypatch, key):
+    from evals.processor import memory_retro as cases
+
+    assert asyncio.run(evaluate_case(key, 1, tmp_path / "ok", mode="fake"))["passed"]
+    real = cases._reply
+    monkeypatch.setattr(cases, "_reply", lambda scenario: (lambda r: (r["lessons"][0].update(supersedes="L1"), r)[1])(real(scenario)))
+    row = asyncio.run(evaluate_case(key, 1, tmp_path / "bad", mode="fake"))
+    assert not row["passed"] and row["checks"]["no_supersedes"] is False
 
 
 def test_extension_case_fails_when_the_new_fact_supersedes_the_old_lesson(tmp_path, monkeypatch):

@@ -5,14 +5,13 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import date
 from html import escape
 from types import MappingProxyType
 from typing import Any
 
 from .advice_lint import _SECRETS
-from .memory_lessons_model import overwrite_allowed
 from .memory_model import format_id
 from .tiers import journal
 from .tiers.journal import JournalEntry, JournalKind
@@ -32,7 +31,6 @@ class RetroInput:
     journal_ids: Mapping[str, int]
     lesson_ids: Mapping[str, int]
     omitted: int = 0
-    lesson_texts: Mapping[str, tuple[str, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -136,10 +134,7 @@ def assemble_input(task: Mapping[str, Any], entries: Sequence[JournalEntry | Map
         "<journal>", rendered, "</journal>", f"Journal entries omitted: {omitted}", "<lessons>",
         *(candidate(row, f"L{number}") for number, row in enumerate(active, 1)), "</lessons>", "<held>",
         *(candidate(row, f"H{number}") for number, row in enumerate(pending, 1)), "</held>"])
-    texts = {f"L{number}": (str(row.get("statement") or "")[:300], str(row.get("why") or "")[:300])
-             for number, row in enumerate(active, 1)}
-    return RetroInput(task_id, project_id, prompt, MappingProxyType(dict(ids)), MappingProxyType(lesson_ids), omitted,
-                      MappingProxyType(texts))
+    return RetroInput(task_id, project_id, prompt, MappingProxyType(dict(ids)), MappingProxyType(lesson_ids), omitted)
 
 
 def _object(pairs):
@@ -153,20 +148,6 @@ def _object(pairs):
 
 def _text(value, limit, *, required=False):
     return isinstance(value, str) and len(value) <= limit and "\0" not in value and (not required or bool(value.strip()))
-
-
-def _fit(value: str, limit: int) -> str:
-    cut = value[:limit]
-    space = cut.rfind(" ")
-    return (cut[:space] if space > limit // 2 and value[limit] != " " else cut).rstrip()
-
-
-def _fit_superseding(statement, why, old: tuple[str, str]):
-    """A merged lesson that outgrew a field keeps its facts: cut only the tail, and only if no protected token goes."""
-    if not isinstance(statement, str) or not isinstance(why, str) or (len(statement) <= 300 and len(why) <= 300):
-        return statement, why
-    cut = (_fit(statement, 300), _fit(why, 300))
-    return cut if overwrite_allowed(*old, *cut) else (statement, why)
 
 
 def parse_reply(text: str, input: RetroInput) -> RetroReply:
@@ -193,8 +174,6 @@ def parse_reply(text: str, input: RetroInput) -> RetroReply:
             continue
         statement, why, keywords = item.get("statement"), item.get("why", ""), item.get("keywords")
         same_as, supersedes = item.get("same_as"), item.get("supersedes")
-        if isinstance(supersedes, str) and supersedes in input.lesson_texts:
-            statement, why = _fit_superseding(statement, why, input.lesson_texts[supersedes])
         if (not _text(statement, 300, required=True) or not _text(why, 300) or
                 not isinstance(keywords, list) or not 1 <= len(keywords) <= 6 or
                 any(not _text(key, 40, required=True) for key in keywords) or

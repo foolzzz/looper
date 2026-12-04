@@ -84,22 +84,14 @@ def test_input_never_shows_foreign_or_inactive_lessons():
     assert "external held secret" not in value.prompt
 
 
-def test_a_merged_superseding_lesson_over_the_cap_is_cut_in_its_tail_never_in_its_facts():
-    old = "Use `client-check` on /health with timeout 30 seconds." 
+def test_an_over_long_lesson_is_dropped_and_the_other_lessons_of_the_reply_stay():
     value = retro.assemble_input({"id": "t", "project_id": "p", "status": "completed"},
         [JournalEntry("s1", "step", "Corrected", id=11)],
-        [{"id": 42, "statement": old, "why": "ClientV2 needs the shared client."}], today=date(2026, 11, 24))
-    assert value.lesson_texts["L1"] == (old, "ClientV2 needs the shared client.")
-
-    def parse(statement, why="ClientV2 needs the shared client."):
-        return retro.parse_reply(json.dumps({"lessons": [item(statement=statement, why=why, supersedes="L1")]}), value)
-
-    tail = " Only for ClientV2; the legacy endpoint gave a false failure." + " detail" * 40
-    kept = parse(old + tail).lessons
-    assert len(kept) == 1 and len(kept[0].statement) <= 300 and kept[0].statement.startswith(old + " Only for ClientV2")
-    # The fact sits in the part that would be cut: the lesson is dropped as before, never silently stripped.
-    late = parse("x" * 290 + " " + old)
-    assert not late.lessons and late.counts == {"invalid": 1}
-    # A lesson that fits, and one that supersedes nothing, are untouched; an over-long plain lesson is still invalid.
-    assert parse(old + " fits").lessons[0].statement == old + " fits"
-    assert retro.parse_reply(json.dumps({"lessons": [item(statement="y" * 301)]}), value).counts == {"invalid": 1}
+        [{"id": 42, "statement": "Use `client-check` on /health.", "why": "ClientV2 needs the shared client."}],
+        today=date(2026, 11, 24))
+    long_statement = "Use `client-check` on /health. " + "detail " * 50
+    for statement, why in ((long_statement, "w" * 33), (long_statement, "w" * 200), ("short fix", "w" * 301)):
+        reply = retro.parse_reply(json.dumps({"lessons": [
+            item(statement=statement, why=why, supersedes="L1"), item(statement="Another valid lesson.")]}), value)
+        assert [lesson.statement for lesson in reply.lessons] == ["Another valid lesson."]
+        assert reply.counts == {"invalid": 1}
