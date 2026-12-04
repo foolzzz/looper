@@ -81,7 +81,8 @@ the Planner and Workers from the script and sends only Reviewers to Claude
 Code. ``real_planner`` sends only the Planner to Claude Code.
 ``scripted_planner`` plays the Planner from the script and sends Workers and
 Reviewers to Claude Code. ``failing_review_findings`` (a string or a list)
-replaces the finding text when that review fails. ``decision_rechecks`` (a
+replaces the finding text when that review fails. ``escalation_replan`` (steps, one a gate) answers the turn
+that says retries are exhausted ("Escalation required") with a replan of those steps. ``decision_rechecks`` (a
 step id to a count) answers
 ``recheck`` while that decision is offered and the step has used fewer
 rechecks than the count, then falls through to retry.
@@ -213,6 +214,10 @@ def _decide(script: dict[str, Any], message: str, retried: dict[str, int],
                    if step and script.get("skill_proposals_step") == step.group(1) else {})}
     if "review" in allowed and "needs a passing review" in message:
         return {"decision": "review", "reason": "the step asks for an independent review"}
+    # The turn that says retries are exhausted allows only replan or fail: hand over to the user when scripted.
+    if script.get("escalation_replan") and "Escalation required" in message and "replan" in allowed:
+        return {"decision": "replan", "reason": "retries are exhausted and only the user can supply what is missing",
+                "steps": script["escalation_replan"]}
     replacement = (script.get("decision_replans") or {}).get(step.group(1) if step else "")
     if replacement and "replan" in allowed:
         return {"decision": "replan", "reason": "verification needs a reviewed repair", "steps": replacement}

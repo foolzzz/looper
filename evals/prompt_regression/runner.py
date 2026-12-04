@@ -1046,6 +1046,7 @@ def run_task(
             attempts_view=attempts_view,
             acceptance=acceptance,
             record_completion_checks=record_completion_checks,
+            expected_status=task.expect_status,
         )
         result.update(metrics.attempt_fields(attempts_view))
         if task.lesson_seeds:

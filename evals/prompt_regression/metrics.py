@@ -779,13 +779,15 @@ def task_metrics(
     attempts_view: Mapping[str, Any] | None = None,
     acceptance: Mapping[str, int] | None = None,
     record_completion_checks: bool = False,
+    expected_status: str = "completed",
     now: float,
 ) -> dict[str, Any]:
     """One task's result: success and why not, the flow counts, cost, contract violations and the Planner's
     file changes. ``expect`` may bound ``contract_violations`` (their total) and ``planner_modified_files`` too, and
     the gates the scripted user ended because the Planner asked after its script ran out
     (``gate_asks_beyond_script``, the runner's count). Contract violations come from ``attempts_view`` and the
-    runs' ``metadata.contract_rejections``, not from activity text."""
+    runs' ``metadata.contract_rejections``, not from activity text. A task is expected to end ``completed``
+    unless ``expected_status`` says otherwise (a control that must fail)."""
     by_role: dict[str, list[Mapping[str, Any]]] = {}
     for record in records:
         by_role.setdefault(role(record), []).append(record)
@@ -837,7 +839,7 @@ def task_metrics(
     violations = contract_violation_counts(records, attempts_view)
     status = str(detail.get("status") or "")
     problems = []
-    if status != "completed":
+    if status != expected_status:
         error = " ".join(str(detail.get("error") or "").split())[:200]
         problems.append(f"task {status or 'unknown'}" + (f": {error}" if error else ""))
     if check_problem:
