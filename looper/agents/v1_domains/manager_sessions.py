@@ -1,7 +1,8 @@
 """The operator's list of a Manager's sessions, and resetting one of the default Manager's.
 
 ``main`` lives in ``agent_sessions``. Each group and each other sender's direct chat lives in
-``manager_sessions``. Reset does what ``/new`` does in that session (clear the session id and stop
+``manager_sessions``. An operator's named dashboard sessions are registered in ``operator_sessions`` (created,
+renamed, archived and restored here); their runtime rows are ``manager_sessions`` rows of kind ``operator``. Reset does what ``/new`` does in that session (clear the session id and stop
 the process once the turn lock is free) and does not post into the chat.
 """
 
@@ -16,8 +17,11 @@ from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _BOOL, _NULL_STR
 from ..managers_api import DEFAULT_MANAGER_ID
 from ..ops import ErrorCode, OpError
-from ..session_routing import MAIN_KEY, SessionKey, SessionKind
+from ..operator_sessions import (MAX_ACTIVE_OPERATOR_SESSIONS, InvalidName, OperatorSessionError,
+                                 normalize_name)
+from ..session_routing import MAIN_KEY, OPERATOR_THREAD, SessionKey, SessionKind, new_operator_thread_id, operator_key
 from ...db import manager_sessions as db_manager_sessions
+from ...db import operator_sessions as db_operator_sessions
 from ...db.connection import get_pool
 from .chat_controls import _manager
 
@@ -25,15 +29,26 @@ _IDENTIFIER = re.compile(r"^(?:ou|on|oc|cli)_[0-9A-Za-z]+$")
 _NULL_NUM = {"type": ["number", "null"]}
 _SCOPE = _object({"id": _STR, "version": {"type": "integer", "minimum": 1},
                   "audience": {"type": "string", "enum": ["operator", "shared"]}})
-_SESSION = _object({
-    "key": _STR, "kind": {"type": "string", "enum": ["main", "group", "dm"]}, "name": _STR,
+_SESSION_FIELDS = {
+    "key": _STR, "kind": {"type": "string", "enum": ["main", "group", "dm", "operator"]}, "name": _STR,
     "resident": _BOOL, "last_active_at": {"type": ["string", "null"]}, "context_tokens": {"type": ["integer", "null"]},
     "cost_usd": _NULL_NUM, "scope": {"anyOf": [_SCOPE, {"type": "null"}]}, "retired": _BOOL,
-})
+}
+# An operator session's row adds its registry fields; the other kinds do not carry them.
+_SESSION = _object({
+    **_SESSION_FIELDS, "session_id": _STR, "state": {"type": "string", "enum": ["active", "archived"]},
+    "profile_id": _NULL_STR, "created_at": _STR, "name_updated_at": _NULL_STR, "archived_at": _NULL_STR,
+}, list(_SESSION_FIELDS))
+_RENAMED = {**_SESSION, "properties": {**_SESSION["properties"], "previous_name": _STR},
+            "required": [*_SESSION["required"], "previous_name"]}
+_NAME = {"type": "string"}  # no length bound in the schema: an empty or long name is a typed name_empty / name_too_long
+_SESSION_ID = {"type": "string"}  # an id that is no operator thread is a typed 404
 VIEW = _object({"routing_enabled": _BOOL, "group_turns_isolated": _BOOL, "group_isolation_reason": _NULL_STR,
                "sessions": _array(_SESSION)})
 RESULTS = {}
 _RESET = "重置这个会话？管家会忘掉这里之前的对话，下一条消息开一个新会话。"
+_OPERATOR_OP = dict(risk="write", confirms=False, operator_only=True,
+                    level=ActionLevel.INSIDE)  # changes only Looper's own session registry; sends nothing
 OPERATIONS = (
     Operation("manager_sessions.list", "POST", "/api/v1/manager_sessions/list",
               "List a Manager's sessions.",
@@ -49,6 +64,26 @@ OPERATIONS = (
               _object({"key": {"type": "string", "minLength": 1}}, closed=True), _SESSION,
               risk="write", confirms=True, operator_only=True,
               level=ActionLevel.INSIDE),  # clears one Looper session and stops its process; sends nothing
+    Operation("manager_sessions.create", "POST", "/api/v1/manager_sessions/create",
+              "Create a named operator session of the default Manager.",
+              "Create a named operator session of the default Manager. The name is 1-40 characters, unique among "
+              "active sessions; at most 20 sessions are active. An optional profile_id selects its Agent Profile.",
+              _object({"name": _NAME, "profile_id": _NULL_STR}, ["name"], closed=True), _SESSION, **_OPERATOR_OP),
+    Operation("manager_sessions.rename", "POST", "/api/v1/manager_sessions/rename",
+              "Rename an operator session of the default Manager.",
+              "Rename an operator session of the default Manager, active or archived. The result carries the "
+              "previous name.",
+              _object({"session_id": _SESSION_ID, "name": _NAME}, closed=True), _RENAMED, **_OPERATOR_OP),
+    Operation("manager_sessions.archive", "POST", "/api/v1/manager_sessions/archive",
+              "Archive an operator session; its process stops and its history is kept.",
+              "Archive an operator session; its process stops and its history is kept. Messages sent to its thread "
+              "are refused until it is restored.",
+              _object({"session_id": _SESSION_ID}, closed=True), _SESSION, **_OPERATOR_OP),
+    Operation("manager_sessions.restore", "POST", "/api/v1/manager_sessions/restore",
+              "Restore an archived operator session.",
+              "Restore an archived operator session. Refused when another active session has its name or 20 "
+              "sessions are already active.",
+              _object({"session_id": _SESSION_ID}, closed=True), _SESSION, **_OPERATOR_OP),
 )
 
 
@@ -66,7 +101,8 @@ def display_name(kind: str, chat: str | None, *candidates: str | None) -> str:
 
 
 def parse_key(text: str) -> SessionKey:
-    """``main``, or ``kind:channel_id:chat`` (the chat may contain colons). Anything else is refused."""
+    """``main``, or ``kind:channel_id:chat`` (the chat may contain colons). Anything else is refused. An operator
+    session's key (``operator:web:op-…``) is not parsed here: ``run`` builds it from a registry row."""
     if "~" in text:
         raise ValueError("session key must be main or kind:channel:chat")
     if text == SessionKind.MAIN.value:
@@ -122,13 +158,36 @@ async def _main_row(agent: Any) -> dict[str, Any]:
                  last_active_at=updated, totals=totals)
 
 
+def _stamp(value: Any) -> str | None:
+    return None if value is None else value.isoformat()
+
+
+def _operator_view(agent: Any, row: dict[str, Any], runtime: dict[str, Any] | None) -> dict[str, Any]:
+    """A registry row with the runtime facts of its ``manager_sessions`` row, when the session has run."""
+    key = operator_key(row["thread_id"]).text
+    shown = _view(agent, key=key, kind=SessionKind.OPERATOR.value, name=row["name"],
+                  last_active_at=None if runtime is None else runtime["last_active_at"],
+                  totals=None if runtime is None else runtime["session_totals"])
+    return {**shown, "session_id": row["thread_id"], "state": row["state"], "profile_id": row["selected_profile_id"],
+            "created_at": _stamp(row["created_at"]), "name_updated_at": _stamp(row["name_updated_at"]),
+            "archived_at": _stamp(row["archived_at"])}
+
+
+async def _operator_row(agent: Any, row: dict[str, Any]) -> dict[str, Any]:
+    runtime = await db_manager_sessions.get(agent.agent_id, operator_key(row["thread_id"]).text)
+    return _operator_view(agent, row, runtime)
+
+
 async def _rows(agent: Any) -> list[dict[str, Any]]:
     stored = await db_manager_sessions.list(agent.agent_id)
     names = await _seen_names(stored)
     rows = [await _main_row(agent)]
+    registered = await db_operator_sessions.list_rows(agent.agent_id) if agent.agent_id == DEFAULT_MANAGER_ID else []
+    runtime = {row["session_key"]: row for row in stored if row["kind"] == SessionKind.OPERATOR.value}
+    rows.extend(_operator_view(agent, row, runtime.get(operator_key(row["thread_id"]).text)) for row in registered)
     for row in stored:
-        if row["kind"] == SessionKind.CLIENT.value:
-            continue  # an API client's session is its own thread's, not one the operator lists or resets here
+        if row["kind"] in (SessionKind.CLIENT.value, SessionKind.OPERATOR.value):
+            continue  # a client's session is its own thread's; an operator session is listed from its registry row
         rows.append(_view(agent, key=row["session_key"], kind=row["kind"],
                           name=display_name(row["kind"], row["chat"], names.get((row["channel_id"], row["chat"]))),
                           last_active_at=row["last_active_at"], totals=row["session_totals"],
@@ -159,11 +218,21 @@ async def run(server, operation, arguments, principal, headers):
         return {"routing_enabled": session_routing.routes(agent.agent_id), "group_turns_isolated": reason is not None,
                 "group_isolation_reason": None if reason is None else reason.value, "sessions": await _rows(agent)}
     agent = _default(server)
+    if operation.operation_id != "manager_sessions.reset":
+        return await _operate(agent, operation.operation_id, arguments)
+    text = arguments["key"]
     try:
-        key = parse_key(arguments["key"])
+        key = _operator_key(text) if text.startswith("operator:") else parse_key(text)
     except ValueError as exc:
         raise OpError(ErrorCode.INVALID, str(exc)) from None
-    if key.kind is not SessionKind.MAIN and await db_manager_sessions.get(agent.agent_id, key.text) is None:
+    if key.kind is SessionKind.OPERATOR:
+        row = await db_operator_sessions.get(agent.agent_id, key.chat)
+        if row is None:
+            raise OpError(ErrorCode.NOT_FOUND, "no such Manager session")
+        if row["state"] != "active":
+            raise OpError(ErrorCode.CONFLICT, "session_archived: restore the session before resetting it",
+                          details={"state": "archived", "reason": OperatorSessionError.SESSION_ARCHIVED.value})
+    elif key.kind is not SessionKind.MAIN and await db_manager_sessions.get(agent.agent_id, key.text) is None:
         raise OpError(ErrorCode.NOT_FOUND, "no such Manager session")
     await agent.reset_named_session(key)
     rows = await _rows(agent)
@@ -171,3 +240,79 @@ async def run(server, operation, arguments, principal, headers):
     if found is None:
         raise OpError(ErrorCode.NOT_FOUND, "no such Manager session")
     return found
+
+
+def _operator_key(text: str) -> SessionKey:
+    """``operator:web:op-<32 hex>`` as the key of a registry row (the caller reads the row); else ValueError."""
+    kind, _, rest = text.partition(":")
+    channel, _, chat = rest.partition(":")
+    if kind != SessionKind.OPERATOR.value or channel != "web" or OPERATOR_THREAD.fullmatch(chat) is None:
+        raise ValueError("session key must be main or kind:channel:chat")
+    return operator_key(chat)
+
+
+def _refused(reason: OperatorSessionError, message: str, code: ErrorCode, *, field: str | None = None,
+             state: str | None = None) -> OpError:
+    details: dict[str, Any] = {"reason": reason.value}
+    if state is not None:
+        details["state"] = state
+    return OpError(code, message, details=details, field=field)  # type: ignore[arg-type]
+
+
+def _invalid_name(exc: InvalidName) -> OpError:
+    return _refused(exc.reason, f"the session name is not allowed ({exc.reason.value})", ErrorCode.INVALID, field="name")
+
+
+def _not_found() -> OpError:
+    return _refused(OperatorSessionError.SESSION_NOT_FOUND, "no such operator session", ErrorCode.NOT_FOUND)
+
+
+def _name_taken() -> OpError:
+    return _refused(OperatorSessionError.NAME_TAKEN, "an active session already has this name", ErrorCode.CONFLICT,
+                    field="name")
+
+
+def _limit() -> OpError:
+    return _refused(OperatorSessionError.ACTIVE_LIMIT_REACHED,
+                    f"{MAX_ACTIVE_OPERATOR_SESSIONS} sessions are already active", ErrorCode.CONFLICT)
+
+
+async def _operate(agent: Any, operation_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """create / rename / archive / restore. Every refusal is typed; nothing is written on one."""
+    manager_id = agent.agent_id
+    limit = MAX_ACTIVE_OPERATOR_SESSIONS
+    thread_id = arguments.get("session_id")
+    if thread_id is not None and OPERATOR_THREAD.fullmatch(thread_id) is None:
+        raise _not_found()
+    try:
+        if operation_id == "manager_sessions.create":
+            name, name_key = normalize_name(arguments["name"])
+            row = await db_operator_sessions.create(
+                manager_id, new_operator_thread_id(), name, name_key, arguments.get("profile_id"), limit=limit)
+            return await _operator_row(agent, row)
+        if operation_id == "manager_sessions.rename":
+            name, name_key = normalize_name(arguments["name"])
+            row, previous = await db_operator_sessions.rename(manager_id, thread_id, name, name_key)
+            return {**await _operator_row(agent, row), "previous_name": previous}
+        if operation_id == "manager_sessions.archive":
+            row = await db_operator_sessions.archive(manager_id, thread_id)
+            # Stored first: the router refuses new messages to this thread from here on, then the process stops.
+            await agent.archive_operator_session(operator_key(thread_id))
+            return await _operator_row(agent, row)
+        row = await db_operator_sessions.restore(manager_id, thread_id, limit=limit)
+        return await _operator_row(agent, row)
+    except InvalidName as exc:
+        raise _invalid_name(exc) from None
+    except db_operator_sessions.SessionNotFound:
+        raise _not_found() from None
+    except db_operator_sessions.NameTaken:
+        raise _name_taken() from None
+    except db_operator_sessions.ActiveLimitReached:
+        raise _limit() from None
+    except db_operator_sessions.ProfileNotFound:
+        raise _refused(OperatorSessionError.PROFILE_NOT_FOUND, "no such Agent Profile", ErrorCode.INVALID,
+                       field="profile_id") from None
+    except db_operator_sessions.WrongState as exc:
+        archived = operation_id == "manager_sessions.archive"
+        reason = OperatorSessionError.ALREADY_ARCHIVED if archived else OperatorSessionError.ALREADY_ACTIVE
+        raise _refused(reason, f"the session is already {exc.state}", ErrorCode.CONFLICT, state=exc.state) from None

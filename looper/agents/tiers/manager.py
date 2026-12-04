@@ -3525,6 +3525,20 @@ class ManagerAgent:
         finally:
             self._current.reset(token)
 
+    async def archive_operator_session(self, key: session_routing.SessionKey) -> None:
+        """Stop the process of an archived operator session once its turn lock is free. The session id and the
+        history are kept. A session that was never loaded has nothing to stop."""
+        session = self._sessions.get(key.text)
+        if session is None:
+            return
+        token = self._current.set(session)
+        try:
+            async with self._turn_lock, self._lifecycle_gate:
+                await self._claude.stop()
+            await self._router.changed()
+        finally:
+            self._current.reset(token)
+
     async def _record_new_session(self, envelope: MessageEnvelope, origin: dict[str, Any],
                                   previous: str | None, chosen: str | None = None) -> None:
         """The reset as one of the Manager's runs, under the session it ended (``metadata.session_reset``: who
@@ -3584,12 +3598,22 @@ class ManagerAgent:
             return
         await self._send_reply(envelope, result.text)
 
-    async def session_view(self) -> dict[str, Any]:
-        """The Manager's session and its Agent Profile for the API; the session id is never in it."""
-        main = self._sessions[MAIN_SESSION]  # main's: the session profile is main's
-        if not main.session_loaded:
-            await self._load_session_state(main)
-        saved = await db_agent_sessions.get_session(self.agent_id) or {}
+    async def _operator_saved(self, row: dict[str, Any]) -> dict[str, Any]:
+        """What ``agent_sessions`` holds for main, for an operator session: its runtime row (when it has run) and
+        the profile chosen in the registry."""
+        stored = await db_manager_sessions.get(self.agent_id, session_routing.operator_key(row["thread_id"]).text) or {}
+        return {**stored, "selected_profile_id": row["selected_profile_id"]}
+
+    async def session_view(self, operator_row: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The Manager's session and its Agent Profile for the API; the session id is never in it. With
+        ``operator_row`` (a registry row), that operator session's."""
+        if operator_row is None:
+            main = self._sessions[MAIN_SESSION]  # main's: the session profile is main's
+            if not main.session_loaded:
+                await self._load_session_state(main)
+            saved = await db_agent_sessions.get_session(self.agent_id) or {}
+        else:
+            saved = await self._operator_saved(operator_row)
         effective = await self._load_agent_settings(wait=False)
         listed = await profile_choices(saved or None, effective)
         selected_id = saved.get("selected_profile_id")
@@ -3648,6 +3672,32 @@ class ManagerAgent:
         await self._record_profile_choice(previous, profile_id, change, origin, via, text, input_text)
         logger.info("%s: Agent Profile of its session %s -> %s (%s) via %s from %s", self._log,
                     previous or "settings", profile_id or "settings", change.value, via, origin.get("channel"))
+        return SessionProfileResult(change, profile_id, name, previous, text)
+
+    async def select_operator_profile(self, row: dict[str, Any], profile_id: str | None) -> SessionProfileResult:
+        """Choose the Agent Profile of one operator session (None: follow the settings), stored in its registry
+        row. Same checks and effect text as ``select_session_profile``; an archived session is refused by the
+        registry (``WrongState``) before anything is written."""
+        from ...db import operator_sessions as db_operator_sessions
+
+        saved = await self._operator_saved(row)
+        previous = saved.get("selected_profile_id")
+        if profile_id is None:
+            settings = await load_agent_settings(AgentType.MANAGER, manager_session=False,
+                                                 manager_id=self.agent_id, wait=False)
+            if settings.profile_error or settings.error:
+                raise RegistryError(settings.profile_error or settings.error or "cannot read the settings")
+            candidate = settings.profile
+        else:
+            candidate = await self._selectable_profile(profile_id)
+        name = display_name({"name": candidate.name, "effort": candidate.effort})
+        if profile_id == previous:
+            return SessionProfileResult(Effect.CURRENT, profile_id, name, previous,
+                                        PROFILE_CURRENT_REPLY.format(name=name))
+        await db_operator_sessions.select_profile(self.agent_id, row["thread_id"], profile_id)
+        change = profile_effect(saved or None, "", candidate)
+        text = PROFILE_EFFECT_REPLIES[change].format(name=name)
+        text = (f"已切换到「{name}」。" if profile_id else f"已改为跟随设置，现在是「{name}」。") + text
         return SessionProfileResult(change, profile_id, name, previous, text)
 
     async def _selectable_profile(self, profile_id: str) -> Any:

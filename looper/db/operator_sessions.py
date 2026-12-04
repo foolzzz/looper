@@ -50,7 +50,7 @@ class WrongState(ValueError):
 
 async def _lock(conn: asyncpg.Connection, manager_id: str) -> None:
     """One writer per Manager: the count check and the write that follows it cannot interleave."""
-    await conn.execute("SELECT pg_advisory_xact_lock(hashtext('operator_sessions:' || $1))", manager_id)
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtext('operator_sessions:' || $1::text))", manager_id)
 
 
 async def _check_free(conn: asyncpg.Connection, manager_id: str, name_key: str, *, except_thread: str | None = None) -> None:
