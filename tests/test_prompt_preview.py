@@ -150,7 +150,11 @@ def test_manager_preview_matches_live_directory_guidance(monkeypatch, tmp_path, 
     from looper.agents.tiers.manager import DEFAULT_SYSTEM_PROMPT, ManagerAgent, ManagerConfig
 
     module, profile, _ = _dependencies(monkeypatch, role="manager")
+    from looper.agents import message_parts
+
     monkeypatch.setattr(leads_model, "leads_enabled", AsyncMock(return_value=leads))
+    monkeypatch.setattr(message_parts, "leads_state", AsyncMock(return_value=message_parts.PartState(
+        message_parts.Part.LEADS, message_parts.Reason.PRESENT if leads else message_parts.Reason.SWITCH_OFF)))
     monkeypatch.setattr(state_view, "enabled", AsyncMock(return_value=stable))
     monkeypatch.setattr(projects, "projects_root", lambda: root)
     role = "Custom role\n" + DEFAULT_SYSTEM_PROMPT if custom else DEFAULT_SYSTEM_PROMPT

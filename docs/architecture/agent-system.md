@@ -8582,7 +8582,7 @@ leaves nothing behind. It prints counts only.
 
 Operator-only POST operations under `/api/v1/leads/` are `search`, `mark`,
 `delete`, `settings_get`, `settings_put`, `chats` and `set_chat`; API clients
-cannot call them. While `leads.enabled` is absent or false, only settings,
+cannot call them. While `leads.enabled` is stored as a value other than `true` (a missing row is on), only settings,
 lead deletion and chat exclusion with deletion are allowed; other operations
 conflict. Marking a promoted lead conflicts. `leads.mark` opts out of operator
 audit so lead content and inaccuracy notes do not remain in `manager_actions`.
@@ -8763,6 +8763,11 @@ here pushes: the intent push service polls `intents`.
   what a day of the last 24 hours' in-scope events would cost, by the unit costs
   measured on the real path (`extraction.COST_PER_RUN_USD`, about $0.005–0.008
   a run, and `COST_PER_EVENT_USD`, about $0.0002 an event, with the date).
+  On-request recognition preview multiplies those 2026-11-20 unit costs by five
+  (`intent_recognition.RECOGNITION_ESTIMATE_FACTOR`), because a measured recognition
+  of about 100 messages cost about five times that estimate. The actual cost of
+  one recognition can still be several times the corrected estimate. Subscription
+  confirmation and backfill keep the unscaled unit costs.
 - **Backfill** (`looper msgflow leads-backfill --days N`): by default it counts
   the in-scope events (imports included) of the last N days up to where the
   leads subscription started, by chat kind and day, its windows and the
@@ -8782,7 +8787,25 @@ here pushes: the intent push service polls `intents`.
 
 ### Intents
 
-Intent handling is off until `intents.enabled` is true. Extraction subscriptions
+Intent handling is on unless `intents.enabled` is stored as a value other than `true` (a missing row is on).
+Each model-visible or paid part also needs its precondition, a typed state read again on every use
+(`agents/message_parts.py`: `Part`, `Reason`, `PartState`): the recognition contract and tool (`RECOGNITION`)
+need a confirmed intents subscription on a message source that ingests, because preview refuses every request
+without one and a tool that can only refuse teaches the model to reach for it where it cannot run; extraction
+(`EXTRACTION`) needs a confirmed subscription, otherwise a run is `skipped_gate`;
+the leads contract and search tool (`LEADS`) need a message source and at least one stored lead, because a search
+that can only answer "nothing" teaches the model to look where nothing is. A part whose precondition is missing is
+absent: the default Manager's turn input has neither its contract nor its tool, byte-identical to switches stored
+off. `leads.settings_get` and `intents.settings_get` return `parts`, one `{part, present, reason}` per part
+(`reason` is `present`, `switch_off`, `no_message_source`, `no_confirmed_subscription`, `no_leads` or `unreadable`),
+so the settings show why a part is absent. A leads or intents run that extracts only because the kind's switch has
+no stored row (an install that confirmed a subscription before the switches defaulted to on) first stores a notice
+for the operator, once per kind (`message_parts.default_on_notice`): it names the subscription's daily budget, the
+on-request recognition cap and the commands that turn each off, and Needs you lists it under deliveries until it is
+acknowledged, whether or not a dashboard chat is set (that chat, when set, also gets it once). The run calls the
+processor only after the notice is stored; if it cannot be stored, the run ends `failed`, keeps its cursor and the
+next run tries again. Once is enough because the notice stays listed; a stored switch value never triggers it.
+Extraction subscriptions
 write typed suggestions; `IntentPushService` checks for deliveries every ten
 seconds and expiries every five minutes. It sends only to the configured bot's
 operator direct chat, only when that target is offered by the channel and the
@@ -8938,7 +8961,21 @@ The operator-only v1 operations (all POST) are:
   anonymous human-message windows and all sourced lead labels to an ignored or
   external file of mode 600, for local review and count-only intent evaluation.
 - `intent_recognitions.preview`, `start`, `list`, `settings_put`, under
-  `/api/v1/intent_recognitions/`, expose separately opt-in one-off recognition.
+  `/api/v1/intent_recognitions/`, expose one-off recognition, on unless
+  `intents.on_request.enabled` is stored as a value other than `true` (a missing
+  row is on). It spends only when the operator names a chat and a time window,
+  and that request carries the cost cap. Together, runs started in any 24 hours
+  may cost at most `intents.on_request.daily_cap_usd` (default $5, 0 to 100, set
+  by `settings_put` `daily_cap_usd`; a cap below $1 refuses every run): admission,
+  under one lock across sources, sums the runs of every source, finished ones at
+  their cost and a running one at its $1 ceiling, and refuses a run that could
+  take the total past the cap with a typed conflict. Deleting a chat or source
+  deletes its recognition records, and their cost leaves the 24-hour total.
+  Background extraction is bounded separately by each subscription's own daily
+  budget (preset: leads $10, intents $3, triage $3). Leads, intents and
+  recognition on by default add at most $10 + $3 + $5 = $18 per day with one
+  leads and one intents subscription; each further subscription adds its own
+  daily budget. Triage keeps its own switch (off when absent).
   A confirmed intents subscription supplies the project and processor Profile.
   Preview reports the collected human-message count and estimated cost; the
   dashboard and Manager ask for confirmation before starting a background run.

@@ -16,7 +16,7 @@ import pytest
 from looper.agents import chat_settings
 from looper.agents.message import MessageEnvelope, MessageType, channel_address, manager_address
 from looper.agents.ops.service import MANAGER_TOOLS
-from tests.db_support import DSN, run_db, run_with_channel_configs
+from tests.db_support import DSN, run_db, run_with_channel_configs, stored_lead
 from tests.test_manager_tools_db import _converse
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -86,6 +86,7 @@ def test_with_leads_on_the_users_own_turn_names_the_leads_search_and_a_group_tur
 
     async def test(pool: Any) -> None:
         await pool.execute("INSERT INTO system_settings (key, value) VALUES ('leads.enabled', 'true')")
+        await stored_lead(pool)  # the leads search needs a source and a lead
         await pool.execute("UPDATE channel_configs SET config = $1 WHERE channel_id = 'channel-lark'",
                            json.dumps({"allowed_open_ids": [OP], "operator_sender_id": OP}))
         bus = MessageBus(runtime_root=tmp_path)
