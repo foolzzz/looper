@@ -430,6 +430,89 @@ def test_the_daily_cap_counts_only_the_last_24_hours_and_reserves_a_running_run(
     run_db(check, monkeypatch, setup=seed_role_configs)
 
 
+OTHER = "stream_two"
+
+
+async def other_source(pool):
+    """A second source with the same group name and its own confirmed intents subscription."""
+    await source(pool, OTHER)
+    await chat(pool, "g", name="Synthetic group", source_id=OTHER)
+    await pool.execute("INSERT INTO schedules(id,project_id,name,cron,timezone,requirement,kind,run_budget_usd,"
+                       "run_timeout_mode,run_timeout_seconds) VALUES('s2','p','Synthetic intents two','*/10 * * * *',"
+                       "'UTC',$1,'subscription',0.3,'seconds',20)", extraction.INTENTS_INSTRUCTIONS)
+    await db_subs.create(pool, "s2", subscriptions.preset("intents", source_id=OTHER, zone_name="UTC")["subscription"])
+    row = await db_schedules.get_schedule("s2")
+    await db_subs.update(pool, "s2", {"target_confirmed_at": NOW,
+                                     "target_confirmed_version": await subscriptions.config_version(row)})
+
+
+def held_runs(monkeypatch):
+    """Admitted runs stay running (reserved at their $1 ceiling) and call no processor."""
+    async def idle(self, rid):
+        return None
+
+    monkeypatch.setattr(intent_recognition.IntentRecognitions, "_run", idle)
+
+
+def test_two_sources_starting_at_once_get_one_admission_when_the_cap_has_room_for_one(monkeypatch, tmp_path):
+    held_runs(monkeypatch)
+    real, checked, both = intent_recognition._within_daily_cap, [], asyncio.Event()
+
+    async def racing(conn, now):
+        await real(conn, now)
+        checked.append(now)
+        if len(checked) == 2:
+            both.set()
+        try:  # keep the checked admission open: without the lock, the other start passes its check meanwhile
+            await asyncio.wait_for(both.wait(), 1.0)
+        except asyncio.TimeoutError:
+            pass
+
+    monkeypatch.setattr(intent_recognition, "_within_daily_cap", racing)
+
+    async def check(pool):
+        await configured(pool)
+        await other_source(pool)
+        await pool.execute("INSERT INTO system_settings(key,value) VALUES('intents.on_request.daily_cap_usd','1.5')")
+        service = cap_service(tmp_path)
+        try:
+            results = await asyncio.gather(*(service.begin(source_id=sid, chat_id="g", requested_via="dashboard",
+                                                           reply=None) for sid in (SOURCE, OTHER)),
+                                           return_exceptions=True)
+            admitted = [result for result in results if isinstance(result, dict)]
+            refused = [result for result in results if isinstance(result, db_intents.IntentRefused)]
+            assert (len(admitted), len(refused)) == (1, 1), results
+            assert "daily cap" in str(refused[0]) and refused[0].code == "conflict"
+            assert await pool.fetchval("SELECT count(*) FROM intent_recognitions") == 1
+            assert len(checked) == 1  # the second start checked only after the first was stored
+        finally:
+            await service.stop()
+    run_db(check, monkeypatch, setup=seed_role_configs)
+
+
+def test_the_daily_cap_sums_the_runs_of_every_source(monkeypatch, tmp_path):
+    held_runs(monkeypatch)
+
+    async def check(pool):
+        await configured(pool)
+        await other_source(pool)
+        await booked(pool, 0.8, at=NOW - timedelta(hours=2))  # spent on the first source
+        await pool.execute("INSERT INTO system_settings(key,value) VALUES('intents.on_request.daily_cap_usd','1.5')")
+        service = cap_service(tmp_path)
+        try:
+            with pytest.raises(db_intents.IntentRefused, match="daily cap"):  # 0.8 elsewhere + the $1 ceiling > 1.5
+                await service.begin(source_id=OTHER, chat_id="g", requested_via="dashboard", reply=None)
+            assert await pool.fetchval("SELECT count(*) FROM intent_recognitions WHERE source_id=$1", OTHER) == 0
+            await pool.execute("UPDATE system_settings SET value='2' WHERE key='intents.on_request.daily_cap_usd'")
+            await service.begin(source_id=OTHER, chat_id="g", requested_via="dashboard", reply=None)  # 1.8 fits 2
+            assert await intent_recognition.spent_in_window(pool, NOW) == pytest.approx(1.8)
+            with pytest.raises(db_intents.IntentRefused, match="daily cap"):  # the running one counts on both sources
+                await service.begin(source_id=SOURCE, chat_id="g", requested_via="dashboard", reply=None)
+        finally:
+            await service.stop()
+    run_db(check, monkeypatch, setup=seed_role_configs)
+
+
 def test_the_daily_cap_setting_is_validated_stored_and_read_back(monkeypatch):
     async def check(pool):
         await configured(pool)
