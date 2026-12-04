@@ -25,7 +25,12 @@ _pool: asyncpg.Pool | None = None
 _fenced = False
 # Degraded control plane (lock unconfirmed): every transaction a pooled connection starts is read-only.
 _read_only = False
-_conn_read_only: dict[int, bool] = {}  # server pid -> the mode its session was last set to
+# Every live pooled connection by server pid, registered at its first checkout (``set_read_only`` ends them all).
+_pooled: dict[int, asyncpg.Connection] = {}
+# Pids whose session this module SET read-only and has not set back: asyncpg's release-time ``RESET ALL`` clears the
+# setting, so it is applied again on every checkout while degraded; this set only makes sure a connection that kept
+# it is set back when the degrade is over.
+_conn_read_only: set[int] = set()
 _FENCED_MESSAGE = "the database pool is fenced: this control plane lost its lock"
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
@@ -38,11 +43,16 @@ async def _check_connection_fence(conn: asyncpg.Connection) -> None:
     if _fenced:
         raise RuntimeError(_FENCED_MESSAGE)
     pid = conn.get_server_pid()
-    if _conn_read_only.get(pid, False) != _read_only:
-        await conn.execute(f"SET default_transaction_read_only = {'on' if _read_only else 'off'}")
-        if pid not in _conn_read_only:
-            conn.add_termination_listener(lambda c: _conn_read_only.pop(pid, None))
-        _conn_read_only[pid] = _read_only
+    if pid not in _pooled:  # registered before the mode is read, so a degrade that follows ends this connection
+        _pooled[pid] = conn
+        conn.add_termination_listener(lambda c: (_pooled.pop(pid, None), _conn_read_only.discard(pid)))
+    if _read_only:
+        # Every checkout, not once per connection: the release-time RESET ALL turns the setting off again.
+        await conn.execute("SET default_transaction_read_only = on")
+        _conn_read_only.add(pid)
+    elif pid in _conn_read_only:
+        await conn.execute("SET default_transaction_read_only = off")
+        _conn_read_only.discard(pid)
 
 
 async def _init_connection(conn: asyncpg.Connection) -> None:
@@ -74,10 +84,20 @@ async def close_pool() -> None:
 
 
 def set_read_only(read_only: bool) -> None:
-    """Refuse writes on pooled connections from their next checkout (a connection already checked out keeps its
-    mode until it is released), while the control plane cannot confirm it still holds the lock."""
+    """Refuse writes from pooled connections while the control plane cannot confirm it still holds the lock.
+
+    Entering it also ends every live pooled connection (checked out or idle) at once: a transaction already open
+    on one is rolled back and its next statement fails with a connection error, and the pool opens new connections
+    on demand, whose checkout sets the session read-only. A connection that kept its writable session would be the
+    write by a second control plane that this state exists to prevent. A statement the server already received
+    when its connection is ended may still complete there; nothing further can be sent on it. Leaving it only
+    allows writes again; connections are not touched.
+    """
     global _read_only
     _read_only = read_only
+    if read_only:
+        for conn in list(_pooled.values()):
+            conn.terminate()
 
 
 def fence() -> None:

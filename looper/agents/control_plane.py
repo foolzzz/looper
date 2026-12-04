@@ -105,6 +105,10 @@ class ControlPlaneLease:
         self.loss_kind: LossKind | None = None
         self.uncertain_windows = 0
         self.uncertain_seconds = 0.0
+        # Called with (seconds uncertain, seconds run output was paused) when a degraded episode ends in
+        # confirmation: the database was read-only during it, so whatever tells the operator runs now.
+        self.on_recovered: Callable[[float, float], None] | None = None
+        self._paused_at_entry = 0.0
         self._conn = conn
         self._on_lost = on_lost
         self.state = LeaseState.HELD
@@ -144,6 +148,7 @@ class ControlPlaneLease:
         self.uncertain_windows += 1
         proc_tree.set_lease_uncertain(True)
         # Stop consuming run output first: every persist after the next line is refused and would drop its event.
+        self._paused_at_entry = output_gate.paused_seconds()
         output_gate.pause()
         connection.set_read_only(True)
 
@@ -152,7 +157,13 @@ class ControlPlaneLease:
         proc_tree.set_lease_uncertain(False)
         connection.set_read_only(False)
         output_gate.resume()  # after writes work again, so the backlog is persisted
-        self.uncertain_seconds += time.monotonic() - entered
+        seconds = time.monotonic() - entered
+        self.uncertain_seconds += seconds
+        if self.on_recovered is not None:
+            try:
+                self.on_recovered(seconds, output_gate.paused_seconds() - self._paused_at_entry)
+            except Exception:
+                logger.exception("lease recovery notice failed")
 
     def _extended_deadline(self, entered: float, now: float) -> float:
         """The base window plus the stall time measured since the uncertainty began, never past the cap."""

@@ -283,3 +283,64 @@ def test_the_candidate_expiry_starts_after_the_delayed_resume_not_before(monkeyp
         await background[0]
         assert order == ["wait", "resume", "expiry"]
     asyncio.run(run())
+
+
+def test_a_recovered_episode_reports_its_length_and_the_pause_to_the_operator_hook(monkeypatch):
+    from looper.agents import proc_tree
+
+    monkeypatch.setattr(proc_tree, "_lease_uncertain", False)
+    monkeypatch.setattr(connection, "_read_only", False)
+    clock = [1000.0]
+    monkeypatch.setattr(control.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(output_gate.time, "monotonic", lambda: clock[0])
+    seen = []
+
+    async def run():
+        lease = control.ControlPlaneLease(Mock(get_server_pid=Mock(return_value=1)), Mock())
+        lease.on_recovered = lambda seconds, paused: seen.append((seconds, paused))
+        entered = clock[0]
+        lease._enter_degraded()
+        clock[0] += 75.0
+        lease._leave_degraded(entered)
+    asyncio.run(run())
+    assert seen == [(75.0, 75.0)]
+
+
+def test_an_episode_is_written_to_every_running_task_with_typed_fields(monkeypatch):
+    from looper.db import activity
+
+    async def run():
+        written = []
+        pool = Mock(fetch=AsyncMock(return_value=[{"id": "t1"}, {"id": "t2"}]))
+        monkeypatch.setattr(connection, "get_pool", lambda: pool)
+        monkeypatch.setattr(activity, "insert_activity", AsyncMock(side_effect=lambda **kw: written.append(kw)))
+        await recovery.note_lease_episode(61.2, 60.0)
+        assert [w["task_id"] for w in written] == ["t1", "t2"]
+        assert all(w["metadata"] == {"lease_uncertain_seconds": 61.2, "streams_paused_seconds": 60.0}
+                   and w["category"] is activity.ActivityCategory.MESSAGE for w in written)
+        assert "61 s" in written[0]["summary"] and "60 s" in written[0]["summary"]
+        activity.insert_activity.side_effect = RuntimeError("down")
+        await recovery.note_lease_episode(1.0, 0.0)  # logged, never raised
+    asyncio.run(run())
+
+
+def test_a_proven_loss_tells_each_interrupted_task_on_the_next_start(monkeypatch):
+    from looper.db import activity
+
+    async def run():
+        written = []
+        monkeypatch.setattr(serve, "_interrupted_steps", AsyncMock(return_value={"t1": ["build"], "t2": []}))
+        monkeypatch.setattr(activity, "insert_activity", AsyncMock(side_effect=lambda **kw: written.append(kw)))
+        await serve.note_proven_exit(serve.LeftRunning(["t1"], ["t2"]), 30.0)
+        assert [w["task_id"] for w in written] == ["t1", "t2"]
+        assert "lost its control plane lock" in written[0]["summary"] and "build" in written[0]["summary"]
+        assert written[0]["metadata"] == {"streams_paused_seconds": 30.0}
+    asyncio.run(run())
+
+
+def test_the_exit_record_survives_until_the_start_clears_it(tmp_path):
+    recovery.write(tmp_path, "proven")
+    assert recovery.read(tmp_path, consume=False) is not None
+    assert (tmp_path / recovery.FILE).exists()  # a start that fails now leaves it for the next one
+    recovery.clear(tmp_path)
+    assert recovery.read(tmp_path) is None

@@ -60,8 +60,8 @@ def test_the_note_names_the_delayed_steps():
 
 
 @pytest.mark.parametrize("kind, recorded", [(control_plane.LossKind.UNCONFIRMED, True),
-                                            (control_plane.LossKind.PROVEN, False)])
-def test_only_an_unconfirmed_loss_leaves_an_overload_record(monkeypatch, tmp_path, kind, recorded):
+                                            (control_plane.LossKind.PROVEN, True), (None, False)])
+def test_every_lock_loss_leaves_a_typed_exit_record(monkeypatch, tmp_path, kind, recorded):
     from looper.agents import proc_tree
     from looper.db import connection
 
@@ -77,7 +77,7 @@ def test_only_an_unconfirmed_loss_leaves_an_overload_record(monkeypatch, tmp_pat
     asyncio.run(run())
     assert (tmp_path / recovery.FILE).exists() is recorded
     if recorded:
-        assert json.loads((tmp_path / recovery.FILE).read_text())["kind"] == "unconfirmed"
+        assert json.loads((tmp_path / recovery.FILE).read_text())["kind"] == kind.value
 
 
 def test_interrupted_tasks_resume_after_the_wait_and_each_is_told_what_was_delayed(monkeypatch):

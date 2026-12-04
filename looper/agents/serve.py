@@ -653,6 +653,20 @@ async def carry_on_after_overload(task_router: TaskRouter, left: LeftRunning, *,
             logger.exception("cannot record the overload delay note for task %s", task_id)
 
 
+async def note_proven_exit(left: LeftRunning, streams_paused_seconds: float) -> None:
+    """The previous server exited on proof that it lost its lock: tell each interrupted task."""
+    from ..db import activity as db_activity
+
+    for task_id, keys in (await _interrupted_steps(left)).items():
+        try:
+            await db_activity.insert_activity(
+                task_id=task_id, kind="notice", category=db_activity.ActivityCategory.MESSAGE,
+                summary=overload_recovery.proven_note(keys, streams_paused_seconds),
+                metadata={"streams_paused_seconds": round(streams_paused_seconds, 1)})
+        except Exception:
+            logger.exception("cannot record the lock loss note for task %s", task_id)
+
+
 # How long a shutdown may take before the server exits without finishing it: under the configured 30 s service budget
 # between SIGTERM and SIGKILL. The next start ends what it leaves (the agents' processes, their runs' records).
 SHUTDOWN_DEADLINE_SEC = 15.0
@@ -692,8 +706,7 @@ class Fence:
         from . import proc_tree
 
         proc_tree.fence_spawns()
-        if (self.lease is not None and self.lease.loss_kind is LossKind.UNCONFIRMED
-                and self.runtime_root is not None):
+        if self.lease is not None and self.lease.loss_kind is not None and self.runtime_root is not None:
             overload_recovery.write(self.runtime_root, self.lease.loss_kind.value,
                                     streams_paused_seconds=output_gate.paused_seconds())
         loop = asyncio.get_running_loop()
@@ -905,10 +918,11 @@ async def _run_agent_system_watched(
     if database_check.status != self_check.OK:
         raise StartupCheckFailed(self_check.format_checks([database_check]))
     fence = Fence(exit_now=exit_now, runtime_root=runtime_root)
-    overload_exit = overload_recovery.read(runtime_root)
+    # Kept until the interrupted tasks are scheduled: a start that fails first leaves it for the next one.
+    overload_exit = overload_recovery.read(runtime_root, consume=False)
     if overload_exit is not None:
-        logger.warning("the previous server exited because the host was too overloaded to confirm its lock "
-                       "(load per CPU %.2f then)", overload_exit.load_per_cpu)
+        logger.warning("the previous server exited after losing its control plane lock (%s; load per CPU %.2f then)",
+                       overload_exit.kind, overload_exit.load_per_cpu)
     lease = None
     advisory_checks: asyncio.Task[None] | None = None
     delayed_carry_on: list[asyncio.Task[None]] = []
@@ -929,6 +943,8 @@ async def _run_agent_system_watched(
                     f"another looper serve already runs on this database: {exc.holder.describe()}. "
                     "Stop it first: one database runs one control plane.") from None
             fence.lease = lease
+            lease.on_recovered = lambda seconds, paused: delayed_carry_on.append(
+                asyncio.ensure_future(overload_recovery.note_lease_episode(seconds, paused)))
     try:
         if ops.keeper_mode is KeeperMode.ON:
             n = len(str(runtime_root / keeper.RUNS_DIR / ("reviewer-" + "0" * 12) / keeper.SOCKET).encode())
@@ -1378,11 +1394,15 @@ async def _run_agent_system_watched(
             await supervisor.start_all()
             await fleet.sweep()
             expiry = worker_pool.schedule_candidate_expiry if lease is not None else None
-            delayed = overload_exit is not None
+            delayed = overload_exit is not None and overload_exit.kind == LossKind.UNCONFIRMED.value
             await carry_on_tasks(task_router, left_running,
                                  after_overload=delayed_carry_on if delayed else None,
                                  after_resume=expiry if delayed else None,
                                  streams_paused_seconds=overload_exit.streams_paused_seconds if delayed else 0.0)
+            if overload_exit is not None and not delayed:  # proven loss: resumed at once, the operator still told
+                await note_proven_exit(left_running, overload_exit.streams_paused_seconds)
+            if overload_exit is not None:
+                overload_recovery.clear(runtime_root)
             await failure_service.restore()
             if expiry is not None and not delayed:
                 expiry()

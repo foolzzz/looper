@@ -376,22 +376,27 @@ def test_the_window_is_extended_by_the_measured_stall_up_to_the_cap(monkeypatch)
     assert lease._extended_deadline(100.0, 160.0) == 130.0
 
 
-def test_degraded_mode_makes_pooled_transactions_read_only(monkeypatch):
+def test_degraded_mode_sets_every_checkout_read_only_and_sets_back_after(monkeypatch):
     async def run():
         monkeypatch.setattr(connection, "_fenced", False)
         monkeypatch.setattr(connection, "_read_only", False)
-        monkeypatch.setattr(connection, "_conn_read_only", {})
+        monkeypatch.setattr(connection, "_conn_read_only", set())
+        monkeypatch.setattr(connection, "_pooled", {})
         conn = Mock(get_server_pid=Mock(return_value=7), execute=AsyncMock(), add_termination_listener=Mock())
         await connection._check_connection_fence(conn)
         conn.execute.assert_not_awaited()  # normal mode costs no round trip
         connection.set_read_only(True)
-        await connection._check_connection_fence(conn)
-        conn.execute.assert_awaited_once_with("SET default_transaction_read_only = on")
-        await connection._check_connection_fence(conn)
-        assert conn.execute.await_count == 1
+        conn.terminate.assert_called_once()  # a connection seen before the degrade is ended by it
+        for n in (1, 2, 3):  # the release-time RESET ALL clears the setting, so every checkout sets it
+            await connection._check_connection_fence(conn)
+            assert conn.execute.await_count == n
+            conn.execute.assert_awaited_with("SET default_transaction_read_only = on")
         connection.set_read_only(False)
         await connection._check_connection_fence(conn)
         conn.execute.assert_awaited_with("SET default_transaction_read_only = off")
+        assert conn.execute.await_count == 4
+        await connection._check_connection_fence(conn)
+        assert conn.execute.await_count == 4  # set back once
         conn.add_termination_listener.call_args.args[0](conn)
-        assert connection._conn_read_only == {}
+        assert connection._pooled == {} and connection._conn_read_only == set()
     asyncio.run(run())

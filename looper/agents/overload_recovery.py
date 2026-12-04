@@ -61,8 +61,18 @@ def write(runtime_root: Path, kind: str, *, streams_paused_seconds: float = 0.0,
         logger.exception("could not record the control plane exit reason")
 
 
-def read(runtime_root: Path, *, now: Callable[[], float] = time.time) -> ExitRecord | None:
-    """The previous server's recorded exit, consumed (the file is removed); None when there is none or it is stale."""
+def clear(runtime_root: Path) -> None:
+    """Remove the exit record (after the interrupted tasks were scheduled to resume)."""
+    try:
+        (runtime_root / FILE).unlink()
+    except OSError:
+        pass
+
+
+def read(runtime_root: Path, *, now: Callable[[], float] = time.time, consume: bool = True) -> ExitRecord | None:
+    """The previous server's recorded exit, consumed (the file is removed) unless ``consume`` is false (the caller
+    then ``clear``s it once it acted on it, so a start that fails first leaves it for the next); None when there is
+    none or it is stale."""
     path = runtime_root / FILE
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -73,10 +83,8 @@ def read(runtime_root: Path, *, now: Callable[[], float] = time.time) -> ExitRec
     except (OSError, ValueError, KeyError, TypeError):
         logger.warning("ignoring an unreadable control plane exit record")
         record = None
-    try:
-        path.unlink()
-    except OSError:
-        pass
+    if consume or record is None:
+        clear(runtime_root)
     if record is None or now() - record.at > STALE_SECONDS:
         return None
     return record
@@ -94,14 +102,51 @@ async def wait_for_recovery(*, load: Callable[[], float] = load_per_cpu,
     return clock() - started, True
 
 
+def _paused(seconds: float, when: str = "before the exit") -> str:
+    return (f" Run output was not read (paused, so no event is dropped) for {seconds:.0f} s {when}."
+            if seconds > 0 else "")
+
+
 def delay_note(steps: list[str], waited: float, recovered: bool, streams_paused_seconds: float = 0.0) -> str:
     """The sentence an interrupted task's activity shows."""
     listed = ", ".join(steps) if steps else "none was running"
     state = "has recovered" if recovered else "is still overloaded"
-    paused = (f" Run output was not read (paused, so no event is dropped) for {streams_paused_seconds:.0f} s "
-              "before the exit." if streams_paused_seconds > 0 else "")
+    paused = _paused(streams_paused_seconds)
     if waited <= 0:
         return (f"The service exited because the host was overloaded and {state}; "
                 f"the interrupted steps were resumed at once: {listed}.{paused}")
     return (f"The service exited because the host was overloaded and {state}; "
             f"these steps were delayed by {waited:.0f} s: {listed}.{paused}")
+
+
+def proven_note(steps: list[str], streams_paused_seconds: float = 0.0) -> str:
+    """The sentence an interrupted task's activity shows after an exit on proof of a lost lock."""
+    listed = ", ".join(steps) if steps else "none was running"
+    return (f"The service exited because it lost its control plane lock (the database ended its lock session or the "
+            f"connection failed) and restarted; the interrupted steps were resumed: {listed}."
+            + _paused(streams_paused_seconds))
+
+
+def episode_note(seconds: float, streams_paused_seconds: float) -> str:
+    """The sentence a running task's activity shows after the lock was unconfirmed for a while and was confirmed again."""
+    return (f"The control plane could not confirm its lock for {seconds:.0f} s and then confirmed it again: agent "
+            f"spawns and database writes were paused meanwhile." + _paused(streams_paused_seconds, "during it"))
+
+
+async def note_lease_episode(seconds: float, streams_paused_seconds: float) -> None:
+    """Tell every running task about a degraded episode that recovered (the database was read-only while it lasted,
+    so this is written after it). A failure is logged, never raised."""
+    from ..db import activity as db_activity
+    from ..db import connection
+    from ..db.tasks import ACTIVE_STATUSES
+
+    try:
+        rows = await connection.get_pool().fetch("SELECT id FROM tasks WHERE status = ANY($1)", list(ACTIVE_STATUSES))
+        for row in rows:
+            await db_activity.insert_activity(
+                task_id=row["id"], kind="notice", category=db_activity.ActivityCategory.MESSAGE,
+                summary=episode_note(seconds, streams_paused_seconds),
+                metadata={"lease_uncertain_seconds": round(seconds, 1),
+                          "streams_paused_seconds": round(streams_paused_seconds, 1)})
+    except Exception:
+        logger.exception("could not record the control plane lock episode")
