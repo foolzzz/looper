@@ -23,7 +23,9 @@ import {
   type ProcessorSettings,
   type RoleConfig,
   type Registry,
+  type SettingWarning,
 } from "@/lib/api";
+import { SettingWarnings } from "@/components/setting-warnings";
 import { profileCannotRun, roleLabel } from "@/lib/runtime-catalog";
 import { historyHref, isHistoryRole } from "@/pages/agent-history";
 import { useCollapsibleRows } from "@/lib/use-collapsible-rows";
@@ -389,6 +391,7 @@ export function RolesSection({ sub }: { sub: string }) {
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<{ role: string; text: string } | null>(null);
+  const [managerWarnings, setManagerWarnings] = useState<SettingWarning[]>([]);
   // A link to a row (an Agent Profile's "used by") opens it, also while the page is showing.
   const row = useCollapsibleRows(sub.split("/")[0], !loading);
   const { registry } = useRegistry();
@@ -535,6 +538,7 @@ export function RolesSection({ sub }: { sub: string }) {
                         </div>
                         {runs}
                       </div>
+                      {config.role === "manager" && <SettingWarnings warnings={managerWarnings} />}
                       <LayerSettingsForm
                         idPrefix={`role-${config.role}`}
                         layer="role"
@@ -547,6 +551,7 @@ export function RolesSection({ sub }: { sub: string }) {
                         onSave={async (changes) => {
                           const next = await updateRoleSettings(config.role, changes);
                           setSettings(next);
+                          if (config.role === "manager") setManagerWarnings(next.warnings ?? []);
                           return roleLayer(next, config.role)!.values;
                         }}
                         harnessHint={

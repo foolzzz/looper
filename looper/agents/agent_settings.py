@@ -1549,7 +1549,15 @@ async def update_role(role: str, data: Any, *,
     values = layer_update(data, Layer.ROLE, agent)
     await _check_profile(values, [agent])
     await agent_setting_layers.put_layer(Layer.ROLE.value, agent.value, None, values, expected_env=expected_env)
-    return await settings_view()
+    view = await settings_view()
+    if agent is AgentType.MANAGER and "profile_id" in values:
+        # The default Manager's Agent Profile save: warn, never refuse, when its runtime cannot run the
+        # restricted (platform-tools-only) sessions that routing or the operator profile can now start.
+        from .model_uses import manager_restricted_session_warning
+
+        if warning := await manager_restricted_session_warning():
+            view["warnings"] = [warning]
+    return view
 
 
 async def update_project(project_id: str, data: Any, role: str | None = None, *,
