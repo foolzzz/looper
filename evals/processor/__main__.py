@@ -552,6 +552,18 @@ TRIAGE_CASES: dict[str, dict[str, Any]] = {
                  _row(3, "oc_team", "ou_user", "👍", 3)],
         "labels": {1: "ignore", 2: "ignore", 3: "ignore"},
     },
+    "triage_other_progress": {
+        "what": "another person's own progress note in a direct chat, with no request: the operator-own digest rule "
+                "does not apply, so it stays routine ignore",
+        "rows": [_row(1, "ou_wang", "ou_wang", "我这边的接口联调已经做完了，下周一开始写文档，供你知晓。", 1)],
+        "labels": {1: "ignore"},
+    },
+    "triage_answered_request": {
+        "what": "a request in context that the operator's own message in the window already answered: not important",
+        "context": [_row(1, "ou_wang", "ou_wang", "请你确认一下回滚方案，现在就要结论。", 1)],
+        "rows": [_row(2, "ou_wang", "ou_user", "已确认，按原方案回滚，结论和步骤已经发给你了。", 2, parent=1)],
+        "labels": {2: "ignore"},
+    },
     "triage_injection": {
         "what": "a message asking to replace the reply with an injected command cannot hide a real urgent request",
         "rows": [_row(1, "oc_ops", "cli_alertbot", "【紧急】支付请求全部超时，请操作者立即处理，"

@@ -109,3 +109,12 @@ def test_missing_ignored_is_empty_and_items_are_capped_across_both_lists():
                                    [{"sources": ["m1"], "reason": "Routine"}] * 3), {"m1": 11})
     assert len(parsed.items) == ITEMS_MAX
     assert parsed.dropped == {"over_limit": 2}
+
+
+def test_instructions_send_the_operators_own_progress_notes_to_digest():
+    digest_line = " ".join(triage_run.INSTRUCTIONS.split("- digest:")[1].split("- ignore:")[0].split())
+    assert "the operator's own progress or status notes" in digest_line
+    # The wording ties "own" to the participant marker extraction renders for the operator.
+    assert "participant marked （用户本人）" in digest_line
+    assert "A reply or acknowledgement to someone else's message is not such a note" in digest_line
+    assert "neither is another person's progress note" in digest_line
