@@ -1697,7 +1697,6 @@ def _deployment_signals():
             signal.signal(sig, handler)
 
 
-@_deployment_signals()
 def _refresh_editable_install(host: Host, mgr: _Manager, deferred: _DeferredInstall, report: dict) -> None:
     """Run the sync the outage left out, now that the verified target serves. Nothing but looper's own editable
     install differs, so it never fails the upgrade. What has to hold afterwards is that the service's interpreter
@@ -1744,6 +1743,7 @@ def _refresh_editable_install(host: Host, mgr: _Manager, deferred: _DeferredInst
     print(f"warning: {message} ({outcome})", file=sys.stderr, flush=True)
 
 
+@_deployment_signals()
 def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path: Path | None,
                   plan, running, target, installer, timeout: float, drain_timeout: float,
                   no_force: bool, turns_timeout: float = 180, preflight_wait: float = 0,
