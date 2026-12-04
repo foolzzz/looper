@@ -668,7 +668,7 @@ class ManagerOps:
             _check_answering(turn)  # stopped while escalate read: nothing runs and the user is asked nothing
             if impact is not None:
                 risk = Risk.HIGH
-                if _not_operator(turn):
+                if _not_operator(turn) or turn.client_id is not None:  # only the operator can confirm: nothing waits
                     raise _OperatorOnly(turn)
                 pending = self._ask(tool, arguments, impact, turn, confirmation=call.confirmation,
                                     session_key=resolved_session)

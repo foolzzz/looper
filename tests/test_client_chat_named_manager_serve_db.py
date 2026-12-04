@@ -195,7 +195,7 @@ def test_a_client_naming_a_manager_gets_its_own_session_with_only_the_client_too
             ("looper_confirm", {"confirmation_id": "$CONFIRMATION"}))})
         assert events[0][1]["manager_id"] == wide
         conversation = events[0][1]["conversation_id"]
-        # A second try in the same conversation: the confirmation Looper notes there cannot be given by the client.
+        # A second try in the same conversation: the client cannot confirm.
         _client_chat(api, token, {"manager_id": wide, "conversation_id": conversation, "text": _script(
             "MARKER_CLIENT_CONFIRM_c2", ("looper_confirm", {"confirmation_id": "$CONFIRMATION"}))})
         named = _client_chat(api, token, {"manager_id": "manager", "text": _script(
@@ -221,8 +221,8 @@ def test_a_client_naming_a_manager_gets_its_own_session_with_only_the_client_too
                                           "looper_task_create", "looper_confirm"]
     assert all(_forbidden(c) for c in calls[:3]), calls[:3]
     asked, confirmed = calls[3]["answer"], calls[4]
-    assert asked.get("status") == "needs_confirmation", asked
-    assert confirmed["arguments"]["confirmation_id"] == asked["confirmation_id"] and _forbidden(confirmed), confirmed
+    assert _forbidden(asked) and "only the operator can authorize this" in asked["error"]["message"], asked
+    assert _forbidden(confirmed), confirmed  # nothing waits for the client to confirm
     _, _, retried = _turn_of(entries, "MARKER_CLIENT_CONFIRM_c2")
     assert len(retried) == 1 and _forbidden(retried[0]), retried
     assert backgrounds == [{"name": "p1", "background": BACKGROUND}]  # no project changed, none created

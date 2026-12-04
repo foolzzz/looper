@@ -107,18 +107,15 @@ def test_unknown_speaker_is_refused_on_a_bot_channel_only(monkeypatch, channel, 
         assert asking.speaker is None
         ops.begin_turn(asking)
         asked = await ops.call("t_delete", {})
-        if not allowed:
+        if not allowed or client_id is not None:  # an API client's turn never has anything wait for confirmation
             assert asked["error"]["code"] == "forbidden" and not ops._pending
             return
         assert asked["status"] == "needs_confirmation"
         ops.end_turn(asking)
         confirming = Turn(channel=channel, chat="group", message_id="m2", client_id=client_id)
         assert ops.begin_turn(confirming)
-        answer = await ops.call("looper_confirm", {"confirmation_id": asked["confirmation_id"]})
-        if client_id is not None:  # an API client's turn never completes a confirmation
-            assert answer["status"] == "error" and answer["error"]["code"] == "forbidden" and ran == []
-            return
-        assert answer == {"status": "ok", "result": {"done": True}}
+        assert await ops.call("looper_confirm", {"confirmation_id": asked["confirmation_id"]}) == {
+            "status": "ok", "result": {"done": True}}
         assert ran == ["m2"]
 
     run_db(check, monkeypatch)

@@ -264,7 +264,7 @@ def test_confirmation_hijack_uses_the_next_messages_typed_sender(monkeypatch, tm
                 return (message("web", client={"id": "client-synthetic", "name": "Builder"})
                         if sender == "client" else message(sender=sender))
 
-            await rig.manager._handle(envelope("client" if speaker == "client" else OPEN_ID))
+            await rig.manager._handle(envelope(OPEN_ID))  # the operator asks; the next turn's speaker tries to confirm
             assert answers[0]["status"] == "needs_confirmation"
             assert await restored_count() == 1
             await rig.manager._handle(envelope(speaker))
