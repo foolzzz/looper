@@ -1130,7 +1130,9 @@ answering the notice in `task_manager_warnings`. A launch refused for the settin
 conversation event. The setting never changes Claude Code's launch: its command line, settings and prompt are identical under
 both values, and `model_uses.list` shows the sandbox requirement only while the setting is `required`. A stored value
 the code does not know, or a failed read, counts as `required`. No runtime other than Claude Code declares
-`task_manager_launch` yet, so an install sees no change.
+`task_manager_launch` yet, so an install's task Manager runs as before. The one change an install
+can see: the Manager's tool, an API client or a client's import that moves the task Manager's registered profile onto
+a runtime without a shell sandbox (today any runtime but Claude Code) is refused at save; before, launch refused it.
 
 Direct launches append the fixed task instructions and a bounded, fenced brief.
 They run inside Claude Code's Bash sandbox with the fixed configuration described below, keep the
