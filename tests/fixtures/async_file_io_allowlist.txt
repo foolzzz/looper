@@ -19,7 +19,6 @@ looper/agents/catalog_sources.py	checkout	.is_symlink	0	existing
 looper/agents/catalog_sources.py	checkout	.is_dir	0	existing
 looper/agents/catalog_sources.py	checkout	.resolve	0	existing
 looper/agents/catalog_sources.py	checkout	.resolve	1	existing
-looper/agents/channels/lark.py	LarkChannelAdapter.start	.open	0	existing
 looper/agents/channels/lark.py	LarkChannelAdapter._collect	.unlink	0	existing
 looper/agents/channels/lark.py	LarkChannelAdapter._collect	.unlink	1	existing
 looper/agents/channels/lark_api.py	LarkApi.download	os.open	0	existing
@@ -30,7 +29,6 @@ looper/agents/channels/lark_transport.py	CliTransport.download	.resolve	1	existi
 looper/agents/channels/lark_transport.py	CliTransport.download	.resolve	2	existing
 looper/agents/channels/lark_transport.py	CliTransport.download	.is_file	0	existing
 looper/agents/channels/lark_transport.py	CliTransport.download	.unlink	0	existing
-looper/agents/channels/telegram.py	TelegramChannelAdapter.start	.open	0	existing
 looper/agents/config_imports.py	ConfigImports.receive	.mkdir	0	existing
 looper/agents/config_imports.py	ConfigImports.receive	os.open	0	existing
 looper/agents/config_imports.py	ConfigImports.receive	.unlink	0	existing
@@ -47,16 +45,12 @@ looper/agents/db_backup.py	reusable_upgrade_backup	.is_file	0	existing
 looper/agents/db_backup.py	reusable_upgrade_backup	.unlink	0	existing
 looper/agents/db_backup.py	_write_dump_async	.unlink	0	existing
 looper/agents/db_backup.py	_run_dump_async	os.open	0	existing
-looper/agents/http_server.py	AgentHTTPServer._client_principal	.touch	0	existing
 looper/agents/http_server.py	AgentHTTPServer._serve_static	.resolve	0	existing
 looper/agents/http_server.py	AgentHTTPServer._serve_static	.resolve	1	existing
 looper/agents/http_server.py	AgentHTTPServer._serve_static	.is_file	0	existing
 looper/agents/http_server.py	AgentHTTPServer._serve_static	.is_file	1	existing
 looper/agents/http_server.py	AgentHTTPServer._serve_static	.resolve	2	existing
-looper/agents/intent_rule_engine.py	_manual	.resolve	0	existing
 looper/agents/intent_rule_verifier.py	verify	tempfile.TemporaryDirectory	0	existing
-looper/agents/intents.py	build	.resolve	0	existing
-looper/agents/intents.py	reject	.resolve	0	existing
 looper/agents/keeper/client.py	KeeperClient._replay	.open	0	existing
 looper/agents/keeper/process.py	Keeper._write_stdin	.open	0	existing
 looper/agents/keeper/process.py	Keeper.run	.stat	0	existing
@@ -96,10 +90,7 @@ looper/agents/llmrec/control.py	ProxyControl.at_start	.glob	0	existing
 looper/agents/llmrec/control.py	ProxyControl.set_gateway	.exists	0	existing
 looper/agents/llmrec/control.py	ProxyControl.attach	os.path.realpath	0	existing
 looper/agents/llmrec/control.py	ProxyControl._attach_translated	os.path.realpath	0	existing
-looper/agents/llmrec/proxy.py	Proxy._gateway_request	.resolve	0	existing
 looper/agents/memory_write.py	MemoryWriteService._locked	.resolve	0	existing
-looper/agents/operator_profile.py	compiled_profile	.read_text	0	existing
-looper/agents/operator_profile.py	bound_source	.read_text	0	existing
 looper/agents/ops/config.py	_config_export	.mkdir	0	existing
 looper/agents/ops/service.py	library_with_server	.read_text	0	existing
 looper/agents/ops/subagents.py	kept_explorer_records	.resolve	0	existing

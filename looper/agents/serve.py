@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 from .. import ops_config
 from ..ops_config import KeeperMode, OpsConfig
 from ..db import connection
-from .control_plane import ControlPlaneLease, EXIT_LOCK_LOST, LockHeld
+from .control_plane import ControlPlaneLease, EXIT_LOCK_LOST, LockHeld, LossKind
 from . import manager_shell_sandbox
 from .broadcast import Broadcaster
 from .bus import MessageBus
@@ -53,7 +53,7 @@ from .channels.registry import ChannelRegistry
 from .channels.chat_routing import ChatResolver, ChatStop
 from .channels.telegram import TelegramChannelAdapter
 from .channels.web import WebChannelAdapter
-from . import admission, db_backup, keeper, self_check
+from . import admission, db_backup, keeper, output_gate, overload_recovery, self_check
 from .kept_run import KeeperSettings
 from .gate_courier import GateCourier
 from .gate_service import GateReminders
@@ -72,7 +72,7 @@ from .idle_checks import IdleCheckService, PostFn
 from .morning_brief import MorningBriefService
 from .metrics_alerts import MetricsAlertService
 from .http_server import AgentHTTPServer
-from .loop_watch import LoopWatch
+from .loop_watch import LoopWatch, LoopWatchConfig
 from .log_redaction import log_to_stderr
 from .scheduler import Scheduler
 from .message import MessageEnvelope, MessageType, TASK_ROUTER_ADDRESS, planner_address
@@ -586,14 +586,85 @@ async def tasks_left_running(pool: Any) -> LeftRunning:
     return LeftRunning(resumable, starting)
 
 
-async def carry_on_tasks(task_router: TaskRouter, left: LeftRunning) -> None:
-    """Resume the tasks with a live plan and start those the previous server had not given a Planner yet."""
+async def carry_on_tasks(task_router: TaskRouter, left: LeftRunning, *,
+                         after_overload: list[asyncio.Task[None]] | None = None,
+                         after_resume: Callable[[], None] | None = None,
+                         streams_paused_seconds: float = 0.0) -> None:
+    """Resume the tasks with a live plan and start those the previous server had not given a Planner yet.
+    With ``after_overload`` (the previous server exited because the host was too overloaded to confirm its lock)
+    they resume in a background task that waits for the host first; the task is appended to that list, and
+    ``after_resume`` runs once they have resumed (the candidates' adoption window starts then, not before)."""
+    if after_overload is not None:
+        after_overload.append(asyncio.create_task(carry_on_after_overload(
+            task_router, left, after_resume=after_resume, streams_paused_seconds=streams_paused_seconds)))
+        return
+    await resume_left_running(task_router, left)
+
+
+async def resume_left_running(task_router: TaskRouter, left: LeftRunning) -> None:
     if left.resumable:
         logger.info("resuming %d task(s) from their saved plans", len(left.resumable))
         await task_router.resume_tasks(left.resumable)
     if left.starting:
         logger.info("starting %d task(s) the previous server had not given a Planner yet", len(left.starting))
         await task_router.start_tasks(left.starting)
+
+
+async def _interrupted_steps(left: LeftRunning) -> dict[str, list[str]]:
+    """Per task the previous server was running: the steps it had dispatched, by key (or index)."""
+    from ..db import plans as db_plans
+
+    found: dict[str, list[str]] = {}
+    for task_id in [*left.resumable, *left.starting]:
+        try:
+            saved = await db_plans.load(task_id)
+        except Exception:
+            logger.exception("cannot read the plan of task %s", task_id)
+            continue
+        found[task_id] = [str(step.get("step_key") or step["step_index"]) for step in (saved or {}).get("steps", [])
+                          if step.get("status") == "dispatched"]
+    return found
+
+
+async def carry_on_after_overload(task_router: TaskRouter, left: LeftRunning, *,
+                                  wait: Callable[[], Awaitable[tuple[float, bool]]] | None = None,
+                                  after_resume: Callable[[], None] | None = None,
+                                  streams_paused_seconds: float = 0.0) -> None:
+    """The previous server exited because the host was too overloaded to confirm its lock: hold the interrupted
+    tasks back while the host stays overloaded (bounded), resume them, and tell each task what was delayed."""
+    from ..db import activity as db_activity
+
+    steps = await _interrupted_steps(left)
+    waited, recovered = await (wait or overload_recovery.wait_for_recovery)()
+    logger.warning("resuming interrupted tasks after a host-overload exit (waited %.0f s, recovered=%s)",
+                   waited, recovered)
+    try:
+        await resume_left_running(task_router, left)
+    finally:
+        if after_resume is not None:
+            after_resume()
+    for task_id, keys in steps.items():
+        try:
+            await db_activity.insert_activity(
+                task_id=task_id, kind="notice", category=db_activity.ActivityCategory.MESSAGE,
+                summary=overload_recovery.delay_note(keys, waited, recovered, streams_paused_seconds),
+                metadata={"streams_paused_seconds": round(streams_paused_seconds, 1)})
+        except Exception:
+            logger.exception("cannot record the overload delay note for task %s", task_id)
+
+
+async def note_proven_exit(left: LeftRunning, streams_paused_seconds: float) -> None:
+    """The previous server exited on proof that it lost its lock: tell each interrupted task."""
+    from ..db import activity as db_activity
+
+    for task_id, keys in (await _interrupted_steps(left)).items():
+        try:
+            await db_activity.insert_activity(
+                task_id=task_id, kind="notice", category=db_activity.ActivityCategory.MESSAGE,
+                summary=overload_recovery.proven_note(keys, streams_paused_seconds),
+                metadata={"streams_paused_seconds": round(streams_paused_seconds, 1)})
+        except Exception:
+            logger.exception("cannot record the lock loss note for task %s", task_id)
 
 
 # How long a shutdown may take before the server exits without finishing it: under the configured 30 s service budget
@@ -622,6 +693,8 @@ class Fence:
     worker_pool: WorkerPool | None = None
     recording_proxy: ProxyControl | None = None
     exit_now: Callable[[int], Any] = os._exit
+    runtime_root: Path | None = None
+    lease: ControlPlaneLease | None = None
     _lost: bool = False
     _backstop: asyncio.TimerHandle | None = None
     _ending: asyncio.Task | None = None
@@ -633,6 +706,9 @@ class Fence:
         from . import proc_tree
 
         proc_tree.fence_spawns()
+        if self.lease is not None and self.lease.loss_kind is not None and self.runtime_root is not None:
+            overload_recovery.write(self.runtime_root, self.lease.loss_kind.value,
+                                    streams_paused_seconds=output_gate.current_pause_seconds())
         loop = asyncio.get_running_loop()
         self._backstop = loop.call_later(SHUTDOWN_DEADLINE_SEC, self.exit, EXIT_LOCK_LOST)
         connection.fence()
@@ -781,7 +857,7 @@ async def _run_agent_system_owned(
     previous_lanes = lanes_settings.enabled()
     previous_routing = session_routing.routing_enabled()
     previous_max_resident = session_routing.max_resident()
-    loop_watch = LoopWatch()
+    loop_watch = LoopWatch(LoopWatchConfig(ops.loop_stack_seconds, ops.loop_count_seconds))
     loop_watch.start()  # Observe synchronous startup work before the first await.
     try:
         await _run_agent_system_watched(ops=ops, runtime_root=runtime_root, work_dir=work_dir,
@@ -804,7 +880,9 @@ async def _run_agent_system_watched(
 ) -> None:
     # --- Database (required) ---
     from ..db import init_pool, ensure_schema, close_pool
+    from .runtimes.runner import turn as runner_turn
 
+    runner_turn.reset_service_shutdown()
     from . import chat_settings, links, operator_notes, persona, projects, scheduler_settings, waits
     from . import git_confinement, git_jail, manager_work_dir
     from .runtimes import instructions
@@ -841,9 +919,15 @@ async def _run_agent_system_watched(
         database_check = await self_check.check_database(dsn)
     if database_check.status != self_check.OK:
         raise StartupCheckFailed(self_check.format_checks([database_check]))
-    fence = Fence(exit_now=exit_now)
+    fence = Fence(exit_now=exit_now, runtime_root=runtime_root)
+    # Kept until the interrupted tasks are scheduled: a start that fails first leaves it for the next one.
+    overload_exit = overload_recovery.read(runtime_root, consume=False)
+    if overload_exit is not None:
+        logger.warning("the previous server exited after losing its control plane lock (%s; load per CPU %.2f then)",
+                       overload_exit.kind, overload_exit.load_per_cpu)
     lease = None
     advisory_checks: asyncio.Task[None] | None = None
+    delayed_carry_on: list[asyncio.Task[None]] = []
     http_server: AgentHTTPServer | None = None
     control = None
     recognition_service: intent_recognition.IntentRecognitions | None = None
@@ -860,6 +944,9 @@ async def _run_agent_system_watched(
                 raise StartupCheckFailed(
                     f"another looper serve already runs on this database: {exc.holder.describe()}. "
                     "Stop it first: one database runs one control plane.") from None
+            fence.lease = lease
+            lease.on_recovered = lambda seconds, paused: delayed_carry_on.append(
+                asyncio.ensure_future(overload_recovery.note_lease_episode(seconds, paused)))
     try:
         if ops.keeper_mode is KeeperMode.ON:
             n = len(str(runtime_root / keeper.RUNS_DIR / ("reviewer-" + "0" * 12) / keeper.SOCKET).encode())
@@ -1308,10 +1395,27 @@ async def _run_agent_system_watched(
             idle_check_service = await _prepare_idle_checks(bus, fleet, drain, post=registry.post)
             await supervisor.start_all()
             await fleet.sweep()
-            await carry_on_tasks(task_router, left_running)
+            expiry = worker_pool.schedule_candidate_expiry if lease is not None else None
+            delayed = overload_exit is not None and overload_exit.kind == LossKind.UNCONFIRMED.value
+
+            def after_delayed_resume() -> None:
+                # The exit record goes only once the delayed resume ran: a server that exits again while it
+                # waits leaves the record, so the next start delays too.
+                overload_recovery.clear(runtime_root)
+                if expiry is not None:
+                    expiry()
+
+            await carry_on_tasks(task_router, left_running,
+                                 after_overload=delayed_carry_on if delayed else None,
+                                 after_resume=after_delayed_resume if delayed else None,
+                                 streams_paused_seconds=overload_exit.streams_paused_seconds if delayed else 0.0)
+            if overload_exit is not None and not delayed:  # proven loss: resumed at once, the operator still told
+                await note_proven_exit(left_running, overload_exit.streams_paused_seconds)
+            if overload_exit is not None and not delayed:
+                overload_recovery.clear(runtime_root)
             await failure_service.restore()
-            if lease is not None:
-                worker_pool.schedule_candidate_expiry()
+            if expiry is not None and not delayed:
+                expiry()
         except BaseException:
             await http_server.stop()
             raise
@@ -1353,6 +1457,7 @@ async def _run_agent_system_watched(
             nonlocal mode
             mode = shutdown_mode(keeper_on=lease is not None, drain=drain, sig=sig)
             logger.info("shutdown mode=%s", mode)
+            runner_turn.begin_service_shutdown()
             registry.prepare_stop_all()
 
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -1385,6 +1490,8 @@ async def _run_agent_system_watched(
 
         async def shut_down() -> None:
             from .room import stop_run_session_sweep
+            # Before any agent closes its runner turn: those waits add to the downtime of this stop.
+            runner_turn.begin_service_shutdown()
             stop_run_session_sweep()
             await task_managers.shutdown()
             await stop_advisory_checks(advisory_checks)
@@ -1396,6 +1503,7 @@ async def _run_agent_system_watched(
             if end_explorers in task_rows.task_ended_listeners:
                 task_rows.task_ended_listeners.remove(end_explorers)
             logger.info("shutting down agent system...")
+            await cancel_tasks(delayed_carry_on)
             if mode is not ShutdownMode.DETACH_KEPT:
                 await explorers.stop()
             await consults.stop()
