@@ -795,8 +795,6 @@ class SessionRouter:
         if row is None or row["state"] != "archived":
             return False
         if isinstance(item, _Completion):
-            if item.state is not CompletionState.QUEUED:
-                return True  # the deadline took the batch during the read: it falls back once, there
             item.note = ARCHIVED_ORIGIN_NOTE
             return await self._redispatch(item)
         await agent._send_reply(item, OPERATOR_ARCHIVED_REPLY, error="session_archived")
