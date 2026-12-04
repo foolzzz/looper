@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -37,6 +38,8 @@ from .operator_identity import is_operator
 ROUTING_KEY = "manager.session_routing.enabled"
 DEFAULT_ROUTING_ENABLED = False
 CLIENT_CHANNEL = "api"  # the channel part of a client session's key: client:api:<client id>
+OPERATOR_CHANNEL = "web"  # the channel part of an operator session's key: operator:web:op-<32 hex>
+OPERATOR_THREAD = re.compile(r"op-[0-9a-f]{32}")  # never produced by the web ("session-...") or API clients ("cli-...")
 MAX_RESIDENT_KEY = "manager.sessions.max_resident"
 DEFAULT_MAX_RESIDENT = 2  # RFC 4.2: a resident session costs about 240-310 MB; resuming on demand is 1-2 s slower
 MAX_RESIDENT_RANGE = (1, 16)
@@ -72,6 +75,7 @@ class SessionKind(str, Enum):
     CLIENT = "client"  # one API client's chats with the default Manager (``client_key``)
     GROUP = "group"  # one Lark or Telegram group chat (its topics included)
     DM = "dm"  # the direct chat of another allowed sender
+    OPERATOR = "operator"  # a named dashboard session of the default Manager's operator, bound 1:1 to one dashboard thread
 
 
 @dataclass(frozen=True)
@@ -90,6 +94,9 @@ class SessionKey:
                              " channel and chat")
         if self.kind is SessionKind.CLIENT and self.channel_id != CLIENT_CHANNEL:
             raise ValueError(f"a client session key names the {CLIENT_CHANNEL!r} channel")
+        if self.kind is SessionKind.OPERATOR and (self.channel_id != OPERATOR_CHANNEL or not isinstance(self.chat, str)
+                                                  or OPERATOR_THREAD.fullmatch(self.chat) is None):
+            raise ValueError("an operator session key names the 'web' channel and an op-<32 hex> thread")
         if self.scope_fingerprint is not None and (self.kind is not SessionKind.GROUP
                 or not isinstance(self.scope_fingerprint, str)
                 or re.fullmatch(r"[0-9a-f]{16}", self.scope_fingerprint) is None):
@@ -103,15 +110,68 @@ class SessionKey:
 
 MAIN_KEY = SessionKey(SessionKind.MAIN)
 
+_FINGERPRINT = re.compile(r"~[0-9a-f]{16}$")
+
+
+def parse_key_text(text: str) -> SessionKey:
+    """The ``SessionKey`` whose ``text`` is ``text`` (the inverse of ``SessionKey.text``), for code that holds only the
+    text of a session's key (its stored row, the tool server's per-session tables). Any text that is not exactly one
+    key's text raises ValueError, so a capability decision never rests on a string that is not a key."""
+    if not isinstance(text, str):
+        raise ValueError("a session key is text")
+    if text == SessionKind.MAIN.value:
+        return MAIN_KEY
+    base, fingerprint = text, None
+    if (found := _FINGERPRINT.search(text)) is not None:
+        base, fingerprint = text[:found.start()], found.group()[1:]
+    kind_text, _, rest = base.partition(":")
+    if kind_text == SessionKind.OPERATOR.value:
+        raise ValueError("an operator session key is never parsed from text")
+    channel, separator, chat = rest.partition(":")
+    try:
+        key = SessionKey(SessionKind(kind_text), channel or None, chat if separator else None, fingerprint)
+    except ValueError as exc:
+        raise ValueError(f"not a session key: {exc}") from None
+    if key.text != text:
+        raise ValueError("not a session key")
+    return key
+
 
 def client_key(client_id: str) -> SessionKey:
     """The default Manager's session of the API client ``client_id``."""
     return SessionKey(SessionKind.CLIENT, CLIENT_CHANNEL, client_id)
 
 
+def new_operator_thread_id() -> str:
+    """A fresh thread id for an operator session (server-generated, never chosen by a sender)."""
+    return "op-" + uuid.uuid4().hex
+
+
+def operator_key(thread_id: str) -> SessionKey:
+    """The default Manager's operator session on dashboard thread ``thread_id`` (``op-<32 hex>``)."""
+    return SessionKey(SessionKind.OPERATOR, OPERATOR_CHANNEL, thread_id)
+
+
+FULL_CAPABILITY_KINDS = frozenset({SessionKind.MAIN, SessionKind.OPERATOR})
+
+
+def full_capability(key: SessionKey) -> bool:
+    """Whether ``key`` is the operator's own conversation with the default Manager (``main`` or an operator session):
+    its own saved session, profile, persona, work directory and shell sandbox, and the Manager's full tool set. An
+    operator group session is not (``operator_group``). Decided by the key's kind, never by its text."""
+    return key.kind in FULL_CAPABILITY_KINDS
+
+
+def operator_group(key: SessionKey) -> bool:
+    """Whether ``key`` is the operator's own turns in one group chat (a group key with a scope fingerprint). It keeps
+    the non-main work directory, no shell sandbox and the persona name; it gets full tools only through
+    ``session_visibility.for_session``."""
+    return key.kind is SessionKind.GROUP and key.scope_fingerprint is not None
+
+
 def always_routed(key: SessionKey) -> bool:
-    """Whether ``key``'s session runs apart from main whatever the routing switch says: an API client's does."""
-    return key.kind is SessionKind.CLIENT
+    """Whether ``key``'s session runs apart from main whatever the routing switch says: an API client's and an operator's named session."""
+    return key.kind in (SessionKind.CLIENT, SessionKind.OPERATOR)
 
 
 def session_key_for(origin: Mapping[str, Any], *, client_id: str | None, operator_id: str | None) -> SessionKey:
@@ -255,6 +315,30 @@ def profile_reason(manager_id: str) -> IsolationReason | None:
 def isolation_reason(manager_id: str) -> IsolationReason | None:
     """Why ``manager_id``'s group turns are kept out of main now; None when they are not."""
     return IsolationReason.ROUTING if routes(manager_id) else profile_reason(manager_id)
+
+
+class RestrictionReason(str, Enum):
+    """Why a non-main Manager session runs with platform tools only, and so why a runtime that cannot provide that
+    mode is refused. Derived from typed state (the session key's kind and ``isolation_reason``), never message text."""
+
+    API_CLIENT = "api_client"  # an API client's own session, isolated whether routing is on or off
+    SESSION_ROUTING = "session_routing"  # the routing switch, or a per_chat scenario Manager, gave this chat its own session
+    OPERATOR_PROFILE = "operator_profile"  # the operator profile (on, or still held by main) keeps group turns out of main
+
+
+def restricted_session_reason(manager_id: str, key: SessionKey) -> RestrictionReason | None:
+    """The typed cause of a non-main session's platform-tools restriction; None for ``main``. It reads the session
+    key's kind and the current isolation reason only, so it never names routing while routing is off."""
+    if key.kind is SessionKind.CLIENT:
+        return RestrictionReason.API_CLIENT
+    if full_capability(key):
+        return None
+    reason = isolation_reason(manager_id)
+    if reason is IsolationReason.ROUTING:
+        return RestrictionReason.SESSION_ROUTING
+    if reason is not None:  # PROFILE_ON or MAIN_HOLDS_PROFILE: the operator profile's group isolation
+        return RestrictionReason.OPERATOR_PROFILE
+    return None
 
 
 def operator_group_sessions(manager_id: str) -> bool:

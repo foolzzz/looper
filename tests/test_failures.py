@@ -60,7 +60,7 @@ def _classify(runtime: str, result: dict[str, Any] | None, evidence: Evidence, *
     ("claude_usage_limit_older.jsonl", "claude-code", FailureCause.USAGE_LIMIT, Signal.TYPED, RESET),
     ("claude_connection_failed.jsonl", "claude-code", FailureCause.CONNECTION_FAILED, Signal.TYPED, None),
     ("codex_exec_capacity.jsonl", "codex", FailureCause.PROVIDER_OVERLOADED, Signal.TEXT, None),
-    ("codex_exec_reconnect.jsonl", "codex", FailureCause.CONNECTION_FAILED, Signal.TEXT, None),
+    ("codex_exec_reconnect.jsonl", "codex", FailureCause.CONNECTION_FAILED, Signal.TYPED, None),
 ])
 def test_recorded_failures_get_their_cause(name, runtime, cause, signal, resets_at):
     result, evidence = _stream(name)
@@ -128,21 +128,47 @@ def test_codex_error_info_values(info, cause):
     assert _classify("codex", result, Evidence()).cause is cause
 
 
-@pytest.mark.parametrize("text,cause", [
+@pytest.mark.parametrize("text,cause,signal", [
     # codex-cli 0.169.0's messages for these errors.
-    ("You've hit your usage limit. Upgrade to Pro to continue.", FailureCause.USAGE_LIMIT),
-    ("Quota exceeded. Check your plan and billing details.", FailureCause.USAGE_LIMIT),
-    ("exceeded retry limit, last status: 429 Too Many Requests", FailureCause.RATE_LIMIT),
-    ("exceeded retry limit, last status: 502 Bad Gateway", FailureCause.PROVIDER_OVERLOADED),
-    ("stream disconnected before completion: error sending request", FailureCause.CONNECTION_FAILED),
-    ("Codex ran out of room in the model's context window. Start a new thread.", FailureCause.CONTEXT),
-    ("the turn failed", FailureCause.UNKNOWN),
+    ("You've hit your usage limit. Upgrade to Pro to continue.", FailureCause.USAGE_LIMIT, Signal.TEXT),
+    ("Quota exceeded. Check your plan and billing details.", FailureCause.USAGE_LIMIT, Signal.TEXT),
+    ("exceeded retry limit, last status: 429 Too Many Requests", FailureCause.RATE_LIMIT, Signal.TEXT),
+    ("exceeded retry limit, last status: 502 Bad Gateway", FailureCause.PROVIDER_OVERLOADED, Signal.TEXT),
+    # Codex's own transport layer speaks these in its error envelope: typed, so a network pause can open.
+    ("stream disconnected before completion: error sending request", FailureCause.CONNECTION_FAILED, Signal.TYPED),
+    ("workspace routing discovery timed out", FailureCause.CONNECTION_FAILED, Signal.TYPED),
+    ("error sending request", FailureCause.CONNECTION_FAILED, Signal.TYPED),
+    ("Codex ran out of room in the model's context window. Start a new thread.", FailureCause.CONTEXT, Signal.TEXT),
+    ("the turn failed", FailureCause.UNKNOWN, Signal.TYPED),
 ])
-def test_codex_exec_texts(text, cause):
+def test_codex_exec_texts(text, cause, signal):
     result = {"type": "result", "is_error": True, "subtype": "error_during_execution", "errors": [text]}
     found = _classify("codex", result, Evidence())
     assert found.cause is cause
-    assert found.signal is (Signal.TYPED if cause is FailureCause.UNKNOWN else Signal.TEXT)
+    assert found.signal is signal
+
+
+def test_codex_transport_texts_are_typed_only_from_its_error_envelope():
+    transport = ("stream disconnected before completion", "workspace routing discovery timed out",
+                 "error sending request")
+    generic = {"type": "result", "is_error": True, "subtype": "error_during_execution",
+               "errors": ["the turn failed"]}
+    for text in transport:
+        # The failed result's errors[] is Codex's result envelope.
+        envelope = {"type": "result", "is_error": True, "subtype": "error_during_execution", "errors": [text]}
+        assert _classify("codex", envelope, Evidence()) == Failure(FailureCause.CONNECTION_FAILED, Signal.TYPED)
+        # A system codex_error event is Codex's error envelope, even beside a generic result.
+        evidence = Evidence()
+        evidence.observe({"type": "system", "subtype": "codex_error", "message": text})
+        assert _classify("codex", generic, evidence) == Failure(FailureCause.CONNECTION_FAILED, Signal.TYPED)
+        # The identical words from the model or a tool are not the error envelope and classify nothing network.
+        for event in (
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}},
+            {"type": "tool_result", "content": text},
+        ):
+            seen = Evidence()
+            seen.observe(event)
+            assert failures.network_unavailable(ADAPTERS["codex"], dict(generic), seen) is False
 
 
 @pytest.mark.parametrize("fields,cause", [

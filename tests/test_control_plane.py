@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from looper.agents import control_plane as control
+from looper.db import connection
 
 
 def test_holder_identifies_the_database_backend_pid():
@@ -138,6 +139,7 @@ def test_uncertain_lease_fences_spawns_until_rechecked(monkeypatch, recheck):
     async def run():
         monkeypatch.setattr(proc_tree, "_spawns_fenced", False)
         monkeypatch.setattr(proc_tree, "_lease_uncertain", False, raising=False)
+        monkeypatch.setattr(connection, "_read_only", False)
         monkeypatch.setattr(control, "HEALTH_INTERVAL_SECONDS", 0.001)
         monkeypatch.setattr(control, "HEALTH_TIMEOUT_SECONDS", 0.01)
         monkeypatch.setattr(control, "RECHECK_TIMEOUT_SECONDS", 0.02, raising=False)
@@ -181,47 +183,220 @@ def test_uncertain_lease_fences_spawns_until_rechecked(monkeypatch, recheck):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("result", [True, ValueError("delayed reply"), False,
-                                    control.asyncpg.ConnectionDoesNotExistError("disconnected")])
-def test_query_overlapping_stall_requires_a_clean_recheck(monkeypatch, result):
+def _fast(monkeypatch, *, window=0.04, cap=0.1):
     from looper.agents import proc_tree
 
+    monkeypatch.setattr(proc_tree, "_lease_uncertain", False)
+    monkeypatch.setattr(proc_tree, "_spawns_fenced", False)
+    monkeypatch.setattr(connection, "_read_only", False)
+    monkeypatch.setattr(control, "HEALTH_INTERVAL_SECONDS", 0.001)
+    monkeypatch.setattr(control, "RECHECK_INTERVAL_SECONDS", 0.001)
+    monkeypatch.setattr(control, "HEALTH_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(control, "RECHECK_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(control, "RECHECK_WINDOW_SECONDS", window)
+    monkeypatch.setattr(control, "MAX_UNCERTAIN_SECONDS", cap)
+    monkeypatch.setattr(control, "HOLDER_RECHECK_SECONDS", 0.03)
+    return proc_tree
+
+
+def _lease(conn, reasons, **kwargs):
+    conn.get_server_pid = Mock(return_value=4242)
+    lease = control.ControlPlaneLease(conn, reasons.append, **kwargs)
+    lease._health_task = asyncio.create_task(lease._health())
+    return lease
+
+
+async def _until(predicate, limit=1.0):
+    async with asyncio.timeout(limit):
+        while not predicate():
+            await asyncio.sleep(0.001)
+
+
+def test_a_positive_answer_confirms_the_lock_whatever_the_loop_lag(monkeypatch):
     async def run():
-        monkeypatch.setattr(proc_tree, "_lease_uncertain", False)
-        monkeypatch.setattr(proc_tree, "_spawns_fenced", False)
-        monkeypatch.setattr(control, "HEALTH_INTERVAL_SECONDS", 0.001)
-        watch = Mock(stall_seconds_between=Mock(side_effect=[6.0, 0.0]))
-        reasons = []
-        done = asyncio.Event()
+        _fast(monkeypatch)
+        watch = Mock(stall_seconds_between=Mock(return_value=6.0))
         calls = 0
 
         async def query(*args):
             nonlocal calls
             calls += 1
-            if calls == 1:
-                if isinstance(result, Exception):
-                    raise result
-                return result
-            assert lease.state is control.LeaseState.UNCERTAIN
-            assert proc_tree.spawns_fenced()
-            proc_tree.fence_spawns()  # Recovery must never undo a terminal fence.
-            done.set()
             return True
 
+        reasons = []
         conn = Mock(fetchval=query, close=AsyncMock(), is_closed=Mock(return_value=False))
-        lease = control.ControlPlaneLease(conn, reasons.append, loop_watch=watch)
-        lease._health_task = asyncio.create_task(lease._health())
+        lease = _lease(conn, reasons, loop_watch=watch)
         try:
-            async with asyncio.timeout(0.5):
-                if result is False or isinstance(result, control.asyncpg.PostgresConnectionError):
-                    while not reasons:
-                        await asyncio.sleep(0.001)
-                    assert calls == 1
-                else:
-                    await done.wait()
-                    assert not reasons
-                    assert lease.state is control.LeaseState.HELD
-                    assert proc_tree.spawns_fenced()
+            await _until(lambda: calls >= 4)
+            assert lease.state is control.LeaseState.HELD
+            assert lease.uncertain_windows == 0
+            assert not reasons
         finally:
             await lease.release()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("lag", [0.0, 6.0])
+def test_timeouts_alone_degrade_instead_of_exiting_while_a_fresh_connection_shows_us(monkeypatch, lag):
+    from looper.agents import proc_tree
+
+    async def run():
+        _fast(monkeypatch)
+        watch = Mock(stall_seconds_between=Mock(return_value=lag))
+        slow = True
+        holder_checks = []
+
+        async def query(*args):
+            if slow:
+                await asyncio.sleep(6)  # a slow database: the query itself does not answer in time
+            return True
+
+        async def holder():
+            holder_checks.append(1)
+            return 4242
+
+        reasons = []
+        conn = Mock(fetchval=query, close=AsyncMock(), is_closed=Mock(return_value=False))
+        lease = _lease(conn, reasons, loop_watch=watch, holder_check=holder)
+        try:
+            await _until(lambda: len(holder_checks) >= 2)  # past the cap, twice
+            assert lease.state is control.LeaseState.UNCERTAIN
+            assert not reasons
+            assert proc_tree.spawns_fenced()
+            assert connection._read_only  # writes are refused while degraded
+            slow = False
+            await _until(lambda: lease.state is control.LeaseState.HELD)
+            assert not proc_tree.spawns_fenced()
+            assert not connection._read_only
+            assert lease.uncertain_windows == 1
+            assert not reasons
+        finally:
+            await lease.release()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("holder", [9999, None, OSError("no answer")])
+def test_the_cap_with_another_holder_or_no_answer_exits(monkeypatch, holder):
+    async def run():
+        _fast(monkeypatch)
+
+        async def query(*args):
+            await asyncio.sleep(6)
+
+        async def check():
+            if isinstance(holder, Exception):
+                raise holder
+            return holder
+
+        reasons = []
+        conn = Mock(fetchval=query, close=AsyncMock(), is_closed=Mock(return_value=False))
+        lease = _lease(conn, reasons, holder_check=check)
+        try:
+            await _until(lambda: reasons)
+            assert lease.state is control.LeaseState.LOST
+            assert lease.loss_kind is control.LossKind.UNCONFIRMED
+        finally:
+            await lease.release()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("answer", [False, control.asyncpg.ConnectionDoesNotExistError("gone"), "closed"])
+def test_proof_of_loss_exits_at_once_even_with_loop_lag(monkeypatch, answer):
+    async def run():
+        _fast(monkeypatch)
+        watch = Mock(stall_seconds_between=Mock(return_value=6.0))
+        calls = 0
+        closed = False
+
+        async def query(*args):
+            nonlocal calls, closed
+            calls += 1
+            if answer == "closed":
+                closed = True
+                return True
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        async def holder():
+            raise AssertionError("proof of loss needs no holder check")
+
+        reasons = []
+        conn = Mock(fetchval=query, close=AsyncMock(), is_closed=lambda: closed)
+        lease = _lease(conn, reasons, loop_watch=watch, holder_check=holder)
+        try:
+            await _until(lambda: reasons)
+            assert calls == 1
+            assert lease.loss_kind is control.LossKind.PROVEN
+        finally:
+            await lease.release()
+    asyncio.run(run())
+
+
+def test_an_error_overlapping_a_stall_is_uncertain_not_lost(monkeypatch):
+    from looper.agents import proc_tree
+
+    async def run():
+        _fast(monkeypatch)
+        lags = [6.0]
+        watch = Mock(stall_seconds_between=Mock(side_effect=lambda a, b: lags.pop(0) if lags else 0.0))
+        calls = 0
+        recovered = asyncio.Event()
+
+        async def query(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ValueError("delayed reply")
+            assert lease.state is control.LeaseState.UNCERTAIN
+            assert proc_tree.spawns_fenced()
+            recovered.set()
+            return True
+
+        reasons = []
+        conn = Mock(fetchval=query, close=AsyncMock(), is_closed=Mock(return_value=False))
+        lease = _lease(conn, reasons, loop_watch=watch)
+        try:
+            await _until(recovered.is_set)
+            await _until(lambda: lease.state is control.LeaseState.HELD)
+            assert not reasons
+        finally:
+            await lease.release()
+    asyncio.run(run())
+
+
+def test_the_window_is_extended_by_the_measured_stall_up_to_the_cap(monkeypatch):
+    _fast(monkeypatch, window=30.0, cap=120.0)
+    watch = Mock(stall_seconds_between=Mock(return_value=20.0))
+    lease = control.ControlPlaneLease(Mock(get_server_pid=Mock(return_value=1)), Mock(), loop_watch=watch)
+    assert lease._extended_deadline(100.0, 160.0) == 150.0
+    watch.stall_seconds_between.return_value = 500.0
+    assert lease._extended_deadline(100.0, 160.0) == 220.0  # the cap
+    lease._loop_watch = None
+    assert lease._extended_deadline(100.0, 160.0) == 130.0
+
+
+def test_degraded_mode_sets_every_checkout_read_only_and_sets_back_after(monkeypatch):
+    async def run():
+        monkeypatch.setattr(connection, "_fenced", False)
+        monkeypatch.setattr(connection, "_read_only", False)
+        monkeypatch.setattr(connection, "_conn_read_only", set())
+        monkeypatch.setattr(connection, "_pooled", {})
+        conn = Mock(get_server_pid=Mock(return_value=7), execute=AsyncMock(), add_termination_listener=Mock())
+        await connection._check_connection_fence(conn)
+        conn.execute.assert_not_awaited()  # normal mode costs no round trip
+        connection.set_read_only(True)
+        conn.terminate.assert_called_once()  # a connection seen before the degrade is ended by it
+        for n in (1, 2, 3):  # the release-time RESET ALL clears the setting, so every checkout sets it
+            await connection._check_connection_fence(conn)
+            assert conn.execute.await_count == n
+            conn.execute.assert_awaited_with("SET default_transaction_read_only = on")
+        connection.set_read_only(False)
+        await connection._check_connection_fence(conn)
+        conn.execute.assert_awaited_with("SET default_transaction_read_only = off")
+        assert conn.execute.await_count == 4
+        await connection._check_connection_fence(conn)
+        assert conn.execute.await_count == 4  # set back once
+        conn.add_termination_listener.call_args.args[0](conn)
+        assert connection._pooled == {} and connection._conn_read_only == set()
     asyncio.run(run())

@@ -16,7 +16,7 @@ from looper.agents.profile_registry import builtin_resolved_profile
 from looper.agents.ops.service import ManagerOps, Platform
 from looper.agents.library import AgentLibrary
 from looper.agents.runtimes import CLAUDE_CODE
-from looper.agents.session_routing import SessionKey, SessionKind
+from looper.agents.session_routing import RestrictionReason, SessionKey, SessionKind
 from looper.agents.tiers import manager as manager_module
 from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
 from tests.db_support import DSN, run_db
@@ -92,8 +92,13 @@ def test_unverified_tool_restriction_refuses_routed_turn_without_fallback(monkey
         group = rig.group(GROUP_A, CapturedResident("group"))
         await rig.start()
         try:
-            reply = await rig.reply(await _published(rig, _lark("hello", GROUP_A, OTHER, group=True)))
-            assert "尚不支持" in reply
+            message = await _published(rig, _lark("hello", GROUP_A, OTHER, group=True))
+            reply = await rig.reply(message)
+            # Routing is on, so the refusal names routing and carries that typed cause; the old fixed text is gone.
+            assert "会话路由" in reply and "这个群聊" in reply
+            assert "尚不支持" not in reply and "路由会话" not in reply
+            envelope = rig.replies[message.message_id][-1]
+            assert envelope.payload["details"] == {"reason": RestrictionReason.SESSION_ROUTING.value}
             assert group.starts == rig.main.starts == []
             from tests.test_manager_session_routing_db import _web
 
@@ -169,20 +174,20 @@ def test_routing_on_with_chat_tools_off_keeps_the_empty_tools_public_prompt(monk
     session = manager._router.session(SessionKey(SessionKind.GROUP, "channel-lark", "oc_synthetic_freeze"))
     manager._current.set(session)
     manager._stable_context = False
-    version = session_visibility.for_session(session.key, manager_id=manager.agent_id).version
+    version = session_visibility.for_session(session.route, manager_id=manager.agent_id).version
     ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:9", token="synthetic-token")
     assert {tool["name"] for tool in asyncio.run(ops.current_listing(session_key=session.key))} == set(
         session_visibility.SESSION_TOOL_RULES)
     assert session_visibility.PUBLIC_PROMPT_TOOLS in manager._composed_prompt(
         AgentSettings(profile=builtin_resolved_profile())).text
     monkeypatch.setattr(session_tools_settings, "_enabled", False)
-    assert session_visibility.for_session(session.key, manager_id=manager.agent_id).version == version
+    assert session_visibility.for_session(session.route, manager_id=manager.agent_id).version == version
     expected = (
         "You are Looper's chat assistant for this conversation. Answer the current message using only this chat. "
         "You have no access to the operator's projects, tasks, settings, memories or other conversations, and no "
         "platform tools. Do not claim to read or change them. Ask the operator to use their own chat for those actions."
     )
-    assert session_visibility.for_session(session.key, manager_id=manager.agent_id) is session_visibility.NON_MAIN_ALLOWLIST
+    assert session_visibility.for_session(session.route, manager_id=manager.agent_id) is session_visibility.NON_MAIN_ALLOWLIST
     assert manager._composed_prompt(AgentSettings(profile=builtin_resolved_profile())).text.encode() == expected.encode()
     assert asyncio.run(ops.current_listing(session_key=session.key)) == []
 

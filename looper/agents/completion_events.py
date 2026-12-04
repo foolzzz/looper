@@ -2,7 +2,7 @@
 ledger RFC, C1 and C2).
 
 An end that has a chat to tell is written to ``manager_events`` with the code notice it would send (``fallback``).
-With ``manager.completion_turns`` off (the default) every event is ``skipped`` (``off``): the notice goes out as it
+With ``manager.completion_turns`` off (the behaviour before ``dm_only`` became the default) every event is ``skipped`` (``off``): the notice goes out as it
 always did, and the row only counts it. With it ``dm_only``, the end of a task asked for in a direct chat or the
 dashboard chat, whose own Manager handles the report, is ``pending``: the Manager is woken (``COMPLETION_DUE``),
 claims the chat's pending events and runs a read-only ``[COMPLETION]`` turn; its reply, with each task's link added
@@ -234,6 +234,9 @@ async def _schedule_state(manager_id: str, target: str, channel_id: str, chat: s
     direct chat while the turn would run in the operator's main session."""
     if chat_settings.completion_turns() is chat_settings.CompletionTurns.OFF:
         return "skipped", "off"
+    if not chat_settings.completion_turns_for_schedules():
+        # The built-in default covers only runs a person started; an unattended firing keeps its code notice.
+        return "skipped", "off"
     if target != "dm":
         return "skipped", "group_chat"
     # A schedule's direct chat is never main's when sessions are routed (``dispatch_completion``).
@@ -387,10 +390,10 @@ def _indented(text: str) -> str:
 
 
 def completion_message(rows: Sequence[Mapping[str, Any]], *, channel_line: str,
-                       more: Mapping[str, Mapping[str, Any]]) -> str:
+                       more: Mapping[str, Mapping[str, Any]], note: str | None = None) -> str:
     """The ``[COMPLETION]`` message: the ended tasks' facts (``more`` from ``task_facts``), then the contract."""
     lines = ["[COMPLETION] Looper reports tasks that ended. This is not a message from the user, and nobody asked "
-             "you anything.", channel_line, f"Ended tasks ({len(rows)}):"]
+             "you anything.", channel_line, *([note] if note else []), f"Ended tasks ({len(rows)}):"]
     for number, row in enumerate(rows, 1):
         payload = _json(row["payload"])
         task_id, extra = row["task_id"], more.get(row["task_id"]) or {}
