@@ -115,17 +115,19 @@ def version_only(git: Git, cut: str, head: str, changed: list[str]) -> str | Non
 def full_green(gh: GitHub, run: dict[str, Any]) -> bool:
     """True when the run is a complete, green python-tests run: the shard count N is read from the run's own
     "(shard i/N)" job names (hosted runs split in 8, pool-routed runs in fewer), every index 1..N is present once
-    with one common N, every shard job and its test step succeeded (not skipped as docs-only / verified), and the
-    result job succeeded."""
+    with one common N (a repeated name counts only when every copy is green), every shard job and its test
+    step succeeded (not skipped as docs-only / verified), and every result job succeeded."""
     if run.get("status") != "completed" or run.get("conclusion") != "success":
         return False
     seen: dict[int, bool] = {}
     totals: set[int] = set()
     result_ok = False
+    result_seen = False
     for job in gh.jobs(run["id"]):
         name = job.get("name", "")
         if name == RESULT_JOB:
-            result_ok = job.get("conclusion") == "success"
+            result_ok = job.get("conclusion") == "success" and (result_seen is False or result_ok)
+            result_seen = True
             continue
         match = SHARD_JOB.match(name)
         if not match:
@@ -163,16 +165,6 @@ def merged_pull_evidence(git: Git, pull: dict[str, Any], cut: str, repo: str) ->
     return sha
 
 
-def _run_of_pull(git: Git, run: dict[str, Any], pull: dict[str, Any], head: str) -> bool:
-    """The pull_request run belongs to this merged PR, and the base tip it was merged with is already in the PR
-    head (so the run tested the head's own tree, not the head plus commits the head lacks). Unknown -> False."""
-    for entry in run.get("pull_requests") or []:
-        base_sha = (entry.get("base") or {}).get("sha")
-        if entry.get("number") == pull.get("number") and base_sha:
-            return git.is_ancestor(base_sha, head)
-    return False
-
-
 def find_evidence(git: Git, gh: GitHub, cut: str, repo: str = "") -> Verdict:
     cut_tree = git.tree(cut)
     if cut_tree is None:
@@ -191,8 +183,9 @@ def find_evidence(git: Git, gh: GitHub, cut: str, repo: str = "") -> Verdict:
             continue
         for run in gh.runs_on_sha(head):
             if (run.get("head_sha") == head and run.get("event") == "pull_request"
-                    and _repo_of(run, "head_repository") == repo and _run_of_pull(git, run, pull, head)
-                    and full_green(gh, run)):
+                    and _repo_of(run, "head_repository") == repo and full_green(gh, run)):
+                # The run is bound to the merged PR by the PR's own head sha (run head_sha == head above), not
+                # by run.pull_requests, which GitHub returns empty for the runs of merged PRs.
                 return Verdict(True, f"evidence (b): pull request #{pull.get('number')} head has the cut's tree",
                                cut, run["html_url"], head, cut_tree, head_tree)
     return Verdict(False, "no full green python-tests run on the cut sha or on a merged PR head with the cut's tree",

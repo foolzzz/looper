@@ -38,8 +38,9 @@ so every release carries one, built from its tag. Users upgrade by running
      `looper/__init__.py`, the job summary names the cut and the run it reuses
      (`scripts/ci_verified_tree.py`; a run counts as complete when every shard
      its own job names announce, whatever their number, succeeded with its tests
-     run, and a pull request's run only when it belongs to the merged pull
-     request and its base tip is in the pull request head). The test shards, the pool watchdog and the
+     run, and a pull request's run only when it ran on the merged pull
+     request's head commit in this repository, whose tree is the cut's tree,
+     with the cut a two-parent merge of that head). The test shards, the pool watchdog and the
      shard partition tests are not scheduled in that case, and the required
      check demands that they were skipped. Runs from other repositories never
      count. The release-notes check, the version

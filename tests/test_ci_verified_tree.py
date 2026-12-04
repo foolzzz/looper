@@ -102,8 +102,8 @@ class FakeGitHub:
             "id": self.next_id, "html_url": f"https://example.invalid/runs/{self.next_id}", "event": event,
             "conclusion": conclusion, "status": "completed", "head_sha": run_sha or sha,
             "head_repository": {"full_name": repo_name},
-            "pull_requests": ([{"number": 7, "base": {"sha": ROOT_SHA}}] if pull_requests is None and
-                              event == "pull_request" else pull_requests or [])})
+            # GitHub returns an empty array for the runs of merged pull requests (recorded real shape).
+            "pull_requests": pull_requests or []})
         self.jobs_by_run[self.next_id] = jobs if jobs is not None else green_jobs()
         return self.next_id
 
@@ -406,19 +406,40 @@ def test_evidence_b_rejects_a_pull_request_that_is_not_merged_into_the_default_b
     assert not _evidence_b(repo, **override).verified
 
 
-@pytest.mark.parametrize("case", ["no_pull_field", "other_pull", "base_outside_head", "no_base_sha"])
-def test_evidence_b_run_must_belong_to_the_merged_pull_request_and_its_base_must_be_in_the_head(repo, case):
+def test_evidence_b_accepts_a_merged_pr_run_whose_pull_requests_array_is_empty(repo):
+    # The real shape (a merged PR's run has pull_requests == []); the PR is bound by its head sha.
     cut, pr_head = merge_pr(repo, main_moves_first=False)
     head = release_on(repo, cut)
-    sh(repo, "checkout", "-q", "-b", "elsewhere", ROOT_SHA)
-    elsewhere = commit(repo, "a base the PR head does not contain", **{"looper@@else": "e = 1\n"})
-    pulls = {"no_pull_field": [], "other_pull": [{"number": 8, "base": {"sha": ROOT_SHA}}],
-             "base_outside_head": [{"number": 7, "base": {"sha": elsewhere}}],
-             "no_base_sha": [{"number": 7, "base": {}}]}[case]
     gh = FakeGitHub()
     gh.pulls[cut] = [pr_entry(cut, pr_head)]
-    gh.add_run(pr_head, event="pull_request", pull_requests=pulls)
-    assert not decide(repo, gh, head).verified
+    run_id = gh.add_run(pr_head, event="pull_request", pull_requests=[])
+    assert gh.runs[pr_head][0]["pull_requests"] == []
+    verdict = decide(repo, gh, head)
+    assert verdict.verified and verdict.run_url.endswith(f"/{run_id}")
+
+
+def test_evidence_b_rejects_a_run_on_another_sha_than_the_merged_pr_head(repo):
+    cut, pr_head = merge_pr(repo, main_moves_first=False)
+    gh = FakeGitHub()
+    gh.pulls[cut] = [pr_entry(cut, pr_head)]
+    gh.add_run(pr_head, event="pull_request", run_sha="4" * 40)
+    assert not decide(repo, gh, release_on(repo, cut)).verified
+
+
+def test_evidence_b_rejects_a_run_that_is_not_a_pull_request_event(repo):
+    cut, pr_head = merge_pr(repo, main_moves_first=False)
+    gh = FakeGitHub()
+    gh.pulls[cut] = [pr_entry(cut, pr_head)]
+    gh.add_run(pr_head, event="schedule")
+    assert not decide(repo, gh, release_on(repo, cut)).verified
+
+
+def test_a_duplicated_result_job_must_be_green_every_time():
+    gh = FakeGitHub()
+    jobs = green_jobs() + [{"name": "Agent system tests", "conclusion": "failure", "steps": []}]
+    run_id = gh.add_run("a" * 40, jobs)
+    assert not cvt.full_green(gh, gh.runs["a" * 40][0])
+    assert run_id
 
 
 def test_evidence_b_rejects_a_fork_pull_request(repo):
