@@ -9,7 +9,7 @@ import pytest
 
 from looper.agents import agent_settings, api_v1, model_use_settings
 from looper.agents.agent_settings import AgentType, SettingsError, load_agent_settings
-from looper.agents.model_uses import REGISTRY, SideEffect, list_uses
+from looper.agents.model_uses import REGISTRY, Requirement, SideEffect, list_uses
 from looper.agents.ops import ErrorCode, OpError
 from looper.agents.runtimes import adapter
 from looper.agents.v1_domains import model_uses as api
@@ -289,5 +289,46 @@ def test_with_no_setting_every_use_resolves_as_it_did_before(monkeypatch) -> Non
             await _call("model_uses.clear", {"use_id": use_id, "acknowledge_invalidation": True})
         assert await pool.fetchval("SELECT count(*) FROM agent_setting_layers") == 0
         assert await agent_setting_layers.list_layers(None) == []
+
+    run_db(check, monkeypatch)
+
+
+def test_the_manager_use_warns_but_saves_when_its_runtime_cannot_run_restricted_sessions(
+        monkeypatch) -> None:
+    from looper.agents import session_routing
+    from looper.agents.v1_domains import global_settings
+
+    async def check(pool) -> None:
+        codex = await _codex_profile(pool)
+        monkeypatch.setattr(session_routing, "_routing_enabled", True)
+        # model_uses.set entry point: applied, never refused, with a typed warning.
+        body = await _call("model_uses.set", {"use_id": "manager", "profile_id": codex})
+        assert body["status"] == "applied" and body["affected_subscriptions"] == 0
+        assert body["warnings"][0]["reason"] == "restricted_sessions_unsupported"
+        assert body["warnings"][0]["fixes"] and all(body["warnings"][0]["fixes"])
+        assert api_v1.validate_arguments(_OP["model_uses.set"].result, body) == body
+        # The returned use row carries the same conditional requirement and typed problem.
+        assert Requirement.PLATFORM_TOOLS.value in body["use"]["requires"]
+        assert "restricted_sessions_unsupported" in body["use"]["problem"]
+        assert await _role_rows(pool) == [("manager", codex)]  # the explicit choice was stored
+        # agent_settings.update_role is the same state's other entry point: it warns too.
+        view = await agent_settings.update_role("manager", {"profile_id": codex})
+        assert view["warnings"][0]["reason"] == "restricted_sessions_unsupported"
+        assert api_v1.validate_arguments(global_settings.AGENT_SETTINGS, view) == view
+        # A non-manager role never gets this warning on the same switch.
+        worker_view = await agent_settings.update_role("worker", {"profile_id": _SONNET})
+        assert "warnings" not in worker_view
+        # A runtime that declares the mode: no warning on either entry point.
+        clean = await _call("model_uses.set", {"use_id": "manager", "profile_id": _SONNET})
+        assert "warnings" not in clean and Requirement.PLATFORM_TOOLS.value not in clean["use"]["requires"]
+        # Routing off again: the same codex profile saves with no warning and no conditional mark.
+        monkeypatch.setattr(session_routing, "_routing_enabled", False)
+        quiet = await _call("model_uses.set", {"use_id": "manager", "profile_id": codex})
+        assert "warnings" not in quiet
+        assert Requirement.PLATFORM_TOOLS.value not in quiet["use"]["requires"] and quiet["use"]["problem"] is None
+        # Clearing falls back to the built-in claude-code profile: no warning while routing is on either.
+        monkeypatch.setattr(session_routing, "_routing_enabled", True)
+        cleared = await _call("model_uses.clear", {"use_id": "manager"})
+        assert "warnings" not in cleared
 
     run_db(check, monkeypatch)

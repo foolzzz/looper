@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
@@ -32,6 +33,47 @@ _CONSUMER_STOP_GRACE_SEC = 5.0
 # takes 4–5 s (about 1.5 s of it lark-cli's own start and sign-in, the rest the platform's), the batch read of
 # the same message about 3 s; on a long merged forward the platform sometimes gives up after about 5 s.
 READ_FIRST_SECONDS = 7.0
+# One event is one JSON line on lark-cli's stdout. ASSUMPTION: no official figure for the open platform's event or
+# message body size was found (a text message is documented at roughly 150 KB, a rich post or card at roughly
+# 30 KB); JSON escaping can inflate that several times, so the default cap is 4 MiB. A longer line is never
+# buffered whole and never stops the stream: the transport reports it (``OVERSIZED_EVENT``, with the ids read from
+# the line's first bytes) and the channel fetches that message by id. asyncio's own default (64 KiB) is too small:
+# a pasted long text overran it and the resulting ValueError ended the whole consumer. The channel's
+# ``max_event_bytes`` setting changes the cap within these bounds.
+DEFAULT_MAX_EVENT_BYTES = 4 * 1024 * 1024
+MIN_MAX_EVENT_BYTES = 64 * 1024
+MAX_MAX_EVENT_BYTES = 64 * 1024 * 1024
+MAX_EVENT_LINE_BYTES = DEFAULT_MAX_EVENT_BYTES
+OVERSIZED_EVENT = "looper.oversized_event"
+_OVERSIZED_HEAD_BYTES = 4096
+_FIELD = r'"%s"\s*:\s*"([A-Za-z0-9_.\-]{1,128})"'
+_MESSAGE_ID = re.compile((_FIELD % "message_id").encode())
+_CHAT_ID = re.compile((_FIELD % "chat_id").encode())
+_CHAT_TYPE = re.compile((_FIELD % "chat_type").encode())
+_SENDER_ID = re.compile((_FIELD % "sender_id").encode())
+
+
+def event_line_cap(value: Any) -> int:
+    """The configured ``max_event_bytes`` when it is an integer within bounds; otherwise the default, with one
+    warning (a bad value never stops the channel)."""
+    if value is None:
+        return DEFAULT_MAX_EVENT_BYTES
+    if (isinstance(value, int) and not isinstance(value, bool)
+            and MIN_MAX_EVENT_BYTES <= value <= MAX_MAX_EVENT_BYTES):
+        return value
+    logger.warning("ignoring max_event_bytes=%r (an integer from %s to %s); using %s", value,
+                   MIN_MAX_EVENT_BYTES, MAX_MAX_EVENT_BYTES, DEFAULT_MAX_EVENT_BYTES)
+    return DEFAULT_MAX_EVENT_BYTES
+
+
+def _oversized_event(over: "_Oversized", limit: int) -> dict[str, Any]:
+    """What is known about a skipped line, from its bounded prefix only; a field cut by the prefix is unknown."""
+    def field(pattern: re.Pattern[bytes]) -> str:
+        found = pattern.search(over.head)
+        return found.group(1).decode("ascii") if found else ""
+
+    return {"type": OVERSIZED_EVENT, "message_id": field(_MESSAGE_ID), "chat_id": field(_CHAT_ID),
+            "chat_type": field(_CHAT_TYPE), "sender_id": field(_SENDER_ID), "size": over.size, "limit": limit}
 
 
 class LarkTransportKind(str, Enum):
@@ -199,6 +241,43 @@ class _OffLoopProcess:
         self._pipes.clear()
 
 
+@dataclass(frozen=True)
+class _Oversized:
+    """A line over the bound: its size and its first bytes (enough to name the message)."""
+    size: int
+    head: bytes
+
+
+async def _bounded_lines(reader: asyncio.StreamReader, limit: int) -> AsyncIterator[bytes | _Oversized]:
+    """Yield each newline-terminated line of ``reader``; a line longer than ``limit`` bytes is dropped while it
+    streams in (never held whole) and reported as one ``_Oversized``. The last line may lack its newline."""
+    line = bytearray()
+    skipped = 0
+    head = b""
+    while chunk := await reader.read(65536):
+        while chunk:
+            end = chunk.find(b"\n")
+            piece, chunk = (chunk, b"") if end < 0 else (chunk[:end], chunk[end + 1:])
+            if skipped:
+                skipped += len(piece)
+            else:
+                line += piece
+                if len(line) > limit:
+                    skipped, head = len(line), bytes(line[:_OVERSIZED_HEAD_BYTES])
+                    line.clear()
+            if end >= 0:
+                if skipped:
+                    yield _Oversized(skipped, head)
+                    skipped = 0
+                else:
+                    yield bytes(line)
+                    line.clear()
+    if skipped:
+        yield _Oversized(skipped, head)
+    elif line:
+        yield bytes(line)
+
+
 async def _spawn_consumer(argv: list[str], env: Mapping[str, str]) -> _OffLoopProcess:
     """Start ``lark-cli event consume`` off the loop thread (see ``lark_cli._spawn``)."""
     popen = await lark_cli._spawn(
@@ -242,8 +321,9 @@ class CliTransport:
 
     kind = LarkTransportKind.CLI
 
-    def __init__(self, profile: str = "") -> None:
+    def __init__(self, profile: str = "", *, max_event_bytes: int = DEFAULT_MAX_EVENT_BYTES) -> None:
         self._profile = profile
+        self._max_event_bytes = max_event_bytes
         self.consumer_started = asyncio.Event()
         self._history_chat_types: dict[str, str] = {}
         self.on_thread_activity: Callable[[str, str], Awaitable[None]] | None = None
@@ -460,8 +540,12 @@ class CliTransport:
         stderr_task = asyncio.create_task(_read_stderr())
         stopped = False
         try:
-            async for raw_line in process.stdout:
+            async for raw_line in _bounded_lines(process.stdout, self._max_event_bytes):
                 read_at = datetime.now(timezone.utc).isoformat() if chat_settings.metrics_enabled() else None
+                if isinstance(raw_line, _Oversized):
+                    # Handed to the channel, which fetches the message by id (or tells the sender); never silent.
+                    yield _oversized_event(raw_line, self._max_event_bytes)
+                    continue
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue

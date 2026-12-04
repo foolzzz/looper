@@ -5,7 +5,8 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { fetchResidentProfileSettings, updateResidentProfileSettings,
-  fetchVaultSettings, updateVaultSettings, type VaultSettings } from "@/lib/api";
+  fetchVaultSettings, updateVaultSettings, type SettingWarning, type VaultSettings } from "@/lib/api";
+import { SettingWarnings } from "@/components/setting-warnings";
 import { errorText } from "@/lib/use-action";
 
 export function VaultSettingsSection() {
@@ -243,6 +244,7 @@ export function VaultSettingsSection() {
 function ResidentProfileSwitch() {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [isolation, setIsolation] = useState<string | null>(null);
+  const [warnings, setWarnings] = useState<SettingWarning[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -264,6 +266,7 @@ function ResidentProfileSwitch() {
       const view = await updateResidentProfileSettings(next);
       setEnabled(view.enabled);
       setIsolation(view.group_isolation_reason);
+      setWarnings(next ? (view.warnings ?? []) : []);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -281,6 +284,7 @@ function ResidentProfileSwitch() {
       <Switch label="管家常驻画像" checked={enabled ?? false} disabled={enabled === null || saving}
               onChange={(next) => void save(next)} />
     </div>
+    <SettingWarnings warnings={warnings} />
     {error && <div className="space-y-2">
       <p role="alert" className="break-words text-sm text-destructive">{error}</p>
       {enabled === null && <Button type="button" variant="outline" onClick={() => setAttempt((n) => n + 1)}>重试画像设置</Button>}

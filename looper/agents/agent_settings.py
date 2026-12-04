@@ -1551,7 +1551,15 @@ async def update_role(role: str, data: Any, *,
     # A save that sets or clears the processor's profile says which provider the subscriptions' next runs go to.
     before = await _provider_snapshot() if agent is AgentType.PROCESSOR and "profile_id" in values else None
     await agent_setting_layers.put_layer(Layer.ROLE.value, agent.value, None, values, expected_env=expected_env)
-    return {**await settings_view(), **await _provider_notices(before)}
+    view = await settings_view()
+    if agent is AgentType.MANAGER and "profile_id" in values:
+        # The default Manager's Agent Profile save: warn, never refuse, when its runtime cannot run the
+        # restricted (platform-tools-only) sessions that routing or the operator profile can now start.
+        from .model_uses import manager_restricted_session_warning
+
+        if warning := await manager_restricted_session_warning():
+            view["warnings"] = [warning]
+    return {**view, **await _provider_notices(before)}
 
 
 async def _provider_snapshot(project_id: str | None = None) -> Any:

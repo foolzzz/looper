@@ -144,7 +144,15 @@ async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal
         raise OpError(ErrorCode.INVALID, str(exc), details={"reason": "incompatible_profile"}) from None
     logger.info("model use %s: role profile %s -> %s, %d subscription confirmations invalidated, by %s",
                 use.id, before, new.id if new is not None else None, count, principal)
-    return await _result(use, APPLIED, count, processor_provider_notice.carried(saved))
+    result = await _result(use, APPLIED, count, processor_provider_notice.carried(saved))
+    if use.role is AgentType.MANAGER:
+        # Same write path as agent_settings.update_role: the manager use row warns about the restricted
+        # sessions the chosen runtime cannot start. The write is never refused on this advisory check.
+        from .model_uses import manager_restricted_session_warning
+
+        if warning := await manager_restricted_session_warning():
+            result["warnings"] = [warning]
+    return result
 
 
 async def set_use(use_id: str, profile_id: str, *, acknowledge: bool = False, principal: str = "operator",

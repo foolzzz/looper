@@ -100,12 +100,17 @@ _CLEAR_DESCRIPTION = (
 )
 _USE_ID = {**_STR, "description": "A use id from model_uses.list."}
 _ACK = {**_BOOL, "description": "true to accept that confirmed subscriptions must be confirmed again."}
+_SETTING_WARNING = _object({
+    "reason": {"type": "string", "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value]},
+    "message": _STR, "fixes": _array(_STR),
+}, closed=True)
 _WRITE_RESULT = _object({
     "use_id": _STR,
     "status": {"type": "string", "enum": [APPLIED, NEEDS_ACKNOWLEDGEMENT]},
     "affected_subscriptions": _INT,
     "use": _USE,
     **PROVIDER_NOTICES,
+    "warnings": _array(_SETTING_WARNING),
 }, ["use_id", "status", "affected_subscriptions", "use"], closed=True)
 
 RESULTS: dict = {}

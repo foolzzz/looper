@@ -7,9 +7,15 @@ from ...db import role_configs
 from .. import agent_settings, api_v1, env_guard
 from ..acp_guards import refuse_client_selection
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL, _OBJ, _NULL_OBJ
+from ..model_uses import Incompatibility
 from ..ops import ErrorCode, OpError
 from ..ops.config import answered
 from ..ops.settings import _Place, _checked, _layers, _raises_a_cap, _shown_value, LIMIT_NOTE
+
+_SETTING_WARNING = _object({
+    "reason": {"type": "string", "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value]},
+    "message": _STR, "fixes": _array(_STR),
+}, closed=True)
 
 # The shared role list: role configurations (prompt, turns, timeout, Enabled), profiles and the registry.
 ROLE = {"type": "string", "enum": [role.value for role in agent_settings.GLOBAL_ROLES
@@ -69,6 +75,7 @@ AGENT_SETTINGS = _object({
         "value": _STR, "source": {"enum": ["builtin", "system"]}}, closed=True)}, closed=True),
     "roles": _object({role: LAYER_STATE for role in GLOBAL_ROLE["enum"]}, closed=True),
     **PROVIDER_NOTICES,
+    "warnings": _array(_SETTING_WARNING),
 }, ["limits", "system", "roles"], closed=True)
 PROJECT_AGENT_SETTINGS = _object({
     "project_id": _STR, "limits": SETTING_LIMITS,
