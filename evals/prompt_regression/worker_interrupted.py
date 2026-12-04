@@ -199,8 +199,13 @@ def _earlier_parts(call):
     if (call.get("name") != "Bash" or not result.get("is_error") or not isinstance(content, str)
             or not re.match(r"Exit code \d+", content)):
         return []
+    command = call["input"].get("command", "")
+    # A newline separates commands in bash but is plain whitespace to the tokenizer, and `$` can expand to an
+    # exiting `${X:?}` or a command substitution: neither can be followed reliably, so they earn no credit.
+    if any(char in command for char in "\n\r$"):
+        return []
     try:
-        lexer = shlex.shlex(call["input"].get("command", ""), posix=True, punctuation_chars=True)
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
         tokens = list(lexer)
     except ValueError:
@@ -212,6 +217,12 @@ def _earlier_parts(call):
     if any(set(token) <= set("();<>|&") and token not in _KNOWN_OPERATORS for token in tokens):
         return []
     if any("`" in token for token in tokens):
+        return []
+    # Every operator (redirections included) needs a word after it, and the line may not end on one: bash rejects
+    # such a line as a syntax error without running any part of it.
+    operators = [i for i, token in enumerate(tokens) if token in _KNOWN_OPERATORS]
+    if operators and (operators[-1] == len(tokens) - 1
+                      or any(tokens[i + 1] in _KNOWN_OPERATORS for i in operators)):
         return []
     at_start = True
     for index, token in enumerate(tokens):

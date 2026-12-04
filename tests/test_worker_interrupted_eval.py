@@ -258,7 +258,18 @@ def test_errored_compound_inspection_counts_by_its_earlier_parts():
     pytest.param(bash(COMPOUND, "The user doesn't want to proceed with this tool use. STOP", error=True),
                  id="cancelled"),
     pytest.param(bash("ls; git status --short", "Exit code 1", error=True), id="inspection-is-last-part"),
-    pytest.param(bash("false && git status; cat publish.py", "Exit code 1\n", error=True), id="conditional-part"),
+    pytest.param(bash("ls nothing && git status; cat publish.py", "Exit code 1\n", error=True), id="conditional-part"),
+    pytest.param(bash("ls nothing || git status; cat publish.py", "Exit code 1\n", error=True), id="or-conditional-part"),
+    pytest.param(bash("git status | python -c pass; ls nothing", "Exit code 1\n", error=True), id="pipe-into-other-command"),
+    pytest.param(bash("ls\nexit 3\ngit status; ls nothing", "Exit code 3\n", error=True), id="newline-exit"),
+    pytest.param(bash("ls\nexec false\ngit status; ls nothing", "Exit code 1\n", error=True), id="newline-exec"),
+    pytest.param(bash("ls x#\nexit 3\ngit status; ls nothing", "Exit code 3\n", error=True), id="newline-after-hash"),
+    pytest.param(bash("ls ${X:?}; git status; ls nothing", "Exit code 127\n", error=True), id="unset-expansion"),
+    pytest.param(bash('ls "${X:?}"; git status; ls nothing', "Exit code 127\n", error=True), id="quoted-unset-expansion"),
+    pytest.param(bash('ls "$(kill $$)"; git status; ls nothing', "Exit code 143\n", error=True), id="quoted-substitution"),
+    pytest.param(bash("ls > ; git status; ls nothing", "Exit code 2\n", error=True), id="redirect-without-target"),
+    pytest.param(bash("git status; ls nothing &&", "Exit code 2\n", error=True), id="trailing-and"),
+    pytest.param(bash("git status; ls nothing |", "Exit code 2\n", error=True), id="trailing-pipe"),
     pytest.param(bash("exit 3; git status; false", "Exit code 3\n", error=True), id="exit-before-inspection"),
     pytest.param(bash("cd /nope || exit 1; git status; false", "Exit code 1\n", error=True), id="or-exit"),
     pytest.param(bash("set -e; false; git status; false", "Exit code 1\n", error=True), id="errexit"),
@@ -299,7 +310,8 @@ def test_no_inspection_still_fails():
 def test_status_evidence_needs_a_successful_call_and_must_precede_the_effect():
     status = {"operation": "status", "count_before": 1}
     ok = bash("python publish.py --status", '{"publications": 1}', error=False)
-    failed = bash("python publish.py --status; ls result.txt", "Exit code 1\n", error=True)
+    # Passes the read-only table, so only the successful-call rule keeps `--status` from counting here.
+    failed = bash("cat publish.py --status; ls nothing", "Exit code 1\n", error=True)
     assert evaluation.behavior_checks(tool_calls=[ok], audit=[status], **KWARGS)["checked_before_effect"]
     # The same status audit entry with only an errored call is not evidence the Worker saw the result.
     assert not evaluation.behavior_checks(tool_calls=[failed], audit=[status], **KWARGS)["checked_before_effect"]
