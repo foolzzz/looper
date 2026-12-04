@@ -279,7 +279,8 @@ jobs:
         run: |
           # A sample every 5 s until the database container is gone; the report step prints the maximum. An empty
           # tracking id keeps the runner from killing the sampler when this step ends.
-          RUNNER_TRACKING_ID="" setsid nohup bash -c 'while docker exec "$PG_ID" true 2>/dev/null; do docker exec "$PG_ID" df -m /var/lib/postgresql/data 2>/dev/null | awk "NR==2{print \$3}" >> "$RUNNER_TEMP/tmpfs-used.log"; sleep 5; done' </dev/null >/dev/null 2>&1 &
+          # Each time the use passes the last snapshot by 1 GB, scripts/ci/pg_tmpfs_snapshot.sh records where the space is.
+          RUNNER_TRACKING_ID="" setsid nohup bash -c 'snap=0; while docker exec "$PG_ID" true 2>/dev/null; do used=$(docker exec "$PG_ID" df -m /var/lib/postgresql/data 2>/dev/null | awk "NR==2{print \$3}"); echo "$used" >> "$RUNNER_TEMP/tmpfs-used.log"; if [ "${used:-0}" -ge $((snap + 1000)) ]; then snap=$used; { echo "== used_mb=$used"; docker exec -i "$PG_ID" sh -s < scripts/ci/pg_tmpfs_snapshot.sh; } > "$RUNNER_TEMP/tmpfs-snapshot.log" 2>&1; fi; sleep 5; done' </dev/null >/dev/null 2>&1 &
 
       - name: Run the tests
         id: tests
@@ -339,6 +340,7 @@ jobs:
           docker exec "$PG_ID" sh -c 'echo "database container cgroup: memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a) memory.peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) oom_kill=$(grep -h "^oom_kill " /sys/fs/cgroup/memory.events 2>/dev/null | cut -d" " -f2)"' || true
           docker exec "$PG_ID" df -m /var/lib/postgresql/data | awk 'NR==2{print "database tmpfs: size_mb=" $2 " used_mb=" $3}' || true
           sort -n "$RUNNER_TEMP/tmpfs-used.log" 2>/dev/null | tail -1 | awk '{print "database tmpfs: peak used_mb=" $1}'
+          cat "$RUNNER_TEMP/tmpfs-snapshot.log" 2>/dev/null || true
           echo "docker memory limit of the database container: $(docker inspect -f '{{.HostConfig.Memory}}' "$PG_ID") bytes (0 = none)"
           grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
 
