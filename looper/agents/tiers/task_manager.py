@@ -23,7 +23,6 @@ from .. import (task_manager_alerts, task_manager_runtime, task_manager_denials,
 from .. import git_confinement, git_jail, task_workspaces
 from ..agent_settings import Access, AgentType, Launch
 from ..claude_cli import ClaudeRunRecorder, ResidentClaude
-from ..knowledge import AgentKnowledge
 from ..library import EMPTY_LIBRARY
 from ..project_execution import ProjectExecution
 from ..run_usage import Usage
@@ -458,7 +457,7 @@ class TaskManagerAgent:
         async def configure() -> Launch:
             library, hook = EMPTY_LIBRARY, None
             if hosted:
-                return await self._configure_hosted(settings, direct, links)
+                return await self._configure_hosted(settings, direct)
             if self.pool.ops is not None:
                 if self.token is None:
                     self.token = self.pool.ops.issue(self.task_id)
@@ -553,7 +552,7 @@ class TaskManagerAgent:
         # allowlist and the read deny list: a change in any of them restarts the session.
         settings_file = command[command.index("--settings") + 1] if "--settings" in command else ""
         signature = (self.mode, reopened.work_dir, launch.profile.id, launch.model, launch.effort, launch.profile.provider, prompt.sha256, settings_file,
-                     task_conversations_settings.manager_mcp() if direct else (), tuple(links) if hosted else ())
+                     task_conversations_settings.manager_mcp() if direct else ())
         async with self.pool._available:
             notified = False
             while not await self.pool._slot(self):
@@ -633,9 +632,10 @@ class TaskManagerAgent:
             self.resident = _TaskRunnerResident(self, runtime) if hosted else _TaskResident(self)
         self.hosted = hosted
 
-    async def _configure_hosted(self, settings: Any, direct: bool, links: Sequence[str]) -> Launch:
-        """The launch of a runner-hosted session: no MCP configuration, no hook, the task's own token for its tools,
-        and the task's links as the only directories beside the task directory."""
+    async def _configure_hosted(self, settings: Any, direct: bool) -> Launch:
+        """The launch of a runner-hosted session: no MCP configuration, no hook, the task's own token for its tools.
+        Its file tools reach the task directory only: the project's links are paths relative to the source checkout,
+        which a task directory holds as links, and are not directories the runner may add."""
         runtime = ADAPTERS[settings.profile.runtime.type]
         if outbound_hook.known_enabled() and not runtime.tool_hook:
             # The review hooks every tool call; a runtime it cannot hook does not run the task Manager while it is on.
@@ -651,8 +651,7 @@ class TaskManagerAgent:
             self.token = self.pool.ops.issue(self.task_id)
         self.mcp_fingerprints = {}
         return Launch(settings=settings, library=EMPTY_LIBRARY, role=AgentType.TASK_MANAGER,
-                      access=Access.FULL if direct else Access.READ_ONLY,
-                      knowledge=AgentKnowledge(add_dirs=tuple(links)))
+                      access=Access.FULL if direct else Access.READ_ONLY)
 
     def _expected_tools(self) -> list[str]:
         return sorted(RUN_TOOLS if self.mode == "direct" else READ_ONLY_TOOLS)
@@ -689,9 +688,9 @@ class TaskManagerAgent:
         """The runner's startup report must name exactly the built-in tools and the directories Looper asked for; a
         runner that reports nothing (an older one) does not pass."""
         report = self.resident.startup_report
-        roots = [os.path.realpath(reopened.work_dir), *(os.path.realpath(path) for path in self.links)]
+        roots = [os.path.realpath(reopened.work_dir)]
         if (not isinstance(report, Mapping) or list(report.get("tools") or ()) != self._expected_tools()
-                or not report.get("roots") or report["roots"][0] != roots[0] or set(report["roots"]) != set(roots)):
+                or list(report.get("roots") or ()) != roots):
             await self._refuse_runner(f"tools/roots report {report!r} does not match {self._expected_tools()} {roots}",
                                       self.started_for_turn or "turn")
 

@@ -134,10 +134,10 @@ class DshRunnerRuntime(DshRuntime):
                 raise RuntimeUnsupported("DSH restricts only a Manager session to platform tools")
             builtin, add_dirs = (), ()
         elif launch.role is AgentType.TASK_MANAGER:
-            # The task Manager may touch its task directory and the task's links, nothing else: the tier puts exactly
-            # the links into ``knowledge.add_dirs`` and no read directory is added.
+            # The task Manager's file tools reach its task directory (the session's working directory) and nothing
+            # else: no knowledge, read or link directory is added, whatever the launch carries.
             builtin = READ_ONLY_TOOLS if launch.read_only else RUN_TOOLS
-            add_dirs = tuple(launch.knowledge.add_dirs)
+            add_dirs = ()
         else:
             builtin = READ_ONLY_TOOLS if launch.read_only else RUN_TOOLS
             add_dirs = (*launch.knowledge.add_dirs, *launch.read_dirs)
