@@ -238,7 +238,8 @@ def test_explicit_off_hides_on_request_recognition(monkeypatch: pytest.MonkeyPat
     run_db(check, monkeypatch)
 
 
-def _capture_notices(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str | None]]:
+def _capture_notices(monkeypatch: pytest.MonkeyPatch, *, chat: bool = True) -> list[tuple[str, str | None]]:
+    """Capture what the dashboard chat would get; ``chat=False``: no dashboard chat is set."""
     from looper.agents import admission_notices, gate_service
 
     sent: list[tuple[str, str | None]] = []
@@ -248,6 +249,8 @@ def _capture_notices(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str | N
         return True, None
 
     async def target():
+        if not chat:
+            return None
         return SimpleNamespace(channel_id="synthetic-channel", target=SimpleNamespace(id="synthetic-chat", group=False))
 
     monkeypatch.setattr(admission_notices, "_sender", send)
@@ -255,35 +258,112 @@ def _capture_notices(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str | N
     return sent
 
 
+# The preset daily budgets (subscriptions.preset) and the default on-request recognition cap.
+_BUDGET = {"leads": "$10", "intents": "$3"}
+
+
+def _assert_spend_and_off_switches(text: str, kind: str) -> None:
+    assert f"每天最多花 {_BUDGET[kind]}" in text  # the subscription's own daily budget
+    assert "每 24 小时最多花 $5" in text  # the on-request recognition cap
+    assert f"loopercli {kind} settings-put --no-enabled" in text
+    assert "loopercli intent-recognitions settings-put --no-enabled" in text
+    assert "loopercli intent-recognitions settings-put --daily-cap-usd 0" in text
+
+
+async def _needs_you_notice(kind: str) -> dict | None:
+    section = next(item for item in (await attention.collect())["sections"] if item["kind"] == "deliveries")
+    return next((item for item in section["items"] if item["key"] == f"message_default_on:{kind}"), None)
+
+
+async def _upgraded(env, kind: str) -> str:
+    from tests.test_extraction_db import extractor
+
+    sid = await extractor(env, kind)  # created and confirmed while the switch was set
+    # The stored state before switches defaulted to on: a confirmed, enabled subscription and no switch row.
+    await env.pool.execute("DELETE FROM system_settings WHERE key = $1", f"{kind}.enabled")
+    await stream.add(env.pool, "please look at this", chat_id="oc_dm", kind="p2p", sent_at=stream.minutes_ago(env, 5))
+    return sid
+
+
 @pytest.mark.parametrize("kind", ["leads", "intents"])
 def test_an_upgraded_install_with_a_confirmed_subscription_and_no_switch_row_extracts_and_says_so_once(
         monkeypatch: pytest.MonkeyPatch, tmp_path, kind: str) -> None:
     from looper.agents import message_parts as parts
-    from tests.test_extraction_db import cursor, extractor, fire, scenario, switch
+    from tests.test_extraction_db import cursor, fire, scenario
 
     sent = _capture_notices(monkeypatch)
 
     async def check(env, poster, fake) -> None:
-        sid = await extractor(env, kind)  # created and confirmed while the switch was set
-        # The stored state before switches defaulted to on: a confirmed, enabled subscription and no switch row.
-        await env.pool.execute("DELETE FROM system_settings WHERE key = $1", f"{kind}.enabled")
+        sid = await _upgraded(env, kind)
         assert (await parts.extraction_state(env.pool)).present
-        await stream.add(env.pool, "please look at this", chat_id="oc_dm", kind="p2p", sent_at=stream.minutes_ago(env, 5))
         before = await cursor(env, sid)
         assert (await fire(env, sid))["status"] == "completed" and len(fake.calls) == 1
         assert await cursor(env, sid) > before
         [(text, key)] = sent
-        assert "settings-put --no-enabled" in text
-        assert key == f"message_default_on_notice:{kind}"
+        _assert_spend_and_off_switches(text, kind)
+        assert key == f"message_default_on_sent:{kind}"
+        item = await _needs_you_notice(kind)  # the stored notice, listed whether or not a chat is set
+        assert item is not None and item["facts"]["fix"] == text and item["href"] == f"#schedules/{sid}"
         await stream.add(env.pool, "and this too", chat_id="oc_dm", kind="p2p", sent_at=stream.minutes_ago(env, 3))
         assert (await fire(env, sid))["status"] == "completed" and len(fake.calls) == 2
         assert len(sent) == 1  # once
+        assert [row["kind"] for row in await parts.notices(env.pool)] == [kind]
+
+    scenario(check, monkeypatch, tmp_path, reply="NONE")
+
+
+@pytest.mark.parametrize("kind", ["leads", "intents"])
+def test_without_a_dashboard_chat_the_notice_is_stored_for_needs_you_before_anything_is_spent(
+        monkeypatch: pytest.MonkeyPatch, tmp_path, kind: str) -> None:
+    from looper.agents import message_parts as parts
+    from tests.test_extraction_db import fire, scenario
+
+    sent = _capture_notices(monkeypatch, chat=False)
+
+    async def check(env, poster, fake) -> None:
+        sid = await _upgraded(env, kind)
+        assert await _needs_you_notice(kind) is None
+        assert (await fire(env, sid))["status"] == "completed" and len(fake.calls) == 1
+        assert sent == []  # no dashboard chat: nothing is sent, but the notice is stored
+        item = await _needs_you_notice(kind)
+        assert item is not None and item["facts"]["source"] == "message_default_on"
+        _assert_spend_and_off_switches(item["facts"]["fix"], kind)
+        assert [row["schedule_id"] for row in await parts.notices(env.pool)] == [sid]
+
+    scenario(check, monkeypatch, tmp_path, reply="NONE")
+
+
+@pytest.mark.parametrize("kind", ["leads", "intents"])
+def test_a_notice_that_cannot_be_stored_means_no_extraction(
+        monkeypatch: pytest.MonkeyPatch, tmp_path, kind: str) -> None:
+    from looper.agents import message_parts as parts
+    from tests.test_extraction_db import cursor, fire, scenario
+
+    sent = _capture_notices(monkeypatch)
+    store = parts._write_notice
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("synthetic write failure")
+
+    async def check(env, poster, fake) -> None:
+        sid = await _upgraded(env, kind)
+        before = await cursor(env, sid)
+        monkeypatch.setattr(parts, "_write_notice", broken)
+        run = await fire(env, sid)
+        assert run["status"] == "failed" and "could not be stored" in run["error"]
+        assert len(fake.calls) == 0 and sent == []  # nothing spent, nothing said
+        assert await cursor(env, sid) == before  # the next run reads the window again
+        assert await parts.notices(env.pool) == []
+        monkeypatch.setattr(parts, "_write_notice", store)  # the write works again: the next run spends
+        assert (await fire(env, sid))["status"] == "completed" and len(fake.calls) == 1
+        assert await cursor(env, sid) > before and len(sent) == 1
 
     scenario(check, monkeypatch, tmp_path, reply="NONE")
 
 
 @pytest.mark.parametrize("kind", ["leads", "intents"])
 def test_a_stored_switch_value_means_no_default_on_notice(monkeypatch: pytest.MonkeyPatch, tmp_path, kind: str) -> None:
+    from looper.agents import message_parts as parts
     from tests.test_extraction_db import extractor, fire, scenario
 
     sent = _capture_notices(monkeypatch)
@@ -292,6 +372,6 @@ def test_a_stored_switch_value_means_no_default_on_notice(monkeypatch: pytest.Mo
         sid = await extractor(env, kind)  # the switch is stored as true
         await stream.add(env.pool, "please look at this", chat_id="oc_dm", kind="p2p", sent_at=stream.minutes_ago(env, 5))
         assert (await fire(env, sid))["status"] == "completed" and len(fake.calls) == 1
-        assert sent == []
+        assert sent == [] and await parts.notices(env.pool) == [] and await _needs_you_notice(kind) is None
 
     scenario(check, monkeypatch, tmp_path, reply="NONE")

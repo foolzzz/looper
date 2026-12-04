@@ -1155,8 +1155,11 @@ async def execute(runs: Any, run_id: str, schedule: Mapping[str, Any], stream: M
     if runs._runtime_root is None:
         await end(status="failed", outcome="failed", error="this server cannot run a processor")
         return False
-    if kind in ("leads", "intents"):
-        await message_parts.announce_default_on(kind, pool)
+    # A run that spends only because the switch defaults to on first stores the operator's notice; no notice, no spend.
+    if kind in ("leads", "intents") and not await message_parts.default_on_notice(kind, schedule, pool):
+        await end(status="failed", outcome="failed", error="nothing was extracted: the notice that this switch is on "
+                  "by default could not be stored; the next run reads this window again")
+        return False
     now = runs._clock()
     classification = await leads_model.classification_snapshot(pool) if kind == "intents" else None
     rules_on = bool(classification and classification.types_on)

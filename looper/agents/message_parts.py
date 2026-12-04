@@ -15,7 +15,9 @@ Each state is read again on every use (the next Manager turn, the next settings 
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -116,25 +118,78 @@ async def views(db: Any = None) -> list[dict[str, Any]]:
 
 
 _DEFAULT_ON_KEYS = {"leads": leads_model.LEADS_ENABLED_KEY, "intents": leads_model.INTENTS_ENABLED_KEY}
+_NAMES = {"leads": "消息线索", "intents": "意图识别"}
+# The durable notice of each kind, one row per kind: the Needs-you summary lists it (deliveries) until acknowledged.
+NOTICE_PREFIX = "message_default_on_notice:"
+OFF_COMMANDS = {"leads": "loopercli leads settings-put --no-enabled",
+                "intents": "loopercli intents settings-put --no-enabled"}
+RECOGNITION_OFF_COMMAND = "loopercli intent-recognitions settings-put --no-enabled"
+RECOGNITION_CAP_COMMAND = "loopercli intent-recognitions settings-put --daily-cap-usd 0"
 
 
-async def announce_default_on(kind: str, db: Any = None) -> None:
-    """Tell the operator once per kind, at the first extraction run, that it runs only because the switch has no stored
-    value (an install that confirmed a subscription before the switches defaulted to on). Best effort: never raises,
-    and a run does not wait on a failed send."""
+def _usd(value: Any) -> str:
+    return f"${float(value):g}"
+
+
+async def default_on_notice_text(kind: str, schedule: Mapping[str, Any], db: Any = None) -> str:
+    """What the operator is told: what now spends, this subscription's own daily budget, the on-request recognition
+    cap, and how to turn each off."""
+    name, label = _NAMES[kind], schedule.get("name") or schedule["id"]
+    budget = schedule.get("daily_budget_usd")
+    per_day = (f"订阅『{label}』每天最多花 {_usd(budget)}（它的每日预算；每个同类订阅各按自己的每日预算）"
+               if budget is not None else f"订阅『{label}』没有设每日预算")
+    cap = await leads_model.on_request_daily_cap(db)
+    return (f"{name}的开关没有存过值，升级后默认开启：已确认的{name}订阅现在开始运行并产生模型花费。{per_day}；"
+            f"按需识别每 24 小时最多花 {_usd(cap)}（intents.on_request.daily_cap_usd）。"
+            f"关闭{name}：{OFF_COMMANDS[kind]}；关闭按需识别：{RECOGNITION_OFF_COMMAND}，"
+            f"或把它的上限设为 0：{RECOGNITION_CAP_COMMAND}。")
+
+
+async def _write_notice(db: Any, kind: str, value: str) -> bool:
+    """Store the kind's notice unless it is stored already: True when this call stored it."""
+    return await _pool(db).fetchval(
+        "INSERT INTO system_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING RETURNING true",
+        NOTICE_PREFIX + kind, value) is True
+
+
+async def default_on_notice(kind: str, schedule: Mapping[str, Any], db: Any = None) -> bool:
+    """Whether a paid ``kind`` run may call its processor, as far as the default-on notice goes.
+
+    A run that extracts only because the switch has no stored value (an install that confirmed a subscription before
+    the switches defaulted to on) first stores the kind's notice, once per kind, in the database: the Needs-you
+    summary lists it whether or not a dashboard chat is set. Only a stored notice lets the run spend; when it cannot
+    be stored the run extracts nothing (False) and the next run tries again. A stored switch value needs no notice.
+    The dashboard chat, when one is set, also gets the text once; that send is best effort."""
     key = _DEFAULT_ON_KEYS.get(kind)
     if key is None:
-        return
+        return True
     try:
         from ..db import system_settings
-        from . import admission_notices
 
         if key in await system_settings.get_settings([key], pool=db):
-            return
-        command = f"loopercli {'leads' if kind == 'leads' else 'intents'} settings-put --no-enabled"
-        await admission_notices.operator_notice(
-            f"message_default_on_notice:{kind}",
-            f"{'消息线索' if kind == 'leads' else '意图识别'}的开关没有存过值，升级后默认开启，已确认的订阅现在开始运行并产生模型花费。"
-            f"要关闭：{command}")
+            return True
+        text = await default_on_notice_text(kind, schedule, db)
+        stored = await _write_notice(db, kind, json.dumps(
+            {"kind": kind, "schedule_id": schedule["id"], "text": text}, ensure_ascii=False))
     except Exception:
-        logger.warning("could not announce the default-on %s run", kind, exc_info=True)
+        logger.error("could not store the default-on %s notice; this run extracts nothing", kind, exc_info=True)
+        return False
+    if stored:
+        logger.warning("default-on %s extraction starts: %s", kind, text)
+        from . import admission_notices
+
+        await admission_notices.operator_notice(f"message_default_on_sent:{kind}", text)
+    return True
+
+
+async def notices(db: Any = None) -> list[dict[str, Any]]:
+    """The stored default-on notices, oldest first: kind, schedule id, text and when it was stored."""
+    rows = await _pool(db).fetch("SELECT key, value, updated_at FROM system_settings WHERE starts_with(key, $1) "
+                                 "ORDER BY updated_at, key", NOTICE_PREFIX)
+    found = []
+    for row in rows:
+        value = json.loads(row["value"])
+        if value.get("kind") in _NAMES:
+            found.append({"kind": value["kind"], "name": _NAMES[value["kind"]], "schedule_id": value.get("schedule_id"),
+                          "text": value.get("text") or "", "since": row["updated_at"]})
+    return found
