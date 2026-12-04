@@ -236,13 +236,14 @@ agent 和服务以同一个系统用户运行，本 PR 不改这一点。这里�
 ### 7.1 默认安全：首装凭证与启动判定（D6）
 
 - 绑定地址分两类：只有 127/8、`::1`、`localhost` 算回环，其余（`0.0.0.0`、`::`、空串、局域网或公网地址、任何主机名）一律按暴露处理。`looper/agents/exposure.py::decide` 是纯函数：
-  - 回环且没有可用密码：启动，同一个 runtime root 只提示一次（标记文件 `auth-notice-v1`，提示同时出现在自检里）；
+  - 回环且没有可用密码：启动，同一个 runtime root 只提示一次（标记文件 `auth-notice-v1`，只写服务日志，不进自检、`service status` 和 dashboard）；
   - 暴露且没有可用密码：拒绝启动，在监听、连数据库之前退出；
   - 暴露、有密码、`public_url` 不是 https：启动，每次启动都告警；其余：正常启动。
 - 全新 runtime root（没有 `operator-token`）第一次启动，在同一把 root 锁里生成随机用户名（`looper-` 加 8 位十六进制）和 24 个字符的随机密码；token 已存在就永不生成，已有安装不被强制，并发启动只生成一次。哈希写入 `operator-password`，明文写入 0600 的 `sign-in-credentials`，改密码（CLI 或 API 的 set/clear）时删除它。`looper auth show-password` 读它，`looper auth set-password --generate` 给已有安装补一对。日志和 `looper serve` 的输出里没有用户名、密码，只有一句指向这个文件的话。
 - `looper service install` 在 TTY 上显示一次凭证，并在没有 client 文件时调用 `loopercli login --local`：它用 operator token 走回环向本机服务申请一个 `lpc_` 客户端 token，验证后以 0600 写入 client 文件，operator token 不写进去。
 - `looper service install/restart/upgrade` 在停服务之前做同一个判定；upgrade 还让目标版本自带的 `exposure` 先判一遍（目标版本带这个模块时）。
 - 登录页不再预填用户名。
+- **v2.15.56/57 兼容钩子（不要当死代码删）**：这两个版本的 `looper service upgrade` 在停服务之前，用目标版本的 `ops_config.read_file` 检查 ops 文件，遇到 `OpsConfigError` 就中止。`read_file` 通过调用方栈帧识别这段旧脚本（顶层是 `__main__`，有 `done`、`sources`，`ops_file` 等于被读的路径，且没有 `runtime_root`），只对“暴露绑定、有 token、没有密码”拒绝，提示用旧版有的 `looper auth set-password`。其他调用方（serve、auth、service status/stop）不受影响，所以拒绝不会挡住修复。ops 文件不在 `<root>/ops/server.toml` 时 runtime root 未知，不检查（靠发布说明）；`--skip-ops-check` 可绕过。升级来源不再有 v2.15.56/57 时可以删除。
 
 ## 8. 待办
 

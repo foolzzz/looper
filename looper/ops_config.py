@@ -391,14 +391,17 @@ def _refuse_for_older_upgrade_check(path: Path, values: dict[str, Any]) -> None:
     """
     caller = sys._getframe(2).f_globals  # read_file's caller
     if (caller.get("__name__") != "__main__" or not callable(caller.get("done"))
-            or not isinstance(caller.get("sources"), str) or caller.get("ops_file") != str(path)
+            or not isinstance(caller.get("sources"), str) or Path(caller.get("ops_file") or "") != path
             or "runtime_root" in caller):
         return
     from .agents import exposure
 
-    root = path.parent.parent if path.parent.name == "ops" and path.name == "server.toml" else runtime_root()[0]
+    if not (path.parent.name == "ops" and path.name == "server.toml"):
+        return  # a --config outside <root>/ops: the unit's runtime root is unknown here, so the release notes cover it
     verdict = exposure.preflight(types.SimpleNamespace(host=values.get("host", DEFAULT_HOST),
-                                                       public_url=values.get("public_url", ""), runtime_root=root))
+                                                       public_url=values.get("public_url", ""),
+                                                       runtime_root=path.parent.parent),
+                                 set_password_command=exposure.OLDER_CLI_SET_PASSWORD_COMMAND)
     if verdict.kind is exposure.Kind.REFUSE:
         raise OpsConfigError(verdict.message)
 

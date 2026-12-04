@@ -17,6 +17,8 @@ from . import operator_auth
 from .request_guard import is_loopback
 
 SET_PASSWORD_COMMAND = "looper auth set-password --generate"
+# v2.15.56/57 (which show the refusal through their upgrade check) have no --generate.
+OLDER_CLI_SET_PASSWORD_COMMAND = "looper auth set-password"
 
 NOTICE = ('Looper now creates a dashboard password on first install. This installation has none and keeps working as '
           'before: browsers on this machine sign in with "looper dashboard". To sign in from another machine, run '
@@ -64,7 +66,8 @@ def password_state(runtime_root: Path) -> tuple[PasswordState, str]:
     return (PasswordState.SET, "") if record is not None else (PasswordState.NONE, "")
 
 
-def decide(ops: Any, state: PasswordState, detail: str = "") -> Verdict:
+def decide(ops: Any, state: PasswordState, detail: str = "", *,
+           set_password_command: str = SET_PASSWORD_COMMAND) -> Verdict:
     """The verdict for ``ops`` (anything with ``host``, ``public_url`` and ``runtime_root``) and the password state."""
     host = str(ops.host)
     if state is PasswordState.SET:
@@ -79,14 +82,14 @@ def decide(ops: Any, state: PasswordState, detail: str = "") -> Verdict:
     problem = f" ({detail})" if detail else ""
     return Verdict(Kind.REFUSE, (
         f'looper serve refused to start: [server] host = "{host}" accepts connections from other machines and no usable '
-        f'dashboard password is set in {ops.runtime_root}{problem}. Run "{SET_PASSWORD_COMMAND}" on this machine '
-        f'(it shows the new user name and password once), or set [server] host = "127.0.0.1". Nothing was started.'))
+        f'dashboard password is set in {ops.runtime_root}{problem}. Run "{set_password_command}" on this machine '
+        f'({"it asks for the new password" if set_password_command == OLDER_CLI_SET_PASSWORD_COMMAND else "it shows the new user name and password once"}), or set [server] host = "127.0.0.1". Nothing was started.'))
 
 
-def preflight(ops: Any) -> Verdict:
+def preflight(ops: Any, *, set_password_command: str = SET_PASSWORD_COMMAND) -> Verdict:
     """The verdict a start would reach, for commands that run before the old service stops. A runtime root with no
     operator token has never started: its first start generates the dashboard credentials, so it is not refused."""
     state, detail = password_state(ops.runtime_root)
     if state is PasswordState.NONE and not os.path.lexists(operator_auth.token_path(ops.runtime_root)):
         return Verdict(Kind.START)
-    return decide(ops, state, detail)
+    return decide(ops, state, detail, set_password_command=set_password_command)

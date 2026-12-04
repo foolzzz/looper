@@ -74,7 +74,34 @@ def test_the_old_check_refuses_an_exposed_install_without_a_password(tmp_path: P
     _, ops = _root(tmp_path, "0.0.0.0")
     answer = _old_check(ops)
     assert answer["status"] == "refused"
-    assert "looper auth set-password --generate" in answer["message"] and "Nothing was started." in answer["message"]
+    # v2.15.56/57 have no --generate: the old CLI is told the command it has.
+    assert 'Run "looper auth set-password" on this machine' in answer["message"]
+    assert "--generate" not in answer["message"] and "Nothing was started." in answer["message"]
+
+
+def test_the_new_cli_refusal_still_names_generate() -> None:
+    from types import SimpleNamespace
+
+    from looper.agents import exposure
+
+    ops = SimpleNamespace(host="0.0.0.0", public_url="", runtime_root=Path("/the/root"))
+    verdict = exposure.decide(ops, exposure.PasswordState.NONE)
+    assert verdict.kind is exposure.Kind.REFUSE and "looper auth set-password --generate" in verdict.message
+
+
+def test_an_unnormalised_ops_path_still_triggers_the_hook(tmp_path: Path) -> None:
+    _, ops = _root(tmp_path, "0.0.0.0")
+    assert _old_check(Path(str(ops).replace("/ops/", "//ops/")))["status"] == "refused"
+
+
+def test_an_ops_file_outside_the_default_layout_is_not_checked(tmp_path: Path) -> None:
+    """The unit's runtime root is unknown for a ``--config`` elsewhere: ok (the release notes cover it), and never a
+    refusal against whatever the default root holds."""
+    root, ops = _root(tmp_path, "0.0.0.0")
+    elsewhere = tmp_path / "custom.toml"
+    elsewhere.write_text(ops.read_text())
+    elsewhere.chmod(0o600)
+    assert _old_check(elsewhere) == {"status": "ok", "message": ""}
 
 
 @pytest.mark.parametrize("case", ["password", "loopback", "no-token", "unusable-password"])
