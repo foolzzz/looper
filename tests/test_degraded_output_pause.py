@@ -456,6 +456,44 @@ def test_a_write_interrupted_by_the_degrade_is_written_again_after_with_the_same
     asyncio.run(run())
 
 
+def test_an_event_whose_first_insert_committed_is_stored_once_and_the_run_stays_clean(monkeypatch, tmp_path):
+    """The first INSERT reached the server and committed, then the degraded state ended its connection: the retry
+    hits the primary key (record_id, seq). That counts as stored: one row, no failure reported, the handle clean."""
+    import asyncpg
+    from looper.db import llm_records
+
+    async def run():
+        rows: dict[int, dict] = {}
+        calls = 0
+
+        async def append(record_id, events, **kwargs):
+            nonlocal calls
+            calls += 1
+            for seq, event in events:
+                if seq in rows:
+                    raise asyncpg.UniqueViolationError("duplicate key value violates unique constraint")
+                rows[seq] = event
+            if calls == 1:  # committed on the server; the client then sees its connection end
+                output_gate.pause()
+                raise asyncpg.ConnectionDoesNotExistError("connection was closed in the middle of operation")
+
+        monkeypatch.setattr(llm_records, "append_events", append)
+        monkeypatch.setattr(llm_records, "touch_record", AsyncMock())
+        recorder = claude_cli.ClaudeRunRecorder(agent_id="w", task_id=None, command=["claude"], cwd=str(tmp_path),
+                                                input_text="synthetic")
+        recorder._record_id = 7
+        failures: list[int] = []
+        recorder.on_persist_failure = lambda: failures.append(1)
+        write = asyncio.create_task(recorder.persist({"type": "assistant", "message": {"content": []}}))
+        await asyncio.sleep(0.05)
+        output_gate.resume()
+        await asyncio.wait_for(write, 5)
+        assert calls == 2 and list(rows) == [1] and failures == []
+        await recorder.persist({"type": "assistant", "message": {"content": []}})
+        assert list(rows) == [1, 2] and failures == []
+    asyncio.run(run())
+
+
 def test_a_key_conflict_on_the_retry_means_the_first_attempt_was_stored():
     class Conflict(Exception):
         pass
