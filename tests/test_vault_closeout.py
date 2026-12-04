@@ -16,7 +16,7 @@ from looper.agents.tiers.journal import JournalEntry
 
 
 def _agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    agent = planner.PlannerAgent(task_id="task-1", runtime_root=tmp_path, ops=object())
+    agent = planner.PlannerAgent(task_id="task-1", runtime_root=tmp_path, ops=SimpleNamespace(revoke=lambda token: None))
     agent._token = "planner.test"
     agent._read_execution = AsyncMock(return_value=SimpleNamespace(vault_on=True))
     agent._activity = AsyncMock()
