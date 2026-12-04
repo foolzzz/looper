@@ -391,10 +391,14 @@ def test_evidence_b_rejects_a_cut_that_is_not_a_merge_of_the_pr_head(repo):
 
 def test_evidence_b_rejects_a_merge_whose_second_parent_is_not_the_pr_head(repo):
     cut, pr_head = merge_pr(repo, main_moves_first=False)
-    other = sh(repo, "rev-parse", f"{cut}^1")
+    sh(repo, "checkout", "-q", "-b", "later", pr_head)
+    sh(repo, "commit", "-q", "--allow-empty", "-m", "empty")  # same tree as the PR head, contains main, but not cut^2
+    later = sh(repo, "rev-parse", "HEAD")
+    assert sh(repo, "rev-parse", f"{cut}^{{tree}}") == sh(repo, "rev-parse", f"{later}^{{tree}}")
     gh = FakeGitHub()
-    gh.pulls[cut] = [pr_entry(cut, other)]  # the API names a head that is not cut^2
-    gh.add_run(other, event="pull_request")
+    gh.pulls[cut] = [pr_entry(cut, later)]  # the API names a head that is not cut^2
+    gh.add_run(later, event="pull_request")
+    sh(repo, "checkout", "-q", "main")
     assert not decide(repo, gh, release_on(repo, cut)).verified
 
 
