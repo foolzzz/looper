@@ -29,11 +29,18 @@ RECHECK_WINDOW_SECONDS = 30.0
 # The window is extended by the stall time measured while uncertain, never past this cap. The lock is
 # session-scoped: a second server can take it only after the database ended our backend, and then our connection
 # is closed or errors, which is proof and exits at once. The cap bounds only how long "cannot confirm" (timeouts)
-# goes without an independent answer from a fresh connection.
+# goes before a fresh connection is asked.
 MAX_UNCERTAIN_SECONDS = 120.0
 RECHECK_INTERVAL_SECONDS = 1.0
 HOLDER_CHECK_TIMEOUT_SECONDS = 30.0
 HOLDER_RECHECK_SECONDS = 30.0
+# A fresh-connection check that got no answer is retried after this, doubling up to HOLDER_RECHECK_SECONDS, so a
+# starved database is not sent a new connection every second.
+HOLDER_RETRY_SECONDS = 5.0
+# Degraded this long with the latest fresh-connection check unanswered, the server logs an ERROR (again every
+# period) and stays degraded: without an answer it cannot know the lock is gone, and a restart would need the same
+# database to take the lock again.
+UNKNOWN_ALERT_SECONDS = 600.0
 # Degraded this long although a fresh connection still shows this server as the holder, the server restarts the
 # planned way (``on_restart``): it hands its clean kept runs over while the lock is still its own, then releases it.
 # Every write and spawn is refused while degraded, and only a new lock connection ends that state.
@@ -57,7 +64,8 @@ SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'
 
 class LossKind(StrEnum):
     """Why the lease ended: ``PROVEN`` (the database said the lock is gone or the connection died) or
-    ``UNCONFIRMED`` (only timeouts, and a fresh connection did not show this server as the holder)."""
+    ``UNCONFIRMED`` (the lock connection only timed out, and a fresh connection read that another backend or no
+    backend holds the lock)."""
 
     PROVEN = "proven"
     UNCONFIRMED = "unconfirmed"
@@ -68,6 +76,21 @@ class LeaseState(StrEnum):
     UNCERTAIN = "uncertain"
     RELEASED = "released"
     LOST = "lost"
+
+
+class HolderRead(StrEnum):
+    """What one fresh-connection check read about the lock. ``OTHER`` and ``NONE`` are answers that the lock is not
+    this server's; ``UNKNOWN`` (a timeout, a connection or query error) is no answer and never counts as one."""
+
+    OURS = "ours"
+    OTHER = "other"
+    NONE = "none"
+    UNKNOWN = "unknown"
+
+
+def holder_retry_seconds(unanswered: int) -> float:
+    """The wait before the next fresh-connection check after ``unanswered`` checks in a row got no answer."""
+    return min(HOLDER_RETRY_SECONDS * 2 ** (unanswered - 1), HOLDER_RECHECK_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -177,30 +200,34 @@ class ControlPlaneLease:
         stall = self._loop_watch.stall_seconds_between(entered, now) if self._loop_watch is not None else 0.0
         return entered + min(RECHECK_WINDOW_SECONDS + stall, MAX_UNCERTAIN_SECONDS)
 
-    async def _holder_is_us(self) -> bool:
-        """Ask over a fresh connection who holds the lock: only our own backend counts as an answer for us;
-        another holder, nobody or no answer is not."""
+    async def _read_holder(self) -> HolderRead:
+        """Ask over a fresh connection who holds the lock. Failing to get an answer is ``UNKNOWN``, never a reading
+        that another server holds it."""
         if self._holder_check is None:
-            return False
+            return HolderRead.UNKNOWN
         try:
             async with asyncio.timeout(HOLDER_CHECK_TIMEOUT_SECONDS):
                 holder = await self._holder_check()
         except Exception as exc:
-            logger.error("lease holder check on a fresh connection failed: %s", type(exc).__name__)
-            return False
-        if holder is not None and holder == self._server_pid:
-            return True
-        logger.error("lease holder check found backend_pid=%s, ours is %s", holder, self._server_pid)
-        return False
+            logger.warning("lease holder check on a fresh connection got no answer: %s", type(exc).__name__)
+            return HolderRead.UNKNOWN
+        if holder is None:
+            read = HolderRead.NONE
+        else:
+            read = HolderRead.OURS if holder == self._server_pid else HolderRead.OTHER
+        if read is not HolderRead.OURS:
+            logger.error("lease holder check found backend_pid=%s, ours is %s", holder, self._server_pid)
+        return read
 
     async def _health(self) -> None:
         # While HELD a positive answer confirms the lock whatever the loop lag was: the lock is session-scoped,
         # so a reply of held=True on an open connection is proof, and a stall can only delay its arrival.
         # While UNCERTAIN (timeouts only, no proof of loss) spawns and database writes are refused; the lease is
-        # given up only on proof of loss, or when the extended window ends and a fresh connection does not
-        # show our own backend as the holder.
+        # given up only on proof of loss, or when, after the extended window, a fresh connection reads that another
+        # backend or none holds the lock. A fresh check without an answer keeps it degraded and is retried.
         entered: float | None = None
         verify_at, verified = 0.0, False  # verified: a fresh-connection check already ran in this window
+        unanswered = alerts = 0  # fresh checks in a row without an answer; ERRORs logged for the bound
         while self.state in (LeaseState.HELD, LeaseState.UNCERTAIN):
             await asyncio.sleep(HEALTH_INTERVAL_SECONDS if entered is None
                                 else min(HEALTH_INTERVAL_SECONDS, RECHECK_INTERVAL_SECONDS))
@@ -243,6 +270,7 @@ class ControlPlaneLease:
                 if entered is None:
                     entered = now
                     verified = False
+                    unanswered = alerts = 0
                     self._enter_degraded()
                     logger.error("control plane lock cannot be confirmed: agent spawns and database writes are "
                                  "refused until it is (windows=%d)", self.uncertain_windows)
@@ -253,12 +281,32 @@ class ControlPlaneLease:
                 if not verified:
                     verify_at = self._extended_deadline(entered, now)
                 if now >= verify_at:
-                    if not await self._holder_is_us():
-                        self.lose("lock could not be confirmed and a fresh connection does not show this "
-                                  "server as the holder", LossKind.UNCONFIRMED)
+                    read = await self._read_holder()
+                    if self.state is not LeaseState.UNCERTAIN:
                         return
-                    verified, verify_at = True, time.monotonic() + HOLDER_RECHECK_SECONDS
+                    if read is HolderRead.OTHER or read is HolderRead.NONE:
+                        self.lose("lock could not be confirmed and a fresh connection reads that "
+                                  + ("another backend holds it" if read is HolderRead.OTHER
+                                     else "no backend holds it"), LossKind.UNCONFIRMED)
+                        return
                     uncertain = time.monotonic() - entered
+                    if read is HolderRead.UNKNOWN:
+                        unanswered += 1
+                        wait = holder_retry_seconds(unanswered)
+                        verified, verify_at = True, time.monotonic() + wait
+                        if uncertain >= UNKNOWN_ALERT_SECONDS * (alerts + 1):
+                            alerts = int(uncertain // UNKNOWN_ALERT_SECONDS)
+                            logger.error("control plane lock is still unknown after %.0f s: neither the lock "
+                                         "connection nor a fresh connection answers. Staying degraded (writes and "
+                                         "spawns refused, runs kept); the server exits only when a fresh connection "
+                                         "reads that the lock is not this server's", uncertain)
+                        else:
+                            logger.warning("control plane lock ownership unknown (%.0f s uncertain, %d fresh check(s) "
+                                           "without an answer); staying degraded, next check in %.0f s",
+                                           uncertain, unanswered, wait)
+                        continue
+                    unanswered = 0
+                    verified, verify_at = True, time.monotonic() + HOLDER_RECHECK_SECONDS
                     if self.on_restart is not None and uncertain >= DEGRADED_RESTART_SECONDS:
                         logger.error("control plane lock is unconfirmed on the lock connection for %.0f s while a "
                                      "fresh connection shows this server as the holder; restarting the planned way",

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -171,13 +172,18 @@ def test_uncertain_lease_fences_spawns_until_rechecked(monkeypatch, recheck):
                     assert lease.state is control.LeaseState.HELD
                     assert not proc_tree.spawns_fenced()
                     assert not reasons
+                elif recheck == "timeout":
+                    # Only timeouts, and no fresh connection to ask: ownership is unknown, so it stays degraded.
+                    while len(calls) < 4:
+                        await asyncio.sleep(0.001)
+                    assert calls[2] - calls[1] >= 0.015
+                    assert lease.state is control.LeaseState.UNCERTAIN
+                    assert proc_tree.spawns_fenced()
+                    assert not reasons
                 else:
                     while not reasons:
                         await asyncio.sleep(0.001)
                     assert lease.state is control.LeaseState.LOST
-                    if recheck == "timeout":
-                        assert len(calls) == 3
-                        assert calls[-1] - calls[1] >= 0.015
         finally:
             await lease.release()
     asyncio.run(run())
@@ -196,6 +202,8 @@ def _fast(monkeypatch, *, window=0.04, cap=0.1):
     monkeypatch.setattr(control, "RECHECK_WINDOW_SECONDS", window)
     monkeypatch.setattr(control, "MAX_UNCERTAIN_SECONDS", cap)
     monkeypatch.setattr(control, "HOLDER_RECHECK_SECONDS", 0.03)
+    monkeypatch.setattr(control, "HOLDER_RETRY_SECONDS", 0.005)
+    monkeypatch.setattr(control, "HOLDER_CHECK_TIMEOUT_SECONDS", 0.02)
     return proc_tree
 
 
@@ -275,29 +283,142 @@ def test_timeouts_alone_degrade_instead_of_exiting_while_a_fresh_connection_show
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("holder", [9999, None, OSError("no answer")])
-def test_the_cap_with_another_holder_or_no_answer_exits(monkeypatch, holder):
+def _holder_check(answers, checks):
+    """A fresh-connection check that gives the next answer each time (the last one repeats): a backend pid, None
+    (nobody holds the lock), "hang" (no answer in time) or an exception."""
+    async def check():
+        checks.append(time.monotonic())
+        answer = answers[min(len(checks), len(answers)) - 1]
+        if answer == "hang":
+            await asyncio.sleep(6)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+    return check
+
+
+def _stalled_conn():
+    async def query(*args):
+        await asyncio.sleep(6)  # the lock connection never answers in time
+    return Mock(fetchval=query, close=AsyncMock(), is_closed=Mock(return_value=False))
+
+
+@pytest.mark.parametrize("answer, read", [
+    (4242, control.HolderRead.OURS),
+    (9999, control.HolderRead.OTHER),
+    (None, control.HolderRead.NONE),
+    ("hang", control.HolderRead.UNKNOWN),
+    (TimeoutError(), control.HolderRead.UNKNOWN),
+    (OSError("connection refused"), control.HolderRead.UNKNOWN),
+    (control.asyncpg.ConnectionDoesNotExistError("gone"), control.HolderRead.UNKNOWN),
+    (control.asyncpg.TooManyConnectionsError("too many"), control.HolderRead.UNKNOWN),
+    (ValueError("unexpected"), control.HolderRead.UNKNOWN),
+])
+def test_the_fresh_holder_read_is_typed(monkeypatch, answer, read):
     async def run():
         _fast(monkeypatch)
+        lease = control.ControlPlaneLease(Mock(get_server_pid=Mock(return_value=4242)), Mock(),
+                                          holder_check=_holder_check([answer], []))
+        assert await lease._read_holder() is read
+    asyncio.run(run())
 
-        async def query(*args):
-            await asyncio.sleep(6)
 
-        async def check():
-            if isinstance(holder, Exception):
-                raise holder
-            return holder
+def test_without_a_fresh_connection_the_holder_is_unknown(monkeypatch):
+    lease = control.ControlPlaneLease(Mock(get_server_pid=Mock(return_value=4242)), Mock())
+    assert asyncio.run(lease._read_holder()) is control.HolderRead.UNKNOWN
 
-        reasons = []
-        conn = Mock(fetchval=query, close=AsyncMock(), is_closed=Mock(return_value=False))
-        lease = _lease(conn, reasons, holder_check=check)
+
+def test_unanswered_holder_checks_back_off_up_to_the_recheck_interval():
+    assert [control.holder_retry_seconds(n) for n in (1, 2, 3, 4, 5, 20)] == [5.0, 10.0, 20.0, 30.0, 30.0, 30.0]
+
+
+@pytest.mark.parametrize("holder", [9999, None])
+def test_a_fresh_read_that_the_lock_is_not_ours_exits(monkeypatch, holder):
+    async def run():
+        _fast(monkeypatch)
+        reasons, checks = [], []
+        lease = _lease(_stalled_conn(), reasons, holder_check=_holder_check([holder], checks))
         try:
             await _until(lambda: reasons)
+            assert lease.state is control.LeaseState.LOST
+            assert lease.loss_kind is control.LossKind.UNCONFIRMED
+            assert len(checks) == 1 and len(reasons) == 1
+            assert ("another backend" if holder else "no backend") in reasons[0]
+        finally:
+            await lease.release()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["hang", TimeoutError(), OSError("connection refused"),
+                                     control.asyncpg.ConnectionDoesNotExistError("gone"),
+                                     control.asyncpg.TooManyConnectionsError("too many")])
+def test_a_fresh_check_without_an_answer_stays_degraded_then_recovers(monkeypatch, failure):
+    from looper.agents import proc_tree
+
+    async def run():
+        _fast(monkeypatch)
+        slow = True
+        reasons, checks = [], []
+
+        async def query(*args):
+            if slow:
+                await asyncio.sleep(6)
+            return True
+
+        conn = Mock(fetchval=query, close=AsyncMock(), is_closed=Mock(return_value=False))
+        lease = _lease(conn, reasons, holder_check=_holder_check([failure], checks))
+        try:
+            await _until(lambda: len(checks) >= 3)  # retried, never an answer
+            assert lease.state is control.LeaseState.UNCERTAIN
+            assert not reasons and lease.loss_kind is None
+            assert proc_tree.spawns_fenced()
+            assert connection._read_only  # still no writes as the holder
+            slow = False  # the database answers again: a positive reply on the lock connection
+            await _until(lambda: lease.state is control.LeaseState.HELD)
+            assert not proc_tree.spawns_fenced() and not connection._read_only
+            assert lease.uncertain_windows == 1 and not reasons
+        finally:
+            await lease.release()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("appears", [9999, None])
+def test_unknown_then_another_holder_appears_exits(monkeypatch, appears):
+    async def run():
+        _fast(monkeypatch)
+        reasons, checks = [], []
+        answers = ["hang", OSError("connection refused"), "hang", appears]
+        lease = _lease(_stalled_conn(), reasons, holder_check=_holder_check(answers, checks))
+        try:
+            await _until(lambda: reasons, limit=2.0)
+            assert len(checks) == 4  # three checks without an answer kept it up; the first answer ended it
             assert lease.state is control.LeaseState.LOST
             assert lease.loss_kind is control.LossKind.UNCONFIRMED
         finally:
             await lease.release()
     asyncio.run(run())
+
+
+def test_unknown_past_the_bound_is_an_error_but_not_an_exit(monkeypatch, caplog):
+    async def run():
+        _fast(monkeypatch)
+        monkeypatch.setattr(control, "UNKNOWN_ALERT_SECONDS", 0.15)
+        monkeypatch.setattr(control, "DEGRADED_RESTART_SECONDS", 0.05)  # applies only to a read of our own backend
+        reasons, checks, restarts = [], [], []
+        lease = _lease(_stalled_conn(), reasons, holder_check=_holder_check(["hang"], checks))
+        lease.on_restart = lambda: restarts.append(1)
+        try:
+            await _until(lambda: caplog.text.count("still unknown after") >= 2, limit=3.0)
+            assert lease.state is control.LeaseState.UNCERTAIN
+            assert not reasons and not restarts and not lease._health_task.done()
+            alerts = [r for r in caplog.records if "still unknown after" in r.getMessage()]
+            assert all(r.levelname == "ERROR" for r in alerts)
+            assert len(alerts) == 2  # once per bound, not once per check
+            assert len(checks) > 2 * len(alerts)
+        finally:
+            await lease.release()
+    with caplog.at_level("WARNING", logger=control.__name__):
+        asyncio.run(run())
 
 
 @pytest.mark.parametrize("answer", [False, control.asyncpg.ConnectionDoesNotExistError("gone"), "closed"])
