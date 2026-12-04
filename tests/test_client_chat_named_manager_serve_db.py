@@ -221,7 +221,7 @@ def test_a_client_naming_a_manager_gets_its_own_session_with_only_the_client_too
                                           "looper_task_create", "looper_confirm"]
     assert all(_forbidden(c) for c in calls[:3]), calls[:3]
     asked, confirmed = calls[3]["answer"], calls[4]
-    assert _forbidden(asked) and "only the operator can authorize this" in asked["error"]["message"], asked
+    assert _forbidden(calls[3]) and "only the operator can authorize this" in asked["error"]["message"], asked
     assert _forbidden(confirmed), confirmed  # nothing waits for the client to confirm
     _, _, retried = _turn_of(entries, "MARKER_CLIENT_CONFIRM_c2")
     assert len(retried) == 1 and _forbidden(retried[0]), retried
