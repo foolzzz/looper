@@ -31,8 +31,11 @@ class _Writer:
     def write(self, data: bytes) -> None:
         self.data.extend(data)
 
+    # The address the connection arrived on: this machine's, whoever the peer is.
+    sock = "127.0.0.1"
+
     def get_extra_info(self, name: str) -> tuple[str, int]:
-        return (self.peer, 12345)
+        return (self.sock if name == "sockname" else self.peer, 12345)
 
     def close(self) -> None:
         pass
