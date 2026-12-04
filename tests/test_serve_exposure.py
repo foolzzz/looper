@@ -146,7 +146,8 @@ def test_the_loopback_notice_is_logged_once_across_starts_and_leaves_no_self_che
     for _ in range(3):
         monkeypatch.setattr(serve, "_exposure_check", None)
         serve._exposure_gate(ops)
-        checks = [check for group in serve._pending_advisory_checks() for check in group if check.id == "exposure"]
-        self_check.log_problems(checks)
+        assert serve._exposure_check is None  # the probe that run_checks would hand to log_problems
+        assert "exposure" not in [c.id for group in serve._pending_advisory_checks() for c in group]
+        self_check.log_problems([serve._exposure_check] if serve._exposure_check else [])
     assert "SELF-CHECK" not in caplog.text
     assert caplog.text.count(exposure.NOTICE) == 1

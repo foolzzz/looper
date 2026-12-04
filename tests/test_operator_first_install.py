@@ -151,10 +151,16 @@ def test_the_notice_is_taken_once_per_root(root: Path, tmp_path: Path) -> None:
 def test_a_crash_between_the_two_writes_leaves_a_root_that_still_counts_as_new(
         root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The clear-text sign-in is written before the hash: a crash must not leave a password nobody was shown."""
-    def crash(*args: object, **kwargs: object) -> None:
-        raise KeyboardInterrupt
+    real = operator_auth._write_private
+    calls: list[str] = []
 
-    monkeypatch.setattr(operator_auth, "_write_password", crash)
+    def crash_on_the_second_write(dir_fd: int, name: str, data: bytes) -> None:
+        calls.append(name)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        real(dir_fd, name, data)
+
+    monkeypatch.setattr(operator_auth, "_write_private", crash_on_the_second_write)
     with pytest.raises(KeyboardInterrupt):
         operator_auth.bootstrap(root)
     assert not (root / operator_auth.PASSWORD_FILE).exists() and not (root / operator_auth.TOKEN_FILE).exists()
