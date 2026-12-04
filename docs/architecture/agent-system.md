@@ -10737,10 +10737,21 @@ marks the run's handle not clean, and `detach` on it returns busy. The
 lease is rechecked every second with a 15-second query timeout. The recheck
 deadline is 30 seconds plus the loop/process stall time measured since the
 uncertainty began, capped at 120 seconds. At the deadline a fresh connection
-asks who holds the lock: this server's own backend means it stays degraded and
-asks again every 30 seconds; another backend, nobody, or no answer within 30
-seconds takes the terminal exit path. A positive reply on the lock connection
-at any time restores spawns and writes. Degraded for 10 minutes
+asks who holds the lock, and the answer is typed (`HolderRead`): this server's
+own backend (`OURS`) means it stays degraded and asks again every 30 seconds;
+another backend (`OTHER`) or no backend (`NONE`) is a positive read that the
+lock is no longer this server's and takes the terminal exit path. A check that
+gets no answer (`UNKNOWN`: no reply within 30 seconds, a connection or query
+error) says nothing about the holder: the server stays degraded and asks again
+after 5 seconds, doubling up to 30 seconds, while the lock connection is still
+rechecked every second. Degraded for 10 minutes (`UNKNOWN_ALERT_SECONDS`) with
+the latest check unanswered, it logs an ERROR, again every 10 minutes, and
+still does not exit. Meanwhile a second server cannot start: the session lock
+stays with this server's backend until the database ends that backend. If the
+database ends it and another server takes the lock, this server is still
+degraded (no writes, no spawns) and exits at its next answered fresh check. A
+positive reply on the lock connection at any time restores spawns and writes.
+Degraded for 10 minutes
 (`DEGRADED_RESTART_SECONDS`) while the fresh connection still shows this server
 as the holder, the server restarts the planned way while the lock is still its
 own: it detaches the clean kept runs and explorers, leaves the recording proxy
@@ -10748,8 +10759,8 @@ for handover, fences its pool, releases the lock and exits 75, leaving a
 `degraded_restart` exit record that the next start treats like an unconfirmed
 exit (below).
 
-An exit on an unconfirmed lock (another backend, nobody, or no answer; never
-proof of loss) first detaches the clean kept runs with this server's epoch,
+An exit on an unconfirmed lock (a fresh connection read another backend or none;
+never proof of loss) first detaches the clean kept runs with this server's epoch,
 before it fences the rest: output was paused for the whole degraded state, so a
 clean handle's consumed offset is exact (a handle with a dropped write is not
 clean and is not detached; a consumer held at a write that was under way when
