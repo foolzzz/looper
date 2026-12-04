@@ -591,3 +591,40 @@ def test_manager_provider_refuses_key_arguments() -> None:
         _provider_call({"action": "register", "api_key": SECRET})
     assert error.value.code.value == "forbidden"
     assert SECRET not in str(error.value)
+
+
+def test_loop_watch_thresholds_default_and_template_is_commented(tmp_path, dotenv, monkeypatch):
+    monkeypatch.setenv("LOOPER_LOOP_STACK_SECONDS", "3")  # file-only: no variable
+    config = _load(tmp_path, dotenv)
+    assert (config.loop_stack_seconds, config.loop_count_seconds) == (1.0, 0.25)
+    written, _ = ops.init_file(Flags(runtime_root=tmp_path))
+    text = written.path.read_text()
+    assert "# loop_stack_seconds = 1.0" in text and "# loop_count_seconds = 0.25" in text
+    assert "loop_stack_seconds" not in tomllib.loads(text)["server"]
+    for name in ("loop_stack_seconds", "loop_count_seconds"):
+        setting = next(setting for setting in ops.SETTINGS if setting.name == name)
+        assert setting.variables == () and setting.flag is None
+
+
+def test_loop_watch_thresholds_are_read_and_preserved(tmp_path, dotenv):
+    _file(tmp_path, f'[database]\nurl = "{DATABASE_URL}"\n[server]\nloop_stack_seconds = 2\nloop_count_seconds = 0.5\n')
+    config = _load(tmp_path, dotenv)
+    assert (config.loop_stack_seconds, config.loop_count_seconds) == (2.0, 0.5)
+    assert config.sources["loop_count_seconds"].origin is Origin.FILE
+    assert tomllib.loads(ops.render(config))["server"]["loop_count_seconds"] == 0.5
+    ops.write_private(config.path, ops.render(config))
+    assert _load(tmp_path, dotenv) == config
+
+
+@pytest.mark.parametrize("text, key", [
+    *[(f"loop_count_seconds = {value}", "server.loop_count_seconds") for value in ('0.01', '6', 'true', '"0.25"', 'nan')],
+    *[(f"loop_stack_seconds = {value}", "server.loop_stack_seconds") for value in ('0', '5.5', 'false', '"1"', 'inf')],
+    ("loop_count_seconds = 2\nloop_stack_seconds = 1", "server.loop_count_seconds"),
+    ("loop_count_seconds = 1.5", "server.loop_count_seconds"),  # above the default stack threshold
+    ("loop_stack_seconds = 0.2", "server.loop_count_seconds"),  # below the default count threshold
+])
+def test_loop_watch_invalid_thresholds_refuse_at_load_naming_the_key(tmp_path, dotenv, text, key):
+    _file(tmp_path, "[server]\n" + text + "\n")
+    with pytest.raises(OpsConfigError) as error:
+        _load(tmp_path, dotenv)
+    assert key in str(error.value)
