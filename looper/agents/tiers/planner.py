@@ -1135,8 +1135,7 @@ class PlannerAgent:
     async def stop(self) -> None:
         """Stop handling messages and end the Planner's Claude."""
         self._running = False
-        if self._ops is not None and self._token is not None:
-            self._ops.revoke(self._token)
+        self._retire_token()
         # The files that carry the token go with it, before this stop waits for anything: a stop the server's
         # shutdown cuts off would leave them behind.
         self._remove_token_files()
@@ -1196,6 +1195,11 @@ class PlannerAgent:
             if hurried:
                 raise asyncio.CancelledError
             cleaning.result()
+
+    def _retire_token(self) -> None:
+        """The Planner's token stops working (idempotent); ``stop`` does the same, later."""
+        if self._ops is not None and self._token is not None:
+            self._ops.revoke(self._token)
 
     def _remove_token_files(self) -> None:
         """Delete the MCP configuration files that carry this Planner's token, which no longer works."""
@@ -6628,13 +6632,15 @@ class PlannerAgent:
         plan.status = "completed"
         await self._clear_failure_holds()
         await self._save(plan, plan_row=True)
-        await update_task_phase(self._task_id, "completed")
         await self._activity("phase", "All steps verified — task completed", category=db_activity.ActivityCategory.STEP_FINISHED)
         await self._remove_workspaces()
         if self._execution.lessons_on and not await self._project_lessons_enabled():
             # Before the final status: the TaskRouter ends the Planner when it gets it.
             await self._distill_lessons(plan)
         await self._vault_closeout(plan, "completed")
+        # The closeout was the last use of the token: it stops working before the task shows as completed.
+        self._retire_token()
+        await update_task_phase(self._task_id, "completed")
 
         summary = plan.final_summary
         if not summary:
@@ -6828,7 +6834,6 @@ class PlannerAgent:
         await self._clear_failure_holds()
         plan.fail_reason = reason or plan.fail_reason
         await self._save(plan, plan_row=True)
-        await update_task_phase(self._task_id, "failed")
 
         await self._activity("error", f"Task failed: {plan.fail_reason or 'see step details'}"[:500],
                              category=db_activity.ActivityCategory.STEP_FAILED)
@@ -6839,6 +6844,8 @@ class PlannerAgent:
         if model_closeout:
             await self._vault_closeout(
                 plan, f"failed: {_clip(plan.fail_reason or 'a step failed and the Planner could not go on', 300)}")
+        self._retire_token()  # before the task shows as failed, as for a completed one
+        await update_task_phase(self._task_id, "failed")
 
         process = await self._process_record(plan)
         summary = closing_note(plan.fail_reason or "A step failed and the Planner could not go on.",
