@@ -29,7 +29,8 @@ PHY = "phy-looper"
 SHARDS = 8  # shards of a hosted run: split by 8, pytest -n auto
 # A pool run is split by PER_RUN (default 4): fewer pods, each with -n 12. Measured on one branch head, the pool's
 # node limit is the disk the databases write to, not CPU; with the database data directory in memory (the pool's
-# shards do this) one run of 4 pods took about 15 min and two runs at once about 23.5 min. A run is ALL-OR-NOTHING:
+# shards do this) one run of 4 pods took about 15 min; two runs at once (about 23.5 min) do not fit under the cap of
+# 6, so a second run goes hosted. A run is ALL-OR-NOTHING:
 # one shard left on a hosted runner would make the hosted queue decide the run's wall clock again.
 # Both limits come from the repository variables PHY_POD_CAP (0..MAX_POD_CAP) and PHY_RUN_PODS (1..SHARDS); these
 # are the defaults for an unset or invalid value. PHY_POD_CAP=0 sends every run to hosted runners.

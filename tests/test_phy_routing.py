@@ -155,6 +155,18 @@ def test_a_run_that_routed_but_has_no_shards_yet_still_holds_its_pods() -> None:
     assert set(_runners(_decide(pod_cap=8, fetch=Pool([], runs={7: [_route_job("queued")]}))[0])) == {PHY}  # one reserves 4 of 8
 
 
+def test_at_the_default_cap_a_reserved_run_sends_the_next_run_whole_to_hosted() -> None:
+    # Cap 6: a run that routed and has no shards yet reserves 4, leaving 2, so the next run goes hosted in one piece.
+    assert route.POD_CAP == 6
+    reserved = {7: [_route_job("completed", finished_minutes_ago=1)]}
+    matrix, reason = _decide(fetch=Pool([], runs=reserved))
+    assert _runners(matrix) == [HOSTED] * 8 and "whole run hosted" in reason
+    assert len({e["total"] for e in matrix["include"]}) == 1
+    # Two review pods next to nothing else still leave room for one whole run.
+    matrix, _ = _decide(fetch=Pool([("in_progress", 3, 2.9)] * 2))
+    assert _runners(matrix) == [PHY] * route.PER_RUN and {e["total"] for e in matrix["include"]} == {route.PER_RUN}
+
+
 def test_reservations_end_when_shards_exist_or_after_the_reserve_window() -> None:
     # The arithmetic below is written for a cap of 8 (two runs of four), passed explicitly; the default is 6.
     routed = _route_job("completed", finished_minutes_ago=1)
