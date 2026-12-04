@@ -4,6 +4,7 @@ Docker is a stand-in everywhere: no test reaches a real daemon or a real contain
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import signal
@@ -33,11 +34,13 @@ def view(name="c1", *, state="running", directory=WORKTREE, oneoff=True, cid=Non
 class FakeDocker:
     """A stand-in Docker client: ``ps`` lists ``containers``, ``pause`` and ``unpause`` change their state."""
 
-    def __init__(self, containers=(), *, down=False, fail_pause=()):
+    def __init__(self, containers=(), *, down=False, fail_pause=(), fail_unpause=(), raise_unpause=()):
         self.containers = {c.id: c for c in containers}
         self.calls = []
         self.down = down
         self.fail_pause = set(fail_pause)
+        self.fail_unpause = set(fail_unpause)
+        self.raise_unpause = set(raise_unpause)
 
     async def __call__(self, argv):
         self.calls.append(list(argv))
@@ -54,6 +57,10 @@ class FakeDocker:
                 return tc.RunResult(1)
             self.containers[target.id] = tc.ContainerView(**{**target.__dict__, "state": "paused"})
         elif verb == "unpause":
+            if target.id in self.raise_unpause:
+                raise tc.DockerUnavailable("the daemon went away")
+            if target.id in self.fail_unpause:
+                return tc.RunResult(1)
             self.containers[target.id] = tc.ContainerView(**{**target.__dict__, "state": "running"})
         return tc.RunResult(0)
 
@@ -173,13 +180,13 @@ def test_restart_unpauses_exactly_the_containers_the_stop_paused(stored):
     docker = FakeDocker([view("mine"), view("someone-else", state="paused", directory="/elsewhere")])
     asyncio.run(tc.pause_task_containers("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker))
     docker.containers["id-someone-else"] = view("someone-else", state="paused", directory="/elsewhere")
-    resumed = asyncio.run(tc.unpause_task_containers("task-1", runner=docker))
+    resumed = asyncio.run(tc.unpause_task_containers("task-1", runner=docker)).resumed
     assert [v.name for v in resumed] == ["mine"]
     assert [c for c in docker.calls if c[0] == "unpause"] == [["unpause", "id-mine"]]
     assert docker.containers["id-someone-else"].state == "paused"
     assert stored == {}  # the record is gone: a second restart does nothing
     docker.calls.clear()
-    assert asyncio.run(tc.unpause_task_containers("task-1", runner=docker)) == ()
+    assert asyncio.run(tc.unpause_task_containers("task-1", runner=docker)).resumed == ()
     assert docker.calls == []
 
 
@@ -188,18 +195,56 @@ def test_restart_ignores_a_container_that_is_gone_or_no_longer_paused(stored):
     asyncio.run(tc.pause_task_containers("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker))
     del docker.containers["id-a"]
     docker.containers["id-b"] = view("b", state="running")
-    assert asyncio.run(tc.unpause_task_containers("task-1", runner=docker)) == ()
+    assert asyncio.run(tc.unpause_task_containers("task-1", runner=docker)).resumed == ()
     assert "unpause" not in docker.verbs()
+
+
+def test_a_second_stop_merges_with_the_ids_an_earlier_stop_paused(stored):
+    key = tc.PAUSED_KEY_PREFIX + "task-1"
+    docker = FakeDocker([view("a")])
+    asyncio.run(tc.pause_task_containers("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker))
+    docker.down = True  # the restart could not read Docker: the record stays
+    asyncio.run(tc.unpause_task_containers("task-1", runner=docker))
+    docker.down = False
+    docker.containers["id-b"] = view("b")
+    asyncio.run(tc.pause_task_containers("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker))
+    assert json.loads(stored[key]) == ["id-a", "id-b"]
+    assert sorted(v.name for v in asyncio.run(tc.unpause_task_containers("task-1", runner=docker)).resumed) == [
+        "a", "b"]
+    assert stored == {}
+
+
+@pytest.mark.parametrize("kwargs", [{"fail_unpause": {"id-a"}}, {"raise_unpause": {"id-a"}}])
+def test_a_container_that_fails_to_unpause_stays_in_the_record_and_is_retried(stored, notes, kwargs):
+    key = tc.PAUSED_KEY_PREFIX + "task-1"
+    stored[tc.ENABLED_KEY] = "true"
+    docker = FakeDocker([view("a"), view("b")], **kwargs)
+    asyncio.run(tc.on_stop("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker))
+    resumed = asyncio.run(tc.on_restart("task-1", runner=docker))
+    assert [v.name for v in resumed] == ["b"]
+    assert json.loads(stored[key]) == ["id-a"]  # only the one that failed stays
+    assert docker.containers["id-a"].state == "paused"
+    assert "Could not resume 1" in notes[-1]["summary"] and "a" in notes[-1]["summary"]
+    docker.fail_unpause.clear()
+    docker.raise_unpause.clear()
+    assert [v.name for v in asyncio.run(tc.on_restart("task-1", runner=docker))] == ["a"]
+    assert stored.get(key) is None
+
+
+def test_with_the_switch_on_an_unreadable_docker_leaves_a_note(stored, notes):
+    stored[tc.ENABLED_KEY] = "true"
+    asyncio.run(tc.on_stop("task-1", worktree_path=WORKTREE, work_dir=None, runner=FakeDocker(down=True)))
+    assert len(notes) == 1 and "no container was paused" in notes[0]["summary"]
 
 
 def test_restart_keeps_the_record_when_docker_is_unreadable(stored):
     docker = FakeDocker([view("a")])
     asyncio.run(tc.pause_task_containers("task-1", worktree_path=WORKTREE, work_dir=None, runner=docker))
     docker.down = True
-    assert asyncio.run(tc.unpause_task_containers("task-1", runner=docker)) == ()
+    assert asyncio.run(tc.unpause_task_containers("task-1", runner=docker)).resumed == ()
     assert tc.PAUSED_KEY_PREFIX + "task-1" in stored
     docker.down = False
-    assert [v.name for v in asyncio.run(tc.unpause_task_containers("task-1", runner=docker))] == ["a"]
+    assert [v.name for v in asyncio.run(tc.unpause_task_containers("task-1", runner=docker)).resumed] == ["a"]
 
 
 def test_with_the_switch_off_a_stop_makes_no_docker_call(stored, notes):
@@ -286,33 +331,112 @@ def test_operator_readback_update_and_audit_row(tmp_path, monkeypatch, stored):
 
 # --- end() and a container that lives outside the agent's process tree --------------------------------------------
 
+# Every stand-in blocks on a pipe whose write end the test holds (``LIFELINE``): when the test process ends, for
+# whatever reason, they read EOF and exit, so nothing outlives a failed run. The test also kills and checks them.
 _CONTAINER = """\
-import os, time
-with open('container.tmp', 'w') as out:
+import os
+with open('container.started', 'w') as out:
     out.write(str(os.getpid()))
-os.replace('container.tmp', 'container.pid')
-time.sleep(60)
+if os.environ.get('CONTAINER_FAILS'):
+    raise SystemExit(1)
+os.replace('container.started', 'container.pid')
+os.read(int(os.environ['LIFELINE']), 1)
 """
 
 _CLIENT = """\
 import os, signal, subprocess, sys, time
+lifeline = int(os.environ['LIFELINE'])
+deadline = time.monotonic() + float(os.environ['READY_DEADLINE_SEC'])
 # The "container": in a session of its own and reparented to init, as a container in Docker's own machine is
-# for the host's process table.
-# A launcher starts it and exits at once, so the container is not a descendant of the client.
-subprocess.run([sys.executable, '-c', 'import subprocess,sys\\n'
+# for the host's process table. A launcher starts it and exits at once, so it is not a descendant of the client.
+subprocess.run([sys.executable, '-c', 'import os,subprocess,sys\\n'
                 'subprocess.Popen([sys.executable, "container.py"], stdin=subprocess.DEVNULL,'
-                ' stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)'], check=True)
+                ' stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,'
+                ' pass_fds=(int(os.environ["LIFELINE"]),))'], check=True, pass_fds=(lifeline,))
 def stop(*_):
     # `compose run` stops its container on SIGTERM; that takes longer than the grace period.
     time.sleep(5)
     os.kill(int(open('container.pid').read()), signal.SIGKILL)
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
-while not os.path.exists('container.pid') or not open('container.pid').read().strip():
+while not os.path.exists('container.pid'):
+    if time.monotonic() > deadline:
+        sys.exit(3)
     time.sleep(0.01)
 open('ready', 'w').write('1')
-sys.stdin.read()
+os.read(lifeline, 1)
 """
+
+
+def _alive(pid):
+    state = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True).stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
+@contextlib.asynccontextmanager
+async def _stand_ins(tmp_path, *, seen=None, container_fails=False, ready_deadline=5.0):
+    """Start the stand-in client (and, through it, the container); reap both however the body ends.
+
+    Yields ``(client, container_pid_or_None)`` once the client is ready. Raises ``AssertionError`` when it never
+    gets ready, after killing and waiting for everything it started."""
+    script = tmp_path / "client.py"
+    script.write_text(_CLIENT, encoding="utf-8")
+    (tmp_path / "container.py").write_text(_CONTAINER, encoding="utf-8")
+    read_end, write_end = os.pipe()
+    env = {**os.environ, "LIFELINE": str(read_end), "READY_DEADLINE_SEC": str(ready_deadline)}
+    if container_fails:
+        env["CONTAINER_FAILS"] = "1"
+    process = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, str(script), cwd=tmp_path, env=env, stdin=asyncio.subprocess.DEVNULL,
+            start_new_session=True, pass_fds=(read_end,))
+        if seen is not None:
+            seen["client"] = process.pid
+        deadline = time.monotonic() + ready_deadline + 2
+        while not (tmp_path / "ready").exists():
+            if process.returncode is not None or time.monotonic() > deadline:
+                raise AssertionError("the stand-in client did not become ready")
+            await asyncio.sleep(0.01)
+        yield process, int((tmp_path / "container.pid").read_text())
+    finally:
+        if process is not None:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+        for name in ("container.pid", "container.started"):
+            if (tmp_path / name).exists():
+                try:
+                    os.kill(int((tmp_path / name).read_text()), signal.SIGKILL)
+                except (ProcessLookupError, ValueError):
+                    pass
+        os.close(write_end)
+        os.close(read_end)
+
+
+def test_a_failing_stand_in_container_leaves_no_process_behind(tmp_path):
+    seen = {}
+
+    async def run():
+        with pytest.raises(AssertionError, match="did not become ready"):
+            async with _stand_ins(tmp_path, seen=seen, container_fails=True, ready_deadline=0.5):
+                raise AssertionError("not reached: the client must not become ready")
+    asyncio.run(run())
+    container = int((tmp_path / "container.started").read_text())
+    assert not _alive(container) and not _alive(seen["client"])
+
+
+def test_a_failing_body_still_reaps_the_client_and_the_container(tmp_path):
+    seen = {}
+
+    async def run():
+        with pytest.raises(RuntimeError, match="boom"):
+            async with _stand_ins(tmp_path, seen=seen) as (client, container):
+                seen["container"] = container
+                assert _alive(client.pid) and _alive(container)
+                raise RuntimeError("boom")
+    asyncio.run(run())
+    assert not _alive(seen["client"]) and not _alive(seen["container"])
 
 
 def test_end_does_not_reach_a_container_outside_the_process_tree_when_the_client_stops_it_slowly(
@@ -322,32 +446,16 @@ def test_end_does_not_reach_a_container_outside_the_process_tree_when_the_client
     monkeypatch.setattr(proc_tree, "_spawns_fenced", False)
     monkeypatch.setattr(proc_tree, "_spawning", set())
     monkeypatch.setattr(proc_tree, "_owned", set())
-    script = tmp_path / "client.py"
-    script.write_text(_CLIENT, encoding="utf-8")
-    (tmp_path / "container.py").write_text(_CONTAINER, encoding="utf-8")
+    seen = {}
 
     async def run():
-        process = await asyncio.create_subprocess_exec(
-            sys.executable, str(script), cwd=tmp_path, stdin=asyncio.subprocess.PIPE, start_new_session=True)
-        for _ in range(500):
-            if (tmp_path / "ready").exists():
-                break
-            await asyncio.sleep(0.01)
-        else:
-            raise AssertionError("the stand-in client did not start")
-        container = int((tmp_path / "container.pid").read_text())
-        try:
+        async with _stand_ins(tmp_path, seen=seen) as (process, container):
+            seen["container"] = container
             began = time.monotonic()
             await proc_tree.end(process, label="client")
             assert time.monotonic() - began >= proc_tree.TERM_GRACE_SEC
             assert process.returncode == -signal.SIGKILL  # the client did not finish stopping the container
-            time.sleep(0.2)
-            alive = subprocess.run(["ps", "-p", str(container), "-o", "stat="], capture_output=True, text=True)
-            assert alive.stdout.strip() and not alive.stdout.strip().startswith("Z")  # the container still runs
-        finally:
-            try:
-                os.kill(container, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-
+            await asyncio.sleep(0.2)
+            assert _alive(container)  # the container still runs
     asyncio.run(run())
+    assert not _alive(seen["client"]) and not _alive(seen["container"])  # the helper reaped both

@@ -152,6 +152,16 @@ def _paused_key(task_id: str) -> str:
     return PAUSED_KEY_PREFIX + task_id
 
 
+async def _remembered(task_id: str) -> set[str]:
+    stored = (await system_settings.get_settings([_paused_key(task_id)])).get(_paused_key(task_id))
+    if not stored:
+        return set()
+    try:
+        return {str(i) for i in json.loads(stored)}
+    except (ValueError, TypeError):
+        return set()
+
+
 async def pause_task_containers(task_id: str, *, worktree_path: str | None, work_dir: str | None,
                                 runner: Runner) -> Report:
     """Pause the task's strongly owned running containers and remember them; list the weakly owned ones."""
@@ -173,7 +183,9 @@ async def pause_task_containers(task_id: str, *, worktree_path: str | None, work
                 continue
             (paused if result.returncode == 0 else failed).append(view)
     if paused:
-        await system_settings.put_settings({_paused_key(task_id): json.dumps([v.id for v in paused])})
+        # Merge with what an earlier stop paused and a restart could not release: those ids must not be forgotten.
+        ids = sorted(await _remembered(task_id) | {v.id for v in paused})
+        await system_settings.put_settings({_paused_key(task_id): json.dumps(ids)})
     if failed:
         outcome = PauseOutcome.FAILED
     elif paused:
@@ -183,30 +195,37 @@ async def pause_task_containers(task_id: str, *, worktree_path: str | None, work
     return Report(outcome, tuple(paused), tuple(weak), tuple(failed))
 
 
-async def unpause_task_containers(task_id: str, *, runner: Runner) -> tuple[ContainerView, ...]:
-    """Unpause exactly the containers a stop of this task paused, those still there and still paused."""
-    stored = (await system_settings.get_settings([_paused_key(task_id)])).get(_paused_key(task_id))
-    if not stored:
-        return ()
-    try:
-        remembered = {str(i) for i in json.loads(stored)}
-    except (ValueError, TypeError):
-        remembered = set()
+@dataclass(frozen=True)
+class Unpaused:
+    resumed: tuple[ContainerView, ...] = ()
+    failed: tuple[ContainerView, ...] = ()  # still paused; their ids stay in the record
+
+
+async def unpause_task_containers(task_id: str, *, runner: Runner) -> Unpaused:
+    """Unpause exactly the containers a stop of this task paused, those still there and still paused.
+
+    An id leaves the record only when it was resumed, is gone, or is no longer paused; one whose unpause failed
+    stays so the next restart tries again."""
+    remembered = await _remembered(task_id)
+    if not remembered:
+        return Unpaused()
     try:
         containers = await list_containers(runner)
     except DockerUnavailable:
         logger.warning("task %s: docker is unreadable; its paused containers stay paused", task_id, exc_info=True)
-        return ()  # the record stays, the next restart tries again
-    resumed = []
+        return Unpaused()  # the record stays, the next restart tries again
+    resumed, failed = [], []
     for view in containers:
         if view.id in remembered and view.state == "paused":
             try:
-                if (await runner(["unpause", view.id])).returncode == 0:
-                    resumed.append(view)
+                ok = (await runner(["unpause", view.id])).returncode == 0
             except (DockerUnavailable, OSError, asyncio.TimeoutError):
                 logger.warning("task %s: could not unpause container %s", task_id, view.name, exc_info=True)
-    await system_settings.put_settings({_paused_key(task_id): None})
-    return tuple(resumed)
+                ok = False
+            (resumed if ok else failed).append(view)
+    keep = sorted(v.id for v in failed)
+    await system_settings.put_settings({_paused_key(task_id): json.dumps(keep) if keep else None})
+    return Unpaused(tuple(resumed), tuple(failed))
 
 
 async def enabled(*, pool=None) -> bool:
@@ -250,6 +269,8 @@ async def on_stop(task_id: str, *, worktree_path: str | None, work_dir: str | No
         return None
     report = await pause_task_containers(task_id, worktree_path=worktree_path, work_dir=work_dir,
                                          runner=runner or docker_runner)
+    if report.outcome is PauseOutcome.UNAVAILABLE:
+        await _note(task_id, "Docker could not be read when this task stopped; no container was paused.", ())
     if report.paused:
         await _note(task_id, f"Paused {len(report.paused)} container(s) left by this task: "
                              f"{_names(report.paused)}. They resume when the task restarts.", report.paused)
@@ -265,7 +286,12 @@ async def on_stop(task_id: str, *, worktree_path: str | None, work_dir: str | No
 
 async def on_restart(task_id: str, *, runner: Runner | None = None) -> tuple[ContainerView, ...]:
     """A task restarted: unpause what its stop paused. A switch turned off since still releases them."""
-    resumed = await unpause_task_containers(task_id, runner=runner or docker_runner)
-    if resumed:
-        await _note(task_id, f"Resumed {len(resumed)} paused container(s): {_names(resumed)}.", resumed)
-    return resumed
+    result = await unpause_task_containers(task_id, runner=runner or docker_runner)
+    if result.resumed:
+        await _note(task_id, f"Resumed {len(result.resumed)} paused container(s): {_names(result.resumed)}.",
+                    result.resumed)
+    if result.failed:
+        await _note(task_id, f"Could not resume {len(result.failed)} paused container(s) of this task: "
+                             f"{_names(result.failed)}. They stay paused and the next restart tries again.",
+                    result.failed)
+    return result.resumed
