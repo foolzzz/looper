@@ -96,8 +96,9 @@ async def docker_runner(argv: Sequence[str]) -> RunResult:
     except OSError as exc:
         raise DockerUnavailable(str(exc)) from None
     try:
-        stdout, _ = await asyncio.wait_for(process.communicate(), DOCKER_TIMEOUT_SEC)
-    except asyncio.TimeoutError:
+        async with asyncio.timeout(DOCKER_TIMEOUT_SEC):
+            stdout, _ = await process.communicate()
+    except TimeoutError:
         process.kill()
         await process.wait()
         raise DockerUnavailable("the docker client did not answer in time") from None
