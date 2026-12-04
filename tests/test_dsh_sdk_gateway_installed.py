@@ -25,10 +25,24 @@ pytestmark = [pytest.mark.installed, pytest.mark.skipif(os.environ.get("LOOPER_T
                                 reason="Installed dsh verification requires LOOPER_TEST_INSTALLED_DSH=1")]
 KEY = "synthetic-offline-key"
 MODEL = "deepseek-flash"
-# `ps` prints the environment of the process too; the character class keeps the probe's own command line from matching.
-PS = "ps -E -ww -x -o command=" if sys.platform == "darwin" else "ps eww -x -o command="
-PROBE = (f"{PS} | grep -c -e 'synthetic-offline-ke[y]'; {PS} | grep -c -e 'sdkgw[_]'; "
-         f"{PS} | grep -c -e 'LOOPER_GATEWAY_F[D]=' ; true")
+# The probe prints four numbers: processes whose environment holds the key, the token prefix, the gateway fd variable,
+# and (Linux) processes of this user whose environment could not be read. On macOS `ps` prints the environment of the
+# process too; the character class keeps the probe's own command line from matching. On Linux the environment of every
+# process of this user is read from /proc/<pid>/environ (NUL-separated); an unreadable one is counted, never treated as
+# "no key" (a non-dumpable process or a restrictive ptrace scope shows up there).
+_PS = "ps -E -ww -x -o command="
+_DARWIN_PROBE = (f"{_PS} | grep -c -e 'synthetic-offline-ke[y]'; {_PS} | grep -c -e 'sdkgw[_]'; "
+                 f"{_PS} | grep -c -e 'LOOPER_GATEWAY_F[D]=' ; echo 0; true")
+_LINUX_PROBE = (
+    'me=$(id -u); k=0; t=0; f=0; u=0; '
+    'for d in /proc/[0-9]*; do '
+    'grep -q "^Uid:[[:space:]]*$me[[:space:]]" "$d/status" 2>/dev/null || continue; '
+    "c=$(tr '\\0' '\\n' < \"$d/environ\" 2>/dev/null) || { [ -e \"$d/status\" ] && u=$((u+1)); continue; }; "
+    'case "$c" in *synthetic-offline-ke""y*) k=$((k+1));; esac; '
+    'case "$c" in *sdkgw""_*) t=$((t+1));; esac; '
+    'case "$c" in *LOOPER_GATEWAY_F""D=*) f=$((f+1));; esac; '
+    'done; echo $k; echo $t; echo $f; echo $u; true')
+PROBE = _DARWIN_PROBE if sys.platform == "darwin" else _LINUX_PROBE
 
 
 @pytest.fixture(autouse=True)
@@ -101,14 +115,15 @@ def _tool_results(requests):
 def _counts(requests):
     [text] = _tool_results(requests)
     numbers = [line.strip() for line in text.splitlines() if line.strip().isdigit()]
-    return [int(n) for n in numbers[:3]]
+    return [int(n) for n in numbers[:4]]
 
 
 def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(tmp_path, installation, manager):
     with MessagesServer([[tool("bash", {"description": "probe", "command": PROBE})], ["done"]]) as upstream:
         grant, composition, _ = _start(tmp_path, installation, manager, upstream)
         manager.prompt("wgw1", "go", timeout=120)
-        key, token, fd = _counts(upstream.requests)
+        key, token, fd, unreadable = _counts(upstream.requests)
+        assert unreadable == 0, f"{unreadable} process environments of this user could not be read, so the probe proves nothing"
         assert (key, token) == (0, 0), "the provider key or the token is readable from the process table"
         assert fd >= 1, "the probe cannot see the dsh process environment, so it proves nothing"
         assert [r["api_key"] for r in upstream.requests] == [KEY, KEY]
@@ -121,7 +136,8 @@ def test_the_probe_finds_a_key_that_is_in_the_environment(tmp_path, installation
     with MessagesServer([[tool("bash", {"description": "probe", "command": PROBE})], ["done"]]) as upstream:
         _start(tmp_path, installation, manager, upstream, gateway=False)
         manager.prompt("wgw1", "go", timeout=120)
-        key, _, fd = _counts(upstream.requests)
+        key, _, fd, unreadable = _counts(upstream.requests)
+    assert unreadable == 0, f"{unreadable} process environments of this user could not be read"
     assert key >= 1 and fd == 0
 
 
