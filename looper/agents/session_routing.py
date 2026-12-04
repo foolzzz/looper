@@ -257,6 +257,30 @@ def isolation_reason(manager_id: str) -> IsolationReason | None:
     return IsolationReason.ROUTING if routes(manager_id) else profile_reason(manager_id)
 
 
+class RestrictionReason(str, Enum):
+    """Why a non-main Manager session runs with platform tools only, and so why a runtime that cannot provide that
+    mode is refused. Derived from typed state (the session key's kind and ``isolation_reason``), never message text."""
+
+    API_CLIENT = "api_client"  # an API client's own session, isolated whether routing is on or off
+    SESSION_ROUTING = "session_routing"  # the routing switch, or a per_chat scenario Manager, gave this chat its own session
+    OPERATOR_PROFILE = "operator_profile"  # the operator profile (on, or still held by main) keeps group turns out of main
+
+
+def restricted_session_reason(manager_id: str, key: SessionKey) -> RestrictionReason | None:
+    """The typed cause of a non-main session's platform-tools restriction; None for ``main``. It reads the session
+    key's kind and the current isolation reason only, so it never names routing while routing is off."""
+    if key.kind is SessionKind.CLIENT:
+        return RestrictionReason.API_CLIENT
+    if key.kind is SessionKind.MAIN:
+        return None
+    reason = isolation_reason(manager_id)
+    if reason is IsolationReason.ROUTING:
+        return RestrictionReason.SESSION_ROUTING
+    if reason is not None:  # PROFILE_ON or MAIN_HOLDS_PROFILE: the operator profile's group isolation
+        return RestrictionReason.OPERATOR_PROFILE
+    return None
+
+
 def operator_group_sessions(manager_id: str) -> bool:
     """Whether the default Manager's operator profile is in main (on, or still in its current session), so main must
     not speak in groups: the operator's own group turns then run in an operator group session of their own and every

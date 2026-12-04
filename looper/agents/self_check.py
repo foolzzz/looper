@@ -522,7 +522,11 @@ async def llmrec_check(*, runtime_root: Path | None = None, database_url: str = 
             if enabled and runtime_root is not None:
                 from .llmrec.control import ProxyControl
 
-                proxy = (await ProxyControl(runtime_root, "", enabled=True).status(cached=cached))["proxy"]
+                temporary = ProxyControl(runtime_root, "", enabled=True)
+                try:
+                    proxy = (await temporary.status(cached=cached))["proxy"]
+                finally:
+                    temporary.release_state_file()
         else:
             status = await control.status(cached=cached)
             enabled, proxy = status["enabled"], status["proxy"]
@@ -581,10 +585,15 @@ async def gateway_check(*, runtime_root: Path | None = None, database_url: str =
                    for row in rows):
             return Check("gateway", "Local gateway", SKIP, "no Agent Profile requires translation")
         control = controller()
+        temporary = None
         if control is None and runtime_root is not None:
-            control = ProxyControl(runtime_root, "", enabled=False)
-        status = proxy_status if proxy_status is not None else (
-            await control.status(cached=cached) if control is not None else {})
+            control = temporary = ProxyControl(runtime_root, "", enabled=False)
+        try:
+            status = proxy_status if proxy_status is not None else (
+                await control.status(cached=cached) if control is not None else {})
+        finally:
+            if temporary is not None:
+                temporary.release_state_file()
         proxy = status.get("proxy", {})
         if proxy.get("state") is None:
             return Check("gateway", "Local gateway", WARN, "gateway status unavailable")

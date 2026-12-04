@@ -12,7 +12,9 @@ import {
   fetchTurnContextSettings, updateTurnContextSettings, type TurnContextSettings, type TurnContextSettingsUpdate,
   fetchManagerMetricsSettings, updateManagerMetricsSettings, type ManagerMetricsSettings,
   fetchManagerPersona, updateManagerPersona, type ManagerPersona,
+  type SettingWarning,
 } from "@/lib/api";
+import { SettingWarnings } from "@/components/setting-warnings";
 import { errorText } from "@/lib/use-action";
 
 const SELECT = "mt-1 w-full max-w-sm rounded-md border border-input bg-transparent px-3 py-1.5 text-sm text-foreground "
@@ -71,6 +73,7 @@ export function ChatSettingsSection() {
   const [routing, setRouting] = useState<SessionRoutingSettings | null>(null);
   const [routingError, setRoutingError] = useState("");
   const [routingBots, setRoutingBots] = useState<MissingOperatorBot[]>([]);
+  const [routingWarnings, setRoutingWarnings] = useState<SettingWarning[]>([]);
   const [residentDraft, setResidentDraft] = useState<string | null>(null);
   const [residentError, setResidentError] = useState("");
 
@@ -163,6 +166,7 @@ export function ChatSettingsSection() {
       if ("max_resident" in body) setResidentDraft(null);
       if ("session_routing_enabled" in body) {
         setRoutingBots(body.session_routing_enabled && next.missing_operator_ids?.length ? next.missing_operator_ids : []);
+        setRoutingWarnings(body.session_routing_enabled ? (next.warnings ?? []) : []);
       }
     } catch (err) {
       setRoutingError(errorText(err));
@@ -288,6 +292,7 @@ export function ChatSettingsSection() {
             </p>
             {routingError && <p role="alert" className="break-words text-sm text-destructive">{routingError}</p>}
             {routingBots.length > 0 && <BotsNotice text={ROUTING_NOTICE} bots={routingBots} />}
+            <SettingWarnings warnings={routingWarnings} />
             {routing?.session_routing_enabled && (
               <div className="space-y-1 pt-1">
                 <label htmlFor={`${id}-resident`} className="block text-sm font-medium">常驻会话数</label>
