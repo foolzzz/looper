@@ -33,6 +33,7 @@ function makeUse(overrides: Partial<ModelUseItem> & Pick<ModelUseItem, "id" | "r
     },
     layer: "builtin",
     problem: null,
+    notes: [],
     compatible_profiles: [
       { profile_id: "builtin-claude-code-opus", name: "claude-code/opus", compatible: true, reasons: [] },
     ],

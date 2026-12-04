@@ -74,6 +74,7 @@ _USE = _object({
     "profile": _PROFILE_OR_NULL,
     "layer": _GLOBAL_LAYER,
     "problem": _PROBLEM,
+    "notes": _array(_STR),
     "compatible_profiles": _array(_COMPATIBLE),
     "overrides": _OVERRIDES,
 }, closed=True)

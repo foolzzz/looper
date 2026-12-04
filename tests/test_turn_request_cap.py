@@ -53,3 +53,50 @@ def test_only_the_runtimes_that_apply_the_limit_say_so():
     from looper.agents.runtimes.claude_code import ClaudeCodeRuntime
 
     assert ClaudeCodeRuntime.caps_turn_requests is False  # its max_turns stays the CLI's --max-turns
+
+
+# --- the operator-visible hint on a small max_turns (model-uses view) ---
+
+def _settings_on(runtime_type: str):
+    from dataclasses import replace
+
+    from looper.agents.agent_settings import AgentType, resolve
+    from looper.agents.profile_registry import LegacyAgentProfile, LegacyProviderSpec, RuntimeSpec
+    from looper.agents.runtimes import ADAPTERS, AuthKind
+
+    adapter = ADAPTERS[runtime_type]
+    runtime = RuntimeSpec(f"rt-{runtime_type}", runtime_type, runtime_type, "", adapter.capabilities)
+    provider = LegacyProviderSpec("prov", "prov", AuthKind.API_KEY, adapter.protocols)
+    profile = LegacyAgentProfile("p", f"{runtime_type}/m", runtime, provider, "m")
+    return {role: replace(resolve(role, {}), profile=profile) for role in AgentType}
+
+
+def _notes(use_id: str, runtime_type: str, max_turns: int) -> list[str]:
+    from looper.agents.agent_settings import AgentType
+    from looper.agents.model_uses import REGISTRY, assemble_use
+
+    use = next(item for item in REGISTRY if item.id == use_id)
+    settings = _settings_on(runtime_type)
+    return assemble_use(use, settings, (), (), max_turns={role: max_turns for role in AgentType})["notes"]
+
+
+@pytest.mark.parametrize("max_turns,shown", [(1, True), (99, True), (100, False), (10_000, False), (0, False)])
+@pytest.mark.parametrize("use_id", ["manager", "planner", "worker", "reviewer"])
+def test_a_small_max_turns_on_a_request_limited_runtime_is_flagged(monkeypatch, use_id, max_turns, shown):
+    from looper.agents.runtimes import ADAPTERS
+
+    monkeypatch.setattr(ADAPTERS["dsh"], "caps_turn_requests", True, raising=False)  # the runner is enabled
+    notes = _notes(use_id, "dsh", max_turns)
+    assert bool(notes) is shown
+    if shown:
+        assert f"max_turns is {max_turns}" in notes[0] and "10000" in notes[0]
+
+
+def test_the_hint_is_not_shown_where_max_turns_is_not_a_request_limit(monkeypatch):
+    from looper.agents.runtimes import ADAPTERS
+
+    assert _notes("planner", "claude-code", 99) == []  # Claude Code: the CLI's own turn limit, as before
+    assert _notes("planner", "dsh", 99) == []  # the runner not enabled: DSH runs as its CLI
+    monkeypatch.setattr(ADAPTERS["dsh"], "caps_turn_requests", True, raising=False)
+    assert _notes("manager.background", "dsh", 99) == []  # follows the Manager: shown once, on the Manager's row
+    assert _notes("explorer", "dsh", 99) == []  # a role that has no resident or one-shot request limit
