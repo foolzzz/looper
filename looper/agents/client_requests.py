@@ -45,7 +45,8 @@ def _shown(value: Any) -> str:
 
 def render(row: Mapping[str, Any], *, summary: str | None = None) -> list[str]:
     """The lines that show ``row`` to the operator."""
-    lines = [f"API client「{one_line(row['client_name'])}」请求：{one_line(summary or row['operation_id'])}",
+    name = one_line(row["client_name"]).replace("「", "").replace("」", "")  # a name cannot close its own quotes
+    lines = [f"API client「{name}」请求：{one_line(summary or row['operation_id'])}",
              UNTRUSTED_MARK]
     quoted_lines = quoted_chars = 0
     omitted = 0

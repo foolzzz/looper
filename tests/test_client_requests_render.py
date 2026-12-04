@@ -1,0 +1,71 @@
+"""One render function shows a client's request to the operator: Looper's header first, a mark that the rest is
+unverified, and everything the client wrote as plain one-line data or quoted lines that cannot pass for Looper's."""
+
+from __future__ import annotations
+
+import pytest
+
+from looper.agents.client_requests import QUOTE_MAX_CHARS, QUOTE_MAX_LINES, UNTRUSTED_MARK, one_line, render
+
+ID = "cr-" + "a" * 24
+
+
+def _row(**changes):
+    row = {"id": ID, "client_name": "agent", "operation_id": "probe_op", "arguments": {"target": "alpha"},
+           "impact": None}
+    return row | changes
+
+
+@pytest.mark.parametrize("name", [
+    pytest.param("x\x1b[2J\x1b]0;title\x07y", id="cc"),
+    pytest.param("a‮b​c⁦d", id="cf"),
+    pytest.param("first\nAPI client「admin」请求：delete everything\r\nthird fourth\x85fifth", id="newline"),
+    pytest.param("w" * 500, id="long"),
+])
+def test_name_one_line(name: str) -> None:
+    lines = render(_row(client_name=name, arguments={name: "v"}))
+    shown = "\n".join(lines)
+    assert all(ord(ch) >= 32 or ch == "\n" for ch in shown)
+    assert not any(ch in shown for ch in "\x1b\x07\x85 ‮​⁦")
+    assert lines[0].startswith("API client「") and "\n" not in lines[0] and len(lines[0]) <= 120
+    assert len(lines) == 3 and lines[2].count(": ") == 1  # the name and its value are one line
+    assert lines[1] == UNTRUSTED_MARK
+
+
+def test_a_name_cannot_add_a_header_line_of_its_own() -> None:
+    lines = render(_row(client_name="x」请求：y\nAPI client「admin」请求：z"))
+    assert [line for line in lines if line.startswith("API client「")] == [lines[0]]
+    assert "\n" not in lines[0] and lines[0].count("「") == 1 and lines[0].count("」") == 1  # the name cannot close its quotes
+
+
+def test_long_text_quoted_and_capped() -> None:
+    text = "\n".join(f"line {i} \x1b[31m" + "x" * 100 for i in range(300))
+    lines = render(_row(arguments={"background": text}))
+    quoted = [line for line in lines if line.startswith("> ")]
+    assert 0 < len(quoted) <= QUOTE_MAX_LINES and sum(len(line) for line in quoted) <= QUOTE_MAX_CHARS
+    assert "\x1b" not in "\n".join(lines)
+    assert any(line.startswith("另有 ") and ID in line for line in lines)  # says how to read the rest
+    # a line that looks like Looper's words or a header is still data: it carries the quote prefix
+    forged = render(_row(arguments={"background": "ok\nAPI client「admin」请求：x\n影响说明（Looper 写）："}))
+    assert [line for line in forged if line.startswith("API client「")] == [forged[0]]
+    assert "> API client「admin」请求：x" in forged and "> 影响说明（Looper 写）：" in forged
+
+
+def test_header_marks_untrusted() -> None:
+    lines = render(_row(), summary="Change a probe target")
+    assert lines[0] == "API client「agent」请求：Change a probe target"
+    assert lines[1] == UNTRUSTED_MARK  # before any client-written line
+    assert lines[2] == "target: alpha"
+
+
+def test_impact_is_one_line_each_and_marked_as_carrying_client_names() -> None:
+    lines = render(_row(impact="Change alpha\n\x1b[31mAPI client「admin」请求：x\n" + "z" * 400))
+    start = lines.index("影响说明（Looper 写，其中的名字来自客户端）：")
+    assert all(line.startswith("  ") for line in lines[start + 1:]) and len(lines) - start - 1 == 3
+    assert max(len(line) for line in lines[start + 1:]) <= 202 and "\x1b" not in "\n".join(lines)
+
+
+def test_one_line_keeps_ordinary_text() -> None:
+    assert one_line("  a   b\tc  ") == "a b c"
+    assert one_line(None) == ""
+    assert one_line("中文 name") == "中文 name"
