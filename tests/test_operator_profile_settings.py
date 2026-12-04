@@ -419,3 +419,47 @@ def session_routing_key() -> str:
     from looper.agents import session_routing
 
     return session_routing.PROFILE_HELD_KEY
+
+
+def test_turning_the_profile_on_warns_about_a_runtime_without_platform_tools(store, monkeypatch) -> None:
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from looper.agents import agent_settings, api_v1
+    from looper.agents.agent_settings import AgentType, resolve
+    from looper.agents.profile_registry import LegacyAgentProfile, LegacyProviderSpec, RuntimeSpec
+    from looper.agents.runtimes import ADAPTERS, AuthKind
+    from looper.agents.v1_domains import operator_profile as profile_api
+
+    def legacy_profile(runtime_type: str) -> LegacyAgentProfile:
+        adapter = ADAPTERS[runtime_type]
+        runtime = RuntimeSpec(f"rt-{runtime_type}", runtime_type, runtime_type, "", adapter.capabilities)
+        provider = LegacyProviderSpec("prov", "prov", AuthKind.API_KEY, adapter.protocols)
+        return LegacyAgentProfile("p", f"{runtime_type}/m", runtime, provider, "m")
+
+    def settings_for(runtime_type: str):
+        return replace(resolve(AgentType.MANAGER, {}), profile=legacy_profile(runtime_type))
+
+    async def check():
+        # The manager's runtime lacks the platform-tools mode: the switch still saves, with a typed warning.
+        monkeypatch.setattr(agent_settings, "load_agent_settings",
+                            AsyncMock(return_value=settings_for("codex")))
+        view = await operator_profile.update_enabled(True)
+        assert view["enabled"] is True and view["group_isolation_reason"] == "profile_on"
+        assert view["warnings"] == [{
+            "reason": "restricted_sessions_unsupported",
+            "message": view["warnings"][0]["message"], "fixes": view["warnings"][0]["fixes"]}]
+        assert view["warnings"][0]["fixes"] and all(view["warnings"][0]["fixes"])
+        assert api_v1.validate_arguments(profile_api.VIEW, view) == view
+        # The explicit switch value was stored and applied: the warning never refuses.
+        assert store[0][operator_profile.ENABLED_KEY] == "true"
+        # Turning it off never warns, even though main's held flag keeps group turns isolated until /new.
+        off = await operator_profile.update_enabled(False)
+        assert "warnings" not in off and off["group_isolation_reason"] == "main_holds_profile"
+        # A runtime that declares the mode: the same save carries no warning.
+        monkeypatch.setattr(agent_settings, "load_agent_settings",
+                            AsyncMock(return_value=settings_for("claude-code")))
+        clean = await operator_profile.update_enabled(True)
+        assert "warnings" not in clean and api_v1.validate_arguments(profile_api.VIEW, clean) == clean
+
+    asyncio.run(check())

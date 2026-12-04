@@ -670,7 +670,15 @@ async def update_enabled(value: bool | None) -> dict[str, Any]:
     session_routing.set_profile_isolation(value is True)
     if value is True:
         session_routing.set_main_holds_profile(True)
-    return await settings_view()
+    view = await settings_view()
+    if value is True:
+        # Advisory only: the switch is already stored. A runtime without the platform-tools mode would refuse
+        # the isolated group sessions this switch creates, so name the fixes next to the confirmation.
+        from .model_uses import manager_restricted_session_warning
+
+        if warning := await manager_restricted_session_warning():
+            view["warnings"] = [warning]
+    return view
 
 
 async def backfill_held(stored: Mapping[str, str]) -> None:
