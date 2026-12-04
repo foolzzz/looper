@@ -183,7 +183,7 @@ class LocalGit:
         except subprocess.CalledProcessError:
             # A PR head that main's history does not contain: fetch it by sha, then retry once.
             try:
-                _run(["git", "fetch", "--no-tags", "--depth=1", "origin", sha])
+                _run(["git", "fetch", "--no-tags", "origin", sha])
                 return _run(["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{tree}}"]).strip() or None
             except subprocess.CalledProcessError:
                 return None
@@ -225,7 +225,7 @@ def detect_main(environ: dict[str, str] | None = None, git: Git | None = None, g
     try:
         verdict = decide(git or LocalGit(), gh or GhCli(env["GITHUB_REPOSITORY"]),
                          event=env.get("GITHUB_EVENT_NAME", ""), head_ref=env.get("HEAD_REF", ""),
-                         head_sha=env.get("HEAD_SHA", ""))
+                         head_sha=env.get("HEAD_SHA", ""), main_ref=f"origin/{env.get('BASE_REF') or 'main'}")
     except Exception as exc:  # fail closed: any doubt keeps the full test run
         verdict = Verdict(False, f"detection failed ({type(exc).__name__}); running the full tests")
     _emit(env.get("GITHUB_OUTPUT"), verdict)

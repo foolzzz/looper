@@ -325,6 +325,20 @@ def test_pr_head_missing_locally_cannot_be_compared_and_is_not_verified(repo):
 
 # ---- entry point: fail closed, outputs ------------------------------------------------------
 
+def test_cut_is_taken_against_the_pull_requests_base_branch(repo, tmp_path):
+    cut = sh(repo, "rev-parse", "HEAD")
+    sh(repo, "update-ref", "refs/remotes/origin/stack", cut)
+    sh(repo, "checkout", "-q", "-b", "release")
+    head = release_commit(repo)
+    out = tmp_path / "out"
+    gh = FakeGitHub()
+    gh.add_run(cut)
+    env = {"GITHUB_REPOSITORY": "o/r", "GITHUB_EVENT_NAME": "pull_request", "HEAD_REF": "codex/release-v1.0.1",
+           "HEAD_SHA": head, "BASE_REF": "stack", "GITHUB_OUTPUT": str(out)}
+    verdict = cvt.detect_main(env, git=cvt.LocalGit(), gh=gh)  # origin/main does not exist in this repo
+    assert verdict.verified and verdict.cut == cut
+
+
 def test_detect_fails_closed_and_writes_one_line_per_key(repo, tmp_path):
     out = tmp_path / "out"
     env = {"GITHUB_REPOSITORY": "o/r", "GITHUB_EVENT_NAME": "pull_request", "HEAD_REF": "codex/release-v1.0.1",

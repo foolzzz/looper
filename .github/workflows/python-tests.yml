@@ -71,6 +71,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HEAD_REF: ${{ github.head_ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.base_ref }}
           DOCS_ONLY: ${{ steps.filter.outputs.docs_only }}
         run: |
           python3 scripts/ci_verified_tree.py detect | tee "$RUNNER_TEMP/verified.out"
