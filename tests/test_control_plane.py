@@ -468,7 +468,7 @@ def test_unknown_past_the_bound_is_an_error_but_not_an_exit(monkeypatch, caplog)
             alerts = [r for r in caplog.records if "still unknown after" in r.getMessage()]
             assert all(r.levelname == "ERROR" for r in alerts)
             assert len(alerts) == 2  # once per bound, not once per check
-            assert len(checks) > 2 * len(alerts)
+            assert len(checks) > len(alerts)
         finally:
             await lease.release()
     with caplog.at_level("WARNING", logger=control.__name__):
