@@ -140,8 +140,8 @@ def _epoch(url) -> int:
     return int(_query(url, "SELECT value FROM system_settings WHERE key='control_plane_epoch'")[0]["value"])
 
 
-def _stdout_events(directory):
-    lines = [json.loads(line) for line in (directory / keeper.STDOUT).read_bytes().splitlines()]
+def _stdout_events(path):
+    lines = [json.loads(line) for line in path.read_bytes().splitlines()]
     return [event for event in lines if event["type"] not in ("usage", "stream_event")]
 
 
@@ -192,13 +192,17 @@ def test_lock_loss_drill_an_unconfirmed_exit_hands_the_run_to_the_next_start(mon
             assert status["ended_at_start"] == {} and status["candidates_at_start"] == 1
             assert _step(url, task)["worker_id"] == worker
             assert keeper.read_json(directory / keeper.STATE)["child_pid"] == before["child_pid"]
-            _until(lambda: len(_stdout_events(directory)) > len(expected) + 2, "output after the adoption")
+            _until(lambda: len(_stdout_events(directory / keeper.STDOUT)) > len(expected) + 2,
+                   "output after the adoption")
+            # The run's directory goes with the finished run: a second link keeps its output file to compare.
+            output = root / "stdout.kept"
+            os.link(directory / keeper.STDOUT, output)
             (state / "release-s1").touch()
             _completed(api, task)
             records = _records(url, task)
             assert len(records) == 1 and records[0]["status"] == "completed", records
             # Every line the child wrote was persisted once: none missing, none duplicated.
-            assert _stored_events(url, record) == _stdout_events(directory)
+            assert _stored_events(url, record) == _stdout_events(output)
             assert len(_events(state, "worker")) == 1
             print("system.status.keepers:", json.dumps(status, sort_keys=True))
             print("detach.json:", json.dumps(detached, sort_keys=True))
