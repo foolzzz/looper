@@ -68,3 +68,40 @@ def test_settings_comparison_ignores_the_hosts_temp_root_ancestors(ancestors: tu
     pinned = json.dumps({"claudeMdExcludes": [f"<root>/{n}" for n in NAMES] + [f"<above>/{n}" for n in NAMES]
                          + ["<root>/home/.claude/CLAUDE.md"]}, separators=(",", ":"))
     assert above_root_normalized(text, root) == above_root_normalized(pinned, root) == pinned
+
+
+def _workflow_jobs():
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        doc = yaml.safe_load(path.read_text())
+        top = doc.get("permissions")
+        for name, job in doc["jobs"].items():
+            yield path.name, name, job, job.get("permissions", top)
+
+
+def _uses_dependency_cache(job: dict) -> bool:
+    for step in job.get("steps", []):
+        with_ = step.get("with") or {}
+        if str(step.get("uses", "")).startswith("actions/cache") or with_.get("cache"):
+            return True
+    return False
+
+
+def _can_write(permissions) -> bool:
+    if permissions == "write-all":
+        return True
+    return isinstance(permissions, dict) and "write" in permissions.values()
+
+
+def test_jobs_with_a_write_token_never_use_the_dependency_cache() -> None:
+    # A cache written by another run must never feed a job that can publish.
+    jobs = list(_workflow_jobs())
+    assert any(_uses_dependency_cache(job) for *_, job, _p in jobs)
+    offenders = [f"{f}:{n}" for f, n, job, perms in jobs
+                 if _can_write(perms) and _uses_dependency_cache(job)]
+    assert not offenders, offenders
+
+
+def test_uv_cache_key_includes_the_python_version() -> None:
+    keys = [step["with"]["key"] for *_, job, _p in _workflow_jobs() for step in job.get("steps", [])
+            if str(step.get("uses", "")).startswith("actions/cache")]
+    assert keys and all("py3.11" in key for key in keys), keys
