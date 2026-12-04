@@ -349,7 +349,7 @@ def test_the_exit_record_survives_until_the_start_clears_it(tmp_path):
 
 def test_a_kept_run_holds_its_keeper_clients_callbacks_with_the_gate(tmp_path):
     from looper.agents.runtimes import CLAUDE_CODE
-    from tests.test_kept_run import builtin_launch
+    from tests.runtime_model_helpers import builtin_launch
 
     async def run():
         handle = KeptRun(CLAUDE_CODE, ["claude"], launch=builtin_launch(), cwd=tmp_path, session_dir=None,
