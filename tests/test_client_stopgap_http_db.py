@@ -18,12 +18,14 @@ async def _state(pool, project_id):
     return {
         "background": (await projects.get_project(project_id, pool=pool))["background"],
         "custom_prompt": await pool.fetchval("SELECT custom_prompt FROM agent_profiles WHERE id = 'agent-sonnet'"),
+        "role_prompt": await pool.fetchval("SELECT system_prompt FROM role_configs WHERE role = 'planner'"),
         "requirement": (await tasks.get_task("task-a", pool=pool))["requirement"],
         "projects": await pool.fetchval("SELECT count(*) FROM projects"),
     }
 
 
-@pytest.mark.parametrize("operation", ["project_admin.update", "profiles.update", "tasks.configure", "tasks.create"])
+@pytest.mark.parametrize("operation", ["project_admin.update", "profiles.update", "tasks.configure", "tasks.create",
+                                       "roles.update"])
 def test_client_http_request_is_refused_and_the_operators_is_applied(tmp_path, monkeypatch, operation):
     async def run(pool):
         project = await projects.create_project(name="Example", pool=pool)
@@ -33,6 +35,7 @@ def test_client_http_request_is_refused_and_the_operators_is_applied(tmp_path, m
             "project_admin.update": {"project_id": project["id"], "fields": {"background": "Changed background"}},
             "profiles.update": {"profile_id": "agent-sonnet", "fields": {"custom_prompt": "Changed prompt"}},
             "tasks.configure": {"task_id": "task-a", "requirement": "Changed requirement"},
+            "roles.update": {"role": "planner", "fields": {"system_prompt": "Changed role prompt"}},
             "tasks.create": {"requirement": "Build", "project": {
                 "name": "Another", "work_dir": str(tmp_path / "another"), "background": "Changed background"}},
         }

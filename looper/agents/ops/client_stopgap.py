@@ -23,6 +23,8 @@ ALWAYS = frozenset({
     "tasks.requirement_update",
     "project_knowledge.add", "project_knowledge.update", "project_knowledge.confirm_draft",
     "project_skills.add", "project_skills.update", "project_skills.delete",
+    # global role prompts: resetting a role's prompt
+    "roles.reset_prompt",
 })
 
 # Refused only when the call carries the field (anywhere in its arguments): operation or tool -> fields.
@@ -35,6 +37,8 @@ WITH_FIELD: Mapping[str, tuple[str, ...]] = {
     "profiles.update": ("custom_prompt",),
     # a task's requirement through its other entry points
     "looper_task_update": ("requirement",), "tasks.configure": ("requirement",),
+    # global role prompts
+    "roles.update": ("system_prompt",), "agent_settings.update_role": ("harness_prompt",),
 }
 
 

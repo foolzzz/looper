@@ -1,4 +1,4 @@
-"""An API client may not make eight kinds of change for now; the operator may, and other client calls are unchanged."""
+"""An API client may not make nine kinds of change for now; the operator may, and other client calls are unchanged."""
 
 import asyncio
 from types import SimpleNamespace
@@ -42,6 +42,10 @@ REFUSED = [
     ("project_knowledge.confirm_draft", {"draft_id": "d", "fields": {"content": "c"}}),
     # 8 manager templates
     ("manager_templates.put", {"manager_id": "m", "template": {"key": "k"}}),
+    # 9 global role prompts
+    ("roles.update", {"role": "planner", "fields": {"system_prompt": "x"}}),
+    ("roles.reset_prompt", {"role": "planner"}),
+    ("agent_settings.update_role", {"role": "worker", "values": {"harness_prompt": "x"}}),
 ]
 
 # Unrelated client writes, and the same operations without the guarded field.
@@ -56,6 +60,9 @@ ALLOWED = [
     ("project_admin.update", {"project_id": "p", "fields": {"description": "d"}}),
     ("manager_templates.delete", {"manager_id": "m", "key": "k"}),
     ("looper_task_control", {"task_id": "t", "action": "pause"}),
+    ("roles.update", {"role": "planner", "fields": {"max_turns": 5}}),
+    ("agent_settings.update_role", {"role": "worker", "values": {"effort": "high"}}),
+    ("roles.get", {"role": "planner"}),
 ]
 
 
