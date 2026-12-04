@@ -79,10 +79,22 @@ def _drill(monkeypatch, *, same_port: bool):
         (root / "fake.py").write_text(DRILL_CLI)
         try:
             yield values
-        except BaseException:
-            for log in root.glob("*.log"):
-                print(f"{log.name}:\n{log.read_text()[-12000:]}")
-            raise
+        except AssertionError as exc:
+            # The pool runs pytest with workers, which drop printed output: the failure carries the evidence.
+            raise AssertionError(f"{exc}\n{_evidence(root)}") from exc
+
+
+_EVIDENCE = ("kept runs at start", "adopt", "candidate", "resum", "delayed", "detach", "handed", "lock lost",
+             "exiting with", "epoch", "Traceback", "Error", "error", "previous server exited", "interrupted")
+
+
+def _evidence(root) -> str:
+    parts = []
+    for log in sorted(root.glob("*.log")):
+        lines = [line[:400] for line in log.read_text(errors="replace").splitlines()
+                 if any(word in line for word in _EVIDENCE) and "/api/v1/system/status" not in line]
+        parts.append(f"--- {log.name} ({len(lines)} matching lines, last 80)\n" + "\n".join(lines[-80:]))
+    return "\n".join(parts)
 
 
 def _flag(server, name: str, pid: int):
@@ -136,7 +148,11 @@ def test_lock_loss_drill_an_unconfirmed_exit_hands_the_run_to_the_next_start(mon
         assert json.loads((server["runtime_root"] / "control-plane-exit.json").read_text())["kind"] == "unconfirmed"
 
         with runner.running_server(**server, log_path=root / "after.log") as api:
-            status = _adopted(api)
+            try:
+                status = _adopted(api)
+            except AssertionError as exc:
+                keepers = api.post("/api/v1/system/status", {})["result"].get("keepers")
+                raise AssertionError(f"{exc}\nkeepers={keepers}\nstep={_step(url, task)}") from exc
             assert status["ended_at_start"] == {} and status["candidates_at_start"] == 1
             assert _step(url, task)["worker_id"] == worker
             assert keeper.read_json(directory / keeper.STATE)["child_pid"] == before["child_pid"]
