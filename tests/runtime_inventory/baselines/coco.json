@@ -1,0 +1,46 @@
+{
+  "runtime": "coco",
+  "launch_path": "cli",
+  "status": "pass",
+  "known_issue": null,
+  "loads_operator_config": false,
+  "home_private": true,
+  "user_mcp_excluded": true,
+  "listable_offline": false,
+  "listable_reason": "not listable offline",
+  "desktop_tools_absent": "not listable offline",
+  "launch_desktop_names": [],
+  "named_tools": [],
+  "denied_tools": [],
+  "platform_tools": [],
+  "sdk_builtin_tools": [],
+  "switch_gated_tools": [],
+  "effective_tools": [],
+  "env": [
+    "TRAE_HOME=<root>/coco/<fresh>"
+  ],
+  "default_mcp_servers": [],
+  "configured_mcp_servers": [
+    "inventory_desktop_probe"
+  ],
+  "user_level_standin_loaded": false,
+  "looper_standin_loaded": true,
+  "looper_standin_skipped": false,
+  "argv": [
+    "env",
+    "TRAE_HOME=<root>/coco/<fresh>",
+    "bin",
+    "exec",
+    "--json",
+    "--skip-git-repo-check",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "-m",
+    "gpt-5.5",
+    "--ephemeral",
+    "-"
+  ],
+  "cli_probe": {
+    "version": "looper-inventory-probe 1",
+    "exit_code": 0
+  }
+}
