@@ -18,6 +18,74 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.56] - 2026-12-03
+
+Frozen at `af1762628` (the merge of [#2054](https://github.com/foolzzz/looper/pull/2054)): everything merged to main after the v2.15.55 scope freeze `6cd3696d1` except [#2075](https://github.com/foolzzz/looper/pull/2075), which shipped in v2.15.55, and the v2.15.55 release merge ([#2082](https://github.com/foolzzz/looper/pull/2082)), three pull requests. The release body is [docs/releases/v2.15.56.md](docs/releases/v2.15.56.md). No database migration and no dependency change.
+
+### Fixed
+
+- **Status-poll credential and proxy-state reads without a file open per poll** ([#2073](https://github.com/foolzzz/looper/pull/2073)): the session store, the password record and the recording proxy state file are read through one held read-only descriptor each and re-read in full on every call; a parsed value is reused only for identical bytes. Responses are unchanged.
+
+### Changed
+
+- **`looper service upgrade` (and `--dry-run`, and a rollback with `--to <older ref or wheel>`) now checks the service's ops file with the target's own reader before anything is stopped or installed** ([#2065](https://github.com/foolzzz/looper/pull/2065)). A target that does not know a section or key of the file is refused, naming its message and what to remove, and nothing on the host changes. A target that cannot offer the check is refused unless the new `--skip-ops-check` is given (default off). The check runs in the installed version's upgrade code, so it protects upgrades and rollbacks that start from a version that has it (v2.15.56 on); it does not cover the upgrade to v2.15.56, and rolling back from v2.15.54 or v2.15.55 to v2.15.53 still needs the `[manager]` section removed from the ops file by hand first.
+
+### Added
+
+- **Bots without an operator id are named while the operator profile is on** ([#2054](https://github.com/foolzzz/looper/pull/2054)): `profile_settings.get` and `profile_settings.update` carry an optional `missing_operator_ids` list, the dashboard shows an alert under the profile switch, and the enable confirmation explains the restricted shared session; with `manager.profile.enabled` off nothing changes.
+
+## [2.15.55] - 2026-12-03
+
+Frozen at `6cd3696d1` (the merge of [#2063](https://github.com/foolzzz/looper/pull/2063)), plus [#2075](https://github.com/foolzzz/looper/pull/2075) at its reviewed head `2d3e13efd` (merge `4e976c22d`), which ships with [#2062](https://github.com/foolzzz/looper/pull/2062): everything merged to main after tag `v2.15.54`, twenty-five pull requests besides the v2.15.54 release merge ([#2043](https://github.com/foolzzz/looper/pull/2043)) and a correction of its notes ([#2061](https://github.com/foolzzz/looper/pull/2061)). The release body is [docs/releases/v2.15.55.md](docs/releases/v2.15.55.md). One additive database migration (2280 `attention_acks`) and no dependency change. Rolling back with a Lark (lark-cli) channel needs one manual step; read the release body first.
+
+### Fixed
+
+- **Agent process records are written atomically** ([#2078](https://github.com/foolzzz/looper/pull/2078)): a record read during a rewrite is never empty, the startup sweep no longer deletes the record of a running agent, and a replaced record keeps its permissions, owner and group.
+- **Event-loop stalls** ([#2044](https://github.com/foolzzz/looper/pull/2044), [#2055](https://github.com/foolzzz/looper/pull/2055), [#2063](https://github.com/foolzzz/looper/pull/2063)): agent record file I/O, the recording proxy controller's state reads and dashboard static file reads run in worker threads; static files up to 512 KiB are cached in memory (at most 64 MiB). Starting the agent process itself still runs on the loop.
+- **Lark (lark-cli) messages above 64 KiB are delivered** ([#2068](https://github.com/foolzzz/looper/pull/2068)); above the 4 MiB default cap (`max_event_bytes`) they are fetched by id, or the sender gets one reply and the operator a content-free `too_large` record.
+- **A refused restricted Manager session names its real cause** ([#2046](https://github.com/foolzzz/looper/pull/2046)), with `details.reason` on the reply envelope.
+- **The quota self-check stays quiet for accounts that never report quota** ([#2034](https://github.com/foolzzz/looper/pull/2034)), while quota signal collection is on.
+
+### Changed
+
+- **DSH runs the processor and the leads check** ([#2062](https://github.com/foolzzz/looper/pull/2062)), only when DSH is chosen at the processor's own level; a save that moves a processor's subscriptions to another provider answers with a typed `processor_provider_change` notice ([#2075](https://github.com/foolzzz/looper/pull/2075)).
+- **DSH runs the outbound check and the two memory roles** ([#2042](https://github.com/foolzzz/looper/pull/2042)); roles are matched to runtimes by declared result shape.
+- **A global default profile for the task Manager** ([#2059](https://github.com/foolzzz/looper/pull/2059)), Claude Code only; DSH no longer claims the role.
+- **A configuration-time warning when the default Manager's runtime cannot run restricted sessions** ([#2058](https://github.com/foolzzz/looper/pull/2058)), only while session routing or the operator profile is on.
+- **Looper's sandboxes deny the vault client's keys, other agent CLIs' configuration homes and the container engine's sockets; the Manager's shell sandbox also denies the obs-srv vault server** ([#2004](https://github.com/foolzzz/looper/pull/2004)); new optional setting `obs_srv_admin_url`.
+
+### Added
+
+- **Acknowledging Needs you items** ([#2027](https://github.com/foolzzz/looper/pull/2027), [#2029](https://github.com/foolzzz/looper/pull/2029); migration 2280): `attention.ack`, `attention.undo`, `attention.intents_reject`, `/todo 知道了 <分类>` and `/todo 撤销`, and the page's acknowledge, undo and action buttons, behind `attention.enabled`.
+- **The Manager can acknowledge or reject Needs you items for the operator** ([#2036](https://github.com/foolzzz/looper/pull/2036)), behind its own switch `attention.manager_ack.enabled`, default off.
+- **Experimental, default off:** the DSH sdk path's admission gateway ([#2023](https://github.com/foolzzz/looper/pull/2023)) and platform tools plugin ([#2018](https://github.com/foolzzz/looper/pull/2018)); the first part of an optional `agy` runtime ([#2067](https://github.com/foolzzz/looper/pull/2067)).
+
+### Tests and CI
+
+- Database tests copy a migrated schema template ([#2050](https://github.com/foolzzz/looper/pull/2050)); opt-in duration-based CI sharding ([#2051](https://github.com/foolzzz/looper/pull/2051)); runner supervisor gate tests release their gate on failure ([#2079](https://github.com/foolzzz/looper/pull/2079)); CI shards dump a hanging test's stack before the job limit ([#2077](https://github.com/foolzzz/looper/pull/2077)); a dispatch-only review test workflow ([#2047](https://github.com/foolzzz/looper/pull/2047), [#2076](https://github.com/foolzzz/looper/pull/2076)); no runtime change.
+
+## [2.15.54] - 2026-12-03
+
+Frozen at `e698e4ab3` (the merge of [#2032](https://github.com/foolzzz/looper/pull/2032), the v2.15.53 release pull request): everything merged to main after the v2.15.53 scope freeze `caaa0efc5` that is not in the `v2.15.53` tag, seven pull requests. The release body is [docs/releases/v2.15.54.md](docs/releases/v2.15.54.md). No database migration and no dependency change.
+
+### Fixed
+
+- **A Manager whose Agent Profile runs on DSH answers restricted sessions with Looper's platform tools only** ([#2035](https://github.com/foolzzz/looper/pull/2035), fixes [#2033](https://github.com/foolzzz/looper/issues/2033)): shared group turns and routed chats were refused since v2.15.30. The refusal text, a configuration-time warning and the other runtimes (Codex, Grok, OMP, pi, Cursor Agent, Coco, the ACP reviewer, and DSH on its CLI path) are not part of this release.
+
+### Changed
+
+- **Launched agents load no user-level MCP servers and see no `OBS_*` variables** ([#2006](https://github.com/foolzzz/looper/pull/2006)); on macOS a Cursor Agent run (native and TTADK) gets a private home, so personal Cursor and Claude Code rules, skills, hooks and plugins no longer apply to it.
+- **`model_uses.set` and `model_uses.clear`** ([#2017](https://github.com/foolzzz/looper/pull/2017)) set or clear the global Agent Profile of a model use; `agent_settings.update_system` now refuses a shared default profile that a use inheriting it cannot run.
+
+### Added
+
+- **An optional work directory per Manager** ([#2021](https://github.com/foolzzz/looper/pull/2021)): the file-only ops key `[manager] work_dir`, off unless set; turning it on needs the key and a restart.
+- **A per-message steer shortcut and button on the Chat and Work pages' Manager conversations** ([#2020](https://github.com/foolzzz/looper/pull/2020)), shown only while a steer is allowed.
+
+### Tests and evaluation tooling
+
+- Model-launch call sites ratcheted to the model-uses registry ([#2024](https://github.com/foolzzz/looper/pull/2024)) and the `client_relay_cancel` eval dialog matched to the API client session contract ([#2014](https://github.com/foolzzz/looper/pull/2014)); no runtime change.
+
 ## [2.15.53] - 2026-12-03
 
 Frozen at `caaa0efc5` (the merge of [#2005](https://github.com/foolzzz/looper/pull/2005)): everything merged to main after tag `v2.15.51`, up to that commit; it includes v2.15.52's frontend changes. The release body is [docs/releases/v2.15.53.md](docs/releases/v2.15.53.md). Two additive database migrations (2260 `activity_category`, 2270 `profile_engine_options`) and no dependency change. Read Before you upgrade in the release body first.

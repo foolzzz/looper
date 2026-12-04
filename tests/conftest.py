@@ -45,6 +45,12 @@ _SHARD_DURATIONS = pytest.StashKey[dict[str, float]]()
 _SHARD_TEST_DURATIONS = pytest.StashKey[dict[str, dict[str, float]]]()
 _TEST_TIMEOUTS = pytest.StashKey[dict[str, Any]]()
 _TEST_TIMEOUTS_FILE = REPO_ROOT / "tests" / "test_timeouts.json"
+# Opt-in whole-file sharding strategy selected by LOOPER_TEST_SHARD_BY. An empty
+# string keeps the default weighted assignment that may split heavy files.
+_SHARD_BY = pytest.StashKey[str]()
+SHARD_BY_COUNT = "count"
+SHARD_BY_DURATIONS = "durations"
+_SHARD_BY_CHOICES = (SHARD_BY_COUNT, SHARD_BY_DURATIONS)
 _STAGED_DASHBOARD_DIR = REPO_ROOT / "looper" / "web" / "dashboard"
 
 
@@ -176,9 +182,16 @@ def pytest_configure(config: pytest.Config) -> None:
         if match is None or int(match[1]) > int(match[2]):
             raise pytest.UsageError("LOOPER_TEST_SHARD must be N/TOTAL with 1 <= N <= TOTAL")
         config.stash[_TEST_SHARD] = (int(match[1]), int(match[2]))
-        config.stash[_SHARD_DURATIONS] = _load_shard_durations(REPO_ROOT / "tests/shard_durations.json")
-        config.stash[_SHARD_TEST_DURATIONS] = _load_shard_test_durations(
-            REPO_ROOT / "tests/shard_test_durations.json")
+        strategy = os.environ.get("LOOPER_TEST_SHARD_BY", "").strip()
+        if strategy and strategy not in _SHARD_BY_CHOICES:
+            raise pytest.UsageError(
+                "LOOPER_TEST_SHARD_BY must be one of " + ", ".join(_SHARD_BY_CHOICES))
+        config.stash[_SHARD_BY] = strategy
+        # Count balancing needs no timing table, so it still works without one.
+        if strategy != SHARD_BY_COUNT:
+            config.stash[_SHARD_DURATIONS] = _load_shard_durations(REPO_ROOT / "tests/shard_durations.json")
+            config.stash[_SHARD_TEST_DURATIONS] = _load_shard_test_durations(
+                REPO_ROOT / "tests/shard_test_durations.json")
     config.stash[_TEST_TIMEOUTS] = _load_test_timeouts(_TEST_TIMEOUTS_FILE)
     # Before any test module is imported (several read the URL at import): an xdist worker gets a database of its own.
     worker_database.start(getattr(config, "workerinput", {}).get("workerid"))
@@ -446,6 +459,22 @@ def _attach_test_timeouts(config: pytest.Config, items: list[pytest.Item]) -> No
         item.add_marker(pytest.mark.timeout(overrides.get(item.nodeid, default), method="thread"))
 
 
+def _assign_test_shards_by_count(counts: dict[str, int], total: int) -> dict[str, int]:
+    """Whole-file assignment that balances collected-test counts without a timing table.
+
+    Largest files are placed first onto the currently least-loaded shard. Equal
+    counts break ties by path and then the lower shard index, so every worker
+    selects the same files. Each file always lands in exactly one shard.
+    """
+    loads = [0] * total
+    assigned: dict[str, int] = {}
+    for path in sorted(counts, key=lambda name: (-counts[name], name)):
+        group = min(range(total), key=loads.__getitem__)
+        assigned[path] = group + 1
+        loads[group] += counts[path]
+    return assigned
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     _attach_test_timeouts(config, items)
@@ -454,6 +483,18 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     shard, total = config.stash[_TEST_SHARD]
     paths = [item.path.relative_to(config.rootpath).as_posix() for item in items]
     counts = Counter(paths)
+    strategy = config.stash[_SHARD_BY]
+    if strategy in _SHARD_BY_CHOICES:
+        # Whole-file strategies never split a file: every collected test in it shares one shard.
+        if strategy == SHARD_BY_DURATIONS:
+            file_shards = _assign_test_shards(counts, config.stash[_SHARD_DURATIONS], total)
+        else:
+            file_shards = _assign_test_shards_by_count(counts, total)
+        selected = [item for item, path in zip(items, paths) if file_shards[path] == shard]
+        deselected = [item for item, path in zip(items, paths) if file_shards[path] != shard]
+        items[:] = selected
+        config.hook.pytest_deselected(items=deselected)
+        return
     durations = config.stash[_SHARD_DURATIONS]
     test_durations = config.stash[_SHARD_TEST_DURATIONS]
     nodes: dict[str, list[str]] = {}

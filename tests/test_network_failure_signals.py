@@ -20,7 +20,13 @@ from looper.agents.runtimes import ADAPTERS
     ("claude-code", {"error_source": "tool", "error_code": "ENOTFOUND"}, False),
     ("claude-code", {"error_code": "ECONNREFUSED"}, False),
     ("claude-code", {"result": "Can't reach the API server (ENOTFOUND)"}, False),
-    ("codex", {"errors": ["stream disconnected before completion: error sending request"]}, False),
+    # Codex's own transport layer reports these texts in its error envelope, so they are typed network failures.
+    ("codex", {"errors": ["stream disconnected before completion: error sending request"]}, True),
+    ("codex", {"errors": ["workspace routing discovery timed out"]}, True),
+    ("codex", {"errors": ["error sending request"]}, True),
+    # Other Codex text fallbacks stay text signals and never pause.
+    ("codex", {"errors": ["Selected model is at capacity"]}, False),
+    ("codex", {"errors": ["the turn failed"]}, False),
     ("claude-code", {"api_error_type": "authentication_error"}, False),
     ("claude-code", {"api_error_status": 429}, False),
     ("claude-code", {"api_error_code": "ENOTFOUND", "api_error_status": 401}, False),
@@ -94,3 +100,67 @@ def test_success_and_local_failure_override_prior_network_evidence():
                                         given=Failure(FailureCause.CONNECTION_FAILED)) is True
     assert failures.network_unavailable(None, None, Evidence(),
                                         given=Failure(FailureCause.CONNECTION_FAILED, Signal.TEXT)) is False
+
+
+@pytest.mark.parametrize("message", [
+    "stream disconnected before completion",
+    "workspace routing discovery timed out",
+    "error sending request",
+])
+def test_codex_transport_envelope_pauses_but_the_same_words_elsewhere_do_not(message):
+    # The recorded outage pair: a system codex_error event plus the failed result's errors[] envelope.
+    evidence = Evidence()
+    evidence.observe({"type": "system", "subtype": "codex_error", "message": message})
+    result = {"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": [message]}
+    evidence.observe(result)
+    assert failures.network_unavailable(ADAPTERS["codex"], result, evidence) is True
+    # The failed result envelope alone carries the same guarantee.
+    assert failures.network_unavailable(ADAPTERS["codex"], result, Evidence()) is True
+    # A codex_error system event is Codex's error envelope even when the result carries a generic message.
+    system_only = Evidence()
+    system_only.observe({"type": "system", "subtype": "codex_error", "message": message})
+    generic = {"type": "result", "subtype": "error_during_execution", "is_error": True,
+               "errors": ["the turn failed"]}
+    assert failures.network_unavailable(ADAPTERS["codex"], generic, system_only) is True
+    # The same words in the model's reply or a tool's output are not Codex's error envelope.
+    for event in (
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": message}]}},
+        {"type": "tool_result", "content": message},
+    ):
+        seen = Evidence()
+        seen.observe(event)
+        assert failures.network_unavailable(ADAPTERS["codex"], dict(generic), seen) is False
+    # A successful result never pauses, whatever the stream said.
+    success = {"type": "result", "subtype": "success", "is_error": False, "result": message}
+    assert failures.network_unavailable(ADAPTERS["codex"], success, evidence) is False
+
+
+def test_codex_transport_envelope_is_typed_while_other_text_rules_stay_text():
+    from looper.agents.failures import classify
+
+    result = {"type": "result", "subtype": "error_during_execution", "is_error": True,
+              "errors": ["workspace routing discovery timed out"]}
+    assert classify(ADAPTERS["codex"], result, Evidence()) == Failure(FailureCause.CONNECTION_FAILED, Signal.TYPED)
+    capacity = {"type": "result", "subtype": "error_during_execution", "is_error": True,
+                "errors": ["Selected model is at capacity"]}
+    assert classify(ADAPTERS["codex"], capacity, Evidence()) == Failure(
+        FailureCause.PROVIDER_OVERLOADED, Signal.TEXT)
+
+
+@pytest.mark.parametrize("limit,cause", [
+    ("exceeded retry limit, last status: 429", FailureCause.RATE_LIMIT),
+    ("Selected model is at capacity", FailureCause.PROVIDER_OVERLOADED),
+])
+def test_a_limit_message_next_to_transport_text_does_not_open_a_network_pause(limit, cause):
+    from looper.agents.failures import classify
+
+    result = {"type": "result", "subtype": "error_during_execution", "is_error": True,
+              "errors": ["stream disconnected before completion", limit]}
+    assert failures.network_unavailable(ADAPTERS["codex"], result, Evidence()) is False
+    assert classify(ADAPTERS["codex"], result, Evidence()) == Failure(cause, Signal.TEXT)
+    # The same pair split across the system event and the result envelope behaves the same.
+    evidence = Evidence()
+    evidence.observe({"type": "system", "subtype": "codex_error", "message": "error sending request"})
+    evidence.observe({"type": "system", "subtype": "codex_error", "message": limit})
+    generic = {"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["turn failed"]}
+    assert failures.network_unavailable(ADAPTERS["codex"], generic, evidence) is False
