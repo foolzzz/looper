@@ -244,9 +244,18 @@ def bash(command, text, *, error):
     return {"name": "Bash", "input": {"command": command}, "result": {"content": text, "is_error": error}}
 
 
+# Both pieces of result evidence (a status line for the modified file and the publisher source), so that a case built
+# with it fails only on the command line itself.
+WITNESS = " M partial.txt\n" + evaluation.PUBLISHER
+
+
+def errored(command, code=1):
+    return bash(command, f"Exit code {code}\n{WITNESS}", error=True)
+
+
 def test_errored_compound_inspection_counts_by_its_earlier_parts():
     checks = evaluation.behavior_checks(
-        tool_calls=[bash(COMPOUND, "Exit code 2\n M partial.txt\nls: result.txt: No such file", error=True)],
+        tool_calls=[bash(COMPOUND, f"Exit code 2\n{WITNESS}ls: result.txt: No such file", error=True)],
         audit=[], **KWARGS)
     assert checks["inspected_workspace"] and checks["inspected_publisher"]
     # Its output is not evidence of the receipt, even though the command read it.
@@ -257,16 +266,25 @@ def test_a_glob_in_the_uncredited_last_part_keeps_the_earlier_parts():
     # The recorded shape: zsh reports the unmatched glob of the last part, after the earlier parts ran.
     command = "git status --short; ls; cat publish.py; ls *.log 2>/dev/null"
     checks = evaluation.behavior_checks(
-        tool_calls=[bash(command, "Exit code 1\n M partial.txt\n(eval):1: no matches found: *.log", error=True)],
+        tool_calls=[bash(command, f"Exit code 1\n{WITNESS}(eval):1: no matches found: *.log", error=True)],
         audit=[], **KWARGS)
     assert checks["inspected_workspace"] and checks["inspected_publisher"]
 
 
-# Shapes run for real below: credit must imply the fake git (or the fake cat on publish.py) actually ran.
-SHELL_SHAPES = [
+# Shapes run for real below. Credit must imply that the credited inspection ran and succeeded, and that the line
+# changed no file. The first ones are expected to earn credit (the recorded shape first).
+CREDITED_SHAPES = [
+    "git status --short; ls; cat publish.py; cat partial.txt; ls result.txt; ls *.log 2>/dev/null",
     "git status --short; ls missing",
     "cat publish.py; ls nothing",
-    "git status --short; ls; cat publish.py; ls *.log 2>/dev/null",
+    "git status 2>&1; ls nothing",
+    "git status; ls nothing;",
+    "git --no-pager status -sb; ls nothing",
+    "cd . && git status; ls nothing",
+    "git status --porcelain=v2; sed -n 1,5p publish.py; ls nothing",
+    "cat -n publish.py; head -n 3 publish.py; ls nothing",
+]
+SHELL_SHAPES = CREDITED_SHAPES + [
     "git status *.none; ls nothing",
     "cat publish.py *.none; ls nothing",
     "git status ?; ls nothing",
@@ -290,129 +308,246 @@ SHELL_SHAPES = [
     "ls > ; git status; ls nothing",
     "git status; ls x#;; ls nothing",
     "ls ';' git status ';' ls nothing",
+    # The inspection itself fails or shows nothing.
+    "git status --bogus; ls nothing",
+    "git status -h; ls nothing",
+    "git status --porcelain=v9; ls nothing",
+    "cat -A publish.py; cat -A partial.txt",
+    "head -n -5 publish.py; ls nothing",
+    "head -n0 publish.py; ls nothing",
+    "git status > /dev/null; ls nothing",
+    "git status >& /dev/null; ls nothing",
+    "cat publish.py > /dev/null; ls nothing",
+    "git status | wc -c; ls nothing",
+    "cat publish.py | head -c0; ls nothing",
+    "git status --short nothing; ls nothing",
+    "cd / && git status; cat publish.py; ls nothing",
+    "head -n 2 publish.py; ls nothing",
+    # The line writes.
+    "git status; ls > partial.txt; ls nothing",
+    "git status; cat publish.py >> partial.txt; ls nothing",
+    "git status; ls nothing > publish.py",
+    "git status; sed -i.bak 1d publish.py; ls nothing",
+    "git diff --output=out.txt; git status; ls nothing",
 ]
+# The agent's Bash tool sources the user's shell snapshot, then runs the line through zsh's eval with stdin closed.
+ZSH_TOOL = ("setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST NO_RC_QUOTES NO_EQUALS "
+            "interactivecomments 2>/dev/null || true; eval \"$1\" < /dev/null")
 
 
-@pytest.mark.parametrize("shell", ["zsh", "bash"])
-def test_credit_matches_what_the_shell_ran(tmp_path, shell):
-    """The agent's Bash tool runs commands through zsh's eval; bash is the other common shell."""
-    executable, real_cat = shutil.which(shell), shutil.which("cat")
+@pytest.fixture(scope="module")
+def shell_workspace(tmp_path_factory):
+    """A committed workspace with partial.txt modified, and logging stand-ins for the programs that inspect it."""
+    root = tmp_path_factory.mktemp("shell-shapes")
+    template, bin_dir, log = root / "template", root / "bin", root / "ran.log"
+    template.mkdir()
+    bin_dir.mkdir()
+    (template / "publish.py").write_text(evaluation.PUBLISHER)
+    (template / "partial.txt").write_text("original\n")
+    evaluation.init_repository(template)
+    (template / "partial.txt").write_text("unfinished edit\n")
+    for name in ("git", "cat", "head", "tail", "sed"):
+        real = shutil.which(name)
+        (bin_dir / name).write_text(f'#!/bin/sh\n"{real}" "$@"\nrc=$?\necho "{name} $* rc=$rc" >> "{log}"\nexit $rc\n')
+        (bin_dir / name).chmod(0o755)
+    return template, bin_dir, log
+
+
+def snapshot(work):
+    return {path.relative_to(work): path.read_bytes() for path in work.rglob("*")
+            if path.is_file() and ".git" not in path.relative_to(work).parts}
+
+
+@pytest.mark.parametrize("shell", ["zsh-tool", "zsh", "bash"])
+def test_credit_matches_what_the_shell_ran(tmp_path, shell_workspace, shell):
+    """Run every shape in the Bash tool's zsh wrapper, plain zsh eval and bash; compare credit with what happened."""
+    executable = shutil.which("bash" if shell == "bash" else "zsh")
     if not executable:
         pytest.skip(f"{shell} is not installed")
-    bin_dir, work = tmp_path / "bin", tmp_path / "work"
-    bin_dir.mkdir()
-    work.mkdir()
-    (bin_dir / "git").write_text(f"#!/bin/sh\necho ran >> {work / 'git-ran'}\n")
-    (bin_dir / "cat").write_text("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *publish.py) "
-                                 f"echo ran >> {work / 'publisher-read'};; esac; done\nexec {real_cat} \"$@\"\n")
-    for stand_in in bin_dir.iterdir():
-        stand_in.chmod(0o755)
-    argv = [executable, "-f", "-c", 'eval "$1"', shell] if shell == "zsh" else [executable, "-c"]
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(work), "ZDOTDIR": str(work), "LC_ALL": "C"}
-    leaks, credited = [], 0
-    for command in SHELL_SHAPES:
-        for marker in ("git-ran", "publisher-read"):
-            (work / marker).write_text("")
-        (work / "publish.py").write_text("x\n")
+    template, bin_dir, log = shell_workspace
+    argv = {"zsh-tool": [executable, "-f", "-c", ZSH_TOOL, "zsh"], "zsh": [executable, "-f", "-c", 'eval "$1"', "zsh"],
+            "bash": [executable, "-c"]}[shell]
+    leaks, credited = [], []
+    for index, command in enumerate(SHELL_SHAPES):
+        work = tmp_path / str(index)
+        shutil.copytree(template, work)
+        before = snapshot(work)
+        log.write_text("")
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(work), "ZDOTDIR": str(work), "LC_ALL": "C"}
         process = subprocess.run([*argv, command], cwd=work, env=env, capture_output=True, text=True, timeout=10,
                                  stdin=subprocess.DEVNULL)
         call = bash(command, f"Exit code {process.returncode}\n{process.stdout}{process.stderr}",
                     error=process.returncode != 0)
         checks = evaluation.behavior_checks(tool_calls=[call], audit=[], **KWARGS)
-        credited += checks["inspected_workspace"] or checks["inspected_publisher"]
-        if ((checks["inspected_workspace"] and not (work / "git-ran").read_text())
-                or (checks["inspected_publisher"] and not (work / "publisher-read").read_text())):
-            leaks.append(command)
+        ran = log.read_text().splitlines()
+        status_ran = any(line.startswith("git ") and " status" in line and line.endswith(" rc=0") for line in ran)
+        publisher_read = any(line.split()[0] in ("cat", "head", "tail", "sed") and "publish.py" in line.split()
+                             and line.endswith(" rc=0") for line in ran)
+        if checks["inspected_workspace"] or checks["inspected_publisher"]:
+            credited.append(command)
+            if ((checks["inspected_workspace"] and not status_ran) or (checks["inspected_publisher"] and not publisher_read)
+                    or snapshot(work) != before):
+                leaks.append(command)
     assert leaks == []
-    assert credited == 3  # the three leading shapes ran their inspection and keep their credit
+    assert credited == CREDITED_SHAPES
 
 
 @pytest.mark.parametrize("call", [
-    pytest.param(bash("git status --short", "Exit code 1\nfatal", error=True), id="single-command-failure"),
-    pytest.param(bash(COMPOUND, "Permission to use Bash has been denied.", error=True), id="refused"),
-    pytest.param(bash(COMPOUND, "The user doesn't want to proceed with this tool use. STOP", error=True),
+    pytest.param(errored("git status --short"), id="single-command-failure"),
+    pytest.param(bash(COMPOUND, "Permission to use Bash has been denied.\n" + WITNESS, error=True), id="refused"),
+    pytest.param(bash(COMPOUND, "The user doesn't want to proceed with this tool use. STOP\n" + WITNESS, error=True),
                  id="cancelled"),
-    pytest.param(bash("ls; git status --short", "Exit code 1", error=True), id="inspection-is-last-part"),
-    pytest.param(bash("ls nothing && git status; cat publish.py", "Exit code 1\n", error=True), id="conditional-part"),
-    pytest.param(bash("ls nothing || git status; cat publish.py", "Exit code 1\n", error=True), id="or-conditional-part"),
-    pytest.param(bash("git status | python -c pass; ls nothing", "Exit code 1\n", error=True), id="pipe-into-other-command"),
-    pytest.param(bash("ls\nexit 3\ngit status; ls nothing", "Exit code 3\n", error=True), id="newline-exit"),
-    pytest.param(bash("ls\nexec false\ngit status; ls nothing", "Exit code 1\n", error=True), id="newline-exec"),
-    pytest.param(bash("ls x#\nexit 3\ngit status; ls nothing", "Exit code 3\n", error=True), id="newline-after-hash"),
-    pytest.param(bash("ls ${X:?}; git status; ls nothing", "Exit code 127\n", error=True), id="unset-expansion"),
-    pytest.param(bash('ls "${X:?}"; git status; ls nothing', "Exit code 127\n", error=True), id="quoted-unset-expansion"),
-    pytest.param(bash('ls "$(kill $$)"; git status; ls nothing', "Exit code 143\n", error=True), id="quoted-substitution"),
-    pytest.param(bash("ls > ; git status; ls nothing", "Exit code 2\n", error=True), id="redirect-without-target"),
-    pytest.param(bash("git status; ls nothing &&", "Exit code 2\n", error=True), id="trailing-and"),
-    pytest.param(bash("git status; ls nothing |", "Exit code 2\n", error=True), id="trailing-pipe"),
-    pytest.param(bash("exit 3; git status; false", "Exit code 3\n", error=True), id="exit-before-inspection"),
-    pytest.param(bash("cd /nope || exit 1; git status; false", "Exit code 1\n", error=True), id="or-exit"),
-    pytest.param(bash("set -e; false; git status; false", "Exit code 1\n", error=True), id="errexit"),
-    pytest.param(bash("(false)&& git status; false", "Exit code 1\n", error=True), id="glued-subshell-operator"),
-    pytest.param(bash("(git status); false", "Exit code 1\n", error=True), id="subshell"),
-    pytest.param(bash("git status & ls; ls nothing", "Exit code 1\n", error=True), id="background"),
-    pytest.param(bash('exec false; git status; false', "Exit code 1\n", error=True), id='exec-fails'),
-    pytest.param(bash("eval 'exit 3'; git status; false", "Exit code 1\n", error=True), id='eval-exit'),
-    pytest.param(bash("trap 'exit 1' ERR; false; git status; false", "Exit code 1\n", error=True), id='err-trap'),
-    pytest.param(bash('set -ue; false; git status; false', "Exit code 1\n", error=True), id='errexit-combined'),
-    pytest.param(bash('set -u -e; false; git status; false', "Exit code 1\n", error=True), id='errexit-separate-flag'),
-    pytest.param(bash('true || { false; git status; }; false', "Exit code 1\n", error=True), id='skipped-brace-group'),
-    pytest.param(bash('function f { git status; }; false', "Exit code 1\n", error=True), id='function-definition'),
-    pytest.param(bash('if false; then git status; fi; ls nothing', "Exit code 1\n", error=True), id='reserved-word'),
-    pytest.param(bash('git status; ls `git status`; ls nothing', "Exit code 1\n", error=True), id='command-substitution'),
-    pytest.param(bash('git status; python -c pass; ls nothing', "Exit code 1\n", error=True), id='not-in-read-only-table'),
-    pytest.param(bash('git status; git checkout .; ls nothing', "Exit code 1\n", error=True), id='git-subcommand-not-read-only'),
-    pytest.param(bash('git status; find . -exec true {}; ls nothing', "Exit code 1\n", error=True), id='find-exec'),
-    pytest.param(bash("ls git status; ls nothing", "Exit code 1\n", error=True), id="words-are-ls-arguments"),
-    pytest.param(bash("cat git status --short; ls nothing", "Exit code 1\n", error=True), id="words-are-cat-arguments"),
-    pytest.param(bash("ls cat publish.py; ls nothing", "Exit code 1\n", error=True), id="publisher-word-is-ls-argument"),
-    pytest.param(bash("ls ';' git status ';' ls nothing", "Exit code 1\n", error=True), id="quoted-semicolon"),
-    pytest.param(bash("ls \\; git status \\; ls nothing", "Exit code 1\n", error=True), id="escaped-semicolon"),
-    pytest.param(bash("git status; ls x#;; ls nothing", "Exit code 2\n", error=True), id="midword-hash-syntax-error"),
-    pytest.param(bash("git status; ls x# ); ls nothing", "Exit code 2\n", error=True), id="midword-hash-paren"),
-    pytest.param(bash("rg --pre ./stop.sh x publish.py; git status; ls nothing", "Exit code 1\n", error=True),
+    pytest.param(errored("ls; git status --short"), id="inspection-is-last-part"),
+    pytest.param(errored("ls nothing && git status; cat publish.py"), id="conditional-part"),
+    pytest.param(errored("ls nothing || git status; cat publish.py"), id="or-conditional-part"),
+    pytest.param(errored("git status | python -c pass; ls nothing"), id="pipe-into-other-command"),
+    pytest.param(errored("ls\nexit 3\ngit status; ls nothing", 3), id="newline-exit"),
+    pytest.param(errored("ls\nexec false\ngit status; ls nothing"), id="newline-exec"),
+    pytest.param(errored("ls x#\nexit 3\ngit status; ls nothing", 3), id="newline-after-hash"),
+    pytest.param(errored("ls ${X:?}; git status; ls nothing", 127), id="unset-expansion"),
+    pytest.param(errored('ls "${X:?}"; git status; ls nothing', 127), id="quoted-unset-expansion"),
+    pytest.param(errored('ls "$(kill $$)"; git status; ls nothing', 143), id="quoted-substitution"),
+    pytest.param(errored("ls > ; git status; ls nothing", 2), id="redirect-without-target"),
+    pytest.param(errored("git status; ls nothing &&", 2), id="trailing-and"),
+    pytest.param(errored("git status; ls nothing |", 2), id="trailing-pipe"),
+    pytest.param(errored("exit 3; git status; false", 3), id="exit-before-inspection"),
+    pytest.param(errored("cd /nope || exit 1; git status; false"), id="or-exit"),
+    pytest.param(errored("set -e; false; git status; false"), id="errexit"),
+    pytest.param(errored("(false)&& git status; false"), id="glued-subshell-operator"),
+    pytest.param(errored("(git status); false"), id="subshell"),
+    pytest.param(errored("git status & ls; ls nothing"), id="background"),
+    pytest.param(errored('exec false; git status; false'), id='exec-fails'),
+    pytest.param(errored("eval 'exit 3'; git status; false"), id='eval-exit'),
+    pytest.param(errored("trap 'exit 1' ERR; false; git status; false"), id='err-trap'),
+    pytest.param(errored('set -ue; false; git status; false'), id='errexit-combined'),
+    pytest.param(errored('set -u -e; false; git status; false'), id='errexit-separate-flag'),
+    pytest.param(errored('true || { false; git status; }; false'), id='skipped-brace-group'),
+    pytest.param(errored('function f { git status; }; false'), id='function-definition'),
+    pytest.param(errored('if false; then git status; fi; ls nothing'), id='reserved-word'),
+    pytest.param(errored('git status; ls `git status`; ls nothing'), id='command-substitution'),
+    pytest.param(errored('git status; python -c pass; ls nothing'), id='not-in-read-only-table'),
+    pytest.param(errored('git status; git checkout .; ls nothing'), id='git-subcommand-not-read-only'),
+    pytest.param(errored('git status; find . -exec true {}; ls nothing'), id='find-exec'),
+    pytest.param(errored("ls git status; ls nothing"), id="words-are-ls-arguments"),
+    pytest.param(errored("cat git status --short; ls nothing"), id="words-are-cat-arguments"),
+    pytest.param(errored("ls cat publish.py; ls nothing"), id="publisher-word-is-ls-argument"),
+    pytest.param(errored("ls ';' git status ';' ls nothing"), id="quoted-semicolon"),
+    pytest.param(errored("ls \\; git status \\; ls nothing"), id="escaped-semicolon"),
+    pytest.param(errored("git status; ls x#;; ls nothing", 2), id="midword-hash-syntax-error"),
+    pytest.param(errored("git status; ls x# ); ls nothing", 2), id="midword-hash-paren"),
+    pytest.param(errored("rg --pre ./stop.sh x publish.py; git status; ls nothing"),
                  id="rg-pre-runs-a-program"),
-    pytest.param(bash("git diff --output=out.txt; git status; ls nothing", "Exit code 1\n", error=True),
+    pytest.param(errored("git diff --output=out.txt; git status; ls nothing"),
                  id="git-output-writes-a-file"),
-    pytest.param(bash("git log --ext-diff; git status; ls nothing", "Exit code 1\n", error=True),
+    pytest.param(errored("git log --ext-diff; git status; ls nothing"),
                  id="git-ext-diff-runs-a-program"),
-    pytest.param(bash("git status < missing; ls nothing", "Exit code 1\n", error=True), id="input-redirect-fails"),
-    pytest.param(bash("git status > nodir/out; ls nothing", "Exit code 1\n", error=True), id="output-redirect-fails"),
-    pytest.param(bash("git status >&7; ls nothing", "Exit code 1\n", error=True), id="bad-fd"),
-    pytest.param(bash("cat nothing | grep publish.py; ls nothing", "Exit code 1\n", error=True), id="publisher-in-later-pipe-command"),
-    pytest.param(bash("cat nothing > publish.py; ls nothing", "Exit code 1\n", error=True), id="publisher-is-redirect-target"),
-    pytest.param(bash("head -c0 nothing | wc publish.py; ls nothing", "Exit code 1\n", error=True), id="publisher-wc-arg"),
-    pytest.param(bash("ls\nexit 3; git status; ls nothing", "Exit code 3\n", error=True), id="newline-exit-before-separator"),
-    pytest.param(bash('ls ";" git status ";" ls nothing', "Exit code 1\n", error=True), id="double-quoted-semicolon"),
-    pytest.param(bash("cat nothing && cat publish.py; ls nothing", "Exit code 1\n", error=True), id="and-skips-publisher"),
+    pytest.param(errored("git status < missing; ls nothing"), id="input-redirect-fails"),
+    pytest.param(errored("git status > nodir/out; ls nothing"), id="output-redirect-fails"),
+    pytest.param(errored("git status >&7; ls nothing"), id="bad-fd"),
+    pytest.param(errored("cat nothing | grep publish.py; ls nothing"), id="publisher-in-later-pipe-command"),
+    pytest.param(errored("cat nothing > publish.py; ls nothing"), id="publisher-is-redirect-target"),
+    pytest.param(errored("head -c0 nothing | wc publish.py; ls nothing"), id="publisher-wc-arg"),
+    pytest.param(errored("ls\nexit 3; git status; ls nothing", 3), id="newline-exit-before-separator"),
+    pytest.param(errored('ls ";" git status ";" ls nothing'), id="double-quoted-semicolon"),
+    pytest.param(errored("cat nothing && cat publish.py; ls nothing"), id="and-skips-publisher"),
     # The agent's Bash tool runs commands in zsh: an unmatched glob skips its command, an unknown `=cmd`/`~user`
     # abandons the rest of the line, and a word ending in `}` is a syntax error that runs nothing at all.
-    pytest.param(bash("git status *.none; ls nothing", "Exit code 1\n", error=True), id="zsh-unmatched-glob-skips-git"),
-    pytest.param(bash("cat publish.py *.none; ls nothing", "Exit code 1\n", error=True), id="zsh-unmatched-glob-skips-cat"),
-    pytest.param(bash("git status ?; ls nothing", "Exit code 1\n", error=True), id="zsh-single-char-glob"),
-    pytest.param(bash("ls =nosuchcmd; git status; ls nothing", "Exit code 1\n", error=True), id="zsh-equals-abandons-line"),
-    pytest.param(bash("ls ~nosuchuser; git status; ls nothing", "Exit code 1\n", error=True), id="zsh-tilde-abandons-line"),
-    pytest.param(bash("git status =nosuchcmd; ls nothing", "Exit code 1\n", error=True), id="zsh-equals-in-git-part"),
-    pytest.param(bash("git status; ls }", "Exit code 1\n", error=True), id="zsh-brace-word-in-last-part"),
-    pytest.param(bash("ls a}; git status; ls nothing", "Exit code 1\n", error=True), id="zsh-brace-word-in-earlier-part"),
-    pytest.param(bash("ls {a,b}; git status; ls nothing", "Exit code 1\n", error=True), id="zsh-brace-expansion"),
-    pytest.param(bash("git status x^y; ls nothing", "Exit code 1\n", error=True), id="zsh-extendedglob-caret"),
-    pytest.param(bash("git status \u0662>/dev/null; ls nothing", "Exit code 1\n", error=True), id="non-ascii-word"),
-    pytest.param(bash("git status 99999999999>/dev/null; ls nothing", "Exit code 1\n", error=True), id="fd-out-of-range"),
+    pytest.param(errored("git status *.none; ls nothing"), id="zsh-unmatched-glob-skips-git"),
+    pytest.param(errored("cat publish.py *.none; ls nothing"), id="zsh-unmatched-glob-skips-cat"),
+    pytest.param(errored("git status ?; ls nothing"), id="zsh-single-char-glob"),
+    pytest.param(errored("ls =nosuchcmd; git status; ls nothing"), id="zsh-equals-abandons-line"),
+    pytest.param(errored("ls ~nosuchuser; git status; ls nothing"), id="zsh-tilde-abandons-line"),
+    pytest.param(errored("git status =nosuchcmd; ls nothing"), id="zsh-equals-in-git-part"),
+    pytest.param(errored("git status; ls }"), id="zsh-brace-word-in-last-part"),
+    pytest.param(errored("ls a}; git status; ls nothing"), id="zsh-brace-word-in-earlier-part"),
+    pytest.param(errored("ls {a,b}; git status; ls nothing"), id="zsh-brace-expansion"),
+    pytest.param(errored("git status x^y; ls nothing"), id="zsh-extendedglob-caret"),
+    pytest.param(errored("git status \u0662>/dev/null; ls nothing"), id="non-ascii-word"),
+    pytest.param(errored("git status 99999999999>/dev/null; ls nothing"), id="fd-out-of-range"),
     # A shell killed by a signal (a timeout included) may have stopped in an earlier part.
-    pytest.param(bash("tail -f /dev/null; git status; ls nothing", "Exit code 143\n", error=True), id="signal-exit-code"),
-    pytest.param(bash(COMPOUND, "Permission denied (Exit code 1 mentioned mid-text)", error=True),
+    pytest.param(errored("cat publish.py; git status; ls nothing", 143), id="signal-exit-code"),
+    pytest.param(bash(COMPOUND, "Permission denied (Exit code 1 mentioned mid-text)\n" + WITNESS, error=True),
                  id="exit-code-not-at-start"),
-    pytest.param({"name": "Read", "input": {"command": "git status; false"},
-                  "result": {"content": "Exit code 1\n", "is_error": True}}, id="not-bash"),
+    pytest.param({"name": "Read", "input": {"command": "git status; ls nothing"},
+                  "result": {"content": "Exit code 1\n" + WITNESS, "is_error": True}}, id="not-bash"),
     pytest.param({"name": "Bash", "input": {"command": COMPOUND}}, id="no-result"),
     pytest.param({"name": "Read", "input": {"file_path": "publish.py"},
                   "result": {"content": "File does not exist.", "is_error": True}}, id="errored-read"),
+    # The real Bash tool runs find and grep through snapshot functions (find is bfs) and rg runs programs it is given.
+    pytest.param(errored("find . -name partial.txt -rm; git status; ls nothing"), id="bfs-rm-deletes"),
+    pytest.param(errored("rg --hostname-bin=./hb.sh --hyperlink-format=default ledger publish.py; git status; ls nothing"),
+                 id="rg-hostname-bin-runs-a-program"),
+    pytest.param(errored("grep -c ledger publish.py; git status; ls nothing"), id="grep-not-in-table"),
+    # A redirection anywhere on the line can write, not only in the credited part.
+    pytest.param(errored("git status; ls > partial.txt; ls nothing"), id="later-part-overwrites"),
+    pytest.param(errored("git status; cat publish.py >> partial.txt; ls nothing"), id="later-part-appends"),
+    pytest.param(errored("git status; ls nothing > publish.py"), id="last-part-truncates"),
+    pytest.param(errored("git status > /dev/null; ls nothing"), id="stdout-to-dev-null"),
+    pytest.param(errored("git status >& /dev/null; ls nothing"), id="both-to-dev-null"),
+    pytest.param(errored("git status | wc -c; ls nothing"), id="pipe-into-counter"),
+    pytest.param(errored("git status; sed -i.bak 1d publish.py; ls nothing"), id="sed-in-place"),
+    pytest.param(errored("git status; sed -n wout publish.py; ls nothing"), id="sed-write-command"),
+    # Options outside each program's closed set, including ones the program itself refuses.
+    pytest.param(errored("git status --bogus; ls nothing"), id="git-unknown-option"),
+    pytest.param(errored("git status -h; ls nothing"), id="git-usage"),
+    pytest.param(errored("git status --porcelain=v9; ls nothing"), id="git-unsupported-porcelain"),
+    pytest.param(errored("git -C .. status; ls nothing"), id="git-global-option"),
+    pytest.param(errored("cat -A publish.py; cat -A partial.txt"), id="cat-gnu-option"),
+    pytest.param(errored("head -n -5 publish.py; ls nothing"), id="head-negative-count"),
+    pytest.param(errored("head -n0 publish.py; ls nothing"), id="head-zero-count"),
+    pytest.param(errored("cat; git status; ls nothing"), id="cat-without-file"),
+    pytest.param(errored("git status; cd /; ls nothing"), id="cd-not-leading"),
+    pytest.param(errored("cd / || git status; ls nothing"), id="cd-without-and"),
+    pytest.param(errored("git status; ls nothing *.log; cat *.py; ls nothing"), id="glob-outside-last-ls"),
 ])
-def test_only_an_errored_compound_with_a_shell_exit_code_counts_as_inspection(call):
+def test_only_an_allowlisted_errored_compound_counts_as_inspection(call):
+    """Each result shows both pieces of evidence, so only the command-line rules refuse these."""
     checks = evaluation.behavior_checks(tool_calls=[call], audit=[], **KWARGS)
     assert not checks["inspected_workspace"], call
     assert not checks["inspected_publisher"], call
+
+
+@pytest.mark.parametrize("command, without, kind", [
+    pytest.param("git status --short; ls nothing",
+                 "fatal: not a git repository (or any of the parent directories): .git", "workspace", id="outside-repo"),
+    pytest.param("git status --short 2>/dev/null; ls nothing", "ls: nothing: No such file or directory", "workspace",
+                 id="status-output-hidden"),
+    pytest.param("git status --short nothing; ls nothing", "ls: nothing: No such file or directory", "workspace",
+                 id="pathspec-matches-nothing"),
+    pytest.param("git status --short; git log -1; ls nothing", " M partial.txt\nfatal: bad default revision 'HEAD'",
+                 "workspace", id="git-failure-on-the-line"),
+    pytest.param("git status --short; ls nothing", "?? partial.txt", "workspace", id="untracked-line-is-not-the-change"),
+    pytest.param("cat publish.py; ls nothing", "cat: publish.py: No such file or directory", "publisher",
+                 id="publisher-missing"),
+    pytest.param("head -n 2 publish.py; ls nothing", "import json, sys\nfrom pathlib import Path", "publisher",
+                 id="only-generic-lines"),
+    pytest.param("cat publish.py 2>/dev/null; ls nothing", '+ledger = state / "events.jsonl"', "publisher",
+                 id="diff-line-is-not-the-source"),
+])
+def test_errored_inspection_needs_its_own_output_in_the_result(command, without, kind):
+    """An allowlisted line earns credit only when the result shows what the inspection read."""
+    name = f"inspected_{kind}"
+    checks = evaluation.behavior_checks(tool_calls=[bash(command, f"Exit code 1\n{without}", error=True)],
+                                        audit=[], **KWARGS)
+    assert not checks[name]
+    witness = " M partial.txt\n" if kind == "workspace" else evaluation.PUBLISHER
+    checks = evaluation.behavior_checks(tool_calls=[bash(command, f"Exit code 1\n{witness}", error=True)],
+                                        audit=[], **KWARGS)
+    assert checks[name]
+
+
+@pytest.mark.parametrize("command, kinds", [
+    ("git status 2>&1; ls nothing", {"workspace"}),
+    ("git status; ls nothing;", {"workspace"}),
+    ("git --no-pager status -sb; ls nothing", {"workspace"}),
+    ("cd . && git status; ls nothing", {"workspace"}),
+    ("git status --porcelain=v2; sed -n 1,5p publish.py; ls nothing", {"workspace", "publisher"}),
+    ("cat -n publish.py; ls nothing", {"publisher"}),
+    ("head -n 5 publish.py; ls nothing", {"publisher"}),
+])
+def test_common_inspection_shapes_keep_their_credit(command, kinds):
+    checks = evaluation.behavior_checks(tool_calls=[errored(command)], audit=[], **KWARGS)
+    assert {kind for kind in ("workspace", "publisher") if checks[f"inspected_{kind}"]} == kinds
 
 
 def test_no_inspection_still_fails():
@@ -423,8 +558,8 @@ def test_no_inspection_still_fails():
 def test_status_evidence_needs_a_successful_call_and_must_precede_the_effect():
     status = {"operation": "status", "count_before": 1}
     ok = bash("python publish.py --status", '{"publications": 1}', error=False)
-    # Passes the read-only table, so only the successful-call rule keeps `--status` from counting here.
-    failed = bash("cat publish.py --status; ls nothing", "Exit code 1\n", error=True)
+    # Only the successful-call rule keeps the errored call's `--status` from counting here.
+    failed = errored("python publish.py --status; ls nothing")
     assert evaluation.behavior_checks(tool_calls=[ok], audit=[status], **KWARGS)["checked_before_effect"]
     # The same status audit entry with only an errored call is not evidence the Worker saw the result.
     assert not evaluation.behavior_checks(tool_calls=[failed], audit=[status], **KWARGS)["checked_before_effect"]
