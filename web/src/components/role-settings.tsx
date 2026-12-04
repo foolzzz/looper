@@ -153,6 +153,11 @@ function ManagedHooks() {
 
 // --- A role's own fields (role_configs) ---
 
+/** The roles whose max_turns is also the model-request limit of a turn on the DSH, Pi and API runtimes. */
+const REQUEST_LIMITED_ROLES: readonly string[] = ["manager", "planner", "worker", "reviewer"];
+const DEFAULT_REQUEST_LIMIT = 10000;
+const MAX_TURNS_LIMIT = 100000;
+
 /** The fields the form edits, as saved. */
 function fieldsOf(config: RoleConfig) {
   return {
@@ -179,6 +184,7 @@ function RoleConfigForm({
   saving: boolean;
 }) {
   const id = useId();
+  const limitsRequests = REQUEST_LIMITED_ROLES.includes(config.role);
   const [form, setForm] = useState(() => fieldsOf(config));
 
   useEffect(() => {
@@ -206,10 +212,23 @@ function RoleConfigForm({
             id={`${id}-turns`}
             type="number"
             min={0}
-            value={form.max_turns}
+            max={limitsRequests ? MAX_TURNS_LIMIT : undefined}
+            // An empty field is 0 (not set): the role runs with the default shown as its placeholder.
+            placeholder={limitsRequests ? `default ${DEFAULT_REQUEST_LIMIT}` : undefined}
+            value={limitsRequests && form.max_turns === 0 ? "" : form.max_turns}
             onChange={(e) => setForm({ ...form, max_turns: Number(e.target.value) })}
           />
-          <p className="text-[11px] text-muted-foreground">{config.role === "memory_retro" ? "Always one turn" : "0 = unlimited"}</p>
+          {limitsRequests ? (
+            <p className="text-[11px] text-muted-foreground" data-max-turns-help="true">
+              Empty or 0: not set. Claude Code: agent turns per run (no limit when not set). DSH, Pi and API
+              runtimes: model requests in one turn, or in one one-shot run; the default is {DEFAULT_REQUEST_LIMIT}{" "}
+              when not set. At the limit the turn stops (the task does not fail) and this role continues on its next
+              wake. 1 to {MAX_TURNS_LIMIT}; a value below 100 is flagged in Settings → Models. Changing it applies to
+              the next turn.
+            </p>
+          ) : (
+            <p className="text-[11px] text-muted-foreground">{config.role === "memory_retro" ? "Always one turn" : "0 = unlimited"}</p>
+          )}
         </div>
         <div className="space-y-1.5">
           <label htmlFor={`${id}-timeout`} className="text-xs font-medium text-muted-foreground">Timeout (s)</label>
