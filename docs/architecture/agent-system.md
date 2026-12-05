@@ -9371,9 +9371,34 @@ when the channel has one.
 
 - **Where.** The bot-token Lark channel (`lark_bot`: card JSON 2.0, its
   presses as `card.action.trigger` events on its long connection, answered in
-  the frame's acknowledgement within 2.8 s) and Telegram (an inline keyboard,
-  callback queries). The lark-cli channel and the web chat show the text and
-  are answered by typing.
+  the frame's acknowledgement within 2.8 s), the lark-cli channel (`lark`, below)
+  and Telegram (an inline keyboard, callback queries). The web chat shows the
+  text and is answered by typing.
+- **On the lark-cli channel** cards are sent, replied and updated through
+  lark-cli as the bot (`im +messages-send` / `+messages-reply` with
+  `--msg-type interactive`, `im messages patch`), each through the outbound
+  gateway like a text write (`GatedLarkTransport`, `CardWrites`). While the
+  switch is on the channel adapter runs a second lark-cli consumer for
+  `card.action.trigger` as a task of its own beside the message consumer
+  (lark-cli subscribes to one event per process): the adapter's own supervisor
+  reads the switch every 10 s, stops the consumer when it goes off and starts it
+  again after it died (the pause doubles up to 5 min; the failure is logged), and
+  hands each press, at most 8 at a time, to `_card_action`; the transport maps a
+  press line, dropping a repeated `event_id` and any press whose `action_value`
+  carries no `looper` value. The message stream (`CliTransport.events`) is the
+  plain generator it always was: no queue, no pre-read, no switch read. With the
+  switch off there is no second process and no card. lark-cli acknowledges the callback itself, with no toast
+  or card in its answer, so the checks and the claim are those of `lark_bot`
+  but the answer is a card update: the card is patched to its result, or to a
+  "working" card first when the action outlasts the 2.5 s answer window, and
+  only when the press itself reported that every check passed
+  (`card_actions.press`'s `authorized` event, never inferred from timing); a
+  press that is refused, cannot be checked in time or is cancelled changes
+  nothing, its refusal text can only be logged, and an action that ends without
+  a card puts the card back as it was sent. A result over the platform's 30 KB
+  limit is cut to fit. Operator setup: the app's Callback
+  Configuration must have `card.action.trigger` enabled over the long
+  connection (no URL); lark-cli starts without it and then receives no press, silently: after enabling it, check with one real press.
 - **The table** (`card_actions`; migration `card_actions`): one row per card,
   keyed by the opaque token that is all a button carries (`<token>:<choice>`),
   with its `kind` (`confirmation`, `gate`, `intent`, `ledger`), `subject`, the `digest` of the
