@@ -210,3 +210,63 @@ def test_a_refused_fallback_at_a_profile_error_fails_with_the_typed_code(run_pri
     assert result["error"] == "not signed in [cross_runtime_fallback_refused]"
     assert [e["kind"] for e in _events(agent_db)] == ["profile_fallback_refused"]
     assert json.dumps(pool._fallback_refused) == "{}"  # the note is consumed, not leaked
+
+
+# --- the planner records it -------------------------------------------------------------------------------
+
+def _planner_turn(agent_db, monkeypatch, tmp_path, fallback):
+    """One planner turn whose profile errors; ``fallback`` is what ``fallback_settings`` does. Stops at the launch."""
+    from looper.agents.profile_registry import builtin_resolved_profile
+    from looper.agents.tiers import planner
+
+    attached = []
+
+    async def run():
+        agent = planner.PlannerAgent(task_id="fallback", runtime_root=tmp_path)
+        agent._plan = planner.TaskPlan("plan", "goal", "Inspect", str(tmp_path))
+        original = AgentSettings(profile=replace(builtin_resolved_profile(), id="primary"), profile_error="unavailable")
+        monkeypatch.setattr(agent, "_load_agent_settings", AsyncMock(return_value=original))
+        monkeypatch.setattr(planner, "fallback_settings", fallback)
+
+        async def attach(launch, **kwargs):
+            attached.append(launch)
+            raise RuntimeError("launch reached")
+
+        monkeypatch.setattr(planner.llmrec, "attach", attach)
+        try:
+            await agent._turn("Inspect")
+        except Exception as exc:  # the assertions are in the callers
+            return agent, exc
+
+    agent, error = asyncio.run(run())
+    return agent, error, attached
+
+
+def test_a_planner_fallback_that_fires_is_recorded_as_a_typed_event(agent_db, monkeypatch, tmp_path):
+    backup = AgentSettings(profile=replace(_profile("backup", "codex"), id="backup"))
+    agent, error, attached = _planner_turn(agent_db, monkeypatch, tmp_path, AsyncMock(return_value=backup))
+    assert "launch reached" in str(error) and [launch.profile.id for launch in attached] == ["backup"]
+    (event,) = [call.kwargs["metadata"] for call in agent_db.insert_activity.await_args_list
+                if (call.kwargs.get("metadata") or {}).get("event") == "profile_fallback"]
+    assert event["use"] == "planner" and event["reason"] == "profile_error"
+    assert event["from"]["profile_id"] == "primary" and event["from"]["runtime"] == "claude-code"
+    assert event["to"] == {"profile_id": "backup", "name": "Backup", "runtime": "codex"}
+    assert event["cross_runtime"] is True
+
+
+def test_a_refused_planner_fallback_fails_with_the_typed_code_and_launches_nothing(agent_db, monkeypatch, tmp_path):
+    from looper.agents.tiers import planner
+
+    refusal = CrossRuntimeFallbackRefused(
+        {"profile_id": "primary", "name": "Primary", "runtime": "claude-code"},
+        {"profile_id": "backup", "name": "Backup", "runtime": "codex"})
+    agent, error, attached = _planner_turn(agent_db, monkeypatch, tmp_path, AsyncMock(side_effect=refusal))
+    assert isinstance(error, planner.PlannerTurnError)
+    assert str(error) == "unavailable [cross_runtime_fallback_refused]"
+    assert attached == []
+    (entry,) = agent._plan.journal
+    assert entry.kind.value == "profile_fallback"
+    assert json.loads(entry.summary)["refused"] == "cross_runtime_fallback_refused"
+    (event,) = [call.kwargs for call in agent_db.insert_activity.await_args_list
+                if (call.kwargs.get("metadata") or {}).get("event") == "profile_fallback_refused"]
+    assert event["metadata"]["use"] == "planner" and event["metadata"]["to"]["runtime"] == "codex"
