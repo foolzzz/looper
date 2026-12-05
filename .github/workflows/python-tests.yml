@@ -595,14 +595,16 @@ jobs:
         run: uv run --extra test python -m pytest -q -n 4 --dist worksteal -m "not real_collection" tests/test_ci_shards.py
 
   real-collection-shards:
-    # The real-tree shard check runs 14 full collect-only subprocesses (about five minutes hosted, longer on a shared
-    # pool), which no longer fits the shard-partition job's budget. It runs hosted and in parallel with the other
-    # checks; collection only, so the job needs no PostgreSQL service or staged dashboard.
+    # The real-tree shard check runs 14 full collect-only subprocesses one after another (about eight and a half
+    # minutes on a pool runner; hosted runners are slower), which no longer fits the shard-partition job's budget.
+    # The limit matches shard-partition's and leaves room for a hosted runner up to ~1.7x slower than the pool. It runs
+    # hosted and in parallel with the other checks; collection only, so the job needs no PostgreSQL service or
+    # staged dashboard.
     name: Real collection shard check
     needs: changes
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
