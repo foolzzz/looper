@@ -94,6 +94,7 @@ from ..reported_files import prompt_name
 from .. import leads_model, message_parts, manager_persona_context, manager_turn_context, operator_profile, research_order, session_switch, untrusted as untrusted_text
 from ..turn_context import TURN_CONTEXT_CONTRACT, render as render_turn_context
 from ..research_order import ResearchSources
+from ..turn_request_cap import load_request_cap
 from ..runtimes import CLAUDE_CODE, ImageInput, InProcessTools, ReportsContext, ResidentSession
 from ..runtimes.api.loop import ToolCall, ToolOutcome, ToolSpec
 from ..runtimes.api.tools import ManagerTurnTools
@@ -3112,6 +3113,7 @@ class ManagerAgent:
 
     async def _converse(self, token: TurnToken, prepared: Prepared) -> str:
         """Send the prepared message to the started Claude, follow its events and end the turn's record."""
+        from ..runtimes.api.session import ApiSession
         from ..runtimes.runner.session import RunnerSession
 
         session = prepared.session
@@ -3301,9 +3303,12 @@ class ManagerAgent:
                 if isinstance(self._claude, InProcessTools) and self.ops is not None:
                     self._claude.set_turn_tools(ManagerTurnTools(self.ops, token.binding,
                                                                session_key=self._session_now().key))
+                if isinstance(self._claude, ApiSession):
+                    self._claude.set_turn_budget(max_requests=await load_request_cap("manager"))
                 if isinstance(self._claude, RunnerSession):
                     self._claude.set_turn_budget(provider_id=launch.profile.provider.id, model=launch.model,
-                                                 price=launch.price, limits=self._runner_limits)
+                                                 price=launch.price, limits=self._runner_limits,
+                                                 max_requests=await load_request_cap("manager"))
                 turn_text = self._mid_turn.open(token, prepared, turn_text)
                 try:
                     turn = await self._claude.run_turn(turn_text, on_event, tag=context_envelope,
@@ -3842,6 +3847,7 @@ class ManagerAgent:
     async def _handoff(self, switch: SessionSwitch, process: _Process, cancel: TurnCancel) -> str | None:
         """The handoff the running session writes before ``switch``; None when it writes none in time. A stop
         ends it with ``TurnStopped``: the old session and its process stay, and the next turn switches again."""
+        from ..runtimes.api.session import ApiSession
         from ..runtimes.runner.session import RunnerSession
 
         session = self._session_now()
@@ -3874,10 +3880,13 @@ class ManagerAgent:
                 if isinstance(self._claude, InProcessTools) and (session.session_runtime == "api"
                                                                or isinstance(self._claude, RunnerSession)):
                     self._claude.set_turn_tools(_HandoffTools())
+                if isinstance(self._claude, ApiSession):
+                    self._claude.set_turn_budget(max_requests=await load_request_cap("manager"))
                 if isinstance(self._claude, RunnerSession):
                     launch = process.launch
                     self._claude.set_turn_budget(provider_id=launch.profile.provider.id, model=launch.model,
-                                                 price=launch.price, limits=self._runner_limits)
+                                                 price=launch.price, limits=self._runner_limits,
+                                                 max_requests=await load_request_cap("manager"))
                 options = {"stop": lambda: recorder.cap_stop} if isinstance(self._claude, RunnerSession) else {}
                 async with asyncio.timeout(HANDOFF_TIMEOUT_SEC):
                     if outbound_hook.known_enabled() and process.launch.tool_hook is None:

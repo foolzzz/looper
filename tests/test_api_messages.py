@@ -253,7 +253,7 @@ async def test_messages_retry_cancel_and_request_budget():
             await asyncio.gather(task, return_exceptions=True)
     async with FakeModelAPI([ResponseScript(events=message_call_events(call_id=f'call_{i}')) for i in range(30)]) as api:
         tools = Tools()
-        result, _ = await turn(api, tools=tools)
+        result, _ = await turn(api, tools=tools, max_requests=30)
         assert result.outcome == Outcome.MAX_REQUESTS and len(api.requests) == len(tools.calls) == 30
         assert sum(1 + r.retries for r in result.requests) == 30
 

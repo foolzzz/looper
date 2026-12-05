@@ -121,6 +121,12 @@ def test_resident_descriptor_prompt_environment_and_session(tmp_path, monkeypatc
     assert descriptor.protocol is ApiProtocol.OPENAI_RESPONSES
     assert (descriptor.provider_id, descriptor.model, descriptor.effort) == ("prov-test", "selected", "high")
     assert descriptor.context_window == 123456
+    # A resident session starts at the ceiling, whatever the role's max_turns: each turn's own limit
+    # (``set_turn_budget``, read at the turn's start) is what applies, so raising max_turns needs no restart.
+    for max_turns in (0, 50, 100_000):
+        limited = adapter.resident_command(executable, cwd=tmp_path, prompt_file=prompt, launch=selected,
+                                           max_turns=max_turns)
+        assert Descriptor.parse(limited).max_requests == 100_000
     assert descriptor.builtin == (("read", "grep", "find", "ls") if role is AgentType.PLANNER
                                   else ("read", "bash", "edit", "write"))
     assert descriptor.read_only is (role is AgentType.PLANNER)
@@ -162,7 +168,7 @@ def test_resident_launch_rejects_mismatch_provider_env_and_unavailable(tmp_path,
 
 
 @pytest.mark.parametrize("role", [AgentType.WORKER, AgentType.REVIEWER])
-@pytest.mark.parametrize("max_turns,timeout_s,requests,tool_timeout", [(7, 360, 7, 360), (0, 0, 1000, 86400)])
+@pytest.mark.parametrize("max_turns,timeout_s,requests,tool_timeout", [(7, 360, 7, 360), (0, 0, 10000, 86400)])
 def test_hosted_run_descriptor_environment_and_session(tmp_path, monkeypatch, runtime, role,
                                                        max_turns, timeout_s, requests, tool_timeout):
     adapter, executable = runtime

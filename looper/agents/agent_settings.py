@@ -1651,6 +1651,13 @@ def role_config_fields(role: str, data: dict[str, Any]) -> dict[str, Any]:
                 f"{name} is an agent setting: set it on the {role}'s role layer "
                 "(agent_settings.update_role: POST /api/v1/agent_settings/update_role)"
             )
+    if "max_turns" in data:
+        from .turn_request_cap import MaxTurnsError, check_max_turns
+
+        try:
+            check_max_turns(data["max_turns"])
+        except MaxTurnsError as exc:
+            raise SettingsError(str(exc)) from None
     from ..db.role_configs import _UPDATABLE_FIELDS
 
     unknown = sorted(set(data) - set(_UPDATABLE_FIELDS))
