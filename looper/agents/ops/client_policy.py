@@ -169,7 +169,8 @@ _LATER_PLAIN = {
 
 POLICY: Mapping[str, Rule] = MappingProxyType({
     # ALLOW_OWN: a task of its own, created with a requirement and a title in an existing project; no project fields,
-    # Agent Profile, directory or task configuration (those wait for the operator)
+    # Agent Profile, directory or task configuration (those wait for the operator). ``start: false`` is normalized
+    # away as a no-op (``_without_noop_start``); ``start: true`` stays outside the allowed fields.
     "task_create": _own("create its own task", {"requirement", "title", "project"}, Target.NEW_TASK),
     "tasks.create": _own("create its own task", {"requirement", "project_id"}, Target.NEW_TASK,
                          _paths("project.", _PROJECT)),
@@ -274,6 +275,21 @@ def never_field(operation_id: str, arguments: Mapping[str, Any]) -> Never | None
     return next((what for path, what in paths.items() if _carries(arguments, path)), None)
 
 
+# The Manager tool's task creation is the only creation whose schema carries ``start`` (the domain
+# ``tasks.create`` has no such field, so its closed-schema validation already refuses it). A client's task is
+# created ready and can never be started in the creation call, so an explicit ``start: false`` is just the default.
+_TASK_CREATE = "task_create"
+
+
+def _without_noop_start(operation_id: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Drop a task creation's ``start`` when it is the typed boolean False: the same as not sending it, because a
+    client-created task never starts anyway. Any other value (``true``, a string, a number, null) stays in place so
+    the field check refuses it. The caller's mapping is never mutated."""
+    if operation_id == _TASK_CREATE and arguments.get("start") is False:
+        return {key: value for key, value in arguments.items() if key != "start"}
+    return arguments
+
+
 async def refusal(operation_id: str, arguments: Any, *, client_id: str | None, write: bool) -> str | None:
     """The refusal message for an API client's call of ``operation_id``; None when it may make it. ``write`` is the
     call's class from its typed declaration (``writes``, or a tool's ``risk_of``). Reads pass, except ``NEVER``
@@ -288,6 +304,7 @@ async def refusal(operation_id: str, arguments: Any, *, client_id: str | None, w
         return never_message(what)
     if rule is None or rule.kind is Class.AWAIT_REQUEST:
         return MESSAGE
+    arguments = _without_noop_start(operation_id, arguments)  # start=false on a creation is a no-op
     if rule.fields is not None and not set(arguments) <= rule.fields:
         return MESSAGE
     if rule.target is Target.OWN_TASK and not await _own_task(arguments.get("task_id"), client_id):
