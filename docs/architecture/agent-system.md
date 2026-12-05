@@ -4306,6 +4306,33 @@ results include `held: quota` and the known reset time. Kept explorers register
 their slots on adoption and release them on collection. The switch defaults off
 and refuses activation while failure typing is off. The independent cost guard can still hold runs
 for spending; admission's 95% background pause does not change that policy.
+The background pause (a window at 95% or more whose reset is still ahead) is
+never silent. Background waiters get a code-written pause status (window,
+utilization, reset) instead of the slot-wait status. A waiter that a paused lane
+or a frozen account holds also carries the typed hold: its activity row's
+`metadata.usage_hold`, and the task detail's `usage_hold` while it waits
+(`reason`, `until` — the reset, null when unknown — `reset_known`, `window`,
+`utilization`). The operator's dashboard
+chat gets one alert when an account's pause begins (window, utilization, reset
+time, scheduled firings deferred and background turns waiting) and one when it
+ends. Both are keyed by the account, window and reset (the start day when the
+reset is unknown), so a restart does not repeat them, and a second pause of the
+same window before the same reset (utilization dipping under 95% and back) is
+not announced again: the first alert already named that reset.
+A scheduled agent or subscription firing on a frozen account or a paused lane
+does not start: it stays due with a typed `usage_hold` (`quota_failure`,
+`quota_cooldown` or `high_utilization`, with `until` and the window), as with
+the cost guard's usage-window hold. No Planner waits for a slot and no run
+timeout counts the wait; when the hold lifts, the latest occurrence fires as
+scheduled, once for all the occurrences it covered. A scheduled agent run
+already under way when the pause begins keeps its timeout clock still while a
+turn of its task waits on the paused lane with a known reset (in memory: a
+restart counts again from the run's start). An operator's Run now is not held. Claude Code's synthetic refusal
+message is a limit signal: an `assistant` event whose `error` is `rate_limit`
+and whose `api_error_params.rate_limit_info` (the transcript's
+`apiErrorParams` or `quotaLimits`) is rejected. It records the refused window
+with its reset and freezes the account until that reset. A rejected
+`rate_limit_event` alone does not freeze, because overage can still admit calls.
 The converted alarm-like
 project (Planner 3, Worker 8, Reviewer 3) moves from at most 8 Workers and 3
 Reviewers across the project to its parallel schedule's 3 runs × (8, 3): 24
