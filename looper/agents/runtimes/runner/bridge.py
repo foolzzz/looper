@@ -91,6 +91,8 @@ class SessionEntry:
     updates: deque = field(default_factory=deque, repr=False)
     worker: asyncio.Task | None = field(default=None, repr=False)
     traces: set[str] = field(default_factory=set, repr=False)
+    report: dict | None = field(default=None, repr=False)  # the startup report of session/new or session/load
+    turn_tools: list[str] | None = field(default=None, repr=False)  # the tool names the last prompt's result listed
 
 
 @dataclass
@@ -373,7 +375,7 @@ class RunnerBridge:
         if sid in self.sessions or sid in self.tombstones:
             self._fail(ConnectionLost("runner protocol-error: duplicate session id"))
             raise self._error
-        entry.session_id, entry.state = sid, State.IDLE
+        entry.session_id, entry.state, entry.report = sid, State.IDLE, result.get("report")
         self.sessions[sid] = entry
         return sid
 
@@ -386,7 +388,8 @@ class RunnerBridge:
             self._fail(ConnectionLost("runner protocol-error: load returned another session"))
             raise self._error
         self.tombstones.pop(sid, None)
-        self.sessions[sid] = SessionEntry(params["session_key"], params["role"], sid, State.IDLE)
+        self.sessions[sid] = SessionEntry(params["session_key"], params["role"], sid, State.IDLE,
+                                          report=result.get("report"))
         return sid
 
     def _entry(self, session_id, trace_id=None):
@@ -566,6 +569,8 @@ class RunnerBridge:
                         result = p.decode_result(pending.method, message.result, pending.params)
                         if pending.entry is not None:
                             pending.entry.accepted = pending.entry.session_started = True
+                            # Before ``ready``: the turn's first event is delivered after the host saw what the runner admits.
+                            pending.entry.turn_tools = result.get("tools")
                             pending.entry.ready.set()
                         pending.future.set_result(result)
                 elif isinstance(message, p.Request):
