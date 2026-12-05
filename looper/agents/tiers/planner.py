@@ -6954,12 +6954,12 @@ class PlannerAgent:
     # --- Persistence ---
 
     async def _activity(self, kind: str, summary: str, *, worker: str | None = None,
-                        category: db_activity.ActivityCategory) -> None:
+                        category: db_activity.ActivityCategory, metadata: dict | None = None) -> None:
         """Record planner activity; the writer always says which category the row means."""
         try:
             await db_activity.insert_activity(
                 task_id=self._task_id, worker=worker or self.agent_id, kind=kind, category=category,
-                summary=summary,
+                summary=summary, metadata=metadata,
             )
         except Exception:
             logger.exception("failed to record planner activity for task %s", self._task_id)
