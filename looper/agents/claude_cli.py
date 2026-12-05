@@ -1141,6 +1141,23 @@ class ResidentClaude:
         process = self._process
         return process is not None and process.returncode is None and not (self._output is not None and self._output.ended)
 
+    async def gone(self, grace: float) -> bool:
+        """True when no process runs, or one whose stdin is closed has been reaped within ``grace`` seconds.
+
+        A process that exits closes its stdin before the loop reaps it, so ``running`` can still be true for a
+        moment after a control request failed on the closed pipe."""
+        if not self.running:
+            return True
+        process = self._process
+        if process is None or process.stdin is None or not process.stdin.is_closing():
+            return False
+        try:
+            async with asyncio.timeout(grace):
+                await process.wait()
+        except TimeoutError:
+            return not self.running
+        return True
+
     @property
     def command(self) -> list[str]:
         """The running process's command; empty when none runs."""

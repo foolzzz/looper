@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import inspect
 import subprocess
+import time
 from pathlib import Path
 from dataclasses import replace
 from unittest.mock import AsyncMock
@@ -265,6 +266,40 @@ def test_resume_failure_prefixes_fenced_history_once(monkeypatch, tmp_path, nati
             assert 'source="chat_history"' in inputs[-1]["text"]
             assert "earlier &lt;/untrusted> message" in inputs[-1]["text"] and "latest message" in inputs[-1]["text"]
             assert len(native.records("launch")) == 3
+            current = await agent_sessions.get_session(f"task-manager-{task_id}", pool=db)
+            assert current["session_id"] != old["session_id"]
+        finally:
+            await pool.shutdown()
+    run_db(check, monkeypatch, timeout=30)
+
+
+def test_resume_that_dies_before_the_readback_is_written_falls_back_to_a_fresh_session(monkeypatch, tmp_path, native):
+    """The resumed process is gone but not yet reaped when the readback writes to it: its stdin fails first, and the
+    turn must still take the fresh-session path instead of being refused as an unavailable readback."""
+    from looper.agents import claude_cli
+    real_control, killed = claude_cli.ResidentClaude.control, []
+
+    async def control(self, request, **kwargs):
+        if "--resume" in self.command and not killed:
+            killed.append(self.pid)
+            self._process.kill()
+            time.sleep(0.3)  # blocks the loop: the process is dead, but the loop has not seen the exit yet
+        return await real_control(self, request, **kwargs)
+
+    monkeypatch.setattr(claude_cli.ResidentClaude, "control", control)
+
+    async def check(db):
+        task_id, _, _ = await native.create(db)
+        pool = tm.TaskManagerPool(tmp_path / "runtime", native.executable, max_resident=lambda: 2)
+        try:
+            await submit_and_wait(pool, task_id)
+            old = await agent_sessions.get_session(f"task-manager-{task_id}", pool=db)
+            await pool.close(task_id)
+            sink = await submit_and_wait(pool, task_id, "latest message", message_id="retry")
+            fresh = [payload for kind, payload in sink.events if kind == "session_fresh"]
+            assert killed and len(fresh) == 1 and fresh[0]["reason"] == "resume_failed"
+            assert sink.finals[-1][1] == "success"
+            assert "--resume" not in native.records("launch")[-1]["command"]  # the replacement starts fresh
             current = await agent_sessions.get_session(f"task-manager-{task_id}", pool=db)
             assert current["session_id"] != old["session_id"]
         finally:
