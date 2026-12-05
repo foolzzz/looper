@@ -260,6 +260,34 @@ def test_a_resume_that_died_unreaped_still_reads_the_fresh_process_back(monkeypa
     run_db(check, monkeypatch, timeout=40)
 
 
+@pytest.mark.parametrize("answer", ["error", "hang"])
+def test_a_live_resume_that_fails_its_readback_is_still_refused(monkeypatch, tmp_path, native, alerts, answer):
+    """The resumed process is alive (stdin open) but its readback does not succeed: the turn is refused as an
+    unavailable readback, the process ends, and nothing is sent to it. Only an exited resume is retried fresh."""
+    async def check(db):
+        task_id, _, _ = await native.create(db)
+        pool = tm.TaskManagerPool(tmp_path / "runtime", native.executable, max_resident=lambda: 2)
+        try:
+            await submit_and_wait(pool, task_id, "one", message_id="one")
+            await pool.close(task_id)
+            override(native, {"get_settings": answer})
+            monkeypatch.setattr("looper.agents.claude_cli.CONTROL_TIMEOUT_SEC", 0.5)
+            monkeypatch.setattr("looper.agents.task_manager_readback.CONTROL_TIMEOUT_SEC", 0.5)
+            sink = Sink()
+            result = await pool.submit(task_id, "two", message_id="two", sink=sink)
+            await sink.done()
+            assert result.state == "refused" and result.reason.value == "readback_unavailable"
+            assert sink.finals[-1][1] == "refused" and "get_settings" in sink.finals[-1][0]
+            assert len(native.records("launch")) == 2  # first, and the resume: no fresh session replaced it
+            assert "--resume" in native.records("launch")[1]["command"]
+            assert [row["text"] for row in native.records("input")] == ["one"]
+            assert safety.refusal_counts[("readback_unavailable", "resume", VERSION)] == 1
+            assert not pool.agent(task_id).resident.started and len(alerts) == 1
+        finally:
+            await pool.shutdown()
+    run_db(check, monkeypatch, timeout=40)
+
+
 @pytest.mark.parametrize("mode", ["skip", "late", "bare"])
 @pytest.mark.parametrize("after_a_turn", [False, True])
 def test_a_turn_without_a_passing_init_before_its_events_is_refused(monkeypatch, tmp_path, native, alerts, mode, after_a_turn):
