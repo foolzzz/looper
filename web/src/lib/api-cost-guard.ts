@@ -8,6 +8,10 @@ export type CostGuardRole = (typeof COST_GUARD_ROLES)[number];
 
 export type CostGuardCaps = { daily_usd: number | null; daily_equivalent_usd: number | null };
 
+/** known: a reported or fully priced bill; estimated: Looper priced recorded tokens; subscription_unpriced:
+ * subscription runs without a per-token price, counted outside dollars; unknown: a genuine catalog price gap. */
+export type CostGuardCostStatus = "known" | "estimated" | "subscription_unpriced" | "unknown";
+
 export type CostGuardCounter = {
   scope: string;
   scope_ref: string;
@@ -15,8 +19,12 @@ export type CostGuardCounter = {
   spent_usd: number;
   reserved_usd: number;
   limit_usd: number | null;
-  cost_status: "known" | "unknown";
+  cost_status: CostGuardCostStatus;
   unknown_models: string[];
+  unpriced_models: Record<string, number>;
+  estimated_runs: number;
+  subscription_unpriced_runs: number;
+  costless_runs: number;
 };
 
 /** One admission observation. Distinct from a pending CostHold and from a usage-window hold. */

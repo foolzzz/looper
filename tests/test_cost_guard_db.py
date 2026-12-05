@@ -132,13 +132,14 @@ def test_unknown_model_cost_survives_guard_restart_and_api_contract(monkeypatch)
 
     async def body(pool):
         record = await llm_records.start_record(agent_id='processor:unpriced', pool=pool)
-        await llm_records.finish_record(record, status='completed', model='haiku',
+        await llm_records.finish_record(record, status='completed', model='haiku', input_tokens=1000,
                                         metadata={'model_reported': 'claude-haiku-5-5'}, pool=pool)
         g = cg.Guard(Config(mode=Mode.OBSERVE, daily_usd=1), pool=pool)
         await g.rebuild()
         snapshot = g.snapshot()
         row = next(c for c in snapshot['counters'] if c['scope'] == 'global_day')
         assert row['cost_status'] == 'unknown' and row['unknown_models'] == ['claude-haiku-5-5']
+        assert row['unpriced_models'] == {'claude-haiku-5-5': 1}
         assert 'claude-haiku-5-5' in snapshot['problem']
         Draft202012Validator(_COUNTER).validate(row)
     run_db(body, monkeypatch, timeout=30)

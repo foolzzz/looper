@@ -3,15 +3,23 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CostGuardSummary } from "@/components/cost-guard-summary";
-import { fetchCostGuard, fetchCostHolds, type CostGuardCounter, type CostGuardView } from "@/lib/api-cost-guard";
+import { fetchCostGuard, fetchCostHolds, type CostGuardCostStatus, type CostGuardCounter, type CostGuardView } from "@/lib/api-cost-guard";
 import { V1Error } from "@/lib/v1";
 
 vi.mock("@/lib/api-cost-guard", () => ({ fetchCostGuard: vi.fn(), fetchCostHolds: vi.fn() }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const counter = (currency: string, spent: number, reserved: number, limit: number | null, status: "known" | "unknown" = "known"): CostGuardCounter => ({
+const counter = (
+  currency: string, spent: number, reserved: number, limit: number | null,
+  status: CostGuardCostStatus = "known",
+): CostGuardCounter => ({
   scope: "global_day", scope_ref: "global", currency, spent_usd: spent, reserved_usd: reserved, limit_usd: limit,
-  cost_status: status, unknown_models: status === "unknown" ? ["missing-price"] : [],
+  cost_status: status,
+  unknown_models: status === "unknown" ? ["missing-price"] : [],
+  unpriced_models: status === "unknown" ? { "missing-price": 1 } : {},
+  estimated_runs: status === "estimated" ? 2 : 0,
+  subscription_unpriced_runs: status === "subscription_unpriced" ? 3 : 0,
+  costless_runs: 0,
 });
 
 function view(patch: Partial<CostGuardView> = {}): CostGuardView {
@@ -98,7 +106,7 @@ describe("花费守卫余量", () => {
       counters: [counter("provider_priced_usd", 1, 2, 5, "unknown"), counter("equivalent_usd", 3, 1, 9)],
     }));
     await show();
-    expect(container.textContent).toContain("真钱：花费不完整/余量暂不可确定");
+    expect(container.textContent).toContain("真钱：缺少价格：missing-price");
     expect(container.textContent).not.toContain("真钱观察余量");
     expect(container.textContent).toContain("等价花费观察余量：剩余 $5.00");
 
@@ -113,6 +121,22 @@ describe("花费守卫余量", () => {
     expect(container.textContent).toContain("守卫已关闭");
     expect(container.textContent).not.toContain("剩余 $2.00");
     expect(container.textContent).not.toContain("剩余 $5.00");
+  });
+
+  it("keeps_headroom_for_estimated_and_subscription_scopes_with_typed_notes", async () => {
+    vi.mocked(fetchCostGuard).mockResolvedValue(view({
+      counters: [
+        counter("provider_priced_usd", 1, 1, 5, "estimated"),
+        counter("equivalent_usd", 2, 0, 9, "subscription_unpriced"),
+      ],
+    }));
+    await show();
+    const text = container.textContent ?? "";
+    // Estimated dollars already count toward the cap, so headroom stays visible with the estimation note.
+    expect(text).toContain("真钱观察余量：剩余 $3.00（估算 2 次）");
+    // Subscription runs never enter dollars; headroom is shown and the exclusion is stated.
+    expect(text).toContain("等价花费观察余量：剩余 $7.00（订阅运行不计入 3 次）");
+    expect(text).not.toContain("花费不完整/余量暂不可确定");
   });
 
   it("isolates_loading_forbidden_errors_and_pending_count", async () => {

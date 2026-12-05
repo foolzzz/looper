@@ -382,6 +382,22 @@ def test_unclassified_top_level_directory_fails_with_its_name():
         check_coverage(["unclassified_component/runtime.py"])
 
 
+def test_changelog_fragment_directory_is_ignored_documentation_without_a_component():
+    # Changelog fragments are release-note inputs like docs/: ignored for coverage,
+    # so they belong to no test-shard component and never trip the tracked-file check.
+    import tomllib
+
+    from looper.components import CONFIG, _matches
+
+    config = tomllib.loads(CONFIG.read_text())
+    fragment = "changes/changelog-fragments.md"
+    assert _matches(fragment, config["ignore"]["paths"])
+    assert not any(_matches(fragment, spec["include"])
+                   and not _matches(fragment, spec.get("exclude", ()))
+                   for spec in config["components"].values())
+    check_coverage(["changes/README.md", fragment, "changes/none-readme-typo.md"])
+
+
 def test_adoption_seat_fingerprints_match_the_runtime_tool_listings():
     import hashlib
     import json

@@ -269,6 +269,29 @@ async def set_memory_closeout(project_id: str, mode: str | None, *, pool: Any = 
     return result == "UPDATE 1"
 
 
+async def agent_profile_exists(name: str, *, pool: Any = None) -> bool:
+    return bool(await (pool or get_pool()).fetchval(
+        "SELECT EXISTS (SELECT 1 FROM agent_profiles WHERE name = $1)", name))
+
+
+async def set_ladder_settings(project_id: str, *, ladder: Any = ..., ladder_strong_profile: Any = ...,
+                              ladder_repeat: Any = ..., pool: Any = None) -> bool:
+    """Store the operator's escalation ladder settings; an omitted argument keeps its column, NULL inherits.
+
+    The columns are operator-only and never part of the agent-writable execution fields.
+    """
+    values = {"ladder": ladder, "ladder_strong_profile": ladder_strong_profile,
+              "ladder_repeat": ladder_repeat}
+    settings = {column: value for column, value in values.items() if value is not ...}
+    if not settings:
+        raise ValueError("set_ladder_settings needs at least one column")
+    assignments = ", ".join(f"{column} = ${index}" for index, column in enumerate(settings, start=2))
+    result = await (pool or get_pool()).execute(
+        f"UPDATE projects SET {assignments}, updated_at = now() WHERE id = $1",
+        project_id, *settings.values())
+    return result == "UPDATE 1"
+
+
 async def set_task_container_memory_cap(project_id: str, cap: str | None, *, pool: Any = None) -> bool:
     """Store a project's task-container memory cap override: NULL inherits the computed default, ``'none'``
     removes the cap, and a digit string is an explicit byte limit."""
