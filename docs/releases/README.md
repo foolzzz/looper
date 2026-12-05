@@ -16,7 +16,14 @@ so every release carries one, built from its tag. Users upgrade by running
 1. **Release pull request.**
    - Bump `looper.__version__` (`looper/__init__.py`) and `version` in
      `pyproject.toml` together.
-   - Move the CHANGELOG's `[Unreleased]` entries under the new version.
+   - Assemble the changelog:
+     `uv run python scripts/release/assemble_changelog.py X.Y.Z YYYY-MM-DD`.
+     It moves every fragment under `changes/` (one per pull request) and the
+     entries still listed under `[Unreleased]` (direct edits remain accepted
+     during the transition) into the new `## [X.Y.Z] - YYYY-MM-DD` section in
+     sub-heading order, leaves an empty `[Unreleased]` and deletes the
+     consumed fragment files. With no fragments and an empty `[Unreleased]`
+     it changes nothing, so it is safe to run again.
    - Commit the exact release body as `docs/releases/vX.Y.Z.md` and its
      surfaces as `docs/releases/vX.Y.Z.surfaces`, one per line. An empty
      file declares that the release adds none.
