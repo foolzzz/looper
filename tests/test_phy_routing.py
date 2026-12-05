@@ -458,6 +458,29 @@ def test_only_pool_shards_put_the_database_on_tmpfs_with_its_settings_in_an_init
     assert "SHOW max_locks_per_transaction" in script and '" = 1024' in script
 
 
+MEMORY_STAT_LINE = (
+    'echo "$1 memory.stat: anon=$(cg_field "$2" memory.stat anon) file=$(cg_field "$2" memory.stat file) '
+    'shmem=$(cg_field "$2" memory.stat shmem) file_dirty=$(cg_field "$2" memory.stat file_dirty) '
+    'file_writeback=$(cg_field "$2" memory.stat file_writeback) events: high=$(cg_field "$2" memory.events high) '
+    'max=$(cg_field "$2" memory.events max) oom=$(cg_field "$2" memory.events oom) '
+    'oom_kill=$(cg_field "$2" memory.events oom_kill)"'
+)
+
+
+def test_the_memory_report_prints_a_memory_stat_breakdown_for_both_cgroups() -> None:
+    job = _workflow()["jobs"]["agent-system"]
+    step = next(step for step in job["steps"] if step.get("name") == "Report the pool shard's memory use")
+    assert "always()" in step["if"]  # the report runs after a failure too
+    run = step["run"]
+    # One memory.stat line per cgroup: the job's own cgroup and the database container's.
+    assert 'sh -c "$MEM_STAT" sh job /sys/fs/cgroup' in run
+    assert 'docker exec "$PG_ID" sh -c "$MEM_STAT" sh "database container" /sys/fs/cgroup' in run
+    assert MEMORY_STAT_LINE in run  # the exact fields, in order, numbers only
+    # Every lookup degrades to n/a, and the container calls are guarded so the step cannot fail the job.
+    assert "value=n/a" in run
+    assert run.count("|| true") >= 2
+
+
 def test_only_hosted_shards_install_the_postgresql_client_and_every_shard_puts_it_on_path() -> None:
     job = _workflow()["jobs"]["agent-system"]
     # The pool's runner image has postgresql-client-16, make and LANG=C.UTF-8; hosted images lack only the client.
