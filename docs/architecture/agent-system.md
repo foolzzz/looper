@@ -4310,6 +4310,33 @@ results include `held: quota` and the known reset time. Kept explorers register
 their slots on adoption and release them on collection. The switch defaults off
 and refuses activation while failure typing is off. The independent cost guard can still hold runs
 for spending; admission's 95% background pause does not change that policy.
+The background pause (a window at 95% or more whose reset is still ahead) is
+never silent. Background waiters get a code-written pause status (window,
+utilization, reset) instead of the slot-wait status. A waiter that a paused lane
+or a frozen account holds also carries the typed hold: its activity row's
+`metadata.usage_hold`, and the task detail's `usage_hold` while it waits
+(`reason`, `until` — the reset, null when unknown — `reset_known`, `window`,
+`utilization`). The operator's dashboard
+chat gets one alert when an account's pause begins (window, utilization, reset
+time, scheduled firings deferred and background turns waiting) and one when it
+ends. Both are keyed by the account, window and reset (the start day when the
+reset is unknown), so a restart does not repeat them, and a second pause of the
+same window before the same reset (utilization dipping under 95% and back) is
+not announced again: the first alert already named that reset.
+A scheduled agent or subscription firing on a frozen account or a paused lane
+does not start: it stays due with a typed `usage_hold` (`quota_failure`,
+`quota_cooldown` or `high_utilization`, with `until` and the window), as with
+the cost guard's usage-window hold. No Planner waits for a slot and no run
+timeout counts the wait; when the hold lifts, the latest occurrence fires as
+scheduled, once for all the occurrences it covered. A scheduled agent run
+already under way when the pause begins keeps its timeout clock still while a
+turn of its task waits on the paused lane with a known reset (in memory: a
+restart counts again from the run's start). An operator's Run now is not held. Claude Code's synthetic refusal
+message is a limit signal: an `assistant` event whose `error` is `rate_limit`
+and whose `api_error_params.rate_limit_info` (the transcript's
+`apiErrorParams` or `quotaLimits`) is rejected. It records the refused window
+with its reset and freezes the account until that reset. A rejected
+`rate_limit_event` alone does not freeze, because overage can still admit calls.
 The converted alarm-like
 project (Planner 3, Worker 8, Reviewer 3) moves from at most 8 Workers and 3
 Reviewers across the project to its parallel schedule's 3 runs × (8, 3): 24
@@ -4522,8 +4549,29 @@ The tools are Looper's MCP tools, the same on every runtime.
   `/v1/read` (at most 64 KiB, as for the tools), with the same compiler and
   output as the `files` backend. Changing `profile_source` checks the note can
   be read. Memory (the write path that stages candidates and commits them
-  through a local git worktree) and project `knowledge_dir` need a local
-  directory and still report that the vault does not use the `files` backend.
+  through a local git worktree) and `looper knowledge migrate` need a local
+  git directory and still report that the vault does not use the `files`
+  backend. A project's `knowledge_dir` is accepted under obs-srv after a check
+  of the path's shape only (a relative path of plain names: no local directory
+  exists to test for links or files, and obs-srv confines paths to its vault);
+  only the migration uses it, and that refuses with the backend message.
+  `looper claude-code status` names the backend and URL and asks obs-srv one
+  small question (`knowledge_vault.get` with `probe: true` runs a one-result
+  search with the configured token and vault), so a down service or a rejected
+  token shows as a failed probe and an unhealthy retrieval line.
+  **Outbound level.** An obs-srv URL whose host is not `localhost` or a
+  loopback address is a remote service: `looper_vault_write` is then
+  `external` instead of `machine`, and so is a `looper_settings`
+  `knowledge_vault` call that points the backend at such a URL. Judged by the
+  host text only (a container host alias or LAN name counts as remote). Search
+  and read stay `inside`: they send a query, not notes. **Directory-based
+  protections.** The direct-session sandbox and git confinement record
+  (`task_manager_dirs.unconfined_places`, `git_confinement`) and the ACP
+  reviewer's write policy protect the vault *directory*. Under obs-srv there is
+  none on this machine, so they protect nothing about the vault and name only
+  Looper's own checkout; the ACP reviewer's write-policy record carries a
+  `vault_protection` note saying so. The only boundary for obs-srv notes is the
+  service's token and vault binding.
   The dashboard form (Settings, Knowledge vault) has a Backend choice: Local
   folder, or obs-srv server with URL, a password-type token field (shows only
   whether one is configured; typing a new one replaces it), token file and

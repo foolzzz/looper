@@ -541,7 +541,7 @@ def test_secrets_are_placeholders_by_default_and_never_replace_stored_ones(
             assert code == 0 and not err
             text = exported.read_text()
             assert SECRET not in text and str(tmp_path) not in text and "/opt/claude" not in text
-            assert "4 secret values left out as placeholders" in out
+            assert "5 secret values left out as placeholders" in out
             assert next(p for p in json.loads(text)["providers"] if p["name"] == "anthropic-key")["api_key"] == {
                 "secret": "omitted"}
             data = json.loads(text)
@@ -571,6 +571,7 @@ def test_secrets_are_placeholders_by_default_and_never_replace_stored_ones(
                 ("channels", "channel-telegram"): ["config webhook_secret", "environment MY_TG_TOKEN", "bot token (Settings → Channels)"],
                 ("catalog", "mcp:web"): ["header Authorization"],
                 ("providers", "anthropic-key"): ["api_key"],
+                ("settings.layers", "system"): ["env LOOPER_MODE"],  # no stored value here: the variable is left out
             }
             # A placeholder leaves the provider without a key here; it is never shown either way.
             assert await target.fetchval("SELECT count(*) FROM llm_provider_secrets") == 0
@@ -840,7 +841,8 @@ def test_command_schedule_roundtrips_disabled_and_rewrites_changed_fields(monkey
             await _ok("POST", "/api/v1/schedule_admin/update",
                       {"schedule_id": schedule["schedule_id"], "fields": {"enabled": True}})
             path = tmp_path / "config.json"
-            assert (await _transfer_file(source_url, "export", str(path), include_projects=True))[0] == 0
+            assert (await _transfer_file(source_url, "export", str(path), include_projects=True,
+                                                  include_secrets=True))[0] == 0
             data = json.loads(path.read_text())
             entry = data["projects"][0]["schedules"][0]
             assert data["format"] == "looper-config/v4"

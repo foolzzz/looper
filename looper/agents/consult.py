@@ -413,8 +413,8 @@ class ConsultService:
             from . import admission
 
             lane = await admission.worker_lane(task_id, {}, role=agent)
-            async with admission.slot(launch.profile.provider.id, lane, owner=run_id,
-                    on_wait=lambda text: self._note(task_id, run_id, text),
+            async with admission.slot(launch.profile.provider.id, lane, owner=run_id, task_id=task_id,
+                    on_wait=lambda text: self._note(task_id, run_id, text, metadata=admission.wait_metadata(run_id)),
                     draining=lambda: self._drain is not None and self._drain.draining):
                 if handle is not None:
                     result, started, timed_out = await self._execute_hosted(
@@ -580,11 +580,12 @@ class ConsultService:
                          f"Could not consult {seat_name} ({reason.value}): {detail}"[:500])
 
     @staticmethod
-    async def _note(task_id: str, worker: str, summary: str) -> None:
+    async def _note(task_id: str, worker: str, summary: str, *, metadata: dict | None = None) -> None:
         from ..db import activity as db_activity
 
         try:
-            await db_activity.insert_activity(task_id=task_id, worker=worker, kind="phase", category=db_activity.ActivityCategory.PROGRESS, summary=summary[:500])
+            await db_activity.insert_activity(task_id=task_id, worker=worker, kind="phase", category=db_activity.ActivityCategory.PROGRESS, summary=summary[:500],
+                                              metadata=metadata)
         except Exception:
             logger.debug("could not note a consult", exc_info=True)
 

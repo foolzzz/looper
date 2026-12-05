@@ -794,13 +794,14 @@ async def load_agent_settings(
     role: AgentType | str, project_id: str | None = None, task_id: str | None = None, step_id: str | None = None,
     task_role: tuple[str, int] | None = None, manager_session: bool = True, manager_id: str = "manager",
     *, profile_id: str | None = None, wait: bool = True, schedule_id: str | None = None,
-    static: bool = False,
+    static: bool = False, operator_thread: str | None = None,
 ) -> AgentSettings:
     """``role``'s settings in ``project_id`` (or outside any project) and, with ``task_id``, the profile that task
     and its Planner chose for it (with ``step_id``, the Planner's choice for that step too; with ``task_role``, a
     role's key and version, the profile of that role of the task), read now; the built-in defaults, with ``error``
     set, when the layers cannot be read. The Manager ``manager_id``'s settings include the profile of its definition and, unless
-    ``manager_session`` is False, the profile chosen for its session; the processor's, with ``schedule_id``, the
+    ``manager_session`` is False, the profile chosen for its session (with ``operator_thread``, that operator session's, from its registry row, and
+    never main's); the processor's, with ``schedule_id``, the
     profile that schedule chose for it. ``profile_id`` pins an existing run's
     recorded profile when adopting it, ahead of the current selection. Views pass ``wait=False`` to use cached
     login checks; launches wait for a current answer by default. ``static`` reports only ``profile_problem``
@@ -809,10 +810,13 @@ async def load_agent_settings(
     from ..db import agent_setting_layers, profile_registry
 
     extra: dict[str, Any] = {}
-    if AgentType(role) is AgentType.MANAGER and (manager_session or manager_id != "manager"):
+    if AgentType(role) is AgentType.MANAGER and (manager_session or manager_id != "manager"
+                                                 or operator_thread is not None):
         extra["manager_id"] = manager_id
         if not manager_session:
             extra["with_session"] = False
+        if operator_thread is not None:
+            extra["operator_thread"] = operator_thread
     if AgentType(role) is AgentType.PROCESSOR and schedule_id is not None:
         extra["schedule_id"] = schedule_id
     try:

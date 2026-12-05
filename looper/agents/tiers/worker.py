@@ -667,11 +667,13 @@ class ProcessRun:
                 self._acp_policy = await prepare_policy(config.command, cwd=self._cwd,
                     inspect_roots=(*self._launch.read_dirs, *config.inspect_roots), config_dir=config.config_dir,
                     runtime_root=self._runtime_root, vault=vault_config.path if vault_config else None)
-                self.launch_record = {"acp_write_policy": self._acp_policy.record}
+                # Under obs-srv there is no vault directory to protect: say so in the record, not an empty set.
+                self.launch_record = {"acp_write_policy": {**self._acp_policy.record,
+                                                           **vault.local_protection_note(vault_config)}}
                 command = self._acp_policy.wrap()
                 environment = self._acp_policy.environment(inherited)
             except PolicyError as exc:
-                self.launch_record = {"acp_write_policy": exc.record}
+                self.launch_record = {"acp_write_policy": {**exc.record, **vault.local_protection_note(vault_config)}}
                 raise
             except (ValueError, RuntimeUnsupported) as exc:
                 self.launch_record = {"acp_write_policy": {"reason": "settings_refused", "detail": str(exc)}}
@@ -2806,8 +2808,9 @@ class WorkerPool:
                     max(0, (deadline - datetime.now(timezone.utc)).total_seconds()))
 
         async def enter():
-            slot = admission.slot(ctx.launch.profile.provider.id, lane, owner=ctx.worker_id,
-                on_wait=lambda text: self._activity(ctx.parent_task_id, ctx.worker_id, "phase", text, category=db_activity.ActivityCategory.PROGRESS),
+            slot = admission.slot(ctx.launch.profile.provider.id, lane, owner=ctx.worker_id, task_id=ctx.parent_task_id,
+                on_wait=lambda text: self._activity(ctx.parent_task_id, ctx.worker_id, "phase", text, category=db_activity.ActivityCategory.PROGRESS,
+                                                    metadata=admission.wait_metadata(ctx.worker_id)),
                 draining=lambda: self._drain is not None and self._drain.draining,
                 **({"on_frozen": frozen} if act and schedule else {}))
             await stack.enter_async_context(slot)
