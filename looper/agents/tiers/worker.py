@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..acp_guards import AcpFallbackError
 from ..supervisor import RECANCEL_SEC, cancel_tasks
+from .. import fallback_policy
 from ..agent_settings import AgentSettings, AgentType, Launch, fallback_settings, load_agent_settings, load_task_limit
 from ..bus import MessageBus
 from ..claude_cli import ClaudeRunRecorder, RecordNotResumable, TurnBlocked, budget_error, ended_by, prompt_block
@@ -1187,6 +1188,8 @@ class WorkerPool:
         self._runtime_root = runtime_root
         self._bus: MessageBus | None = None
         self._active: dict[str, WorkerProcess] = {}
+        # worker id -> typed code of a cross-runtime fallback the operator's switch refused (see _fallback_profile)
+        self._fallback_refused: dict[str, str] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         # The runs counted against their task's limit: worker id -> (role, task id).
         self._slots: dict[str, tuple[AgentType, str]] = {}
@@ -2400,11 +2403,12 @@ class WorkerPool:
                 break
             agent_settings = await plugins_checked(next_settings)
         if agent_settings.profile_error and agent_settings.profile.runtime.type != "acp":
-            logger.error("worker %s: %s", worker_id, agent_settings.profile_error)
+            profile_error = agent_settings.profile_error + self._refusal_note(worker_id)
+            logger.error("worker %s: %s", worker_id, profile_error)
             if parent_task_id:
-                await self._activity(parent_task_id, worker_id, "error", agent_settings.profile_error[:500], category=db_activity.ActivityCategory.PROGRESS)
-            result = (_verify_failed(agent_settings.profile_error) if is_verify
-                      else {"status": "failed", "error": agent_settings.profile_error})
+                await self._activity(parent_task_id, worker_id, "error", profile_error[:500], category=db_activity.ActivityCategory.PROGRESS)
+            result = (_verify_failed(profile_error) if is_verify
+                      else {"status": "failed", "error": profile_error})
             return await self._control_failure(result, failures.Failure(failures.FailureCause.PROFILE),
                                                provider_id=agent_settings.resolved_model.provider.id)
         worker_runtime_id = payload.get("worker_runtime_id")
@@ -2649,6 +2653,7 @@ class WorkerPool:
                 await self._end_room_run(worker_id)
                 return await self._prepare(envelope, is_verify=is_verify, started_at=started_at,
                                            agent_settings=next_settings, fallbacks=fallbacks)
+            problem += self._refusal_note(worker_id)
             return _verify_failed(problem) if is_verify else _work_failed(problem)
 
         command = handle.command
@@ -2765,6 +2770,7 @@ class WorkerPool:
                 result = _verify_failed(str(exc)) if is_verify else _work_failed(str(exc))
                 break
             if settings is None:
+                self._fallback_refused.pop(ctx.worker_id, None)  # the run keeps its own failure; the event is recorded
                 if timeout is not None:
                     if not fallbacks:
                         raise timeout
@@ -2848,13 +2854,34 @@ class WorkerPool:
         if not target or len(fallbacks) >= 3 or target in {entry["from"] for entry in fallbacks} \
                 or target == settings.profile.id:
             return None
-        next_settings = await fallback_settings(settings, role)
+        use = fallback_policy.use_for(role.value)
+        try:
+            next_settings = await fallback_settings(settings, role)
+        except fallback_policy.CrossRuntimeFallbackRefused as exc:
+            self._fallback_refused[worker_id] = exc.code
+            logger.warning("worker %s: %s", worker_id, exc)
+            if task_id:
+                await self._activity(task_id, worker_id, fallback_policy.REFUSED_EVENT_KIND, str(exc)[:500],
+                                     metadata={"event": fallback_policy.REFUSED_EVENT_KIND, "use": use,
+                                               "from": exc.from_profile, "to": exc.to_profile,
+                                               "reason": reason, "code": exc.code},
+                                     category=db_activity.ActivityCategory.PROGRESS)
+            return None
         if next_settings is not None:
-            fallbacks.append({"from": settings.profile.id, "to": next_settings.profile.id, "reason": reason})
+            fallbacks.append({"from": settings.profile.id, "to": next_settings.profile.id, "reason": reason,
+                              "from_runtime": settings.profile.runtime.type,
+                              "to_runtime": next_settings.profile.runtime.type})
             if task_id:
                 await self._activity(task_id, worker_id, "phase",
-                                     f"Agent Profile fallback: {settings.profile.name} → {next_settings.profile.name} ({reason})", category=db_activity.ActivityCategory.PROGRESS)
+                                     f"Agent Profile fallback: {settings.profile.name} → {next_settings.profile.name} ({reason})",
+                                     metadata=fallback_policy.event(use, settings.profile, next_settings.profile, reason),
+                                     category=db_activity.ActivityCategory.PROGRESS)
         return next_settings
+
+    def _refusal_note(self, worker_id: str) -> str:
+        """The typed code of a refused cross-runtime fallback, as text for the run's failure; empty if none."""
+        code = self._fallback_refused.pop(worker_id, None)
+        return f" [{code}]" if code else ""
 
     async def _execute_once(self, ctx: RunContext, fallbacks: list[dict[str, str]]) -> dict[str, Any]:
         worker_id, parent_task_id, work_dir, prompt = ctx.worker_id, ctx.parent_task_id, ctx.work_dir, ctx.prompt

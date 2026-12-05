@@ -908,6 +908,14 @@ async def fallback_settings(settings: AgentSettings, role: AgentType) -> AgentSe
         from .acp_guards import AcpFallbackError
 
         raise AcpFallbackError("ACP Reviewer pilot cannot enter or leave a Profile fallback")
+    from . import fallback_policy
+
+    # A fallback to another runtime is another provider seeing the run: the operator's switch can refuse it.
+    # Same-runtime fallbacks, and every install with no row, never read the switch's value here.
+    if (fallback_policy.crosses(settings.profile, profile)
+            and await fallback_policy.load() is fallback_policy.Mode.REFUSE):
+        raise fallback_policy.CrossRuntimeFallbackRefused(
+            fallback_policy.step(settings.profile), fallback_policy.step(profile))
     return await _check_profile_settings(replace(settings, profile=profile,
                                                  profile_error=None, pricing_catalog=()), role)
 

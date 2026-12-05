@@ -127,6 +127,7 @@ from ..project_execution import AcceptanceChecksMode
 from ..bus import MessageBus
 from ..supervisor import cancel_and_wait
 from ..kept_run import AdoptOutcome, AdoptResult, RunHold
+from .. import fallback_policy
 from ..agent_settings import AgentSettings, AgentType, Harness, Launch, fallback_settings, load_agent_settings
 from ..claude_cli import (
     AUTONOMOUS_INPUT,
@@ -5373,16 +5374,42 @@ class PlannerAgent:
         agent_settings = await self._load_agent_settings(plan)
         visited = {agent_settings.profile.id}
         changes = []
+        refused: fallback_policy.CrossRuntimeFallbackRefused | None = None
         while agent_settings.profile_error and len(changes) < 3:
-            following = await fallback_settings(agent_settings, AgentType.PLANNER)
+            try:
+                following = await fallback_settings(agent_settings, AgentType.PLANNER)
+            except fallback_policy.CrossRuntimeFallbackRefused as exc:
+                refused = exc
+                break
             if following is None or following.profile.id in visited:
                 break
-            changes.append({"from": agent_settings.profile.id, "to": following.profile.id, "reason": "profile_error"})
+            changes.append({"from": agent_settings.profile.id, "to": following.profile.id, "reason": "profile_error",
+                            "from_runtime": agent_settings.profile.runtime.type,
+                            "to_runtime": following.profile.runtime.type})
             visited.add(following.profile.id)
             agent_settings = following
         await self._record_profile_fallbacks(plan, "planner", changes)
+        for change in changes:
+            await self._activity("phase", f"Agent Profile fallback: {change['from']} → {change['to']} ({change['reason']})",
+                                 metadata={"event": fallback_policy.EVENT_KIND, "use": "planner",
+                                           "from": {"profile_id": change["from"], "runtime": change["from_runtime"]},
+                                           "to": {"profile_id": change["to"], "runtime": change["to_runtime"]},
+                                           "reason": change["reason"],
+                                           "cross_runtime": change["from_runtime"] != change["to_runtime"]},
+                                 category=db_activity.ActivityCategory.PROGRESS)
+        if refused is not None:
+            logger.warning("planner %s: %s", self.agent_id, refused)
+            await self._record_profile_fallbacks(plan, "planner", [{
+                "from": refused.from_profile["profile_id"], "to": refused.to_profile["profile_id"],
+                "reason": "profile_error", "from_runtime": refused.from_profile["runtime"],
+                "to_runtime": refused.to_profile["runtime"], "refused": refused.code}])
+            await self._activity(fallback_policy.REFUSED_EVENT_KIND, str(refused)[:500],
+                                 metadata={"event": fallback_policy.REFUSED_EVENT_KIND, "use": "planner",
+                                           "from": refused.from_profile, "to": refused.to_profile,
+                                           "reason": "profile_error", "code": refused.code},
+                                 category=db_activity.ActivityCategory.PROGRESS)
         if agent_settings.profile_error:
-            raise PlannerTurnError(agent_settings.profile_error,
+            raise PlannerTurnError(agent_settings.profile_error + (f" [{refused.code}]" if refused else ""),
                                    failure=failures.Failure(failures.FailureCause.PROFILE))
         try:
             self._vault = await vault.active() if self._execution.vault_on else None
@@ -6954,12 +6981,12 @@ class PlannerAgent:
     # --- Persistence ---
 
     async def _activity(self, kind: str, summary: str, *, worker: str | None = None,
-                        category: db_activity.ActivityCategory) -> None:
+                        category: db_activity.ActivityCategory, metadata: dict[str, Any] | None = None) -> None:
         """Record planner activity; the writer always says which category the row means."""
         try:
             await db_activity.insert_activity(
                 task_id=self._task_id, worker=worker or self.agent_id, kind=kind, category=category,
-                summary=summary,
+                summary=summary, **({"metadata": metadata} if metadata is not None else {}),
             )
         except Exception:
             logger.exception("failed to record planner activity for task %s", self._task_id)

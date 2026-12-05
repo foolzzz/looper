@@ -1,0 +1,141 @@
+"""Whether an Agent Profile's fallback may start a different runtime, and how a chain is described.
+
+A profile's ``fallback_profile_id`` names the profile a launch moves to when the first one cannot start or
+fails with a fallback-worthy error. The target may use another runtime, which is another provider that then
+sees the run's data. This module keeps the operator's switch for that and the shared descriptions:
+
+- ``model_uses.cross_runtime_fallback`` is ``allow`` or ``refuse``. No row means ``allow``: launches behave
+  exactly as before. ``refuse`` makes a launch whose fallback would cross runtimes fail with the typed code
+  ``cross_runtime_fallback_refused`` instead of starting the other runtime. A stored value that is not one of
+  the two, or a store that cannot be read, counts as ``refuse``: a security switch fails closed.
+- ``chain`` / ``describe`` name the fallback chain of a profile with each step's runtime, and flag a chain that
+  crosses runtimes with the typed code ``cross_runtime_fallback``.
+- ``event`` is the typed record written when a fallback fires or is refused.
+
+"Runtime" is ``AgentProfile.runtime.type`` (claude, codex, dsh, ...): two profiles of one type share a runtime.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping, Sequence
+from enum import Enum
+from typing import Any
+
+from ..db import system_settings
+
+logger = logging.getLogger(__name__)
+
+KEY = "model_uses.cross_runtime_fallback"
+MAX_HOPS = 3  # the registry refuses longer chains when a profile is saved
+CROSS_RUNTIME = "cross_runtime_fallback"
+REFUSED = "cross_runtime_fallback_refused"
+EVENT_KIND = "profile_fallback"
+REFUSED_EVENT_KIND = "profile_fallback_refused"
+# The model uses whose launch walks a profile's fallback (``agent_settings.fallback_settings``).
+FALLBACK_USES = frozenset({"planner", "worker", "reviewer", "gate"})
+
+
+class Mode(str, Enum):
+    ALLOW = "allow"
+    REFUSE = "refuse"
+
+
+DEFAULT = Mode.ALLOW
+
+
+class CrossRuntimeFallbackRefused(RuntimeError):
+    """A launch's fallback would cross runtimes while the switch says ``refuse``."""
+
+    code = REFUSED
+
+    def __init__(self, from_profile: Mapping[str, str], to_profile: Mapping[str, str]) -> None:
+        self.from_profile = dict(from_profile)
+        self.to_profile = dict(to_profile)
+        super().__init__(
+            f"{REFUSED}: the fallback from {from_profile['name']!r} ({from_profile['runtime']}) to "
+            f"{to_profile['name']!r} ({to_profile['runtime']}) would start another runtime, and "
+            f"{KEY} is {Mode.REFUSE.value}")
+
+
+async def load(*, pool=None) -> Mode:
+    """The stored mode. No row is ``allow``; an unreadable or invalid value is ``refuse``."""
+    try:
+        stored = await system_settings.get_settings([KEY], pool=pool)
+    except Exception:
+        logger.warning("Could not read %s; refusing cross-runtime fallbacks", KEY, exc_info=True)
+        return Mode.REFUSE
+    if KEY not in stored:
+        return DEFAULT
+    try:
+        return Mode(stored[KEY])
+    except ValueError:
+        logger.warning("Invalid %s; refusing cross-runtime fallbacks", KEY)
+        return Mode.REFUSE
+
+
+def checked(value: Any) -> str | None:
+    """The row to store for ``value`` (None clears the row), or ValueError."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in {m.value for m in Mode}:
+        raise ValueError(f"mode must be 'allow', 'refuse' or null (the default, {DEFAULT.value})")
+    return value
+
+
+async def update(value: Any, *, pool=None) -> Mode:
+    await system_settings.put_settings({KEY: checked(value)}, pool=pool)
+    return await load(pool=pool)
+
+
+def step(profile: Any) -> dict[str, str]:
+    """One profile in a chain: its id, name and runtime type."""
+    return {"profile_id": profile.id, "name": profile.name, "runtime": profile.runtime.type}
+
+
+def crosses(left: Any, right: Any) -> bool:
+    return left.runtime.type != right.runtime.type
+
+
+def chain(start: Any, profiles: Mapping[str, Any]) -> list[Any]:
+    """The profiles ``start`` falls back to, in order, from ``profiles`` by id. Stops at a cycle, a missing or
+    unreadable target, or ``MAX_HOPS`` (what the launch also stops at)."""
+    found: list[Any] = []
+    seen = {start.id}
+    current = start
+    while len(found) < MAX_HOPS and (target := profiles.get(current.fallback_profile_id or "")) is not None:
+        if target.id in seen:
+            break
+        found.append(target)
+        seen.add(target.id)
+        current = target
+    return found
+
+
+def describe(start: Any, profiles: Mapping[str, Any]) -> dict[str, Any]:
+    """``{"chain": [...], "cross_runtime": bool, "code": "cross_runtime_fallback" | None}`` for ``start``."""
+    hops = chain(start, profiles)
+    crossing = any(crosses(before, after) for before, after in zip([start, *hops], hops))
+    return {"chain": [step(item) for item in hops], "cross_runtime": crossing,
+            "code": CROSS_RUNTIME if crossing else None}
+
+
+def event(use: str, source: Any, target: Any, reason: str) -> dict[str, Any]:
+    """The metadata of a typed fallback record; ``source`` and ``target`` are profiles."""
+    return {"event": EVENT_KIND, "use": use, "from": step(source), "to": step(target), "reason": reason,
+            "cross_runtime": crosses(source, target)}
+
+
+def use_for(role: str) -> str:
+    """The model use a fallback launch of ``role`` belongs to."""
+    return role if role in FALLBACK_USES else "worker"
+
+
+def notices(start: Any, profiles: Mapping[str, Any], mode: Mode) -> Sequence[dict[str, Any]]:
+    """The typed save-time notice for a profile whose chain crosses runtimes while ``mode`` is ``refuse``."""
+    shown = describe(start, profiles)
+    if mode is not Mode.REFUSE or not shown["cross_runtime"]:
+        return []
+    return [{"kind": CROSS_RUNTIME, "profile_id": start.id, "chain": [step(start), *shown["chain"]],
+             "message": f"This fallback chain crosses runtimes, and {KEY} is refuse: launches that would "
+                        "fall back to another runtime fail instead."}]
