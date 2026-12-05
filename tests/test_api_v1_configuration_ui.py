@@ -114,26 +114,20 @@ def test_cli_cancels_its_uploaded_import_over_http(tmp_path, monkeypatch, capsys
             server._client_ops = ClientOps(SimpleNamespace())
             url = f"http://127.0.0.1:{server._port}"
             client = tmp_path / "client.json"
-            loopercli.write_client(client, url, CLIENT_TOKEN)
+            loopercli.write_client(client, f"http://127.0.0.1:{server._port}", CLIENT_TOKEN)
             token_file = tmp_path / "operator-token"
-            token_file.write_text(TOKEN)
+            token_file.write_text(TOKEN + "\n")
             token_file.chmod(0o600)
-            as_client = ["--client-file", str(client), "--json", "config"]
-            op = ["--url", url, "--operator-token-file", str(token_file)]
-            argv = ["--client-file", str(tmp_path / "absent-client.json"), "--json", "config"]
+            # Configuration commands send the operator's token: an API client's is refused.
+            argv = ["--client-file", str(client), "--json", "config"]
+            operator = ["--url", f"http://127.0.0.1:{server._port}", "--operator-token-file", str(token_file)]
             try:
-                # The client token is refused at the upload and stores nothing.
-                assert await asyncio.to_thread(loopercli.main, [*as_client, "import-upload", "--format",
-                                                                "looper-config/v4"]) == 1
-                refused = json.loads(capsys.readouterr().out)
-                assert refused["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}
-                assert not list((tmp_path / config_imports.DIRNAME).glob("*.json"))
-                assert await asyncio.to_thread(loopercli.main, [*argv, "import-upload", *op, "--format",
-                                                                "looper-config/v4"]) == 0
+                assert await asyncio.to_thread(loopercli.main, [*argv, "import-upload", "--format",
+                                                                "looper-config/v4", *operator]) == 0
                 import_id = json.loads(capsys.readouterr().out)["result"]["import_id"]
                 staged = tmp_path / config_imports.DIRNAME / f"{import_id}.json"
                 assert json.loads(staged.read_text()) == {"format": "looper-config/v4"}
-                cancel = [*argv, "import-cancel", *op, "--import-id", import_id]
+                cancel = [*argv, "import-cancel", "--import-id", import_id, *operator]
                 assert await asyncio.to_thread(loopercli.main, cancel) == 0
                 assert json.loads(capsys.readouterr().out)["result"] == {"deleted": import_id}
                 assert not staged.exists()

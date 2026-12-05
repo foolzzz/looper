@@ -659,7 +659,8 @@ class ManagerOps:
                     raise OpError(ErrorCode.NOT_THIS_TURN, "this call was not made in the running turn; it did not run")
                 _check_answering(turn)
             if tool.name == CONFIRM_TOOL:
-                if _not_operator(turn):
+                # An API client's turn never confirms, whichever session it runs in: what waits is the operator's.
+                if _not_operator(turn) or turn.client_id is not None:
                     self._lapse(self._pending.pop(turn.chat_key, None))
                     raise _OperatorOnly(turn)
                 return await self._confirm(arguments["confirmation_id"], turn, resolved_session)
@@ -676,7 +677,9 @@ class ManagerOps:
             _check_answering(turn)  # stopped while escalate read: nothing runs and the user is asked nothing
             if impact is not None:
                 risk = Risk.HIGH
-                if _not_operator(turn):
+                # A scenario Manager's session with an API client refuses outright: nothing waits for a confirmation the
+                # client cannot give. The default Manager's client session keeps its confirmation flow.
+                if _not_operator(turn) or (turn.client_id is not None and self._scope.manager_id != DEFAULT_MANAGER_ID):
                     raise _OperatorOnly(turn)
                 pending = self._ask(tool, arguments, impact, turn, confirmation=call.confirmation,
                                     session_key=resolved_session)
@@ -1044,8 +1047,9 @@ class ManagerOps:
                 manager_id=self._scope.manager_id, client_id=turn.client_id, **_senders(turn, None))
         except Exception:
             logger.warning("could not record an API client session's refused tool call", exc_info=True)
+        tools = sorted(session_visibility.CLIENT_TOOLS & set(self._scope.tools))  # a scenario Manager's are fewer
         return _error(ErrorCode.FORBIDDEN, message or f"{name} is not available in this API client session; its "
-                                                      f"tools are: {', '.join(sorted(session_visibility.CLIENT_TOOLS))}")
+                                                      f"tools are: {', '.join(tools)}")
 
     async def _out_of_scope(self, name: str, raw: Any, turn: Turn | None, key: str) -> dict[str, Any]:
         arguments = raw if isinstance(raw, dict) else {}

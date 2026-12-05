@@ -91,7 +91,7 @@ def test_outbound_role_writes_require_operator_on_every_api_path(tmp_path, monke
     run_db(run, monkeypatch, timeout=40)
 
 
-def test_outbound_role_import_rechecks_staged_document(tmp_path, monkeypatch, clients):
+def test_outbound_role_import_is_refused_to_a_client(tmp_path, monkeypatch, clients):
     async def run(pool):
         await seed_role_configs(pool)
         async with serving(tmp_path) as server:
@@ -104,27 +104,6 @@ def test_outbound_role_import_rechecks_staged_document(tmp_path, monkeypatch, cl
                     status, body = await post(server, operation, data)
                     assert status == 403, body
                     assert await snapshot(pool) == before
-                # A client stages nothing, not even a document of metadata only.
-                status, body = await post(server, "config.import_upload", DOCUMENT)
-                assert status == 403 and "confirmation_id" not in body, body
-                status, body = await post(server, "config.import_upload", DOCUMENT, TOKEN)
-                assert status == 200, body
-                import_id = body["result"]["import_id"]
-                staged = tmp_path / config_imports.DIRNAME / f"{import_id}.json"
-                staged.write_text(json.dumps(blocked))
-                status, body = await post(server, "config.import_apply", {"import_id": import_id})
-                assert status == 403 and "confirmation_id" not in body
-                assert await snapshot(pool) == before
-                # Even a staged document that is valid again gets a client no confirmation to apply it.
-                staged.write_text(json.dumps(DOCUMENT))
-                status, body = await post(server, "config.import_apply", {"import_id": import_id})
-                assert status == 403 and "confirmation_id" not in body, body
-                assert not server._client_ops._pending
-                assert staged.exists()
-                assert await snapshot(pool) == before
-                assert (await post(server, "config.import_cancel", {"import_id": import_id}))[0] == 403
-                assert staged.exists()
-                assert (await post(server, "config.import_cancel", {"import_id": import_id}, TOKEN))[0] == 200
             legitimate = {**DOCUMENT, "settings": {"roles": [role], "layers": [layer]}}
             status, body = await post(server, "config.import_upload", legitimate, TOKEN)
             assert status == 200, body

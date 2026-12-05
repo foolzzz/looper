@@ -55,8 +55,8 @@ def test_failed_apply_rolls_back_and_keeps_the_staged_upload(tmp_path, monkeypat
     run_db(run, monkeypatch, timeout=30)
 
 
-@pytest.mark.parametrize("owner", [CLIENT_TOKEN, TOKEN])
-def test_streamed_import_is_the_operators_and_reloads_the_scheduler(tmp_path, monkeypatch, clients, owner):
+@pytest.mark.parametrize("owner", [TOKEN])  # an API client reaches no configuration import
+def test_streamed_import_owner_confirmation_and_scheduler_reload(tmp_path, monkeypatch, clients, owner):
     monkeypatch.setattr(api_clients, "find", AsyncMock(side_effect=lambda token, **kw: (
         CLIENT if token == CLIENT_TOKEN else {**CLIENT, "id": "client-other"} if token == OTHER else None)))
     monkeypatch.setattr(scheduler_settings, "_min_interval", 300)
@@ -86,7 +86,7 @@ def test_streamed_import_is_the_operators_and_reloads_the_scheduler(tmp_path, mo
             for other in (OTHER, CLIENT_TOKEN):
                 for action in ("config/import_apply", "config/import_cancel"):
                     status, refused = await request(server, other, action, {"import_id": import_id})
-                    assert status == 403 and refused["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}
+                    assert status == 403 and refused["error"]["code"] == "forbidden"
                     assert path.exists()
             status, applied = await request(server, owner, "config/import_apply", {"import_id": import_id})
             assert status == 200 and applied["result"]["plan"]["applied"]

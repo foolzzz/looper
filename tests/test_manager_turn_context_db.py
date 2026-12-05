@@ -280,7 +280,7 @@ def test_confirmation_hijack_uses_the_next_messages_typed_sender(monkeypatch, tm
             if speaker == OPEN_ID:
                 assert answers[1] == {"status": "ok", "result": {"done": True}}
                 assert ran == [OPEN_ID]
-            else:
+            else:  # an API client's turn never confirms either: what waits is the operator's
                 assert answers[1]["error"]["code"] == "forbidden" and not ran
             assert not ops._pending
             await asyncio.gather(*ops._lapsing)
